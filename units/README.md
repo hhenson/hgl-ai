@@ -89,8 +89,10 @@ it.
   unit and the kit have. `sh ci/v3-gate.sh --integration [--hub] [NAME]` runs
   `cargo test --locked --no-fail-fast --features integration` for each, without a base
   or a change rule. The steps `v3-integration` and `v3-hub-integration` do so for
-  the nightly and the release. `--integration --hub lander-receiver` (the step
-  `v3-landing-integration`) runs the real lander with the real receiver.
+  the nightly and the release. `--integration --hub landing` (the step
+  `v3-landing-integration`) runs the real lander with the real receiver
+  (`integration/landing/`). `v3-hub` lints that package when it, the kit or the
+  contracts change.
 - **The kit:** the same in `kit/`, then each unit.
 - **The contracts:** by `hgl-ai-ci v3-contracts`, each JSON file under `contracts/`
   parses, and each `<id>.schema.json` has `ok` and `bad` examples. Where the kit has

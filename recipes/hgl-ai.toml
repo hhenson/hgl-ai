@@ -270,7 +270,7 @@ else
 fi
 """
 platforms = ["linux"]
-paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*", "integration/landing/**"]
 # Its own Cargo outputs, so that it overlaps `v3`.
 cargo_group = "v3-hub"
 parallel_safe = true
@@ -288,14 +288,16 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:nod
 [[step]]
 name = "v3-integration"
 # The kit and every unit that ci/v3-hub-units.txt does not list.
+# HGL_AI_V3_AT_ONCE and HGL_AI_V3_TEST_SHARE are as in `v3`.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration"
 platforms = ["linux", "macos"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
 cargo_group = "v3"
 parallel_safe = true
-# As `v3`, which ran this tier too and reached 16 GiB.
-memcap_gb = 16
+# As `v3`, which ran this tier too.
+memcap_gb = 24
 time = "60m"
 parser = "lines"
 patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
@@ -304,14 +306,15 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 [[step]]
 name = "v3-hub-integration"
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration --hub"
 platforms = ["linux"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
-cargo_group = "v3"
+cargo_group = "v3-hub"
 parallel_safe = true
 # As `v3-hub`, which ran this tier too.
-memcap_gb = 14
+memcap_gb = 20
 time = "60m"
 parser = "lines"
 patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
@@ -322,16 +325,16 @@ name = "v3-landing-integration"
 # The real lander with the real receiver, on a live Forgejo and hub (hgl-ai#3358). It
 # must have passed before the first live landing.
 on = ["nightly", "release"]
-run = "sh ci/v3-gate.sh --integration --hub lander-receiver"
+run = "sh ci/v3-gate.sh --integration --hub landing"
 platforms = ["linux"]
-paths = ["contracts/**", "kit/**", "units/forge/**", "units/lander/**", "ci/v3-*"]
-cargo_group = "v3"
+paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "ci/v3-*"]
+cargo_group = "v3-hub"
 parallel_safe = true
-memcap_gb = 14
+memcap_gb = 16
 time = "30m"
 parser = "lines"
 patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
-needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo"]
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
 
 [[step]]
 name = "test-time"

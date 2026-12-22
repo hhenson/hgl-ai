@@ -10,8 +10,9 @@
 #   sh ci/v3-gate.sh --integration [--hub] [NAME]
 #                                    the integration tier of the kit and every unit, or
 #                                    of one. It judges no change and needs no base.
-#   sh ci/v3-gate.sh --integration --hub lander-receiver
+#   sh ci/v3-gate.sh --integration --hub landing
 #                                    the real lander with the real receiver (hgl-ai#3358)
+#   sh ci/v3-gate.sh --hub landing   format and clippy of that test, which no unit holds
 #   sh ci/v3-gate-test.sh            fixture proof for unit recipes
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
@@ -168,12 +169,15 @@ base=
 checked=
 [ "$integration" = 1 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
 
-pair=0
+# integration/landing: the test of two units together. A run of the integration tier leaves
+# it to its own step; the gate lints it where it or what it builds against changed.
+landing=0
 if [ -n "$name" ]; then
   case $name in
-    lander-receiver)
-      [ "$integration$hub" = 11 ] || usage "$name needs --integration --hub"
-      pair=1
+    landing)
+      [ "$hub" = 1 ] || usage "landing needs --hub"
+      [ -f integration/landing/Cargo.toml ] || usage "no integration/landing (no Cargo.toml)"
+      landing=1
       ;;
     contracts | kit)
       [ "$hub" = 0 ] || usage "$name is gated by the v3$tier step, without --hub"
@@ -270,6 +274,10 @@ else
       esac
     done
   fi
+  if [ -f integration/landing/Cargo.toml ] &&
+    { [ "$contracts$kit" != 00 ] || matches -q '^integration/landing/' "$scratch/changed"; }; then
+    landing=1
+  fi
   # Unit build scripts and tests read contracts across directories (#2826).
   # Select every unit before splitting the two steps, even on a deletion.
   if [ "$contracts" = 1 ] || [ "$kit" = 1 ]; then
@@ -293,6 +301,9 @@ if [ "$hub" = 1 ]; then
   [ "$kit" = 0 ] || say "kit: gated by the v3 step; here each hub unit builds against it"
   contracts=0
   kit=0
+elif [ "$landing" = 1 ]; then
+  say "landing: gated by the v3-hub step"
+  landing=0
 fi
 gated=
 for unit in $units; do
@@ -309,15 +320,15 @@ targets=
 [ "$contracts" = 0 ] || targets="$targets contracts"
 [ "$kit" = 0 ] || targets="$targets kit"
 for unit in $gated; do targets="$targets units/$unit"; done
-[ "$pair" = 0 ] || targets=" lander-receiver"
+[ "$landing" = 0 ] || targets="$targets landing"
 say "gates:${targets:- nothing}"
 
 # A tool that a test needs and the builder lacks fails by name.
 tools=
 [ -z "$targets" ] && [ -z "$checked" ] || tools=cargo
-[ "$kit$pair" = 00 ] && [ -z "$gated" ] || tools="$tools nats-server"
+[ "$kit" = 0 ] && [ -z "$gated" ] || tools="$tools nats-server"
 [ "$hub" = 0 ] || [ -z "$gated" ] || tools="$tools forgejo node npm"
-[ "$pair" = 0 ] || tools="$tools git forgejo"
+[ "$landing$integration" != 11 ] || tools="$tools nats-server forgejo sqlite3"
 for tool in $tools; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing tool $tool, which the v3 targets need"
 done
@@ -446,6 +457,10 @@ integrate() {
   fail "$dir: $*"
   sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$scratch/output-$key" >"$scratch/red-$key.all" ||
     die "$dir: cannot read the test output"
+  # With --nocapture the result is not on the test's line: the list at the end names it.
+  [ -s "$scratch/red-$key.all" ] ||
+    sed -n '/^failures:$/,/^test result:/s/^    \([A-Za-z_][A-Za-z0-9_:]*\)$/\1/p' \
+      "$scratch/output-$key" >"$scratch/red-$key.all" || die "$dir: cannot read the test output"
   sorted "$scratch/red-$key.all" "$scratch/red-$key"
   while IFS= read -r red; do fail "$dir: test $red"; done <"$scratch/red-$key"
 }
@@ -454,13 +469,9 @@ integrate_unit() {
   integrate_target "$1"
 }
 integrate_target() { integrate "$1" cargo test --locked --no-fail-fast --features integration; }
-# The lander's test plays a landing against the forge unit's own program, as Git's hook.
-gate_pair() {
-  run units/forge cargo build --locked --bins
-  receiver=${CARGO_TARGET_DIR:-$root/units/forge/target}/debug/hgl-ai-forge
-  [ -x "$receiver" ] || die "lander-receiver: no program $receiver"
-  HGL_AI_FORGE_BIN=$receiver integrate units/lander \
-    cargo test --locked --no-fail-fast --features real-receiver --test real_receiver
+gate_landing() {
+  run integration/landing cargo fmt --check
+  run integration/landing cargo clippy --all-targets --locked -- -D warnings
 }
 
 # Give Cargo one package identity per checkout. The locked manifest is the
@@ -559,10 +570,11 @@ key_of() {
 }
 run_target() {
   case $integration:$1 in
-    1:lander-receiver) target "$1" gate_pair ;;
+    1:landing) target landing integrate integration/landing sh run.sh ;;
     1:kit) target kit integrate_target kit ;;
     0:contracts) target contracts gate_contracts ;;
     0:kit) target kit gate kit ;;
+    0:landing) target landing gate_landing ;;
     *)
       HGL_AI_BUILD_DIR=$scratch/build-${1#units/}
       CARGO_NET_OFFLINE=true

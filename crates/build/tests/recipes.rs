@@ -2472,7 +2472,7 @@ fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
         ("v3-hub-integration", " --hub", &[Platform::Linux]),
         (
             "v3-landing-integration",
-            " --hub lander-receiver",
+            " --hub landing",
             &[Platform::Linux],
         ),
     ] {

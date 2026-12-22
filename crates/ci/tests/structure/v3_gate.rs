@@ -477,11 +477,6 @@ fn the_integration_run_takes_every_target_and_needs_no_base() {
             "contracts has no integration tier",
         ),
         (
-            &["--integration", "lander-receiver"],
-            "lander-receiver needs --integration --hub",
-        ),
-        (&["lander-receiver"], "needs --integration --hub"),
-        (
             &["--integration", "rules"],
             "units/rules is gated by the v3-hub-integration step",
         ),
@@ -535,38 +530,44 @@ fn a_pass_of_the_unit_tier_is_no_pass_of_the_integration_tier() {
     assert_eq!(gate.log(), "");
 }
 
-/// hgl-ai#3358: the lander's test gets the program that the forge unit builds.
+/// hgl-ai#3358: no unit holds the test of the lander with the receiver. The gate lints it with
+/// what it builds against, and only its own integration step runs it.
 #[test]
-fn the_landing_run_gives_the_lander_the_real_receiver() {
+fn the_landing_test_is_linted_by_the_hub_run_and_has_its_own_integration_run() {
     let gate = Gate::new();
-    let target = tempfile::tempdir().unwrap();
-    let env = [("CARGO_TARGET_DIR", target.path().to_str().unwrap())];
-    for unit in ["forge", "lander"] {
-        gate.change(&[(
-            &format!("units/{unit}/Cargo.toml"),
-            "[package]\n[workspace]\n",
-        )]);
-    }
-    let run = ["--integration", "--hub", "lander-receiver"];
+    let lint = "integration/landing: cargo fmt --check\nintegration/landing: cargo clippy --all-targets --locked -- -D warnings\n";
     assert_output(
-        gate.run_env(&run, &env),
-        1,
-        &["FAIL lander-receiver: no program"],
+        gate.run(&["--hub", "landing"]),
+        2,
+        &["no integration/landing"],
     );
-    gate.stub(
-        "cargo",
-        "case $* in build*) mkdir -p \"$CARGO_TARGET_DIR/debug\"; : >\"$CARGO_TARGET_DIR/debug/hgl-ai-forge\"; chmod +x \"$CARGO_TARGET_DIR/debug/hgl-ai-forge\";; *) [ -x \"$HGL_AI_FORGE_BIN\" ];; esac",
+    let run = "printf 'failures:\\n\\n    lands_a_change\\n\\ntest result: FAILED.\\n'; exit 1\n";
+    gate.change(&[
+        ("integration/landing/Cargo.toml", "[package]\n[workspace]\n"),
+        ("integration/landing/run.sh", run),
+    ]);
+    assert_output(gate.run(&["--hub"]), 0, &["v3-gate: pass: landing"]);
+    assert_eq!(gate.log(), lint);
+    assert_output(gate.run(&[]), 0, &["landing: gated by the v3-hub step"]);
+    assert_eq!(gate.log(), "");
+    assert_output(gate.run(&["landing"]), 2, &["landing needs --hub"]);
+    // The units' integration run leaves it to its own step.
+    assert_output(gate.run(&["--integration", "--hub"]), 0, &[]);
+    assert_eq!(gate.log(), integrated("units/rules"));
+    let own = ["--integration", "--hub", "landing"];
+    assert_output(gate.run(&own), 1, &["FAIL missing tool sqlite3"]);
+    gate.stub("sqlite3", "");
+    let (stdout, _) = assert_output(gate.run(&own), 1, &[]);
+    assert!(
+        stdout.contains("v3-gate: FAIL integration/landing: test lands_a_change\n"),
+        "{stdout}"
     );
-    gate.link_tool("chmod");
-    assert_output(
-        gate.run_env(&run, &env),
-        0,
-        &["v3-gate: pass: lander-receiver"],
-    );
-    assert_eq!(
-        gate.log(),
-        "units/forge: cargo build --locked --bins\nunits/lander: cargo test --locked --no-fail-fast --features real-receiver --test real_receiver\n"
-    );
+    assert_eq!(gate.log(), "");
+    // A kit change can break it.
+    gate.set_origin_main();
+    gate.change(&[("kit/src/lib.rs", "// change\n")]);
+    assert_output(gate.run(&["--hub"]), 0, &[]);
+    assert_eq!(gate.log(), [&gated("units/rules"), lint].concat());
 }
 
 #[test]
