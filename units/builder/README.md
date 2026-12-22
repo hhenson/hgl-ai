@@ -80,6 +80,21 @@ default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
+A running builder whose executor is available writes
+`doc.builder.alive.<host>` every 30 seconds. After two minutes without
+it, by the hub's time of the write, its peers take it as away and give it
+no work. An artifact claim that it has not submitted moves to a live
+builder that can serve it. A submitted one stays. With no live builder
+for it, a request ends as not run with the builder and the reason, and
+`again` places it anew. This has no `no-builder` cause, which says that
+the platform has no builder at all. A landed artifact waits instead,
+until a builder can serve it or the one away is retired. So does a
+release whose inputs only that builder has. A read or retry of work on
+a builder that is away is refused with the reason. The kit keeps the
+first destination of a request, so one passed on just before its builder
+goes down gets no answer: ask again under a new envelope id. Update all
+builders together, as one from before this rule gives no sign of life.
+
 Keep each service root outside checkouts. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
 Run `recipe activate UNIT --host HOST` on behalf of each instance to
@@ -105,15 +120,16 @@ presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
 The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result or an unpinned release missing inputs,
-retry uses the original request and current inventory. A worker
-defaults to its own installed builder, a tree pins its
-host and a custom build follows the named artifact. Each landed platform
-has one hub claim. Its revision fences reassignment, submission and
-terminal settlement. The committed claim can restore a missing build
-record on restart. Each host waits for all platforms before removing
-its own task place. Completion wakes pending cleanups. A pending join
-also retries after 30 seconds if a wake fails or tree removal is busy.
+work. For a `no-builder` result, one whose builder was away, or an
+unpinned release missing inputs, retry uses the original request and
+current inventory. A worker defaults to its own installed builder, a
+tree pins its host and a custom build follows the named artifact. Each
+landed platform has one hub claim. Its revision fences reassignment,
+submission and terminal settlement. The committed claim can restore a
+missing build record on restart. Each host waits for all platforms
+before removing its own task place. Completion wakes pending cleanups. A
+pending join also retries after 30 seconds if a wake fails or tree
+removal is busy.
 
 ## Comparison base
 
@@ -159,7 +175,8 @@ any artifacts still used by a successful build of main.
 Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
 the builder host as the service user with the same host file as `serve`.
 These four controls use the builder's hub identity to update its private
-control record at the revision read.
+control record at the revision read. For a builder that is down, run
+`drain`, `retire` or `resume` with `--host HOST` on one of its peers.
 A run returns the build id. There is no foreground build or wait command.
 
 ## Test programs

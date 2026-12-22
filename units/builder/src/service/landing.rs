@@ -120,8 +120,15 @@ impl Worker {
                 );
                 Some(field(&old.value, "host")?.to_owned())
             } else {
-                self.select(h.as_ref(), asked_body(&asked), None, None)
+                match self
+                    .recheck_claim(h.as_ref(), asked_body(&asked), None)
                     .await?
+                {
+                    routing::Placement::InvalidSteps(..) => None,
+                    // It waits for this builder, or for another one that can serve it.
+                    routing::Placement::Away(builder, _) => Some(builder.label),
+                    placement => placement.host(),
+                }
             };
             let candidate = json!({"host":selected.as_ref().unwrap_or(&self.lane.cfg.host),
                 "unsupported":selected.is_none(), "asked":asked, "landing":issue});
@@ -229,7 +236,12 @@ impl Worker {
                 let placement = self
                     .recheck_claim(h.as_ref(), body, (!unplaced).then_some(owner))
                     .await?;
-                if matches!(placement, routing::Placement::AwaitingPackages(_)) {
+                // No one asks for a landed artifact again, so it waits for a builder
+                // that is away. `builder retire` ends that.
+                if matches!(
+                    placement,
+                    routing::Placement::AwaitingPackages(_) | routing::Placement::Away(..)
+                ) {
                     self.retry_claim(name);
                     return Ok(());
                 }

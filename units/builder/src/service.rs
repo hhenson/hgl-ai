@@ -22,6 +22,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod admin;
+mod alive;
 pub use admin::Admin;
 mod inventory;
 mod landing;
@@ -49,6 +50,7 @@ const MISSING_INPUT: &str = "release input unavailable";
 fn place_retry(r: &Value) -> bool {
     let b = asked_body(&r["asked"]);
     r["not_run_cause"] == "no-builder"
+        || (r["status"] == "not-run" && r["away"].is_string())
         || (r["status"] == "not-run"
             && r["unit"] == "release"
             && r["reason"] == MISSING_INPUT
@@ -861,6 +863,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "published",
         "artifact_source",
+        "away",
         "package_present",
         "landing",
         "fingerprint",
@@ -1215,9 +1218,15 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
+                if !place_retry(&doc.value) {
+                    self.owner_here(h.as_ref(), m).await?;
+                }
                 self.again(h, m, &doc.value, "again").await
             }
-            "req.builder.log" | "req.builder.artifact" => self.read(h.as_ref(), m).await,
+            "req.builder.log" | "req.builder.artifact" => {
+                self.owner_here(h.as_ref(), m).await?;
+                self.read(h.as_ref(), m).await
+            }
             _ => bail!("unknown request"),
         }
     }

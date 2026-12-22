@@ -19,6 +19,8 @@ pub(super) enum Placement {
     MissingInputs(String),
     AwaitingPackages(String),
     InvalidSteps(String, String),
+    // Only builders without a sign of life can serve it: the first one, and why.
+    Away(Box<BuilderRecord>, String),
     Unsupported,
 }
 
@@ -29,8 +31,14 @@ impl Placement {
             | Self::MissingInputs(host)
             | Self::AwaitingPackages(host)
             | Self::InvalidSteps(host, _) => Some(host),
-            Self::Unsupported => None,
+            Self::Away(..) | Self::Unsupported => None,
         }
+    }
+
+    fn away(rows: &[BuilderRecord]) -> Self {
+        rows.first().map_or(Self::Unsupported, |r| {
+            Self::Away(Box::new(r.clone()), alive::reason(rows))
+        })
     }
 }
 
@@ -67,9 +75,15 @@ impl Worker {
             if !matches!(state, "active" | "draining") {
                 continue;
             }
+            let (seen, alive) = if *host == lane.cfg.host {
+                (None, true)
+            } else {
+                alive::seen(h, host).await?
+            };
             builders.push(serde_json::from_value(json!({
                 "label":host, "platform":peer.platform, "arch":peer.arch, "sdks":peer.sdks,
-                "executor":"local", "state":state, "reachable":true, "measurement_jobs":true,
+                "executor":"local", "state":state, "reachable":alive, "measurement_jobs":true,
+                "updated_at":seen.map(utc_stamp).unwrap_or_default(),
                 "busy":0, "slots":peer.slots.max(1)
             }))?);
         }
@@ -164,8 +178,13 @@ impl Worker {
             Target::Request(Some(host)) => row.label == host,
             _ => true,
         };
-        let Some(destination) = rows.iter().position(addressed) else {
-            return Ok(Placement::Unsupported);
+        let live = |row: &BuilderRecord| row.reachable;
+        let Some(destination) = rows.iter().position(|r| live(r) && addressed(r)) else {
+            return Ok(if rows.iter().any(live) {
+                Placement::Unsupported
+            } else {
+                Placement::away(&rows)
+            });
         };
         let inventory::PlacementData {
             mut recipe,
@@ -227,6 +246,10 @@ impl Worker {
             }
             rows.retain(|r| sdk::can_serve(recipe, &plan, r));
         }
+        let (mut rows, gone): (Vec<_>, Vec<_>) = rows.into_iter().partition(live);
+        if rows.is_empty() {
+            return Ok(Placement::away(&gone));
+        }
         // Prefer a conflict-free plan only among eligible hosts. If none
         // is clean, checkout reports the reserved name. A delivery address
         // must not change that choice during admission or retry.
@@ -260,6 +283,14 @@ impl Worker {
         // and slot history. In particular, named validation is local.
         if rows.len() > 1 || b["unit"] == "release" {
             let saved = records(h).await?;
+            // A release is packed where its inputs are. Do not start one that
+            // must fail while the only builder with all of them is away.
+            if b["unit"] == "release" && !gone.is_empty() {
+                let mut all: Vec<_> = rows.iter().chain(&gone).cloned().collect();
+                if self.prefer_packages(b, &mut all, &saved, &packages)? && !all.iter().any(live) {
+                    return Ok(Placement::away(&all));
+                }
+            }
             if b["unit"] == "release" || b["purpose"] == "artifact" && pin.is_none() {
                 missing = !self.prefer_packages(b, &mut rows, &saved, &packages)?;
             }
@@ -443,6 +474,10 @@ impl Worker {
                     .map(Placement::host);
             }
         }
+        // Its builder cannot answer: refuse it here, with the reason.
+        if self.owner_away(h, id).await?.is_some() {
+            return Ok(None);
+        }
         Ok(Some(saved_host(h, id, true).await?))
     }
 
@@ -487,6 +522,13 @@ impl Worker {
                 not_run(h, r, &reason, Some("invalid-request"))
             }
             (_, Placement::Unsupported) if m.env.host.is_none() => unsupported(h, r),
+            (_, Placement::Away(builder, reason)) if m.env.host.is_none() => {
+                // Not `no-builder`, which says that the platform has none at all.
+                r["platform"] = json!(builder.platform);
+                r["arch"] = json!(builder.arch);
+                r["away"] = builder.label.into();
+                not_run(h, r, &reason, None)
+            }
             _ => bail!("builder no longer eligible"),
         }
         Ok(())
@@ -510,10 +552,11 @@ impl Worker {
                     None,
                 )
                 .await?;
-            ensure!(
-                matches!(selected, Placement::Run(_)),
-                "builder no longer eligible"
-            );
+            match selected {
+                Placement::Run(_) => {}
+                Placement::Away(_, reason) => bail!(reason),
+                _ => bail!("builder no longer eligible"),
+            }
         }
         Ok(())
     }

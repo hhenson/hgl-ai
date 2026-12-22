@@ -149,6 +149,7 @@ impl Worker {
         } else {
             futures::stream::pending().boxed()
         };
+        self.beat(h.as_ref()).await?;
         self.reconcile_runs(h.clone()).await?;
         let worker = self.clone();
         Ok(tokio::spawn(async move {
@@ -187,6 +188,7 @@ impl Worker {
                 result = fence => result,
                 result = joins => result,
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
+                () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
             }
         }))
     }
