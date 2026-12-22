@@ -164,6 +164,12 @@ read, and every write is guarded by its revision.
   wait for a build or test run, a worker's, a topic's or the control seat's,
   holds it from all work. A topic's record written here is read, not the
   watch's copy; a control document being written holds every tree a pass.
+  An architect's sign-off reads the same tree as a review, under the same claim
+  of roles, so each waits, with its note unspent, while the other runs, and
+  starts at its end. It waits as a worker's note does, but for the waits of its
+  own seat and topic, which have their own rules. A topic's close holds the tree
+  while it runs, and waits for none: one that ends busy runs again. Other turns
+  of a topic claim no tree and wait for none.
   A turn is admitted with the seats' and the task's topics' records held
   through its deciding write, so an ask is seen there or written after it.
   The topics are those that the seats served here list, tracked or not, and

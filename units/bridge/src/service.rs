@@ -359,9 +359,14 @@ impl Bridge {
         }
         // Invalid rules block new decisions, never replay of a durable one.
         self.drain(current).await?;
-        for seat in self.seats.values_mut() {
+        self.judge_bound().await;
+        let names: Vec<_> = self.seats.keys().cloned().collect();
+        for name in names {
+            // Read for each seat: one before it can have taken a tree.
+            let trees = self.trees();
+            let seat = self.seats.get_mut(&name).unwrap();
             if current && !self.state.stopped {
-                seat.start_next(&bus, &self.state, &self.opts, &mut self.turns)
+                seat.start_next(&bus, &self.state, &self.opts, &mut self.turns, &trees)
                     .await?;
             }
             seat.beat(&bus, &self.state).await?;
@@ -755,7 +760,7 @@ mod tests {
             ..Default::default()
         };
         let mut turns = Turns::new();
-        seat.start_next(&successor, &state, &opts, &mut turns)
+        seat.start_next(&successor, &state, &opts, &mut turns, &Default::default())
             .await
             .unwrap();
         turns.abort_all();
@@ -1199,6 +1204,7 @@ mod tests {
             decision,
             delivery: Some(delivery),
             topic: None,
+            claims: None,
             warning: Arc::new(Mutex::new(Some("soft-limit-current".into()))),
             ending: false,
         };

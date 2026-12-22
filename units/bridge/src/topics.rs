@@ -297,8 +297,8 @@ impl SeatRt {
         state: &RunState,
         opts: &Options,
         turns: &mut Turns,
-        i: usize,
-        name: &str,
+        trees: &bound::Trees,
+        (i, name): (usize, &str),
     ) -> Result<Taken> {
         let topic = seat::parts(name)?;
         let delivery = &self.pending[i];
@@ -409,6 +409,16 @@ impl SeatRt {
         {
             return Ok(Taken::Waits);
         }
+        // A sign-off waits, unspent, until nobody else has the task's tree. A
+        // closure that ends busy runs again by itself (`closing`).
+        let claims = work::claims(&msg)
+            .then(|| seat::task_tree(&seat::task(&topic), &opts.host))
+            .flatten();
+        let mine = [self.cfg.name.as_str(), name];
+        let reads = claims.as_ref().filter(|_| !work::closes(&msg));
+        if reads.is_some_and(|tree| trees.others(tree, &mine) != bound::Tree::Free) {
+            return Ok(Taken::Waits);
+        }
         let topics = own["topics"].clone();
         let order = work::Order {
             cfg: &cfg,
@@ -437,9 +447,18 @@ impl SeatRt {
                 return Ok(Taken::Waits);
             }
         }
+        // As a worker's admission: a wait on the tree that is written after
+        // the look at the trees is seen here.
+        let admission = match reads {
+            Some(_) => trees.admission(&seat::task(&topic), &mine),
+            None => Default::default(),
+        };
+        let Some(held) = admission.hold(bus).await else {
+            return Ok(Taken::Waits);
+        };
         let asked = Some((parent.name.as_str(), &parent.value));
         let begun = work::begin(bus, &doc, &mut job, Some(&msg), state.revision, asked).await?;
-        drop(parent);
+        drop((held, parent));
         self.settle_claim(bus, &doc).await?;
         match begun {
             work::Begun::Not => Ok(Taken::Waits),
@@ -454,6 +473,7 @@ impl SeatRt {
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
                 run.delivery = self.pending.remove(i);
                 run.topic = Some(doc);
+                run.claims = claims;
                 self.running = Some(run);
                 Ok(Taken::Started)
             }
@@ -531,6 +551,7 @@ impl SeatRt {
                 let job = (job.id.clone(), job);
                 let mut run = work::run(bus, opts, cfg, doc.clone(), job, control, turns);
                 run.topic = Some(doc);
+                run.claims = seat::task_tree(&task, &opts.host);
                 self.running = Some(run);
                 return Ok(true);
             }
