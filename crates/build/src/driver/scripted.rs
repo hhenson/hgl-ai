@@ -1684,6 +1684,104 @@ fn a_step_held_by_a_figure_starts_once_the_file_changes() {
     drop(running);
 }
 
+/// `[builder] step_max_parallel` over a 12 GiB pool.
+fn write_width(file: &Path, width: u32) {
+    let mut cfg = hgl_ai_config::Config::new("lab1");
+    cfg.builder.step_memory_gib = Some(12);
+    cfg.builder.step_reserve_gib = Some(0);
+    cfg.builder.step_max_parallel = Some(width);
+    cfg.save(file).unwrap();
+}
+
+/// r5 on #3152: a step queued while the width was larger headed the queue for good
+/// once an earlier step became the only one that could run next.
+#[test]
+fn a_width_lowered_to_one_does_not_leave_a_later_step_at_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write_width(&file, 8);
+    let host = super::admission::Host::new(12 << 30, 32, true);
+    host.follow(&file);
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("first", 4, Some("a")),
+            ("second", 4, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    build.recipe.steps[1].needs = vec!["step:first".into()];
+    let release = Gate::new();
+    let order = std::sync::Mutex::new(Vec::new());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        order.lock().unwrap().push(step.name.clone());
+        if step.name == "first" {
+            release.wait();
+        }
+        pass()
+    });
+    let mut lowered = false;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        if !lowered && s.admission.as_ref().is_some_and(|w| w.step == "large") {
+            write_width(&file, 1);
+            lowered = true;
+            release.open();
+        }
+    });
+    assert!(lowered);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    assert_eq!(*order.lock().unwrap(), ["first", "second", "large"]);
+}
+
+/// r5 on #3152: the steps already running can fill a lowered width. The step still
+/// queued cannot start then, so it holds back no other build.
+#[test]
+fn a_build_full_at_a_lowered_width_withdraws_its_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    write_width(&file, 8);
+    let mut host = super::admission::Host::new(12 << 30, 32, true);
+    let time = host.script_clock();
+    host.follow(&file);
+    let peer = host.build().client(|| {});
+    let build = pooled_build(
+        &host,
+        &[
+            ("a", 1, Some("a")),
+            ("b", 1, Some("b")),
+            ("large", 12, Some("c")),
+        ],
+    );
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name != "large" {
+            release.wait();
+        }
+        pass()
+    });
+    let mut held = None;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        let waits = s.admission.as_ref().is_some_and(|w| w.step == "large");
+        match held {
+            None if waits => {
+                time(120);
+                held = Some(peer.take(1 << 30, false).is_none());
+                write_width(&file, 2);
+                host.retry_waiter();
+            }
+            Some(true) if !waits => {
+                assert!(peer.take(1 << 30, false).is_some());
+                held = Some(false);
+                release.open();
+                release.open();
+            }
+            _ => {}
+        }
+    });
+    assert_eq!(held, Some(false));
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+}
+
 #[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;
