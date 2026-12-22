@@ -207,9 +207,10 @@ needs = ["tool:cargo", "tool:git"]
 name = "v3"
 # No HGL_AI_BASE_COMPARISON = "tree" here or in v3-hub: `units/checks change` finds a
 # batch's members by commit ancestry, so a pass holds for its base commit only (hgl-ai#2932).
-# HGL_AI_V3_AT_ONCE: how many targets the gate runs side by side (hgl-ai#3322). A new
-# recipe revision changes it for the next build. The gate's log names the figure in force.
-env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4" }
+# HGL_AI_V3_AT_ONCE: how many targets the gate runs side by side; HGL_AI_V3_TEST_SHARE: the
+# percent of the step's test threads for each (hgl-ai#3322). A new recipe revision changes
+# them for the next build. The gate's log names the figures in force.
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50" }
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]
 run = """
@@ -244,7 +245,7 @@ needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 
 [[step]]
 name = "v3-hub"
-env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4" }
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50" }
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
 on = ["pull-request"]
 run = """

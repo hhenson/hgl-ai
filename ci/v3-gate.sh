@@ -20,8 +20,9 @@
 # In a build (HGL_AI_BUILD_ID and HGL_AI_BUILD_DIR), a second attempt runs only the
 # targets that have not passed (hgl-ai#3322); the file checks run every time.
 # Targets run side by side, HGL_AI_V3_AT_ONCE of them (default 4; 1 is one by one). They
-# share one Cargo directory, so their builds take turns and their tests overlap. Each
-# target's output is printed whole when it ends.
+# share one Cargo directory, so their builds take turns and their tests overlap, each with
+# HGL_AI_V3_TEST_SHARE percent (default 50) of RUST_TEST_THREADS. Each target's output is
+# printed whole when it ends.
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -453,18 +454,31 @@ gate_contracts() {
   fi
 }
 
-at_once=${HGL_AI_V3_AT_ONCE:-4}
-case $at_once in
-  [1-9] | [1-9][0-9]) ;;
-  *)
-    say "HGL_AI_V3_AT_ONCE=$at_once is not a number from 1 to 99: the default is used"
-    at_once=4
-    ;;
-esac
-# The builds take turns, so each may use every job. The tests overlap: they share them.
+# The value of a setting from 1 to 100, or its default, into $figure.
+figure() {
+  figure=$2
+  case $figure in
+    [1-9] | [1-9][0-9] | 100) ;;
+    *)
+      say "$1=$figure is not a number from 1 to 100: the default, $3, is used"
+      figure=$3
+      ;;
+  esac
+}
+figure HGL_AI_V3_AT_ONCE "${HGL_AI_V3_AT_ONCE:-4}" 4
+at_once=$figure
+# The builds take turns, so each uses every job of the step. The tests overlap, and wait
+# about half of their time: each target gets this share of the step's test threads.
+figure HGL_AI_V3_TEST_SHARE "${HGL_AI_V3_TEST_SHARE:-50}" 50
+test_share=$figure
+[ "$at_once" -gt 1 ] || test_share=100
 case ${RUST_TEST_THREADS:-} in
-  '' | *[!0-9]*) ;;
-  *) RUST_TEST_THREADS=$(((RUST_TEST_THREADS + at_once - 1) / at_once)) && export RUST_TEST_THREADS ;;
+  '' | *[!0-9]*) threads= ;;
+  *)
+    RUST_TEST_THREADS=$(((RUST_TEST_THREADS * test_share + 99) / 100))
+    export RUST_TEST_THREADS
+    threads=", each with $RUST_TEST_THREADS test threads (HGL_AI_V3_TEST_SHARE=$test_share)"
+    ;;
 esac
 
 # A target's own files in the scratch directory. A unit may be named as another target.
@@ -535,7 +549,7 @@ report() {
 
 runner=
 [ -z "$recipes" ] || prepare_runner
-[ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)"
+[ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
 lanes | report
 [ -f "$scratch/reported" ] || die "the targets' results were not read"
 if [ -s "$scratch/failed" ]; then

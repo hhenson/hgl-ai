@@ -334,7 +334,7 @@ base=$(git rev-parse HEAD^)
 (HGL_AI_STRUCTURE_BASE=$base HGL_AI_V3_AT_ONCE=2 RUST_TEST_THREADS=5
 export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE RUST_TEST_THREADS
 reject '  units/other: recipe.toml')
-# The overlapped tests share the threads. One unit's failure keeps the other's result.
+# Each unit gets half of the test threads. One unit's failure keeps the other's result.
 grep -x 'threads 3' "$work/out"
 grep -x 'v3-gate: units/first: ends' "$work/out"
 if grep -x 'v3-gate: units/other: ends' "$work/out"; then exit 1; fi
@@ -343,10 +343,13 @@ sed -n '/^v3-gate: units\/other: recipe.toml$/,/^failed late$/p' "$work/out" >"$
 if grep units/first "$work/block"; then exit 1; fi
 # A bad figure gives the default, and says so.
 git restore --source="$good" "$recipe"
-for bad in 0 x 100 ''; do
+for bad in 0 x 101 ''; do
   (HGL_AI_V3_AT_ONCE=$bad && export HGL_AI_V3_AT_ONCE && gate first) >"$work/out"
-  grep -x 'v3-gate: runs 4 at once (HGL_AI_V3_AT_ONCE)' "$work/out"
+  grep -x 'v3-gate: runs 4 at once (HGL_AI_V3_AT_ONCE).*' "$work/out"
 done
+(HGL_AI_V3_TEST_SHARE=no RUST_TEST_THREADS=8 && export HGL_AI_V3_TEST_SHARE RUST_TEST_THREADS &&
+  gate first) >"$work/out"
+grep -F ', each with 4 test threads (HGL_AI_V3_TEST_SHARE=50)' "$work/out"
 # A recipe step sees nothing of the runner's own package.
 cat >"$recipe" <<TOML
 $repo_line
