@@ -41,6 +41,10 @@ pub(super) struct Routing {
     blocked: Option<(Revision, Intent)>,
     #[serde(default)]
     pub(super) land: Option<landing::Land>,
+    // The newest status of an ask that is not the step's own, for when the
+    // step adopts that ask.
+    #[serde(default)]
+    pub(super) heard: Option<crate::lander::Answer>,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -509,7 +513,7 @@ impl Dispatch {
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
-        let candidate = j
+        let mut candidate = j
             .row
             .review
             .current(task, &rules, &self.landing)
@@ -526,6 +530,10 @@ impl Dispatch {
             .as_ref()
             .and_then(|d| Some((d.value["at"].as_u64()?, d.value["main"].as_str()?)));
         let main = known.map(|(_, main)| main);
+        if let Some(c) = &mut candidate {
+            let wrote = j.row.routing.wrote(c, visit);
+            c.writers.extend(wrote);
+        }
         if let Some(c) = candidate.as_ref() {
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
@@ -627,7 +635,18 @@ impl Dispatch {
                     if sendback.is_some() && !facts.conflict {
                         return Ok(None);
                     }
-                    plan_item(&j.row, c, doc, &facts, &pool, main, tuning)
+                    let open = facts.open_finding.then(|| facts.last_finding()).flatten();
+                    match (
+                        plan_item(&j.row, c, doc, &facts, &pool, main, tuning)?,
+                        open,
+                    ) {
+                        // Its reviewer was not asked, so nothing goes back.
+                        (None, Some(at)) if sendback.is_none() => Err(format!(
+                            "the finding at EVT {at} has no later clean receipt"
+                        )
+                        .into()),
+                        (want, _) => Ok(want),
+                    }
                 }) {
                     Ok(want) => want,
                     Err(e) => Some(Intent::escalate(c, &rules, e, tuning.escalation_bytes)),
@@ -785,7 +804,10 @@ impl Dispatch {
             rev = j.save(hub, Some(rev)).await?;
         }
         if let Some(ask) = &ask {
-            self.land(hub, &mut j, rev, trigger, ask).await?;
+            // A request that the lander refuses at once has no later event.
+            if self.land(hub, &mut j, rev, trigger, ask).await? {
+                return Box::pin(self.route(hub, task, trigger)).await;
+            }
         }
         Ok(())
     }

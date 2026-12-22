@@ -104,12 +104,14 @@ pub(crate) struct Refusals {
 }
 
 impl Refusals {
+    /// Keep the first place at which this request is known.
+    pub fn asked(&mut self, request: &str, at: u64) {
+        let first = self.asked.entry(request.into()).or_insert(at);
+        *first = (*first).min(at);
+    }
+
     pub fn record(&mut self, id: &str, refusal: Refusal, now: Option<&Visit>) {
-        let first = self
-            .asked
-            .entry(refusal.request.clone())
-            .or_insert(refusal.seq);
-        *first = (*first).min(refusal.seq);
+        self.asked(&refusal.request, refusal.seq);
         if let Some(now) = now {
             self.faults
                 .retain(|_, r| r.head == now.head || r.seq > now.after);
@@ -121,9 +123,8 @@ impl Refusals {
 
     /// Take over what came before the PR's task was proved.
     pub fn absorb(&mut self, staged: Self, issue: u64) {
-        for (request, at) in staged.asked {
-            let first = self.asked.entry(request).or_insert(at);
-            *first = (*first).min(at);
+        for (request, at) in &staged.asked {
+            self.asked(request, *at);
         }
         let own = |r: &Refusal| r.issue.is_none_or(|n| n == issue);
         let staged = staged.faults.into_iter().filter(|(_, r)| own(r));
@@ -132,7 +133,10 @@ impl Refusals {
 
     /// The faults at this visit that no newer `main` overtook, oldest first.
     pub fn faults(&self, now: &Visit, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
-        let asked = |r: &Refusal| self.asked.get(&r.request).is_none_or(|&at| at > now.after);
+        // A head's first visit has no earlier one that could have asked.
+        let asked = |r: &Refusal| {
+            now.id == 0 || self.asked.get(&r.request).is_none_or(|&at| at > now.after)
+        };
         let mut found: Vec<_> = self
             .faults
             .values()

@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod landing;
 mod routing;
-pub(crate) use landing::RECHECK;
 
 const KEY: &str = "doc.coordinator.pool";
 const RULES: &str = "doc.rules.rules";
@@ -983,15 +982,10 @@ impl Dispatch {
                 }
             }
             Fact::Lander(a) => {
-                if let Some(land) = &mut row.routing.land {
-                    land.answered(&a);
+                if let Some(request) = &a.request {
+                    row.refusals.asked(request, a.seq);
                 }
-                false
-            }
-            Fact::Recheck(_) => {
-                if let Some(land) = &mut row.routing.land {
-                    land.rechecked(&m.env.id);
-                }
+                row.routing.answered(a);
                 false
             }
             Fact::Closed(task) => {
