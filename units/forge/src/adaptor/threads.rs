@@ -170,16 +170,11 @@ fn confirms_edit(row: &Value, edit: &Value) -> bool {
         .all(|field| edit.get(field).is_none_or(|v| v == &row[field]))
 }
 
-async fn read(
-    repo: &ForgejoForge,
-    pr: u64,
-    configured: &str,
-    edit: Option<&Value>,
-) -> Result<Counts> {
+/// Each review with its ID and its inline comments, checked against its count.
+async fn conversations(repo: &ForgejoForge, pr: u64) -> Result<Vec<(u64, Value, Vec<Value>)>> {
     let api = repo.repo_api(&repo.repo)?;
     let path = format!("{api}/pulls/{pr}/reviews");
-    let mut result = Counts::default();
-    let mut first = BTreeMap::new();
+    let mut found = Vec::new();
     let mut budget = MAX_LIST;
     for review in repo.list(WHAT, &path).await? {
         let review_id = review["id"]
@@ -187,8 +182,8 @@ async fn read(
             .filter(|n| *n > 0)
             .ok_or_else(incomplete)?;
         let count = review["comments_count"].as_u64().ok_or_else(incomplete)?;
-        result.reviews.insert(review_id, review);
         if count == 0 {
+            found.push((review_id, review, Vec::new()));
             continue;
         }
         let url = repo.url(&format!("{path}/{review_id}/comments"));
@@ -203,6 +198,35 @@ async fn read(
         if rows.len() as u64 != count {
             return Err(incomplete());
         }
+        found.push((review_id, review, rows));
+    }
+    Ok(found)
+}
+
+/// The current inline comment `id` of the PR. `None`: no review has it.
+pub(super) async fn inline_comment(repo: &ForgejoForge, pr: u64, id: u64) -> Result<Option<Value>> {
+    let found = conversations(repo, pr).await?;
+    let mut rows = found
+        .into_iter()
+        .flat_map(|(_, _, rows)| rows)
+        .filter(|row| row["id"] == id);
+    let row = rows.next();
+    if rows.next().is_some() {
+        return Err(incomplete());
+    }
+    Ok(row)
+}
+
+async fn read(
+    repo: &ForgejoForge,
+    pr: u64,
+    configured: &str,
+    edit: Option<&Value>,
+) -> Result<Counts> {
+    let mut result = Counts::default();
+    let mut first = BTreeMap::new();
+    for (review_id, review, rows) in conversations(repo, pr).await? {
+        result.reviews.insert(review_id, review);
         for row in rows {
             let id = row["id"]
                 .as_u64()

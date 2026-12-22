@@ -499,6 +499,11 @@ reports an unknown blocking count (`null`).
 Disabling the bot exempts only proven bots. Other conversations block at
 every head.
 
+Forgejo delivers an inline comment's edit as a comment on the PR and
+answers HTTP 204 for it at the issue comment endpoint. The adaptor then
+takes the current row from the PR's reviews. A comment that no review has
+gets HTTP 502 for retry.
+
 Every `evt.forge.review` states `blocking` for its exact head. Incomplete
 reads, including unconfirmed comment edits and disagreements between
 the review and its listing, yield `null`. The adaptor checks all rows from the

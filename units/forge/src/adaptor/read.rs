@@ -519,16 +519,26 @@ impl Delivery {
         let pull = match self {
             Self::Issue | Self::IssueLabel => false,
             Self::PullRequest | Self::PullLabel | Self::Sync => true,
-            Self::Comment { .. } if payload["action"] != "deleted" => {
+            Self::Comment { pull } if payload["action"] != "deleted" => {
                 let id = super::normalize::id(&payload["comment"]["id"])?;
                 let row = repo
-                    .get(
+                    .get_unless_empty(
                         "issue comment",
                         &format!("{api}/issues/comments/{id}"),
                         MAX_JSON,
                     )
                     .await
                     .map_err(|_| fail)?;
+                let row = match row {
+                    Some(row) => row,
+                    // Forgejo sends an inline review comment as a comment on
+                    // the PR, but this endpoint has a body for plain ones only.
+                    None if pull => super::threads::inline_comment(repo, number, id)
+                        .await
+                        .map_err(|_| fail)?
+                        .ok_or(fail)?,
+                    None => return Err(fail),
+                };
                 if row["id"] != id {
                     return Err(fail);
                 }
