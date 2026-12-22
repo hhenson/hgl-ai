@@ -10,7 +10,7 @@ use hgl_ai_tester::{
     service::{Tester, Worker},
     store,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, path::Path};
 #[path = "support/examples.rs"]
 mod examples;
@@ -26,6 +26,57 @@ fn builds_by_id() -> Fixtures {
     Fixtures::new().key_of("doc.builder.build.v2", |v| {
         v["id"].as_str().unwrap_or("bad").into()
     })
+}
+/// The builder's records, with one for each event that answers a role. The
+/// builder writes a build's record first, and the event only restates it.
+fn asked_builds(c: &mut Contracts) -> Fixtures {
+    let build = "doc.builder.build.v2";
+    let mut all = builds_by_id();
+    let (records, _) = c.examples(build).unwrap();
+    let ready = records
+        .iter()
+        .find(|e| e.file.ends_with("ready-worker.json"));
+    let asked = ready.unwrap().value["asked"].clone();
+    for e in &records {
+        all = all.doc(build, e.value["id"].as_str().unwrap(), e.value.clone());
+    }
+    for id in ["evt.builder.built.v1", "evt.builder.built.v2"] {
+        for e in c.examples(id).unwrap().0 {
+            let (env, body) = (&e.value["env"], &e.value["body"]);
+            // No tests follow without `test`, and no seat asked without `ask`.
+            if env["about"]["ask"].is_null() || body["test"].is_null() {
+                continue;
+            }
+            let mut doc = body.clone();
+            doc["asked"] = asked.clone();
+            let request = &mut doc["asked"]["request"];
+            request["env"]["id"] = env["about"]["ask"].clone();
+            for k in ["repo", "issue", "head"] {
+                match &env["about"][k] {
+                    Value::Null => drop(request["env"]["about"].as_object_mut().unwrap().remove(k)),
+                    v => request["env"]["about"][k] = v.clone(),
+                }
+            }
+            if body["notify_parts"].is_null() {
+                let stamp = request["env"].as_object_mut().unwrap();
+                stamp.remove("seat_parts");
+                stamp.insert("seat".into(), body["notify"].clone());
+            } else {
+                request["env"]["seat_parts"] = body["notify_parts"].clone();
+            }
+            for k in [
+                "id", "repo", "head", "purpose", "unit", "platform", "arch", "test",
+            ] {
+                request["body"][k] = body[k].clone();
+            }
+            request["body"]["issue"] = env["about"]["issue"].clone();
+            if !body["for"].is_null() {
+                request["body"]["for"] = body["for"].clone();
+            }
+            all = all.doc(build, body["id"].as_str().unwrap(), doc);
+        }
+    }
+    all
 }
 async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
     let lane = lane(root, &c.roots()[0]);
@@ -70,9 +121,7 @@ async fn service() {
     contract::service_with(
         &e.roots(),
         &e.manifest(),
-        |p| {
-            p.fixtures = builds_by_id();
-        },
+        |p| p.fixtures = asked_builds(&mut p.contracts),
         |hub| async move {
             let contracts = Contracts::open(&roots).unwrap();
             let worker = seed(hub.as_ref(), root, &contracts).await;
