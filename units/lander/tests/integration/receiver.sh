@@ -4,7 +4,8 @@
 # the source branch, its visit and the forge's facts. Installed as pre-receive.
 # Files beside it: `id`, its identity; `facts`, the digest of the forge's facts;
 # `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
-# ends the next landing with no reason; `attempts` keeps what each landing stated.
+# ends the next landing with no reason; while `no-fence` is there, no mark is taken
+# without a landing; `attempts` keeps what each landing stated.
 here=$(dirname "$0")
 zero=0000000000000000000000000000000000000000
 id=$(cat "$here/id")
@@ -59,6 +60,7 @@ previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
 [ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
 if [ -z "$main" ]; then
   [ -z "$(field pr)" ] || refuse "a landing without main"
+  [ ! -e "$here/no-fence" ] || refuse "no mark is taken"
   exit 0
 fi
 printf '%s\n' "$text" >>"$here/attempts"

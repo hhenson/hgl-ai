@@ -89,6 +89,8 @@ struct Lane {
 
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
+/// Line 1 while no attempt can start. The health check has the reason.
+const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start";
 
 #[derive(Default)]
 struct Judged {
@@ -592,8 +594,10 @@ impl Lander {
                         lane.mark = Some(mark);
                         slot.fenced = true;
                     }
+                    // No attempt without a fence: see `consider`.
                     Err(e) => {
-                        trouble.get_or_insert(format!("{e:#}"));
+                        lane.mark = None;
+                        trouble.get_or_insert(format!("no new mark on the forge: {e:#}"));
                     }
                 }
             }
@@ -742,6 +746,15 @@ impl Lander {
                 true => self.ask_gate(lane, s, ask, judged.open).await,
                 false => Ok(Next::Waits),
             };
+        }
+        // The round has the trouble, and looks again after its wait.
+        if end.is_none() && lane.mark.is_none() {
+            let body = judged.unproven(ask, place, UNFENCED)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return Ok(Next::Waits);
         }
         // It is not ready before the forge has answered for this attempt.
         let said = match &end {

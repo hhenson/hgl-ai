@@ -33,6 +33,9 @@ One loop for each repository of the landing settings, beside the kit's service:
    and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
    The mark commit states the attempt (`landing-attempt.v1`), and the receiver
    refuses both refs if any of it has changed.
+   An attempt needs an unused mark on the forge. Without one a ready ask waits
+   `retry_seconds` between looks, line 1 is `missing`, and the health check
+   `landing` names the error.
 6. **Restart.** Settle the saved attempt from Git before anything else. A push
    is never repeated and its outcome is stated under one event ID. Only `main`
    says whether an attempt landed, never the exit status or a refusal line.

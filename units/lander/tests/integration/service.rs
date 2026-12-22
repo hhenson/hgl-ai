@@ -949,6 +949,58 @@ async fn a_forge_without_a_receiver_gets_no_gate_no_mark_and_no_push() -> Result
     Ok(())
 }
 
+/// The gate has passed and the forge refuses each new mark (#3406).
+#[tokio::test]
+async fn a_ready_ask_without_a_fence_waits_and_the_trouble_stays() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let no_fence = fleet.rig.primary.path().join("hooks/no-fence");
+    std::fs::write(&no_fence, "")?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let unfenced = |hub: &MemoryHub| {
+        let said = stated(hub, STATUS);
+        let line = |m: &&Message| row(m, 1).1.contains("no unused mark");
+        said.iter().filter(line).count()
+    };
+    let act = async {
+        // News of the gate ends the waits before the ask is ready.
+        while unfenced(&hub) == 0 {
+            idle.notified().await;
+        }
+        for _ in 0..3 {
+            let said = health(&fleet).await?;
+            assert!(said.contains("demo: no new mark on the forge: "), "{said}");
+            fleet.clock.advance(seconds(RETRY));
+            idle.notified().await;
+        }
+        let last = stated(&hub, STATUS).pop().unwrap();
+        assert_eq!(last.body["outcome"], "not_ready", "{}", last.body);
+        assert_eq!(row(&last, 5).0, "holds", "{}", last.body);
+        assert_eq!(unfenced(&hub), 1);
+        assert_eq!(fleet.on(MARK).await?, fleet.rig.mark);
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        // It lands by itself once the forge takes a mark.
+        std::fs::remove_file(&no_fence)?;
+        loop {
+            fleet.clock.advance(seconds(RETRY));
+            tokio::select! {
+                biased;
+                () = hub.until(landed) => return Ok::<_, anyhow::Error>(()),
+                () = idle.notified() => {}
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        () = hub.until(|hub| stated(hub, STATUS).len() > 20) => panic!("a busy loop"),
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_ask_that_names_no_task_or_an_unserved_repository_is_refused() -> Result<()> {
     let (fleet, _) = Fleet::on_memory(Work::Pass).await?;
