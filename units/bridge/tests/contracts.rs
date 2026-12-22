@@ -1,3 +1,7 @@
+// The tests that start a program are the integration tier (hgl-ai#3362). Their helpers
+// stay here with the unit tier's.
+#![cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
+
 use hgl_ai_bridge::{Bridge, Options};
 use hgl_ai_kit::{
     self as kit, Clock, Draft, Message, Place, Running,
@@ -334,6 +338,7 @@ impl H {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn declared_reads_cover_a_control_inbox_opened_on_reload() {
     let mut h = H::new(json!([])).await;
@@ -350,6 +355,7 @@ async fn declared_reads_cover_a_control_inbox_opened_on_reload() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn beats_and_turns_use_the_resolved_binding_and_reject_empty_effort() {
     let mut h = H::new(json!([])).await;
@@ -386,6 +392,7 @@ async fn beats_and_turns_use_the_resolved_binding_and_reject_empty_effort() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_parts_addressed_note_needs_no_legacy_to() {
     let mut h = H::new(json!([])).await;
@@ -413,6 +420,7 @@ async fn a_parts_addressed_note_needs_no_legacy_to() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_note_has_one_turn_and_one_end_under_the_reserved_id() {
     let mut h = H::new(json!([])).await;
@@ -459,6 +467,7 @@ async fn a_note_has_one_turn_and_one_end_under_the_reserved_id() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_note_does_not_delay_eligible_work_on_clear() {
     let mut h = H::new(json!([hold()])).await;
@@ -486,6 +495,7 @@ async fn a_moved_note_does_not_delay_eligible_work_on_clear() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_seat_keeps_its_notes_until_the_clear() {
     let mut h = H::new(json!([hold()])).await;
@@ -609,6 +619,7 @@ async fn a_decided_drain_replays_under_invalid_rules_and_the_first_beat_is_stopp
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_stopped_answer_survives_a_clear_and_a_bridge_restart_for_that_boot() {
     let mut h = H::new(json!([restart()])).await;
@@ -663,6 +674,7 @@ async fn a_lost_note_comparison_takes_the_seat_write_back() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_cut_between_writes_keeps_the_note_and_the_hold() {
     let mut h = H::new(json!([])).await;
@@ -684,6 +696,7 @@ async fn a_start_cut_between_writes_keeps_the_note_and_the_hold() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn restart_fails_an_admitted_turn_once_without_another_command() {
     let mut h = H::new(json!([])).await;
@@ -708,6 +721,7 @@ async fn restart_fails_an_admitted_turn_once_without_another_command() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn final_event_ids_are_stable_across_a_rerun() {
     for after in [false, true] {
@@ -742,6 +756,7 @@ async fn final_event_ids_are_stable_across_a_rerun() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     let mut h = H::new(json!([])).await;
@@ -779,6 +794,7 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
     let mut h = H::new(json!([])).await;
@@ -804,6 +820,7 @@ async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_first() {
     use futures::StreamExt;
@@ -927,6 +944,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn end_wait_is_scoped_to_the_ask_and_task() {
     let mut h = H::new(json!([])).await;
@@ -973,6 +991,7 @@ async fn end_wait_is_scoped_to_the_ask_and_task() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_task_hold_is_visible_behind_a_moved_note() {
     let rule = json!({"id":8,"by":"operator","reason":"pause","at":"20261219T120000Z",
@@ -1008,6 +1027,7 @@ async fn a_task_hold_is_visible_behind_a_moved_note() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
     let mut h = H::new(json!([])).await;
@@ -1046,6 +1066,7 @@ async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_lost_takeover_retries_without_stopping_other_seats() {
     let mut h = H::new(json!([])).await;
@@ -1074,6 +1095,7 @@ async fn a_lost_takeover_retries_without_stopping_other_seats() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     let mut h = H::new(json!([])).await;
@@ -1102,6 +1124,7 @@ async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text() {
     let mut h = H::new(json!([])).await;
@@ -1141,6 +1164,7 @@ async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text(
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_running_turn_finishes_before_the_drain_answer() {
     use futures::StreamExt;
@@ -1254,6 +1278,7 @@ async fn a_lost_seat_lease_stops_the_seat() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_retired_seat_recovers_admission_and_unpublished_ends_without_new_work() {
     for (decided, conflict) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1420,6 +1445,7 @@ async fn a_mixed_go_on_and_wait_never_cancels_an_ask() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     use futures::StreamExt;
@@ -1491,6 +1517,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_reuses_the_ask_id_before_send_and_after_a_lost_reply() {
     for sent in [false, true] {
@@ -1498,6 +1525,7 @@ async fn a_restart_reuses_the_ask_id_before_send_and_after_a_lost_reply() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_sender() {
     for sent in [false, true] {
@@ -1505,6 +1533,7 @@ async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_s
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     use futures::StreamExt;
@@ -1632,6 +1661,7 @@ fn event_turn(h: &mut H, message: Value) {
     h.opts.roles = player.program().into();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_reports_the_uncertain_event_and_recovers_without_restart() {
     let mut h = H::new(json!([])).await;
@@ -1663,6 +1693,7 @@ async fn a_turn_reports_the_uncertain_event_and_recovers_without_restart() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
     let mut h = H::new(json!([])).await;
@@ -1713,6 +1744,7 @@ async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn role_asks_recover_on_either_side_of_publication() {
     for kind in ["question", "debug", "tests"] {
@@ -1723,6 +1755,7 @@ async fn role_asks_recover_on_either_side_of_publication() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
     let mut h = H::new(json!([])).await;
@@ -2428,16 +2461,19 @@ async fn retire_with_a_pending_withdrawal(restart: bool) {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn restart_recovers_a_retired_seats_withdrawal_before_release() {
     retire_with_a_pending_withdrawal(true).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn live_retirement_recovers_a_withdrawal_before_release() {
     retire_with_a_pending_withdrawal(false).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_finishes_only_the_intended_withdrawal() {
     for sent in [false, true] {

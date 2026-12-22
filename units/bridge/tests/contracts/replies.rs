@@ -168,7 +168,7 @@ fn held() -> Value {
 }
 
 /// What a unit does to a record that it wrote.
-async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mut Value)) {
+pub(super) async fn amend(h: &H, unit: &str, name: &str, change: impl FnOnce(&mut Value)) {
     let hub = h.p.connect(&h.p.identity(unit));
     let doc = hub.doc_get(name).await.unwrap().unwrap();
     let mut next = doc.value;
@@ -241,6 +241,7 @@ fn stated(h: &H, note: &str) -> Value {
     json!(about.and_then(|about| about.ask))
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn only_the_proven_reply_of_a_wait_ends_it_once() {
     let mut h = H::new(json!([])).await;
@@ -311,6 +312,7 @@ async fn only_the_proven_reply_of_a_wait_ends_it_once() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_delayed_note_of_a_replaced_build_leaves_the_wait_for_its_successor() {
     let mut h = H::new(json!([])).await;
@@ -347,6 +349,7 @@ async fn a_delayed_note_of_a_replaced_build_leaves_the_wait_for_its_successor() 
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_build_that_awaits_its_tests_keeps_the_wait_over_a_restart() {
     let mut h = H::new(json!([])).await;
@@ -375,6 +378,7 @@ async fn a_build_that_awaits_its_tests_keeps_the_wait_over_a_restart() {
 
 /// The bad examples of doc.tester.run.v2 that v1 takes: each names a target
 /// too many, so it proves nothing.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_tester_record_with_a_target_too_many_proves_nothing() {
     let mut h = H::new(json!([])).await;
@@ -428,6 +432,7 @@ async fn a_tester_record_with_a_target_too_many_proves_nothing() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_run_of_another_plan_or_scope_leaves_the_wait() {
     let mut h = H::new(json!([])).await;
@@ -487,6 +492,7 @@ async fn a_run_of_another_plan_or_scope_leaves_the_wait() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_direct_test_of_another_seats_build_ends_its_wait() {
     let mut h = H::new(json!([])).await;
@@ -514,9 +520,28 @@ async fn a_direct_test_of_another_seats_build_ends_its_wait() {
     h.check();
 }
 
+/// The builder's record of `build`, as of a gate build: the lander asked for
+/// it, so no seat is its target.
+pub(super) async fn made_a_gate_build(h: &H, build: &str) {
+    amend(h, "builder", &build_doc(build), |record| {
+        record["purpose"] = json!("gate");
+        record.as_object_mut().unwrap().remove("notify");
+        record.as_object_mut().unwrap().remove("notify_parts");
+        record["asked"]["request"]["env"] = json!({"id":"gate-1","kind":"req.builder.run",
+            "v":2,"time":"20261217T000000Z","sender":"lander","about":task()});
+        let body = &mut record["asked"]["request"]["body"];
+        body["purpose"] = json!("gate");
+        body["base"] = json!(HEAD);
+        body["platform"] = json!("linux");
+        body["arch"] = json!("x86_64");
+    })
+    .await;
+}
+
 /// A run that a request asked for is of its build's purpose where the request
 /// names none: a seat's own test of a gate build is a gate run with a target,
 /// by name or by parts, and it ends the seat's wait, passed or failed (#3346).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
     let parts = json!({"kind":"topic","name":"desk","repo":"demo","issue":12});
@@ -538,20 +563,7 @@ async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
         }
         let mut note = direct_wrote(&h.p, &to, &row).await;
         row.as_object_mut().unwrap().remove("request");
-        // The lander asked for the build, so no seat is its target.
-        amend(&h, "builder", &build_doc(build), |record| {
-            record["purpose"] = json!("gate");
-            record.as_object_mut().unwrap().remove("notify");
-            record.as_object_mut().unwrap().remove("notify_parts");
-            record["asked"]["request"]["env"] = json!({"id":"gate-1","kind":"req.builder.run",
-                "v":2,"time":"20261217T000000Z","sender":"lander","about":task()});
-            let body = &mut record["asked"]["request"]["body"];
-            body["purpose"] = json!("gate");
-            body["base"] = json!(HEAD);
-            body["platform"] = json!("linux");
-            body["arch"] = json!("x86_64");
-        })
-        .await;
+        made_a_gate_build(&h, build).await;
         note["purpose"] = json!("gate");
         note["status"] = json!(status);
         if status == "fail" {
@@ -592,6 +604,7 @@ async fn a_seats_own_test_of_a_gate_build_ends_its_wait() {
 
 /// A custom build that does not compile ends its wait, also where the build
 /// under test was replaced meanwhile: no test ran it, and no other reply comes.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_custom_compile_failure_ends_its_wait_after_its_artifact_was_replaced() {
     let mut h = H::new(json!([])).await;
@@ -621,6 +634,7 @@ async fn a_custom_compile_failure_ends_its_wait_after_its_artifact_was_replaced(
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_fresh_build_of_a_reused_result_ends_the_wait_of_the_alias() {
     let mut h = H::new(json!([])).await;
@@ -657,6 +671,7 @@ async fn a_fresh_build_of_a_reused_result_ends_the_wait_of_the_alias() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn two_finished_retries_of_a_stopped_build_leave_neither_current() {
     let mut h = H::new(json!([])).await;
@@ -812,6 +827,7 @@ async fn both_waits_of_one_task(typed_first: bool) {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_older_wait_and_a_topics_wait_of_one_task_hold_neither_reply() {
     both_waits_of_one_task(false).await;
@@ -903,6 +919,7 @@ async fn a_reply_admitted_from_a_bare_sender_ends_its_wait_after_the_cutover() {
 }
 
 /// Per host, a reply is from the host of the work that it states.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_per_host_reply_is_taken_from_the_host_of_its_work() {
     for case in ["build", "release", "direct"] {
@@ -1022,6 +1039,7 @@ async fn admitted_with_a_stop(stop: Option<(&str, &str, usize)>) -> [usize; 2] {
     updates
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_reply_ends_its_wait_once_wherever_the_bridge_stops() {
     let [seat, topic] = admitted_with_a_stop(None).await;
