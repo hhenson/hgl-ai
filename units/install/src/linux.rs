@@ -16,7 +16,8 @@ use crate::{
 pub struct Host<'a> {
     profile: &'a Profile,
     pub server: PathBuf,
-    runtime: String,
+    /// Applications that run or are enabled, as last seen.
+    busy: std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 
 fn output(tool: &str, args: &[&str]) -> Result<String> {
@@ -117,7 +118,7 @@ impl<'a> Host<'a> {
         let host = Self {
             profile: p,
             server,
-            runtime,
+            busy: Default::default(),
         };
         let version = host
             .control(&["show", "-p", "Version", "--value"])
@@ -126,29 +127,38 @@ impl<'a> Host<'a> {
         Ok(host)
     }
 }
+/// The user manager of this login.
+pub fn control(home: &Path, args: &[&str]) -> Result<String> {
+    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
+    let out = Command::new("systemctl")
+        .args(["--user", "--no-ask-password", "--no-pager"])
+        .args(args)
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={runtime}/bus"),
+        )
+        .stdin(Stdio::null())
+        .output()?;
+    let text = String::from_utf8(out.stdout)?;
+    ensure!(
+        out.status.success()
+            || (args[0] == "show"
+                && out.status.code() == Some(4)
+                && text.lines().any(|s| s == "LoadState=not-found")),
+        "user manager {} failed",
+        args[0]
+    );
+    Ok(text.trim().to_owned())
+}
+
 impl crate::plan::Manager for Host<'_> {
     fn control(&self, args: &[&str]) -> Result<String> {
-        let out = Command::new("systemctl")
-            .args(["--user", "--no-ask-password", "--no-pager"])
-            .args(args)
-            .env("HOME", &self.profile.home)
-            .env("XDG_RUNTIME_DIR", &self.runtime)
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path={}/bus", self.runtime),
-            )
-            .stdin(Stdio::null())
-            .output()?;
-        let text = String::from_utf8(out.stdout)?;
-        ensure!(
-            out.status.success()
-                || (args[0] == "show"
-                    && out.status.code() == Some(4)
-                    && text.lines().any(|s| s == "LoadState=not-found")),
-            "user manager {} failed",
-            args[0]
-        );
-        Ok(text.trim().to_owned())
+        control(&self.profile.home, args)
+    }
+    fn busy(&self) -> Vec<String> {
+        self.busy.borrow().iter().cloned().collect()
     }
 
     fn server(&self) -> &Path {
@@ -173,6 +183,7 @@ impl crate::plan::Manager for Host<'_> {
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         paths.managed.check_store(&paths.root)?;
         let mut pid = None;
+        self.busy.borrow_mut().clear();
         for role in crate::plan::services() {
             let path = paths.unit(role);
             let state = self.control(&[
@@ -182,9 +193,11 @@ impl crate::plan::Manager for Host<'_> {
                 "-p",
                 "LoadState,FragmentPath,DropInPaths,ActiveState,MainPID,UnitFileState,Id",
             ])?;
-            let running = manager(&state, &path, role == HUB, installed)?;
+            let (running, busy) = manager(&state, &path, role == HUB, installed)?;
             if role == HUB {
                 pid = running;
+            } else if busy {
+                self.busy.borrow_mut().insert(role.to_owned());
             }
         }
         let conf = paths.root.join("nats.conf");
@@ -264,7 +277,7 @@ pub(crate) fn manager(
     expected: &Path,
     hub: bool,
     installed: bool,
-) -> Result<Option<u32>> {
+) -> Result<(Option<u32>, bool)> {
     let fields = text
         .lines()
         .filter_map(|l| l.split_once('='))
@@ -287,7 +300,7 @@ pub(crate) fn manager(
                 && get("ActiveState")? == "inactive",
             "missing or unknown service"
         );
-        return Ok(None);
+        return Ok((None, false));
     }
     let pid = get("MainPID")?.parse::<u32>()?;
     ensure!(
@@ -296,15 +309,15 @@ pub(crate) fn manager(
             && expected.is_file(),
         "foreign service definition"
     );
+    let state = get("ActiveState")?;
     if !hub {
-        ensure!(
-            get("UnitFileState")? == "disabled",
-            "application already enabled"
-        );
+        // An unchanged hub leaves these alone. Any change needs them stopped.
+        let busy = get("UnitFileState")? != "disabled" || !matches!(state, "inactive" | "failed");
+        return Ok((None, busy));
     }
-    match (get("ActiveState")?, pid) {
-        ("inactive" | "failed", 0) => Ok(None),
-        ("active", 1..) if hub => Ok(Some(pid)),
+    match (state, pid) {
+        ("inactive" | "failed", 0) => Ok((None, false)),
+        ("active", 1..) => Ok((Some(pid), false)),
         _ => anyhow::bail!("unexpected service state"),
     }
 }
@@ -368,7 +381,7 @@ mod tests {
         let path = Path::new("hgl-v3-nats.service");
         let state = "Id=hgl-v3-nats.service\nDropInPaths=\nLoadState=not-found\nActiveState=inactive\nMainPID=0";
         assert!(manager("", path, true, false).is_err());
-        assert_eq!(manager(state, path, true, false).unwrap(), None);
+        assert_eq!(manager(state, path, true, false).unwrap(), (None, false));
         assert!(manager(state, path, true, true).is_err());
         assert!(manager(&state.replace("not-found", "masked"), path, true, false).is_err());
         assert!(

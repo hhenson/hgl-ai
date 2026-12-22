@@ -21,6 +21,7 @@ fn installed_contracts() {
                 | "cmd.seat.describe.v1"
                 | "cmd.seat.usage.v1"
                 | "cmd.seat.login.v1"
+                | "file.lander.landing.v1"
                 | "health.v1"
         );
         for example in good {
