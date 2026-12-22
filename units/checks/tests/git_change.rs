@@ -412,6 +412,88 @@ fn a_stacked_member_that_merged_main_is_judged_by_its_own_change() {
     );
 }
 
+/// A member stacked on a pull request that has landed since, and that merged main before that
+/// landing, left the base at two commits. Neither holds the other, so either alone would
+/// charge the member with a change of the base (hgl-ai#3228, #3300).
+#[test]
+fn a_member_stacked_on_a_landed_change_is_judged_by_its_own_change() {
+    // The landed change and main's own, both ways: git may print either merge base first.
+    for (landed, moved) in [
+        ("contracts/README.md", "kit/src/lib.rs"),
+        ("kit/src/lib.rs", "contracts/README.md"),
+    ] {
+        let repo = repo();
+        repo.pull_request(11, "main", &[(landed, "b\n")]);
+        repo.pull_request(12, "pr-11", &[("units/tree/src/lib.rs", "b\n")]);
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write(moved, "main\n");
+        repo.commit();
+        repo.git(&["checkout", "-q", "pr-12"]);
+        repo.git(&["merge", "-q", "-m", "Merge main", "main"]);
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "Land #11", "pr-11"]);
+        repo.git(&["checkout", "-q", "-B", "change", "main"]);
+        repo.merge_member(12);
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            0,
+            &["change: pass"],
+        );
+        // One more line in the landed file is the member's own.
+        repo.git(&["checkout", "-q", "pr-12"]);
+        repo.write(landed, "b\nc\n");
+        repo.commit();
+        repo.git(&["checkout", "-q", "-B", "change", "main"]);
+        repo.merge_member(12);
+        let area = landed.split('/').next().unwrap();
+        assert_output(
+            repo.check("change", &["--base", "main"]),
+            3,
+            &[
+                "one-area",
+                "batch member #12",
+                &format!("alone touches {area} units/tree"),
+            ],
+        );
+    }
+}
+
+/// The two commits at which a member left the base may conflict, where the landing and the
+/// member resolved them alike. The member merges cleanly, and the resolution is its own.
+#[test]
+fn a_member_whose_merge_bases_conflict_is_judged_with_its_resolution() {
+    let resolved = |file: &str, own: &str| {
+        let repo = repo();
+        repo.pull_request(11, "main", &[(file, "b\n")]);
+        repo.pull_request(12, "pr-11", &[(own, "b\n")]);
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write(file, "main\n");
+        repo.commit();
+        let main = repo.rev("main");
+        for (branch, other) in [("pr-12", main.as_str()), ("main", "pr-11")] {
+            repo.git(&["checkout", "-q", branch]);
+            repo.git(&["merge", "-q", "-s", "ours", "--no-commit", other]);
+            repo.write(file, "both\n");
+            repo.commit();
+        }
+        repo.git(&["checkout", "-q", "-B", "change", "main"]);
+        repo.merge_member(12);
+        repo
+    };
+    let repo = resolved("units/tree/src/lib.rs", "units/tree/src/more.rs");
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+    let repo = resolved("kit/src/lib.rs", "units/tree/src/lib.rs");
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        3,
+        &["member #12", "alone touches kit units/tree"],
+    );
+}
+
 /// Main moved one of a member's two files to another unit: git merges both edits, and the
 /// member then changes two units.
 #[test]
