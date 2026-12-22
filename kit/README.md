@@ -32,6 +32,14 @@ the operator by the common `hub.toml`'s.
 or reply. A retained retry keeps that record's time and place. Use `place.seq`
 for stream order. The sender's clock remains in `env.time`.
 
+`Hub::event_next(filters, &after, &through)` reads the events up to a fixed place with
+no consumer and no acknowledgement. Take `through` once from `Hub::events_tail()`, begin
+after `Place::new(EVENTS, 0)` or a place kept earlier, and go on after each step's
+`place()` until `EventStep::End`. Every place is accounted for: an `Event`, one `Unread`,
+one `Passed` by the filters, or a `Gap` that names the places whose events the stream no
+longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
+step is one call to the hub.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
@@ -199,6 +207,10 @@ contents of a named file or carrying other fields such as `control`.
   and actual input. Use synthetic input in these tests.
 
 ## Sources
+
+The bounded event read (#2649) puts v2's `event_next` and `events_tail_seq`
+(`crates/bus/src/feed.rs` at `f1bda8ff`) behind `Hub`. New: the upper place, the gaps and
+the filters applied by the kit, so that a passed event is told from a lost one.
 
 The lease helpers (#2480) adapt `crates/bus/src/{leases,fence}.rs` and
 `crates/bus/tests/live/lease.rs` at `96f595fd`. The kit uses a document

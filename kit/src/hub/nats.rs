@@ -50,10 +50,11 @@ use sha2::Digest;
 use crate::clock::{Clock, Time, whole_second_up};
 use crate::hub::cred::Credential;
 use crate::hub::{
-    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, HOST_PREFIX, Hub, HubError,
-    Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions, Seat,
-    SendReceipt, check_durable, check_inbox_filters, check_kv_key, check_message_stream,
-    check_name, is_host, is_sender, is_token, reply_kind, unit_of,
+    Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
+    HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
+    Seat, SendReceipt, check_durable, check_event_filters, check_inbox_filters, check_kv_key,
+    check_message_stream, check_name, event_step, first_after, gap_before, is_host, is_sender,
+    is_token, reply_kind, unit_of,
 };
 
 /// Where a unit's account finds the hub's JetStream API (v2's `HUB_API_PREFIX`).
@@ -1424,6 +1425,57 @@ impl Hub for NatsHub {
         // The caller's place names the record. Its time is the stored one.
         let place = stored_place(stream, seq, raw.time)?;
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
+    }
+
+    async fn events_tail(&self) -> Result<Place> {
+        let subject = format!("{API_PREFIX}.STREAM.INFO.{EVENTS}");
+        let conn = &self.conn;
+        let stream = conn.guarded(&subject, async {
+            let stream = conn.js.get_stream(EVENTS).await;
+            stream.map_err(|e| conn.failed(&format!("reading stream {EVENTS}"), e))
+        });
+        let last = stream.await?.cached_info().state.last_sequence;
+        Ok(Place::new(EVENTS, last))
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<EventStep> {
+        check_event_filters(filters)?;
+        let Some(first) = first_after(after, through)? else {
+            return Ok(EventStep::End);
+        };
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{EVENTS}");
+        let conn = &self.conn;
+        let stream = conn.stream(EVENTS).await?;
+        // Every subject of the stream, so that a place with no event is told from one
+        // whose event the filters pass by.
+        let found = conn.guarded(&subject, async {
+            match stream
+                .get_first_raw_message_by_subject("evt.>", first)
+                .await
+            {
+                Ok(raw) => Ok(Some(raw)),
+                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(conn.failed(&format!("reading {EVENTS}/{first}"), e)),
+            }
+        });
+        let found = found.await?;
+        if let Some(gap) = gap_before(first, found.as_ref().map(|raw| raw.sequence), through) {
+            return Ok(gap);
+        }
+        let raw = found.expect("no gap: an event at the first place");
+        let place = stored_place(EVENTS, raw.sequence, raw.time)?;
+        let subject = raw.subject.as_str();
+        if !filters.iter().any(|f| crate::hub::matches(f, subject)) {
+            return Ok(EventStep::Passed(place));
+        }
+        Ok(event_step(subject, &raw.payload, place))
     }
 
     /// Settled only at or below the consumer's acknowledgement floor: JetStream says no

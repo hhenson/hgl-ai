@@ -1604,6 +1604,19 @@ impl Hub for Fence {
         self.hub.read_at(place).await
     }
 
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<crate::EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+
     async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
         self.hub.settled(identity, durable, place).await
     }

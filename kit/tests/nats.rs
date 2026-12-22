@@ -68,6 +68,7 @@ impl Nats {
             "rights",
             "stranger",
             "unread",
+            "bounds",
         ]
         .iter()
         .map(|u| unit(u, ""))
@@ -106,6 +107,7 @@ impl Nats {
             "rights",
             "stranger",
             "unread",
+            "bounds",
             "noter",
             "answerer",
             "intake",
@@ -147,6 +149,11 @@ impl Fixture for Nats {
         Place::new(&ack.stream, ack.sequence)
     }
 
+    async fn remove(&self, place: &Place) {
+        let stream = self.hub.admin().get_stream(&place.stream).await.unwrap();
+        assert!(stream.delete_message(place.seq).await.unwrap());
+    }
+
     async fn check_request_time(&self, message: &Message) {
         // Work-queue retention removes the record on ack. Read it directly
         // before returning it for replay through the service.
@@ -170,6 +177,37 @@ impl Fixture for Nats {
 #[tokio::test]
 async fn the_hub_suite() {
     hub_suite::run(&Nats::start().await).await;
+}
+
+/// A bounded read leaves no consumer behind and moves none, with the rights that the
+/// layout already gives every unit.
+#[tokio::test]
+async fn a_bounded_read_makes_no_consumer() {
+    let f = Nats::start().await;
+    let hub = f.connect("order").await;
+    let sent = hub
+        .publish(Draft::new("evt.order.x", json!({})))
+        .await
+        .unwrap();
+    drop(hub.consume("c", &["evt.order.>".into()]).await.unwrap());
+    let state = async || {
+        let mut stream = f.hub.admin().get_stream("EVT").await.unwrap();
+        let count = stream.info().await.unwrap().state.consumer_count;
+        let c = stream.consumer_info("order~c").await.unwrap();
+        (count, c.delivered, c.ack_floor, c.num_pending)
+    };
+    let before = state().await;
+    // An identity with no rows of its own.
+    let other = f.connect("stranger").await;
+    let through = other.events_tail().await.unwrap();
+    assert_eq!(through, sent.place);
+    let start = Place::new("EVT", 0);
+    let step = other
+        .event_next(&["evt.order.>".into()], &start, &through)
+        .await
+        .unwrap();
+    assert_eq!(step.place(), Some(&through));
+    assert_eq!(state().await, before);
 }
 
 // The old bridge interpolated the raw control name in both subjects.
