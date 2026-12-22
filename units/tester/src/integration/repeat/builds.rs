@@ -313,9 +313,10 @@ async fn only_a_good_host_file_changes_the_figures_that_the_service_shows() {
         (Some(good(3601)), 90, false),
         // Cut short, it would otherwise give the default.
         (Some("[tester]\nhost='test-a'\n".into()), 90, false),
+        (Some(good(90) + "progress_wait_seconds=601\n"), 90, false),
         (Some(good(200) + "token='secret\n"), 90, false),
         (None, 90, false),
-        (Some(good(300)), 300, true),
+        (Some(good(300) + "progress_wait_seconds=600\n"), 300, true),
     ] {
         match &text {
             Some(text) => std::fs::write(&path, text).unwrap(),
