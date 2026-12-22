@@ -1543,6 +1543,62 @@ async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_handoff_that_named_a_build_names_the_ask_before_the_reply_runs() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answer(1, wrote(H1));
+    w.roles.answers(quiet());
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.until(DOC, |d| d.get("turn").is_none() && d["handoff"].is_object())
+        .await;
+    running.stop().await.unwrap();
+    // As an older bridge left it: the list names the build.
+    let build = "20261217-000000-aaaaaa";
+    let row = json!({"kind":"build","id":"ask-a","ref":build,"head":H1,"purpose":"iterate",
+        "task":{"repo":"demo","issue":12},"expected":"build"});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let mut record = bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+    record.value["role"]["asked"] = json!([build]);
+    let revision = bridge
+        .doc_update(HANDOFF, record.value, record.revision)
+        .await
+        .unwrap();
+    let mut seat = bridge.doc_get(DOC).await.unwrap().unwrap();
+    seat.value["asks"] = json!([row]);
+    seat.value["handoff"]["revision"] = json!(revision.0);
+    bridge
+        .doc_update(DOC, seat.value, seat.revision)
+        .await
+        .unwrap();
+    let body = builder_wrote(&w.h.p, &json!(worker("impl")), "ask-a", &row, "pass").await;
+    let running = w.start().await;
+    let note = Draft::new("note.build", body)
+        .id("built")
+        .about(kit::About {
+            ask: Some("ask-a".into()),
+            ..demo()
+        });
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let place = builder
+        .send_note_to(&worker("impl"), note)
+        .await
+        .unwrap()
+        .place;
+    w.h.ack(&place).await;
+    let runs = w.roles.runs();
+    let run = runs.last().unwrap();
+    assert_eq!(run["notes"][0]["note"]["env"]["id"], "built");
+    assert_eq!(run["notes"][0]["matched"]["id"], "ask-a");
+    assert_eq!(run["handoff"]["record"]["role"]["asked"], json!(["ask-a"]));
+    assert_eq!(run["handoff"]["record"]["role"]["head"], H1);
+    assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     let mut w = W::new().await;
     let talked = |session: &str| {
