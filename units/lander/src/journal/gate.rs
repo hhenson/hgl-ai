@@ -419,17 +419,16 @@ impl Gate<'_> {
         let mut review = None;
         if let Some(facts) = &facts {
             let rules = policy.as_ref().map_err(String::as_str);
-            let mut writer_family = false;
             // Unread labels are not `unknown`, which a rule can accept: without
             // the document the review is not judged and a finding ends nothing.
-            if names.is_some() {
-                let judged = judged(rules, facts);
-                writer_family = judged.counts_writer_family(rules);
+            let judged = names.map(|_| judged(rules, facts));
+            let open = facts.unanswered_finding(rules, judged.as_ref());
+            if let Some(judged) = judged {
                 review = st.take(2, facts.require_review(rules, judged));
             }
             // Whatever the policy asks after findings, an open one stops the
             // landing, also where an earlier clean fills every stage (#3388).
-            if let Some(at) = facts.unanswered_finding(writer_family) {
+            if let Some(at) = open {
                 let why = format!("review findings at EVT {at}");
                 let e = match names {
                     Some(_) => ends(Status::Fails, "findings", "BLOCKED", why),
