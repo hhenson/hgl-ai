@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use hgl_ai_cap::admission::Nested;
+use hgl_ai_cap::admission::{Nested, Settings};
 use hgl_ai_cap::{CapCommand, CapSpec, Method, STATUS_KILL, STATUS_TERM};
 
 const HELPER: &str = "HGL_AI_CAP_TEST_HELPER";
@@ -766,7 +766,7 @@ fn a_cap_left_running_keeps_the_share_of_the_outer_one() {
     let space = format!("hgl-ai-cap-left-{}", std::process::id());
     // All there is for caps, so not beside the outer cap's 1G.
     let said = wait_for_caps_left(&space, 1, 70 << 30, helper_cmd);
-    assert!(said[0].contains("(1G pid "), "{said:?}");
+    assert!(said[0].contains(": 1G pid "), "{said:?}");
 }
 
 /// hgl-ai#3051: where no slice can be made, caps left running by an admitted one have
@@ -782,8 +782,11 @@ fn caps_left_running_without_a_slice_have_their_own_shares() {
         cmd.env("PATH", "/nonexistent");
         cmd
     });
-    assert!(said[0].contains("room for 10G"), "{said:?}");
-    assert!(said[0].contains("(30G pid "), "{said:?}");
+    assert!(
+        said[0].contains("2 running cap(s) have 60G of 70G"),
+        "{said:?}"
+    );
+    assert!(said[0].contains(": 30G pid "), "{said:?}");
 }
 
 /// Run an admitted cap that leaves `count` caps running, then ask for `bytes`, which do not
@@ -864,10 +867,19 @@ fn a_turn_slice_gets_its_cpu_limit() {
     assert!(!out.contains(&file), "{out}");
 }
 
-/// 70 GiB for caps: two of 40 do not fit together.
+/// 70 GiB for all caps: two of 40 do not fit together.
 #[cfg(target_os = "linux")]
 fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
-    hgl_ai_cap::admission::Host::scripted(space, 90 << 30, 20 << 30)
+    let settings = Settings {
+        total: 70 << 30,
+        reserve: 0,
+        start_percent: 25,
+        block_for: Duration::from_secs(300),
+        recheck: Duration::from_secs(2),
+        report_every: Duration::from_secs(60),
+        slice_wait: Duration::from_secs(1),
+    };
+    hgl_ai_cap::admission::Host::scripted(space, settings)
 }
 
 /// hgl-ai#3051: a cap in another process holds its share of the host until that process

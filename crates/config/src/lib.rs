@@ -11,6 +11,7 @@ pub mod account_paths;
 pub use account_paths::AccountPaths;
 pub mod artifact;
 pub mod builder;
+pub mod cap;
 pub mod console;
 pub mod fleet;
 pub mod forge;
@@ -171,6 +172,8 @@ pub struct Config {
     pub paths: Paths,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "cap::Cap::is_default")]
+    pub cap: cap::Cap,
     #[serde(default, skip_serializing_if = "Power::is_default")]
     pub power: Power,
     #[serde(default, deserialize_with = "deserialize_github")]
@@ -521,24 +524,6 @@ pub struct Limits {
     /// the idle reclaim pass selects it.
     #[serde(default = "default_target_budget_gb")]
     pub target_budget_gb: u64,
-    /// GiB of the host's memory `hgl-ai cap` leaves to the builder and the services before
-    /// it starts a command (Linux, hgl-ai#3051); a quarter of it when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap_reserve_gib: Option<u32>,
-    /// Time between two checks of a waiting `hgl-ai cap`; `2s` when absent. Waiting caps
-    /// read these settings again at each check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap_recheck: Option<String>,
-    /// How often a waiting `hgl-ai cap` says what it waits for; `1m` when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap_report_every: Option<String>,
-    /// How long later caps that fit may pass a waiting one; `5m` when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap_patience: Option<String>,
-    /// How long the last processes of an ended cap may take to exit before its slice is
-    /// left to them; `1s` when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cap_slice_wait: Option<String>,
     /// Cores' time one agent turn's command tree may use, builds included (Linux,
     /// hgl-ai#3051); no limit when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -579,11 +564,6 @@ impl Default for Limits {
             disk_alert_every: default_disk_alert_every(),
             reclaim: Reclaim::default(),
             target_budget_gb: default_target_budget_gb(),
-            cap_reserve_gib: None,
-            cap_recheck: None,
-            cap_report_every: None,
-            cap_patience: None,
-            cap_slice_wait: None,
             turn_cpus: None,
         }
     }
@@ -1383,6 +1363,7 @@ impl Config {
             egress: Default::default(),
             paths: Paths::default(),
             limits: Limits::default(),
+            cap: cap::Cap::default(),
             power: Power::default(),
             github: Github::default(),
             forge: None,
@@ -1871,24 +1852,7 @@ impl Config {
                 "limits.turn_cpus must be at least 1; leave it out for no limit".into(),
             ));
         }
-        for (key, value, zero) in [
-            ("cap_recheck", &self.limits.cap_recheck, false),
-            ("cap_report_every", &self.limits.cap_report_every, false),
-            ("cap_patience", &self.limits.cap_patience, true),
-            ("cap_slice_wait", &self.limits.cap_slice_wait, true),
-        ] {
-            let Some(text) = value else { continue };
-            if !parse_duration(text).is_some_and(|d| zero || !d.is_zero()) {
-                let kind = if zero {
-                    "duration"
-                } else {
-                    "positive duration"
-                };
-                return Err(ConfigError::Invalid(format!(
-                    "limits.{key} {text:?}: expected a {kind}"
-                )));
-            }
-        }
+        self.cap.validate().map_err(ConfigError::Invalid)?;
         // The reclaim pass runs dry first (hgl-ai#538): `on` is a later change.
         if self.limits.reclaim == Reclaim::On {
             return Err(ConfigError::Invalid(
@@ -2988,39 +2952,6 @@ model = "gpt-6.2-sol"
     }
 
     /// hgl-ai#3051: absent, the reserve is the cap's to choose from the host's memory.
-    #[test]
-    fn the_cap_reserve_is_optional() {
-        let c = Config::new("h");
-        assert_eq!(c.limits.cap_reserve_gib, None);
-        let text = toml::to_string(&c).unwrap();
-        assert!(!text.contains("cap_reserve_gib"));
-        let set = text.replace("[limits]\n", "[limits]\ncap_reserve_gib = 48\n");
-        let set: Config = toml::from_str(&set).unwrap();
-        assert_eq!(set.limits.cap_reserve_gib, Some(48));
-    }
-
-    #[test]
-    fn the_waits_of_caps_are_optional_durations() {
-        let text = toml::to_string(&Config::new("h")).unwrap();
-        assert!(!text.contains("\ncap_"));
-        let set = |key: &str, value: &str| {
-            let line = format!("[limits]\n{key} = \"{value}\"\n");
-            toml::from_str::<Config>(&text.replace("[limits]\n", &line)).unwrap()
-        };
-        let keys = [
-            "cap_recheck",
-            "cap_report_every",
-            "cap_patience",
-            "cap_slice_wait",
-        ];
-        for (key, zero) in keys.into_iter().zip([false, false, true, true]) {
-            set(key, "7s").validate().unwrap();
-            assert_eq!(set(key, "0s").validate().is_ok(), zero, "{key}");
-            let e = set(key, "soon").validate().unwrap_err().to_string();
-            assert!(e.contains(&format!("limits.{key} \"soon\"")), "{e}");
-        }
-    }
-
     /// hgl-ai#3051: absent, a turn has no CPU limit; a limit of nothing is refused.
     #[test]
     fn the_turn_cpu_limit_is_optional_and_not_zero() {

@@ -482,7 +482,7 @@ fn release_cap_slice(name: &str, wait: Duration) {
         systemctl(&["stop", name]);
     } else {
         eprintln!(
-            "{PREFIX}: processes of the command may still run after {} (limits.cap_slice_wait); its slice and limit stay with them",
+            "{PREFIX}: processes of the command may still run after {} (cap.slice_wait); its slice and limit stay with them",
             format_duration(wait)
         );
     }

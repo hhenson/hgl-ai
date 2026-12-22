@@ -1,16 +1,14 @@
 //! Host-wide admission of `hgl-ai cap` (hgl-ai#3051, docs/roles.md ROLE-17).
 //!
 //! A cap limits one command; nothing limited their sum. Before its command starts, a cap
-//! takes a [`Share`] of the host's memory: its whole size must fit in `MemAvailable`, less
-//! the host's reserve and less what the running caps may still grow to. Else it waits.
+//! takes a [`Share`] of the host: the sizes of all running caps and its own must stay
+//! within [`Settings::total`], and `MemAvailable` must be at least [`Settings::reserve`]
+//! and [`Settings::start_percent`] of its size. Else it waits, the oldest first. What other
+//! caps hold is never read: it can change between any two readings.
 //!
 //! A share is an abstract Unix socket whose name says who holds how much. Every user of
 //! the host sees it in `/proc/net/unix`, it needs no directory or permission, and the
 //! kernel drops it with its process. Checks are made one at a time, under a socket too.
-//!
-//! A running cap is charged its whole size, although what it holds has left `MemAvailable`
-//! too. No reading of what it holds can be used: it may free memory and take it again
-//! between that reading and the host's.
 //!
 //! A cap inside an admitted one takes no share and never waits, which could be for the
 //! outer one: the outer cap's slice holds them all to its size ([`crate::run_admitted`]).
@@ -30,31 +28,42 @@ use std::time::Duration;
 
 use crate::{Admitted, SLICED, cap_level, format_duration, format_size};
 
-/// The host's settings for caps (`[limits]` of its configuration).
+/// The host's settings for caps: `[cap]` of its configuration, by the same names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// Bytes kept from the caps (`cap_reserve_gib`); a quarter of the host's when absent.
-    pub reserve: Option<u64>,
-    /// Time between two checks of a waiting cap (`cap_recheck`).
+    /// Bytes all running caps may ask for together (`total_gib`).
+    pub total: u64,
+    /// Bytes that stay available when a cap starts (`reserve_gib`), beside
+    pub reserve: u64,
+    /// this part of its size.
+    pub start_percent: u32,
+    /// How long a waiting cap keeps later ones from starting; zero: not at all.
+    pub block_for: Duration,
+    /// Time between two checks of a waiting cap.
     pub recheck: Duration,
-    /// How often a waiting cap says what it waits for (`cap_report_every`).
+    /// How often a waiting cap says what it waits for.
     pub report_every: Duration,
-    /// How long later caps that fit may pass a waiting one (`cap_patience`).
-    pub patience: Duration,
     /// How long the last processes of an ended cap may take to exit before its slice is
-    /// left to them (`cap_slice_wait`).
+    /// left to them.
     pub slice_wait: Duration,
 }
 
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
-            reserve: None,
-            recheck: Duration::from_secs(2),
-            report_every: Duration::from_secs(60),
-            patience: Duration::from_secs(300),
-            slice_wait: Duration::from_secs(1),
-        }
+impl Settings {
+    /// What must be available for a cap of this size to start.
+    fn needs(&self, bytes: u64) -> u64 {
+        let start = u128::from(bytes) * u128::from(self.start_percent) / 100;
+        self.reserve
+            .saturating_add(u64::try_from(start).unwrap_or(u64::MAX))
+    }
+
+    /// How [`Settings::needs`] comes about, for a message.
+    fn needed(&self, bytes: u64) -> String {
+        format!(
+            "{} available ({} cap.reserve_gib and {}% cap.start_percent)",
+            format_size(self.needs(bytes)),
+            format_size(self.reserve),
+            self.start_percent
+        )
     }
 }
 
@@ -155,39 +164,17 @@ pub enum Nested {
 enum Wait {
     /// Another cap is being checked.
     Busy,
-    /// The host has too little left beside the running caps.
-    Memory(Seen),
+    /// The running caps, these, leave too little of [`Settings::total`].
+    Sum(Vec<Entry>),
+    /// Too little memory is available: this much.
+    Memory(u64),
     /// This waiting cap goes first.
     Behind(Entry),
 }
 
-/// What one check read.
-#[derive(Clone, Debug)]
-struct Seen {
-    available: u64,
-    running: Vec<Entry>,
-}
-
-impl Seen {
-    fn sizes(&self) -> u64 {
-        let sizes = self.running.iter().map(|e| e.bytes);
-        sizes.fold(0, u64::saturating_add)
-    }
-
-    /// The largest cap that fits beside the running ones.
-    fn room(&self, reserve: u64) -> u64 {
-        self.available
-            .saturating_sub(reserve)
-            .saturating_sub(self.sizes())
-    }
-
-    /// The largest cap that could fit once the running ones ended: they hold no more than
-    /// their sizes.
-    fn hope(&self, reserve: u64) -> u64 {
-        self.available
-            .saturating_add(self.sizes())
-            .saturating_sub(reserve)
-    }
+fn sum(running: &[Entry]) -> u64 {
+    let sizes = running.iter().map(|e| e.bytes);
+    sizes.fold(0, u64::saturating_add)
 }
 
 /// Says that a cap waits, again after each [`Settings::report_every`], and when it ends.
@@ -222,10 +209,10 @@ impl<F: FnMut(String)> Waiting<F> {
         self.said = Some(now);
         let waited = self.waited(now);
         (self.say)(format!(
-            "waiting for memory for {waited}: {why} [limits: cap_recheck {}, cap_report_every {}, cap_patience {}]",
+            "waiting for memory for {waited}: {why} [cap: recheck {}, report_every {}, block_for {}]",
             format_duration(settings.recheck),
             format_duration(settings.report_every),
-            format_duration(settings.patience),
+            format_duration(settings.block_for),
         ));
     }
 
@@ -254,7 +241,8 @@ type Read = dyn Fn() -> Option<Settings>;
 
 /// The host's memory, and the caps that share it.
 pub struct Host {
-    total: u64,
+    /// `MemTotal`, in bytes.
+    ram: u64,
     read: Box<Read>,
     /// The settings in force: the last good ones read.
     settings: Cell<Settings>,
@@ -269,14 +257,17 @@ pub struct Host {
 
 impl Host {
     /// This host. A waiting cap calls `read` again before each check, so a change needs no
-    /// restart; while it gives `None` the last settings hold, at first the defaults.
-    pub fn native(read: impl Fn() -> Option<Settings> + 'static) -> io::Result<Host> {
+    /// restart; while it gives `None` the last settings hold, at first `default`.
+    pub fn native(
+        default: Settings,
+        read: impl Fn() -> Option<Settings> + 'static,
+    ) -> io::Result<Host> {
         let (bind, names) = sockets("hgl-ai-cap");
         Ok(Host {
             bind,
             names,
-            total: meminfo("MemTotal:")?,
-            settings: Cell::new(read().unwrap_or_default()),
+            ram: meminfo("MemTotal:")?,
+            settings: Cell::new(read().unwrap_or(default)),
             read: Box::new(read),
             available: Box::new(|| meminfo("MemAvailable:")),
             now: Box::new(since_boot),
@@ -284,26 +275,19 @@ impl Host {
         })
     }
 
-    fn reserve(&self) -> u64 {
-        self.settings.get().reserve.unwrap_or(self.total / 4)
-    }
-
-    /// A host with scripted memory and caps of its own, for a process test. It checks
-    /// again without a pause.
+    /// A host with memory enough and caps of its own, for a process test. It checks again
+    /// without a pause.
     #[cfg(any(test, feature = "integration-tests"))]
     #[doc(hidden)]
-    pub fn scripted(space: &str, available: u64, reserve: u64) -> Host {
+    pub fn scripted(space: &str, settings: Settings) -> Host {
         let (bind, names) = sockets(space);
         Host {
             bind,
             names,
-            total: available,
-            settings: Cell::new(Settings {
-                reserve: Some(reserve),
-                ..Settings::default()
-            }),
+            ram: u64::MAX,
+            settings: Cell::new(settings),
             read: Box::new(|| None),
-            available: Box::new(move || Ok(available)),
+            available: Box::new(|| Ok(u64::MAX)),
             now: Box::new(since_boot),
             pause: Box::new(|_| ()),
         }
@@ -407,15 +391,20 @@ impl Host {
         let mut queued = None;
         let mut waiting = Waiting::new(start, say);
         loop {
-            let (settings, reserve) = (self.settings.get(), self.reserve());
-            let most = self.total.saturating_sub(reserve);
-            if bytes > most {
+            let settings = self.settings.get();
+            let never = if bytes > settings.total {
+                let total = format_size(settings.total);
+                Some(format!("all caps together have {total} (cap.total_gib)"))
+            } else if settings.needs(bytes) > self.ram {
+                let (needed, ram) = (settings.needed(bytes), format_size(self.ram));
+                Some(format!("it needs {needed} and the host has {ram}"))
+            } else {
+                None
+            };
+            if let Some(why) = never {
+                let size = format_size(bytes);
                 return Err(io::Error::other(format!(
-                    "a cap of {} never fits this host: it has {} and keeps {} back (limits.cap_reserve_gib), so the largest is {}",
-                    format_size(bytes),
-                    format_size(self.total),
-                    format_size(reserve),
-                    largest(most),
+                    "a cap of {size} never fits this host: {why}"
                 )));
             }
             let why = match self.check(entry)? {
@@ -450,37 +439,26 @@ impl Host {
 
     /// One check, and the share if the cap may run.
     fn check(&self, me: Entry) -> io::Result<Result<Share, Wait>> {
-        let reserve = self.reserve();
-        // No need of the gate when the memory available cannot hold the cap whatever the
-        // running ones may still take.
-        let available = (self.available)()?;
-        if me.bytes > available.saturating_sub(reserve) {
-            let mut running = self.entries()?;
-            running.retain(|e| e.running);
-            return Ok(Err(Wait::Memory(Seen { available, running })));
-        }
         let Some(_gate) = self.gate()? else {
             return Ok(Err(Wait::Busy));
         };
+        let settings = self.settings.get();
+        let now = (self.now)();
         let (running, waiting): (Vec<_>, Vec<_>) =
             self.entries()?.into_iter().partition(|e| e.running);
-        let seen = Seen {
-            available: (self.available)()?,
-            running,
-        };
-        if me.bytes > seen.room(reserve) {
-            return Ok(Err(Wait::Memory(seen)));
-        }
-        // Small caps would keep a large one out for ever. One that would not fit even
-        // once every running cap ended is held up by something else: it blocks nobody.
-        let (now, settings) = ((self.now)(), self.settings.get());
         if let Some(first) = waiting
             .iter()
-            .filter(|w| w.before(&me) && w.age(now) >= settings.patience)
-            .filter(|w| w.bytes <= seen.hope(reserve))
+            .filter(|w| w.before(&me) && w.age(now) < settings.block_for)
             .min_by_key(|w| (w.since, w.pid, w.n))
         {
             return Ok(Err(Wait::Behind(*first)));
+        }
+        if sum(&running).saturating_add(me.bytes) > settings.total {
+            return Ok(Err(Wait::Sum(running)));
+        }
+        let available = (self.available)()?;
+        if available < settings.needs(me.bytes) {
+            return Ok(Err(Wait::Memory(available)));
         }
         self.hold(Entry {
             running: true,
@@ -491,36 +469,37 @@ impl Host {
 
     /// Why, by what the check itself read.
     fn explain(&self, me: &Entry, why: &Wait, now: u64) -> String {
-        let head = format!("this cap needs {}", format_size(me.bytes));
+        let settings = self.settings.get();
+        let size = format_size(me.bytes);
         match why {
-            Wait::Busy => format!("{head}; {BUSY}"),
+            Wait::Busy => format!("this cap needs {size}; {BUSY}"),
             Wait::Behind(w) => format!(
-                "{head}; the {} cap of pid {} has waited {}, longer than limits.cap_patience, and goes first",
+                "this cap needs {size}; the {} cap of pid {} has waited {} and goes first until {} (cap.block_for)",
                 format_size(w.bytes),
                 w.pid,
-                format_duration(Duration::from_secs(w.age(now).as_secs()))
+                format_duration(Duration::from_secs(w.age(now).as_secs())),
+                format_duration(settings.block_for),
             ),
-            Wait::Memory(seen) => {
-                let mut largest = seen.running.clone();
+            Wait::Sum(running) => {
+                let mut largest = running.clone();
                 largest.sort_by_key(|e| std::cmp::Reverse(e.bytes));
                 let names: Vec<_> = largest
                     .iter()
                     .map(|e| format!("{} pid {}", format_size(e.bytes), e.pid))
                     .collect();
-                let names = if names.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({})", names.join(", "))
-                };
                 format!(
-                    "{head} and the host has room for {}: {} available, {} kept back (limits.cap_reserve_gib), {} for {} running cap(s){names}",
-                    format_size(seen.room(self.reserve())),
-                    format_size(seen.available),
-                    format_size(self.reserve()),
-                    format_size(seen.sizes()),
-                    largest.len(),
+                    "this cap needs {size} and {} running cap(s) have {} of {} (cap.total_gib): {}",
+                    running.len(),
+                    format_size(sum(running)),
+                    format_size(settings.total),
+                    names.join(", "),
                 )
             }
+            Wait::Memory(available) => format!(
+                "a cap of {size} needs {} and the host has {}",
+                settings.needed(me.bytes),
+                format_size(*available),
+            ),
         }
     }
 
@@ -596,16 +575,6 @@ fn parse_sockets(table: &[u8], prefix: &str) -> Vec<String> {
         .collect()
 }
 
-/// The largest size a cap can ask for within `bytes`, as it can be asked for:
-/// [`format_size`] rounds up.
-fn largest(bytes: u64) -> String {
-    match (bytes >> 30, bytes >> 20) {
-        (0, 0) => "none".into(),
-        (0, mib) => format!("{mib}M"),
-        (gib, _) => format!("{gib}G"),
-    }
-}
-
 fn meminfo(key: &str) -> io::Result<u64> {
     parse_meminfo(&std::fs::read_to_string("/proc/meminfo")?, key)
 }
@@ -635,6 +604,15 @@ mod tests {
     use std::rc::Rc;
 
     const G: u64 = 1 << 30;
+    const SETTINGS: Settings = Settings {
+        total: 70 * G,
+        reserve: 20 * G,
+        start_percent: 25,
+        block_for: Duration::from_secs(300),
+        recheck: Duration::from_secs(2),
+        report_every: Duration::from_secs(60),
+        slice_wait: Duration::from_secs(1),
+    };
 
     /// Hosts of one test share its memory, clock and names.
     struct Lab {
@@ -645,10 +623,10 @@ mod tests {
     }
 
     impl Lab {
-        fn new(available: u64) -> Lab {
+        fn new() -> Lab {
             Lab {
                 names: Rc::default(),
-                available: Rc::new(Cell::new(available * G)),
+                available: Rc::new(Cell::new(90 * G)),
                 settings: Rc::default(),
                 now: Rc::new(Cell::new(1_000_000)),
             }
@@ -668,11 +646,8 @@ mod tests {
                     Ok(Box::new(Taken(taken.clone(), name.into())))
                 }),
                 names: Box::new(move || Ok(listed.borrow().iter().cloned().collect())),
-                total: 100 * G,
-                settings: Cell::new(Settings {
-                    reserve: Some(20 * G),
-                    ..Settings::default()
-                }),
+                ram: 100 * G,
+                settings: Cell::new(SETTINGS),
                 read: Box::new(move || settings.get()),
                 available: Box::new(move || Ok(available.get())),
                 now: Box::new(move || now.get()),
@@ -710,24 +685,6 @@ mod tests {
         }
     }
 
-    fn running(gib: u64) -> Entry {
-        Entry {
-            running: true,
-            bytes: gib * G,
-            pid: 1,
-            n: 0,
-            since: 0,
-        }
-    }
-
-    /// The most a new cap can ask for now, in GiB.
-    fn room(host: &Host) -> u64 {
-        let mut running = host.entries().unwrap();
-        running.retain(|e| e.running);
-        let available = (host.available)().unwrap();
-        Seen { available, running }.room(host.reserve()) / G
-    }
-
     impl Nested {
         fn inside(self) -> Option<Inside> {
             match self {
@@ -743,11 +700,11 @@ mod tests {
 
     #[test]
     fn a_cap_that_does_not_fit_beside_another_waits_until_it_ends() {
-        let lab = Lab::new(90);
-        // 70 for caps: 40 and 40 do not fit together.
+        let lab = Lab::new();
+        // 70 for all caps: 40 and 40 do not fit together.
         let first = lab.never().admit(40 * G, silent).unwrap();
         let first = RefCell::new(Some(first));
-        let limits = "[limits: cap_recheck 2s, cap_report_every 1m, cap_patience 5m]";
+        let limits = "[cap: recheck 2s, report_every 1m, block_for 5m]";
         let host = lab.host(move |n| {
             if n == 40 {
                 drop(first.borrow_mut().take().expect("still running"));
@@ -762,10 +719,10 @@ mod tests {
             said,
             [
                 format!(
-                    "waiting for memory for 0s: this cap needs 40G and the host has room for 30G: 90G available, 20G kept back (limits.cap_reserve_gib), 40G for 1 running cap(s) (40G pid {me}) {limits}"
+                    "waiting for memory for 0s: this cap needs 40G and 1 running cap(s) have 40G of 70G (cap.total_gib): 40G pid {me} {limits}"
                 ),
                 format!(
-                    "waiting for memory for 1m: this cap needs 40G and the host has room for 30G: 90G available, 20G kept back (limits.cap_reserve_gib), 40G for 1 running cap(s) (40G pid {me}) {limits}"
+                    "waiting for memory for 1m: this cap needs 40G and 1 running cap(s) have 40G of 70G (cap.total_gib): 40G pid {me} {limits}"
                 ),
                 "the host has room; waited 80s, which --time does not count".into(),
             ]
@@ -774,83 +731,78 @@ mod tests {
 
     #[test]
     fn caps_that_fit_together_run_together() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let _first = lab.never().admit(40 * G, silent).unwrap();
         let _second = lab.never().admit(30 * G, silent).unwrap();
         assert_eq!(lab.never().entries().unwrap().len(), 2);
     }
 
     #[test]
-    fn a_running_cap_is_charged_in_full_whatever_it_seems_to_hold() {
-        let lab = Lab::new(90);
-        let _first = lab.never().admit(40 * G, silent).unwrap();
-        assert_eq!(room(&lab.never()), 30);
-        // It takes 30 of its 40. It may free some and take it again during a check, so
-        // nothing it seems to hold makes room for others.
-        lab.available.set(60 * G);
-        assert_eq!(room(&lab.never()), 0);
-        assert!(lab.never().admit_now(G, silent).is_err());
-        lab.available.set(70 * G);
-        assert_eq!(room(&lab.never()), 10);
-        let _second = lab.never().admit(10 * G, silent).unwrap();
+    fn a_cap_starts_with_the_reserve_and_a_quarter_of_its_size_available() {
+        let lab = Lab::new();
+        lab.available.set(30 * G - 1);
+        let available = lab.available.clone();
+        let host = lab.host(move |n| {
+            assert_eq!(n, 1);
+            available.set(30 * G);
+        });
+        let mut said = Vec::new();
+        let _first = host.admit(40 * G, |l| said.push(l)).unwrap();
+        assert!(
+            said[0].contains("a cap of 40G needs 30G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 30G"),
+            "{said:?}"
+        );
+        // What the first may still take is not held back.
+        let _second = lab.never().admit(30 * G, silent).unwrap();
     }
 
     #[test]
     fn a_waiting_cap_takes_up_changed_settings() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let settings = lab.settings.clone();
         let changed = Settings {
-            reserve: Some(5 * G),
+            total: 80 * G,
             recheck: Duration::from_secs(7),
             report_every: Duration::from_secs(14),
-            ..Settings::default()
+            ..SETTINGS
         };
-        let _first = lab.never().admit(40 * G, silent).unwrap();
+        let first = lab.never().admit(40 * G, silent).unwrap();
+        let first = RefCell::new(Some(first));
         // Unreadable, then changed, then unreadable again: the last good ones hold.
         let host = lab.host(move |n| match n {
             3 => settings.set(Some(changed)),
             4 => settings.set(None),
-            _ => assert!(n < 10),
+            8 => drop(first.borrow_mut().take()),
+            _ => assert!(n < 8),
         });
-        lab.available.set(80 * G);
-        let available = lab.available.clone();
         let mut said = Vec::new();
-        let _second = host
-            .admit(50 * G, |line| {
-                said.push(line);
-                if said.len() == 3 {
-                    available.set(95 * G);
-                }
-            })
-            .unwrap();
-        assert!(said[0].contains("20G kept back"), "{said:?}");
-        assert!(said[0].contains("cap_recheck 2s"), "{said:?}");
+        let _second = host.admit(50 * G, |line| said.push(line)).unwrap();
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert!(said[0].contains("of 70G (cap.total_gib)"), "{said:?}");
+        assert!(said[0].contains("recheck 2s"), "{said:?}");
         for (line, waited) in said[1..3].iter().zip(["20s", "34s"]) {
             assert!(line.contains(&format!("for {waited}: ")), "{said:?}");
-            assert!(line.contains("5G kept back"), "{said:?}");
-            assert!(
-                line.contains("cap_recheck 7s, cap_report_every 14s"),
-                "{said:?}"
-            );
+            assert!(line.contains("of 80G (cap.total_gib)"), "{said:?}");
+            assert!(line.contains("recheck 7s, report_every 14s"), "{said:?}");
         }
-        assert_eq!(said.len(), 4, "{said:?}");
     }
 
     #[test]
-    fn a_changed_reserve_can_refuse_a_waiting_cap() {
-        let lab = Lab::new(60);
+    fn a_changed_total_can_refuse_a_waiting_cap() {
+        let lab = Lab::new();
+        let _first = lab.never().admit(40 * G, silent).unwrap();
         lab.settings.set(Some(Settings {
-            reserve: Some(41 * G),
-            ..Settings::default()
+            total: 59 * G,
+            ..SETTINGS
         }));
         let e = lab.host(|n| assert_eq!(n, 1)).admit(60 * G, |_| ());
         let e = e.unwrap_err().to_string();
-        assert!(e.contains("keeps 41G back"), "{e}");
+        assert!(e.contains("all caps together have 59G"), "{e}");
     }
 
     #[test]
     fn caps_inside_a_running_one_are_held_to_it_and_need_no_share() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let host = lab.never();
         let outer = host.admit(60 * G, silent).unwrap();
         let Admitted { share, id, .. } = outer.admitted();
@@ -884,34 +836,33 @@ mod tests {
 
     #[test]
     fn caps_inside_one_without_a_slice_take_shares_of_their_own_or_are_refused() {
-        let lab = Lab::new(110);
+        let lab = Lab::new();
         let host = lab.never();
-        let outer = host.admit(32 * G, silent).unwrap();
-        let first = host.admit_now(32 * G, silent).unwrap();
-        let refused = host.admit_now(32 * G, silent).unwrap_err().to_string();
+        let outer = host.admit(20 * G, silent).unwrap();
+        let _first = host.admit_now(30 * G, silent).unwrap();
+        let refused = host.admit_now(30 * G, silent).unwrap_err().to_string();
         assert!(
-            refused.starts_with("this cap needs 32G and the host has room for 26G"),
+            refused.starts_with("this cap needs 30G and 2 running cap(s) have 50G of 70G"),
             "{refused}"
         );
-        // It does not pass a cap that waited long either.
-        let waiter = lab.waiter(80, Settings::default().patience);
-        let refused = host.admit_now(26 * G, silent).unwrap_err().to_string();
+        // It does not pass an older waiting cap either.
+        let waiter = lab.waiter(60, Duration::from_secs(120));
+        let refused = host.admit_now(20 * G, silent).unwrap_err().to_string();
         assert!(
-            refused.contains("the 80G cap of pid 1 has waited 5m"),
+            refused.contains("the 60G cap of pid 1 has waited 2m and goes first until 5m"),
             "{refused}"
         );
         drop(waiter);
-        let second = host.admit_now(26 * G, silent).unwrap();
-        // The two that outlive the outer cap are charged for what each may take.
+        let _second = host.admit_now(20 * G, silent).unwrap();
+        // The two that outlive the outer cap both count.
         drop(outer);
-        assert_eq!(room(&host), 32);
-        drop((first, second));
-        assert_eq!(room(&host), 90);
+        let sizes: u64 = host.entries().unwrap().iter().map(|e| e.bytes).sum();
+        assert_eq!(sizes, 50 * G);
     }
 
     #[test]
     fn a_share_lasts_until_the_last_cap_inside_ends() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let host = lab.never();
         let outer = host.admit(60 * G, silent).unwrap();
         let (share, slice) = names(&outer);
@@ -960,7 +911,7 @@ mod tests {
     fn a_cap_inside_says_that_it_waits_for_a_check() {
         let polls = |time: Duration| (time.as_millis() / crate::POLL.as_millis()) as u32;
         let run = |checked_for: Duration, now: bool| {
-            let lab = Lab::new(90);
+            let lab = Lab::new();
             let outer = lab.never().admit(60 * G, silent).unwrap();
             let (share, slice) = names(&outer);
             let gate = RefCell::new(lab.never().gate().unwrap());
@@ -1010,7 +961,7 @@ mod tests {
 
     #[test]
     fn a_cap_inside_says_so_when_the_outer_one_ended_meanwhile() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let outer = lab.never().admit(60 * G, silent).unwrap();
         let (share, slice) = names(&outer);
         let held = RefCell::new(Some((outer, lab.never().gate().unwrap())));
@@ -1030,48 +981,56 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_that_waited_long_goes_before_later_ones() {
-        // 20 for caps now. The running cap may hold up to its 20 more.
-        let lab = Lab::new(70);
-        let running = lab.never().hold(running(20)).unwrap();
+    fn a_waiting_cap_blocks_later_ones_for_the_time_set() {
+        let lab = Lab::new();
         let small = Entry {
             running: false,
-            bytes: 20 * G,
+            bytes: G,
             pid: 2,
             n: 0,
             since: lab.now.get(),
         };
-        let patience = Settings::default().patience;
-        let refused = |gib, age| {
-            let _waiter = lab.waiter(gib, age);
-            match lab.never().check(small).unwrap() {
+        let blocked = |block_for, age| {
+            let _older = lab.waiter(60, age);
+            // One that asked later blocks nobody before it.
+            let _later = (lab.never().bind)(&Entry { pid: 3, ..small }.name()).unwrap();
+            let host = lab.never();
+            host.settings.set(Settings {
+                block_for,
+                ..SETTINGS
+            });
+            match host.check(small).unwrap() {
                 Ok(_) => false,
-                Err(Wait::Behind(w)) => w.bytes == gib * G,
+                Err(Wait::Behind(w)) => w.bytes == 60 * G,
                 Err(why) => panic!("{why:?}"),
             }
         };
-        assert!(refused(60, patience));
-        assert!(!refused(60, patience - Duration::from_millis(1)));
-        assert!(refused(70, patience));
-        // Not the caps' doing: later ones need not wait for it.
-        assert!(!refused(71, patience));
-        // With the running cap gone it is certain what fits.
-        drop(running);
-        assert!(refused(50, patience));
-        assert!(!refused(51, patience));
-        lab.settings.set(None);
-        let host = lab.never();
-        host.settings.set(Settings {
-            patience: Duration::from_secs(1),
-            ..host.settings.get()
+        let (minute, ms) = (Duration::from_secs(60), Duration::from_millis(1));
+        assert!(blocked(minute, minute - ms));
+        assert!(!blocked(minute, minute));
+        assert!(!blocked(Duration::ZERO, ms));
+    }
+
+    #[test]
+    fn waiting_caps_start_oldest_first() {
+        let lab = Lab::new();
+        let running = lab.never().admit(70 * G, silent).unwrap();
+        let older = lab.waiter(60, Duration::from_secs(10));
+        let held = RefCell::new((Some(running), Some(older)));
+        // There is room for the later, smaller one from the first pause on.
+        let host = lab.host(move |n| match n {
+            1 => drop(held.borrow_mut().0.take()),
+            5 => drop(held.borrow_mut().1.take()),
+            _ => assert!(n < 5),
         });
-        let _waiter = lab.waiter(50, Duration::from_secs(1));
-        assert!(matches!(host.check(small).unwrap(), Err(Wait::Behind(_))));
+        let mut said = Vec::new();
+        let _later = host.admit(G, |line| said.push(line)).unwrap();
+        assert!(said[1].contains("waited 10s"), "{said:?}");
     }
 
     #[test]
     fn one_check_at_a_time() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let gate = RefCell::new(Some((lab.never().bind)("gate").unwrap()));
         let host = lab.host(move |n| {
             assert!(n <= 3);
@@ -1085,32 +1044,23 @@ mod tests {
 
     #[test]
     fn a_cap_no_host_state_can_hold_is_refused() {
-        let lab = Lab::new(90);
-        let e = lab.never().admit(81 * G, silent).unwrap_err();
+        let lab = Lab::new();
+        let refused = |host: Host, gib| host.admit(gib * G, silent).unwrap_err().to_string();
         assert_eq!(
-            e.to_string(),
-            "a cap of 81G never fits this host: it has 100G and keeps 20G back (limits.cap_reserve_gib), so the largest is 80G"
+            refused(lab.never(), 71),
+            "a cap of 71G never fits this host: all caps together have 70G (cap.total_gib)"
+        );
+        let mut host = lab.never();
+        host.ram = 36 * G;
+        assert_eq!(
+            refused(host, 68),
+            "a cap of 68G never fits this host: it needs 37G available (20G cap.reserve_gib and 25% cap.start_percent) and the host has 36G"
         );
     }
 
     #[test]
-    fn the_largest_cap_named_is_one_that_fits() {
-        for (bytes, named) in [
-            (80 * G, "80G"),
-            (63 * G + G / 2, "63G"),
-            (1025 * G, "1025G"),
-            (G - 1, "1023M"),
-            (1 << 20, "1M"),
-        ] {
-            assert_eq!(largest(bytes), named);
-            assert!(crate::parse_size(named).unwrap() <= bytes);
-        }
-        assert_eq!(largest((1 << 20) - 1), "none");
-    }
-
-    #[test]
     fn an_unreadable_host_admits_nothing() {
-        let lab = Lab::new(90);
+        let lab = Lab::new();
         let mut host = lab.never();
         host.available = Box::new(|| Err(io::Error::other("no figure")));
         assert_eq!(host.admit(G, silent).unwrap_err().to_string(), "no figure");

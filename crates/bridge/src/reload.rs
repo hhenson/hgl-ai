@@ -242,6 +242,8 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
         };
         let same_policy = cfg.node_policy() == self.bridge.cfg.node_policy();
         cfg.seats.clone_from(&self.bridge.cfg.seats);
+        // Read by each `hgl-ai cap`, not by the bridge.
+        cfg.cap.clone_from(&self.bridge.cfg.cap);
         if cfg != self.bridge.cfg
             || !same_policy
             || (!self.can_serve_headless && seats.iter().any(|s| s.headless))

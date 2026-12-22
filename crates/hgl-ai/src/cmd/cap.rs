@@ -15,7 +15,7 @@ use hgl_ai_cap::{
     admission::{Host, Inside, Nested, Settings, Share},
 };
 #[cfg(target_os = "linux")]
-use hgl_ai_config::{Config, Limits, parse_duration};
+use hgl_ai_config::{Config, cap::Cap, parse_duration};
 
 use super::Ctx;
 use super::note::duration;
@@ -83,25 +83,24 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     .context("running the command")
 }
 
-/// Reads the settings for caps in `[limits]`. A host without a configuration has the
-/// defaults. One that cannot be read gives none, and says so once: caps work without the
-/// rest of it.
+/// Reads `[cap]`. A host without a configuration has the defaults. One that cannot be read
+/// gives none, and says so once: caps work without the rest of it.
 #[cfg(target_os = "linux")]
 fn settings(path: Option<PathBuf>) -> impl Fn() -> Option<Settings> {
     let told = Cell::new(false);
     move || {
         let Some(path) = path.as_ref().filter(|p| p.exists()) else {
-            return Some(Settings::default());
+            return Some(in_force(&Cap::default()));
         };
         match Config::load(path) {
             Ok(c) => {
                 told.set(false);
-                Some(limits(&c.limits))
+                Some(in_force(&c.cap))
             }
             Err(e) => {
                 if !told.replace(true) {
                     eprintln!(
-                        "{PREFIX}: {}: {e}; the last good settings for caps hold, else the defaults",
+                        "{PREFIX}: {}: {e}; the last good [cap] settings hold, else the defaults",
                         path.display()
                     );
                 }
@@ -112,18 +111,16 @@ fn settings(path: Option<PathBuf>) -> impl Fn() -> Option<Settings> {
 }
 
 #[cfg(target_os = "linux")]
-fn limits(limits: &Limits) -> Settings {
-    let or = |set: &Option<String>, default| {
-        let set = set.as_deref().and_then(parse_duration);
-        set.unwrap_or(default)
-    };
-    let default = Settings::default();
+fn in_force(cap: &Cap) -> Settings {
+    let duration = |text: &str| parse_duration(text).expect("validated");
     Settings {
-        reserve: limits.cap_reserve_gib.map(|gib| u64::from(gib) << 30),
-        recheck: or(&limits.cap_recheck, default.recheck),
-        report_every: or(&limits.cap_report_every, default.report_every),
-        patience: or(&limits.cap_patience, default.patience),
-        slice_wait: or(&limits.cap_slice_wait, default.slice_wait),
+        total: u64::from(cap.total_gib) << 30,
+        reserve: u64::from(cap.reserve_gib) << 30,
+        start_percent: cap.start_percent,
+        block_for: duration(&cap.block_for),
+        recheck: duration(&cap.recheck),
+        report_every: duration(&cap.report_every),
+        slice_wait: duration(&cap.slice_wait),
     }
 }
 
@@ -145,7 +142,7 @@ fn admit(bytes: u64, read: impl Fn() -> Option<Settings> + 'static) -> std::io::
     if var(hgl_ai_build::driver::POOLED_ENV).is_some() {
         return Ok(Admission::Exempt);
     }
-    let host = Host::native(read)?;
+    let host = Host::native(in_force(&Cap::default()), read)?;
     let say = |line| eprintln!("{PREFIX}: {line}");
     let (share, slice) = (var(SHARE_ENV), var(SLICE_ENV));
     match host.join(share.as_deref(), slice.as_deref(), say)? {
@@ -164,23 +161,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let read = settings(Some(path.clone()));
-        assert_eq!(read(), Some(Settings::default()));
+        assert_eq!(read(), Some(in_force(&Cap::default())));
         let mut config = Config::new("h");
-        config.limits.cap_reserve_gib = Some(48);
-        config.limits.cap_recheck = Some("3s".into());
-        config.limits.cap_report_every = Some("4m".into());
-        config.limits.cap_patience = Some("5h".into());
-        config.limits.cap_slice_wait = Some("0s".into());
+        config.cap = Cap {
+            total_gib: 300,
+            reserve_gib: 48,
+            start_percent: 10,
+            block_for: "0".into(),
+            recheck: "3s".into(),
+            report_every: "4m".into(),
+            slice_wait: "5s".into(),
+        };
         std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
         let set = Settings {
-            reserve: Some(48 << 30),
+            total: 300 << 30,
+            reserve: 48 << 30,
+            start_percent: 10,
+            block_for: Duration::ZERO,
             recheck: Duration::from_secs(3),
             report_every: Duration::from_secs(240),
-            patience: Duration::from_secs(5 * 3600),
-            slice_wait: Duration::ZERO,
+            slice_wait: Duration::from_secs(5),
         };
         assert_eq!(read(), Some(set));
-        std::fs::write(&path, "[limits]\ncap_recheck = 1\n").unwrap();
+        std::fs::write(&path, "[cap]\nrecheck = 1\n").unwrap();
         assert_eq!(read(), None);
     }
 }
