@@ -80,7 +80,19 @@ fn split_cargo_outputs_use_the_matching_target_and_profile() {
     }
 }
 
+/// `cwd` is the whole workspace.
+#[cfg(all(test, feature = "integration"))]
 pub(crate) fn command(
+    cwd: &Path,
+    script: &str,
+    env: &BTreeMap<String, String>,
+) -> io::Result<Command> {
+    command_in(cwd, cwd, script, env)
+}
+
+/// Run `script` from `cwd`, a directory of the workspace `root`.
+pub(crate) fn command_in(
+    root: &Path,
     cwd: &Path,
     script: &str,
     env: &BTreeMap<String, String>,
@@ -94,9 +106,71 @@ pub(crate) fn command(
     let mut cmd = Command::new(executable()?);
     cmd.current_dir(cwd)
         .arg(ARG)
+        .arg(root)
         .arg(script)
         .arg(serde_json::to_string(env)?);
     Ok(cmd)
+}
+
+/// The unpacked workspace. A path can be relative and free of `..` and still
+/// lead out through a link, so the boundary holds for what a path resolves to.
+struct Boundary(PathBuf);
+
+impl Boundary {
+    fn new(root: &Path) -> io::Result<Self> {
+        Ok(Self(root.canonicalize()?))
+    }
+
+    fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
+        let real = path.canonicalize()?;
+        if real.starts_with(&self.0) {
+            Ok(real)
+        } else {
+            Err(io::Error::other("path leaves the test workspace"))
+        }
+    }
+
+    /// Refuse a link that leads out. One already there would redirect an
+    /// entry about to be unpacked, and one just unpacked would redirect a
+    /// later use. A dangling link counts by where its target would be.
+    fn check_links(&self) -> io::Result<()> {
+        let mut dirs = vec![self.0.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                } else if kind.is_symlink() {
+                    match self.resolve(&entry.path()) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.check_dangling(&dir, &std::fs::read_link(entry.path())?)?;
+                        }
+                        other => drop(other?),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_dangling(&self, dir: &Path, target: &Path) -> io::Result<()> {
+        use std::path::Component;
+        // Every link on the way is checked on its own, so the names alone
+        // decide where this one points.
+        let mut at = dir.to_owned();
+        for part in target.components() {
+            match part {
+                Component::ParentDir => drop(at.pop()),
+                Component::CurDir => {}
+                part => at.push(part),
+            }
+            if !at.starts_with(&self.0) {
+                return Err(io::Error::other("link leaves the test workspace"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn execute() -> io::Result<u8> {
@@ -110,27 +184,44 @@ fn execute() -> io::Result<u8> {
     if &start != b"run\n" {
         return Err(io::Error::other("missing test permit"));
     }
-    let mut args = std::env::args().skip(2);
+    let mut args = std::env::args_os().skip(2);
+    let root = args
+        .next()
+        .ok_or_else(|| io::Error::other("missing workspace"))?;
+    let boundary = Boundary::new(Path::new(&root))?;
+    let mut args = args.map(|a| {
+        a.into_string()
+            .map_err(|_| io::Error::other("invalid argument"))
+    });
     let script = args
         .next()
-        .ok_or_else(|| io::Error::other("missing command"))?;
+        .ok_or_else(|| io::Error::other("missing command"))??;
     let env: BTreeMap<String, String> = serde_json::from_str(
         &args
             .next()
-            .ok_or_else(|| io::Error::other("missing environment"))?,
+            .ok_or_else(|| io::Error::other("missing environment"))??,
     )?;
-    let mut cwd = std::env::current_dir()?;
+    let mut cwd = boundary.resolve(&std::env::current_dir()?)?;
     for command in super::super::local::packed_command(&script)? {
         let program = match command[0].as_str() {
             "cd" => {
-                cwd.push(&command[1]);
+                cwd = boundary.resolve(&cwd.join(&command[1]))?;
                 if !cwd.is_dir() {
                     return Err(io::Error::other("missing suite directory"));
                 }
                 continue;
             }
-            "tar" => PathBuf::from("/usr/bin/tar"),
-            path => cwd.join(path),
+            "tar" => {
+                boundary.resolve(&cwd.join(&command[2]))?;
+                boundary.check_links()?;
+                PathBuf::from("/usr/bin/tar")
+            }
+            path => {
+                // Keep the name given: a program can go by its own link.
+                let program = cwd.join(path);
+                boundary.resolve(&program)?;
+                program
+            }
         };
         let status = Command::new(program)
             .args(&command[1..])
@@ -153,6 +244,9 @@ fn execute() -> io::Result<u8> {
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
                 as u8);
         }
+        if command[0] == "tar" {
+            boundary.check_links()?;
+        }
     }
     Ok(0)
 }
@@ -164,5 +258,126 @@ pub fn run() -> ExitCode {
             ExitCode::from(code)
         }
         Err(_) => ExitCode::from(125),
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod tests {
+    use super::*;
+    use crate::{
+        cap::{CapSpec, Method},
+        exec::{Cancel, StepRun, launch::Launcher},
+    };
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    struct Pack {
+        dir: tempfile::TempDir,
+        root: PathBuf,
+        outside: PathBuf,
+    }
+
+    impl Pack {
+        /// A workspace beside a directory with a program of its own. Each
+        /// program leaves `ran` in its working directory.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let at = dir.path().canonicalize().unwrap();
+            let (root, outside) = (at.join("pack"), at.join("outside"));
+            for base in [&root.join("units/demo"), &outside] {
+                fs::create_dir_all(base.join("tests")).unwrap();
+                let program = base.join("tests/check");
+                fs::write(&program, "#!/bin/sh\ntouch ran\n").unwrap();
+                fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::create_dir(root.join("artifacts")).unwrap();
+            Self { dir, root, outside }
+        }
+
+        fn archive(&self, from: &Path, name: &str, entries: &[&str]) {
+            let status = Command::new("/usr/bin/tar")
+                .current_dir(from)
+                .arg("-cf")
+                .arg(self.root.join("artifacts").join(name))
+                .args(entries)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        fn run(&self, script: &str) -> StepRun {
+            let launcher = Launcher::recorded(self.dir.path().join("records"), Method::Rlimit);
+            let mut launch = launcher.start("step", &[&self.root]).unwrap();
+            launch.packed = true;
+            launch.run_piped(
+                &command(&self.root, script, &Default::default()).unwrap(),
+                CapSpec::new(1 << 30),
+                &self.dir.path().join("log"),
+                &Cancel::default(),
+            )
+        }
+
+        fn refused(&self, script: &str) {
+            let run = self.run(script);
+            assert!(
+                run.launched.is_none() && run.exit.is_none() && run.error.is_some(),
+                "{script}: {run:?}"
+            );
+            for dir in [&self.outside, &self.root, &self.root.join("units/demo")] {
+                assert!(!dir.join("ran").exists(), "{script}: ran in {dir:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn links_out_of_the_workspace_cannot_supply_a_directory_or_program() {
+        let p = Pack::new();
+        symlink(&p.outside, p.root.join("away")).unwrap();
+        symlink("../outside/tests/check", p.root.join("program")).unwrap();
+        for script in ["cd ./away && tests/check", "away/tests/check", "./program"] {
+            p.refused(script);
+        }
+    }
+
+    #[test]
+    fn unpacking_stays_in_the_workspace() {
+        let p = Pack::new();
+        // Each archive unpacks a link that leads out, one of them dangling.
+        for (name, target) in [
+            ("abs", p.outside.as_path()),
+            ("up", Path::new("../missing")),
+        ] {
+            symlink(target, p.root.join("link")).unwrap();
+            p.archive(&p.root, name, &["link"]);
+            fs::remove_file(p.root.join("link")).unwrap();
+            p.refused(&format!(
+                "tar -xf artifacts/{name} && units/demo/tests/check"
+            ));
+            fs::remove_file(p.root.join("link")).unwrap();
+        }
+        // A link already there must not redirect the entries below its name.
+        let source = p.dir.path().join("source");
+        fs::create_dir_all(source.join("link")).unwrap();
+        fs::write(source.join("link/planted"), []).unwrap();
+        p.archive(&source, "below", &["link/planted"]);
+        symlink(&p.outside, p.root.join("link")).unwrap();
+        p.refused("tar -xf artifacts/below && units/demo/tests/check");
+        assert!(!p.outside.join("planted").exists());
+    }
+
+    #[test]
+    fn links_within_the_workspace_still_run() {
+        let p = Pack::new();
+        symlink("demo", p.root.join("units/alias")).unwrap();
+        symlink("tests/check", p.root.join("units/demo/program")).unwrap();
+        symlink("later", p.root.join("units/demo/dangling")).unwrap();
+        p.archive(&p.root, "all", &["units"]);
+        fs::remove_dir_all(p.root.join("units")).unwrap();
+        let run = p.run("tar -xf artifacts/all && cd units/alias && ./program && tests/check");
+        assert_eq!(run.exit, Some(0), "{run:?}");
+        assert!(run.launched.is_some());
+        assert!(p.root.join("units/demo/ran").is_file());
     }
 }

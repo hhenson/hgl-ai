@@ -217,7 +217,7 @@ impl Executor for Local {
             |_| {
                 let root = Path::new(&ws.src).canonicalize()?;
                 let cwd = root.join(&step.cwd).canonicalize()?;
-                if !cwd.starts_with(root) {
+                if !cwd.starts_with(&root) {
                     return Err(std::io::Error::other("invalid working directory"));
                 }
                 let mut env = BTreeMap::from([(
@@ -225,7 +225,7 @@ impl Executor for Local {
                     std::env::var("PATH").unwrap_or_default(),
                 )]);
                 env.extend(step.env.iter().cloned());
-                super::launch::packed::command(&cwd, &step.script, &env)
+                super::launch::packed::command_in(&root, &cwd, &step.script, &env)
             },
             spec,
             log,
