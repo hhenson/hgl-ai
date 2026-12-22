@@ -1,6 +1,6 @@
 //! Pure fold logic for `doc.usage.account.<runtime>.<account>`:
-//! - `evt.bridge.account.v1` readings (place-ordered, newest `observed_at` wins,
-//!   preserving active operator holds, exhaustion and set-aside limits),
+//! - `evt.bridge.account.v1` readings (a login's own in stream order, preserving
+//!   active operator holds, exhaustion and set-aside limits),
 //! - `override.usage.v1` `rewrite` overrides, and
 //! - `evt.usage.override` place advancement so stream order compares readings and
 //!   rewrites on `EVT`.
@@ -102,11 +102,16 @@ pub enum FoldOutcome {
     Write(Box<UsageRecord>),
     /// Exact redelivery of the last folded reading: do not rewrite, but rerun supersede.
     Redelivered,
-    /// Strictly earlier place or older/equal `observed_at`: leave the document untouched.
+    /// An earlier place, or another login's observation that is no newer: leave the
+    /// document untouched.
     Ignored,
 }
 
 /// Fold a validated signed-in `evt.bridge.account.v1` reading at stream place `place`.
+///
+/// A login's own readings go by place alone, never by the sender's clock (hgl-ai#2984).
+/// Two logins of one vendor account share the document, and an idle login's old figures
+/// can have the later place: between logins `observed_at` must be newer as well.
 pub fn fold_reading(
     prev: Option<&UsageRecord>,
     reading: &AccountReading,
@@ -124,20 +129,22 @@ pub fn fold_reading(
         if place < prev.place {
             return Ok(FoldOutcome::Ignored);
         }
+        let same_login = prev.host == reading.host
+            && prev.login.as_deref() == Some(reading.login.as_str())
+            && prev.user.as_deref() == Some(reading.user.as_str());
         if place == prev.place {
-            let same = prev.runtime == reading.runtime
+            let same = same_login
+                && prev.runtime == reading.runtime
                 && prev.account == reading.account
-                && prev.host == reading.host
-                && prev.observed_at == reading.observed_at
-                && prev.login.as_deref() == Some(reading.login.as_str())
-                && prev.user.as_deref() == Some(reading.user.as_str());
+                && prev.observed_at == reading.observed_at;
             return Ok(if same {
                 FoldOutcome::Redelivered
             } else {
                 FoldOutcome::Ignored
             });
         }
-        if let Some(old_obs) = parse_stamp(&prev.observed_at)
+        if !same_login
+            && let Some(old_obs) = parse_stamp(&prev.observed_at)
             && old_obs >= new_obs
         {
             return Ok(FoldOutcome::Ignored);

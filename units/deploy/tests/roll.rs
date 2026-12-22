@@ -18,22 +18,40 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/admission.rs"]
+mod admission;
+#[path = "roll/attempts.rs"]
+mod attempts;
 #[path = "roll/evidence.rs"]
 mod evidence;
 #[path = "roll/hand_over.rs"]
 mod hand_over;
 #[path = "roll/inputs.rs"]
 mod inputs;
+#[path = "roll/landings.rs"]
+mod landings;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/overrides.rs"]
+mod overrides;
 #[path = "roll/platforms.rs"]
 mod platforms;
 #[path = "roll/providers.rs"]
 mod providers;
+#[path = "roll/refusals.rs"]
+mod refusals;
 #[path = "roll/replay.rs"]
 mod replay;
 #[path = "roll/requests.rs"]
 mod requests;
+#[path = "roll/restarts.rs"]
+mod restarts;
+#[path = "roll/restores.rs"]
+mod restores;
+#[path = "roll/retries.rs"]
+mod retries;
+#[path = "roll/versions.rs"]
+mod versions;
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -63,6 +81,7 @@ fn example(file: &str) -> Value {
 }
 
 struct Fleet {
+    memory: Option<(MemoryHub, hgl_ai_kit::clock::ScriptedClock)>,
     clients: std::collections::BTreeMap<String, Arc<dyn Hub>>,
     opts: Options,
     schemas: Schemas,
@@ -96,6 +115,7 @@ impl Fleet {
             file: Some(file),
         };
         Self {
+            memory: None,
             clients: clients
                 .into_iter()
                 .map(|h| (h.identity().to_string(), h))
@@ -488,11 +508,14 @@ struct Fake {
     fail: bool,
     replace: Option<(Arc<dyn Hub>, String)>,
     remove_manifest: Option<PathBuf>,
+    refuse: bool,
     broken: bool,
     stage: Option<tokio::sync::Barrier>,
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
+    // How often the service cannot be put back.
+    unsettled: Mutex<usize>,
 }
 impl Fake {
     fn new(fail: bool) -> Self {
@@ -508,11 +531,13 @@ impl Fake {
             fail,
             replace: None,
             remove_manifest: None,
+            refuse: false,
             broken: false,
             stage: None,
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
+            unsettled: Mutex::new(0),
         }
     }
     fn log(&self, what: &'static str) {
@@ -535,6 +560,7 @@ impl Helper for Fake {
     }
     async fn check(&self, _: &dyn Hub, _: &Value, main: &Image, base: &Image) -> Result<()> {
         self.log("check");
+        anyhow::ensure!(!self.refuse, "refused");
         if let Some(stage) = &self.stage {
             stage.wait().await;
             stage.wait().await;
@@ -594,7 +620,12 @@ impl Helper for Fake {
     async fn hand_over(&self) -> Result<()> {
         Ok(())
     }
-    async fn settle(&self, _: bool) -> Result<()> {
+    async fn settle(&self, success: bool) -> Result<()> {
+        let mut left = self.unsettled.lock().unwrap();
+        if !success && *left > 0 {
+            *left -= 1;
+            anyhow::bail!("switch in progress");
+        }
         Ok(())
     }
     async fn command_health(&self) -> Result<Value> {
@@ -615,7 +646,7 @@ async fn memory() -> (Fleet, hgl_ai_kit::Running) {
     signed_memory(&Credential::generate("signer").unwrap()).await
 }
 async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
-    let (hub, _) = MemoryHub::scripted();
+    let (hub, clock) = MemoryHub::scripted();
     for subject in [
         "req.deploy.roll",
         "req.rules.set",
@@ -628,13 +659,14 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     hub.only("req.deploy.override", &["operator"]);
     hub.only("req.builder.override", &["operator"]);
     hub.only("req.tester.override", &["operator"]);
-    let f = Fleet::new(
+    let mut f = Fleet::new(
         IDS.iter()
             .chain(["operator"].iter())
             .map(|name| Arc::new(hub.connect(name)) as Arc<dyn Hub>)
             .collect(),
         key.public_key(),
     );
+    f.memory = Some((hub, clock));
     let opts = Options {
         contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),
@@ -2467,7 +2499,7 @@ async fn recover_side_build(f: &Fleet, purpose: &str, legacy: bool, late: Option
         source.as_object_mut().unwrap().remove("base_sha");
         source["notify"] = gate["notify"].clone();
         source["asked"]["event"]["notify"] = gate["notify"].clone();
-        source["asked"]["event"]["ask"] = json!("01JFHC00000000000000000020");
+        source["asked"]["event"]["ask"] = gate["asked"]["request"]["env"]["id"].clone();
     }
     for (key, value) in [("build", side), ("purpose", purpose)] {
         source[key] = json!(value);

@@ -1,0 +1,41 @@
+{
+  "unit": "forge",
+  "folded": {
+    "place": 88512,
+    "id": "forge-override-ov-20261218-011"
+  },
+  "overrides": [
+    {
+      "request": "ov-20261218-010",
+      "way": "skip",
+      "item": {
+        "id": "merged-5bd2d98148f97c5a4ad2db72"
+      },
+      "outcome": "done",
+      "by": "operator",
+      "reason": "the forge refuses the comment",
+      "place": {
+        "stream": "EVT",
+        "seq": 88500
+      },
+      "time": "20261218T210000Z"
+    },
+    {
+      "request": "ov-20261218-011",
+      "way": "skip",
+      "item": {
+        "id": "merged-7c1e"
+      },
+      "outcome": "done",
+      "by": "operator",
+      "reason": "the forge refuses the comment",
+      "place": {
+        "stream": "EVT",
+        "seq": 88512
+      },
+      "time": "20261218T210500Z"
+    }
+  ],
+  "set_id": "d6d496c9614df726f0be17513e166e16f0d11c0d6ae4c9ac354bbf4c3f948dae",
+  "parts": 1
+}

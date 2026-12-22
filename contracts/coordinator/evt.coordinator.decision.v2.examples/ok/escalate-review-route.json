@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "route-review-no-family-120801",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261219T113000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
+    }
+  },
+  "body": {
+    "trigger": 120801,
+    "candidates": [],
+    "state": "applied",
+    "to": "controller",
+    "rule": "review-first",
+    "action": "escalate",
+    "reason": "no route for stage review: every account in the mix offers a family that wrote the change"
+  }
+}

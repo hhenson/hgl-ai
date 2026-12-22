@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "ov2-01JFKC00000000000000000026",
+    "kind": "req.lander.override",
+    "v": 2,
+    "time": "20261218T163356Z",
+    "sender": "operator",
+    "until": "20261218T163456Z",
+    "reply": "_INBOX.demo.2"
+  },
+  "body": {
+    "way": "drop",
+    "item": {
+      "id": "ask-demo-12",
+      "at": 0
+    },
+    "reason": "stale"
+  }
+}

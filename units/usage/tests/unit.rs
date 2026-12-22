@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use futures::StreamExt;
 use hgl_ai_kit::clock::parse_stamp;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{Draft, Hub, Message, Place, ScriptedClock, Unit, command::exit_code_for};
@@ -11,8 +12,8 @@ use hgl_ai_usage::fold::{
 };
 use hgl_ai_usage::{
     OperatorHold, OperatorLimit, OperatorWindow, Runtime, UsageBucket, UsageExhaustion,
-    UsageRecord, UsageService, account_fingerprint, command, rewrite_doc_name, store,
-    usage_doc_name,
+    UsageRecord, UsageService, account_fingerprint, command, label_doc_name, rewrite_doc_name,
+    store, usage_doc_name,
 };
 use serde_json::{Value, json};
 
@@ -70,6 +71,12 @@ fn reading_draft(r: &AccountReading) -> Draft {
     )
 }
 
+/// The bridge of `host`: each host's has an identity of its own (`bridge.<host>`).
+fn bridge_of(bus: &MemoryHub, host: &str) -> impl Hub + Clone + use<> {
+    bus.unit("bridge", "bridge", true);
+    bus.connect(&format!("bridge.{host}"))
+}
+
 fn strip_nulls(mut v: Value) -> Value {
     if let Value::Object(map) = &mut v {
         map.retain(|_, val| !val.is_null());
@@ -89,20 +96,25 @@ async fn usage_keeps_the_newest_observation_and_labels() {
 
     assert!(store::read_records(&hub).await.unwrap().is_empty());
 
-    let bridge = bus.connect("bridge");
     let send = |r: &AccountReading, id: &str| {
         let mut d = reading_draft(r);
         d.body = strip_nulls(d.body);
         d.id(id)
     };
     let r1 = reading("host-1", "acct-1", "20261127T100000Z");
-    let m1 = bridge.publish(send(&r1, "e1")).await.unwrap();
+    let m1 = bridge_of(&bus, &r1.host)
+        .publish(send(&r1, "e1"))
+        .await
+        .unwrap();
     let msg1 = hub.fetch(&m1.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
 
-    // Older reading at a higher place is ignored.
+    // Another login's older reading at a higher place is ignored.
     let r_old = reading("host-2", "acct-1", "20261127T090000Z");
-    let m2 = bridge.publish(send(&r_old, "e2")).await.unwrap();
+    let m2 = bridge_of(&bus, &r_old.host)
+        .publish(send(&r_old, "e2"))
+        .await
+        .unwrap();
     let msg2 = hub.fetch(&m2.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg2).await, hgl_ai_kit::Handled::Done);
     let got = store::read_records(&hub).await.unwrap();
@@ -110,16 +122,22 @@ async fn usage_keeps_the_newest_observation_and_labels() {
     assert_eq!(got[0].host, "host-1");
     assert_eq!(got[0].observed_at, "20261127T100000Z");
 
-    // Equal observation is ignored as stale.
+    // Another login's equal observation is ignored as stale.
     let r_eq = reading("host-2", "acct-1", "20261127T100000Z");
-    let m3 = bridge.publish(send(&r_eq, "e3")).await.unwrap();
+    let m3 = bridge_of(&bus, &r_eq.host)
+        .publish(send(&r_eq, "e3"))
+        .await
+        .unwrap();
     let msg3 = hub.fetch(&m3.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg3).await, hgl_ai_kit::Handled::Done);
     assert_eq!(store::read_records(&hub).await.unwrap()[0].host, "host-1");
 
     // Newer observation replaces host and advances place.
     let r_new = reading("host-2", "acct-1", "20261127T110000Z");
-    let m4 = bridge.publish(send(&r_new, "e4")).await.unwrap();
+    let m4 = bridge_of(&bus, &r_new.host)
+        .publish(send(&r_new, "e4"))
+        .await
+        .unwrap();
     let msg4 = hub.fetch(&m4.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg4).await, hgl_ai_kit::Handled::Done);
     let got = store::read_records(&hub).await.unwrap();
@@ -129,7 +147,7 @@ async fn usage_keeps_the_newest_observation_and_labels() {
     // Racing readings from multiple hosts: newest observed_at wins.
     let mut set = tokio::task::JoinSet::new();
     for h in 12..20u32 {
-        let b = bridge.clone();
+        let b = bridge_of(&bus, &format!("host-{h}"));
         let hub_c = hub.clone();
         set.spawn(async move {
             let r = reading(
@@ -423,11 +441,11 @@ async fn usage_late_logins_and_same_second_ties() {
             .collect::<std::collections::BTreeMap<_, _>>()
     };
 
-    // Out of order: b (11:00) lands before a (10:00). a marks itself replaced by b.
+    // Out of order: b (place 2) lands before a (place 1). a marks itself replaced by b.
     let a = reading("host-1", "late-a", "20261127T100000Z");
     let b = reading("host-1", "late-b", "20261127T110000Z");
-    assert!(report(&b, 1).await.0.is_empty());
-    let (marked, _) = report(&a, 2).await;
+    assert!(report(&b, 2).await.0.is_empty());
+    let (marked, _) = report(&a, 1).await;
     assert_eq!(marked, [format!("codex.{}", a.account)]);
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(m[&format!("codex.{}", b.account)], None);
@@ -436,15 +454,15 @@ async fn usage_late_logins_and_same_second_ties() {
         Some(b.account.as_str())
     );
 
-    // Multiple newer logins: picks newest unmarked (c at 12:00 over b at 11:00).
+    // Multiple later logins: picks the latest (c at place 13 over b at place 12).
     let z = reading("host-m", "z", "20261127T090000Z");
     let b2 = reading("host-m", "b2", "20261127T110000Z");
     let c2 = reading("host-m", "c2", "20261127T120000Z");
     let a2 = reading("host-m", "a2", "20261127T100000Z");
     report(&z, 10).await;
-    report(&b2, 11).await;
-    report(&c2, 12).await;
-    let (marked, _) = report(&a2, 13).await;
+    report(&b2, 12).await;
+    report(&c2, 13).await;
+    let (marked, _) = report(&a2, 11).await;
     assert_eq!(marked, [format!("codex.{}", a2.account)]);
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(
@@ -483,14 +501,14 @@ async fn usage_late_logins_and_same_second_ties() {
     assert_eq!(m[&rd.key()].as_deref(), Some(re.account.as_str()));
     assert_eq!(m[&re.key()], None);
 
-    // Out-of-order against two newer same-second logins picks the unmarked one.
+    // Out-of-order against two later same-second logins picks the unmarked one.
     let s1 = reading("host-tie-newer", "tn1", "20261127T110000Z");
     let s2 = reading("host-tie-newer", "tn2", "20261127T110000Z");
     let early = reading("host-tie-newer", "tne", "20261127T100000Z");
-    report(&s1, 40).await;
-    assert_eq!(report(&s2, 41).await.0, [format!("codex.{}", s1.account)]);
+    report(&s1, 41).await;
+    assert_eq!(report(&s2, 42).await.0, [format!("codex.{}", s1.account)]);
     assert_eq!(
-        report(&early, 42).await.0,
+        report(&early, 40).await.0,
         [format!("codex.{}", early.account)]
     );
     let m = marks(store::read_records(&hub).await.unwrap());
@@ -504,13 +522,13 @@ async fn usage_late_logins_and_same_second_ties() {
     );
     assert_eq!(m[&format!("codex.{}", s2.account)], None);
 
-    // Stale own record marks nothing.
+    // An account's own earlier reading marks nothing.
     let mid = reading("host-self", "v", "20261127T110000Z");
     let newer_self = reading("host-self", "u", "20261127T120000Z");
     let old_self = reading("host-self", "u", "20261127T100000Z");
     report(&mid, 50).await;
     report(&newer_self, 51).await;
-    assert!(report(&old_self, 52).await.0.is_empty());
+    assert!(report(&old_self, 49).await.0.is_empty());
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(m[&format!("codex.{}", newer_self.account)], None);
     assert_eq!(
@@ -526,7 +544,7 @@ async fn usage_late_logins_and_same_second_ties() {
         [format!("codex.{}", gone.account)]
     );
     let live = reading("host-fg", "fg-live", "20261127T170000Z");
-    assert!(report(&live, 61).await.0.is_empty());
+    assert!(report(&live, 59).await.0.is_empty());
     let m = marks(store::read_records(&hub).await.unwrap());
     assert_eq!(m[&format!("codex.{}", live.account)], None);
 
@@ -536,7 +554,6 @@ async fn usage_late_logins_and_same_second_ties() {
         unit: "usage".into(),
         hub: Arc::new(hub.clone()),
     };
-    let bridge = bus.connect("bridge");
     for round in 0..8u32 {
         let host = format!("race3-{round}");
         let t1 = reading(&host, &format!("r1-{round}"), "20261127T140000Z");
@@ -546,7 +563,7 @@ async fn usage_late_logins_and_same_second_ties() {
         for (idx, r) in [t3.clone(), t1.clone(), t2.clone()].into_iter().enumerate() {
             let svc = svc.clone();
             let ctx = ctx.clone();
-            let bridge = bridge.clone();
+            let bridge = bridge_of(&bus, &host);
             let hub = hub.clone();
             set.spawn(async move {
                 let mut d = reading_draft(&r);
@@ -557,19 +574,18 @@ async fn usage_late_logins_and_same_second_ties() {
                     .unwrap();
                 let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
                 assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+                (sent.place.seq, r.account)
             });
         }
-        set.join_all().await;
+        let current = set.join_all().await.into_iter().max().unwrap().1;
         let m = marks(store::read_records(&hub).await.unwrap());
-        assert_eq!(m[&format!("codex.{}", t3.account)], None, "round {round}");
-        assert!(
-            m[&format!("codex.{}", t1.account)].is_some(),
-            "round {round}"
-        );
-        assert!(
-            m[&format!("codex.{}", t2.account)].is_some(),
-            "round {round}"
-        );
+        for r in [&t1, &t2, &t3] {
+            assert_eq!(
+                m[&format!("codex.{}", r.account)].is_none(),
+                r.account == current,
+                "round {round}"
+            );
+        }
     }
     for round in 0..8u32 {
         let host = format!("tie3-{round}");
@@ -582,7 +598,7 @@ async fn usage_late_logins_and_same_second_ties() {
         for (idx, r) in triple.iter().cloned().enumerate() {
             let svc = svc.clone();
             let ctx = ctx.clone();
-            let bridge = bridge.clone();
+            let bridge = bridge_of(&bus, &host);
             let hub = hub.clone();
             set.spawn(async move {
                 let mut d = reading_draft(&r);
@@ -1180,8 +1196,8 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
 
     let r1 = reading("host-race", "acct-old", "20261218T160000Z");
     let r2 = reading("host-race", "acct-new", "20261218T170000Z");
-    let rec1 = record_from(&r1, 5);
-    let rec2 = record_from(&r2, 6);
+    let rec1 = record_from(&r1, 1);
+    let rec2 = record_from(&r2, 1);
     hub.doc_create(&rec1.doc_name(), serde_json::to_value(&rec1).unwrap())
         .await
         .unwrap();
@@ -1190,11 +1206,13 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
         .unwrap();
 
     // Simulate redelivery of r2 at its own place after a crash before supersede ran.
-    let bridge = bus.connect("bridge");
-    let mut d = reading_draft(&r2);
-    d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("redeliv-r2")).await.unwrap();
-    // Publish a second reading so the doc has exact place == sent.place.seq.
+    for (r, id) in [(&r1, "deliv-r1"), (&r2, "redeliv-r2")] {
+        let mut d = reading_draft(r);
+        d.body = strip_nulls(d.body);
+        bridge_of(&bus, &r.host).publish(d.id(id)).await.unwrap();
+    }
+    let sent = hub.fetch("redeliv-r2").await.unwrap().unwrap();
+    // The doc has the exact place of that reading.
     let mut rec2_at_place = rec2.clone();
     rec2_at_place.place = sent.place.seq;
     let rev = hub
@@ -1210,8 +1228,7 @@ async fn rewrite_recomputes_when_target_moved_and_reading_redelivery_supersedes(
     )
     .await
     .unwrap();
-    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
-    assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(svc.handle(&ctx, &sent).await, hgl_ai_kit::Handled::Done);
     let old_after: UsageRecord =
         serde_json::from_value(hub.doc_get(&rec1.doc_name()).await.unwrap().unwrap().value)
             .unwrap();
@@ -1479,7 +1496,6 @@ impl Hub for FaultHub {
 async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -1498,7 +1514,10 @@ async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
         r.profile = profile.map(str::to_owned);
         let mut d = reading_draft(&r);
         d.body = strip_nulls(d.body);
-        let sent = bridge.publish(d.id(format!("f1-bad-{idx}"))).await.unwrap();
+        let sent = bridge_of(&bus, "host-a")
+            .publish(d.id(format!("f1-bad-{idx}")))
+            .await
+            .unwrap();
         let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
         assert!(
             matches!(
@@ -1512,7 +1531,10 @@ async fn f1_invalid_schema_valid_readings_are_refused_without_blocking() {
     let ok_r = reading("host-a", "f1-good", "20261218T160000Z");
     let mut d = reading_draft(&ok_r);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("f1-good")).await.unwrap();
+    let sent = bridge_of(&bus, "host-a")
+        .publish(d.id("f1-good"))
+        .await
+        .unwrap();
     let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
     assert!(
@@ -1639,7 +1661,6 @@ async fn f2_rewrite_retries_hub_errors_after_pending_journal() {
 async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -1730,7 +1751,10 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
     past_until.buckets[0].resets_at = Some("20261219T013000Z".into());
     let mut d = reading_draft(&past_until);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("f3-past-until")).await.unwrap();
+    let sent = bridge_of(&bus, "host-f3b")
+        .publish(d.id("f3-past-until"))
+        .await
+        .unwrap();
     let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
     let mut msg_past = msg.clone();
     msg_past.place = Place::new("EVT", 25);
@@ -1791,7 +1815,6 @@ async fn f3_pending_rewrite_after_target_write_never_replays_over_newer_state() 
 async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -1810,7 +1833,10 @@ async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
     }];
     let mut d = reading_draft(&bad);
     d.body = strip_nulls(d.body);
-    let sent1 = bridge.publish(d.id("f4-bad")).await.unwrap();
+    let sent1 = bridge_of(&bus, "host-f4")
+        .publish(d.id("f4-bad"))
+        .await
+        .unwrap();
     let msg1 = hub.fetch(&sent1.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg1).await, hgl_ai_kit::Handled::Done);
 
@@ -1850,7 +1876,10 @@ async fn f4_forget_clears_fold_state_for_next_reading_through_handle() {
     good.buckets[0].used_pct = 5.0;
     let mut d2 = reading_draft(&good);
     d2.body = strip_nulls(d2.body);
-    let sent2 = bridge.publish(d2.id("f4-good")).await.unwrap();
+    let sent2 = bridge_of(&bus, "host-f4")
+        .publish(d2.id("f4-good"))
+        .await
+        .unwrap();
     let msg2 = hub.fetch(&sent2.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg2).await, hgl_ai_kit::Handled::Done);
 
@@ -2090,7 +2119,6 @@ async fn f2_round2_create_lost_ack_and_redelivery_retry_to_done() {
 async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() {
     let (bus, _) = MemoryHub::scripted();
     let hub = bus.connect("usage");
-    let bridge = bus.connect("bridge");
     let svc = UsageService::default();
     let ctx = hgl_ai_kit::Ctx {
         unit: "usage".into(),
@@ -2116,7 +2144,10 @@ async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() 
     let y = reading("host-f7", "acct-y", "20261218T160000Z");
     let mut d = reading_draft(&y);
     d.body = strip_nulls(d.body);
-    let sent = bridge.publish(d.id("f7-y")).await.unwrap();
+    let sent = bridge_of(&bus, "host-f7")
+        .publish(d.id("f7-y"))
+        .await
+        .unwrap();
     let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
     assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
     assert!(
@@ -2142,4 +2173,614 @@ async fn f7_unreadable_rewrite_journal_does_not_block_other_accounts_or_start() 
         svc.way(&ctx, &req, &ov).await,
         hgl_ai_kit::WayOutcome::Refused(ref why) if why.contains("ov-f7-corrupt")
     ));
+}
+
+/// A hub and the service on it.
+fn fixture() -> (MemoryHub, impl Hub + Clone, UsageService, hgl_ai_kit::Ctx) {
+    let (bus, _) = MemoryHub::scripted();
+    let hub = bus.connect("usage");
+    let ctx = hgl_ai_kit::Ctx {
+        unit: "usage".into(),
+        hub: Arc::new(hub.clone()),
+    };
+    (bus, hub, UsageService::default(), ctx)
+}
+
+/// Publish `r` as its host's bridge and give it to the service; returns its stream place.
+async fn give(
+    bus: &MemoryHub,
+    svc: &UsageService,
+    ctx: &hgl_ai_kit::Ctx,
+    r: &AccountReading,
+    id: &str,
+) -> u64 {
+    let mut d = reading_draft(r);
+    d.body = strip_nulls(d.body);
+    let sent = bridge_of(bus, &r.host).publish(d.id(id)).await.unwrap();
+    let msg = ctx.hub.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(svc.handle(ctx, &msg).await, hgl_ai_kit::Handled::Done);
+    sent.place.seq
+}
+
+async fn stored(hub: &dyn Hub, r: &AccountReading) -> UsageRecord {
+    store::load_record(hub, &usage_doc_name(r.runtime, &r.account))
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+}
+
+/// hgl-ai#2984, failure 1: a host's clock ran a day ahead and was corrected. The next
+/// reading has an earlier `observed_at` and a later place, and it counts.
+#[tokio::test]
+async fn a_corrected_clock_does_not_freeze_the_figures() {
+    let (bus, hub, svc, ctx) = fixture();
+
+    let mut ahead = reading("host-1", "clock", "20261219T120000Z");
+    ahead.buckets[0].used_pct = 100.0;
+    ahead.buckets[0].resets_at = Some("20261218T120500Z".into());
+    let first = give(&bus, &svc, &ctx, &ahead, "clock-ahead").await;
+    assert_eq!(stored(&hub, &ahead).await.buckets[0].used_pct, 100.0);
+
+    let mut corrected = reading("host-1", "clock", "20261218T121000Z");
+    corrected.buckets[0].used_pct = 5.0;
+    let second = give(&bus, &svc, &ctx, &corrected, "clock-right").await;
+    let held = stored(&hub, &corrected).await;
+    assert_eq!(held.buckets[0].used_pct, 5.0);
+    assert_eq!(held.collected_at, "20261218T121000Z");
+    assert_eq!(held.place, second);
+    assert!(held.exhaustion.is_empty());
+
+    // The first reading given again (redelivered or unskipped) keeps its place: no change.
+    let again = hub.fetch("clock-ahead").await.unwrap().unwrap();
+    assert_eq!(again.place.seq, first);
+    assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(stored(&hub, &corrected).await, held);
+
+    // Another login of the same vendor account, idle since before: its older figures have
+    // the later place and still do not replace the newer ones.
+    let mut idle = reading("host-2", "clock", "20261218T090000Z");
+    idle.buckets[0].used_pct = 77.0;
+    give(&bus, &svc, &ctx, &idle, "clock-idle").await;
+    assert_eq!(stored(&hub, &corrected).await, held);
+}
+
+/// hgl-ai#2984, failure 2: a login goes back to an account whose newest rollout is older
+/// than that of the account it left. The account signed in now is the current one.
+#[tokio::test]
+async fn an_account_signed_in_again_with_an_older_observation_is_current() {
+    let (bus, hub, svc, ctx) = fixture();
+
+    let mut x = reading("host-1", "login-x", "20261218T120000Z");
+    x.buckets[0].used_pct = 100.0;
+    let mut y = reading("host-1", "login-y", "20261218T090000Z");
+    y.buckets[0].used_pct = 5.0;
+    give(&bus, &svc, &ctx, &x, "x-1").await;
+    // The second reading of y has the same observed_at: no turn has run on it yet.
+    for id in ["y-1", "y-2"] {
+        let place = give(&bus, &svc, &ctx, &y, id).await;
+        let held = stored(&hub, &y).await;
+        assert_eq!(held.replaced_by, None, "{id}");
+        assert_eq!(held.place, place, "{id}");
+        assert_eq!(
+            stored(&hub, &x).await.replaced_by.as_deref(),
+            Some(y.account.as_str()),
+            "{id}"
+        );
+    }
+
+    // The reading of x given again changes neither.
+    let before = (stored(&hub, &x).await, stored(&hub, &y).await);
+    let again = hub.fetch("x-1").await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
+    assert_eq!((stored(&hub, &x).await, stored(&hub, &y).await), before);
+
+    // A rewrite of x has a later place than y's last reading. It is no report of the login:
+    // y given again stays current.
+    let (req, ov) = rewrite_req("ov-x", "codex", &x.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let (mut lifted, rev) = store::load_record(&hub, &usage_doc_name(x.runtime, &x.account))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(advance_override_place(&mut lifted, "ov-x", 50));
+    hub.doc_update(
+        &lifted.doc_name(),
+        serde_json::to_value(&lifted).unwrap(),
+        rev,
+    )
+    .await
+    .unwrap();
+    let again = hub.fetch("y-2").await.unwrap().unwrap();
+    assert_eq!(svc.handle(&ctx, &again).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(stored(&hub, &y).await.replaced_by, None);
+}
+
+/// The override's own event, as the kit publishes it after a `rewrite` that was done.
+fn override_event(request: &str, r: &AccountReading, place: u64) -> Message {
+    Message::decode(
+        &serde_json::to_vec(&json!({
+            "env": {
+                "id": format!("evt-{request}"),
+                "kind": "evt.usage.override",
+                "v": 1,
+                "time": "20261218T170001Z",
+                "sender": "usage"
+            },
+            "body": {
+                "request": request,
+                "by": "operator",
+                "way": "rewrite",
+                "item": { "runtime": r.runtime, "id": r.account },
+                "reason": "test rewrite",
+                "outcome": "done"
+            }
+        }))
+        .unwrap(),
+        Place::new("EVT", place),
+    )
+    .unwrap()
+}
+
+/// hgl-ai#2985: a rewrite made after `forget` holds against the next reading, and brings
+/// back no hold or exhaustion that was forgotten.
+#[tokio::test]
+async fn a_rewrite_after_forget_holds() {
+    let (bus, hub, svc, ctx) = fixture();
+    let bucket = |window: &str, used_pct: f64, resets_at: &str| UsageBucket {
+        scope: "all".into(),
+        window: window.into(),
+        used_pct,
+        resets_at: Some(resets_at.into()),
+    };
+    let mut r = reading("host-1", "forgot", "20261218T160000Z");
+    r.buckets = vec![
+        bucket("5h", 100.0, "20261218T200000Z"),
+        bucket("week", 30.0, "20261221T000000Z"),
+    ];
+    r.exhaustion = vec![UsageExhaustion {
+        scope: "all".into(),
+        window: "month".into(),
+        observed_at: "20261218T160000Z".into(),
+        resets_at: "20270101T000000Z".into(),
+    }];
+    r.limit_reached = Some("primary".into());
+    give(&bus, &svc, &ctx, &r, "forgot-1").await;
+    // An earlier hold on the week is forgotten with the record.
+    let (rec, rev) = store::load_record(&hub, &usage_doc_name(r.runtime, &r.account))
+        .await
+        .unwrap()
+        .unwrap();
+    let week = [bucket("week", 99.0, "20261221T000000Z")];
+    let held = apply_rewrite(&rec, "ov-week", &week).unwrap();
+    hub.doc_update(&rec.doc_name(), serde_json::to_value(&held).unwrap(), rev)
+        .await
+        .unwrap();
+    store::forget_account(&hub, &r.account).await.unwrap();
+    assert!(store::read_records(&hub).await.unwrap().is_empty());
+
+    let (req, ov) = rewrite_req("ov-5h", "codex", &r.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    let shown = store::read_records(&hub).await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].buckets[0].used_pct, 0.0);
+    assert!(shown[0].exhaustion.is_empty());
+    assert_eq!(shown[0].operator.as_ref().unwrap().windows.len(), 1);
+    let event = override_event("ov-5h", &r, 5);
+    assert_eq!(svc.handle(&ctx, &event).await, hgl_ai_kit::Handled::Done);
+    assert_eq!(stored(&hub, &r).await.place, 5);
+
+    // The vendor still says 100% inside the hold, at a place after the override's.
+    for n in 0..5 {
+        let mut other = reading("host-9", &format!("fill-{n}"), "20261218T160000Z");
+        other.login = format!("codex-{n}");
+        give(&bus, &svc, &ctx, &other, &format!("fill-{n}")).await;
+    }
+    r.observed_at = "20261218T170000Z".into();
+    r.exhaustion.clear();
+    let place = give(&bus, &svc, &ctx, &r, "forgot-2").await;
+    let after = stored(&hub, &r).await;
+    assert_eq!(after.place, place);
+    assert_eq!(after.buckets[0].used_pct, 0.0);
+    assert_eq!(after.buckets[1].used_pct, 30.0);
+    assert!(after.exhaustion.is_empty());
+    assert_eq!(after.limit_reached, None);
+    assert_eq!(after.operator.unwrap().windows[0].request, "ov-5h");
+
+    // A forget after the rewrite still wins.
+    store::forget_account(&hub, &r.account).await.unwrap();
+    assert!(
+        !store::read_records(&hub)
+            .await
+            .unwrap()
+            .iter()
+            .any(|x| x.account == r.account)
+    );
+}
+
+/// hgl-ai#2985: the service stops between two writes of a rewrite made after `forget`. The
+/// restart finishes it once. A `forget` made while it was stopped came later and wins.
+#[tokio::test]
+async fn a_rewrite_after_forget_survives_a_restart_between_its_writes() {
+    for (n, (point, forget_again)) in [("target", false), ("target", true), ("done", false)]
+        .into_iter()
+        .enumerate()
+    {
+        let (bus, hub, svc, ctx) = fixture();
+        let r = reading("host-1", &format!("stop-{n}"), "20261218T160000Z");
+        give(&bus, &svc, &ctx, &r, "stop-1").await;
+        store::forget_account(&hub, &r.account).await.unwrap();
+
+        // Stop the service at the write: it is held there and dropped, as a crash would.
+        let (req, ov) = rewrite_req("ov-stop", "codex", &r.account, 0.0, "20261218T200000Z");
+        let gate = bus.gate(&match point {
+            "target" => format!("put:{}", usage_doc_name(r.runtime, &r.account)),
+            _ => format!("wrote:{}", usage_doc_name(r.runtime, &r.account)),
+        });
+        {
+            let way = svc.way(&ctx, &req, &ov);
+            tokio::pin!(way);
+            tokio::select! {
+                biased;
+                _ = &mut way => panic!("the rewrite was not stopped"),
+                () = gate.reached() => {}
+            }
+        }
+        let journal = hub.doc_get(&rewrite_doc_name("ov-stop")).await.unwrap();
+        assert_eq!(journal.unwrap().value["state"], "pending", "{point}");
+        if forget_again {
+            store::forget_account(&hub, &r.account).await.unwrap();
+        }
+
+        let mut revisions = Vec::new();
+        for _ in 0..2 {
+            let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+            running.stop().await.unwrap();
+            let journal = hub.doc_get(&rewrite_doc_name("ov-stop")).await.unwrap();
+            assert_eq!(journal.unwrap().value["state"], "done", "{point}");
+            let (rec, rev) = store::load_record(&hub, &usage_doc_name(r.runtime, &r.account))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rec.buckets[0].used_pct, 0.0);
+            assert_eq!(rec.operator.unwrap().windows.len(), 1);
+            revisions.push(rev);
+        }
+        assert_eq!(revisions[0], revisions[1], "{point}: finished once");
+        let shown = store::read_records(&hub).await.unwrap().len();
+        assert_eq!(shown, usize::from(!forget_again), "{point}");
+    }
+}
+
+/// hgl-ai#2985: `supersede` passes over a forgotten account, so a rewrite that brings one
+/// back marks it where its login has moved to another account since.
+#[tokio::test]
+async fn a_rewrite_after_forget_does_not_bring_back_an_account_its_login_left() {
+    let (bus, hub, svc, ctx) = fixture();
+    let left = reading("host-1", "left", "20261218T160000Z");
+    let current = reading("host-1", "current", "20261218T161000Z");
+    give(&bus, &svc, &ctx, &left, "left-1").await;
+    store::forget_account(&hub, &left.account).await.unwrap();
+    give(&bus, &svc, &ctx, &current, "current-1").await;
+    assert_eq!(stored(&hub, &left).await.replaced_by, None);
+
+    let (req, ov) = rewrite_req("ov-left", "codex", &left.account, 0.0, "20261218T200000Z");
+    assert!(matches!(
+        svc.way(&ctx, &req, &ov).await,
+        hgl_ai_kit::WayOutcome::Done(_)
+    ));
+    assert_eq!(
+        stored(&hub, &left).await.replaced_by.as_deref(),
+        Some(current.account.as_str())
+    );
+    assert_eq!(stored(&hub, &current).await.replaced_by, None);
+}
+
+fn words(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
+}
+
+/// hgl-ai#2986: `override` alone lists the ways, and an order that is wrong is a usage
+/// error before anything is sent: this hub has no usage service, and would not answer.
+#[tokio::test]
+async fn override_is_checked_before_it_is_sent() {
+    let (bus, _hub, _svc, _ctx) = fixture();
+    let op = bus.connect("operator");
+    let run = async |line: &str| command::run(&op, &words(line)).await;
+    let listed = run("usage override").await.unwrap();
+    assert_eq!(listed.value, json!(["rewrite", "skip", "unskip"]));
+    assert_eq!(listed.text, "rewrite\nskip\nunskip\n");
+
+    let rewrite = "override rewrite codex.0a1b2c3d4e5f";
+    let five = "--bucket all 5h 0 20261218T200000Z";
+    let long = "x".repeat(129);
+    for (line, why) in [
+        ("override rewrite".to_owned(), "needs a way and an item"),
+        (
+            "override end 0a1b2c3d4e5f --reason r".into(),
+            "is not a way of usage",
+        ),
+        (format!("{rewrite} {five}"), "needs --reason"),
+        (
+            format!("{rewrite} {five} --reason"),
+            "--reason needs a value",
+        ),
+        (
+            format!("{rewrite} {five} --reason a --reason b"),
+            "given twice",
+        ),
+        (format!("{rewrite} --reason r"), "needs --bucket"),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 0"),
+            "needs SCOPE WINDOW",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 101 20261218T200000Z"),
+            "from 0 to 100",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h NaN 20261218T200000Z"),
+            "from 0 to 100",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 0 20:00"),
+            "invalid UTC stamp",
+        ),
+        (
+            format!("{rewrite} --reason r --bucket all 5h 0 20261399T000000Z"),
+            "invalid UTC stamp",
+        ),
+        (
+            format!("{rewrite} --reason r {five} {five}"),
+            "all 5h is given twice",
+        ),
+        (
+            format!("{rewrite} --reason r {five} --id no.id"),
+            "is not a request id",
+        ),
+        (
+            format!("{rewrite} --reason r {five} --thread {long}"),
+            "1 to 128 characters",
+        ),
+        (
+            format!("{rewrite} --reason r {five} --force"),
+            "unexpected argument",
+        ),
+        (
+            format!("override rewrite gpt.0a1b2c3d4e5f --reason r {five}"),
+            "unknown runtime",
+        ),
+        (
+            format!("override rewrite codex.XYZ --reason r {five}"),
+            "invalid account",
+        ),
+        ("override skip evt-1".into(), "needs --reason"),
+        (
+            "override skip evt.1 --reason r".into(),
+            "is not a message id",
+        ),
+        (
+            format!("override skip evt-1 --reason r {five}"),
+            "unexpected argument",
+        ),
+    ] {
+        let err = run(&line).await.unwrap_err();
+        assert_eq!(exit_code_for(&err), 2, "{line}: {err:#}");
+        assert!(format!("{err:#}").contains(why), "{line}: {err:#}");
+    }
+    // A reason of spaces is none.
+    let mut blank = words(&format!("{rewrite} {five} --reason"));
+    blank.push("  ".into());
+    assert_eq!(
+        exit_code_for(&command::run(&op, &blank).await.unwrap_err()),
+        2
+    );
+}
+
+/// hgl-ai#2986: the ways through the running service, sent as the operator.
+#[tokio::test]
+async fn override_reaches_the_service_and_says_what_it_did() {
+    let (bus, hub, svc, ctx) = fixture();
+    bus.only("req.usage.override", &["operator"]);
+    let op = bus.connect("operator");
+    let run = async |line: &str| command::run(&op, &words(line)).await;
+    let r = reading("host-1", "cli-way", "20261218T160000Z");
+    let account = r.account.clone();
+    give(&bus, &svc, &ctx, &r, "cli-way-1").await;
+    let running = hgl_ai_usage::start(Arc::new(hub.clone())).await.unwrap();
+
+    // By its fingerprint alone, with the thread and the id passed on.
+    let done = run(&format!(
+        "override rewrite {account} --bucket all 5h 7.5 20261218T200000Z \
+         --bucket all week 40 20261221T000000Z --reason stale --thread th-9 --id ov-cli"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        done.text,
+        format!("rewrite codex.{account} done (ov-cli)\n")
+    );
+    assert_eq!(done.value["state"], "done");
+    let held = stored(&hub, &r).await;
+    let used: Vec<_> = held.buckets.iter().map(|b| b.used_pct).collect();
+    assert_eq!(used, [7.5, 40.0]);
+    let record = hub
+        .doc_get("doc.usage.override.ov-cli")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.value["thread"], "th-9");
+    assert_eq!(record.value["reason"], "stale");
+    assert_eq!(record.value["by"], "operator");
+
+    // The service's refusal, and an account that no record or more than one has.
+    let five = "--bucket all 5h 0 20261218T200000Z --reason r";
+    let refused = run(&format!(
+        "override rewrite kimi.{account} {five} --id ov-no"
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(exit_code_for(&refused), 1);
+    let why = format!("{refused:#}");
+    assert!(why.contains("no usage record for kimi."), "{why}");
+    let none = run(&format!("override rewrite 0a1b2c3d4e5f {five}"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{none:#}").contains("no usage record of"),
+        "{none:#}"
+    );
+    let mut twin = r.clone();
+    twin.runtime = Runtime::Claude;
+    let twin = record_from(&twin, 1);
+    hub.doc_create(&twin.doc_name(), serde_json::to_value(&twin).unwrap())
+        .await
+        .unwrap();
+    let two = run(&format!("override rewrite {account} {five}"))
+        .await
+        .unwrap_err();
+    let why = format!("{two:#}");
+    assert!(
+        why.contains(&format!("claude.{account}, codex.{account}")),
+        "{why}"
+    );
+
+    // A message that the unit cannot get past is set aside, and given again once mended.
+    let stuck = reading("host-1", "cli-stuck", "20261218T160000Z");
+    let name = usage_doc_name(stuck.runtime, &stuck.account);
+    let junk = hub
+        .doc_create(&name, json!({"not": "a record"}))
+        .await
+        .unwrap();
+    let mut holds = hub.doc_watch("doc.usage.stuck.evt-stuck").await.unwrap();
+    let mut d = reading_draft(&stuck);
+    d.body = strip_nulls(d.body);
+    bridge_of(&bus, "host-1")
+        .publish(d.id("evt-stuck"))
+        .await
+        .unwrap();
+    while holds.next().await.unwrap().unwrap().value["hold"] != "stuck" {}
+    let skipped = run("override skip evt-stuck --reason junk").await.unwrap();
+    assert!(
+        skipped.text.starts_with("skip evt-stuck done ("),
+        "{}",
+        skipped.text
+    );
+    hub.doc_update(
+        &name,
+        serde_json::to_value(record_from(&stuck, 1)).unwrap(),
+        junk,
+    )
+    .await
+    .unwrap();
+    let given = run("override unskip evt-stuck --reason mended")
+        .await
+        .unwrap();
+    assert!(
+        given.text.starts_with("unskip evt-stuck done ("),
+        "{}",
+        given.text
+    );
+    assert!(stored(&hub, &stuck).await.place > 1);
+    running.stop().await.unwrap();
+}
+
+/// hgl-ai#2987: a bridge reports its own host's logins only. Another host's is refused and
+/// writes nothing, and leaves that host's own account as it was.
+#[tokio::test]
+async fn a_reading_from_another_hosts_bridge_is_refused() {
+    let (bus, hub, svc, ctx) = fixture();
+    let own = reading("host-b", "own", "20261218T160000Z");
+    give(&bus, &svc, &ctx, &own, "own-1").await;
+    let before = stored(&hub, &own).await;
+
+    // The same login name and user, on an account that host-b's bridge never reported.
+    let forged = reading("host-b", "forged", "20261218T170000Z");
+    let mut d = reading_draft(&forged);
+    d.body = strip_nulls(d.body);
+    let sent = bridge_of(&bus, "host-a")
+        .publish(d.id("forged-1"))
+        .await
+        .unwrap();
+    let msg = hub.fetch(&sent.id).await.unwrap().unwrap();
+    assert_eq!(msg.env.sender, "bridge.host-a");
+    assert_eq!(
+        svc.handle(&ctx, &msg).await,
+        hgl_ai_kit::Handled::Refused("wrong bridge host".into())
+    );
+    assert_eq!(
+        hub.doc_keys("doc.usage.").await.unwrap(),
+        [before.doc_name()]
+    );
+    assert_eq!(stored(&hub, &own).await, before);
+
+    // A sender that is no host's bridge is refused as well.
+    let mut anyone = msg.clone();
+    anyone.env.sender = "bridge".into();
+    assert_eq!(
+        svc.handle(&ctx, &anyone).await,
+        hgl_ai_kit::Handled::Refused("missing bridge host".into())
+    );
+}
+
+/// hgl-ai#2987: `usage label` in its own process, just before the service creates the
+/// account's first document, finds no document to update. The label, set or taken off, is
+/// in the document all the same; also where the service stops right after the create.
+#[tokio::test]
+async fn a_label_changed_during_the_first_write_is_in_the_document() {
+    for (n, (before, after, stop)) in [
+        (None, Some("max-1"), false),
+        (Some("old"), None, false),
+        (None, Some("max-1"), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (bus, hub, svc, ctx) = fixture();
+        let r = reading("host-1", &format!("label-{n}"), "20261218T160000Z");
+        if before.is_some() {
+            store::write_label(&hub, &r.account, before).await.unwrap();
+        }
+        let mut d = reading_draft(&r);
+        d.body = strip_nulls(d.body);
+        bridge_of(&bus, "host-1")
+            .publish(d.id("label-1"))
+            .await
+            .unwrap();
+        let msg = hub.fetch("label-1").await.unwrap().unwrap();
+
+        let name = usage_doc_name(r.runtime, &r.account);
+        // Held with the label it has read, before it creates the document.
+        let read = bus.gate(&format!("get:{}", label_doc_name(&r.account)));
+        let label = async {
+            read.reached().await;
+            assert!(hub.doc_get(&name).await.unwrap().is_none());
+            store::write_label(&hub, &r.account, after).await.unwrap();
+            // The next read of the document is the one after its create.
+            let created = stop.then(|| bus.gate(&format!("get:{name}")));
+            read.open();
+            match created {
+                Some(created) => created.reached().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            handled = svc.handle(&ctx, &msg) => {
+                assert!(!stop);
+                assert_eq!(handled, hgl_ai_kit::Handled::Done);
+            }
+            // Stopped after the create: the reading is given again.
+            () = label => {
+                assert_eq!(stored(&hub, &r).await.label, None);
+                assert_eq!(svc.handle(&ctx, &msg).await, hgl_ai_kit::Handled::Done);
+            }
+        }
+        assert_eq!(stored(&hub, &r).await.label.as_deref(), after, "case {n}");
+    }
 }

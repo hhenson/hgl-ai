@@ -538,18 +538,30 @@ fn a_cap_inside_a_turn_slice_is_held_to_the_turn_limit() {
     let slice = hgl_ai_cap::turn_slice(&format!("cap-test-{}", std::process::id()));
     let mut cmd = helper_cmd("nested:512:250");
     cmd.env("TMPDIR", tmp.path());
-    let o = capped_helper(CapSpec::new(128 * MIB), &cmd)
+    let mut child = capped_helper(CapSpec::new(128 * MIB), &cmd)
         .method(Method::Scope)
         .slice(&slice)
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
-        .unwrap()
-        .wait()
         .unwrap();
+    let mut stderr = child.take_stderr().unwrap();
+    let o = child.wait().unwrap();
     assert_eq!(
         o.command_status, STATUS_KILL,
         "the inner cap reports the kill: {o:?}"
     );
+    // The slice ran out, not the inner cap's 512M (hgl-ai#3004).
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).unwrap();
+    let inner: serde_json::Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(inner["method"], "scope", "{inner}");
+    assert_eq!(inner["memory_limit"], false, "{inner}");
+    assert_eq!(inner["local_oom"], false, "{inner}");
+    // The kernel's count can lag the kill.
+    if inner["oom_kills"].as_u64().unwrap() > 0 {
+        let text = inner["text"].as_str().unwrap();
+        assert!(text.contains("an enclosing slice or the host"), "{inner}");
+    }
 }
 
 /// A turn's slice is named to its command, holds it, takes its report file in the

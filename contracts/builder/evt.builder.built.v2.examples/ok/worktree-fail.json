@@ -1,0 +1,65 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000004",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406,
+      "ask": "01JFH000000000000000000019"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-160000-1c2d3e",
+    "repo": "hgl-ai",
+    "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "fail",
+    "steps": [
+      {
+        "name": "test",
+        "status": "fail",
+        "exit": 101,
+        "wall_ms": 81000,
+        "cpu_ms": 302000,
+        "peak_bytes": 3650000000,
+        "cap_bytes": 34359738368
+      }
+    ],
+    "errors": [
+      {
+        "step": "test",
+        "file": "src/lib.rs",
+        "line": 10,
+        "col": 5,
+        "code": "E0308",
+        "message": "mismatched types",
+        "count": 1,
+        "start": 1234,
+        "end": 2345
+      }
+    ],
+    "errors_total": 1,
+    "warnings_total": 4,
+    "warnings": {
+      "unused_variables": 3,
+      "dead_code": 1
+    },
+    "log_dir": "",
+    "started_at": "20261218T160000Z",
+    "recipe_rev": 41,
+    "arch": "x86_64",
+    "source_head": "081758b904176822cd468d609fe391b124fd07d3",
+    "worktree": true,
+    "dirty": true,
+    "purpose": "iterate",
+    "unit": "builder",
+    "notify": "seat-a",
+    "reason": "cancelled"
+  }
+}

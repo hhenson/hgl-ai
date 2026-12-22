@@ -158,6 +158,8 @@ enum NoteState {
     },
 }
 
+// A wait for a seat holds its note address: the decision, the bridge and the
+// role's own event can each name one control seat in another form.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Wait {
     Note(String, String),
@@ -391,7 +393,7 @@ impl Work {
         });
         if let Some(wait) = wait {
             self.waiting
-                .insert(Wait::Note(id.into(), fleet::address(to)), wait);
+                .insert(Wait::Note(id.into(), note_address(to)), wait);
         }
     }
     pub fn waiting_on(&self, replaced: &str) -> bool {
@@ -472,13 +474,14 @@ impl Work {
         let place = e.msg.place.seq;
         let note = &b["note"];
         let worker = b.get("worker").unwrap_or(&b["binding"]["worker"]);
-        let to = fleet::address(b.get("to").filter(|v| v.is_string()).unwrap_or(worker));
+        let to = b.get("to").filter(|v| v.is_string()).unwrap_or(worker);
+        let inbox = note_address(to);
         self.bind(worker, &b["binding"]);
         if note.is_object() {
             self.note(
                 note,
                 action,
-                b["to"].as_str().unwrap_or(&to),
+                b["to"].as_str().unwrap_or(&fleet::address(to)),
                 true,
                 &e.stamp,
             );
@@ -496,7 +499,7 @@ impl Work {
                     self.row["round"] = json!(self.row["round"].as_u64().unwrap_or_default() + 1);
                 }
                 if let Some(id) = note["id"].as_str() {
-                    self.await_turn(action, id, &to, e);
+                    self.await_turn(action, id, &inbox, e);
                     let origin = match self.note_states.get_mut(id) {
                         Some(NoteState::Retired { unconfirmed, .. }) if confirmed => {
                             unconfirmed.take()
@@ -517,7 +520,7 @@ impl Work {
                 }
                 if worker.is_object() {
                     self.wait(
-                        Wait::Bound(to),
+                        Wait::Bound(inbox),
                         if matches!(action, "review" | "signoff") {
                             action
                         } else {
@@ -611,9 +614,8 @@ impl Work {
         match text(&b["phase"]) {
             "started" => {
                 self.holds.remove(&seat);
-                self.waiting.remove(&Wait::Bound(seat.clone()));
+                self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                 self.waiting.remove(&Wait::Allowance(seat.clone()));
-                self.waiting.remove(&Wait::Allowance(String::new()));
                 let role = b["role"].as_str().unwrap_or(text(&b["seat"]["role"]));
                 let name = match role {
                     "reviewer" | "review" => "REVIEWING",
@@ -721,15 +723,18 @@ impl Work {
                         self.turns.retain(|_, turn| turn.seat != seat);
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.waiting
-                            .entry(Wait::Bound(seat))
-                            .or_insert_with(|| ("turn".into(), "assign".into()));
+                            .entry(Wait::Bound(note_address(&b["seat"])))
+                            .or_insert_with(|| {
+                                let (on, kind) = first_note(b, self.fixing);
+                                (on.into(), kind.into())
+                            });
                     }
                     "held" => {
                         self.holds.insert(seat);
                     }
                     "cleared" => {
                         self.end(&seat);
-                        self.waiting.remove(&Wait::Bound(seat.clone()));
+                        self.waiting.remove(&Wait::Bound(note_address(&b["seat"])));
                         self.waiting.remove(&Wait::Allowance(seat.clone()));
                         self.turns.retain(|_, turn| turn.seat != seat);
                     }
@@ -742,7 +747,7 @@ impl Work {
                 if kind == "sendback" && self.sendbacks.insert(text(&b["note"]).into()) {
                     self.fixing = true
                 }
-                self.await_turn(kind, text(&b["note"]), &fleet::address(&b["seat"]), e);
+                self.await_turn(kind, text(&b["note"]), &note_address(&b["seat"]), e);
             }
             "evt.bridge.note" if b["state"] == "ended" => {
                 let id = text(&b["note"]);
@@ -775,14 +780,16 @@ impl Work {
                     self.wait(Wait::Report(seat, env.id.clone()), "turn", "report");
                 }
             }
-            "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
+            // A soft limit warns and the run goes on. A seat that spent its
+            // allowance says so in its turn's end or as `limited`.
+            "evt.roles.limit" => {}
             "evt.roles.receipt" | "evt.roles.signoff" => {
                 let kind = if e.kind == "evt.roles.receipt" {
                     "review"
                 } else {
                     "signoff"
                 };
-                let reviewer = fleet::address(&b["reviewer"]);
+                let reviewer = note_address(&b["reviewer"]);
                 self.waiting.retain(|key, (reason, _)| {
                     if reason != kind {
                         return true;
@@ -1122,7 +1129,11 @@ impl Work {
         if prev["name"] != name || text(&prev["for"]) != on || text(&prev["detail"]) != detail {
             let from = prev["name"].as_str().unwrap_or("QUEUED");
             let mut state = json!({"name":name,"since":e.at,"place":e.msg.place.seq});
-            if name != from || text(&prev["for"]) != on {
+            if prev["name"] == name && text(&prev["for"]) == on {
+                // Only the detail differs: the same wait goes on, and the
+                // timeline has no change to point at.
+                extend(&mut state, pick(prev, &["since", "place"]));
+            } else if name != from || text(&prev["for"]) != on {
                 row["change"] = json!({"from":from,"to":name});
                 if !on.is_empty() {
                     row["change"]["for"] = json!(on);
@@ -1134,7 +1145,7 @@ impl Work {
             if !detail.is_empty() {
                 state["detail"] = json!(detail);
             }
-            let wait = json!({"on":on,"since":e.at});
+            let wait = json!({"on":on,"since":state["since"]});
             if name == "WAITING" {
                 self.row["waits"] = wait;
                 extend(&mut self.row["waits"], pick(&state, &["detail"]));
@@ -1178,6 +1189,21 @@ impl Work {
             out.insert(format!("{key}.{}", self.part + 1), tail);
         }
         out.insert(key, self.first.clone());
+    }
+}
+
+// A binding can arrive before the decision that names its note. The role
+// tells which wait it starts. The decision corrects the detail if it differs.
+fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
+    match b["seat"]["role"].as_str().unwrap_or(text(&b["role"])) {
+        "review" | "reviewer" => ("review", "review"),
+        s if s.starts_with("review-") => ("review", "review"),
+        "architect" => ("signoff", "signoff"),
+        "debug" | "debugger" => ("turn", "debug"),
+        "test" | "test-writer" => ("turn", "write-tests"),
+        "pin" | "pin-updater" => ("turn", "pin"),
+        _ if fixing => ("turn", "sendback"),
+        _ => ("turn", "assign"),
     }
 }
 

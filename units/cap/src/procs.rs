@@ -49,6 +49,22 @@ pub struct Identity {
     pub args: Vec<OsString>,
 }
 
+/// The processes that have had a signal, so that a repeated sweep reaches new ones only.
+/// Each is named by its pid and [`Process::start_token`]: a reused pid is a new process.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(crate) struct SentOnce(std::collections::HashSet<(u32, Option<u64>)>);
+
+#[cfg(any(target_os = "macos", test))]
+impl SentOnce {
+    /// Call `send` unless this process has had the signal. A failed send is tried again.
+    pub(crate) fn send(&mut self, pid: u32, token: Option<u64>, send: impl FnOnce() -> bool) {
+        if !self.0.contains(&(pid, token)) && send() {
+            self.0.insert((pid, token));
+        }
+    }
+}
+
 /// A handle on one process; see the module documentation.
 pub struct Process {
     pid: u32,
@@ -555,6 +571,36 @@ mod imp {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_process_gets_a_repeated_signal_once() {
+        let mut sent = SentOnce::default();
+        let mut got = Vec::new();
+        // The leader (its pid is held, so it needs no token) and one worker; then a later
+        // worker; then the first worker's pid on a new process.
+        for sweep in [
+            vec![(10, None), (11, Some(1))],
+            vec![(10, None), (11, Some(1)), (12, Some(2))],
+            vec![(10, None), (11, Some(3)), (12, Some(2))],
+        ] {
+            for (pid, token) in sweep {
+                sent.send(pid, token, || {
+                    got.push((pid, token));
+                    true
+                });
+            }
+        }
+        let want = [(10, None), (11, Some(1)), (12, Some(2)), (11, Some(3))];
+        assert_eq!(got, want);
+        let mut tries = 0;
+        for delivered in [false, true, true] {
+            sent.send(13, Some(4), || {
+                tries += 1;
+                delivered
+            });
+        }
+        assert_eq!(tries, 2, "a failed send is tried again");
+    }
 
     /// RSS is field 24 of `/proc/<pid>/stat`, in pages, after a command name that may hold
     /// spaces and parentheses.
