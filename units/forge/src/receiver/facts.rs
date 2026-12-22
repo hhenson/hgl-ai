@@ -96,6 +96,15 @@ struct Pull {
     flow: i64,
 }
 
+/// The columns that say who wrote a row. The name and the kind of account are
+/// the user's own and can change without the row.
+fn author(id: &str) -> String {
+    format!(
+        "{id}, original_author_id, hex(original_author) AS original_author, \
+         (SELECT hex(u.lower_name) || ' ' || u.type FROM user u WHERE u.id = {id}) AS author"
+    )
+}
+
 /// The branch that a pull request's head really is.
 pub(super) struct Binding {
     /// A path through `_open`, so it stays valid if the forge renames the
@@ -240,10 +249,10 @@ impl Binding {
         Ok(hex::encode(Sha256::digest(text)))
     }
 
-    /// Everything the forge holds that the evidence can rest on: state and
-    /// labels of the pull request and its issues, the pull request's own text,
-    /// reviews with their text and dismissal, and the text of each code thread
-    /// and whether it is resolved. An edit can turn a P2 into a P1.
+    /// Everything the forge holds that the evidence can rest on, as `facts` of
+    /// `receiver-answer.v1` lists it. Each input of the blocking count is here:
+    /// an edit can turn a P2 into a P1, the lowest comment at a place opens its
+    /// thread, and the opener's name and commit say if and where it blocks.
     fn digest(&self, db: &mut Database, repo: u64, issues: &[u64]) -> Result<String> {
         let mut ids = vec![self.issue];
         for n in issues {
@@ -268,13 +277,17 @@ impl Binding {
                      WHERE i.issue_id = {id} ORDER BY l.id;"
                 ),
                 format!(
-                    "SELECT id, type, reviewer_id, official, commit_id, stale, dismissed, \
-                     hex(content) AS text FROM review WHERE issue_id = {id} ORDER BY id;"
+                    "SELECT id, type, {}, reviewer_team_id, official, commit_id, stale, \
+                     dismissed, hex(content) AS text FROM review \
+                     WHERE issue_id = {id} ORDER BY id;",
+                    author("reviewer_id")
                 ),
                 format!(
-                    "SELECT id, type, review_id, resolve_doer_id, invalidated, \
+                    "SELECT id, type, {}, review_id, hex(tree_path) AS path, line, \
+                     commit_sha, old_ref, resolve_doer_id, invalidated, \
                      hex(content) AS text FROM comment \
-                     WHERE issue_id = {id} AND type IN (21, 22) ORDER BY id;"
+                     WHERE issue_id = {id} AND type IN (21, 22) ORDER BY id;",
+                    author("poster_id")
                 ),
             ] {
                 hash.update(db.text(&query)?);

@@ -218,8 +218,10 @@ or follows both.
   branch that was deleted and made again. If Git has expired that entry, the
   attempt is refused.
 - **Facts:** a digest of the state and labels of the PR and the named issues, the
-  PR's title and text, the reviews with their text and dismissal, and the code
-  threads with their text and resolution. An override omits it.
+  PR's title and text, each review with its author, verdict, text, commit and
+  dismissal, and each code thread comment with its author, text, place, commits
+  and resolution. An author counts with name and kind of account. An override
+  omits it.
 - **Identity:** from a seed in the state directory, the machine, the file system
   and the repository's inode. A copy has another one, and refuses every mark that
   names the original.
