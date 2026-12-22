@@ -272,6 +272,7 @@ async fn an_order_for_a_replaced_build_ends_with_its_reason() {
 }
 
 fn settings(f: &Fleet, text: &str) {
+    let text = format!("[deploy]\nhost = 'demo'\n{text}");
     std::fs::write(f.dir.path().join("host.toml"), text).unwrap();
 }
 

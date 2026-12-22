@@ -86,6 +86,52 @@ impl History {
     }
 }
 
+// Write `[deploy.limits]` as an operator does, while the programs run.
+fn write_limits(f: &Fleet, limits: &str) {
+    let path = f.opts.file.as_ref().unwrap();
+    let mut file: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let limits = limits.parse::<toml::Table>().unwrap();
+    file["deploy"]
+        .as_table_mut()
+        .unwrap()
+        .insert("limits".into(), limits.into());
+    std::fs::write(path, toml::to_string(&file).unwrap()).unwrap();
+}
+
+// Passing builds of the landed version, each newer than the one before.
+async fn more_builds(f: &Fleet, count: usize) {
+    let mut build = f.work("builder", "build", BUILD).await;
+    build.as_object_mut().unwrap().remove("asked");
+    for n in 0..count {
+        build["id"] = json!(format!("20261218-1800{n:02}-abcdef"));
+        f.publish("builder", "built", build.clone()).await;
+    }
+}
+
+async fn checks(f: &Fleet) -> Vec<hgl_ai_kit::Check> {
+    let key = Credential::generate("signer").unwrap();
+    let mut keys = f.opts.keys.clone();
+    keys.install.push(key.public_key());
+    let opts = Options {
+        contracts: f.opts.contracts.clone(),
+        repo: f.opts.repo.clone(),
+        host: f.opts.host.clone(),
+        keys,
+        manifests: PathBuf::new(),
+        hub: String::new(),
+        credential: PathBuf::new(),
+        agent: None,
+        signer: None,
+        file: None,
+    };
+    let ctx = Ctx {
+        unit: "deploy".into(),
+        hub: f.clients["deploy"].clone(),
+    };
+    let deploy = Deploy::new(opts, key.keypair()).unwrap();
+    deploy.checks(&ctx).await
+}
+
 async fn set(f: &Fleet) -> Value {
     f.hub("deploy").doc_get(SET).await.unwrap().unwrap().value
 }
@@ -300,6 +346,81 @@ async fn a_dropped_build_or_verdict_cannot_return() {
     running.stop().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_impossible_order_sequence_names_its_report() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    edit_builder(&f, |unit| unit["journal"]["floor"] = json!(u64::MAX)).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    let why = p.blocked.unwrap();
+    assert!(
+        why.contains("journal of builder in doc.deploy.host.demo"),
+        "{why}"
+    );
+    running.stop().await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct Sink(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for Sink {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_event_ignored_at_a_fence_is_logged() {
+    let mut p = Plan::default();
+    let mut history = History::new();
+    history.land(&mut p, "builder");
+    let version = p.wanted["builder"].clone();
+    let build = p.runs.keys().next().unwrap().clone();
+    let mut old = json!(p);
+    for key in ["builds", "runs", "verdicts", "retries", "retried"] {
+        old[key] = json!({});
+    }
+    let (late_build, late_run) = ("20261217-000001-00000a", "20261217-000001-00000b");
+    let fence = "20261217-000009-000000";
+    old["fences"]["builds"] = json!({format!("builder@{version}/linux-x86_64"): fence});
+    old["fences"]["runs"] = json!({build.clone(): fence});
+    let mut p: Plan = serde_json::from_value(old).unwrap();
+    for m in [&mut history.built, &mut history.missing] {
+        m["body"]["id"] = json!(late_build);
+    }
+    history.verdict["body"]["id"] = json!(late_run);
+    let mut not_run = example("tester/evt.tester.not_run.v1.examples/ok/no-tester");
+    for (key, value) in [
+        ("id", late_run),
+        ("build", build.as_str()),
+        ("purpose", "artifact"),
+        ("kind", "release"),
+    ] {
+        not_run["body"][key] = json!(value);
+    }
+    for (event, id) in [
+        (&history.built, late_build),
+        (&history.missing, late_build),
+        (&history.verdict, late_run),
+        (&not_run, late_run),
+    ] {
+        let sink = Sink::default();
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || History::feed(&mut p, event));
+        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("WARN") && log.contains("ignored a"), "{log}");
+        assert!(log.contains(id) && log.contains(fence), "{log}");
+    }
+    assert!(p.builds.is_empty() && p.verdicts.is_empty() && p.retries.is_empty());
+}
+
 async fn replay(f: &Fleet, p: &Plan) -> Reply {
     let signed = &p.flight.as_ref().unwrap().signed;
     let mut body = json!(signed.order.operation);
@@ -317,37 +438,73 @@ async fn replay(f: &Fleet, p: &Plan) -> Reply {
     Reply::of(&reply.body).unwrap().1
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_order_is_refused_after_its_outcome_was_dropped() {
-    let (f, running) = memory().await;
+// Roll two versions in turn. `edit` changes the unit's report in between.
+async fn two_rolls(f: &Fleet, edit: impl FnOnce(&mut Value)) -> Plan {
     f.seed_builder().await;
     let helper = Fake::new(false);
     let first = f.tick().await;
     f.apply(&first, &helper).await.unwrap();
+    edit_builder(f, edit).await;
     let (build, run) = ("20261219-100000-aaaaaa", "20261219-100001-aaaaaa");
-    land_next(&f, "builder", build, run).await;
+    land_next(f, "builder", build, run).await;
     let second = f.tick().await;
     assert_eq!(second.flight.as_ref().unwrap().op().build, build);
     f.apply(&second, &helper).await.unwrap();
     assert!(f.tick().await.flight.is_none());
+    first
+}
 
+async fn edit_builder(f: &Fleet, edit: impl FnOnce(&mut Value)) {
+    let hub = f.hub("deploy");
+    let mut d = hub.doc_get(HOST).await.unwrap().unwrap();
+    edit(&mut d.value["units"]["builder"]);
+    hub.doc_update(HOST, d.value, d.revision).await.unwrap();
+}
+
+// The version it names as prior is installed again, so only the journal
+// stands between the copy and the helper.
+async fn refuse_copy(f: &Fleet, first: &Plan) {
+    edit_builder(f, |unit| {
+        unit["installed"] = json!(OLD);
+        unit["build"] = json!(BASE);
+    })
+    .await;
+    let again = Fake::new(false);
+    let error = f.apply(first, &again).await.unwrap_err();
+    assert!(error.to_string().contains("repeated completed order"));
+    assert!(again.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_of_deploy_still_refuses_every_finished_order() {
+    let (f, running) = memory().await;
+    let first = two_rolls(&f, |_| {}).await;
+    // The older agent saves the journal without the fields it does not know.
+    // It refuses an order only by its outcome.
+    edit_builder(&f, |unit| {
+        let journal = unit["journal"].as_object_mut().unwrap();
+        journal.remove("floor");
+        journal.remove("spent");
+        assert_eq!(journal["results"].as_object().unwrap().len(), 2);
+    })
+    .await;
+    refuse_copy(&f, &first).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_is_refused_after_its_outcome_was_dropped() {
+    let (f, running) = memory().await;
+    let first = two_rolls(&f, |unit| {
+        unit["failed"][OLD] = json!("x".repeat(LIMIT / 2));
+    })
+    .await;
     let old = first.flight.as_ref().unwrap();
     let report = f.report().await;
     let journal = &report["units"]["builder"]["journal"];
     assert!(journal["results"].get(old.id()).is_none());
     assert!(!set(&f).await.to_string().contains(old.id()));
-    // The version it names as prior is installed again, so only the fence
-    // stands between the copy and the helper.
-    let hub = f.hub("deploy");
-    let mut d = hub.doc_get(HOST).await.unwrap().unwrap();
-    let unit = &mut d.value["units"]["builder"];
-    unit["installed"] = json!(OLD);
-    unit["build"] = json!(BASE);
-    hub.doc_update(HOST, d.value, d.revision).await.unwrap();
-    let again = Fake::new(false);
-    let error = f.apply(&first, &again).await.unwrap_err();
-    assert!(error.to_string().contains("repeated completed order"));
-    assert!(again.calls.lock().unwrap().is_empty());
+    refuse_copy(&f, &first).await;
 
     let reply = replay(&f, &first).await;
     assert_eq!(reply.state, hgl_ai_kit::State::Refused);
@@ -382,7 +539,9 @@ async fn a_full_journal_of_finished_orders_makes_room_for_the_next() {
     f.apply(&p, &Fake::new(false)).await.unwrap();
     let report = f.report().await;
     assert_eq!(report["units"]["builder"]["build"], BUILD);
-    assert!(size(&report) < 128 * 1024, "{}", size(&report));
+    assert!(size(&report) < LIMIT / 8 * 3, "{}", size(&report));
+    let journal = &report["units"]["builder"]["journal"];
+    assert!(journal["results"].as_object().unwrap().len() > 200);
     // An order of the older service stays refused on its own ID.
     let mut old = f.tick().await;
     assert!(old.flight.is_none());
@@ -440,12 +599,202 @@ async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: f.opts.file.clone(),
     };
     Deploy::new(opts, key.keypair())
         .unwrap()
         .start(f.clients["deploy"].clone(), parse_stamp(BOOT).unwrap())
         .await
         .unwrap()
+}
+
+// The prune at a start follows `runs`. Before this, an older set named a
+// pending attempt only in `retries`, or in `retried` once it was dispatched.
+#[tokio::test(start_paused = true)]
+async fn a_start_keeps_a_pending_attempt_that_only_an_older_set_names() {
+    let (missing, next) = ("20261218-181000-010101", "20261218-181500-101010");
+    for dispatched in [false, true] {
+        let key = Credential::generate("signer").unwrap();
+        let (f, running) = signed_memory(&key).await;
+        restore_pre_upgrade(&f, false).await;
+        let reserved = f.tick().await;
+        assert_eq!(reserved.flight.as_ref().unwrap().op().build, BUILD);
+        running.stop().await.unwrap();
+        let pending = if dispatched {
+            legacy_dispatch(&f, next).await;
+            next
+        } else {
+            install_legacy_retry(&f, missing).await;
+            missing
+        };
+        let running = start(&f, &key).await;
+        let p = set(&f).await;
+        assert_eq!(p["runs"][BUILD], pending, "{dispatched}");
+        assert_eq!(p["retries"].get(pending).is_some(), !dispatched);
+
+        // The agent of the reserved order asks for fresh proof as well.
+        let local = Fake::new(false);
+        f.apply(&reserved, &local).await.unwrap();
+        assert!(local.calls.lock().unwrap().is_empty());
+        assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+        // This tick only closes the cancelled order.
+        assert!(f.tick().await.flight.is_none());
+        if !dispatched {
+            let (p, retry) = tokio::join!(
+                f.tick(),
+                f.answer("tester", "req.tester.again", json!({"id":next}))
+            );
+            assert_eq!(retry.body["id"], missing);
+            assert!(p.flight.is_none());
+        }
+        let p = f.tick().await;
+        assert!(p.flight.is_none(), "{:?}", p.flight);
+        assert_eq!(p.runs[BUILD], next);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_signed_order_for_a_dropped_build_does_not_hold_up_the_others() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    more_builds(&f, 8).await;
+    let p = f.tick().await;
+    assert!(p.builds.len() == 9 && !p.builds.contains_key(BUILD));
+    let (_, reply) = signed_roll(&f, &key, "builder", BUILD).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Refused);
+    let why = reply.reason.unwrap();
+    assert!(
+        why.contains(BUILD) && why.contains("no longer kept"),
+        "{why}"
+    );
+    f.pin(&["builder"]).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    assert_eq!(p.flight.as_ref().unwrap().op().build, DEPLOY_BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_that_a_signed_order_awaits_is_taken_after_newer_ones_were_dropped() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed_builder().await;
+    let (mut late, pass) = fresh_pair(&f).await;
+    let id = "20261218-175900-abcdef";
+    late["id"] = json!(id);
+    let mut run = pass;
+    run["build"] = json!(id);
+    run["asked"]["event"]["build"] = json!(id);
+    request_signed_roll(&f, &key, "builder", id).await;
+    more_builds(&f, 12).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.builds.len() < 12);
+    f.result(late).await;
+    f.result(run).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().build, id);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_service_takes_new_limits_and_keeps_the_last_good_ones() {
+    let (f, running) = memory().await;
+    f.seed_builder().await;
+    f.pin(&["builder"]).await;
+    more_builds(&f, 12).await;
+    assert_eq!(f.tick().await.builds.len(), 8);
+    let shown = async |level| {
+        let checks = checks(&f).await;
+        let check = checks.iter().find(|c| c.name == "set-limits").unwrap();
+        assert_eq!(check.level, level, "{}", check.detail);
+        check.detail.clone()
+    };
+    assert!(shown(hgl_ai_kit::Level::Ok).await.contains("attempts 8"));
+
+    write_limits(&f, "attempts = 3\nasks = 1\noverrides = 1");
+    assert_eq!(f.tick().await.builds.len(), 3);
+    assert!(shown(hgl_ai_kit::Level::Ok).await.contains("attempts 3"));
+    let hub = f.hub("deploy");
+    let ask = async || {
+        let draft = Draft::new("req.deploy.roll", json!({"unit":"builder","version":MAIN}));
+        let until = hub.clock().now() + chrono::Duration::seconds(30);
+        let hgl_ai_kit::Answer::Reply(reply) = hub.request(draft, until).await.unwrap() else {
+            panic!()
+        };
+        Reply::of(&reply.body).unwrap().1
+    };
+    assert_eq!(ask().await.state, hgl_ai_kit::State::Accepted);
+    let why = ask().await.reason.unwrap();
+    assert!(why.contains("limit asks is 1"), "{why}");
+
+    // Each figure is fine, but not beside the others.
+    write_limits(&f, "attempts = 2\nretire = 0.6");
+    let p = f.tick().await;
+    assert_eq!((p.builds.len(), p.limits.attempts), (3, 3));
+    let why = shown(hgl_ai_kit::Level::Warn).await;
+    assert!(why.contains("retire 0.6 < warn 0.5"), "{why}");
+    assert!(why.contains("attempts 3"), "{why}");
+
+    write_limits(&f, "attempts = 2\nretire = 0.6\nwarn = 0.7");
+    let p = f.tick().await;
+    assert_eq!((p.builds.len(), p.limits.attempts), (2, 2));
+    assert!(shown(hgl_ai_kit::Level::Ok).await.contains("warn 0.7"));
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_limit_retires_finished_orders_of_a_small_report() {
+    let (f, running) = memory().await;
+    write_limits(&f, "retire = 0.0002\nrest = 0.0001");
+    let first = two_rolls(&f, |_| {}).await;
+    let report = f.report().await;
+    let journal = &report["units"]["builder"]["journal"];
+    let old = first.flight.as_ref().unwrap();
+    assert!(journal["results"].get(old.id()).is_none(), "{journal}");
+    refuse_copy(&f, &first).await;
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_agent_takes_new_limits_and_keeps_the_last_good_ones() {
+    let (hub, _) = MemoryHub::scripted();
+    let deploy = Arc::new(hub.connect("deploy"));
+    let rules = hub.connect("rules");
+    let mut f = Fleet::new(vec![deploy.clone()], String::new());
+    f.opts.agent = Some(hgl_ai_deploy::local::Config {
+        platform: "linux-x86_64".into(),
+        units: Default::default(),
+        reboot: PathBuf::from("disabled"),
+        lock: f.dir.path().join("agent.lock"),
+    });
+    let mut reports = deploy.doc_watch(HOST).await.unwrap();
+    let mut report = async |found: &dyn Fn(&Value) -> bool| {
+        loop {
+            let limits = &reports.next().await.unwrap().unwrap().value["limits"];
+            if found(limits) {
+                return limits.clone();
+            }
+        }
+    };
+    let story = async {
+        report(&|limits| limits["restarts"] == 16).await;
+        write_limits(&f, "restarts = 5");
+        let rev = rules.doc_create(RULES, json!({})).await.unwrap();
+        report(&|limits| limits["restarts"] == 5).await;
+        write_limits(&f, "restarts = 0");
+        rules.doc_update(RULES, json!({}), rev).await.unwrap();
+        let limits = report(&|limits| !limits["refused"].is_null()).await;
+        assert_eq!(limits["restarts"], 5);
+        let checks = checks(&f).await;
+        assert!(checks.iter().any(|c| c.name == "set-limits"));
+    };
+    tokio::select! {
+        end = hgl_ai_deploy::serve(deploy.clone(), &f.opts, BOOT) => panic!("{end:?}"),
+        () = story => {}
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -469,33 +818,15 @@ async fn a_start_reduces_a_full_set_unless_a_host_is_unreadable() {
     let bad = hub.doc_create(HOST, json!({"units":1})).await.unwrap();
     start(&f, &key).await.stop().await.unwrap();
     assert!(size(&set(&f).await) > LIMIT - 8192);
-    let deploy = Deploy::new(
-        Options {
-            contracts: f.opts.contracts.clone(),
-            repo: f.opts.repo.clone(),
-            host: f.opts.host.clone(),
-            keys: f.opts.keys.clone(),
-            manifests: PathBuf::new(),
-            hub: String::new(),
-            credential: PathBuf::new(),
-            agent: None,
-            signer: None,
-        },
-        key.keypair(),
-    )
-    .unwrap();
-    let ctx = Ctx {
-        unit: "deploy".into(),
-        hub: f.clients["deploy"].clone(),
-    };
     let names = |checks: Vec<hgl_ai_kit::Check>| -> Vec<String> {
-        checks.into_iter().map(|c| c.name).collect()
+        let bad = |c: &hgl_ai_kit::Check| c.level != hgl_ai_kit::Level::Ok;
+        checks.into_iter().filter(bad).map(|c| c.name).collect()
     };
-    assert!(names(deploy.checks(&ctx).await).contains(&"set-size".into()));
+    assert!(names(checks(&f).await).contains(&"set-size".into()));
     hub.doc_delete(HOST, bad).await.unwrap();
     let running = start(&f, &key).await;
     assert!(size(&set(&f).await) < 16 * 1024);
-    assert!(names(deploy.checks(&ctx).await).is_empty());
+    assert!(names(checks(&f).await).is_empty());
     running.stop().await.unwrap();
 }
 
@@ -510,6 +841,18 @@ async fn a_full_set_is_reduced_and_rolls_on_jetstream() {
         assert!(f.tick().await.flight.is_none());
         override_builder(f, MAIN).await.unwrap();
         assert!(size(&set(f).await) < 32 * 1024);
+        // The real process reads its host file again.
+        write_limits(f, "attempts = 5");
+        assert_eq!(f.tick().await.limits.attempts, 5);
+        write_limits(f, "attempts = 0");
+        let limits = f.tick().await.limits;
+        assert_eq!(limits.attempts, 5);
+        assert!(
+            limits
+                .refused
+                .unwrap()
+                .contains("attempts must be at least 1")
+        );
     })
     .await;
 }

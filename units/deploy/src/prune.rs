@@ -1,25 +1,9 @@
 //! Both deploy documents have a size limit. Keep what a decision can still
 //! read, and a fence that refuses late copies of what was dropped.
 use super::*;
+use limits::Limits;
 use proof::{Artifact, Closed, Proof, Roll};
 use restart::Restart;
-
-/// Health warns above this size. The hub refuses a document above twice this.
-pub const WARN_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 2;
-/// Prune before the next tick above this size.
-const PRESSURE_BYTES: usize = hgl_ai_kit::hub::nats::MAX_DOC_BYTES / 4 * 3;
-/// Attempts kept beyond those in use: builds at each version and platform,
-/// passing ones apart, displaced runs of each build, and for each unit builds
-/// of versions with no known landing. So many landings of a unit keep a place.
-const ATTEMPTS: usize = 8;
-/// Rolls that can wait. An override has as many places again.
-const ASKS: usize = 64;
-/// Unsigned requests remembered by ID. A request older than those is refused.
-const REQUESTS: usize = 512;
-/// Signed orders from elsewhere. Their IDs have no order, so none is dropped.
-const SIGNED: usize = 1024;
-/// Finished restarts kept for each host.
-const RESTARTS: usize = 16;
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,8 +63,30 @@ pub(crate) fn size(v: impl Serialize) -> Result<usize> {
     Ok(serde_json::to_vec(&v)?.len())
 }
 
-fn place(a: &Artifact) -> String {
-    format!("{}@{}/{}", a.unit, a.version, a.platform)
+/// The next order's sequence. It is above every host's journal, also in a
+/// restored set.
+pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
+    let (newest, source) = hosts
+        .iter()
+        .flat_map(|(host, h)| h.units.iter().map(move |(unit, r)| (host, unit, r)))
+        .map(|(host, unit, r)| (r.journal.newest(), Some((host, unit))))
+        .chain([(p.orders, None)])
+        .max()
+        .unwrap_or_default();
+    newest.checked_add(1).with_context(|| match source {
+        Some((host, unit)) => format!(
+            "order sequence exhausted by the journal of {unit} in {}",
+            host_key(host)
+        ),
+        None => format!("order sequence exhausted in {SET}"),
+    })
+}
+
+fn place(unit: &str, version: &str, platform: &str) -> String {
+    format!("{unit}@{version}/{platform}")
+}
+fn place_of(a: &Artifact) -> String {
+    place(&a.unit, &a.version, &a.platform)
 }
 
 impl Plan {
@@ -121,16 +127,39 @@ impl Plan {
         runs.push(run.into());
     }
 
-    /// An unknown build that is no newer than one dropped at its place.
+    /// The newest build dropped at a place, if an unknown one is no newer.
+    pub(crate) fn build_fence(
+        &self,
+        id: &str,
+        unit: &str,
+        version: &str,
+        platform: &str,
+    ) -> Option<&str> {
+        if self.builds.contains_key(id)
+            || self.unbuilt.contains_key(id)
+            || self.build_dispatches.contains_key(id)
+        {
+            return None;
+        }
+        let fences = &self.fences.as_ref()?.builds;
+        let fence = fences.get(&place(unit, version, platform))?;
+        (id <= fence.as_str()).then_some(fence)
+    }
+
+    /// An unknown build that is no newer than one dropped at its place. Its
+    /// event is ignored, so say why: the unit only shows that it waits.
     pub(crate) fn late_build(&self, id: &str, b: &Value) -> bool {
-        !self.builds.contains_key(id)
-            && !self.unbuilt.contains_key(id)
-            && !self.build_dispatches.contains_key(id)
-            && self
-                .fences
-                .as_ref()
-                .and_then(|f| f.builds.get(&place(&Artifact::from_summary(b, 0))))
-                .is_some_and(|fence| id <= fence.as_str())
+        // The order that pins it was taken before the fence passed it.
+        if self.pinned_build(id) {
+            return false;
+        }
+        let a = Artifact::from_summary(b, 0);
+        let Some(fence) = self.build_fence(id, &a.unit, &a.version, &a.platform) else {
+            return false;
+        };
+        let place = place(&a.unit, &a.version, &a.platform);
+        tracing::warn!(build = %id, %fence, %place, "ignored a build no newer than a dropped one");
+        true
     }
 
     // A landing came after some results of the unit without one were
@@ -141,22 +170,26 @@ impl Plan {
             return;
         };
         for platform in platforms.as_array().into_iter().flatten() {
-            let key = format!("{unit}@{version}/{}", string(platform));
+            let key = place(unit, version, string(platform));
             raise(&mut fences.builds, &key, newest);
         }
     }
 
     /// An unknown run that is no newer than one dropped for its build.
     pub(crate) fn late_run(&self, id: &str, build: &str) -> bool {
-        !self.verdicts.contains_key(id)
-            && !self.retries.contains_key(id)
-            && !self.superseded_runs.contains(id)
-            && self.runs.get(build).is_none_or(|run| run != id)
-            && self
-                .fences
-                .as_ref()
-                .and_then(|f| f.runs.get(build))
-                .is_some_and(|fence| id <= fence.as_str())
+        if self.verdicts.contains_key(id)
+            || self.retries.contains_key(id)
+            || self.superseded_runs.contains(id)
+            || self.runs.get(build).is_some_and(|run| run == id)
+        {
+            return false;
+        }
+        let fence = self.fences.as_ref().and_then(|f| f.runs.get(build));
+        let Some(fence) = fence.filter(|fence| id <= fence.as_str()) else {
+            return false;
+        };
+        tracing::warn!(run = %id, %fence, %build, "ignored a run no newer than a dropped one");
+        true
     }
 
     /// An unknown answer to a hold no newer than one dropped for its host.
@@ -180,29 +213,39 @@ impl Plan {
         now: String,
         mut roll: Roll,
     ) -> Result<bool> {
+        let limits = self.limits.values;
         let fences = self.fences.get_or_insert_default();
         if self.seen.contains(id) || fences.requests.contains_key(id) {
             return Ok(false);
         }
-        if self.asks.len() >= ASKS {
+        if self.asks.len() >= limits.asks {
             self.close_retried(&now);
         }
         let fences = self.fences.get_or_insert_default();
-        let room = if roll.force.is_some() { 2 * ASKS } else { ASKS };
-        ensure!(self.asks.len() < room, "too many rolls are waiting");
+        let (room, key) = if roll.force.is_some() {
+            (limits.asks + limits.overrides, "asks + overrides")
+        } else {
+            (limits.asks, "asks")
+        };
+        ensure!(
+            self.asks.len() < room,
+            "too many rolls are waiting, limit {key} is {room}"
+        );
         if roll.signed.is_some() {
             ensure!(
-                self.seen.len() < SIGNED + fences.legacy,
-                "signed order history is full, use deploy override roll"
+                self.seen.len() < limits.signed + fences.legacy,
+                "signed order history is full, limit signed is {}, use deploy override roll",
+                limits.signed
             );
             self.seen.insert(id.into());
         } else {
             ensure!(
                 time > fences.requests_before,
-                "request is older than the request history"
+                "request is older than the request history, limit requests is {}",
+                limits.requests
             );
             fences.requests.insert(id.into(), time.clone());
-            while fences.requests.len() > REQUESTS {
+            while fences.requests.len() > limits.requests {
                 let (oldest, time) = fences
                     .requests
                     .iter()
@@ -290,7 +333,7 @@ impl Plan {
     pub(crate) fn trim_closed(&mut self) {
         let mut extra = self.closed.len().saturating_sub(self.requests.closed);
         if let Ok(size) = size(&*self) {
-            let mut over = size.saturating_sub(PRESSURE_BYTES);
+            let mut over = size.saturating_sub(Limits::bytes(self.limits.pressure));
             for (n, closed) in self.closed.iter().enumerate() {
                 let bytes = self::size(closed).unwrap_or_default() + 1;
                 if n >= extra {
@@ -424,7 +467,7 @@ impl Plan {
         let all = self.fences.get_or_insert_default();
         let fences = &mut all.drains;
         for (name, answers) in &mut self.drains {
-            let extra = answers.len().saturating_sub(RESTARTS);
+            let extra = answers.len().saturating_sub(self.limits.values.restarts);
             let old: Vec<_> = answers.keys().take(extra).copied().collect();
             for id in old {
                 if hosts.get(name).is_none_or(|h| {
@@ -529,26 +572,27 @@ impl Proof<'_> {
                 }
                 continue;
             }
-            places.entry(place(a)).or_default().push((id, a));
+            places.entry(place_of(a)).or_default().push((id, a));
             // Without a sequence nothing shows that it was superseded.
             if a.seq == 0 && p.retries.contains_key(id) {
                 walk.build(p, id);
             }
         }
+        let most = p.limits.attempts;
         for attempts in places.values_mut() {
             attempts.sort_by_key(|(_, a)| std::cmp::Reverse(a.seq));
             let (_, a) = attempts[0];
             if let Some((id, _)) = p.latest_attempt(&a.unit, &a.version, &a.platform, None) {
                 walk.build(p, id);
             }
-            let passed = attempts.iter().filter(|(_, a)| a.passed).take(ATTEMPTS);
-            for (id, _) in attempts.iter().take(ATTEMPTS).chain(passed) {
+            let passed = attempts.iter().filter(|(_, a)| a.passed).take(most);
+            for (id, _) in attempts.iter().take(most).chain(passed) {
                 walk.build(p, id);
             }
         }
         for attempts in unlanded.values_mut() {
             attempts.sort_by_key(|(_, a)| std::cmp::Reverse(a.seq));
-            for (id, _) in attempts.iter().take(ATTEMPTS) {
+            for (id, _) in attempts.iter().take(most) {
                 walk.build(p, id);
             }
         }
@@ -569,7 +613,7 @@ impl Proof<'_> {
             // A late one was displaced last and still is the oldest.
             let runs_at = p.places.as_ref().map(|p| &p.runs);
             runs.sort_by_key(|run| runs_at.and_then(|at| at.get(run)).copied());
-            for run in runs.drain(..runs.len().saturating_sub(ATTEMPTS)) {
+            for run in runs.drain(..runs.len().saturating_sub(most)) {
                 raise(&mut fences.runs, build, &run);
             }
             for run in runs {
@@ -591,10 +635,10 @@ impl Proof<'_> {
                     raise(&mut fences.unlanded, &a.unit, id);
                 }
             } else {
-                raise(&mut fences.builds, &place(a), id);
+                raise(&mut fences.builds, &place_of(a), id);
                 // Its retry can be dispatched and still unanswered.
                 if let Some(next) = p.retried.get(id).filter(|next| !keep.contains(*next)) {
-                    raise(&mut fences.builds, &place(a), next);
+                    raise(&mut fences.builds, &place_of(a), next);
                 }
             }
         }
@@ -625,7 +669,7 @@ impl Proof<'_> {
             // one whose landing is still to come.
             let mut last: Vec<_> = versions.iter().map(|(v, at)| (*at, v.clone())).collect();
             last.sort_unstable_by(|a, b| b.cmp(a));
-            last.truncate(ATTEMPTS);
+            last.truncate(most);
             versions.retain(|version, at| {
                 last.contains(&(*at, version.clone()))
                     || live.contains(&(unit.clone(), version.clone()))
@@ -713,7 +757,7 @@ impl Proof<'_> {
 
     pub(crate) async fn relieve(&self, p: &mut Plan) -> Result<()> {
         p.trim_closed();
-        if size(&*p)? > PRESSURE_BYTES
+        if size(&*p)? > Limits::bytes(p.limits.pressure)
             && let Err(e) = self.reduce(p).await
         {
             // The save decides. Until the hub refuses it there is room.
@@ -728,6 +772,7 @@ impl Host {
         for (unit, r) in &mut self.units {
             r.prune(unit, p);
         }
+        self.make_room()?;
         if size(&*self)? <= round::ADMIT_LIMIT {
             for r in self.units.values_mut() {
                 // This stop came before any work. There is room again.
@@ -742,9 +787,47 @@ impl Host {
         Ok(())
     }
 
+    /// Retire the oldest finished orders of a large report. An older agent
+    /// does not know the journal's fences, so after a rollback of deploy it
+    /// refuses only the orders whose outcome is still here.
+    pub(crate) fn make_room(&mut self) -> Result<()> {
+        if size(&*self)? <= Limits::bytes(self.limits.retire) {
+            return Ok(());
+        }
+        let rest = Limits::bytes(self.limits.rest);
+        let mut finished = Vec::new();
+        for (unit, r) in &mut self.units {
+            // Recovery of an order under way still reads its outcome.
+            if matches!(r.state, State::Idle | State::Broken) {
+                r.journal.forget_refusals();
+                for (sequence, id, outcome) in r.journal.finished() {
+                    // At most this much goes: `dirty` can hold the ID too.
+                    let bytes = size(outcome)? + 2 * id.len() + 8;
+                    finished.push((sequence, unit.clone(), id.to_owned(), bytes));
+                }
+            }
+        }
+        finished.sort();
+        let mut finished = finished.into_iter().peekable();
+        while finished.peek().is_some() {
+            let mut excess = size(&*self)?.saturating_sub(rest);
+            if excess == 0 {
+                break;
+            }
+            while excess > 0
+                && let Some((_, unit, id, bytes)) = finished.next()
+            {
+                let r = self.units.get_mut(&unit).context("missing unit")?;
+                r.journal.retire(&id);
+                excess = excess.saturating_sub(bytes);
+            }
+        }
+        Ok(())
+    }
+
     /// Drop finished restarts that neither the rules nor the set still name.
     pub(crate) fn drop_restarts(&mut self, holds: &Set<u64>, answers: Option<&Map<u64, Value>>) {
-        let extra = self.restarts.len().saturating_sub(RESTARTS);
+        let extra = self.restarts.len().saturating_sub(self.limits.restarts);
         let old: Vec<_> = self
             .restarts
             .iter()
@@ -761,13 +844,8 @@ impl Host {
 }
 
 impl Record {
-    /// Keep failures that the plan could still select. Finished orders
-    /// become the journal's replay fence.
+    /// Keep failures that the plan could still select.
     pub(crate) fn prune(&mut self, unit: &str, p: &Plan) {
-        // Recovery of an order under way still reads its outcome.
-        if matches!(self.state, State::Idle | State::Broken) {
-            self.journal.retire();
-        }
         // No landing yet: the set cannot say which versions are gone.
         let Some(landed) = p.landed.get(unit) else {
             return;
@@ -787,6 +865,10 @@ mod tests {
     use super::*;
 
     const RUN: &str = "20261218-1722";
+
+    fn limits() -> Limits {
+        Limits::default()
+    }
 
     fn plan() -> Plan {
         Plan {
@@ -820,7 +902,7 @@ mod tests {
     fn a_request_older_than_the_history_is_refused() {
         let mut p = plan();
         let time = |n: usize| format!("20261218T{n:06}Z");
-        for n in 1..=REQUESTS + 5 {
+        for n in 1..=limits().requests + 5 {
             assert!(
                 p.take_request(&format!("r{n}"), time(n), time(n), roll())
                     .unwrap(),
@@ -832,7 +914,7 @@ mod tests {
             );
             p.asks.clear();
         }
-        assert_eq!(p.fences.as_ref().unwrap().requests.len(), REQUESTS);
+        assert_eq!(p.fences.as_ref().unwrap().requests.len(), limits().requests);
         for n in 1..=5 {
             assert!(
                 p.take_request(&format!("r{n}"), time(n), time(n), roll())
@@ -887,7 +969,7 @@ mod tests {
             p.asks.insert(n.to_string(), roll());
             p.close(&n.to_string(), &reason, "now");
         }
-        assert!(size(&p).unwrap() <= PRESSURE_BYTES);
+        assert!(size(&p).unwrap() <= Limits::bytes(limits().pressure));
         assert!(p.closed.len() > 100 && p.closed.last().unwrap().id == "399");
         p.requests.closed = 3;
         p.trim_closed();
@@ -927,14 +1009,16 @@ mod tests {
         };
         let time = || "20261218T000001Z".to_owned();
         let mut p = Plan {
-            seen: (0..SIGNED + 5).map(|n| format!("old{n}")).collect(),
+            seen: (0..limits().signed + 5)
+                .map(|n| format!("old{n}"))
+                .collect(),
             ..Default::default()
         };
         p.seen.insert(digest("an order of its own"));
         p.fence_legacy();
-        assert_eq!(p.seen.len(), SIGNED + 5);
+        assert_eq!(p.seen.len(), limits().signed + 5);
         let mut p: Plan = serde_json::from_value(json!(p)).unwrap();
-        for n in 0..SIGNED {
+        for n in 0..limits().signed {
             assert!(
                 p.take_request(&format!("s{n}"), time(), time(), signed())
                     .unwrap()
@@ -950,7 +1034,7 @@ mod tests {
     fn an_override_still_has_room_when_ordinary_rolls_fill_the_queue() {
         let mut p = plan();
         let time = || "20261218T000001Z".to_owned();
-        for n in 0..ASKS {
+        for n in 0..limits().asks {
             p.take_request(&format!("r{n}"), time(), time(), roll())
                 .unwrap();
         }
@@ -1005,7 +1089,7 @@ mod tests {
         assert_eq!(host.restarts.len(), 40);
         let hosts = Map::from([("demo".to_owned(), host)]);
         p.drop_drains(&hosts, &Map::new());
-        assert_eq!(p.drains["demo"].len(), RESTARTS + 1);
+        assert_eq!(p.drains["demo"].len(), limits().restarts + 1);
         assert!(p.drains["demo"].contains_key(&3));
         // A copy of a dropped answer would start the restart again.
         assert!(p.late_drain("demo", 0) && p.late_drain("demo", 23));
@@ -1014,7 +1098,7 @@ mod tests {
         host.drop_restarts(&Set::from([5]), p.drains.get("demo"));
         let left: Vec<_> = host.restarts.keys().copied().collect();
         assert_eq!(left[..3], [3, 5, 24]);
-        assert_eq!(left.len(), RESTARTS + 2);
+        assert_eq!(left.len(), limits().restarts + 2);
     }
 
     #[test]
@@ -1070,12 +1154,9 @@ mod tests {
         assert_eq!(host.units["builder"].state, State::Idle);
         assert_eq!(host.units["builder"].reason, None);
         assert_eq!(host.units["tester"].state, State::Broken);
-        for unit in ["builder", "tester"] {
-            let journal = &host.units[unit].journal;
-            assert!(journal.results.is_empty() && journal.taken("order"));
+        for r in host.units.values() {
+            assert!(r.journal.results.contains_key("order"), "there is room");
         }
-        // An order under way keeps its outcome.
-        assert!(host.units["rules"].journal.results.contains_key("order"));
         full.prune(&plan()).unwrap();
         assert_eq!(full.units["builder"].state, State::Broken);
         // Once the plan knows the unit's versions, the failure goes too.
@@ -1083,6 +1164,98 @@ mod tests {
         p.landed.insert("builder".into(), Map::new());
         full.prune(&p).unwrap();
         assert_eq!(full.units["builder"].state, State::Idle);
+    }
+
+    #[test]
+    fn a_large_report_retires_its_oldest_finished_orders() {
+        let outcome = || agent::Outcome {
+            state: "x".repeat(400),
+            signer: Some("install/U".into()),
+            ..Default::default()
+        };
+        let own = |n: u64| order_id(n, &digest(n));
+        let mut host = Host::default();
+        for (unit, state) in [
+            ("builder", State::Idle),
+            ("rules", State::Verifying),
+            ("tester", State::Broken),
+        ] {
+            let r = Record {
+                deploy: DeployRecord {
+                    state,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            host.units.insert(unit.into(), r);
+        }
+        let add = |host: &mut Host, unit: &str, id: String| {
+            let journal = &mut host.units.get_mut(unit).unwrap().journal;
+            journal.dirty.insert(id.clone());
+            journal.results.insert(id, outcome());
+        };
+        // The orders of an older service, then ours, in turn on two units.
+        for n in 0..50 {
+            add(&mut host, "builder", digest(n));
+        }
+        add(&mut host, "rules", own(1));
+        let retire = Limits::bytes(limits().retire);
+        let rest = Limits::bytes(limits().rest);
+        let mut n = 1;
+        while size(&host).unwrap() <= retire - 1024 {
+            n += 1;
+            add(&mut host, ["builder", "tester"][n as usize % 2], own(n));
+        }
+        let before = json!(host);
+        host.make_room().unwrap();
+        assert_eq!(json!(host), before, "there is room");
+        for _ in 0..4 {
+            n += 1;
+            add(&mut host, ["builder", "tester"][n as usize % 2], own(n));
+        }
+        host.make_room().unwrap();
+        let bytes = size(&host).unwrap();
+        assert!(bytes <= rest && bytes > rest - 1024, "{bytes}");
+        // Recovery reads the outcome of an order under way.
+        assert!(host.units["rules"].journal.results.contains_key(&own(1)));
+        let journal = |n: u64| &host.units[["builder", "tester"][n as usize % 2]].journal;
+        let kept = |n: &u64| journal(*n).results.contains_key(&own(*n));
+        let oldest = (2..=n).find(kept).unwrap();
+        assert!(oldest > 2 && (oldest..=n).all(|n| kept(&n)), "{oldest}");
+        for n in 2..=n {
+            assert!(journal(n).taken(&own(n)), "{n}");
+            assert_eq!(journal(n).dirty.contains(&own(n)), kept(&n));
+        }
+        assert!(!journal(n).taken(&own(n + 2)));
+        let builder = &host.units["builder"].journal;
+        for n in 0..50 {
+            let id = digest(n);
+            assert!(builder.taken(&id) && !builder.results.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn an_exhausted_order_sequence_names_its_source() {
+        let mut host = Host::default();
+        for (unit, newest) in [("builder", 7), ("tester", u64::MAX)] {
+            let mut r = Record::default();
+            r.journal
+                .results
+                .insert(order_id(newest, &digest(unit)), Default::default());
+            host.units.insert(unit.into(), r);
+        }
+        let mut hosts = Map::from([("bad".to_owned(), host), ("good".into(), Host::default())]);
+        let mut p = plan();
+        p.orders = 9;
+        let error = next_order(&p, &hosts).unwrap_err().to_string();
+        assert!(error.contains("tester in doc.deploy.host.bad"), "{error}");
+        hosts.get_mut("bad").unwrap().units.remove("tester");
+        assert_eq!(next_order(&p, &hosts).unwrap(), 10);
+        p.orders = 2;
+        assert_eq!(next_order(&p, &hosts).unwrap(), 8);
+        p.orders = u64::MAX;
+        let error = next_order(&p, &hosts).unwrap_err().to_string();
+        assert!(error.contains(SET), "{error}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1121,9 +1294,9 @@ mod tests {
         }
         p.build_dispatches.insert(id(1000), 1001);
         proof.prune(&mut p, &Map::new()).await.unwrap();
-        assert_eq!(p.builds.len(), ATTEMPTS + 1);
+        assert_eq!(p.builds.len(), limits().attempts + 1);
         assert_eq!(p.retried[&id(0)], id(1000));
-        assert_eq!(p.retried.len(), ATTEMPTS + 1);
+        assert_eq!(p.retried.len(), limits().attempts + 1);
         assert_eq!(p.build_dispatches[&id(1000)], 1001);
         assert_eq!(p.last_retry(&id(0)).unwrap(), id(1000));
         let event = |n| {

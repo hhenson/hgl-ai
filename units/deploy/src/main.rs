@@ -5,7 +5,7 @@ use hgl_ai_kit::{
     clock::utc_stamp,
     hub::{cred::Credential, nats::NatsHub},
 };
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
 use hgl_ai_kit::command::{self as cli, Command, Ctx, Done};
 
@@ -18,12 +18,11 @@ impl Command for Cli {
         env!("CARGO_PKG_VERSION")
     }
     fn run(&self, ctx: &Ctx) -> Result<Done> {
-        let host_file = ctx.host_file()?;
-        let options = Options::load(&host_file)?;
+        let options = Options::load(&ctx.host_file()?)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let value = runtime.block_on(run(options, host_file, &ctx.args))?;
+        let value = runtime.block_on(run(options, &ctx.args))?;
         Ok(Done::new(
             value.clone(),
             serde_json::to_string_pretty(&value)?,
@@ -35,7 +34,7 @@ fn main() -> std::process::ExitCode {
     cli::main(&Cli)
 }
 
-async fn run(options: Options, host_file: PathBuf, args: &[String]) -> Result<serde_json::Value> {
+async fn run(options: Options, args: &[String]) -> Result<serde_json::Value> {
     let hub =
         Arc::new(NatsHub::connect(&options.hub, &options.credential, Arc::new(UtcClock)).await?);
     match args
@@ -48,8 +47,7 @@ async fn run(options: Options, host_file: PathBuf, args: &[String]) -> Result<se
             let signer =
                 Credential::read(options.signer.as_deref().context("missing signer")?)?.keypair();
             let boot = hgl_ai_kit::way::boot().context("cannot read boot")?;
-            let deploy = Deploy::new(options, signer)?.host_file(host_file);
-            let mut running = deploy.start(hub, boot).await?;
+            let mut running = Deploy::new(options, signer)?.start(hub, boot).await?;
             let mut watch = upgrade::watch_binary();
             tokio::select! {_=upgrade::fired(&mut watch)=>running.stop().await?,_=running.wait(|_|false)=>running.join().await?,}
             std::process::exit(upgrade::EXIT_RESTART);

@@ -72,6 +72,7 @@ pub struct Plan {
     // Absent only in a set that an older service wrote. See `load`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fences: Option<prune::Fences>,
+    pub limits: limits::InForce,
     // Sequence of the newest order this service signed.
     pub orders: u64,
     pub flight: Option<Flight>,

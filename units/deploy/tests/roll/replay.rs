@@ -255,6 +255,7 @@ async fn give_again(f: &Fleet, m: &Message) {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: f.opts.file.clone(),
     };
     let deploy = Deploy::new(opts, key.keypair()).unwrap();
     let ctx = Ctx {
