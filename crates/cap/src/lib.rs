@@ -407,16 +407,20 @@ fn systemctl(args: &[&str]) -> bool {
     )
 }
 
-/// Give the slice `name` the turn's limit (a runtime drop-in; the slice is loaded on
-/// first use). Whether it worked.
-fn make_slice(name: &str, spec: &CapSpec) -> bool {
-    systemctl(&[
+/// Give the slice `name` the turn's limits (a runtime drop-in; the slice is loaded on
+/// first use): its memory, and `cpus` cores' time if set. Whether it worked.
+fn make_slice(name: &str, spec: &CapSpec, cpus: Option<u32>) -> bool {
+    let memory = format!("MemoryMax={}", spec.mem_bytes);
+    let quota = cpus.map(|n| format!("CPUQuota={}%", u64::from(n) * 100));
+    let mut args = vec![
         "set-property",
         "--runtime",
         name,
-        &format!("MemoryMax={}", spec.mem_bytes),
+        &memory,
         "MemorySwapMax=0",
-    ])
+    ];
+    args.extend(quota.as_deref());
+    systemctl(&args)
 }
 
 /// Stop the slice and remove its drop-in. `--no-block`: a process still in it is the
@@ -512,6 +516,7 @@ pub struct CapCommand {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     slice: Option<String>,
+    slice_cpus: Option<u32>,
     /// The slice is the command's recorded container ([`container`]): `systemd-run`
     /// makes it, and the recorder empties and stops it.
     container_slice: bool,
@@ -540,6 +545,7 @@ impl CapCommand {
             stdout: None,
             stderr: None,
             slice: None,
+            slice_cpus: None,
             container_slice: false,
             unit: None,
             group: false,
@@ -553,6 +559,13 @@ impl CapCommand {
     /// The slice is stopped when the run ends. Ignored by [`Method::Rlimit`].
     pub fn slice(mut self, name: impl Into<String>) -> CapCommand {
         self.slice = Some(name.into());
+        self
+    }
+
+    /// Limit the slice of [`CapCommand::slice`] to this many cores' time (hgl-ai#3051),
+    /// shared by the command and every cap inside it. `None` sets no limit.
+    pub fn slice_cpus(mut self, cpus: Option<u32>) -> CapCommand {
+        self.slice_cpus = cpus;
         self
     }
 
@@ -651,7 +664,7 @@ impl CapCommand {
                         }
                         Some(s.clone())
                     }
-                    Some(s) if valid_slice(s) && make_slice(s, &self.spec) => {
+                    Some(s) if valid_slice(s) && make_slice(s, &self.spec, self.slice_cpus) => {
                         own_slice = Some(s.clone());
                         Some(s.clone())
                     }

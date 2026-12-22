@@ -169,6 +169,7 @@ failover_cooldown = "1h"               # back to the primary binding after a fai
 disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
 reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
 target_budget_gb = 50                  # decimal GB before a task tree's build dir is named in disk alerts
+# turn_cpus = 4                        # cores of one agent turn's tree on Linux (its slice); default no limit
 # cap_reserve_gib = 46                 # GiB `hgl-ai cap` leaves free on Linux (ROLE-17); default a quarter of RAM
 
 # [bridge]

@@ -738,6 +738,9 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   `step_reserve_gib` (default 24) by at least its largest step. If the host cannot be
   read, or could never hold the cap, nothing runs and the status is 125.
   `packaging/memcap` is `hgl-ai cap` under its old name.
+  `[limits] turn_cpus` limits the CPU time of a turn's slice, builds included, to that
+  many cores. The bridge is outside every turn's slice, so its own work is not slowed.
+  A host's own `app-.slice.d` drop-in with a `CPUQuota` can override it; remove that one.
 - **ROLE-18 — Disk.** Free space is in decimal GB (10^9 bytes) everywhere. The
   desk stops below 170 GB free. Each bridge makes no new tree (`assign`, `review`,
   a moved task's tree), in `drain` mode too, when `work_root` has less than its configured

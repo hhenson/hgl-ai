@@ -48,6 +48,7 @@ impl Screen<'_> {
                     .limits
                     .memcap_gb
                     .saturating_mul(1 << 30),
+                cpus: self.bridge.config().limits.turn_cpus,
                 deadline: deadline.min(Instant::now() + Duration::from_secs(60)),
                 max_line: 64 * 1024,
                 kill_grace: self.bridge.options().kill_grace,

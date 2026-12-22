@@ -160,7 +160,7 @@ impl StepSlice {
     pub fn limit(name: &str, spec: &crate::CapSpec) -> std::io::Result<Self> {
         let dir = container_cgroup(name, None)
             .ok_or_else(|| std::io::Error::other("cannot locate recorded step slice"))?;
-        if !crate::make_slice(name, spec) {
+        if !crate::make_slice(name, spec, None) {
             return Err(std::io::Error::other(format!(
                 "cannot set {name} memory limit"
             )));

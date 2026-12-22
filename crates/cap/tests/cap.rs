@@ -659,6 +659,48 @@ fn a_dead_bridges_turn_slice_is_removed() {
         .output();
 }
 
+/// hgl-ai#3051: a turn's slice gets its CPU limit, over the command and the caps inside
+/// it; without one it gets none. This reads the slice's own drop-ins: a host may have
+/// others for every turn, which apply too.
+#[test]
+fn a_turn_slice_gets_its_cpu_limit() {
+    if Method::detect() != Method::Scope {
+        eprintln!("skipped: systemd-run --user --scope is not available here");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let unit = |name: &str, cpus| {
+        let slice = hgl_ai_cap::turn_slice(&format!("cap-test-{name}-{}", std::process::id()));
+        let mut cmd = sh("systemctl --user cat \"$HGL_AI_SLICE\"");
+        cmd.env("TMPDIR", tmp.path());
+        let mut child = CapCommand::new(CapSpec::new(128 * MIB), &cmd)
+            .method(Method::Scope)
+            .slice(&slice)
+            .slice_cpus(cpus)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = String::new();
+        child
+            .take_stdout()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(child.wait().unwrap().status, 0);
+        assert!(
+            out.contains(&format!("{slice}.d/50-MemoryMax.conf")),
+            "{out}"
+        );
+        (out, format!("{slice}.d/50-CPUQuota.conf"))
+    };
+    let (out, file) = unit("cpus", Some(3));
+    let own = out.split_once(&file).unwrap_or_else(|| panic!("{out}")).1;
+    let own = own.split("\n# /").next().unwrap();
+    assert!(own.contains("CPUQuota=300.00%"), "{out}");
+    let (out, file) = unit("nocpus", None);
+    assert!(!out.contains(&file), "{out}");
+}
+
 /// 70 GiB for caps: two of 40 do not fit together.
 #[cfg(target_os = "linux")]
 fn shared_host(space: &str) -> hgl_ai_cap::admission::Host {
