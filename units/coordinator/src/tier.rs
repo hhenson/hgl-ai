@@ -14,37 +14,6 @@ pub struct LandingSettings {
 struct Landing {
     #[serde(rename = "overriders")]
     _overriders: Vec<String>,
-    // The lander acts on these; the coordinator only refuses a malformed row.
-    #[serde(default, rename = "revoked")]
-    _revoked: Vec<Revoked>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Revoked {
-    #[serde(rename = "identity")]
-    _identity: BridgeIdentity,
-    #[serde(default, rename = "through_seq")]
-    _through_seq: Option<NonZeroU64>,
-}
-
-// bridge.<host>: one fleet host token of 1 to 32 characters of a-z, 0-9 and
-// hyphen, not starting with a hyphen.
-#[derive(Debug, Deserialize)]
-#[serde(try_from = "String")]
-struct BridgeIdentity;
-impl TryFrom<String> for BridgeIdentity {
-    type Error = &'static str;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let host = value.strip_prefix("bridge.").unwrap_or_default();
-        let mut chars = host.chars();
-        let first = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-        let rest = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        (first && rest && host.len() <= 32)
-            .then_some(Self)
-            .ok_or("invalid revoked identity")
-    }
 }
 
 #[derive(Debug, Deserialize)]
