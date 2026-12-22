@@ -48,6 +48,54 @@ pub(crate) fn webhook_hosts(text: &str) -> Result<Option<String>> {
     Ok(ini.get("webhook", "ALLOWED_HOST_LIST").map(str::to_owned))
 }
 
+/// The same settings with webhooks to this host allowed besides what is there.
+pub(crate) fn with_loopback(text: &str) -> Result<String> {
+    const KEY: &str = "ALLOWED_HOST_LIST";
+    let old = webhook_hosts(text)?.unwrap_or_default();
+    // Forgejo's own default, which a list replaces.
+    let old = if old.trim().is_empty() {
+        "external"
+    } else {
+        old.trim()
+    };
+    ensure!(
+        old.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ,.:/*_-".contains(&b)),
+        "unknown form of [webhook] {KEY}"
+    );
+    let new = format!("{KEY} = {}, loopback", old.trim_end_matches([',', ' ']));
+    let (mut section, mut header, mut at) = ("", None, None);
+    let mut lines: Vec<&str> = text.lines().collect();
+    for (n, l) in lines.iter().enumerate() {
+        let l = l.trim();
+        if let Some((name, _)) = l.strip_prefix('[').and_then(|h| h.rsplit_once(']')) {
+            section = name;
+            if section == "webhook" {
+                header = Some(n);
+            }
+        } else if section == "webhook"
+            && l.split_once(['=', ':'])
+                .is_some_and(|(k, _)| k.trim() == KEY)
+        {
+            at = Some(n);
+        }
+    }
+    match (at, header) {
+        // The last one is in force.
+        (Some(n), _) => lines[n] = &new,
+        (None, Some(n)) => lines.insert(n + 1, &new),
+        (None, None) => lines.extend(["", "[webhook]", &new]),
+    }
+    let out = lines.join("\n") + "\n";
+    let (before, after) = (ini::Ini::parse(text)?, ini::Ini::parse(&out)?);
+    ensure!(
+        before.same_but(&after, "webhook", KEY)
+            && crate::access::reaches_loopback(after.get("webhook", KEY)),
+        "cannot change [webhook] {KEY} alone"
+    );
+    Ok(out)
+}
+
 /// `new` names the units whose bucket this installation has yet to make.
 pub(crate) fn check_established(
     store: &Path,
@@ -106,6 +154,33 @@ pub fn check(report: Report) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_joins_the_webhook_hosts_and_nothing_else_changes() {
+        let new = |text: &str| with_loopback(text).unwrap();
+        assert_eq!(
+            new(
+                "A = 1\n[webhook]\n# why\nALLOWED_HOST_LIST = external, 10.0.0.0/8 ; x\nB = 2\n[c]\nD=3\n"
+            ),
+            "A = 1\n[webhook]\n# why\nALLOWED_HOST_LIST = external, 10.0.0.0/8, loopback\nB = 2\n[c]\nD=3\n"
+        );
+        // Without a list the forge's own default stays allowed.
+        let list = "ALLOWED_HOST_LIST = external, loopback\n";
+        assert_eq!(new("[webhook]\nB = 2"), format!("[webhook]\n{list}B = 2\n"));
+        assert_eq!(
+            new("[a]\nB = 2\n"),
+            format!("[a]\nB = 2\n\n[webhook]\n{list}")
+        );
+        assert_eq!(
+            new("[webhook]\nALLOWED_HOST_LIST =\n"),
+            format!("[webhook]\n{list}")
+        );
+        // A later section of the same name wins, as in the forge.
+        let two = "[webhook]\nALLOWED_HOST_LIST = a\n[x]\n[webhook]\nALLOWED_HOST_LIST = b\n";
+        assert!(new(two).ends_with("[webhook]\nALLOWED_HOST_LIST = b, loopback\n"));
+        assert!(with_loopback("[webhook]\nALLOWED_HOST_LIST = `a#b`\n").is_err());
+        assert!(with_loopback("[webhook\n").is_err());
+    }
     #[test]
     fn missing_unclear_and_excess_rights_are_refused() {
         let mut statuses = std::collections::BTreeMap::new();

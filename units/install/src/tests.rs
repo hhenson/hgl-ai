@@ -977,6 +977,9 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
     run_with(&p, &manager, Mode::Apply, before("receiver")?).await?;
     let accounts = |text: &str| text.lines().map(str::to_owned).collect::<BTreeSet<_>>();
     assert!(accounts(&record()?).is_superset(&accounts(&full)));
+    // What a snapshot says of this hub: its own buckets, not today's.
+    assert_eq!(crate::plan::buckets(&p.home)?, full);
+    assert!(!full.contains("receiver"));
     assert_eq!(manager.starts.get(), 1);
 
     // Every older bucket must be there, whatever is new.

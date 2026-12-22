@@ -9,8 +9,21 @@ pub(super) fn stream_of(unit: &str) -> String {
     format!("KV_{}", bucket(unit))
 }
 
-pub(super) fn required_streams() -> Result<Vec<String>> {
-    Ok(streams(&crate::hub::contracts()?))
+/// The streams that a snapshot holds. `held` is the record of buckets of the
+/// hub that it was taken of. Without one, today's contracts say it.
+pub(super) fn required_streams(held: Option<&str>) -> Result<Vec<String>> {
+    let mut all = streams(&crate::hub::contracts()?);
+    if let Some(record) = held {
+        // After the administrator's key.
+        let units: Vec<_> = record.lines().skip(1).collect();
+        anyhow::ensure!(
+            !units.is_empty() && units.iter().all(|u| hgl_ai_kit::hub::is_host(u)),
+            "invalid record of buckets"
+        );
+        all.retain(|s| !s.starts_with("KV_"));
+        all.extend(units.into_iter().map(stream_of));
+    }
+    Ok(all)
 }
 
 pub(super) fn streams(layout: &hgl_ai_kit::testing::layout::Layout) -> Vec<String> {
@@ -69,8 +82,8 @@ impl Inventory {
         Ok(())
     }
 
-    pub(super) fn verify_hub(&self, root: &Path) -> Result<()> {
-        let required = required_streams()?;
+    pub(super) fn verify_hub(&self, root: &Path, held: Option<&str>) -> Result<()> {
+        let required = required_streams(held)?;
         let dir = Path::new("jetstream/HUB/streams");
         if !required.is_empty()
             && !required.iter().any(|name| {
