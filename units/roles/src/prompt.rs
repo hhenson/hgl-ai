@@ -3,6 +3,7 @@ use crate::{
     job::Job,
     redact::{escape, redact, single_line},
     review::{Review, Scope},
+    target::Ask,
     work::Conflict,
 };
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ pub struct Context<'a> {
     pub file: &'a Value,
     pub held: Option<&'a str>,
     pub merge: Option<&'a Merge>,
+    pub ready: &'a Ask,
 }
 
 /// The role's merge of main for a conflict sent back (hgl-ai#2991).
@@ -86,15 +88,30 @@ pub fn build(c: Context<'_>) -> String {
     if let Some(class) = task_class(j, c.file) {
         let _ = write!(s, " ({class})");
     }
-    s.push_str(". The checkout is the current directory. Git is not available in this turn.\nThe role commits what you leave as work in progress and pushes it at turn end. Send `hgl-ai note send --kind ready --body-file FILE` to request a Ready build when done. End the turn without waiting for builds or tests. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
+    s.push_str(". The checkout is the current directory. Git is not available in this turn.\nThe role commits what you leave as work in progress and pushes it at turn end. Do not build or test here, and end the turn without waiting for either. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
     }
     if let Some(merge) = c.merge {
         merging(&mut s, merge);
     }
+    skills(&mut s, c.ready);
     context(j, &mut s);
     s
+}
+
+/// What a worker can ask of the builder, the tester and the helpers. It comes with the
+/// role, so nothing is read from a home and v2's skill is not needed.
+fn skills(s: &mut String, ready: &Ask) {
+    let _ = write!(
+        s,
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Replies\n{}",
+        ready.text(),
+        include_str!("../skills/build.md"),
+        include_str!("../skills/test.md"),
+        include_str!("../skills/debug.md"),
+        include_str!("../skills/replies.md")
+    );
 }
 
 fn merging(s: &mut String, merge: &Merge) {
@@ -319,6 +336,7 @@ mod tests {
                 file: &json!({"branch":"topic"}),
                 held: Some("push refused"),
                 merge: None,
+                ready: &Ask::Plain,
             })
         };
         let s = render(&v);

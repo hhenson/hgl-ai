@@ -97,9 +97,38 @@ Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. The role
 does not merge where a submodule conflicts, and the prompt says so.
 
-Inside the turn, `note send --kind ready --body-file FILE [--unit UNIT]`
-requests a release build at the pushed head. The unit defaults to the
-repository name. A local acknowledgement has sequence zero.
+## Asking for a Ready build
+
+Inside the turn, `note send --kind ready [--unit UNIT] [--platform
+linux|macos|windows] --body-file FILE` asks for a release build at the head
+that the round end pushes (#2676). The answer has sequence zero and
+`deferred`: it is no result. A push that fails sends no build.
+
+The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
+nothing of a recipe. `--platform` limits the list to one OS. Of what is
+left it takes the platform of this host, else the first one listed, and
+sets `unit`, `platform` and `arch` (`arm64` is `aarch64`). So a Mac that
+changes a unit of the hub host gets a Linux build without a flag. A
+platform that the unit does not list, or a unit that is not there, is
+refused.
+
+It looks twice: in the checkout when the model asks, so that a wrong choice
+can be corrected, and at the pushed commit, which decides. The unit
+defaults to the repository's own name. Without a `unit.toml` of that name,
+the request names a platform only where `--platform` does, and no `arch`.
+
+`--unit` and `--platform` are for a Ready alone, each at most once. The
+choice is of a build. It names no host, and the lander's gates stay as
+they are.
+
+## Instructions
+
+The implementor's prompt says how to ask for a Ready build, for tests and
+for debugging, how the answers come, and what is not available. The text is
+in `skills/`, compiled into the program: no home is read or written, and
+v2's skill is not needed. Where the branch has changed one unit since
+`main`, the prompt has the whole command with that unit and its platform.
+The prompts of a review and a sign-off have none of this.
 
 ## Replies
 
@@ -257,6 +286,12 @@ For #2666 the clean and pushed checks stay as moved for #2487. Matched
 replies and the envelope IDs of the handoff have no v2 source at
 `564092aba6cbcb1e934fbae7079941e4eb86914e`, so no v2 test was moved or left
 out. The cases are the matched and refused examples of `cmd.roles.turn.v2`.
+
+For #2676 the platform names come from `Target::from_str` and
+`RunArgs.platform` in `crates/hgl-ai/src/cmd/build.rs` at the same commit.
+`auto` is left out: that is what no flag means here. The instructions
+replace the build, reply and turn-end parts of `skill/SKILL.md`. v2 does not
+choose a platform after the turn, and has no test or debug skill.
 
 Run `sh ci/v3-gate.sh roles` from the repository root. Integration tests
 run the built command against real Git and a bare remote with the kit

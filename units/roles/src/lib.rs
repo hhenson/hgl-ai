@@ -22,6 +22,7 @@ mod run_lock;
 #[cfg(test)]
 mod scripted;
 mod soft_limit;
+mod target;
 mod turn;
 pub mod work;
 pub use git::Git;

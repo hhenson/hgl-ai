@@ -10,6 +10,7 @@ use crate::{
     redact::single_line,
     run_lock::{Idle, RunLock},
     soft_limit::Control,
+    target::Ask,
     work::{self, Checkpoint, Rules, Stamp, Successor, Until, WorkRecord},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -707,11 +708,13 @@ async fn run_held(
         let launched = async {
             let merge = ck.merge(j)?;
             record::reset_audit(&ck.dir);
+            let ready = Ask::of(&ck.trees)?;
             let prompt = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
                 held: held.as_deref(),
                 merge: merge.as_ref(),
+                ready: &ready,
             });
             launch::launch(env, &handler, &ck.dir, prompt, idle, out, control, &mut run).await
         };
@@ -761,15 +764,20 @@ async fn run_held(
         events.messages.push(record::usage(j, &run));
     }
     // The Ready build needs a round end that is paid and a run without a fault.
-    let ready = match events.ready_unit {
-        Some(unit)
+    let ready = match events.ready {
+        Some(choice)
             if end["refusal"].is_null()
                 && run.error.is_none()
                 && !run.quota
                 && control.ended().is_none() =>
         {
             let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
-            Some(checked.map(|()| note_send::ready_build(j, head, &unit)))
+            Some(checked.and_then(|()| {
+                let build = choice.at(&ck.trees, head, j.repo());
+                build
+                    .map(|b| note_send::ready_build(j, head, b))
+                    .map_err(|e| e.to_string())
+            }))
         }
         _ => None,
     };
