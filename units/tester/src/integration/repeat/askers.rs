@@ -382,6 +382,56 @@ async fn an_event_with_a_seat_that_cannot_ask_holds_up_no_later_one() {
 }
 
 #[tokio::test]
+async fn a_rehearsal_that_states_its_scope_is_accepted_and_ends_as_retired() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    for (i, (k, v)) in [
+        ("times", json!(2)),
+        ("repo", json!("demo")),
+        ("build", json!("20261218-150101-0a0b0c")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = fixture(&p, RUN, "rehearsal.json");
+        let id = format!("20261218-180001-00000{i}");
+        request["env"]["id"] = format!("rehearsal-{i}").into();
+        request["body"]["id"] = id.clone().into();
+        request["body"][k] = v.clone();
+        let first = ask(&mut p, &mut service, RUN, &request).await;
+        assert_eq!(first.state, State::Accepted, "{k}: {first:?}");
+        w.drained().await;
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended.len(), i + 1);
+        assert_eq!(ended[i].body["reason"], "rehearsals retired");
+        assert_eq!(ended[i].body[k], v);
+        // Renewed, also when an older tester wrote the run without it.
+        for older in [false, true] {
+            if older {
+                let name = format!("doc.tester.run.{id}");
+                let mut run = h.doc_get(&name).await.unwrap().unwrap();
+                match k {
+                    "repo" => run.value[k] = "deploy".into(),
+                    _ => drop(run.value.as_object_mut().unwrap().remove(k)),
+                }
+                h.doc_update(&name, run.value, run.revision).await.unwrap();
+            }
+            request["env"]["id"] = format!("rehearsal-{i}-{older}").into();
+            let again = ask(&mut p, &mut service, RUN, &request).await;
+            assert_eq!(again, first.clone().repeated(), "{k} {older}");
+        }
+    }
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+}
+
+#[tokio::test]
 async fn direct_asks_of_a_worker_and_a_topic_are_answered_by_parts() {
     let e = Examples::new();
     let manifest = UnitToml::load(&e.manifest()).unwrap();
