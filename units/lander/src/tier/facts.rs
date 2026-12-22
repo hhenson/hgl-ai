@@ -21,7 +21,7 @@ pub(crate) struct Labels {
     pub issue: LabelHistory,
     pub pr: LabelHistory,
     pub closing: Vec<LabelHistory>,
-    /// All of them, for the owner's questions.
+    /// All of them, by every name, for the owner's questions.
     pub subjects: Issues,
 }
 

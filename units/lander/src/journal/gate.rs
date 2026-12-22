@@ -13,7 +13,7 @@ use crate::{
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
     risk,
-    standing::{Broken, Standing, Status, ends},
+    standing::{Broken, Standing, Status, ends, on},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -72,6 +72,8 @@ pub struct Gate<'a> {
     pub unit: &'a str,
     pub work: &'a BTreeMap<String, Work>,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
+    /// Whether an event about the change was delivered after these.
+    pub news: &'a dyn Fn() -> bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -277,7 +279,8 @@ impl Gate<'_> {
         require_clear_threads(target, &originals)?;
         let seen = crate::tier::from_originals(target, &originals)?;
         let until = lease.min(hub.clock().now() + self.risk_wait);
-        risk::ask(hub, target, seen.stay, until).await
+        let proof = risk::ask(hub, target, seen.stay, until).await;
+        proof.map_err(|e| on(1, format!("{e:#}")))
     }
 
     #[allow(clippy::too_many_arguments)]

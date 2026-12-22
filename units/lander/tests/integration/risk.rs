@@ -1,7 +1,7 @@
 //! The risk evidence at a dispatch: asked for once, proven, and held to the
 //! last read before the push.
 use super::*;
-use adaptor::{closes, subject};
+use adaptor::{closes, closes_moved, subject};
 use hgl_ai_kit::{Reply, State as Said};
 use service::{Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, row, saved, stated, until};
 
@@ -165,6 +165,42 @@ async fn a_bound_place_without_an_answer_starts_no_attempt() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_question_on_the_first_name_of_a_moved_closing_issue_holds() -> Result<()> {
+    let r = Rig::new().await?;
+    let moved = [("demo".to_owned(), 17), ("tools".to_owned(), 5)].into();
+    for (issue, held) in [("demo#17", true), ("tools#5", true), ("demo#18", false)] {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        peers.adaptor.on_result(|doc| {
+            closes_moved(doc, ("acme/demo", 17), subject("acme/tools", 5, &[]));
+        });
+        let id = "q-0123abcd";
+        let question = json!({"id":id,"kind":"question","title":"choice","state":"open",
+            "issue":issue,"seat":"seat-a","created_at":"20261127T100000Z",
+            "updated_at":"20261127T100000Z","seq":1});
+        let owner = hub.connect("owner");
+        owner
+            .doc_create(&format!("doc.owner.thread.{id}"), question)
+            .await?;
+        let mut gate = peers.gate();
+        gate.issues = &moved;
+        let position = async || Ok(9);
+        let sent = journal
+            .attempt(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position)
+            .await;
+        if held {
+            let why = sent.unwrap_err().to_string();
+            assert_eq!(why, "open owner question on PR, task or closing issue");
+            unmoved(&r).await?;
+        } else {
+            // Last, since it moves `main`.
+            sent?;
+        }
+    }
+    Ok(())
+}
+
 /// `through` is the tail when the forge was read. Other work published since
 /// the lander's own read puts it past that, and the attempt goes on.
 #[tokio::test]
@@ -215,6 +251,102 @@ async fn a_document_written_again_before_the_push_blocks_it() -> Result<()> {
         unmoved(&r).await?;
     }
     Ok(())
+}
+
+/// The adaptor states an edit at the same head while the lander is at its
+/// last read of the hub, and has not written the document again yet.
+#[tokio::test]
+async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let read = facts.iter().find(|m| m.body["kind"] == "pull-request-read");
+    let mut edited = read.unwrap().clone();
+    edited.env.id = "edited".into();
+    edited.body = json!({"kind":"pull-request-edited","revision":{
+        "updated_at":"2026-12-22T09:00:00Z","fingerprint":"b".repeat(64)}});
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let document = format!("get:{}", adaptor::key(34));
+    let act = async {
+        hub.until(saved).await;
+        // After the last tail, the one read left is that of the document.
+        loop {
+            let read = hub.gate(&document);
+            read.reached().await;
+            if readies(&hub) == 2 {
+                let forge = fleet.hub("forge");
+                let place = forge.publish(jetstream::draft(&edited)).await?.place.seq;
+                let taken = |w: &Value| w["through"].as_u64() >= Some(place);
+                let evidence = "doc.lander.evidence";
+                hub.until(|hub| {
+                    let mut writes = hub.writes().into_iter();
+                    writes.any(|w| w.name == evidence && taken(&w.value))
+                })
+                .await;
+                read.open();
+                break;
+            }
+            read.open();
+        }
+        let over = |hub: &MemoryHub| {
+            let missed = |w: &Value| w["attempt"]["state"] == "Missed";
+            hub.writes().iter().any(|w| missed(&w.value)) || !stated(hub, LANDED).is_empty()
+        };
+        hub.until(over).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The read asked for by the attempt finds a risk-high that no event showed.
+#[tokio::test]
+async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.adaptor.on_result(|doc| {
+        if doc["read"]["refresh"]["asks"].is_array() {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"]);
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let act = async {
+        // The attempt is over once its status follows the one that began it.
+        let again = |hub: &MemoryHub| {
+            let all = stated(hub, STATUS);
+            let asked = |m: &&Message| row(m, 1).1.contains("read the risk again");
+            all.iter().filter(asked).count() == 2 || readies(hub) > 0
+        };
+        hub.until(again).await;
+        assert_eq!(readies(&hub), 0);
+        wake(&fleet, "read-again").await?;
+        hub.until(|hub| line_one(hub, "below minimum 3")).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(fleet.adaptor.asked(), 1);
+    assert_eq!(readies(&hub), 0);
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+fn readies(hub: &MemoryHub) -> usize {
+    let all = stated(hub, STATUS);
+    all.iter().filter(|m| m.body["outcome"] == "ready").count()
 }
 
 fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
@@ -409,16 +541,19 @@ async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
     Ok(())
 }
 
-/// The forge does not answer within the figure in force. The next try asks
-/// under a new id.
+/// The forge does not answer within the figure in force, then refuses. Each
+/// try asks under a new id, and no status says ready before the proof.
 #[tokio::test]
 async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Result<()> {
     let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
     fleet.figures(&format!("retry_seconds={RETRY}\nrisk_seconds=7"))?;
-    let mut first = true;
+    let mut tries = 0;
     fleet.adaptor.on_reply(move |reply| {
-        if std::mem::take(&mut first) {
-            *reply = None;
+        tries += 1;
+        match tries {
+            1 => *reply = None,
+            2 => *reply = Some(Reply::refused("too large")),
+            _ => {}
         }
     });
     fleet.publish(&fleet.facts().await?).await?;
@@ -429,10 +564,18 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
     let act = async {
         hub.until(|hub| stated(hub, ask).len() == 1).await;
         fleet.clock.advance(service_seconds(7));
-        idle.notified().await;
-        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-        assert!(!saved(&hub));
-        fleet.clock.advance(service_seconds(RETRY));
+        for why in [
+            "the forge did not refresh the risk in time",
+            "the forge refused to refresh the risk: too large",
+        ] {
+            idle.notified().await;
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert!(!saved(&hub));
+            let last = stated(&hub, STATUS).pop().unwrap();
+            assert_eq!(row(&last, 1), ("missing", why));
+            assert_eq!(readies(&hub), 0);
+            fleet.clock.advance(service_seconds(RETRY));
+        }
         hub.until(|hub| !stated(hub, LANDED).is_empty()).await;
         Ok::<_, anyhow::Error>(())
     };
@@ -442,9 +585,12 @@ async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Resul
         ended = lander.work() => panic!("{ended:?}"),
     }
     let asks = stated(&hub, ask);
-    assert_eq!(asks.len(), 2);
-    assert_ne!(asks[0].env.id, asks[1].env.id);
+    assert_eq!(asks.len(), 3);
+    let ids: std::collections::BTreeSet<_> = asks.iter().map(|m| &m.env.id).collect();
+    assert_eq!(ids.len(), 3);
     assert!(asks.iter().all(|m| m.env.sender == "lander"));
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(last.body["outcome"], "ready");
     running.stop().await?;
     Ok(())
 }

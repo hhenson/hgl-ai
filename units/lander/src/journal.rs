@@ -544,6 +544,9 @@ impl Journal {
         let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
         let next = remote.mark(&record.mark, &attempt).await?;
         current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())?;
+        // One delivered since the tail read is known, though the documents do
+        // not show it yet.
+        ensure!(!(gate.news)(), "news of the change during the last checks");
         // After the blocking settings read and immediately before the push.
         // A former holder stops here even before a successor advances the mark.
         self.require_held()?;

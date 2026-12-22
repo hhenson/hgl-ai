@@ -338,6 +338,7 @@ impl Peers {
             unit: "demo",
             work: &self.work,
             revoked: &|_, _| false,
+            news: &|| false,
         }
     }
 }
