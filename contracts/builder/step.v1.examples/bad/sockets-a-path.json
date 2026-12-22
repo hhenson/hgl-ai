@@ -1,5 +1,0 @@
-{
-  "name": "integration",
-  "run": "tests/integration",
-  "sockets": "/run"
-}
