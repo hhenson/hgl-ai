@@ -1436,6 +1436,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             let started = tokio::time::Instant::now();
             let limits = Limits {
                 mem_bytes: mem_gb.saturating_mul(1 << 30),
+                cpus: self.cfg.limits.turn_cpus,
                 deadline: started + self.opts.turn_timeout,
                 kill_grace: self.opts.kill_grace,
                 max_line: self.opts.max_line,

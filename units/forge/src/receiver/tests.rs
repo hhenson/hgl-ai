@@ -1,0 +1,120 @@
+use super::*;
+
+fn config(extra: &str) -> Result<Config> {
+    let text = format!(
+        "[receiver]\nlander = 2\nrepositories = \"/r\"\ndatabase = \"/r/forge.db\"\n{extra}"
+    );
+    Config::parse(&text, Path::new("receiver.toml"))
+}
+
+#[test]
+fn a_bad_figure_is_refused_and_the_defaults_are_stated() {
+    let cfg = config("").unwrap();
+    assert_eq!(cfg.check_limit, "10s");
+    assert_eq!(cfg.schema, [305]);
+    for bad in [
+        "check_limit = \"0\"",
+        "answer_wait = \"0\"",
+        "source_wait = \"soon\"",
+        "database_wait = \"600h\"",
+        "schema = []",
+        "other = 1",
+    ] {
+        assert!(config(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_bad_file_keeps_the_last_good_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = Place {
+        file: dir.path().join("receiver.toml"),
+        state: dir.path().into(),
+        push: 1,
+    };
+    let write = |limit: &str| {
+        let text = format!(
+            "[receiver]\nlander = 2\nrepositories = \"/r\"\ndatabase = \"/d\"\ncheck_limit = \"{limit}\"\n"
+        );
+        std::fs::write(&place.file, text).unwrap();
+    };
+    // Git's own check of the name is in the integration tier.
+    let config = || {
+        place.config_if(|name| {
+            ensure!(!name.contains(' '), "not a branch");
+            Ok(())
+        })
+    };
+    write("never");
+    assert!(config().is_err());
+    assert_eq!(place.known(), None);
+    for (text, in_force) in [("7s", "7s"), ("never", "7s"), ("8s", "8s")] {
+        write(text);
+        assert_eq!(config().unwrap().check_limit, in_force);
+        assert_eq!(place.known().unwrap(), "refs/heads/main");
+    }
+    // Not a branch in Git, so the real main would be unguarded.
+    let text = std::fs::read_to_string(&place.file).unwrap() + "main = \"main branch\"\n";
+    std::fs::write(&place.file, text).unwrap();
+    assert_eq!(config().unwrap().main, "main");
+    // A second run waits, and reads the file only when its turn comes.
+    let first = place.lock("receiver.lock").unwrap();
+    std::thread::scope(|scope| {
+        let second = scope.spawn(|| config().unwrap());
+        write("9s");
+        drop(first);
+        assert_eq!(second.join().unwrap().check_limit, "9s");
+    });
+    write("never");
+    assert_eq!(config().unwrap().check_limit, "9s");
+    // Another branch is guarded from the first good file that names it.
+    write("9s");
+    let text = std::fs::read_to_string(&place.file).unwrap() + "main = \"release\"\n";
+    std::fs::write(&place.file, text).unwrap();
+    assert_eq!(config().unwrap().main, "release");
+    for file in [&place.file, &place.good()] {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(config().is_err());
+    assert_eq!(place.known().unwrap(), "refs/heads/release");
+}
+
+#[test]
+fn only_main_or_the_mark_needs_the_settings() {
+    let one = |name: &str| updates(&format!("{} {} {name}\n", "a".repeat(40), "b".repeat(40)));
+    let known = || Some("refs/heads/main".to_owned());
+    let guarded = |name: &str| {
+        concerns(&one(name), || config(""), known)
+            .unwrap()
+            .is_some()
+    };
+    assert!(guarded(MARK) && guarded("refs/heads/main"));
+    assert!(!guarded("refs/heads/task") && !guarded("refs/pull/3/head"));
+    let unread = |name: &str, known: Option<String>| {
+        concerns(&one(name), || bail!("unreadable"), || known).map(|cfg| cfg.is_some())
+    };
+    for name in [MARK, "refs/heads/main"] {
+        assert!(unread(name, known()).is_err(), "{name}");
+    }
+    for name in ["refs/heads/task", "refs/pull/3/head"] {
+        assert!(!unread(name, known()).unwrap(), "{name}");
+    }
+    assert!(unread("refs/heads/task", None).is_err(), "any may be main");
+}
+
+#[test]
+fn a_visit_survives_expiry_and_not_a_return_within_a_second() {
+    let (a, b, z) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+    let line =
+        |old: &str, new: &str, at: u32| format!("{old} {new} Forge <f@x> {at} +0400\tpush\n");
+    let visit = |log: &str| facts::newest(log, &a);
+    let first = line(&z, &b, 1) + &line(&b, &a, 5);
+    let expired = line(&b, &a, 5);
+    assert_eq!(visit(&first).unwrap(), visit(&expired).unwrap());
+    let back = first.clone() + &line(&a, &b, 5) + &line(&b, &a, 5);
+    assert_ne!(visit(&first).unwrap(), visit(&back).unwrap());
+    let later = first.clone() + &line(&a, &b, 6) + &line(&b, &a, 7);
+    assert_ne!(visit(&first).unwrap(), visit(&later).unwrap());
+    assert!(visit("").is_err());
+    assert!(visit(&(first + &line(&a, &b, 8))).is_err());
+}

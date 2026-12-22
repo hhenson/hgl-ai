@@ -3,6 +3,7 @@
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
 use crate::gate::{ChangedPath, Forge as _};
+use crate::land::history::{GitRead, run_as};
 use crate::{Result, Settings, gate, invalid};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::precheck::{Kind, Rule, RuleList, Status, StoredRules};
@@ -233,8 +234,11 @@ pub(crate) async fn evaluate_rules<G: Gh>(
     }
     if enabled("PC-3") {
         let remote = s.clone_url_for(repo);
+        // The token the forge's API reads use (hgl-ai#3233).
+        let auth = crate::builds::remote_fetch_auth(s, repo, forge.git_read_token(), &remote)?;
         if !merge_shape(
             &remote,
+            auth.git_read(),
             &pull.head,
             &main,
             ready.map_or("", |c| c.body.as_str()),
@@ -310,7 +314,13 @@ fn overlapping_crates(
 /// Replay merges against their recorded parents in an isolated bare repository. Git's
 /// automatic result is compared with the committed tree; conflict paths must be named in
 /// Ready, and no other paths may differ.
-async fn merge_shape(remote: &str, head: &str, main: &str, ready: &str) -> Result<bool> {
+async fn merge_shape(
+    remote: &str,
+    auth: GitRead<'_>,
+    head: &str,
+    main: &str,
+    ready: &str,
+) -> Result<bool> {
     if [head, main]
         .iter()
         .any(|sha| sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -324,8 +334,9 @@ async fn merge_shape(remote: &str, head: &str, main: &str, ready: &str) -> Resul
         None,
     )
     .await?;
-    git(
+    read_remote(
         dir.path(),
+        remote,
         &[
             "fetch",
             "--quiet",
@@ -336,7 +347,7 @@ async fn merge_shape(remote: &str, head: &str, main: &str, ready: &str) -> Resul
             head,
             main,
         ],
-        None,
+        auth,
     )
     .await?;
     let list = git(
@@ -478,23 +489,100 @@ async fn git(
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    if args.first() != Some(&"fetch") {
-        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", dir.join("no-git-config"))
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .args(["-c", "core.attributesFile=/dev/null"]);
-    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", dir.join("no-git-config"))
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .args(["-c", "core.attributesFile=/dev/null"]);
     if let Some(attr) = attr {
         cmd.arg(format!("--attr-source={attr}"));
     }
+    let step = args[0];
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.args(args).output())
         .await
-        .map_err(|_| invalid("merge check timed out"))?
-        .map_err(|_| invalid("could not run merge check"))?;
-    if !out.status.success() && !matches!(args.first(), Some(&"merge-tree" | &"merge-base")) {
-        return Err(invalid("merge check failed"));
+        .map_err(|_| invalid(format!("merge check failed: git {step} timed out")))?
+        .map_err(|_| invalid(format!("merge check failed: could not run git {step}")))?;
+    if !out.status.success() && !matches!(step, "merge-tree" | "merge-base") {
+        return Err(git_failed("merge check", step, &out));
     }
     Ok(out)
+}
+
+/// A read of `remote` with its credential, in the isolated Git environment of the
+/// forge reads. A failure names the Git step.
+async fn read_remote(
+    dir: &std::path::Path,
+    remote: &str,
+    args: &[&str],
+    auth: GitRead<'_>,
+) -> Result<()> {
+    let out = run_as(dir, Some(remote), args, None, auth)
+        .await
+        .map_err(|e| invalid(format!("merge check failed: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(git_failed("merge check", args[0], &out))
+    }
+}
+
+/// A fixed reason from Git's exit and stderr, never its own text: that can name a URL
+/// with credentials.
+fn git_failed(what: &str, step: &str, out: &std::process::Output) -> crate::Error {
+    const REASONS: [(&str, &[&str]); 5] = [
+        (
+            "authentication failed",
+            &[
+                "terminal prompts disabled",
+                "could not read username",
+                "authentication failed",
+                "permission denied (publickey)",
+                "returned error: 401",
+            ],
+        ),
+        ("access denied", &["returned error: 403"]),
+        (
+            "repository not found",
+            &[
+                "repository not found",
+                "does not appear to be a git repository",
+                "returned error: 404",
+            ],
+        ),
+        ("rate limited", &["returned error: 429"]),
+        (
+            "remote unreachable or server error",
+            &[
+                "could not resolve host",
+                "failed to connect",
+                "connection refused",
+                "connection timed out",
+                "returned error: 5",
+            ],
+        ),
+    ];
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    let why = REASONS
+        .iter()
+        .find(|(_, marks)| marks.iter().any(|mark| stderr.contains(mark)))
+        .map_or_else(|| out.status.to_string(), |(why, _)| (*why).to_owned());
+    invalid(format!("{what} failed: git {step}: {why}"))
+}
+
+/// `doctor`: whether this account's configured credential can fetch `repo`, asked the
+/// way the pre-check asks (hgl-ai#3233). `token` is the fleet's GitHub token.
+pub async fn check_fetch(s: &Settings, repo: &str, token: Option<&str>) -> Result<()> {
+    let remote = s.clone_url_for(repo);
+    let auth = crate::builds::remote_fetch_auth(s, repo, token, &remote)?;
+    let dir = tempfile::tempdir().map_err(|_| invalid("could not create fetch-check scratch"))?;
+    let args = ["ls-remote", "--", remote.as_str(), "refs/heads/main"];
+    let out = run_as(dir.path(), Some(&remote), &args, None, auth.git_read())
+        .await
+        .map_err(|e| invalid(format!("fetch check failed: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(git_failed("fetch check", "ls-remote", &out))
+    }
 }
 
 fn added_lines(diff: &str) -> impl Iterator<Item = (&str, &str)> {
@@ -1014,6 +1102,12 @@ mod tests {
         ));
     }
 
+    /// A local path remote needs no credential.
+    #[cfg(feature = "integration-tests")]
+    fn local() -> GitRead<'static> {
+        GitRead::Github(None)
+    }
+
     #[tokio::test]
     #[cfg(feature = "integration-tests")]
     async fn merge_shape_rejects_extra_changes_in_a_merge() {
@@ -1047,7 +1141,7 @@ mod tests {
         run(&["merge", "-q", "--no-ff", "main", "-m", "merge"]);
         let head = run(&["rev-parse", "HEAD"]);
         assert!(
-            merge_shape(dir.path().to_str().unwrap(), &head, &main, "")
+            merge_shape(dir.path().to_str().unwrap(), local(), &head, &main, "")
                 .await
                 .unwrap()
         );
@@ -1056,7 +1150,7 @@ mod tests {
         run(&["commit", "--amend", "-qm", "merge"]);
         let head = run(&["rev-parse", "HEAD"]);
         assert!(
-            !merge_shape(dir.path().to_str().unwrap(), &head, &main, "")
+            !merge_shape(dir.path().to_str().unwrap(), local(), &head, &main, "")
                 .await
                 .unwrap()
         );
@@ -1064,7 +1158,7 @@ mod tests {
         run(&["merge", "-q", "--no-ff", "feature", "-m", "foxtrot"]);
         let foxtrot = run(&["rev-parse", "HEAD"]);
         assert!(
-            !merge_shape(dir.path().to_str().unwrap(), &foxtrot, &main, "")
+            !merge_shape(dir.path().to_str().unwrap(), local(), &foxtrot, &main, "")
                 .await
                 .unwrap()
         );
@@ -1109,13 +1203,14 @@ mod tests {
         run(&["commit", "-qm", "resolve"], true);
         let head = run(&["rev-parse", "HEAD"], true);
         assert!(
-            !merge_shape(dir.path().to_str().unwrap(), &head, &main, "")
+            !merge_shape(dir.path().to_str().unwrap(), local(), &head, &main, "")
                 .await
                 .unwrap()
         );
         assert!(
             merge_shape(
                 dir.path().to_str().unwrap(),
+                local(),
                 &head,
                 &main,
                 "conflict.txt resolved"

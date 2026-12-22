@@ -86,6 +86,7 @@ use remote::RemoteRunner;
 pub(crate) struct ConfiguredRunner {
     local: Vec<Seat>,
     mem_bytes: u64,
+    cpus: Option<u32>,
 }
 
 impl ConfiguredRunner {
@@ -93,6 +94,7 @@ impl ConfiguredRunner {
         Self {
             local: cfg.seats.iter().map(|seat| seat.name.clone()).collect(),
             mem_bytes: cfg.limits.memcap_gb.saturating_mul(1 << 30),
+            cpus: cfg.limits.turn_cpus,
         }
     }
 }
@@ -115,6 +117,7 @@ impl Runner for ConfiguredRunner {
             prompt,
             Limits {
                 mem_bytes: self.mem_bytes,
+                cpus: self.cpus,
                 deadline: tokio::time::Instant::now() + MODEL_TIMEOUT,
                 kill_grace: Duration::from_secs(2),
                 max_line: 0,

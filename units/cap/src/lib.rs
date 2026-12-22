@@ -46,6 +46,8 @@ pub mod nofile;
 pub mod procs;
 pub mod sandbox;
 pub mod seatbelt;
+#[cfg(any(target_os = "macos", test))]
+mod settings;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -1041,11 +1043,13 @@ impl CapChild {
 
     /// Reap just this step, including the children it waited for. The
     /// daemon-wide RUSAGE_CHILDREN would count concurrently reaped peers.
+    /// `figures` are for a running step and are read again at each incomplete census.
     /// On lost visibility, pause admission and keep supervising until empty.
     /// Retry retirement after reaping until the caller removes the record.
     #[cfg(target_os = "macos")]
     pub fn wait_profile(
         self,
+        figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: impl FnMut(&procs::macos::IncompleteCensus),
         retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1055,6 +1059,7 @@ impl CapChild {
             None,
             |now| time.is_some_and(|t| now - started >= t),
             procs::macos::StepTree::sample,
+            figures,
             Some(&mut pause),
             retire,
         )
@@ -1066,6 +1071,7 @@ impl CapChild {
         signals: Option<&AtomicU32>,
         mut expired: impl FnMut(Instant) -> bool,
         mut sweep: impl FnMut(&procs::macos::StepTree, u32) -> procs::macos::Sample,
+        mut figures: impl FnMut() -> procs::macos::CensusFigures,
         mut pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
         mut retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
@@ -1143,27 +1149,25 @@ impl CapChild {
             if !exited && term.is_none() && !self.stop.load(Ordering::SeqCst) {
                 self.soft.observe(now - self.started, out.peak_bytes);
             }
-            let overdue = kill.overdue(self.started.elapsed());
+            let elapsed = self.started.elapsed();
+            let overdue = kill.overdue(elapsed);
             let cleaning_up = lost.is_some();
-            if let Some(gap) = census.observe(&sample, overdue, !exited)? {
-                let Some(pause) = &mut pause else {
-                    // Startup probes have no job or reservation to retain.
-                    return Err(io::Error::other(gap));
-                };
-                if lost.is_none() || gap.sweep_error().is_some() {
-                    lost = Some(gap);
+            let stopping = exited || term.is_some();
+            let figures = if sample.complete() || stopping {
+                procs::macos::CensusFigures {
+                    limit: None,
+                    retries: 0,
                 }
-                // Retry stale ledger publication even if the cause is unchanged
-                // and the outgoing builder no longer has a heartbeat.
-                pause(lost.as_ref().expect("observed census loss"));
-            }
-            if sample.complete() {
-                next = now + SAMPLE;
             } else {
-                // Retry a fork/exit race on the next poll. Never keep
-                // running indefinitely on a lower bound.
-                next = now;
-            }
+                figures()
+            };
+            let gap = census.observe(&sample, overdue, !exited, stopping, elapsed, figures)?;
+            // Retry a fork/exit race on the next poll, as often as the figures say.
+            next = if census.repeat(figures) {
+                now
+            } else {
+                now + SAMPLE
+            };
             let now = Instant::now();
             // A cleanup delay cannot create a new timeout or erase a
             // limit already observed while the step was running.
@@ -1175,6 +1179,22 @@ impl CapChild {
                 } else if sample.rss > self.spec.mem_bytes {
                     out.memory_limit = true;
                     out.oom_kills = sample.members.len() as u64 + u64::from(!exited);
+                }
+            }
+            if let Some(gap) = gap {
+                if let Some(pause) = &mut pause {
+                    if lost.is_none() || gap.sweep_error().is_some() {
+                        lost = Some(gap);
+                    }
+                    // Retry stale ledger publication even if the cause is unchanged
+                    // and the outgoing builder no longer has a heartbeat.
+                    pause(lost.as_ref().expect("observed census loss"));
+                } else if !gap.limited() || !(out.limit_reached() || out.stopped) {
+                    // `cap` itself has no reservation to retain: dropping the child
+                    // stops its tree. Only a running command's limit or stop, found by
+                    // the count that lost it, is the result instead; its cleanup then
+                    // starts a strict count of its own.
+                    return Err(io::Error::other(gap));
                 }
             }
             if exited && sample.complete() && sample.members.is_empty() {
@@ -1310,15 +1330,27 @@ impl CapChild {
     ) -> io::Result<CapOutcome> {
         #[cfg(target_os = "macos")]
         if self.step_tree.is_some() {
+            let file = hgl_ai_kit::settings::default_path().ok();
+            let mut census = settings::Census::new(file);
             return self
                 .supervise_profile(
                     signals,
                     expired,
                     procs::macos::StepTree::sample,
+                    || {
+                        let (limit, retries) = census.read();
+                        procs::macos::CensusFigures { limit, retries }
+                    },
                     None,
                     || true,
                 )
-                .map(|(out, _)| out);
+                .map(|(out, _)| out)
+                .map_err(|e| match e.get_ref().and_then(|e| e.downcast_ref()) {
+                    Some(gap @ procs::macos::IncompleteCensus { .. }) if gap.limited() => {
+                        io::Error::other(format!("{e}; {}", census.text()))
+                    }
+                    _ => e,
+                });
         }
         let me = self.child.id();
         let mut phase = Phase::Running;

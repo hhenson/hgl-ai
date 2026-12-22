@@ -3,6 +3,8 @@
 mod http;
 #[path = "integration/ready.rs"]
 mod ready;
+#[path = "integration/receiver.rs"]
+mod receiver;
 
 use axum::{Router, routing::get};
 use futures::StreamExt;

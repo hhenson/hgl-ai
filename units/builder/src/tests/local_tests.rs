@@ -1221,10 +1221,29 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
         let dest = root.path().join(format!("collected-{daemon}"));
         let target = crate::exec::ArtifactTarget {
             dir: &dest,
+            kept: &[],
             seen: &mut Default::default(),
         };
         let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
         assert_eq!(saved, [dest.join("inside.xml")]);
         assert_eq!(fs::read(&saved[0]).unwrap(), b"inside");
+        // hgl-ai#3009: where `dest` takes two spellings for one name, both are one file,
+        // as these two are.
+        let kept = [dest.join("Inside.xml")];
+        fs::write(&kept[0], b"newer").unwrap();
+        // A volume that ignores case has done so already.
+        if fs::read(&saved[0]).unwrap() != b"newer" {
+            fs::remove_file(&saved[0]).unwrap();
+            fs::hard_link(&kept[0], &saved[0]).unwrap();
+        }
+        for (kept, new) in [(&kept[..], false), (&[dest.join("other.xml")], true)] {
+            let target = crate::exec::ArtifactTarget {
+                dir: &dest,
+                kept,
+                seen: &mut Default::default(),
+            };
+            let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
+            assert_eq!(!saved.is_empty(), new, "{kept:?}");
+        }
     }
 }

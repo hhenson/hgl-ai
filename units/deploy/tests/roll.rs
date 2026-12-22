@@ -18,9 +18,28 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "roll/evidence.rs"]
+mod evidence;
+#[path = "roll/hand_over.rs"]
+mod hand_over;
+#[path = "roll/inputs.rs"]
+mod inputs;
+#[path = "roll/limits.rs"]
+mod limits;
+#[path = "roll/platforms.rs"]
+mod platforms;
+#[path = "roll/providers.rs"]
+mod providers;
+#[path = "roll/replay.rs"]
+mod replay;
+#[path = "roll/requests.rs"]
+mod requests;
+
 const OLD: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
 const BASE: &str = "20261218-160000-000000";
+// The event that asked for each artifact, by the builder's example.
+const LANDED: &str = "01JFH000000000000000000120";
 const BUILD: &str = "20261218-161000-2b3c4d";
 const DEPLOY_BUILD: &str = "20261218-161010-aaaaaa";
 const PACKAGE: &str = "20261218-161020-123456";
@@ -58,6 +77,8 @@ enum LateVerdict {
 impl Fleet {
     fn new(clients: Vec<Arc<dyn Hub>>, key: String) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("host.toml");
+        std::fs::write(&file, "[deploy]\nhost = 'demo'\n").unwrap();
         let root = PathBuf::from("../../contracts");
         let opts = Options {
             contracts: root.clone(),
@@ -72,6 +93,7 @@ impl Fleet {
             credential: PathBuf::new(),
             signer: None,
             agent: None,
+            file: Some(file),
         };
         Self {
             clients: clients
@@ -200,6 +222,7 @@ impl Fleet {
         self.hub("lander")
             .publish(
                 Draft::new("evt.lander.landed", landed["body"].clone())
+                    .id(LANDED)
                     .about(serde_json::from_value(landed["env"]["about"].clone()).unwrap()),
             )
             .await
@@ -622,6 +645,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
         credential: PathBuf::new(),
         agent: None,
         signer: None,
+        file: f.opts.file.clone(),
     };
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
@@ -881,6 +905,11 @@ async fn dependent_recovery_on_jetstream() {
 
 #[cfg(feature = "integration")]
 async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
+    jetstream_from(None, story).await;
+}
+
+#[cfg(feature = "integration")]
+async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
     let ids = [IDS.as_slice(), &["operator"]].concat();
@@ -906,6 +935,9 @@ async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
     } else {
         env!("CARGO_BIN_EXE_hgl-ai-deploy")
     };
+    if let Some(set) = set {
+        f.hub("deploy").doc_create(SET, set).await.unwrap();
+    }
     let mut service = tokio::process::Command::new(program)
         .arg("serve")
         .env("HGL_AI_HOST_FILE", path)
@@ -1311,11 +1343,10 @@ async fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
         let m = delivery.message.as_ref().unwrap();
         assert_eq!(m.env.kind, "req.builder.health");
         assert_eq!(m.env.host.as_deref(), Some("demo"));
+        let mut health = example("common/health.v1.examples/ok/healthy");
+        health["id"] = p.up["demo"]["builder"]["id"].clone();
         builder
-            .answer(
-                m,
-                Reply::value(example("common/health.v1.examples/ok/healthy")).body(&m.env.id),
-            )
+            .answer(m, Reply::value(health).body(&m.env.id))
             .await
             .unwrap();
         delivery.ack().await.unwrap();
@@ -1488,13 +1519,13 @@ async fn explicit_override_still_requires_a_landing_and_build() {
     let local = Fake::new(false);
     f.apply(&p, &local).await.unwrap();
     assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
-    assert!(f.tick().await.asks.is_empty());
+    // The override ends, and the round goes on to the tests.
     let (p, retry) = tokio::join!(
         f.tick(),
         f.answer("tester", "req.tester.again", json!({"id":RUN}))
     );
     assert_eq!(retry.body["id"], RUN);
-    assert!(p.retries.is_empty() && p.asks.is_empty());
+    assert!(p.retries.is_empty() && p.asks.is_empty() && p.closed.is_empty());
     running.stop().await.unwrap();
 }
 
@@ -2214,7 +2245,9 @@ async fn removing_the_declared_count_cannot_repair_an_incomplete_event() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_requires_complete_final_steps_in_both_records() {
     for builder in [true, false] {
-        for status in ["running", "fail", "not-run", "stopped", "short", "skipped"] {
+        for status in [
+            "running", "fail", "not-run", "stopped", "short", "skipped", "left-out",
+        ] {
             let (f, running) = memory().await;
             f.seed_builder().await;
             let (mut build, mut run) = fresh_pair(&f).await;
@@ -2224,19 +2257,24 @@ async fn a_pass_requires_complete_final_steps_in_both_records() {
             doc["total_steps"] = json!(n);
             if status == "short" {
                 doc["steps"] = json!([]);
+            } else if status == "left-out" {
+                doc["steps"][n - 1]["status"] = json!("skipped");
+                doc["steps"][n - 1]["trigger_skip"] = json!("release-only");
             } else {
                 doc["steps"][n - 1]["status"] = json!(status);
             }
             f.result(build).await;
             f.result(run).await;
             let p = f.tick().await;
+            // Only a build has a row for a step that its trigger leaves out.
+            let whole = builder && status == "left-out";
             assert_eq!(
                 p.flight.is_some(),
-                status == "skipped",
+                whole,
                 "builder={builder} {status} {:?}",
                 p.blocked
             );
-            if status != "skipped" {
+            if !whole {
                 assert!(p.blocked.unwrap().contains("incomplete work"));
             }
             running.stop().await.unwrap();
@@ -2301,6 +2339,12 @@ async fn reused_release_tests_must_trace_to_the_same_build_work() {
         gate["head"] = json!(OLD);
         gate["base_sha"] = json!("3333333333333333333333333333333333333333");
         gate.as_object_mut().unwrap().remove("version");
+        if !shared {
+            // A gate is whole without the steps for `main`.
+            let last = gate["steps"].as_array_mut().unwrap().last_mut().unwrap();
+            last["status"] = json!("skipped");
+            last["trigger_skip"] = json!("main-only");
+        }
         let mut source = f.work("tester", "run", RUN).await;
         let mut run = source.clone();
         gate["tree"] = source["tree"].clone();
@@ -3305,16 +3349,16 @@ async fn check_signed_repack(response: Reply) {
     let flight = p.flight.as_ref().unwrap();
     assert_eq!(flight.op().build, next);
     assert!(flight.request.is_none());
-    assert_eq!(
-        p.asks["signed-roll"]
-            .signed
-            .as_ref()
-            .unwrap()
-            .order
-            .operation
-            .build,
-        PACKAGE
-    );
+    // The order still names the old package. Once that has a successor, the
+    // order has ended.
+    if accepted {
+        assert!(p.asks.is_empty());
+        assert_eq!(p.closed[0].id, "signed-roll");
+        assert!(p.closed[0].reason.contains(PACKAGE));
+    } else {
+        let signed = p.asks["signed-roll"].signed.as_ref().unwrap();
+        assert_eq!(signed.order.operation.build, PACKAGE);
+    }
     f.apply(&p, &Fake::new(false)).await.unwrap();
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);
     running.stop().await.unwrap();
@@ -3469,10 +3513,12 @@ async fn hold_historical_package(f: &Fleet, missing_verdict: &str) -> (Value, Va
     assert!(p.blocked.unwrap().contains("wrong packed input"));
     let hub = f.hub("deploy");
     let (mut p, rev) = Plan::load(hub).await.unwrap();
-    p.release_inputs
-        .get_mut(MAIN)
-        .unwrap()
-        .insert("tester".into(), OLD.into());
+    // MAIN of the unit landed only after the release.
+    let mut set = json!(p);
+    let landings = &mut set["places"]["landings"];
+    let release = landings["release"][MAIN].as_u64().unwrap();
+    landings["tester"] = json!({OLD:release,MAIN:release + 1});
+    p = serde_json::from_value(set).unwrap();
     p.landed
         .get_mut("tester")
         .unwrap()
@@ -4004,8 +4050,28 @@ async fn request_signed_roll(
     unit: &str,
     build: &str,
 ) -> hgl_ai_deploy::proto::SignedOrder {
+    let (signed, reply) = signed_roll(f, key, unit, build).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    signed
+}
+
+async fn signed_roll(
+    f: &Fleet,
+    key: &Credential,
+    unit: &str,
+    build: &str,
+) -> (hgl_ai_deploy::proto::SignedOrder, Reply) {
     use hgl_ai_deploy::proto::{Operation, Order};
     let hub = f.hub("deploy");
+    // An order for a landing that deploy has not read yet is refused.
+    hub.doc_watch(SET)
+        .await
+        .unwrap()
+        .filter(|d| std::future::ready(!d.as_ref().unwrap().value["landed"][unit][MAIN].is_null()))
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
     let signed = Order {
         id: "signed-roll".into(),
         operation: Operation {
@@ -4029,11 +4095,7 @@ async fn request_signed_roll(
     let hgl_ai_kit::Answer::Reply(reply) = answer else {
         panic!()
     };
-    assert_eq!(
-        Reply::of(&reply.body).unwrap().1.state,
-        hgl_ai_kit::State::Accepted
-    );
-    signed
+    (signed, Reply::of(&reply.body).unwrap().1)
 }
 
 #[cfg(feature = "integration")]
@@ -4059,6 +4121,7 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
             reboot: PathBuf::from("disabled"),
             lock: dir.path().join("agent.lock"),
         }),
+        file: None,
     };
     let mut reports = deploy.doc_watch(HOST).await.unwrap();
     let (agent, ()) = tokio::join!(hgl_ai_deploy::serve(deploy.clone(), &opts, BOOT), async {

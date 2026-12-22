@@ -66,8 +66,9 @@ impl Worker {
                         Draft::new("evt.builder.progress", body).id(format!("progress-{id}-{seq}"));
                     let p = p.about(about.clone());
                     seq += 1;
-                    if runtime.block_on(h.publish(p)).is_err() {
-                        cancel.cancel();
+                    // Nothing acts on progress. A lost owner is stopped by its fence.
+                    if let Err(e) = runtime.block_on(h.publish(p)) {
+                        tracing::warn!(%id,%e,"could not publish progress");
                     }
                 }
             };

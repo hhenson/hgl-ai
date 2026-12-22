@@ -11,7 +11,7 @@ pub(super) fn valid(bus: &Bus, msg: &Message) -> bool {
     let allowed = matches!(msg.env.sender.as_str(), "operator" | "coordinator")
         || (msg.env.sender.starts_with("bridge.")
             && msg.env.role.as_deref() == Some("controller")
-            && msg.env.seat.is_some());
+            && msg.env.from_seat().is_some());
     allowed
         && msg.env.kind == "req.bridge.run"
         && msg.env.v == 1
@@ -24,16 +24,10 @@ pub(super) fn valid(bus: &Bus, msg: &Message) -> bool {
 
 pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
     let keys = if let Some(wait) = msg.body.get("wait") {
-        if wait["seat"]["kind"] != "control" {
-            return Ok(None);
-        }
-        vec![format!(
-            "{}{}",
-            dispatch::CONTROL,
-            wait["seat"]["name"].as_str().context("no seat")?
-        )]
+        let seat = serde_json::from_value(wait["seat"].clone())?;
+        vec![seat::document(&seat::key(&seat)?)]
     } else {
-        bus.hub.doc_keys(dispatch::CONTROL).await?
+        bus.hub.doc_keys(seat::SEATS).await?
     };
     for key in keys {
         let Some(doc) = bus.hub.doc_get(&key).await? else {
@@ -46,7 +40,12 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
         } else if doc.value["turn"]["id"] != msg.body["turn"] {
             continue;
         }
-        let Some(host) = doc.value["serving"].as_str() else {
+        let desk = if msg.body.get("wait").is_some() {
+            serving(bus, &doc.value).await?
+        } else {
+            None
+        };
+        let Some(host) = desk.as_deref().or(bindings::holder(&doc.value)) else {
             return Ok(None);
         };
         if bus.hub.identity() == format!("bridge.{host}") {
@@ -61,6 +60,16 @@ pub(super) async fn route(bus: &Bus, msg: &Message) -> Result<Option<Reply>> {
         return Ok(Some(serde_json::from_value(answer)?));
     }
     Ok(None)
+}
+
+/// The host that serves the desk of a topic. The binding of an idle one names
+/// the desk's host at its last note, and the desk may have moved since.
+async fn serving(bus: &Bus, value: &Value) -> Result<Option<String>> {
+    let kit::hub::Seat::Topic { name, .. } = serde_json::from_value(value["seat"].clone())? else {
+        return Ok(None);
+    };
+    let desk = bus.hub.doc_get(&seat::document(&name)).await?;
+    Ok(desk.and_then(|d| d.value["serving"].as_str().map(str::to_owned)))
 }
 
 pub(super) async fn exchange(bus: &Bus, key: &str, request: Value, until: Time) -> Result<Value> {
@@ -132,7 +141,7 @@ impl Bridge {
             return Ok(());
         }
         let answer = if valid(&self.bus, &msg) {
-            self.answer_soft_limit(&msg).await?
+            self.answer_run(&msg).await
         } else {
             Reply::refused("invalid run request")
         };
@@ -163,6 +172,8 @@ mod tests {
                 Contracts::open(std::slice::from_ref(&path)).unwrap(),
             )),
             publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
         };
         let (b, c) = (client("second"), client("third"));
         let owner = p.connect("bridge.first");
@@ -177,6 +188,7 @@ mod tests {
                 RULES,
                 json!({
                     "accounts":{"login":{"host":"first","user":"user","runtime":"codex"}},
+                    "models":{"model-a":{"family":"gpt"}},
                     "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}]
                 }),
             )
@@ -190,6 +202,9 @@ mod tests {
             data_dir: dir.path().into(),
             contracts: path,
             models: Default::default(),
+            adaptors: Default::default(),
+            tuning: Default::default(),
+            file: None,
         };
         let running = Bridge::start(owner.clone(), opts, p.clock.now())
             .await

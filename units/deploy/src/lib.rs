@@ -1,9 +1,12 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
+pub mod limits;
 pub mod local;
 mod proof;
 pub mod proto;
+mod prune;
+mod requests;
 mod restart;
 pub mod round;
 mod service;
@@ -14,6 +17,7 @@ use hgl_ai_kit::testing::player::Contracts;
 use hgl_ai_kit::{Answer, Draft, Hub, Message, Reply, Revision, clock::utc_stamp};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
+pub use requests::Requests;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,7 +74,11 @@ async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
 async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     let kind = draft.kind.clone();
     let reply = request_reply(h, draft).await?;
-    ensure!(reply.state != hgl_ai_kit::State::Refused, "{kind} refused");
+    ensure!(
+        reply.state != hgl_ai_kit::State::Refused,
+        "{kind} refused: {}",
+        reply.reason.as_deref().unwrap_or("no reason")
+    );
     let value = reply.value.unwrap_or_default();
     if kind == "req.rules.set" {
         ensure!(
@@ -81,12 +89,23 @@ async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     Ok(value)
 }
 
-pub struct Schemas(std::sync::Mutex<Contracts>);
+// The contracts, and the IDs in `common` that every unit shares.
+pub struct Schemas(std::sync::Mutex<Contracts>, Set<String>);
 impl Schemas {
     pub fn open(path: PathBuf) -> Result<Self> {
-        Ok(Self(std::sync::Mutex::new(
-            Contracts::open(&[path]).map_err(anyhow::Error::msg)?,
-        )))
+        let mut common = Set::new();
+        for entry in std::fs::read_dir(path.join("common")).context("no common contracts")? {
+            let name = entry?.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".schema.json")) {
+                common.insert(id.to_owned());
+            }
+        }
+        let contracts = Contracts::open(&[path]).map_err(anyhow::Error::msg)?;
+        Ok(Self(std::sync::Mutex::new(contracts), common))
+    }
+    /// No unit's manifest provides a contract that every unit shares.
+    fn shared(&self, id: &str) -> bool {
+        self.1.contains(id)
     }
     pub fn check(&self, id: &str, v: &Value) -> Result<()> {
         let errors = self.0.lock().unwrap().check_value(id, v);
@@ -125,6 +144,9 @@ pub struct Host {
     pub services: Set<String>,
     #[serde(default)]
     pub restarts: Map<u64, restart::Restart>,
+    // As the agent read them. The set has those of the service.
+    #[serde(default)]
+    pub limits: limits::InForce,
 }
 
 #[derive(Default, Serialize, Deserialize)]

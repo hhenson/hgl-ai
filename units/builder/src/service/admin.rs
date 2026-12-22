@@ -9,6 +9,7 @@ pub trait Admin: Send + Sync + 'static {
 
 impl Admin for Lane {
     fn remove_place(&self, key: &str) -> Result<Value> {
+        self.settle_place(key)?;
         self.tree("remove", &[key, "--salvage"], None)
     }
     fn refresh(&self, unit: &str) -> Result<()> {

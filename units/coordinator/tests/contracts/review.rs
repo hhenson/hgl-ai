@@ -1,6 +1,7 @@
 //! Play each event through a fresh coordinator over the same hub.
 use super::*;
 use hgl_ai_coordinator::{Bar, ReviewDecision, Risk};
+use hgl_ai_kit::testing::player::Answering;
 
 const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
 const NEXT: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
@@ -101,11 +102,24 @@ async fn prepared() -> (Player, UnitToml, Ctx) {
     (p, unit, ctx)
 }
 
+/// A decision on the review inputs, not a step that follows from them.
+fn on_inputs(m: &Message) -> bool {
+    m.env.id.starts_with("inputs-")
+}
+
+/// `prepared`, with the other units' answers: a change that needs no review
+/// asks the lander at once.
+async fn answered() -> (Player, UnitToml, Ctx, Answering) {
+    let (p, unit, ctx) = prepared().await;
+    let answering = p.answer_requests(&unit).await;
+    (p, unit, ctx, answering)
+}
+
 #[tokio::test]
 async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
     for first_ready in [true, false] {
         for cut in ["doc.coordinator.pool", "evt.coordinator.decision"] {
-            let (mut p, unit, ctx) = prepared().await;
+            let (mut p, unit, ctx, _a) = answered().await;
             play(&ctx, &pr(4, "read", HEAD, None)).await;
             let (first, second) = if first_ready {
                 (
@@ -137,7 +151,10 @@ async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
             assert_eq!(candidate.ready_at, if first_ready { 5 } else { 6 });
             assert_eq!(candidate.assessment.tier, 2);
             assert!(!candidate.assessment.review_receipt);
-            let events: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
+            let all: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
+            // No review is due, so one land step follows the inputs.
+            assert_eq!(all.iter().filter(|m| m.body["action"] == "land").count(), 1);
+            let events: Vec<_> = all.iter().filter(|m| on_inputs(m)).collect();
             assert_eq!(events.len(), 2);
             assert_eq!(events[1].body["supersedes"], events[0].env.id);
             assert_eq!(events[1].body["action"], "candidate");
@@ -149,7 +166,7 @@ async fn verified_open_and_ready_in_either_order_recover_after_each_write() {
 
 #[tokio::test]
 async fn unbound_webhook_and_same_sha_cannot_stand_for_a_binding() {
-    let (_p, _, ctx) = prepared().await;
+    let (_p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, None)).await;
     let mut other = pr(6, "opened-with-files", HEAD, Some(13));
@@ -178,7 +195,7 @@ async fn unbound_webhook_and_same_sha_cannot_stand_for_a_binding() {
 
 #[tokio::test]
 async fn pending_wrong_pr_partial_comparison_draft_and_unknown_family_wait() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, Some(41))).await;
     let mut partial = pr(5, "opened-with-files", HEAD, Some(12));
     partial.body["whole"] = json!(false);
@@ -206,7 +223,7 @@ async fn pending_wrong_pr_partial_comparison_draft_and_unknown_family_wait() {
 
 #[tokio::test]
 async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     let first = ready(4, HEAD, None);
     let old = pr(5, "opened-with-files", HEAD, Some(12));
     play(&ctx, &first).await;
@@ -274,7 +291,7 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
 
 #[tokio::test]
 async fn task_labels_and_pr_labels_raise_the_tier_independently() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     play(&ctx, &pr(5, "opened-with-files", HEAD, Some(12))).await;
     play(&ctx, &pr(6, "read", HEAD, None)).await;
@@ -299,7 +316,7 @@ async fn task_labels_and_pr_labels_raise_the_tier_independently() {
 #[tokio::test]
 async fn owed_round_end_needs_both_statements_and_the_original_family() {
     for reverse in [false, true] {
-        let (_p, _, ctx) = prepared().await;
+        let (_p, _, ctx, _a) = answered().await;
         play(&ctx, &ready(4, NEXT, None)).await;
         play(&ctx, &pr(5, "opened-with-files", NEXT, Some(12))).await;
         play(&ctx, &pr(6, "read", NEXT, None)).await;
@@ -335,7 +352,7 @@ async fn owed_round_end_needs_both_statements_and_the_original_family() {
 
 #[tokio::test]
 async fn gap_and_foreign_turn_cannot_supply_a_chain() {
-    let (_p, _, ctx) = prepared().await;
+    let (_p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, NEXT, None)).await;
     play(&ctx, &pr(5, "opened-with-files", NEXT, Some(12))).await;
     play(&ctx, &pr(6, "read", NEXT, None)).await;
@@ -362,7 +379,7 @@ async fn gap_and_foreign_turn_cannot_supply_a_chain() {
 
 #[tokio::test]
 async fn priority_then_ready_order_survives_task_switches_and_same_head() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     play(&ctx, &ready(4, HEAD, None)).await;
     for (base, repo, issue, number) in [(5, "demo", 11, 41), (11, "other", 12, 40)] {
         labels(&p, &ctx, base, repo, issue, "ordinary").await;
@@ -448,7 +465,7 @@ async fn ready_and_pr_do_not_spend_or_release_a_reservation_at_full_capacity() {
 
 #[tokio::test]
 async fn skipped_comparison_can_complete_a_bound_read_and_replays_keep_the_original_step() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     let first = ready(4, HEAD, None);
     let files = pr(5, "opened-with-files", HEAD, None);
     let read = pr(6, "read", HEAD, Some(12));
@@ -472,7 +489,7 @@ async fn skipped_comparison_can_complete_a_bound_read_and_replays_keep_the_origi
 
 #[tokio::test]
 async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     let mut began = event("bridge/evt.bridge.turn.v2.examples/ok/started", 5);
     began.body["id"] = json!("20261219T100000Z-carried");
     began.body["start_head"] = json!(HEAD);
@@ -522,7 +539,7 @@ async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure
 
 #[tokio::test]
 async fn only_authenticated_complete_envelopes_supply_a_ready_or_a_binding() {
-    let (_p, _, ctx) = prepared().await;
+    let (_p, _, ctx, _a) = answered().await;
     let mut bad = ready(4, HEAD, None);
     bad.env.sender = "forge".into();
     let mut short = ready(5, HEAD, None);

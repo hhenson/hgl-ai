@@ -1358,6 +1358,7 @@ async fn verdict_put_for(
             tree: None,
             full: false,
             release: false,
+            base_tree: None,
             reason: None,
         },
         None => match VerdictValue::of(s) {

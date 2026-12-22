@@ -11,7 +11,7 @@ use hgl_ai_kit::{
     testing::player::{Contracts, Player, UnitToml},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 mod repeat;
 
@@ -36,10 +36,42 @@ fn fixture(p: &Player, id: &str, name: &str) -> Value {
         .unwrap()
         .value
 }
-fn worker(dir: &Path) -> Worker {
+/// The builder's record of the build that `event` reports.
+fn build_doc(p: &Player, event: &Value) -> Value {
+    let (mut doc, ask) = (event["body"].clone(), &event["env"]["about"]["ask"]);
+    let of = |name| fixture(p, "doc.builder.build.v2", name)["asked"].clone();
+    doc["asked"] = of("gate-pass-replaced.json");
+    if ask.is_string() {
+        doc["asked"] = of("ready-worker.json");
+        let body = &mut doc["asked"]["request"]["body"];
+        for k in ["purpose", "test", "for"] {
+            if let Some(v) = event["body"].get(k) {
+                body[k] = v.clone();
+            }
+        }
+        let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
+        env.insert("id".into(), ask.clone());
+        for k in ["repo", "issue"] {
+            env["about"][k] = event["env"]["about"][k].clone();
+        }
+        env.remove("seat_parts");
+        for (seat, at) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
+            if let Some(v) = event["body"].get(seat) {
+                env.insert(at.into(), v.clone());
+            }
+        }
+    }
+    doc
+}
+fn lane(dir: &Path) -> Lane {
+    let contracts = dir.join("contracts");
+    Examples::write(&contracts);
     let cfg =
-        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":"unused"})).unwrap();
-    Worker::new(Lane::new(cfg).unwrap())
+        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":contracts})).unwrap();
+    Lane::new(cfg).unwrap()
+}
+fn worker(dir: &Path) -> Worker {
+    Worker::new(lane(dir))
 }
 
 async fn builder(p: &Player, files: BTreeMap<String, Vec<u8>>) -> tokio::task::JoinHandle<()> {
@@ -52,7 +84,9 @@ async fn builder(p: &Player, files: BTreeMap<String, Vec<u8>>) -> tokio::task::J
             assert_eq!(m.env.kind, "req.builder.artifact");
             let (from, to) = m.body["bytes"].as_str().unwrap().split_once('-').unwrap();
             let path = m.body["step"].as_str().unwrap();
-            let reply = if let Some(bytes) = files.get(path) {
+            // A file of one build, or the same file of every build.
+            let own = format!("{}:{path}", m.body["id"].as_str().unwrap());
+            let reply = if let Some(bytes) = files.get(&own).or_else(|| files.get(path)) {
                 let part =
                     &bytes[from.parse::<usize>().unwrap()..bytes.len().min(to.parse().unwrap())];
                 Reply::value(
@@ -122,7 +156,7 @@ echo "test $1 ... ok"
     let serving = builder(&p, files).await;
     let add = |v: &Value| {
         let h = p.connect("builder");
-        let b = v["body"].clone();
+        let b = build_doc(&p, v);
         async move {
             h.doc_create(
                 &format!("doc.builder.build.{}", b["id"].as_str().unwrap()),
@@ -227,11 +261,13 @@ echo "test $1 ... ok"
     assert_eq!(events(&p, "evt.tester.verdict").len(), 3);
     assert_eq!(events(&p, "note.test").len(), 1);
     let runs = events(&p, "evt.tester.run");
-    assert_eq!(runs.len(), 10);
-    assert_eq!(runs[9].body["run"], runs[8].body["run"]);
-    assert_eq!(runs[9].body["event"], "ended");
-    assert_eq!(runs[9].body["passed"], false);
-    assert_eq!(runs[9].body["counts"]["passed"], 0);
+    // Four runs started and ended. The fifth started and was not run.
+    assert_eq!(runs.len(), 9);
+    assert_eq!(runs[8].body["event"], "started");
+    assert_eq!(
+        runs[8].body["run"],
+        events(&p, "evt.tester.not_run")[0].body["id"]
+    );
     let mut again = fixture(&p, "req.tester.again.v1", "deploy.json");
     again["body"]["id"] = events(&p, "evt.tester.not_run")[0].body["id"].clone();
     assert_eq!(
@@ -279,7 +315,22 @@ async fn reports_are_per_attempt_and_shared_results_are_redacted() {
     let manifest = UnitToml::load(&e.manifest()).unwrap();
     p.limit_reads(&manifest);
     let dir = tempfile::tempdir().unwrap();
-    let w = worker(dir.path());
+    // Each attempt has its own workspace, so the script keeps its marks here.
+    let marks = tempfile::tempdir().unwrap();
+    let mut lane = lane(dir.path());
+    lane.launcher.marks.push(marks.path().into());
+    // A step cannot write to the pack. Change it from outside once the step has
+    // named its build directory, before the tester reads the attempt's result.
+    let change = marks.path().join("change");
+    lane.launcher.before_result = Some(Arc::new(move |_| {
+        if let Ok(build) = std::fs::read_to_string(&change) {
+            // By name: the directory is gone once that step has ended.
+            let run = Path::new(build.trim()).ancestors().nth(3).unwrap();
+            let input = run.join("work/artifacts/pack/tests.toml");
+            std::fs::set_permissions(input, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }));
+    let w = Worker::new(lane);
     let ctx = Ctx {
         unit: "tester".into(),
         hub: p.connect("tester"),
@@ -308,32 +359,38 @@ artifacts=["left/*.xml","right/*.xml"]
 name="changed"
 run="tests/check change"
 "#;
-    let program = br#"#!/bin/sh
+    let program = r#"#!/bin/sh
 set -eu
+marks=MARKS
 bad='<testsuite><testcase name="password=hiddenname"><failure message="token=hiddenbody">first occurrence</failure></testcase></testsuite>'
 good='<testsuite><testcase name="second"/></testsuite>'
 case "$1" in
 retry)
-    if test -e retry1.xml; then
+    if ! mkdir "$marks/retry" 2>/dev/null; then
         echo '<testsuite><testcase name="password=hiddenname"/></testsuite>' >retry2.xml
     else
         echo "$bad" >retry1.xml
     fi ;;
 repeat)
-    if test -e repeat.xml && test ! -e retry1.xml; then echo "$good" >repeat.xml; else echo "$bad" >repeat.xml; exit 127; fi ;;
+    test ! -e repeat.xml
+    if test -e "$marks/repeat" && test ! -e "$marks/retry"; then echo "$good" >repeat.xml; else mkdir -p "$marks/repeat"; echo "$bad" >repeat.xml; exit 127; fi ;;
 collision)
     mkdir -p left right
     name=$(printf '%0251d.xml' 0)
     echo "$bad" >"left/$name"
     echo "$good" >"right/$name" ;;
 change)
-    chmod 600 tests.toml
+    echo "$HGL_AI_BUILD_DIR" >"$marks/change"
     exit 126 ;;
 esac
-"#;
+"#
+    .replace("MARKS", &marks.path().display().to_string());
     let files = BTreeMap::from([
         ("artifacts/pack/tests.toml".to_owned(), tests.to_vec()),
-        ("artifacts/pack/tests/check".to_owned(), program.to_vec()),
+        (
+            "artifacts/pack/tests/check".to_owned(),
+            program.into_bytes(),
+        ),
     ]);
     built["body"]["steps"] =
         json!([{"name":"pack","status":"pass","artifacts":files.keys().collect::<Vec<_>>()}]);
@@ -346,7 +403,7 @@ esac
                 "doc.builder.build.{}",
                 built["body"]["id"].as_str().unwrap()
             ),
-            built["body"].clone(),
+            build_doc(&p, &built),
         )
         .await
         .unwrap();
@@ -375,6 +432,9 @@ esac
         assert!(!shared.to_string().contains("hidden"));
         assert!(shared.to_string().contains("[redacted]"));
     }
+    // The next run starts without the marks of this one.
+    std::fs::remove_dir_all(marks.path()).unwrap();
+    std::fs::create_dir(marks.path()).unwrap();
     let mut req = p
         .contracts
         .examples("req.tester.run.v1")

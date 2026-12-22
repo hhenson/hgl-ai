@@ -20,7 +20,8 @@ use crate::{Error, Result, io_at, other, run_ok};
 
 /// The part of a branch protection this install owns: pushes and merges are whitelisted to
 /// `lander` alone, no team and no deploy key, and administrators are bound, so the owner's
-/// token is off the landing path. An existing rule is changed in these fields only.
+/// token is off the landing path. An existing rule is changed in these fields only. The
+/// configuration may add names to the pushes of one repository ([`configured_fields`]).
 pub fn landing_fields(lander: &str) -> serde_json::Value {
     json!({
         "enable_push": true,
@@ -38,7 +39,11 @@ pub fn landing_fields(lander: &str) -> serde_json::Value {
 /// A new rule for `branch`: the landing fields and nothing else (the forge's defaults: no
 /// approvals, no status checks). Another rule's approvals, checks and signing are never touched.
 pub fn protection_body(branch: &str, lander: &str) -> serde_json::Value {
-    let mut v = landing_fields(lander);
+    named(branch, landing_fields(lander))
+}
+
+/// `fields` as a new rule for `branch`.
+fn named(branch: &str, mut v: Value) -> Value {
     v["rule_name"] = json!(branch);
     v["branch_name"] = json!(branch);
     v
@@ -315,31 +320,19 @@ async fn provision_inner(
                 out,
             )
             .await?;
-            protect_configured(
-                http,
-                dry,
-                &admin,
-                f.owner(),
-                repo,
-                &f.main_branch,
-                lander,
-                &repository.protection,
-                out,
-            )
-            .await?;
-        } else {
-            protect(
-                http,
-                dry,
-                &admin,
-                f.owner(),
-                repo,
-                &f.main_branch,
-                lander,
-                out,
-            )
-            .await?;
         }
+        protect(
+            http,
+            dry,
+            &admin,
+            f.owner(),
+            repo,
+            &f.main_branch,
+            lander,
+            configured.map_or(&ForgeProtection::default(), |r| &r.protection),
+            out,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1058,16 +1051,50 @@ async fn set_permission(
     Ok(())
 }
 
+/// Does the rule on the forge have every field of `wanted`? The order of names in a list
+/// means nothing: the forge keeps its own.
 fn protection_matches(existing: &Value, wanted: &Value) -> bool {
-    wanted.as_object().is_some_and(|fields| {
-        fields
-            .iter()
-            .all(|(key, value)| existing.get(key) == Some(value))
-    })
+    protection_differences(existing, wanted).is_some_and(|d| d.is_empty())
 }
 
+/// The fields of `wanted` that the rule on the forge has otherwise; `None` when `wanted`
+/// is no set of fields.
+pub(crate) fn protection_differences<'a>(
+    existing: &Value,
+    wanted: &'a Value,
+) -> Option<Vec<&'a str>> {
+    let sorted = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(names) = v.as_array_mut() {
+            names.sort_by_key(Value::to_string);
+        }
+        v
+    };
+    Some(
+        wanted
+            .as_object()?
+            .iter()
+            .filter(|(key, value)| existing.get(*key).map(sorted) != Some(sorted(value)))
+            .map(|(key, _)| key.as_str())
+            .collect(),
+    )
+}
+
+/// Everyone who may push: the lander, then the configured extra names.
+pub(crate) fn push_names<'a>(lander: &'a str, extra: &'a [String]) -> Vec<&'a str> {
+    std::iter::once(lander)
+        .chain(extra.iter().map(String::as_str).filter(|n| *n != lander))
+        .collect()
+}
+
+/// The fields this install owns under `protection`: the landing fields with the extra push
+/// users, and the merge, approval and up-to-date settings only when one of them is set.
 pub(crate) fn configured_fields(lander: &str, protection: &ForgeProtection) -> Value {
     let mut fields = landing_fields(lander);
+    fields["push_whitelist_usernames"] = json!(push_names(lander, &protection.push_users));
+    if !has_enforced_settings(protection) {
+        return fields;
+    }
     if !protection.merge_users.is_empty() || !protection.merge_teams.is_empty() {
         fields["merge_whitelist_usernames"] = json!(protection.merge_users);
         fields["merge_whitelist_teams"] = json!(protection.merge_teams);
@@ -1077,71 +1104,13 @@ pub(crate) fn configured_fields(lander: &str, protection: &ForgeProtection) -> V
     fields
 }
 
+/// Is anything set beyond who may push? Extra push users alone must not make this install
+/// own the approvals of a rule.
 pub(crate) fn has_enforced_settings(protection: &ForgeProtection) -> bool {
     !protection.merge_users.is_empty()
         || !protection.merge_teams.is_empty()
         || protection.require_up_to_date
         || protection.required_approvals != 0
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn protect_configured(
-    http: &Client,
-    dry: bool,
-    admin: &str,
-    owner: &str,
-    repo: &str,
-    branch: &str,
-    lander: &str,
-    protection: &ForgeProtection,
-    out: &mut Log<'_>,
-) -> Result<()> {
-    // Status names are configuration for the landing slices, not forge enforcement yet. With
-    // nothing else configured, the established lander-only rule remains the whole rule.
-    if !has_enforced_settings(protection) {
-        return protect(http, dry, admin, owner, repo, branch, lander, out).await;
-    }
-    let base = format!("/repos/{owner}/{repo}/branch_protections");
-    let existing = call(http, dry, Req::get(format!("{base}/{branch}"), admin)).await?;
-    let fields = configured_fields(lander, protection);
-    let (method, path, verb, body) = match existing.status {
-        200 if existing
-            .json()
-            .as_ref()
-            .is_some_and(|v| protection_matches(v, &fields)) =>
-        {
-            out.status(format!("repo {repo}: {branch} protection unchanged"));
-            return Ok(());
-        }
-        200 => (
-            "PATCH",
-            format!("{base}/{branch}"),
-            "updated",
-            fields.to_string(),
-        ),
-        404 => {
-            let mut body = fields;
-            body["rule_name"] = json!(branch);
-            body["branch_name"] = json!(branch);
-            ("POST", base.clone(), "created", body.to_string())
-        }
-        _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
-    };
-    let change = format!(
-        "repo {repo}: {branch} protection {verb}: merge access, approvals and up-to-date policy set{}",
-        if protection.required_statuses.is_empty() {
-            ""
-        } else {
-            "; required status names recorded, not enforced"
-        }
-    );
-    out.intend(&change, &Postcondition::Protection { repo: repo.into() })?;
-    let r = call(http, dry, Req::with(method, &path, admin, &body)).await?;
-    if !r.ok() {
-        return Err(refused(&format!("{method} {path}"), &r));
-    }
-    out.change(&change)?;
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1153,38 +1122,53 @@ async fn protect(
     repo: &str,
     branch: &str,
     lander: &str,
+    protection: &ForgeProtection,
     out: &mut Log<'_>,
 ) -> Result<()> {
     let base = format!("/repos/{owner}/{repo}/branch_protections");
     let existing = call(http, dry, Req::get(format!("{base}/{branch}"), admin)).await?;
-    // An existing rule is changed in the landing fields only: its approvals, status checks,
-    // signing and file patterns are somebody's policy and stay.
+    // An existing rule is changed in the owned fields only: its status checks, signing and
+    // file patterns, and its approvals when none are configured, are somebody's policy.
+    let fields = configured_fields(lander, protection);
     let (method, path, verb, body) = match existing.status {
         200 if existing
             .json()
             .as_ref()
-            .is_some_and(|v| protection_matches(v, &landing_fields(lander))) =>
+            .is_some_and(|v| protection_matches(v, &fields)) =>
         {
             out.status(format!("repo {repo}: {branch} protection unchanged"));
             return Ok(());
         }
-        200 => (
-            "PATCH",
-            format!("{base}/{branch}"),
-            "updated",
-            landing_fields(lander).to_string(),
-        ),
-        404 => (
-            "POST",
-            base.clone(),
-            "created",
-            protection_body(branch, lander).to_string(),
-        ),
+        200 => ("PATCH", format!("{base}/{branch}"), "updated", fields),
+        404 => ("POST", base.clone(), "created", named(branch, fields)),
         _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
     };
-    let change = format!("repo {repo}: {branch} protection {verb}: only {lander} pushes or merges");
+    let pushes = push_names(lander, &protection.push_users).join(", ");
+    // Status names are configuration for the landing slices, not forge enforcement yet.
+    let set = if !has_enforced_settings(protection) {
+        if protection.push_users.is_empty() {
+            format!("only {lander} pushes or merges")
+        } else {
+            format!("only {pushes} may push, only {lander} merges")
+        }
+    } else {
+        format!(
+            "merge access, approvals and up-to-date policy set; only {pushes} may push{}",
+            if protection.required_statuses.is_empty() {
+                ""
+            } else {
+                "; required status names recorded, not enforced"
+            }
+        )
+    };
+    let change = format!("repo {repo}: {branch} protection {verb}: {set}");
     out.intend(&change, &Postcondition::Protection { repo: repo.into() })?;
-    let r = call(http, dry, Req::with(method, path.clone(), admin, &body)).await?;
+    let r = call(
+        http,
+        dry,
+        Req::with(method, path.clone(), admin, &body.to_string()),
+    )
+    .await?;
     if !r.ok() {
         return Err(refused(&format!("{method} {path}"), &r));
     }
@@ -1545,7 +1529,7 @@ teams = ["owners"]
             other => panic!("unscripted {other:?}"),
         });
         let mut out = Log::default();
-        protect_configured(
+        protect(
             &http, false, "admin", "fleet", "one", "main", "lander", protection, &mut out,
         )
         .await
@@ -1721,6 +1705,94 @@ teams = ["owners"]
         }
         assert_eq!(v["push_whitelist_usernames"], json!(["lander"]));
         assert_eq!(v["apply_to_admins"], json!(true));
+    }
+
+    /// hgl-ai#3294: two repositories, one names an extra push user. `rule` is what the forge
+    /// has for both; the answer is the push and merge lists each write sent, by repository.
+    async fn provisioned_lists(rule: Option<Value>) -> Vec<(String, Value, Value)> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        f.repos = vec!["one".into(), "two".into()];
+        f.users.retain(|u| u.role == ForgeRole::Lander);
+        let sys = fake_with_admin(dir.path());
+        let inventory: Forge = toml::from_str(
+            r#"
+[repositories.one]
+adopt = true
+[repositories.one.protection]
+push_users = ["extra"]
+[repositories.two]
+adopt = true
+"#,
+        )
+        .unwrap();
+        let (http, transport) = scripted(move |r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("branch_protections/main") => match &rule {
+                Some(rule) => reply(200, &rule.to_string()),
+                None => reply(404, "{}"),
+            },
+            (Method::Get, p) if p.contains("/labels") => reply(200, "[]"),
+            (Method::Get, _) => reply(200, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Patch, _) => reply(200, "{}"),
+            (Method::Post, _) => reply(201, "{}"),
+            other => panic!("unscripted {other:?}"),
+        });
+        provision_with_inventory(&sys, &f, &inventory, &http)
+            .await
+            .unwrap();
+        transport
+            .seen()
+            .iter()
+            .filter(|r| r.method != Method::Get && r.url.contains("branch_protections"))
+            .map(|r| {
+                let b = r.body.as_ref().unwrap();
+                assert!(b.get("required_approvals").is_none(), "{b}");
+                let repo = if r.url.contains("/one/") {
+                    "one"
+                } else {
+                    "two"
+                };
+                (
+                    repo.to_string(),
+                    b["push_whitelist_usernames"].clone(),
+                    b["merge_whitelist_usernames"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_extra_push_user_is_written_and_kept_on_its_repository_only() {
+        let one = || {
+            (
+                "one".to_string(),
+                json!(["lander", "extra"]),
+                json!(["lander"]),
+            )
+        };
+        let two = || ("two".to_string(), json!(["lander"]), json!(["lander"]));
+        assert_eq!(provisioned_lists(None).await, [one(), two()]);
+        let rule = |push: Value| {
+            let mut rule = protection_body("main", "lander");
+            rule["push_whitelist_usernames"] = push;
+            Some(rule)
+        };
+        // Kept as the forge lists it, in any order; the other repository loses the name.
+        for push in [json!(["lander", "extra"]), json!(["extra", "lander"])] {
+            assert_eq!(provisioned_lists(rule(push)).await, [two()]);
+        }
+        assert_eq!(provisioned_lists(rule(json!(["lander"]))).await, [one()]);
+        assert_eq!(
+            provisioned_lists(rule(json!(["lander", "other"]))).await,
+            [one(), two()]
+        );
+    }
+
+    #[test]
+    fn the_lander_named_again_as_a_push_user_is_written_once() {
+        let extra = ["lander".to_string(), "extra".to_string()];
+        assert_eq!(push_names("lander", &extra), ["lander", "extra"]);
     }
 
     #[tokio::test]

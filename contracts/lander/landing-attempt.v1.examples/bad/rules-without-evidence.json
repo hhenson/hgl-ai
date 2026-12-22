@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "receiver": "454349e422f05297191ead13e21d3db5",
+  "nonce": "n-0001",
+  "land": {
+    "pr": 12,
+    "base": "3e23e8160039594a33894f6564e1b1348bbd7a00",
+    "head": "aaa9402664f1a41f40ebbc52c9993eb66aeb3666",
+    "visit": "4c94485e0c21ae6c41ce1dfe7b6bfaceea5ab68e40a2476f50208e526f506080",
+    "by": "rules"
+  }
+}

@@ -12,18 +12,6 @@ async fn publish_request(bus: &Bus, job: &BuildJob, msg: &str) -> u64 {
     bus.send_with_id(&note, msg).await.unwrap().seq
 }
 
-async fn gate_request(bus: &Bus, job: &BuildJob) -> u64 {
-    let (notes, _) = bus
-        .read_page(&[builder_inbox("parked").unwrap()], 1, 100)
-        .await
-        .unwrap();
-    notes
-        .into_iter()
-        .find(|n| serde_json::from_str::<BuildJob>(&n.note.body).ok().as_ref() == Some(job))
-        .unwrap()
-        .seq
-}
-
 #[tokio::test]
 async fn rerun_skips_only_unrepresentable_mac_aliases() {
     use hgl_ai_proto::build::{Platform, StepStatus, StepSummary, reply_seat, verdict_key};

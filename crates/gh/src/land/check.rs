@@ -2320,6 +2320,7 @@ impl<F: Forge> Gather<'_, F> {
                 let merges = match self.kept.merge(dir, main, head).await {
                     Ok(Prediction::Clean(tree)) => {
                         self.trees.remember(head, main, Some(tree));
+                        self.trees.seed_base(dir, main).await;
                         Ok(Merge::Clean)
                     }
                     Ok(Prediction::Conflict(paths)) => {

@@ -1,0 +1,91 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "state": "read",
+  "read": {
+    "refresh": {
+      "id": "rf-0007",
+      "through": 412,
+      "causes": [
+        "bound"
+      ]
+    },
+    "complete": true,
+    "full_repo": "acme/demo",
+    "head": "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60",
+    "visit": {
+      "by": "opened"
+    },
+    "revision": {
+      "updated_at": "2026-12-22T08:00:00Z",
+      "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "task": {
+      "named": {
+        "full_repo": "acme/demo",
+        "number": 12
+      },
+      "is": "issue",
+      "to": {
+        "full_repo": "acme/demo",
+        "number": 12
+      }
+    },
+    "closing": {
+      "state": "known",
+      "references": [
+        {
+          "named": {
+            "full_repo": "acme/demo",
+            "number": 12
+          },
+          "is": "issue",
+          "to": {
+            "full_repo": "acme/demo",
+            "number": 12
+          }
+        }
+      ]
+    },
+    "subjects": [
+      {
+        "full_repo": "acme/demo",
+        "number": 40,
+        "labels": {
+          "state": "known",
+          "names": []
+        },
+        "transitions": {
+          "state": "known",
+          "latest": []
+        }
+      },
+      {
+        "full_repo": "acme/demo",
+        "number": 12,
+        "labels": {
+          "state": "known",
+          "names": [
+            "bug"
+          ]
+        },
+        "transitions": {
+          "state": "known",
+          "latest": [
+            {
+              "label": "bug",
+              "action": "added",
+              "id": 301,
+              "at": "2026-12-20T13:00:00+04:00",
+              "actor": {
+                "id": 21,
+                "login": "dev-1",
+                "owner": false
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

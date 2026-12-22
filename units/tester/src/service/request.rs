@@ -72,18 +72,30 @@ impl Worker {
         let d = get(h, field(&m.body, "id")?).await?;
         let leader = get(h, work(&d.value)).await?.value;
         ensure!(leader["host"] == self.lane.cfg.host, "wrong log host");
+        let gone = || Reply::value(json!({"gone":"with-task","task":task(&leader)}));
         if leader["gone"] == true {
-            return Ok(Reply::value(
-                json!({"gone":"with-task","task":task(&leader)}),
-            ));
+            return Ok(gone());
         }
-        let bytes = self.lane.log(field(&leader, "id")?, &m.body)?;
-        Ok(Reply::value(json!({"data":STANDARD.encode(bytes)})))
+        let id = field(&leader, "id")?;
+        match self.lane.log(id, &m.body) {
+            Ok(bytes) => Ok(Reply::value(json!({"data":STANDARD.encode(bytes)}))),
+            Err(e) => {
+                // Closure removes the output first and marks the run after.
+                // Its tombstone is older than both.
+                if let Some(t) = task(&leader)
+                    && !self.lane.has_output(id)?
+                    && h.doc_get(&closed(&t)).await?.is_some()
+                {
+                    return Ok(gone());
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn plan_request(&self, h: &dyn Hub, m: &Message) -> Result<Value> {
         let run = match m.env.kind.as_str() {
-            "req.tester.run" => plan::request(h, &self.lane.cfg.host, m).await?,
+            "req.tester.run" => plan::request(h, &self.lane, m).await?,
             "req.tester.again" => {
                 let old = get(h, field(&m.body, "id")?).await?.value;
                 let leader = get(h, work(&old)).await?;

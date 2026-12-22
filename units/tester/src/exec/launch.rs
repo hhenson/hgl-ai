@@ -1,8 +1,8 @@
 pub mod packed;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::cap::{CapSpec, Method};
@@ -51,6 +51,20 @@ impl Method {
     }
 }
 
+/// Read while a child is between its fork and its exec.
+static STARTING: RwLock<()> = RwLock::new(());
+
+/// Start a child of the service. From its fork to its exec a child holds every
+/// file the service has open. A program that the service is writing at that
+/// moment stays open for writing, and running it fails with "text file busy".
+/// `spawn` returns after the exec, so waiting here for the starts in flight
+/// means that no program written before this start is still held.
+pub(crate) fn start_child(cmd: &mut Command) -> io::Result<Child> {
+    drop(STARTING.write().unwrap_or_else(PoisonError::into_inner));
+    let _starting = STARTING.read().unwrap_or_else(PoisonError::into_inner);
+    cmd.spawn()
+}
+
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -62,6 +76,9 @@ pub(crate) const PIPED_LOG_BYTES: u64 = 64 << 20;
 pub struct Launcher {
     #[cfg(all(test, feature = "integration"))]
     pub(crate) before_result: Option<ResultProbe>,
+    /// Directories outside the workspace where a test's script marks its attempts.
+    #[cfg(all(test, feature = "integration"))]
+    pub(crate) marks: Vec<PathBuf>,
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorder: Option<Arc<Recorder>>,
 }
@@ -176,6 +193,8 @@ impl Launcher {
         Launcher {
             #[cfg(all(test, feature = "integration"))]
             before_result: None,
+            #[cfg(all(test, feature = "integration"))]
+            marks: Vec::new(),
             fenced: Default::default(),
             recorder: Some(Arc::new(Recorder {
                 records: Records::new(dir),
@@ -218,6 +237,9 @@ impl Launcher {
         } else {
             None
         };
+        let writable = roots.iter().map(|p| p.to_path_buf());
+        #[cfg(all(test, feature = "integration"))]
+        let writable = writable.chain(self.marks.iter().cloned());
         Ok(Launch {
             #[cfg(all(test, feature = "integration"))]
             before_result: self.before_result.clone(),
@@ -229,7 +251,7 @@ impl Launcher {
             packed: false,
             fenced: self.fenced.clone(),
             recorded,
-            roots: roots.iter().map(|p| p.to_path_buf()).collect(),
+            roots: writable.collect(),
             diagnostics: None,
             registration: None,
             profile: match what {
@@ -500,7 +522,7 @@ impl Launch {
                 }
             });
         }
-        let before = children_cpu();
+        let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             // A private descriptor for cap only. The trusted redirect above
@@ -516,7 +538,7 @@ impl Launch {
                 r.stopped = true;
                 return Ok(());
             }
-            let mut child = gated.spawn()?;
+            let mut child = start_child(&mut gated)?;
             drop(gated);
             let Some(leader) = self.permit_gate(&mut child, cancel)? else {
                 r.stopped = true;
@@ -553,7 +575,7 @@ impl Launch {
                     let copier = scope.spawn(|| output.drain(reader, &finish));
                     let exited = wait_for_exit(&child);
                     *pid.lock().unwrap() = None;
-                    let status = child.wait();
+                    let status = reap(&child);
                     finish.store(true, std::sync::atomic::Ordering::Release);
                     copier.thread().unpark();
                     (exited.and(status), copier.join().is_err())
@@ -562,9 +584,10 @@ impl Launch {
                 status
             } else {
                 drop(reader);
-                child.wait()
+                reap(&child)
             };
-            let status = status?;
+            let (status, used) = status?;
+            cpu = Some(used);
             // Retire a reaped setup even if it exited before readiness with
             // only a diagnostic. A Cap record still requires the drain proof.
             if self
@@ -602,7 +625,7 @@ impl Launch {
             Ok(())
         })();
         r.wall = started.elapsed();
-        r.cpu = Some(children_cpu().saturating_sub(before));
+        r.cpu = cpu;
         if cancel.is_cancelled() {
             r.stopped = true;
         } else if let Err(e) = result {
@@ -924,19 +947,32 @@ fn gate(cmd: &Command) -> Command {
     g
 }
 
-/// A program exec'd while it is open for writing fails with ETXTBSY before it runs
-/// (hgl-ai#1083): nothing ran, so a retry is side-effect-free.
-/// User and system time of reaped children so far.
-fn children_cpu() -> Duration {
-    // SAFETY: `ru` is a valid rusage to write into.
+/// Reap `child` with the user and system time of it and what it reaped.
+/// RUSAGE_CHILDREN would also count the steps of other runs. The caller has
+/// closed its stdin and does not wait on it again.
+fn reap(child: &std::process::Child) -> io::Result<(std::process::ExitStatus, Duration)> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut status = 0;
+    // SAFETY: a zeroed rusage is a valid value.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) } != 0 {
-        return Duration::ZERO;
+    loop {
+        // SAFETY: this is our own unreaped child. Both outputs are valid to write.
+        let rc = unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut ru) };
+        if rc >= 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     let tv = |t: libc::timeval| {
         Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
     };
-    tv(ru.ru_utime) + tv(ru.ru_stime)
+    Ok((
+        std::process::ExitStatus::from_raw(status),
+        tv(ru.ru_utime) + tv(ru.ru_stime),
+    ))
 }
 
 #[cfg(test)]
@@ -985,6 +1021,66 @@ mod tests {
         assert_eq!(result.exit, Some(0), "{result:?}");
         assert!(root.join("ran").exists());
         assert!(std::fs::read(log).unwrap().is_empty());
+    }
+
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_step_counts_no_cpu_time_of_a_step_beside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        use std::io::{Read, Write};
+        // The idle step holds a pipe open from before the busy one starts
+        // until after it has ended. The test holds both pipes at both ends,
+        // so no open waits, and a line on drop frees whoever still reads.
+        struct Line(std::fs::File);
+        impl Drop for Line {
+            fn drop(&mut self) {
+                let _ = self.0.write_all(b"\n");
+            }
+        }
+        let pipe = |name: &str| {
+            let path = root.join(name);
+            let raw = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path in this test's directory.
+            assert_eq!(unsafe { libc::mkfifo(raw.as_ptr(), 0o600) }, 0);
+            let mut both = std::fs::OpenOptions::new();
+            both.read(true).write(true).open(path).unwrap()
+        };
+        let (mut begun, end) = (pipe("begun"), pipe("end"));
+        let program = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            packed::command(root, &format!("./{name}"), &Default::default()).unwrap()
+        };
+        let idle = program("idle", "echo >begun; read -r line <end");
+        let busy = program("busy", "i=0; while [ $i -lt 800000 ]; do i=$((i+1)); done");
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        let run = |name: &str, cmd: &Command| {
+            let mut launch = launcher.start(name, &[root]).unwrap();
+            launch.packed = true;
+            let log = root.join(format!("{name}.log"));
+            let r = launch.run_piped(cmd, CapSpec::new(1 << 30), &log, &Cancel::default());
+            assert_eq!(r.exit, Some(0), "{r:?}");
+            r.cpu.unwrap()
+        };
+        let (idle, busy) = std::thread::scope(|s| {
+            // One that never began wakes this test when it ends.
+            let ended = Line(begun.try_clone().unwrap());
+            let idle = s.spawn(|| {
+                let _ended = ended;
+                run("idle", &idle)
+            });
+            // `end` itself stays open until both are over: the line waits in
+            // it for an idle step that has not opened it yet.
+            let end = Line(end.try_clone().unwrap());
+            begun.read_exact(&mut [0]).unwrap();
+            let busy = run("busy", &busy);
+            drop(end);
+            (idle.join().unwrap(), busy)
+        });
+        assert!(idle < busy / 2, "idle {idle:?}, busy {busy:?}");
     }
 
     #[cfg(feature = "integration")]
@@ -1041,12 +1137,13 @@ mod tests {
             IFS= read -r publish || exit 1
             echo '{"cap":"result","status":0,"command_status":0,"memory_limit":false,"time_limit":false,"stopped":false}' >&2
         "#]);
-        let mut child = gate(&cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(
+            gate(&cmd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(proof),
+        )
+        .unwrap();
         let leader = launch.permit_gate(&mut child, &cancel).unwrap().unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
@@ -1118,11 +1215,7 @@ mod tests {
         proof.lock().unwrap();
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo 'cap: setup refused' >&2; exit 1"]);
-        let mut child = gate(&cmd)
-            .stdin(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(gate(&cmd).stdin(Stdio::piped()).stderr(proof)).unwrap();
         launch
             .permit_gate(&mut child, &Cancel::default())
             .unwrap()
@@ -1147,11 +1240,12 @@ mod tests {
         let (mut held, _) = launch.recorded.take().unwrap();
         let proof = std::fs::File::create_new(held.evidence()).unwrap();
         proof.lock().unwrap();
-        let mut child = gate(&Command::new("/bin/false"))
-            .stdin(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(
+            gate(&Command::new("/bin/false"))
+                .stdin(Stdio::piped())
+                .stderr(proof),
+        )
+        .unwrap();
         held.set_container(Container::Gate).unwrap();
         drop(held);
         drop(child.stdin.take());
@@ -1224,12 +1318,13 @@ mod tests {
             ]);
         // Verify that cap still forwards TERM while supervising a live child
         // when the production gate supplied SIG_IGN on entry.
-        let mut child = gate(&command)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(proof)
-            .spawn()
-            .unwrap();
+        let mut child = start_child(
+            gate(&command)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(proof),
+        )
+        .unwrap();
         let leader = launch
             .permit_gate(&mut child, &Cancel::default())
             .unwrap()
@@ -1291,6 +1386,24 @@ mod tests {
             assert_eq!(result.exit, Some(code), "{result:?}");
             assert!(result.launched.is_some());
         }
+        let result = run("cd units && cd demo && tests/exit 3");
+        assert_eq!(result.exit, Some(3), "{result:?}");
+        // One name can still be a link that leads out of the workspace.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("tests")).unwrap();
+        std::fs::copy(
+            root.join("units/demo/tests/exit"),
+            outside.path().join("tests/exit"),
+        )
+        .unwrap();
+        let link = root.join("out");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        let result = run("cd out && tests/exit 0");
+        assert!(
+            result.exit.is_none() && result.error.is_some(),
+            "{result:?}"
+        );
+        std::fs::remove_file(link).unwrap();
         let broken = run("units/demo/tests/broken");
         assert!(
             broken.launched.is_none() && broken.error.is_some(),
@@ -1570,7 +1683,7 @@ mod tests {
                 }
             });
         }
-        let mut child = command.spawn().unwrap();
+        let mut child = start_child(&mut command).unwrap();
         let held = &mut launch.recorded.as_mut().unwrap().0;
         held.set_container(Container::Session {
             sid: Some(child.id()),

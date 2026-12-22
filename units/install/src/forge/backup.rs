@@ -57,11 +57,23 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     let store = root.join("store");
     crate::managed::check_snapshot(&files::directory(&store, false)?)?;
     let inventory = Inventory::read(&store)?;
-    inventory.verify_hub(&store)?;
+    let held = root.join(crate::plan::BUCKETS).try_exists()?;
+    let record = if held {
+        let mut text = String::new();
+        let file = source(&root.join(crate::plan::BUCKETS))?;
+        io::Read::read_to_string(&mut io::Read::take(file, LIMIT), &mut text)?;
+        Some(text)
+    } else {
+        None
+    };
+    inventory.verify_hub(&store, record.as_deref())?;
     let database = root.join("forge.db").try_exists()?;
     let mut names = vec![if database { "forge.db" } else { "forge.zip" }];
     if database && root.join("app.ini").try_exists()? {
         names.push("app.ini");
+    }
+    if held {
+        names.push(crate::plan::BUCKETS);
     }
     // A SQLite .backup is self-contained. Never silently omit a journal
     // or choose between competing dumps in a staging directory.
@@ -90,12 +102,13 @@ fn capture(root: &Path) -> Result<(LatestDump, Inventory)> {
     Ok((LatestDump { unix_secs, files }, inventory))
 }
 
-fn verify_database(root: &Path, files: &Sums) -> Result<()> {
+fn verify_database(system: &impl System, root: &Path, files: &Sums) -> Result<()> {
     if !files.contains_key(Path::new("forge.db")) {
         return Ok(());
     }
     // v2 restore_from_dump checks SQLite integrity before restoring. Keep
     // the frozen input read-only and never use paths from the copied ini.
+    // The check takes minutes on a large database. As in v2, it has no limit.
     let cmd = Cmd::new("sqlite3")
         .cwd(root)
         .args([
@@ -109,8 +122,9 @@ fn verify_database(root: &Path, files: &Sums) -> Result<()> {
             "PRAGMA trusted_schema=OFF; PRAGMA integrity_check;
               SELECT lower_name, owner_name, is_archived FROM repository LIMIT 0;",
         )
-        .bounded_output(4096);
-    let result = RealSystem.run(&cmd).context("cannot check SQLite dump")?;
+        .bounded_output(4096)
+        .time_limit(None);
+    let result = system.run(&cmd).context("cannot check SQLite dump")?;
     ensure!(
         result.ok() && result.stdout.trim() == "ok",
         "invalid Forgejo SQLite dump"
@@ -161,7 +175,7 @@ pub fn doctor_check(root: &Path, pin: &str, now: i64, limit: i64) -> Check {
         let from = files::DirectoryLock::acquire(files::directory(root, false)?)?;
         let (dump, _) = capture(root)?;
         let verified = verify(&from, &dump.files, pin)?;
-        verify_database(root, &dump.files)?;
+        verify_database(&RealSystem, root, &dump.files)?;
         check_manifest_age(
             verified.unix_secs.context("backup has no timestamp")?,
             now,
@@ -223,7 +237,7 @@ pub fn transfer(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
         serde_json::to_vec(&dump)?
     };
     ensure!(bytes.len() as u64 <= LIMIT, "oversized backup manifest");
-    verify_database(&src, &dump.files)?;
+    verify_database(&RealSystem, &src, &dump.files)?;
     for name in dump.files.keys() {
         copy(&src, &to, name)?;
     }
@@ -244,6 +258,19 @@ pub fn transfer(src: &Path, dst: &Path, expected: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_database_check_has_no_time_limit() {
+        struct Unlimited;
+        impl System for Unlimited {
+            fn run(&self, cmd: &Cmd) -> io::Result<crate::sys::Output> {
+                assert_eq!(*cmd, cmd.clone().time_limit(None));
+                Ok(crate::sys::Output::success("ok\n"))
+            }
+        }
+        let files = Sums::from([("forge.db".into(), String::new())]);
+        verify_database(&Unlimited, Path::new("/"), &files).unwrap();
+    }
 
     #[test]
     fn doctor_checks_dump_age_and_future_skew() {
@@ -275,7 +302,7 @@ mod fixtures {
         let restored = dir("restored")?;
         let store = dir("source/store")?;
         let streams = store.join("jetstream/HUB/streams");
-        for name in store::required_streams()? {
+        for name in store::required_streams(None)? {
             let d = streams.join(name);
             fs::DirBuilder::new()
                 .recursive(true)
@@ -331,6 +358,27 @@ mod fixtures {
             doctor_check(&legacy, &old_pin, stamp, MAX_AGE_SECS).level,
             hgl_ai_kit::Level::Fail
         );
+
+        // A hub from before a new identity: it is asked only for its own
+        // buckets, before and after a restore, and for every one of those.
+        let older = dir("older")?;
+        transfer(&restored, &older, Some(&old_pin))?;
+        fs::remove_file(older.join(MANIFEST))?;
+        fs::remove_dir_all(older.join("store/jetstream/HUB/streams/KV_doc_receiver"))?;
+        let whole = |to: &Path, pin| transfer(&older, to, pin).map_err(|e| e.to_string());
+        let (kept, back) = (dir("kept")?, dir("back")?);
+        assert!(whole(&kept, None).unwrap_err().contains("incomplete"));
+        let record = older.join(crate::plan::BUCKETS);
+        for bad in ["", "admin\n", "admin\n../x", "admin\nstate\nreceiver"] {
+            fs::write(&record, bad)?;
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o600))?;
+            assert!(whole(&kept, None).is_err(), "{bad:?}");
+        }
+        fs::write(&record, "admin\nstate\nusage")?;
+        whole(&kept, None).unwrap();
+        let pin = sha256_file(&kept.join(MANIFEST))?;
+        transfer(&kept, &back, Some(&pin))?;
+        assert_eq!(fs::read(back.join("buckets"))?, b"admin\nstate\nusage");
 
         fs::write(off.join("forge.zip"), "lost")?;
         let bad = dir("bad")?;
