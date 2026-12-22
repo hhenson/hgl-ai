@@ -290,6 +290,15 @@ impl Writers {
 
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
+        // A legacy completion lacks its event ID. A new delivery cannot
+        // establish which event completed the turn in the saved row.
+        if b["phase"] == "round-end-done"
+            && let Some(id) = b["from_turn"].as_str()
+            && self.done.contains_key(id)
+            && !self.originals.completions.contains_key(id)
+        {
+            return Ok(false);
+        }
         if (b["can_write"] == true || b["phase"] == "round-end-done")
             && (invalid_stamp(m) || !self.originals.record(m)?)
         {
@@ -341,6 +350,9 @@ impl Writers {
         }
         if self.done.keys().any(|id| !self.ends.contains_key(id)) {
             return Err("missing owing turn");
+        }
+        if self.done.keys().any(|id| !self.originals.completions.contains_key(id)) {
+            return Err("missing retained round end completion");
         }
         let mut writers = BTreeSet::new();
         let mut links = BTreeMap::new();

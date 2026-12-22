@@ -438,3 +438,65 @@ async fn old_rows_recover_full_start_and_completion_identity_from_the_timeline()
         assert!(answering.findings().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
+    for archive in [false, true] {
+        for defect in ["none", "account", "zero"] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = pin_handoff("recovered", false);
+            for turn in &turns {
+                play(&ctx, turn).await;
+            }
+            let key = if archive {
+                labels(&p, &ctx, 12, "demo", 13, "ordinary").await;
+                "doc.coordinator.task.demo.12"
+            } else {
+                "doc.coordinator.pool"
+            };
+            revise(&p, "coordinator", key, |doc| {
+                let writers = doc["row"]["review"]["writers"].as_object_mut().unwrap();
+                writers.remove("first_worker");
+                writers.remove("originals");
+                for table in ["starts", "ends", "done"] {
+                    for link in writers[table].as_object_mut().unwrap().values_mut() {
+                        for field in ["account", "runtime", "started_at"] {
+                            link.as_object_mut().unwrap().remove(field);
+                        }
+                    }
+                }
+                if defect == "zero" {
+                    writers.get_mut("done").unwrap()["event-8"]["start_head"] =
+                        json!("0".repeat(40));
+                }
+            })
+            .await;
+            match defect {
+                "account" => turns[2].body["account"] = json!("claude-a"),
+                "zero" => turns[2].body["start_head"] = json!("0".repeat(40)),
+                _ => (),
+            }
+            // A retained start and end cannot vouch for the separate completion.
+            turns[0].env.id = turns[0].body["id"].as_str().unwrap().into();
+            for m in &mut turns {
+                inject(&p, m);
+            }
+            play(&ctx, &ready(20, HEAD, Some(40))).await;
+            assert!(asks(&p).is_empty(), "{archive} {defect}");
+            let done = &turns[2];
+            let doc = json!({"repo":"demo","issue":12,
+                "rows":[{"place":done.place.seq,"id":done.env.id,"kind":done.env.kind}],
+                "folded":{"id":done.env.id,"place":done.place.seq}});
+            p.connect("state")
+                .doc_create("doc.state.timeline.demo.12", doc)
+                .await
+                .unwrap();
+            play(&ctx, &changed(21)).await;
+            let valid = defect == "none";
+            assert_eq!(one(&ctx).await.choice.is_ok(), valid, "{archive} {defect}");
+            assert_eq!(asks(&p).len(), usize::from(valid));
+            assert!(answering.findings().is_empty());
+        }
+    }
+}

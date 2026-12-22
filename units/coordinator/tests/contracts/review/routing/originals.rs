@@ -370,3 +370,44 @@ async fn conflicting_verified_answers_are_checked_before_the_local_binding() {
         }
     }
 }
+
+#[tokio::test]
+async fn checkout_conflicts_follow_the_target_sha_but_credit_requires_a_fresh_visit() {
+    for conflict in [false, true] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        let mut first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        play(&ctx, &first).await;
+        first.env.id = "second-answer".into();
+        first.place.seq = 42;
+        if conflict {
+            first.body["limitations"] = json!("new limitations");
+        }
+        play(&ctx, &first).await;
+        assert_eq!(decisions(&p, "escalate").len(), usize::from(conflict));
+        for event in [
+            regressions::sync(43, NEXT, 77),
+            regressions::sync(44, HEAD, 78),
+            pr(45, "read", HEAD, None),
+            pr(46, "unlabelled", HEAD, None),
+            ready(47, HEAD, Some(40)),
+            changed(48),
+        ] {
+            play(&ctx, &event).await;
+        }
+        assert_eq!(one(&ctx).await.choice.unwrap().head, HEAD);
+        assert_eq!(asks(&p).len(), if conflict { 2 } else { 3 });
+        if conflict {
+            assert!(
+                decisions(&p, "escalate").last().unwrap().body["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("conflicting")
+            );
+        } else {
+            assert_eq!(decisions(&p, "review")[2].body["binding"]["model"], NEON);
+        }
+        assert!(answering.findings().is_empty());
+    }
+}

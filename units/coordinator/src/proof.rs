@@ -433,7 +433,9 @@ impl Proofs {
             if let Some(q) = s.request
                 && let Some(previous) = answered.insert((&s.head, q), &s.original)
             {
-                conflict |= here && (previous.is_empty() || previous != &s.original);
+                // A return push needs fresh credit, but cannot repair two
+                // contradictory answers for this PR and head.
+                conflict |= s.head == c.head && (previous.is_empty() || previous != &s.original);
                 continue;
             }
             // The target and bridge authenticate the finding independently
