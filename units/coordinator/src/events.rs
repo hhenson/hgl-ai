@@ -20,6 +20,7 @@ pub(crate) enum Fact {
     Labelled(Task, Option<Complexity>),
     Closed(Task),
     Turn(Task),
+    WriterConflict(Task),
     Done(Worker, String),
     Other,
 }
@@ -27,7 +28,11 @@ pub(crate) enum Fact {
 impl Fact {
     pub(crate) fn task(&self) -> Option<&Task> {
         match self {
-            Self::Ready(t) | Self::Labelled(t, _) | Self::Closed(t) | Self::Turn(t) => Some(t),
+            Self::Ready(t)
+            | Self::Labelled(t, _)
+            | Self::Closed(t)
+            | Self::Turn(t)
+            | Self::WriterConflict(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules | Self::Main | Self::Other | Self::Pull(_) => None,

@@ -182,6 +182,7 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
                 .as_object_mut()
                 .unwrap();
             assert!(writers.remove("first_worker").is_some());
+            assert!(writers.remove("originals").is_some());
             for table in ["starts", "ends"] {
                 for link in writers[table].as_object_mut().unwrap().values_mut() {
                     for field in ["account", "runtime", "started_at"] {
@@ -219,7 +220,16 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
 
 #[tokio::test]
 async fn paired_implementor_stamps_must_agree_in_either_order_after_reload() {
-    for defect in ["none", "account", "runtime", "started_at", "role", "seat"] {
+    for defect in [
+        "none",
+        "account",
+        "omitted",
+        "runtime",
+        "started_at",
+        "role",
+        "reviewer",
+        "seat",
+    ] {
         for reverse in [false, true] {
             let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
             let answering = p.answer_requests(&unit).await;
@@ -232,11 +242,19 @@ async fn paired_implementor_stamps_must_agree_in_either_order_after_reload() {
             end.body["family"] = json!("gpt");
             match defect {
                 "account" => end.body["account"] = json!("claude-b"),
+                "omitted" => {
+                    end.body.as_object_mut().unwrap().remove("account");
+                }
                 "runtime" => end.body["runtime"] = json!("codex"),
                 "started_at" => end.body["started_at"] = json!("20261219T083001Z"),
-                "role" => {
-                    start.body["role"] = json!("pin-updater");
-                    end.body["role"] = json!("pin-updater");
+                "role" | "reviewer" => {
+                    let role = if defect == "role" {
+                        "pin-updater"
+                    } else {
+                        "reviewer"
+                    };
+                    start.body["role"] = json!(role);
+                    end.body["role"] = json!(role);
                 }
                 "seat" => {
                     end.env.seat = None;
@@ -269,5 +287,154 @@ async fn paired_implementor_stamps_must_agree_in_either_order_after_reload() {
             assert_eq!(asks(&p).len(), usize::from(defect == "none"));
             assert!(answering.findings().is_empty());
         }
+    }
+}
+
+fn replayed_writer(case: &str) -> Vec<Message> {
+    let mut start = event("bridge/evt.bridge.turn.v2.examples/ok/started", 7);
+    start.env.seat = None;
+    start.env.role = None;
+    start.body["model"] = json!("model-a");
+    start.body["family"] = json!("gpt");
+    let mut end = writer(8);
+    end.body["family"] = json!("gpt");
+    let mut turns = vec![start, end];
+    let mut copy = if case.starts_with("done") {
+        turns[1].body["forge_has"] = json!(false);
+        let mut done = event("bridge/evt.bridge.turn.v2.examples/ok/round-end-done", 9);
+        for key in ["id", "family", "seat", "end_head"] {
+            done.body[key] = turns[1].body[key].clone();
+        }
+        done.body["from_turn"] = json!(turns[1].env.id);
+        turns.push(done.clone());
+        done
+    } else {
+        turns[usize::from(!case.starts_with("start"))].clone()
+    };
+    copy.place.seq = 10;
+    match case {
+        "start-note" | "start-account" | "start-same-body" => {
+            copy.env.id = "other-start".into();
+            if case == "start-note" {
+                copy.body["notes"][0]["id"] = json!("another-note");
+            } else if case == "start-account" {
+                copy.body["account"] = json!("claude-b");
+            }
+        }
+        "start-sender" | "end-takeover" | "done-takeover" => {
+            copy.env.sender = "bridge.host-b".into()
+        }
+        "end-duration" => copy.body["duration_ms"] = json!(1234),
+        "end-envelope" => copy.env.about.as_mut().unwrap().step = Some("changed".into()),
+        "end-account" => copy.body["account"] = json!("claude-b"),
+        "done-extra" => copy.env.id = "another-completion".into(),
+        "end-exact" | "done-exact" => (),
+        _ => unreachable!(),
+    }
+    turns.push(copy);
+    turns
+}
+
+#[tokio::test]
+async fn replay_compares_the_full_writer_event_and_one_completion_per_owing_end() {
+    for (case, valid) in [
+        ("start-note", false),
+        ("start-account", false),
+        ("start-sender", false),
+        ("start-same-body", true),
+        ("end-account", false),
+        ("end-duration", false),
+        ("end-envelope", false),
+        ("end-exact", true),
+        ("end-takeover", true),
+        ("done-extra", false),
+        ("done-exact", true),
+        ("done-takeover", true),
+    ] {
+        for reverse in [false, true] {
+            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+            let answering = p.answer_requests(&unit).await;
+            let mut turns = replayed_writer(case);
+            if reverse {
+                turns.reverse();
+            }
+            for m in &turns {
+                play(&ctx, m).await;
+            }
+            play(&ctx, &ready(11, HEAD, Some(40))).await;
+            labels(&p, &ctx, 12, "demo", 13, "ordinary").await;
+            play(&ctx, &changed(13)).await;
+            let choice = one(&ctx).await.choice;
+            assert_eq!(choice.is_ok(), valid, "{case} {reverse}: {choice:?}");
+            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {reverse}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_indexed_decided_end_can_change_publisher_but_not_content() {
+    for (case, valid) in [
+        ("end-takeover", true),
+        ("done-takeover", true),
+        ("end-duration", false),
+        ("end-envelope", false),
+    ] {
+        let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut turns = replayed_writer(case);
+        let mut copy = turns.pop().unwrap();
+        for m in &mut turns {
+            inject(&p, m);
+        }
+        copy.place.seq = turns.last().unwrap().place.seq + 1;
+        // Deliver the replay before the retained original.
+        play(&ctx, &copy).await;
+        for m in &turns {
+            play(&ctx, m).await;
+        }
+        play(&ctx, &ready(30, HEAD, Some(40))).await;
+        assert_eq!(one(&ctx).await.choice.is_ok(), valid, "{case}");
+        assert_eq!(asks(&p).len(), usize::from(valid), "{case}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn old_rows_recover_full_start_and_completion_identity_from_the_timeline() {
+    for (case, valid) in [
+        ("start-note", false),
+        ("done-extra", false),
+        ("done-takeover", true),
+    ] {
+        let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut turns = replayed_writer(case);
+        let mut copy = turns.pop().unwrap();
+        for m in &mut turns {
+            inject(&p, m);
+            play(&ctx, m).await;
+        }
+        let rows: Vec<_> = turns
+            .iter()
+            .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}))
+            .collect();
+        let last = turns.last().unwrap();
+        let doc = json!({"repo":"demo","issue":12,"rows":rows,"folded":{"id":last.env.id,"place":last.place.seq}});
+        p.connect("state")
+            .doc_create("doc.state.timeline.demo.12", doc)
+            .await
+            .unwrap();
+        revise(&p, "coordinator", "doc.coordinator.pool", |doc| {
+            let writers = doc["row"]["review"]["writers"].as_object_mut().unwrap();
+            assert!(writers.remove("originals").is_some());
+        })
+        .await;
+        copy.place.seq = last.place.seq + 1;
+        play(&ctx, &copy).await;
+        play(&ctx, &ready(30, HEAD, Some(40))).await;
+        assert_eq!(one(&ctx).await.choice.is_ok(), valid, "{case}");
+        assert_eq!(asks(&p).len(), usize::from(valid), "{case}");
+        assert!(answering.findings().is_empty());
     }
 }

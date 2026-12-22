@@ -114,6 +114,9 @@ the task timeline when the event and turn IDs differ. A pin contributes
 its seat alone. Check each writer's seat and role. Paired starts and ends
 must agree on account, runtime and start time as well as model and family.
 Contradictory pin stamps and invalid heads block the chain.
+Keep a digest of each fixed turn envelope and full body. Starts for the
+same turn must agree on the whole body. One completion ID can settle
+each owed end. A takeover bridge can republish a decided end unchanged.
 
 A bridge finding on this PR and head sets the cutoff at its original
 event, even with a writer conflict, zero main or mismatched reviewer stamp. A bad

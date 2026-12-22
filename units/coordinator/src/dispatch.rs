@@ -864,6 +864,10 @@ impl Dispatch {
                 };
                 false
             }
+            Fact::WriterConflict(_) => {
+                changed = row.review.writers.mark_conflict();
+                false
+            }
             Fact::Turn(task) => {
                 row.routing.complete_turn(m);
                 changed = row.review.writers.record(m)?;
@@ -998,6 +1002,30 @@ impl Unit for Dispatch {
             Err(e) => return Handled::Stuck(e.to_string()),
         };
         let m = match &original {
+            Some(first)
+                if first.place.seq <= m.place.seq
+                    && crate::writers::authenticated(first)
+                    && crate::writers::authenticated(m)
+                    && (first.body["can_write"] == true
+                        || first.body["phase"] == "round-end-done") =>
+            {
+                // The retained ID can resolve before either delivery was
+                // folded. A conflicting copy must invalidate the writer
+                // even if the original has already been acknowledged.
+                if (first.body != m.body
+                    || crate::writers::fixed(first) != crate::writers::fixed(m))
+                    && let Ok(Fact::Turn(task)) = fact(first)
+                {
+                    return match self
+                        .handle_fact(ctx.hub.as_ref(), m, Fact::WriterConflict(task))
+                        .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(e) => Handled::Stuck(e.to_string()),
+                    };
+                }
+                first
+            }
             Some(first)
                 if first.env != m.env
                     || first.body != m.body

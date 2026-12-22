@@ -3,6 +3,7 @@ use crate::{Rules, Task, worker::valid_family};
 use hgl_ai_kit::{Hub, Message, Seat, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -13,7 +14,73 @@ pub(crate) struct Writers {
     // A recovery can publish the completion before we recover the owing end.
     ends: BTreeMap<String, Link>,
     done: BTreeMap<String, Link>,
+    #[serde(default)]
+    originals: Originals,
     conflict: bool,
+}
+
+// The projected links omit notes, actions and envelope fields. Remember
+// their identity without retaining those payloads in the pool or archive.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Originals {
+    events: BTreeMap<String, String>,
+    starts: BTreeMap<String, String>,
+    completions: BTreeMap<String, String>,
+}
+
+pub(crate) fn authenticated(m: &Message) -> bool {
+    m.place.stream == hub::EVENTS
+        && m.place.seq > 0
+        && m.env.kind == "evt.bridge.turn"
+        && m.env.v == 2
+        && m.env
+            .sender
+            .strip_prefix("bridge.")
+            .is_some_and(hub::is_host)
+        && m.env.check().is_ok()
+}
+
+pub(crate) fn fixed(m: &Message) -> Value {
+    let mut stamp = m.env.fixed();
+    // A takeover bridge may publish the very same decided end.
+    if matches!(
+        m.body["phase"].as_str(),
+        Some("ended" | "failed" | "round-end-done")
+    ) && authenticated(m)
+    {
+        stamp["sender"] = Value::Null;
+    }
+    stamp
+}
+
+impl Originals {
+    fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
+        let b = &m.body;
+        let digest = |bytes: Vec<u8>| format!("{:x}", Sha256::digest(bytes));
+        let event = digest(serde_json::to_vec(&(fixed(m), b))?);
+        if let Some(previous) = self.events.get(&m.env.id) {
+            return Ok(previous == &event);
+        }
+        self.events.insert(m.env.id.clone(), event);
+        Ok(match b["phase"].as_str() {
+            Some("started") => {
+                let body = digest(serde_json::to_vec(b)?);
+                let turn = b["id"].as_str().unwrap();
+                self.starts
+                    .entry(turn.into())
+                    .or_insert_with(|| body.clone())
+                    == &body
+            }
+            Some("round-end-done") => {
+                let owed = b["from_turn"].as_str().unwrap();
+                self.completions
+                    .entry(owed.into())
+                    .or_insert_with(|| m.env.id.clone())
+                    == &m.env.id
+            }
+            _ => true,
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -115,7 +182,7 @@ impl Writers {
             return Ok(());
         }
         for (id, end) in &mut self.ends {
-            if end.started_at.is_none()
+            if (end.started_at.is_none() || !self.originals.events.contains_key(id))
                 && let Some(m) = hub.fetch(id).await?
                 && m.place.stream == hub::EVENTS
                 && m.place.seq > 0
@@ -123,7 +190,7 @@ impl Writers {
                 && m.body["can_write"] == true
                 && matches!(crate::events::fact(&m), Ok(crate::events::Fact::Turn(t)) if t == *task)
             {
-                self.conflict |= !end.restore(&m)?;
+                self.conflict |= !end.restore(&m)? || !self.originals.record(&m)?;
             }
         }
         let mut missing: BTreeSet<_> = self
@@ -131,29 +198,44 @@ impl Writers {
             .iter()
             .filter(|(_, start)| {
                 start.started_at.is_none()
+                    || !self.originals.starts.contains_key(&start.id)
                     || (self.first_worker.is_none() && start.seat["kind"] == "worker")
             })
             .map(|(id, _)| id.clone())
             .collect();
-        if missing.is_empty() {
+        let mut owed: BTreeSet<_> = self
+            .done
+            .keys()
+            .filter(|id| !self.originals.completions.contains_key(*id))
+            .cloned()
+            .collect();
+        if missing.is_empty() && owed.is_empty() {
             return Ok(());
         }
         let mut first = self.first_worker.clone();
-        let mut consider = |m: &Message, missing: &mut BTreeSet<String>| -> anyhow::Result<()> {
-            let Some(id) = m.body["id"].as_str() else {
-                return Ok(());
-            };
-            if !missing.contains(id)
-                || m.place.stream != hub::EVENTS
-                || m.place.seq == 0
-                || m.body["phase"] != "started"
-                || m.body["can_write"] != true
+        let mut consider = |m: &Message,
+                            missing: &mut BTreeSet<String>,
+                            owed: &mut BTreeSet<String>|
+         -> anyhow::Result<()> {
+            if !authenticated(m)
                 || !matches!(crate::events::fact(m), Ok(crate::events::Fact::Turn(t)) if t == *task)
             {
                 return Ok(());
             }
-            self.conflict |= !self.starts.get_mut(id).unwrap().restore(m)?;
-            missing.remove(id);
+            if m.body["phase"] == "round-end-done" {
+                let id = m.body["from_turn"].as_str().unwrap();
+                if owed.remove(id) {
+                    self.conflict |=
+                        !self.done.get_mut(id).unwrap().restore(m)? || !self.originals.record(m)?;
+                }
+                return Ok(());
+            }
+            let id = m.body["id"].as_str().unwrap();
+            if m.body["phase"] != "started" || m.body["can_write"] != true || !missing.remove(id) {
+                return Ok(());
+            }
+            self.conflict |=
+                !self.starts.get_mut(id).unwrap().restore(m)? || !self.originals.record(m)?;
             if m.body["seat"]["kind"] == "worker"
                 && first.as_ref().is_none_or(|(at, _)| m.place.seq < *at)
             {
@@ -165,17 +247,17 @@ impl Writers {
         // separate event ID the task timeline indexes the retained event.
         for id in missing.clone() {
             if let Some(m) = hub.fetch(&id).await? {
-                consider(&m, &mut missing)?;
+                consider(&m, &mut missing, &mut owed)?;
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() || !owed.is_empty() {
             for (id, place) in crate::timeline::turns(hub, task).await? {
                 if let Some(m) = hub.fetch(&id).await?
                     && m.place.seq == place
                 {
-                    consider(&m, &mut missing)?;
+                    consider(&m, &mut missing, &mut owed)?;
                 }
-                if missing.is_empty() {
+                if missing.is_empty() && owed.is_empty() {
                     break;
                 }
             }
@@ -202,10 +284,16 @@ impl Writers {
             })
     }
 
+    pub fn mark_conflict(&mut self) -> bool {
+        !std::mem::replace(&mut self.conflict, true)
+    }
+
     pub fn record(&mut self, m: &Message) -> anyhow::Result<bool> {
         let b = &m.body;
-        if (b["can_write"] == true || b["phase"] == "round-end-done") && invalid_stamp(m) {
-            return Ok(!std::mem::replace(&mut self.conflict, true));
+        if (b["can_write"] == true || b["phase"] == "round-end-done")
+            && (invalid_stamp(m) || !self.originals.record(m)?)
+        {
+            return Ok(self.mark_conflict());
         }
         // A skipped delivery can put the first worker start after later
         // turns in this fold. Keep the original EVT order for carried work.
