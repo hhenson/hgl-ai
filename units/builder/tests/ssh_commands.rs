@@ -229,6 +229,10 @@ impl Remote {
     fn set(&self, name: &str, text: &str) {
         fs::write(self.root.join(name), text).unwrap();
     }
+    fn has(&self, name: &str) -> bool {
+        self.root.join(name).exists()
+    }
+
     fn unset(&self, name: &str) {
         fs::remove_file(self.root.join(name)).unwrap();
     }
@@ -533,6 +537,11 @@ async fn a_checkout_is_freed_only_after_its_commands_end() {
     let exec = lane.exec.clone();
     remote.set("kill-fails", "all\n");
     let (nonce, _) = remote.step(&*exec, |_, _, cancel| cancel.cancel());
+    remote.unset("make.json");
+    let why = lane.take(&record).map(|_| ()).unwrap_err().to_string();
+    assert!(why.starts_with("the checkout is not free"), "{why}");
+    // tree was not asked to move it.
+    assert!(!remote.has("make.json"));
     remote.kills();
     assert!(!lane.free(KEY, ID).unwrap());
     assert_eq!(remote.kills(), 1);
@@ -654,7 +663,10 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
     let dir = remote.root.join("records/1.1");
     fs::create_dir_all(&dir).unwrap();
     let empty = "0123456789abcdef0123456789abcdef";
-    let cut = "f123456789abcdef0123456789abcdef";
+    // Of this run alone: the kill looks at every process of the host.
+    let cut = fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+    let cut = cut.trim().replace('-', "");
+    let cut = cut.as_str();
     let record = |nonce: &str| dir.join(format!("{nonce}.json"));
     fs::write(record(empty), "").unwrap();
     fs::write(record(cut), "{\"nonce\":\"f123").unwrap();

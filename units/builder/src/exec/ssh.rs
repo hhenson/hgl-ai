@@ -1454,6 +1454,18 @@ enum Orphan {
 }
 
 impl Orphan {
+    /// Whether it may write outside each of the directories `others`.
+    fn leaves(&self, others: &[String]) -> bool {
+        let Self::Recorded {
+            roots: Some(roots), ..
+        } = self
+        else {
+            return true;
+        };
+        let within = |root: &String| others.iter().any(|o| Path::new(root).starts_with(o));
+        !roots.iter().all(within)
+    }
+
     /// Whether it may write in `dir`, or in any checkout for `None`.
     fn touches(&self, dir: Option<&str>) -> bool {
         let (
@@ -2172,6 +2184,25 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 .collect(),
             Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
         })
+    }
+
+    /// End the orphans that `pick` takes. `Ok` is proof that they have ended.
+    fn settle_those(&self, pick: impl Fn(&Orphan) -> bool) -> Result<(), HostError> {
+        self.fence_windows_starts(None)?;
+        let mut unproven = None;
+        // They stay listed while they are killed: a second caller must not read an
+        // empty list. A command still running here is not among them.
+        let mut orphans = self.orphans().clone();
+        orphans.retain(pick);
+        for orphan in orphans {
+            match self.kill_orphan(&orphan) {
+                Ok(()) => self.orphans().retain(|o| *o != orphan),
+                Err(e) => {
+                    unproven.get_or_insert(e);
+                }
+            }
+        }
+        unproven.map_or(Ok(()), Err)
     }
 
     fn orphans(&self) -> std::sync::MutexGuard<'_, Vec<Orphan>> {
@@ -2912,21 +2943,15 @@ impl Executor for Ssh {
     }
 
     fn settle(&self, dir: Option<&str>) -> Result<(), HostError> {
-        self.fence_windows_starts(None)?;
-        let mut unproven = None;
-        // They stay listed while they are killed: a second caller must not read an
-        // empty list. A command still running here is not among them.
-        let mut orphans = self.orphans().clone();
-        orphans.retain(|orphan| orphan.touches(dir));
-        for orphan in orphans {
-            match self.kill_orphan(&orphan) {
-                Ok(()) => self.orphans().retain(|o| *o != orphan),
-                Err(e) => {
-                    unproven.get_or_insert(e);
-                }
-            }
-        }
-        unproven.map_or(Ok(()), Err)
+        self.settle_those(|orphan| orphan.touches(dir))
+    }
+
+    fn settle_outside(&self, others: &[String]) -> Result<(), HostError> {
+        self.settle_those(|orphan| orphan.leaves(others))
+    }
+
+    fn unsettled(&self) -> bool {
+        !self.orphans().is_empty()
     }
 
     fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {

@@ -95,21 +95,26 @@ struct Posted {
 
 /// Show the waits in force, unless a later start has shown its own.
 async fn post_waits(h: &dyn Hub, host: &str, owner: i64, shown: &Shown) -> Result<()> {
-    let name = waits_doc(host);
     let v = serde_json::to_value(Posted {
         owner,
         shown: shown.clone(),
     })?;
+    post_own(h, &waits_doc(host), owner, v).await
+}
+
+/// Write the document `name`, unless a later start than `owner` has written it. `v` names
+/// the `owner` too.
+pub(super) async fn post_own(h: &dyn Hub, name: &str, owner: i64, v: Value) -> Result<()> {
     loop {
-        let wrote = match h.doc_get(&name).await? {
+        let wrote = match h.doc_get(name).await? {
             Some(d) => {
                 ensure!(
                     d.value["owner"].as_i64().is_none_or(|last| last <= owner),
                     "successor took over"
                 );
-                h.doc_update(&name, v.clone(), d.revision).await
+                h.doc_update(name, v.clone(), d.revision).await
             }
-            None => h.doc_create(&name, v.clone()).await,
+            None => h.doc_create(name, v.clone()).await,
         };
         match wrote {
             Ok(_) => return Ok(()),
@@ -262,6 +267,7 @@ impl Worker {
             futures::stream::pending().boxed()
         };
         self.reconcile_runs(h.clone()).await?;
+        self.signs.lock().await.owner = epoch;
         let worker = self.clone();
         Ok(tokio::spawn(async move {
             let fence = async {
@@ -305,6 +311,7 @@ impl Worker {
                 result = joins => result,
                 () = waits => unreachable!("the waits are read for ever"),
                 () = kept => unreachable!("the kept checkouts are retried for ever"),
+                () = worker.beats(h.as_ref()) => unreachable!("the beats go on for ever"),
             }
         }))
     }

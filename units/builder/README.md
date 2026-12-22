@@ -41,6 +41,9 @@ the key and never its value.
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
+| `cap_grace` | `25s` | 21 s to 5 min | for a former builder's cap to end its command after a TERM, at a start |
+| `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
+| `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
@@ -52,6 +55,25 @@ there is proven gone. The build answers at once, and the builder tries to
 free the checkout again every `waits.kept_retry` and at its next start.
 Not looked for after a normal end: a process that left its command's
 session (#3209).
+A restart applies the same rule to the records of the former builder. It
+stops each cap that still runs and, on Linux, all that it finds of the
+command. A checkout is free again once cap has reported its result
+(`records/<nonce>.out`). On macOS cap does this only after it has seen that
+nothing is left. On Linux the kernel must also show that the slice of that
+builder start (`app-hgl_ai_builder_<records>_<start>.slice`, or inside the slice that the
+builder itself is in, `HGL_AI_SLICE`) is empty: cap
+puts its scope there, and so does each cap that the command starts. A cap
+that was killed, or on Linux one that ran without a systemd scope, gives no
+proof. Not seen: a process that the user's service manager started for the
+command outside that slice. Without proof tree is not asked to make, copy
+or remove a checkout where the command may write, nor to make a new one if
+the command may write outside the listed checkouts. The error names the
+record. A restart of the host clears it, and no process gets a signal for
+it. A record that does not say in which start of the host it ran (from an
+older builder, or unreadable) counts from the builder start that first
+finds it (`records/<nonce>.boot`): restart the builder, then the host.
+Otherwise make sure that the command is gone, remove the record's `.json`
+file and restart the builder.
 SSH steps use cap on Linux. macOS needs a native builder and Windows
 awaits the three commands (#2596).
 For local step admission set `resources.concurrency`. An optional
@@ -91,7 +113,30 @@ default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
-Keep each service root outside checkouts. On every per-host instance
+While it takes requests, a builder writes `doc.builder.alive.<host>` every
+`waits.alive_every`, and at once when its waits or its remote executor
+change. Before it stops taking requests it withdraws the sign, so its peers take it
+as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
+builder can run a build now (`runs`). Its age is by the hub's times alone: a
+reader writes `doc.builder.mark.<its host>` to learn the hub's time. Once
+the sign is too old, or while it does not run builds, the peers take the
+builder as away and give it no work. An artifact claim that it has not
+submitted moves to a live builder that can serve it. A submitted one stays.
+With no live builder for it, a request or a landed artifact ends as not run
+with the builders and the reason. Any builder finishes such a result if the
+one that wrote it stops. A release whose inputs only a builder that is away
+has ends the same way. `again` places it anew, and a builder that comes
+back does not run it by itself. This has no `no-builder` cause, which says
+that no builder could run it, whether up or away. The landed task's place
+stays until the retry has a result or no builder that could run it is left:
+each is retired or no longer in the host file. A read or retry of work on a
+builder whose sign is too old is refused with the reason. One without its
+executor still gives its logs and artifacts. The kit keeps the first
+destination of a request, so one passed on just before its builder goes down
+gets no answer: ask again under a new envelope id. Update all builders
+together, as one from before this rule gives no sign of life.
+
+Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>`.
 Run `recipe activate UNIT --host HOST` on behalf of each instance to
 refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.
@@ -116,15 +161,16 @@ presence at completion and startup. The destination rechecks local
 directories before admission and verifies versions and files at checkout.
 
 The kit forwards a shared request once. Reads and retries follow saved
-work. For a `no-builder` result or an unpinned release missing inputs,
-retry uses the original request and current inventory. A worker
-defaults to its own installed builder, a tree pins its
-host and a custom build follows the named artifact. Each landed platform
-has one hub claim. Its revision fences reassignment, submission and
-terminal settlement. The committed claim can restore a missing build
-record on restart. Each host waits for all platforms before removing
-its own task place. Completion wakes pending cleanups. A pending join
-also retries after 30 seconds if a wake fails or tree removal is busy.
+work. For a `no-builder` result, one whose builder was away, or an
+unpinned release missing inputs, retry uses the original request and
+current inventory. A worker defaults to its own installed builder, a
+tree pins its host and a custom build follows the named artifact. Each
+landed platform has one hub claim. Its revision fences reassignment,
+submission and terminal settlement. The committed claim can restore a
+missing build record on restart. Each host waits for all platforms
+before removing its own task place. Completion wakes pending cleanups. A
+pending join also retries after 30 seconds if a wake fails or tree
+removal is busy.
 
 ## Comparison base
 
@@ -170,7 +216,8 @@ any artifacts still used by a successful build of main.
 Until #2411, run `builder drain`, `retire`, `resume` and `handover` on
 the builder host as the service user with the same host file as `serve`.
 These four controls use the builder's hub identity to update its private
-control record at the revision read.
+control record at the revision read. For a builder that is down, run
+`drain`, `retire` or `resume` with `--host HOST` on one of its peers.
 A run returns the build id. There is no foreground build or wait command.
 
 ## Test programs

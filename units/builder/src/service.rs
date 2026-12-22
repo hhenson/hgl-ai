@@ -22,6 +22,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 mod admin;
+mod alive;
 pub use admin::Admin;
 mod inventory;
 mod landing;
@@ -45,11 +46,16 @@ fn pending(r: &Value) -> bool {
 }
 const MISSING_INPUT: &str = "release input unavailable";
 
+// It ended before any builder had it: the platform has none, or none is up.
+fn unplaced(r: &Value) -> bool {
+    r["status"] == "not-run" && (r["not_run_cause"] == "no-builder" || r["away"].is_string())
+}
+
 // No work exists to bind these retries to the reporting host. Reapply
 // the original ask, including any host, tree or artifact constraint.
 fn place_retry(r: &Value) -> bool {
     let b = asked_body(&r["asked"]);
-    r["not_run_cause"] == "no-builder"
+    unplaced(r)
         || (r["status"] == "not-run"
             && r["unit"] == "release"
             && r["reason"] == MISSING_INPUT
@@ -213,6 +219,8 @@ pub struct Worker {
     retry_landing: Arc<tokio::sync::Notify>,
     cleanup: Arc<tokio::sync::Mutex<()>>,
     kept: Arc<owner::Kept>,
+    admits: Arc<tokio::sync::watch::Sender<bool>>,
+    signs: Arc<tokio::sync::Mutex<alive::Signs>>,
     shutdown: Cancel,
     finished: Arc<tokio::sync::Notify>,
 }
@@ -232,6 +240,8 @@ impl Worker {
             retry_landing: Default::default(),
             cleanup: Default::default(),
             kept: Default::default(),
+            admits: Default::default(),
+            signs: Default::default(),
             shutdown: Cancel::default(),
         }
     }
@@ -848,6 +858,7 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "published",
         "artifact_source",
+        "away",
         "package_present",
         "landing",
         "fingerprint",
@@ -1202,9 +1213,15 @@ impl Worker {
             }
             "req.builder.again" => {
                 let doc = get(h.as_ref(), field(&m.body, "id")?).await?;
+                if !place_retry(&doc.value) {
+                    self.owner_here(h.as_ref(), m).await?;
+                }
                 self.again(h, m, &doc.value, "again").await
             }
-            "req.builder.log" | "req.builder.artifact" => self.read(h.as_ref(), m).await,
+            "req.builder.log" | "req.builder.artifact" => {
+                self.owner_here(h.as_ref(), m).await?;
+                self.read(h.as_ref(), m).await
+            }
             _ => bail!("unknown request"),
         }
     }

@@ -81,9 +81,8 @@ impl Command for Build {
             );
             match cmd.as_str() {
                 "drain" | "resume" | "handover" | "retire" => {
-                    ensure!(args.is_empty(), "unexpected arguments");
                     let cfg: Settings = settings::load_from(&path, "builder")?;
-                    control(hub.as_ref(), &cfg.host, cmd).await
+                    control(hub.as_ref(), control_host(&cfg, cmd, args)?, cmd).await
                 }
                 "waits" => {
                     let cfg: Settings = settings::load_from(&path, "builder")?;
@@ -158,6 +157,7 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         .boot(h.clock().now(), Some(&host))
         .start(Builder::new(contracts, worker.clone()))
         .await?;
+    worker.admit();
     let served: Result<()> = async {
         use futures::StreamExt;
         let mut control = h.doc_watch(&key).await?;
@@ -176,6 +176,9 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
         Ok(())
     }
     .await;
+    if let Err(error) = worker.withdraw(h.as_ref()).await {
+        tracing::warn!(%error, "the last sign of life stays until it is too old");
+    }
     let stopped = running.stop().await;
     worker.quiesce();
     worker.drained().await;
@@ -184,6 +187,21 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     served?;
     stopped?;
     display(json!({"stopped":true}))
+}
+// A builder that is down cannot be reached on its own host, so its peers can set its state.
+// A handover is for the successor on the same host only.
+fn control_host<'a>(cfg: &'a Settings, cmd: &str, args: &'a [String]) -> Result<&'a str> {
+    match args {
+        [] => Ok(&cfg.host),
+        [flag, host] if flag == "--host" && cmd != "handover" => {
+            ensure!(
+                *host == cfg.host || cfg.peers.contains_key(host),
+                "{host} is no builder of this host file"
+            );
+            Ok(host)
+        }
+        _ => bail!("unexpected arguments"),
+    }
 }
 /// The waits in force on a builder, as it shows them on the hub.
 async fn waits(h: &dyn Hub, here: &str, args: &[String]) -> Result<Done> {
@@ -215,8 +233,7 @@ async fn control(h: &dyn Hub, host: &str, cmd: &str) -> Result<Done> {
         Ok(None) => h.doc_create(&key, value.clone()).await,
         Err(e) => Err(e),
     };
-    result
-        .with_context(|| format!("run {cmd} on the builder's host as the builder service user"))?;
+    result.with_context(|| format!("run {cmd} on a builder's host as the builder service user"))?;
     display(value)
 }
 fn override_body(args: &[String]) -> Result<Value> {
@@ -526,6 +543,31 @@ mod tests {
             let request = hub.stored().last().unwrap().decode().unwrap();
             assert_eq!(request.env.host.as_deref(), Some(host));
         }
+    }
+
+    #[tokio::test]
+    async fn a_builder_that_is_down_is_retired_from_another_host() {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let mut layout: Value =
+            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
+        layout["per_host"] = true.into();
+        hub.rights(&layout);
+        let cfg: Settings = serde_json::from_value(json!({"host":"host-b","root":"r","tree":"t",
+            "checks":"c","toolchain":"x","contracts":"c",
+            "peers":{"host-a":{"platform":"linux","arch":"x86_64"}}}))
+        .unwrap();
+        let host = |cmd: &str, args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+            control_host(&cfg, cmd, &args).map(str::to_owned)
+        };
+        assert_eq!(host("retire", &[]).unwrap(), "host-b");
+        assert!(host("retire", &["--host", "host-c"]).is_err());
+        assert!(host("handover", &["--host", "host-a"]).is_err());
+        let down = host("retire", &["--host", "host-a"]).unwrap();
+        let h = hub.connect("builder.host-b");
+        control(&h, &down, "retire").await.unwrap();
+        let d = h.doc_get("doc.builder.control.host-a").await.unwrap();
+        assert_eq!(d.unwrap().value["state"], "retired");
     }
 
     #[test]

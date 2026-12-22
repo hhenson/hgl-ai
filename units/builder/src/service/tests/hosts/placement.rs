@@ -136,6 +136,7 @@ async fn unsupported_manual(repo: &str, recipe: &str) {
 async fn gate_affinity_follows_the_task_in_both_envelopes() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "x86_64").await;
     let h = site.h.as_ref();
     let mut request = gate();
@@ -195,6 +196,7 @@ async fn local_choice_survives_a_load_change_before_admission() {
 async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
     fs::create_dir(&dir).unwrap();
@@ -256,6 +258,7 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
 async fn an_explicit_artifact_check_uses_the_declared_sdk() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
@@ -300,6 +303,7 @@ async fn an_explicit_artifact_check_uses_the_declared_sdk() {
 async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
@@ -336,6 +340,7 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
 async fn only_confirmed_omissions_drop_the_sdk_and_path_filters_do_not() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "x86_64").await;
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement");
@@ -445,13 +450,19 @@ async fn stale_package_evidence_is_corrected_only_at_the_owner_after_routing() {
     ask.body = json!({"repo":"demo","unit":"release","id":THIRD,"head":"a".repeat(40),
         "purpose":"release","platform":"linux","arch":"x86_64"});
     fs::remove_dir(owner.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
-    let before = memory.writes().len();
+    // But for the marks that give the hub's time.
+    let writes = || {
+        let writes = memory.writes();
+        let marks = |name: &str| name.starts_with("doc.builder.mark.");
+        writes.iter().filter(|w| !marks(&w.name)).count()
+    };
+    let before = writes();
     assert_eq!(other.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
     assert_eq!(
         owner.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
         Some(MAC)
     );
-    assert_eq!(memory.writes().len(), before);
+    assert_eq!(writes(), before);
     ask.env.host = Some(LINUX.into());
     assert!(owner.request(a.h.clone(), &ask).await.is_err());
     assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);

@@ -812,7 +812,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '1h'");
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
-    let first = json!({"reread":"30s","kept_retry":"3600s","remote_grace":"10s"});
+    let first = json!({"reread":"30s","kept_retry":"3600s","remote_grace":"10s",
+        "cap_grace":"25s","alive_every":"30s","alive_for":"120s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -826,7 +827,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     set("kept_retry = '30s'");
     clock.advance(chrono::Duration::seconds(30));
     let shown = watch.next().await.unwrap();
-    let good = json!({"reread":"30s","kept_retry":"30s","remote_grace":"10s"});
+    let good = json!({"reread":"30s","kept_retry":"30s","remote_grace":"10s",
+        "cap_grace":"25s","alive_every":"30s","alive_for":"120s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

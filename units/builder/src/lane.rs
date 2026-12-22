@@ -308,6 +308,7 @@ impl Lane {
         } else {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
+                .with_waits(cfg.waits.clone())
                 .rust_default(cfg.rust_default.clone())
                 .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
                 .require_seatbelt(cfg!(target_os = "macos"));
@@ -413,6 +414,7 @@ impl Lane {
     }
     // At task end another service can have removed the place already.
     pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+        self.settle_place(place)?;
         let (exit, result) = self.tree_command("remove", &[place], None)?;
         if exit == Some(1) && result["code"] == "not-on-forge" {
             return Err(NotOnForge(field(&result, "error")?.into()).into());
@@ -520,6 +522,70 @@ impl Lane {
         Ok(freed)
     }
 
+    /// Have tree move the checkout `key`, unless a former command may still write there.
+    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+        if self.exec.unsettled() {
+            let mut others = Vec::new();
+            let mut listed = false;
+            for (row, dir) in self.checkouts()? {
+                if row == key {
+                    self.settle(&dir?)?;
+                    listed = true;
+                } else if let Ok(dir) = dir {
+                    others.push(dir);
+                }
+            }
+            if !listed {
+                // Only tree knows where a new checkout goes: to none of the other ones,
+                // and to no directory of this service (README). A command that may write
+                // anywhere else may write there.
+                let service = self.cfg.root.canonicalize()?;
+                if self.ssh.is_none() && !others.iter().any(|o| Path::new(o).starts_with(&service))
+                {
+                    others.push(service.to_str().context("invalid root")?.into());
+                }
+                self.exec
+                    .settle_outside(&others)
+                    .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+            }
+        }
+        self.tree(cmd, &[], Some(request))
+    }
+
+    /// The key and directory of each checkout that tree lists for this host.
+    fn checkouts(&self) -> Result<Vec<(String, Result<String>)>> {
+        let rows = self.tree("list", &[], None)?;
+        let mut found = Vec::new();
+        for row in rows.as_array().context("invalid tree list")? {
+            if row["host"] == self.cfg.host {
+                let dir = self.checkout_dir(&json!({"dir":row["path"]}));
+                found.push((field(row, "key")?.to_owned(), dir));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Before tree removes the checkouts of `place`.
+    pub(crate) fn settle_place(&self, place: &str) -> Result<()> {
+        if self.exec.unsettled() {
+            for (key, dir) in self.checkouts()? {
+                if key
+                    .strip_prefix(place)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                {
+                    self.settle(&dir?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn settle(&self, dir: &str) -> Result<()> {
+        self.exec
+            .settle(Some(dir))
+            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+    }
+
     pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
@@ -529,10 +595,10 @@ impl Lane {
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
         let result = if main {
-            self.tree(
+            self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":user,"kind":"main","repo":repo,"at":head})),
+                &expected,
+                json!({"user":user,"kind":"main","repo":repo,"at":head}),
             )?
         } else {
             let issue = task_issue(record).context("no task")?;
@@ -544,10 +610,10 @@ impl Lane {
                     .context("wrong task tree")?;
                 ensure!(matches!(purpose, "test" | "debug"), "invalid role tree");
                 expected = key.to_owned();
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":purpose,"at":head}),
                 )?
             } else if record["purpose"] == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
@@ -555,10 +621,10 @@ impl Lane {
                     .is_some_and(|p| p != head)
             {
                 expected.push_str("=test");
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":"test","at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":"test","at":head}),
                 )?
             } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
@@ -578,24 +644,30 @@ impl Lane {
                     });
                 if worked {
                     expected.push_str("=gate");
-                    self.tree(
+                    self.change_tree(
                         "copy",
-                        &[],
-                        Some(json!({"task":task,"user":user,"purpose":"gate","merge":merge})),
+                        &expected,
+                        json!({"task":task,"user":user,"purpose":"gate","merge":merge}),
                     )?
                 } else {
-                    self.tree("make",&[],Some(json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge})))?
+                    self.change_tree(
+                        "make",
+                        &expected,
+                        json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge}),
+                    )?
                 }
             } else {
-                self.tree(
+                self.change_tree(
                     "make",
-                    &[],
-                    Some(json!({"task":task,"user":user,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"at":head}),
                 )?
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
         let dir = self.checkout_dir(&result)?;
+        // tree has named the place of a new checkout only now.
+        self.settle(&dir)?;
         let src = format!("{dir}/src");
         self.fetch_main(&src, repo)?;
         if main {
@@ -1039,12 +1111,14 @@ impl Lane {
         let marker = self.shell_marker(&id)?;
         let _held = crate::lock::FileLock::lock_file(&marker)?;
         let build = (|| -> Result<()> {
-            let result = self.tree(
+            let result = self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
+                &format!("{}=hgl-ai", self.cfg.host),
+                json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"}),
             )?;
-            let src = &format!("{}/src", self.checkout_dir(&result)?);
+            let dir = self.checkout_dir(&result)?;
+            self.settle(&dir)?;
+            let src = &format!("{dir}/src");
             self.fetch_main(src, "hgl-ai")?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
