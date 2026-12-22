@@ -59,6 +59,13 @@ impl Routing {
         }
     }
 
+    /// Binds whose outcome is not on record: a review's, and that of an
+    /// implementor who takes over a pin update.
+    pub(super) fn asked(&self) -> impl Iterator<Item = Bind<'_>> {
+        let orders = [&self.review, &self.sendback].into_iter().flatten();
+        orders.filter(|o| !o.sent).filter_map(Order::step)
+    }
+
     pub(super) fn complete_turn(&mut self, m: &Message) {
         if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
             self.waiting = None;

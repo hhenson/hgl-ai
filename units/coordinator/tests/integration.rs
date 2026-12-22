@@ -1,15 +1,25 @@
 #![cfg(feature = "integration")]
-//! The coordinator's EVT history on a live v3 JetStream layout: what an
-//! upgraded durable was never given, and what the stream no longer holds.
+//! The coordinator on a live v3 JetStream layout: its EVT history, and the
+//! built program from an assignment to the end of the task. The other units
+//! play contract examples. Paths are from the unit's own directory, which a
+//! packed test has too (pack.sh).
 use futures::StreamExt;
-use hgl_ai_coordinator::read_history;
+use hgl_ai_coordinator::{Dispatch, Inbox, Notes, read_history};
 use hgl_ai_kit::{
-    About, Deliveries, Draft, Hub, Message, Place, UtcClock,
-    hub::{EVENTS, nats::NatsHub},
-    testing::layout::{LaidOut, Layout},
+    About, Ctx, Deliveries, Draft, Handled, Hub, Message, Place, Reply, Seat, Unit, UtcClock,
+    hub::{EVENTS, NOTES, nats::NatsHub},
+    testing::{
+        hub_process::OwnedDir,
+        layout::{LaidOut, Layout},
+    },
 };
-use serde_json::Value;
-use std::{fs, sync::Arc};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::Arc,
+};
 
 fn example(name: &str) -> Value {
     serde_json::from_slice(&fs::read(format!("../../contracts/{name}.json")).unwrap()).unwrap()
@@ -109,4 +119,459 @@ async fn history_shows_what_the_durable_passed_by() {
         (Some(skipped), all[..1].to_vec())
     );
     assert_eq!(read(skipped, last).await, (None, all[2..].to_vec()));
+}
+
+/// The built program. It is one level above this test in Cargo's directory
+/// and in the pack, so neither can start the other's.
+struct Program(Child);
+
+impl Program {
+    fn start(settings: &Path) -> Self {
+        let test = std::env::current_exe().unwrap();
+        let program = test.ancestors().nth(2).unwrap().join("hgl-ai-coordinator");
+        let mut c = Command::new(&program);
+        c.env("HGL_AI_HOST_FILE", settings);
+        Self(
+            c.spawn()
+                .unwrap_or_else(|e| panic!("{}: {e}", program.display())),
+        )
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Take one closing note, then stop.
+struct OneNote(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl Notes for OneNote {
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        if note.kind == "note.landed" && self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("stopped between two recipients");
+        }
+        Inbox.send(hub, seat, note).await
+    }
+}
+
+const FIRST: u64 = 2385;
+const SECOND: u64 = 2386;
+
+fn labelled(issue: u64) -> Value {
+    let mut body = example("forge/evt.forge.issue.v1.examples/ok/labelled")["body"].clone();
+    body["number"] = json!(issue);
+    body
+}
+
+fn closed(issue: u64) -> Value {
+    json!({"kind":"issue-closed","number":issue,"closed_at":"2026-12-20T09:00:00Z"})
+}
+
+struct Played {
+    forge: NatsHub,
+    state: NatsHub,
+    lander: NatsHub,
+    bridge: NatsHub,
+}
+
+impl Played {
+    async fn issue(&self, id: &str, body: Value) -> u64 {
+        let about = About {
+            repo: Some("hgl-ai".into()),
+            ..About::default()
+        };
+        let event = Draft::new("evt.forge.issue", body).id(id).about(about);
+        self.forge.publish(event).await.unwrap().place.seq
+    }
+
+    /// Label an issue ready, and fold it as the state unit does.
+    async fn label(&self, issue: u64) -> u64 {
+        let id = format!("labelled-{issue}");
+        let place = self.issue(&id, labelled(issue)).await;
+        let mut task = example("state/doc.state.task.v1.examples/ok/ready");
+        task["issue"] = json!(issue);
+        task["folded"] = json!({"place":place,"id":id});
+        let key = format!("doc.state.task.hgl-ai.{issue}");
+        self.state.doc_create(&key, task).await.unwrap();
+        place
+    }
+
+    /// Label it once more while the program runs and nothing else happens:
+    /// the state unit's row is there before the event that it folded.
+    async fn label_again(&self, live: &LaidOut, issue: u64) {
+        let events = live.admin().get_stream(EVENTS).await.unwrap();
+        let place = events.get_info().await.unwrap().state.last_sequence + 1;
+        let id = format!("labelled-again-{issue}");
+        let key = format!("doc.state.task.hgl-ai.{issue}");
+        let mut task = self.state.doc_get(&key).await.unwrap().unwrap();
+        task.value["folded"] = json!({"place":place,"id":id});
+        self.state
+            .doc_update(&key, task.value, task.revision)
+            .await
+            .unwrap();
+        assert_eq!(self.issue(&id, labelled(issue)).await, place);
+    }
+
+    async fn land(&self, id: &str) -> u64 {
+        let e = example("lander/evt.lander.landed.v1.examples/ok/by-rules");
+        let mut about: About = serde_json::from_value(e["env"]["about"].clone()).unwrap();
+        about.issue = Some(FIRST);
+        let event = Draft::new("evt.lander.landed", e["body"].clone());
+        self.lander
+            .publish(event.id(id).about(about))
+            .await
+            .unwrap()
+            .place
+            .seq
+    }
+
+    /// Bind as asked: the worker's document first, then the answer.
+    async fn bind(&self, binds: &mut Deliveries) -> Seat {
+        let (request, d) = next(binds).await;
+        assert_eq!(request.env.kind, "req.bridge.bind");
+        let mut binding = request.body.clone();
+        let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+        let seat: Seat = serde_json::from_value(worker).unwrap();
+        self.seat(&seat, json!([binding])).await;
+        let reply = Reply::done().body(&request.env.id);
+        self.bridge.answer(&request, reply).await.unwrap();
+        d.ack().await.unwrap();
+        seat
+    }
+
+    async fn seat(&self, seat: &Seat, bindings: Value) {
+        let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+        let doc = json!({"seat":seat,"bindings":bindings});
+        self.bridge.doc_create(&key, doc).await.unwrap();
+    }
+
+    /// The seat's next notes.
+    async fn notes(&self, seat: &Seat, kinds: &[&str]) -> Vec<Message> {
+        // One reader for each seat.
+        let durable = seat.key().unwrap().replace('.', "-");
+        let inbox = self.bridge.note_inbox(&durable, seat).await.unwrap();
+        let mut notes = inbox.deliveries;
+        let mut got = Vec::new();
+        for kind in kinds {
+            let (note, d) = next(&mut notes).await;
+            assert_eq!(note.env.kind, *kind, "{seat:?}");
+            d.ack().await.unwrap();
+            got.push(note);
+        }
+        got
+    }
+}
+
+/// The kinds that a stream holds, in order.
+async fn stored(live: &LaidOut, name: &str) -> Vec<String> {
+    let stream = live.admin().get_stream(name).await.unwrap();
+    let last = stream.get_info().await.unwrap().state.last_sequence;
+    let mut kinds = Vec::new();
+    for seq in 1..=last {
+        let raw = stream.get_raw_message(seq).await.unwrap();
+        let m = Message::decode(&raw.payload, Place::new(name, seq)).unwrap();
+        kinds.push(m.env.kind);
+    }
+    kinds
+}
+
+const GATE: &str = "[github.gate.hgl-ai]\nreview_receipt = true\nlander_serves = true\n\
+                    tier3_paths = [\"sensitive/\"]\n\
+                    [landing]\noverriders = []\n";
+
+/// A live hub with the other units' documents, and the program's host file.
+async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathBuf) {
+    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let units = [
+        "coordinator",
+        "forge",
+        "state",
+        "lander",
+        "rules",
+        "usage",
+        "bridge.host-a",
+        "bridge.host-b",
+    ];
+    let live = LaidOut::start(&layout, &units).await;
+    let clock = || Arc::new(UtcClock);
+    let mut rules = example("rules/doc.rules.v2.examples/ok/v3-accounts-mix-and-holds");
+    rules["tasks_in_hand"] = json!(1);
+    rules["mix"][0]["class"] = json!("complex");
+    // One host, so one played bridge gets every bind.
+    for a in rules["accounts"].as_object_mut().unwrap().values_mut() {
+        a["host"] = json!("host-a");
+    }
+    let offers = rules["mix"][0]["models"].clone();
+    for (i, offer) in offers.as_array().unwrap().iter().enumerate() {
+        rules["models"][offer["model"].as_str().unwrap()] = json!({"family":format!("family-{i}")});
+    }
+    edit(&mut rules);
+    let usage = live.connect("usage", clock()).await.unwrap();
+    for (i, (name, a)) in rules["accounts"].as_object().unwrap().iter().enumerate() {
+        let mut doc =
+            example("usage/doc.usage.account.v1.examples/ok/v3-login-under-a-second-user");
+        doc["login"] = json!(name);
+        doc["account"] = json!(format!("{i:012x}"));
+        for field in ["host", "runtime", "user"] {
+            doc[field] = a[field].clone();
+        }
+        let key = format!(
+            "doc.usage.account.{}.{i:012x}",
+            a["runtime"].as_str().unwrap()
+        );
+        usage.doc_create(&key, doc).await.unwrap();
+    }
+    let owner = live.connect("rules", clock()).await.unwrap();
+    owner.doc_create("doc.rules.rules", rules).await.unwrap();
+
+    let dir = OwnedDir::new("coordinator").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("coordinator").render()).unwrap();
+    let landing = dir.path().join("landing.toml");
+    fs::write(&landing, GATE).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[coordinator]\nlanding = {landing:?}\nbind_seconds = 30\n\
+             [coordinator.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+            live.url()
+        ),
+    )
+    .unwrap();
+    let played = Played {
+        forge: live.connect("forge", clock()).await.unwrap(),
+        state: live.connect("state", clock()).await.unwrap(),
+        lander: live.connect("lander", clock()).await.unwrap(),
+        bridge: live.connect("bridge.host-a", clock()).await.unwrap(),
+    };
+    (live, played, dir, settings)
+}
+
+#[tokio::test]
+async fn the_built_program_ends_each_task_once_and_frees_its_place() {
+    let (live, played, _dir, settings) = rig(|_| ()).await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+
+    // A coordinator that acknowledges nothing: it assigns the first task,
+    // takes its landing and stops after one of the two notes.
+    let ctx = Ctx {
+        unit: "coordinator".into(),
+        hub: Arc::new(
+            live.connect("coordinator", Arc::new(UtcClock))
+                .await
+                .unwrap(),
+        ),
+    };
+    let stopped = Dispatch {
+        notes: Arc::new(OneNote(false.into())),
+        landing: toml::from_str(GATE).unwrap(),
+        bind_seconds: 30,
+        tuning: Default::default(),
+    };
+    let at = async |seq| {
+        let place = Place::new(EVENTS, seq);
+        ctx.hub.read_at(&place).await.unwrap().unwrap()
+    };
+    let label = at(played.label(FIRST).await).await;
+    let (assigned, first) = tokio::join!(stopped.handle(&ctx, &label), played.bind(&mut binds));
+    assert_eq!(assigned, Handled::Done);
+    let topic = Seat::Topic {
+        name: "arch".into(),
+        repo: "hgl-ai".into(),
+        issue: FIRST,
+    };
+    let bound = json!([{"number":1,"host":"host-a"}]);
+    played.seat(&topic, bound).await;
+    let landing = at(played.land("landed-first").await).await;
+    let cut = stopped.handle(&ctx, &landing).await;
+    assert!(matches!(cut, Handled::Stuck(_)), "{cut:?}");
+    drop(stopped);
+
+    // The program gets each event anew. N is 1, so the second task starts
+    // only because the first one has ended.
+    played.label(SECOND).await;
+    let _program = Program::start(&settings);
+    let second = played.bind(&mut binds).await;
+    for (seat, kinds) in [
+        (&first, &["note.assign", "note.landed"][..]),
+        (&topic, &["note.landed"]),
+        (&second, &["note.assign"]),
+    ] {
+        played.notes(seat, kinds).await;
+    }
+
+    // The landing again under its own ID, and the close that it brings.
+    played.land("landed-again").await;
+    played.issue("closed-first", closed(FIRST)).await;
+    played.issue("closed-second", closed(SECOND)).await;
+    played.notes(&second, &["note.closed"]).await;
+
+    let mut kinds = stored(&live, NOTES).await;
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [
+            "note.assign",
+            "note.assign",
+            "note.closed",
+            "note.landed",
+            "note.landed"
+        ]
+    );
+}
+
+const HEAD: &str = "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f";
+const NEXT: &str = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
+const MAIN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
+const REVIEWER: &str = "gemini-4-neon";
+
+/// The first task's change at a head.
+fn at(head: &str) -> About {
+    About {
+        repo: Some("hgl-ai".into()),
+        issue: Some(FIRST),
+        pr: Some(40),
+        head: Some(head.into()),
+        ..About::default()
+    }
+}
+
+impl Played {
+    /// What the forge says of the change at `head`, and that it is Ready.
+    async fn offer(&self, turn: &str, start: &str, head: &str, files: &str) {
+        let forge = async |name: &str, kind: &str| {
+            let path = format!("forge/evt.forge.pr.v1.examples/ok/{name}");
+            let mut body = example(&path)["body"].clone();
+            if kind == "files" {
+                body["whole"] = json!(true);
+            }
+            let id = format!("{kind}-{head}");
+            let event = Draft::new("evt.forge.pr", body).id(id).about(at(head));
+            self.forge.publish(event).await.unwrap();
+        };
+        let mut ended = example("bridge/evt.bridge.turn.v2.examples/ok/ended")["body"].clone();
+        ended["id"] = json!(turn);
+        ended["seat"]["repo"] = json!("hgl-ai");
+        ended["seat"]["issue"] = json!(FIRST);
+        ended["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+        ended["start_head"] = json!(start);
+        ended["end_head"] = json!(head);
+        let task = About {
+            pr: None,
+            head: None,
+            ..at(head)
+        };
+        let turn = Draft::new("evt.bridge.turn", ended).v(2).id(turn);
+        self.bridge.publish(turn.about(task)).await.unwrap();
+        forge("unlabelled", "labels").await;
+        forge(files, "files").await;
+        forge("read", "read").await;
+        let ready = Draft::new("evt.roles.ready", json!({"text":"Ready"}))
+            .id(format!("ready-{head}"))
+            .from_seat("seat-a", "implementor");
+        self.bridge.publish(ready.about(at(head))).await.unwrap();
+    }
+
+    /// The reviewer's receipt for the request that it got.
+    async fn review(&self, request: &Message, verdict: &str) {
+        let seat = request.env.recipient().unwrap();
+        let about = request.env.about.clone().unwrap();
+        let body = json!({"repo":"hgl-ai","pr":40,"head":about.head,"main":MAIN,"reviewer":seat,
+            "family":"gemini","model":REVIEWER,"receipt_effort":"high","verdict":verdict,
+            "evidence":"P1 `src/a.rs:3` wrong",
+            "receipt_checkout":{"request":request.place.seq,"main":MAIN,"base":"main"}});
+        let receipt = Draft::new("evt.roles.receipt", body)
+            .v(2)
+            .id(format!("receipt-{verdict}"))
+            .from_parts(seat, "reviewer")
+            .binding("codex-b", REVIEWER);
+        self.bridge.publish(receipt.about(about)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_built_program_takes_a_task_from_ready_through_a_send_back_to_its_landing() {
+    let (live, played, _dir, settings) = rig(|rules| {
+        rules["review"] =
+            example("rules/doc.rules.v2.examples/ok/review-2026-12-14")["review"].clone();
+        rules["models"]["claude-opus-5-5"] = json!({"family":"claude"});
+        rules["models"][REVIEWER] = json!({"family":"gemini"});
+        let offer = json!({"model":REVIEWER,"accounts":["codex-b"]});
+        let implement = rules["mix"][0].clone();
+        rules["mix"] = json!([implement,
+            {"role":"review","class":"complex","models":[offer]},
+            {"role":"review-final","class":"complex","models":[offer]}]);
+    })
+    .await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    let mut asks = played.lander.requests("lander").await.unwrap();
+    // N is 1: the second task waits all the way.
+    played.label(FIRST).await;
+    played.label(SECOND).await;
+    let mut status = example("lander/evt.lander.status.v1.examples/ok/ready")["body"].clone();
+    for (k, v) in [("repo", json!("hgl-ai")), ("pr", json!(40))] {
+        status[k] = v;
+    }
+    status["head"] = json!(HEAD);
+    status["main"] = json!(MAIN);
+    let status = Draft::new("evt.lander.status", status).id("status");
+    played.lander.publish(status.about(at(HEAD))).await.unwrap();
+    let _program = Program::start(&settings);
+    let author = played.bind(&mut binds).await;
+    played.notes(&author, &["note.assign"]).await;
+
+    let start = "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695";
+    let turn = "20261219T083000Z-host-a-impl-1-1";
+    played.offer(turn, start, HEAD, "opened-with-files").await;
+    let reviewer = played.bind(&mut binds).await;
+    let first = played.notes(&reviewer, &["note.review"]).await.remove(0);
+    played.review(&first, "findings").await;
+    let back = played.notes(&author, &["note.sendback"]).await.remove(0);
+    assert!(back.body["text"].as_str().unwrap().contains("src/a.rs:3"));
+
+    let turn = "20261219T093000Z-host-a-impl-1-2";
+    played
+        .offer(turn, HEAD, NEXT, "synchronized-with-files")
+        .await;
+    // The same reviewer looks again at the corrected head, with no new bind.
+    let again = played.notes(&reviewer, &["note.review"]).await.remove(0);
+    let about = again.env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    assert_eq!(again.body["review"]["round"], 2);
+    played.review(&again, "clean").await;
+    let (ask, d) = next(&mut asks).await;
+    assert_eq!(ask.env.kind, "req.lander.land");
+    assert_eq!(ask.env.about.as_ref().unwrap().head.as_deref(), Some(NEXT));
+    let reply = Reply::done().body(&ask.env.id);
+    played.lander.answer(&ask, reply).await.unwrap();
+    d.ack().await.unwrap();
+
+    let merge = example("lander/evt.lander.landed.v1.examples/ok/by-rules")["body"].clone();
+    let landed = Draft::new("evt.lander.landed", merge).id("landed");
+    played.lander.publish(landed.about(at(NEXT))).await.unwrap();
+    for seat in [&author, &reviewer] {
+        played.notes(seat, &["note.landed"]).await;
+    }
+    // Only now is there a place for the second task.
+    played.label_again(&live, SECOND).await;
+    let second = played.bind(&mut binds).await;
+    assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
+    played.notes(&second, &["note.assign"]).await;
+    assert_eq!(
+        stored(&live, NOTES).await,
+        [
+            "note.assign",
+            "note.review",
+            "note.sendback",
+            "note.review",
+            "note.landed",
+            "note.landed",
+            "note.assign"
+        ]
+    );
 }

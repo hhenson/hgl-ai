@@ -27,7 +27,7 @@ enum Change {
     Open { compared: bool, push: Option<u64> },
     Read(bool),
     Labels(Vec<String>),
-    Close,
+    Close { merged: bool },
     Edit,
 }
 
@@ -110,7 +110,9 @@ impl Observation {
                 );
                 Change::Labels(crate::tier::pr_floors(&names))
             }
-            Some("pull-request-closed") if timestamp(&b["closed_at"]) => Change::Close,
+            Some("pull-request-closed") if timestamp(&b["closed_at"]) => {
+                Change::Close { merged: false }
+            }
             Some("pull-request-merged") => {
                 ensure!(
                     known
@@ -119,7 +121,7 @@ impl Observation {
                             .all(|key| b["merge"][key].as_str().is_some_and(commit)),
                     "invalid PR merge"
                 );
-                Change::Close
+                Change::Close { merged: true }
             }
             Some("pull-request-edited") if crate::events::revision(&b["revision"]) => Change::Edit,
             _ => bail!("invalid PR event"),
@@ -195,6 +197,9 @@ struct Stage {
 pub(crate) struct Pull {
     pub number: u64,
     pub closed: bool,
+    // Only the lander's record ends the task of a merged PR.
+    #[serde(default)]
+    pub merged: bool,
     seen: BTreeSet<String>,
     timeline: BTreeMap<u64, Stamp>,
     // Keep the paths separate from the small stamps needed to reconstruct
@@ -268,12 +273,20 @@ impl Current<'_> {
 
 impl Pull {
     pub async fn apply(&mut self, hub: &dyn Hub, o: &Observation) -> Result<bool> {
-        if self.closed || !self.seen.insert(o.id.clone()) {
+        let merged = matches!(o.change, Change::Close { merged: true });
+        if self.closed {
+            // The merge can follow a plain close of the same PR.
+            let learned = merged && !self.merged;
+            self.merged |= merged;
+            return Ok(learned);
+        }
+        if !self.seen.insert(o.id.clone()) {
             return Ok(false);
         }
         self.number = o.number;
-        if matches!(o.change, Change::Close) {
+        if matches!(o.change, Change::Close { .. }) {
             self.closed = true;
+            self.merged = merged;
             self.files.clear();
             return Ok(true);
         }

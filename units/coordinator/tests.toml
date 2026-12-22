@@ -1,22 +1,25 @@
+# The release tests of the coordinator, run whole on a build's artifacts. The
+# pack (pack.sh) holds every program, unit.toml and the contracts of the build.
 repo = "hgl-ai"
 unit = "coordinator"
 
 [[step]]
 name = "unit"
-run = "tests/unit --format=json"
+run = "tar -xf artifacts/compile/coordinator-tests.tar && cd units/coordinator && tests/lib && tests/unit"
 parser = "cargo"
+needs = ["tool:tar"]
 time = "10m"
 
 [[step]]
 name = "contracts"
-run = "tests/contracts --format=json"
+run = "cd units/coordinator && tests/contracts"
 parser = "cargo"
 needs = ["step:unit"]
 time = "10m"
 
 [[step]]
 name = "integration"
-run = "tests/integration --format=json"
+run = "cd units/coordinator && tests/integration"
 parser = "cargo"
 needs = ["step:contracts", "tool:nats-server"]
 time = "10m"

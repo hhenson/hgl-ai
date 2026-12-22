@@ -380,7 +380,7 @@ fn pinned(seq: u64) -> Message {
 }
 
 /// A pin update at HEAD, ready, with room for `n` tasks in hand.
-async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn pin_update(n: u64) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, _) = setup_candidate(19, true, false, Some(MAIN), None).await;
     let pin = json!({"kind":"worker","role":"pin","repo":"demo","issue":12});
     p.connect("bridge.host-a")

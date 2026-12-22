@@ -1102,3 +1102,6 @@ mod sendbacks;
 
 #[path = "routing/landing.rs"]
 mod landing;
+
+#[path = "routing/closing.rs"]
+mod closing;

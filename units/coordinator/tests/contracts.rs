@@ -13,11 +13,15 @@ use std::{
     sync::Arc,
 };
 
+// Cargo runs a test in its package's directory, and pack.sh keeps the same
+// layout. A path fixed at build time would read the checkout instead.
+const CONTRACTS: &str = "../../contracts";
+
 fn manifest() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("unit.toml")
+    "unit.toml".into()
 }
 fn contracts() -> Vec<PathBuf> {
-    let root = manifest().parent().unwrap().join("../../contracts");
+    let root = Path::new(CONTRACTS);
     [
         "common",
         "lander",
@@ -34,11 +38,7 @@ fn contracts() -> Vec<PathBuf> {
     .into()
 }
 fn example(path: &str) -> Value {
-    let path = manifest()
-        .parent()
-        .unwrap()
-        .join("../../contracts")
-        .join(path);
+    let path = Path::new(CONTRACTS).join(path);
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -1405,6 +1405,14 @@ async fn a_turn_end_recovers_the_class_of_a_skipped_relabel() {
 
 #[tokio::test]
 async fn closure_survives_a_cut_while_rotating_the_pool_and_a_stale_seat() {
+    let landed = example("lander/evt.lander.landed.v1.examples/ok/by-rules.json");
+    let closed = json!({"kind":"issue-closed","closed_at":"2026-12-18T10:00:00Z"});
+    frees_the_last_place(landed["env"]["kind"].as_str().unwrap(), &landed["body"]).await;
+    frees_the_last_place("evt.forge.issue", &closed).await;
+}
+
+/// N is 1. The end of its one task admits the next, before and after a cut.
+async fn frees_the_last_place(kind: &str, body: &Value) {
     let (p, unit, ctx, m) = setup().await;
     let answering = p.answer_requests(&unit).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -1426,13 +1434,25 @@ async fn closure_survives_a_cut_while_rotating_the_pool_and_a_stale_seat() {
     let mut close = m.clone();
     close.place.seq = 2;
     close.env.id.push('c');
-    close.body =
-        json!({"kind":"issue-closed","number":m.body["number"],"closed_at":"2026-12-18T10:00:00Z"});
+    close.env.kind = kind.into();
+    close.body = body.clone();
+    if kind == "evt.forge.issue" {
+        close.body["number"] = m.body["number"].clone();
+    } else {
+        close.env.sender = "lander".into();
+        let about = close.env.about.as_mut().unwrap();
+        about.issue = m.body["number"].as_u64();
+        about.head = Some("0e9d8c7b6a5f4e3d2c1b0a99887766554433221f".into());
+    }
     assert_eq!(d.handle(&ctx, &close).await, Handled::Done);
     let mut other = close.clone();
     other.place.seq = 3;
     other.env.id.push('x');
-    other.body["number"] = json!(4567);
+    if kind == "evt.forge.issue" {
+        other.body["number"] = json!(4567);
+    } else {
+        other.env.about.as_mut().unwrap().issue = Some(4567);
+    }
     let key = format!("doc.coordinator.task.hgl-ai.{}", m.body["number"]);
     p.hub.cut(&key, 0);
     assert!(matches!(d.handle(&ctx, &other).await, Handled::Stuck(_)));
@@ -1450,7 +1470,8 @@ async fn closure_survives_a_cut_while_rotating_the_pool_and_a_stale_seat() {
             .contains(&m.body["number"].to_string())
     );
     assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-    assert_eq!(p.hub.stored().len(), 3);
+    // The bind, its decision and note, then the end's decision and note.
+    assert_eq!(p.hub.stored().len(), 5);
     let mut second = next_task(&p, &m).await;
     second.place.seq = 4;
     revise(&p, "state", "doc.state.task.ready", |r| {

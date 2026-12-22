@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod closing;
 mod landing;
 mod routing;
 pub(crate) use landing::RECHECK;
@@ -97,6 +98,8 @@ struct Row {
     routing: routing::Routing,
     #[serde(default)]
     refusals: crate::refusal::Refusals,
+    #[serde(default)]
+    closing: closing::Closing,
     // A redelivered ask must stay ended when this task returns from the archive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
@@ -130,6 +133,22 @@ struct Archive {
 }
 
 impl Row {
+    fn new(task: &Task) -> Self {
+        Self {
+            task: task.clone(),
+            work: Work::default(),
+            review: Default::default(),
+            proofs: Default::default(),
+            routing: Default::default(),
+            refusals: Default::default(),
+            closing: Default::default(),
+            ended_asks: BTreeMap::new(),
+            label_id: None,
+            pending: None,
+            deferred: None,
+        }
+    }
+
     fn key(task: &Task) -> String {
         format!("doc.coordinator.task.{}", task.key())
     }
@@ -137,18 +156,7 @@ impl Row {
     async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
         match crate::evidence::recover::<Archive>(hub, &Self::key(task)).await? {
             Some((saved, _)) => Ok(saved.row),
-            None => Ok(Self {
-                task: task.clone(),
-                work: Work::default(),
-                review: Default::default(),
-                proofs: Default::default(),
-                routing: Default::default(),
-                refusals: Default::default(),
-                ended_asks: BTreeMap::new(),
-                label_id: None,
-                pending: None,
-                deferred: None,
-            }),
+            None => Ok(Self::new(task)),
         }
     }
 
@@ -806,6 +814,14 @@ impl Dispatch {
             }
             None => fact.task().cloned(),
         };
+        let (fact, task) = match fact {
+            Fact::Landed(l) => match Self::landed_task(hub, &l).await? {
+                Ok(Some(task)) => (Fact::Closed(task.clone(), Some(l)), Some(task)),
+                Ok(None) => (Fact::Other, None),
+                Err(why) => return Ok(Handled::Refused(why.into())),
+            },
+            fact => (fact, task),
+        };
         let rules = matches!(fact, Fact::Rules);
         let names_main = landed
             || match &fact {
@@ -851,11 +867,44 @@ impl Dispatch {
         } else {
             return Ok(Handled::Done);
         };
+        let bound = matches!(fact, Fact::Bound(..));
+        let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
         let result = self.fold(hub, m, fact, task.clone(), initial).await?;
-        if matches!(result, Handled::Done) {
-            self.route(hub, &task, m.place.seq).await?;
+        if bound || !matches!(result, Handled::Done) {
+            return Ok(result);
+        }
+        self.route(hub, &task, m.place.seq).await?;
+        // An end without a landing frees the same accounts as one with it.
+        if can_end {
+            let (j, _) = Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
+            if j.row.closing.ended_at(m.place.seq) {
+                for input in self.review_inputs(hub).await? {
+                    self.route(hub, &input.task, m.place.seq).await?;
+                }
+            }
         }
         Ok(result)
+    }
+
+    // The lander names the task where it knows it. A merge by the owner's
+    // hand names its PR alone, whose proved binding then gives the task.
+    async fn landed_task(
+        hub: &dyn Hub,
+        l: &crate::events::Landing,
+    ) -> Result<Result<Option<Task>, &'static str>> {
+        let proved = match l.pr {
+            Some(pr) => crate::pull::Observation::owner(hub, &l.repo, pr).await?,
+            None => None,
+        };
+        if let (Some(named), Some(proved)) = (l.issue, &proved)
+            && named != proved.issue
+        {
+            return Ok(Err("landing names another task than its PR"));
+        }
+        Ok(Ok(proved.or(l.issue.map(|issue| Task {
+            repo: l.repo.clone(),
+            issue,
+        }))))
     }
 
     async fn fold(
@@ -886,10 +935,32 @@ impl Dispatch {
             let revision = journal.save(hub, revision).await?;
             return self.finish(hub, &mut journal, revision, true).await;
         }
-        let row = &mut journal.row;
-        if row.work.ended {
+        if journal.row.work.ended {
+            // Every event of an ended task takes up what its end still owes.
+            let Some(mut rev) = revision else {
+                return Ok(Handled::Done);
+            };
+            match fact {
+                Fact::Bound(_, seat) => self.late(hub, &mut journal, &mut rev, seat).await?,
+                Fact::Seat(w) => self.late(hub, &mut journal, &mut rev, w.seat()).await?,
+                Fact::Reopened(_) if journal.row.closing.reopens(trigger) => {
+                    self.close_out(hub, &mut journal, &mut rev).await?;
+                    self.settled(&journal)?;
+                    let mut next = Row::new(&task);
+                    next.closing = std::mem::take(&mut journal.row.closing).next(trigger);
+                    journal.row = next;
+                    journal.save(hub, Some(rev)).await?;
+                    return Ok(Handled::Done);
+                }
+                _ => (),
+            }
+            self.close_out(hub, &mut journal, &mut rev).await?;
             return Ok(Handled::Done);
         }
+        if matches!(fact, Fact::Bound(..)) || journal.row.closing.stale(trigger, &fact) {
+            return Ok(Handled::Done);
+        }
+        let row = &mut journal.row;
         let previous_class = row.work.class;
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome
@@ -928,11 +999,17 @@ impl Dispatch {
                 false
             }
             Fact::Pull(o) => {
+                if let Some(old) = row.review.supersede(o.number) {
+                    row.closing.retire(old);
+                }
                 match row.review.observe(hub, &o, initial.unwrap()).await? {
                     Err(why) => return Ok(Handled::Refused(why.into())),
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                if row.review.over() {
+                    journal.end(hub, m, None).await?;
+                }
                 false
             }
             Fact::WriterConflict(_) => {
@@ -972,21 +1049,29 @@ impl Dispatch {
                 }
                 false
             }
-            Fact::Closed(task) => {
-                if let Some(land) = &mut row.routing.land {
-                    land.ended(m);
+            Fact::Closed(_, Some(landing)) => {
+                if row
+                    .review
+                    .open_pull()
+                    .is_some_and(|n| landing.pr.is_some_and(|pr| pr != n))
+                {
+                    return Ok(Handled::Refused("landing of another PR for task".into()));
                 }
-                row.review.close(trigger);
-                journal.reservations.retain(|(w, _)| w.task != task);
-                journal.reserved_asks.retain(|r| r.worker.task != task);
-                row.ended_asks.clear();
-                row.refusals = Default::default();
-                row.pending = None;
-                row.deferred = None;
-                row.work = Work {
-                    ended: true,
-                    ..Work::default()
-                };
+                journal.end(hub, m, Some(landing)).await?;
+                false
+            }
+            Fact::Closed(_, None) => {
+                changed = row.review.issue_closed(true);
+                if row.review.over() {
+                    journal.end(hub, m, None).await?;
+                }
+                false
+            }
+            Fact::Reopened(_) => {
+                if !row.closing.open(trigger) {
+                    return Ok(Handled::Done);
+                }
+                changed = row.review.issue_closed(false);
                 false
             }
             Fact::Done(w, ask) => {
@@ -1033,18 +1118,20 @@ impl Dispatch {
                 changed = true;
                 false
             }
-            Fact::Rules | Fact::Other => return Ok(Handled::Done),
+            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) => {
+                return Ok(Handled::Done);
+            }
         };
         if attempt {
             self.admit(hub, &mut journal, trigger, previous_class)
                 .await?;
         }
         let row = &mut journal.row;
-        if (changed || attempt) && row.review.active() {
+        if (changed || attempt) && !row.work.ended && row.review.active() {
             row.review
                 .refresh(&task, trigger, shared, &rules(hub).await?, &self.landing);
         }
-        let revision = journal.save(hub, revision).await?;
+        let mut revision = journal.save(hub, revision).await?;
         if journal
             .row
             .review
@@ -1053,6 +1140,10 @@ impl Dispatch {
             .is_some_and(|step| step.trigger == trigger)
         {
             Self::publish_review(hub, &journal.row).await?;
+        }
+        if journal.row.work.ended {
+            self.close_out(hub, &mut journal, &mut revision).await?;
+            return Ok(Handled::Done);
         }
         if journal
             .row

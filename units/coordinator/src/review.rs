@@ -17,6 +17,9 @@ pub(crate) struct History {
     pull: Option<Pull>,
     issue_labels: Option<Vec<String>>,
     issue_risk_high: bool,
+    // The issue closed while its PR's outcome was open.
+    #[serde(default)]
+    issue_closed: bool,
     pub writers: Writers,
     pub step: Option<ReviewDecision>,
 }
@@ -109,6 +112,33 @@ impl History {
         step.choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
         Some(step)
     }
+    pub fn pull_number(&self) -> Option<u64> {
+        self.pull.as_ref().map(|p| p.number)
+    }
+
+    pub fn open_pull(&self) -> Option<u64> {
+        self.pull.as_ref().filter(|p| !p.closed).map(|p| p.number)
+    }
+
+    /// Whether the issue is closed and no landing can follow. A PR that is
+    /// open can still have merged, and a merged one waits for the lander.
+    pub fn over(&self) -> bool {
+        self.issue_closed && self.pull.as_ref().is_none_or(|p| p.closed && !p.merged)
+    }
+
+    pub fn issue_closed(&mut self, closed: bool) -> bool {
+        std::mem::replace(&mut self.issue_closed, closed) != closed
+    }
+
+    /// A closed PR that did not merge gives way to the task's next one.
+    /// Gives the number that it leaves behind.
+    pub fn supersede(&mut self, next: u64) -> Option<u64> {
+        let old = self
+            .pull
+            .take_if(|p| p.closed && !p.merged && p.number != next)?;
+        Some(old.number)
+    }
+
     pub async fn observe(
         &mut self,
         hub: &dyn Hub,
@@ -121,7 +151,7 @@ impl History {
             return Ok(Err("conflicting PR for task"));
         }
         let changed = pull.apply(hub, o).await?;
-        if pull.closed {
+        if changed && pull.closed {
             self.ready.clear();
         }
         Ok(Ok(first || changed))
@@ -134,10 +164,11 @@ impl History {
             return Ok(false);
         }
         if let Some(pull) = &self.pull {
-            if pull.closed {
+            // Once a PR is closed, only a Ready for another can count.
+            if pull.closed && about.pr == Some(pull.number) {
                 return Ok(true);
             }
-            if about.pr.is_some_and(|n| n != pull.number) {
+            if !pull.closed && about.pr.is_some_and(|n| n != pull.number) {
                 return Err("Ready names another PR");
             }
         }
@@ -173,6 +204,16 @@ impl History {
             .pull
             .as_ref()
             .ok_or("waiting for verified task and PR")?;
+        if self.issue_closed {
+            return Err(if pull.merged {
+                "issue closed, waiting for the lander's record of the merge"
+            } else {
+                "issue closed, waiting for the PR to close or land"
+            });
+        }
+        if pull.merged {
+            return Err("PR merged, waiting for the lander's record");
+        }
         if pull.closed {
             return Err("PR closed");
         }
@@ -274,6 +315,7 @@ impl History {
             step.choice = Err("task closed".into());
         }
         self.ready.clear();
+        self.issue_closed = false;
         self.pull = None;
         self.writers = Writers::default();
     }
