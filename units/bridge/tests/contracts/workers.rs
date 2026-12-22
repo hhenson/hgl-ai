@@ -1409,6 +1409,27 @@ async fn a_writers_turn_starts_at_the_last_link_of_the_tasks_branch() {
         .await;
     w.h.ack(&bump).await;
     let pin = w.h.doc("doc.bridge.seat.worker.pin.demo.12").await;
+    // A pin's public evidence: worker seat, pin-updater role, explicit null
+    // family, no login in body or stamps (#2489 comment 105960).
+    let pins: Vec<_> =
+        w.h.events("evt.bridge.turn")
+            .into_iter()
+            .filter(|e| e.body["seat"]["role"] == "pin")
+            .collect();
+    assert_eq!(pins.len(), 2);
+    for e in &pins {
+        assert_eq!(e.body["role"], "pin-updater");
+        assert!(
+            e.body.get("family").is_some_and(Value::is_null),
+            "{}",
+            e.body
+        );
+        for key in ["account", "model", "runtime"] {
+            assert!(e.body.get(key).is_none(), "{key}: {}", e.body);
+        }
+        assert!(e.env.account.is_none() && e.env.model.is_none());
+        assert_eq!(e.body["start_head"], H1);
+    }
     let end = &pin["turns"][0]["body"];
     assert_eq!(end["start_head"], H1);
     assert_eq!(end["end_head"], H2);
