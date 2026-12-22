@@ -70,6 +70,16 @@ fn a_landing_removes_the_place_and_sends_its_layer_lines_without_a_model_or_push
     f.nothing_else_ran(&refs, &head);
 }
 
+/// hgl-ai#2989: a run whose role was killed could still write in the place.
+#[test]
+fn a_run_that_outlived_its_role_ends_before_the_place_is_removed() {
+    let f = Fixture::new();
+    f.orphan(&assign());
+    assert_eq!(f.turn(&landed())["place_removed"], true);
+    assert!(f.root.join("run-ended").exists());
+    assert_eq!(f.removals().len(), 1);
+}
+
 #[test]
 fn a_repeated_close_on_a_shared_host_is_a_safe_replay_with_the_same_lines() {
     let f = Fixture::new();

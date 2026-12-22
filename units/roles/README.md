@@ -8,10 +8,23 @@ from the bridge on stdin.
 
 The role pairs each successful `tree make` with `tree free` for the same user.
 An account-local task lock covers both commands so a concurrent retry
-cannot release the active turn's claim. If release fails, the role keeps
+cannot release the active turn's claim. Beside it is a second lock that
+only the capped run holds, by inheritance. It outlives a killed role, so
+the next turn ends what is left of that run before it asks for the tree.
+A turn commits only once its own run is gone. Where a process survives,
+a new turn answers `in-use` and a round end stays owed. If release fails, the role keeps
 the commit and push facts and restores the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
+The waits are durations in `[roles]` of the host file, read again
+whenever one acts. A bad table is refused whole, the last good one stays
+in force, and the message of what a wait ended names the value.
+
+| Setting | Default | Range | What it is |
+| --- | --- | --- | --- |
+| `run_grace` | `15s` | 11 s to 5 min | between TERM and KILL for a run that outlived its role (cap needs up to 10 s) |
+| `run_kill_wait` | `5s` | 1 s to 60 s | for that run to be gone after KILL |
+
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
 interrupted round. A refused push leaves the local commit pending and the

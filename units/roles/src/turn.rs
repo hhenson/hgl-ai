@@ -7,6 +7,7 @@ use crate::{
     note_send::{self, TurnHandler},
     prompt, record,
     redact::single_line,
+    run_lock::{Idle, RunLock},
     work::{self, Rules, Stamp, Until},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -18,6 +19,15 @@ use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 // drops but before free returns. Use the bridge account's state directory,
 // independent of the invocation's cwd, request path or temporary directory.
 pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
+    let lock = open_lock(&state_dir(env)?.join(format!("{key}.lock")))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+pub(crate) fn state_dir(env: &Env) -> Result<PathBuf> {
     let absolute = |name: &str| {
         env.get(std::ffi::OsStr::new(name))
             .map(PathBuf::from)
@@ -28,19 +38,18 @@ pub(crate) fn claim_lock(env: &Env, key: &str) -> Result<File> {
         .context("missing roles state directory")?
         .join("hgl-ai/roles");
     std::fs::create_dir_all(&dir)?;
-    let lock = File::options()
+    Ok(dir)
+}
+
+pub(crate) fn open_lock(path: &std::path::Path) -> Result<File> {
+    Ok(File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(dir.join(format!("{key}.lock")))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!("in-use"),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
+        .open(path)?)
 }
 
 fn prior_asks(j: &Job) -> Vec<Value> {
@@ -251,12 +260,16 @@ async fn execute(
 ) -> Result<Value> {
     let key = format!("{}={}={}", j.binding.host, j.repo(), j.issue());
     let _claim = claim_lock(env, &key)?;
+    // A role can be killed while its run goes on. End that run before tree
+    // refreshes the checkout or a round end commits what it is still writing.
+    let runs = RunLock::new(env, &key)?;
+    let idle = runs.settle().await?;
     let make = j.make();
     let made = launch::request(env, "hgl-ai", &["tree", "make"], &make).await?;
     // Even a rejected task file or a busy local lock owes this user a free.
     // Never trust a returned key to select a different tree for release.
     let free = json!({"key":key,"user":make["user"]});
-    let result = run_held(env, j, &made, out, replies).await;
+    let result = run_held(env, j, &made, (&runs, idle), out, replies).await;
     let released = launch::request(env, "hgl-ai", &["tree", "free"], &free)
         .await
         .and_then(|v| {
@@ -298,12 +311,13 @@ async fn run_held(
     env: &Env,
     j: &Job,
     made: &Value,
+    (runs, idle): (&RunLock, Idle),
     out: &mut dyn Write,
     replies: crate::soft_limit::Replies,
 ) -> Result<Value> {
     let ck = Checkout::lock_primary(made, j)?;
     if let Some(review) = &j.review {
-        return review_turn(env, j, review, &ck, out, replies).await;
+        return review_turn(env, j, review, &ck, idle, out, replies).await;
     }
     let mut draft = record::Draft::new(j);
     let mut result = json!({"outcome":"clean","messages":[]});
@@ -430,13 +444,22 @@ async fn run_held(
             file: &ck.meta,
             held: held.as_deref(),
         });
-        if let Err(e) = launch::launch(env, &handler, &ck.dir, prompt, out, replies, &mut run).await
+        if let Err(e) =
+            launch::launch(env, &handler, &ck.dir, prompt, idle, out, replies, &mut run).await
         {
             run.failed(e);
         }
     }
-    // No early return from launch can bypass the writer's round end.
-    let (end, committed) = ck.round_end(&start, Until::Push);
+    // No early return from launch can bypass the writer's round end. It
+    // commits only once every process of the run is gone (PROTO-28 step 3).
+    let (end, committed) = match runs.settle().await {
+        Ok(_idle) => ck.round_end(&start, Until::Push),
+        Err(_) => (
+            json!({"head":start,"commits":[],"branch":"task","pushed":false,
+                "refusal":"no commit: a process of this turn is still running"}),
+            false,
+        ),
+    };
     draft.round_end(&end, committed);
     let head = end["head"].as_str().unwrap();
     // A rewind or a failed rev-list can leave an empty commit list despite
@@ -499,6 +522,7 @@ async fn review_turn(
     j: &Job,
     review: &crate::review::Review,
     ck: &Checkout,
+    idle: Idle,
     out: &mut dyn Write,
     replies: crate::soft_limit::Replies,
 ) -> Result<Value> {
@@ -521,7 +545,9 @@ async fn review_turn(
     let mut prompt = prompt::review(j, review, &scope);
     scope.append_diff(&ck.trees, review, &mut prompt)?;
     let mut run = Run::default();
-    if let Err(e) = launch::launch(env, &handler, &ck.dir, prompt, out, replies, &mut run).await {
+    if let Err(e) =
+        launch::launch(env, &handler, &ck.dir, prompt, idle, out, replies, &mut run).await
+    {
         run.failed(e);
     }
     let mut result = json!({"outcome":"clean","messages":[]});

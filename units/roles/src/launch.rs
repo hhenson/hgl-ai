@@ -411,11 +411,13 @@ async fn lines(
     error
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn launch(
     env: &Env,
     handler: &TurnHandler<'_>,
     dir: &Path,
     prompt: String,
+    idle: crate::run_lock::Idle,
     out: &mut dyn Write,
     replies: soft_limit::Replies,
     run: &mut Run,
@@ -478,7 +480,11 @@ pub async fn launch(
     if j.review.is_none() {
         cmd.env("HGL_AI_NOTE_ROUTES_READY", "1");
     }
-    let mut child = cmd.spawn().context("launching capped adaptor")?;
+    idle.give(&mut cmd)?;
+    let child = cmd.spawn();
+    // From here only the run holds its lock.
+    drop(cmd);
+    let mut child = child.context("launching capped adaptor")?;
     run.cap_spawned = true;
     let pid = child.id().unwrap() as i32;
     let mut stdin = child.stdin.take().unwrap();
