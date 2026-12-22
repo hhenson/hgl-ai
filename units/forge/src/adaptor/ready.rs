@@ -416,6 +416,7 @@ async fn apply(
     row: &Assignment,
     work: &Work,
     attempt: Attempt,
+    mut held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
     let _task = row.serial.lock().await;
     if work.assignment != assignment_id(ingress, row) {
@@ -574,6 +575,11 @@ async fn apply(
                 return Err(refuse());
             }
             ready.check_create(&intent, &base).await?;
+            // A skip between the claim and the outcome of the POST would
+            // leave the claim spent with no proof of what was created.
+            if let Some(held) = held.as_deref_mut() {
+                held.writing().await?;
+            }
             let available = match prior {
                 Some(revision) => revision,
                 None => hub
@@ -601,6 +607,9 @@ async fn apply(
                 .doc_update(&key, json!(intent), claim)
                 .await
                 .map_err(|_| retry())?;
+            if let Some(held) = held.as_deref_mut() {
+                held.written().await?;
+            }
             if intent.confirmed_head.is_none() {
                 return Err(retry());
             }
@@ -691,6 +700,9 @@ async fn apply(
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|_| retry())?;
+    if let Some(held) = held {
+        held.writing().await?;
+    }
     let result = record::publish(hub, &ingress.risk, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip
@@ -708,12 +720,17 @@ async fn apply(
 #[cfg(test)]
 pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
     match checked(ingress, msg) {
-        Ok(Some((row, work))) => {
-            apply(ingress, ingress.hub.as_ref(), row, &work, Attempt::Delivery)
-                .await
-                .err()
-                .unwrap_or(Handled::Done)
-        }
+        Ok(Some((row, work))) => apply(
+            ingress,
+            ingress.hub.as_ref(),
+            row,
+            &work,
+            Attempt::Delivery,
+            None,
+        )
+        .await
+        .err()
+        .unwrap_or(Handled::Done),
         Ok(None) => Handled::Done,
         Err(result) => result,
     }

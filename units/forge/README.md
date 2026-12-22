@@ -88,8 +88,13 @@ the front of each pending queue. Other tasks continue independently.
 Once the hub confirms settlement, the worker rechecks the assignment
 and live refs. A lagging PR can catch up while its branch still matches.
 A newer branch head supersedes the old Ready. Persistent failures use
-the kit's `doc.forge.stuck.*` states. A retry and `skip` compete for the
-same revision. After the kit sets the record aside and marks it termed,
+the kit's `doc.forge.stuck.*` states. The record stays `stuck` while a
+retry reads the forge, so `skip` is done at once even if the forge hangs,
+and the retry stops there. It is `trying` only from the create claim to
+the outcome of the POST, and for the publication. A retry and `skip`
+compete for the same revision, so a skipped Ready starts no write.
+Retries wait 1 second, then twice as long each time up to 32 seconds.
+After the kit sets the record aside and marks it termed,
 the next item can proceed. An `unskip` retries the original inline under
 the kit lease and must finish publication before reporting success.
 On lease loss, startup leaves that batch for the redelivered override.

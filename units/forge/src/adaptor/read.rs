@@ -75,9 +75,13 @@ pub(super) fn transient_lookup(error: &HubError) -> bool {
 }
 
 pub(super) async fn backoff(hub: &dyn Hub) {
+    pause(hub, 1).await;
+}
+
+pub(super) async fn pause(hub: &dyn Hub, seconds: i64) {
     let clock = hub.clock();
     clock
-        .until(clock.now() + chrono::Duration::seconds(1))
+        .until(clock.now() + chrono::Duration::seconds(seconds))
         .await;
 }
 
