@@ -412,6 +412,10 @@ impl<'a> Schedule<'a> {
             self.unreachable = true;
             cancel.cancel();
         } else if done.unreachable {
+            // A local step lost its process count: the lane needs the cause.
+            if opts.admission.is_some() && self.summary.reason.is_none() {
+                self.summary.reason.clone_from(&st.reason);
+            }
             self.unreachable = true;
             cancel.cancel();
         } else if let Some(reason) = stop {

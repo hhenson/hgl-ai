@@ -85,6 +85,16 @@ pub struct Builder {
     #[serde(default, deserialize_with = "figure")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_reprobe_heartbeats: Option<u32>,
+    /// macOS: how long a running step may go without a complete process count before it
+    /// is stopped and its build restarted (default 60). 0: never stopped for that.
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_census_seconds: Option<u32>,
+    /// macOS: how many incomplete process counts in a row of a running step are repeated
+    /// at once, before the next ones keep to the ordinary interval (default 8).
+    #[serde(default, deserialize_with = "figure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_census_retries: Option<u32>,
     /// Accepted for older deployments. Recipes now declare safety per step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel_revisions: BTreeMap<String, u64>,
@@ -170,6 +180,8 @@ impl Default for Builder {
             step_cpu_burst_ms: None,
             step_poll_ms: None,
             step_reprobe_heartbeats: None,
+            step_census_seconds: None,
+            step_census_retries: None,
             parallel_revisions: BTreeMap::new(),
             worktree: false,
             snapshot_dir: None,

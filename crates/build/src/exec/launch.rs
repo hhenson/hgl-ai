@@ -481,6 +481,7 @@ impl Launch {
             let registration = self.registration.as_ref().expect("profile reservation");
             child
                 .wait_profile(
+                    || registration.census_figures(),
                     |gap| registration.census_lost(gap),
                     || registration.retire_profile(held.try_remove()),
                 )
