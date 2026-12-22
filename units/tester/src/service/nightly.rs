@@ -31,21 +31,13 @@ pub(super) async fn runs(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Va
     Ok(serde_json::from_value(saved.value["runs"].take())?)
 }
 
-/// Why a recipe gave no answer, for the log. The parser quotes the line it
-/// refuses, with any environment values in it, so only the place is told.
+/// Why a recipe gave no answer, for the log.
 fn why(e: &anyhow::Error) -> String {
-    use crate::recipe::RecipeError::Parse;
-    let text = match e.downcast_ref() {
-        Some(Parse(text)) => {
-            let place = text.lines().next().unwrap_or_default();
-            match place.starts_with("TOML parse error at line ") {
-                true => place.to_owned(),
-                false => "TOML parse error".into(),
-            }
-        }
-        _ => e.to_string(),
+    let text = match e.downcast_ref::<crate::recipe::RecipeError>() {
+        Some(e) => crate::recipe::logged(e),
+        None => e.to_string(),
     };
-    crate::redact::single_line(&text, 200)
+    crate::redact::single_line(&text, HUB_MESSAGE)
 }
 
 async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
@@ -131,8 +123,8 @@ fn a_refused_recipe_is_logged_without_its_text() {
         let e = crate::Recipe::parse(&text).unwrap_err();
         let told_now = why(&e.into());
         assert!(told_now.starts_with(told), "{told_now}");
-        assert!(!told_now.contains(secret) && told_now.len() <= 200);
+        assert!(!told_now.contains(secret) && told_now.len() <= HUB_MESSAGE);
     }
     let other = why(&anyhow::anyhow!("token=abc\n{long}"));
-    assert!(other.starts_with("[redacted]\\n") && other.len() <= 200);
+    assert!(other.starts_with("[redacted]\\n") && other.len() <= HUB_MESSAGE);
 }

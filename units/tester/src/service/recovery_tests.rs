@@ -298,6 +298,33 @@ async fn closure_wins_over_saved_pass_on_restart_and_background_retry() {
 }
 
 #[tokio::test]
+async fn restart_ends_a_run_whose_saved_summary_is_unreadable() {
+    let examples = Examples::new();
+    for saved in [Some(&b""[..]), Some(b"{\"v\":1,"), None] {
+        let p = Player::new(&examples.roots()).unwrap();
+        let h = p.connect("tester");
+        let root = tempfile::tempdir().unwrap();
+        let (run, summary) = running(&p, h.as_ref(), false).await;
+        let id = field(&run, "id").unwrap();
+        let dir = worker(root.path()).lane.take(&run).unwrap();
+        crate::store::write_final(&dir, &summary).unwrap();
+        if let Some(bytes) = saved {
+            std::fs::write(dir.join(crate::store::SUMMARY_FILE), bytes).unwrap();
+        }
+        worker(root.path()).start(h.clone()).await.unwrap();
+        if saved.is_some() {
+            check_ended(&p, h.as_ref(), id, root.path()).await;
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            assert_eq!(r["reason"], "tester restarted");
+        } else {
+            let r = get(h.as_ref(), id).await.unwrap().value;
+            assert_eq!(r["status"], "pass");
+            assert_eq!(r["published"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn restart_releases_claim_when_owner_died_publishing_index() {
     let examples = Examples::new();
     for legacy in [false, true] {
@@ -703,4 +730,37 @@ async fn closing_an_issue_leaves_runs_that_only_share_its_number_or_origin() {
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0].body["task"].is_object(), *bound, "{saved}");
     }
+}
+
+#[test]
+fn a_local_log_line_names_its_file_and_holds_no_secret() {
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path());
+    let recipe = "repo='password=fixture'\n[[step]]\nname='unit'\nrun='tests/check'\n";
+    let refused = crate::Recipe::parse(recipe).unwrap_err();
+    assert!(refused.to_string().contains("fixture"));
+    let long = "x".repeat(4000);
+    let file = root.path().join("index/a").display().to_string();
+    let e = anyhow::Error::from(refused).context(format!("cannot read {file}: {long}\n"));
+    let (error, cause) = w.logged(&e);
+    assert!(
+        error.starts_with("cannot read [root]/index/a: x"),
+        "{error}"
+    );
+    assert!(cause.contains("[redacted]"), "{cause}");
+    for line in [error, cause] {
+        assert!(line.len() <= HUB_MESSAGE && !line.contains("fixture") && !line.contains('\n'));
+    }
+    // A value whose name tells nothing, in a line that the parser quotes.
+    let refused = || crate::Recipe::parse("repo='demo'\nenv={A='plain' B='b'}\n").unwrap_err();
+    assert!(refused().to_string().contains("plain"));
+    let place = "TOML parse error at line 2, column ";
+    let (error, cause) = w.logged(&refused().into());
+    assert!(error.starts_with(place) && error == cause, "{error}");
+    let (error, cause) = w.logged(&anyhow::Error::from(refused()).context("unusable recipe"));
+    assert_eq!(error, "unusable recipe");
+    assert!(
+        cause.starts_with(place) && !cause.contains("plain"),
+        "{cause}"
+    );
 }

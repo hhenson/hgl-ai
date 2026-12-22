@@ -229,30 +229,30 @@ impl Unit for Tester {
     }
     async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
         if let Err(e) = self.check(m) {
-            return Reply::refused(e.to_string());
+            return Reply::refused(self.jobs.told(m, &e));
         }
         self.jobs
             .request(ctx.hub.as_ref(), m)
             .await
-            .unwrap_or_else(|e| Reply::refused(e.to_string()))
+            .unwrap_or_else(|e| Reply::refused(self.jobs.told(m, &e)))
     }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         if let Err(e) = self.check(m) {
-            return WayOutcome::Refused(e.to_string());
+            return WayOutcome::Refused(self.jobs.told(m, &e));
         }
         match self.jobs.way(ctx.hub.clone(), m, ov).await {
             Ok(c) => WayOutcome::Done(c),
-            Err(e) => WayOutcome::Refused(e.to_string()),
+            Err(e) => WayOutcome::Refused(self.jobs.told(m, &e)),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         if let Err(e) = self.check(m) {
-            return Handled::Refused(e.to_string());
+            return Handled::Refused(self.jobs.told(m, &e));
         }
         match self.jobs.handle(ctx.hub.as_ref(), m).await {
             Ok(()) => Handled::Done,
-            Err(e) if e.is::<Refusal>() => Handled::Refused(e.to_string()),
-            Err(e) => Handled::Stuck(e.to_string()),
+            Err(e) if e.is::<Refusal>() => Handled::Refused(self.jobs.told(m, &e)),
+            Err(e) => Handled::Stuck(self.jobs.told(m, &e)),
         }
     }
 }
@@ -289,6 +289,7 @@ pub async fn records(h: &dyn Hub) -> Result<Vec<Value>> {
     }
     Ok(out)
 }
+use crate::client::summary::HUB_MESSAGE;
 use crate::{
     build::{BuildStatus, ReuseKind, StepStatus, Summary},
     exec::Cancel,
@@ -574,6 +575,28 @@ impl Worker {
             }
         }
         self.drained().await;
+    }
+    /// The error in full goes to this host's log. Others get it without paths.
+    fn told(&self, m: &Message, e: &anyhow::Error) -> String {
+        let (error, cause) = self.logged(e);
+        tracing::warn!(id = %m.env.id, kind = %m.env.kind, %error, %cause, "refused");
+        self.shared(&e.to_string(), HUB_MESSAGE)
+    }
+    /// An error and its first cause for this host's log.
+    fn logged(&self, e: &anyhow::Error) -> (String, String) {
+        let cfg = &self.lane.cfg;
+        let known = [
+            (cfg.contracts.as_path(), "[contracts]"),
+            (cfg.root.as_path(), "[root]"),
+        ];
+        let line = |e: &(dyn std::error::Error + 'static)| {
+            crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
+        };
+        (line(e.as_ref()), line(e.root_cause()))
+    }
+    fn shared(&self, text: &str, max: usize) -> String {
+        let cfg = &self.lane.cfg;
+        crate::redact::shared(text, &[&cfg.contracts, &cfg.root], max)
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -863,22 +886,27 @@ impl Worker {
                     r["kept"] = true.into()
                 }
                 if !judged(&r) {
-                    r["reason"] = crate::redact::single_line(
-                        &bounded
-                            .not_run_reason()
-                            .unwrap_or_else(|| "tests could not run".into()),
-                        240,
-                    )
-                    .into()
+                    r["reason"] = self
+                        .shared(
+                            &bounded
+                                .not_run_reason()
+                                .unwrap_or_else(|| "tests could not run".into()),
+                            240,
+                        )
+                        .into()
                 }
             }
             Err(e) => {
-                let reason = crate::redact::single_line(&e.to_string(), 240);
+                let (error, cause) = self.logged(e);
+                tracing::warn!(%id, %error, %cause, "run ends without a result");
+                // The error itself tells the cause, not what is left to share.
+                let whole = e.to_string();
+                let reason = self.shared(&whole, 240);
                 r["status"] = "not-run".into();
-                if matches!(reason.as_str(), "ended" | "tester restarted") {
+                if matches!(whole.as_str(), "ended" | "tester restarted") {
                     r["not_run_cause"] = "ended".into()
                 }
-                if reason == "no tester for this platform" {
+                if whole == "no tester for this platform" {
                     r["not_run_cause"] = "no-tester".into()
                 }
                 r["reason"] = reason.into();
@@ -924,7 +952,7 @@ impl Worker {
         if task(&r).is_none() && r["status"] == "pass" && r["taking"] == true {
             let logs = self.lane.cfg.root.join("logs");
             if std::fs::write(logs.join(id).join("published"), b"").is_ok() {
-                lane::prune_logs(&logs, 100);
+                lane::prune_logs(&self.lane.cfg.root, 100);
             }
         }
         Ok(())

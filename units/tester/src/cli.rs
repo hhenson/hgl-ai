@@ -52,7 +52,7 @@ impl Command for Test {
             return Ok(Done::new(json!(ways), ways.join("\n")));
         }
         if cmd == "recipe" && args.len() == 1 {
-            let r = crate::Recipe::parse(&std::fs::read_to_string(&args[0])?)?;
+            let r = crate::Recipe::parse(&crate::recipe::read(args[0].as_ref())?)?;
             return display(serde_json::to_value(r)?);
         }
         if cmd == "health" {

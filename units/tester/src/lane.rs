@@ -314,10 +314,8 @@ impl Lane {
                 problems => Err(problems.join(", ")),
             }
         };
-        let mut open = open().map_err(|e: String| {
-            let why = crate::redact::single_line(&e, 200);
-            anyhow::anyhow!("cannot check build documents: {why}")
-        })?;
+        let mut open =
+            open().map_err(|e: String| anyhow::anyhow!("cannot check build documents: {e}"))?;
         let errors = open.check(BUILD_CONTRACT, record);
         *contracts = Some(open);
         Ok(errors)
@@ -326,9 +324,17 @@ impl Lane {
     /// judges a run until the whole of it fits the builder's contract. The
     /// answer is what is wrong with it. An error is as in `build_errors`.
     pub fn judge_build(&self, name: &str, record: &Value) -> Result<Option<String>> {
-        let errors = self.build_errors(record)?;
+        let mut errors = self.build_errors(record)?;
+        // A place in the document looks like a path of this host.
+        for e in &mut errors {
+            let place = e.split(": ").next().unwrap_or_default();
+            if place.len() > 1 && record.pointer(place).is_some() {
+                e.insert_str(0, "document");
+            }
+        }
         if !errors.is_empty() {
-            let why = crate::redact::single_line(&errors.join(", "), 200);
+            let why = errors.join(", ");
+            let why = crate::redact::single_line(&why, crate::client::summary::HUB_MESSAGE);
             return Ok(Some(format!("invalid build document: {why}")));
         }
         let named = || {
@@ -440,7 +446,14 @@ impl Lane {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         };
-        let s: crate::build::Summary = serde_json::from_slice(&bytes)?;
+        // A host that lost power can leave the name without its data.
+        let s: crate::build::Summary = match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(%id, %e, "unreadable saved result");
+                return Ok(None);
+            }
+        };
         ensure!(
             s.id == id
                 && s.status.is_final()
@@ -652,7 +665,7 @@ impl Lane {
             }
         }
         let text =
-            fs::read_to_string(pack.join("tests.toml")).context("missing packed tests.toml")?;
+            crate::recipe::read(&pack.join("tests.toml")).context("unusable packed tests.toml")?;
         let mut recipe = Recipe::parse(&text)?;
         check_owner(&recipe, r)?;
         let only = crate::plan::selectors(r)?;
@@ -732,7 +745,8 @@ impl Lane {
 /// Only published, successful runs outside a task can age out. The marker
 /// follows the last send so interrupted runs keep their evidence on restart.
 pub fn prune_logs(root: &Path, keep: usize) {
-    let Ok(rd) = fs::read_dir(root) else {
+    let (logs, index) = (root.join("logs"), root.join("index"));
+    let Ok(rd) = fs::read_dir(&logs) else {
         return;
     };
     let mut dirs: Vec<_> = rd
@@ -746,7 +760,7 @@ pub fn prune_logs(root: &Path, keep: usize) {
         .collect();
     dirs.sort();
     let n = dirs.len().saturating_sub(keep);
-    let live = Live::new(root);
+    let live = Live::new(&logs);
     for dir in &dirs[..n] {
         let Some(id) = dir.file_name().and_then(|id| id.to_str()) else {
             continue;
@@ -754,7 +768,15 @@ pub fn prune_logs(root: &Path, keep: usize) {
         let Ok(Some(_idle)) = live.try_idle(id) else {
             continue;
         };
-        let _ = fs::remove_dir_all(dir);
+        // The next prune finds a run by its directory, so its index goes
+        // first. Taking the lock made its file anew, so that goes last.
+        let gone = |r: std::io::Result<()>| match r {
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            Ok(()) => true,
+        };
+        if gone(fs::remove_file(index.join(id))) && gone(fs::remove_dir_all(dir)) {
+            let _ = fs::remove_file(live.dir().join(id));
+        }
     }
 }
 
@@ -823,13 +845,53 @@ fn prune_keeps_live_and_unpublished_runs() {
     let id = "20261218-172233-9c04ee";
     let dir = logs.join(id);
     fs::create_dir_all(&dir).unwrap();
-    prune_logs(&logs, 0);
+    prune_logs(root.path(), 0);
     assert!(dir.exists());
     let run = live.register(id, 1).unwrap();
     fs::write(dir.join("published"), b"").unwrap();
-    prune_logs(&logs, 0);
+    prune_logs(root.path(), 0);
     assert!(dir.exists());
     drop(run);
-    prune_logs(&logs, 0);
+    prune_logs(root.path(), 0);
     assert!(!dir.exists());
+}
+
+#[test]
+fn prune_leaves_no_file_of_a_pruned_run_and_every_file_of_a_locked_one() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let index = root.path().join("index");
+    fs::create_dir_all(&index).unwrap();
+    let live = Live::new(&logs);
+    let id = |n: usize| format!("20261218-17223{n}-9c04ee");
+    let mut held = None;
+    for n in 0..5 {
+        let dir = logs.join(id(n));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("published"), b"").unwrap();
+        fs::write(index.join(id(n)), serde_json::to_vec(&dir).unwrap()).unwrap();
+        let run = live.register(&id(n), 1).unwrap();
+        if n == 1 {
+            held = Some(run);
+        }
+    }
+    let ids = |dir: &Path| -> Vec<String> {
+        let names = fs::read_dir(dir).unwrap().flatten();
+        let mut ids: Vec<_> = names
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|n| check_build_id(n).is_ok())
+            .collect();
+        ids.sort();
+        ids
+    };
+    prune_logs(root.path(), 2);
+    let kept = [id(1), id(3), id(4)];
+    assert_eq!(ids(&logs), kept);
+    assert_eq!(ids(&index), kept);
+    assert_eq!(ids(live.dir()), [id(1)]);
+    drop(held);
+    prune_logs(root.path(), 2);
+    assert_eq!(ids(&logs), kept[1..]);
+    assert_eq!(ids(&index), kept[1..]);
+    assert!(ids(live.dir()).is_empty());
 }
