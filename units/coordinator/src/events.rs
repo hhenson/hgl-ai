@@ -3,12 +3,23 @@
 use crate::{Complexity, Recommendation, Requirement, Task, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
-    About, Draft, Message,
+    About, Draft, Message, Seat,
     clock::parse_stamp,
     hub::{is_head, is_host, is_id, is_repo, is_seat, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// What a landing's own note says of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Landing {
+    pub repo: String,
+    pub issue: Option<u64>,
+    pub pr: Option<u64>,
+    pub head: String,
+    /// The merge commit on main.
+    pub base: String,
+}
 
 pub(crate) enum Fact {
     Rules,
@@ -20,7 +31,13 @@ pub(crate) enum Fact {
     Refusal(crate::refusal::Refusal),
     Lander(crate::lander::Answer),
     Labelled(Task, Option<Complexity>),
-    Closed(Task),
+    // A landing names its task here, or its PR alone.
+    Landed(Landing),
+    // The issue closed, or with a landing the change is on main.
+    Closed(Task, Option<Landing>),
+    Reopened(Task),
+    // A bridge wrote a binding for a worker or a topic.
+    Bound(Task, Seat),
     Turn(Task),
     WriterConflict(Task),
     // Whether either copy is an architect signoff, and each copy's PR and head.
@@ -36,14 +53,21 @@ impl Fact {
         match self {
             Self::Ready(t)
             | Self::Labelled(t, _)
-            | Self::Closed(t)
+            | Self::Closed(t, _)
+            | Self::Reopened(t)
+            | Self::Bound(t, _)
             | Self::Turn(t)
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
             | Self::Wake(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
-            Self::Rules | Self::Other | Self::Pull(_) | Self::Refusal(_) | Self::Lander(_) => None,
+            Self::Rules
+            | Self::Other
+            | Self::Pull(_)
+            | Self::Refusal(_)
+            | Self::Lander(_)
+            | Self::Landed(_) => None,
         }
     }
 }
@@ -213,6 +237,17 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 "invalid seat event"
             );
             if b["seat"]["kind"] != "worker" || b["role"] != "reviewer" {
+                if b["state"] == "bound"
+                    && let seat @ (Seat::Worker { .. } | Seat::Topic { .. }) =
+                        serde_json::from_value(b["seat"].clone())?
+                {
+                    let t: Task = serde_json::from_value(b["seat"].clone())?;
+                    ensure!(
+                        b.get("task").is_none_or(|own| *own == json!(t)),
+                        "wrong seat task"
+                    );
+                    return Ok(Fact::Bound(t, seat));
+                }
                 return Ok(Fact::Other);
             }
             let w: Worker = serde_json::from_value(b["seat"].clone())?;
@@ -237,7 +272,6 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 "invalid Ready"
             );
             if let Some(parts) = &m.env.seat_parts {
-                use hgl_ai_kit::Seat;
                 let (repo, issue) = match &parts.seat {
                     Seat::Worker { repo, issue, role }
                         if role == "impl" && m.env.role.as_deref() == Some("implementor") =>
@@ -280,10 +314,24 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             let about = about()?;
             ensure!(m.env.sender == "lander", "invalid landing sender");
             landed(b, about)?;
-            match about.issue {
-                Some(issue) => Ok(Fact::Closed(task(Some(issue))?)),
-                None => Ok(Fact::Other),
-            }
+            ensure!(
+                about.issue != Some(0) && about.pr != Some(0),
+                "invalid landing task"
+            );
+            Ok(Fact::Landed(Landing {
+                repo: about
+                    .repo
+                    .clone()
+                    .filter(|r| is_repo(r))
+                    .context("missing repository")?,
+                issue: about.issue,
+                pr: about.pr,
+                head: about.head.clone().context("missing landed head")?,
+                base: b["merge"]["merge_commit"]
+                    .as_str()
+                    .context("missing merge commit")?
+                    .into(),
+            }))
         }
         ("evt.forge.issue", 1) => {
             ensure!(m.env.sender == "forge", "invalid issue sender");
@@ -302,7 +350,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                         Requirement::parse(&labels).map(|r| r.complexity),
                     ))
                 }
-                Some("issue-closed") if timestamp(&b["closed_at"]) => Ok(Fact::Closed(t)),
+                Some("issue-closed") if timestamp(&b["closed_at"]) => Ok(Fact::Closed(t, None)),
                 Some("issue-opened") => {
                     if let Some(title) = b.get("title") {
                         ensure!(
@@ -312,7 +360,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                             "invalid issue title"
                         );
                     }
-                    Ok(Fact::Other)
+                    // The adaptor states a reopened issue the same way.
+                    Ok(Fact::Reopened(t))
                 }
                 Some("issue-edited") if revision(&b["revision"]) => Ok(Fact::Other),
                 _ => bail!("invalid issue event"),

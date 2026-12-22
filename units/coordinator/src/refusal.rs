@@ -123,7 +123,7 @@ impl Refusals {
         self.asked(&refusal.request, refusal.seq);
         if let Some(now) = now {
             self.faults
-                .retain(|_, r| r.head == now.head || r.seq > now.after);
+                .retain(|_, r| r.pr != now.pr || r.head == now.head || r.seq > now.after);
         }
         if refusal.fault().is_some() {
             self.faults.entry(id.into()).or_insert(refusal);

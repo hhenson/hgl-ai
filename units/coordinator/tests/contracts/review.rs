@@ -529,8 +529,13 @@ async fn missing_writer_end_and_carried_history_survive_restart_and_task_closure
     close.env.about.as_mut().unwrap().repo = Some("demo".into());
     close.body = json!({"kind":"issue-closed","number":12,"closed_at":"2026-12-20T09:00:00Z"});
     play(&ctx, &close).await;
+    // The PR can still have merged, so its own end comes first.
+    assert!(one(&ctx).await.choice.unwrap_err().contains("issue closed"));
+    let mut shut = pr(11, "merged", HEAD, None);
+    shut.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    play(&ctx, &shut).await;
     let count = p.hub.stored().len();
-    for event in [&r, &bound, &end, &close] {
+    for event in [&r, &bound, &end, &close, &shut] {
         play(&ctx, event).await;
     }
     assert!(inputs(&ctx).await.is_empty());

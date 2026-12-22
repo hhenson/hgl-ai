@@ -149,7 +149,7 @@ mod tests {
     use serde_json::json;
 
     fn example(path: &str) -> Value {
-        let path = format!("{}/../../contracts/{path}", env!("CARGO_MANIFEST_DIR"));
+        let path = format!("../../contracts/{path}");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
     fn answer(v: &Value) -> Result<Option<Answer>> {

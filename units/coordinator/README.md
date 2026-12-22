@@ -51,8 +51,13 @@ again. Tests exercise the reservation methods directly until ask routing
 is wired.
 
 Run `sh ci/v3-gate.sh --hub coordinator` on Linux. Tests use the kit in
-memory with kit seat parts for worker messages. Live delivery tests follow
-in the last slice.
+memory with kit seat parts for worker messages. The integration tier runs
+the built program on a live hub, with contract examples for its peers.
+
+`pack.sh` puts the service, every test program, `unit.toml` and the
+contracts in one tar in the checkout's layout. `tests.toml` runs from that
+tar alone. Tests find their files from the working directory and the
+service one level above the test program, never from a build-time path.
 
 ## Live figures
 
@@ -320,7 +325,7 @@ neither mends it.
 | operator drop | one `land-dropped` decision, then nothing more at this head |
 
 Read typed fields only. The refusal line is shown, never judged.
-Closure marks the step landed or closed for slice 6.
+The end of the task marks the step landed or closed.
 
 A policy whose stages need current `main` cannot use an unknown one. It
 waits or escalates until a lander event names `main`. A finding from a
@@ -330,3 +335,60 @@ the policy asks for another review after it.
 Not moved from v2: the tests of the forge poll, Git merge proof, train and
 Land note text. The lander owns the proof and the queue (#2410), and the
 request replaces the note.
+
+## The end of a task
+
+Slice 6 adapts `author_seats`, `current_seats` and `landed_body` of
+`crates/gh/src/state.rs`, `send_landed` of `land.rs` and the task half of
+`coord/superseded.rs` from `564092aba6cbcb1e934fbae7079941e4eb86914e`.
+Recipients by seat parts and their durable delivery are new. V2's tests of
+state keys, `landed.log`, pins and GitHub closing words stay behind: other
+units own those effects.
+
+A task ends once, by the first of these:
+
+- `evt.lander.landed.v1` for its issue. A record that names the PR alone,
+  as for a merge by the owner's hand, ends the task that the PR was proved
+  to belong to. One that names another task, another PR or another head than
+  the forge's merge is refused. One for a head that the forge has not yet
+  stated waits for it, and so does one that names no PR and has the head of
+  a PR that gave way to another.
+- Its issue is closed and no landing can follow: each of its PRs, if it has
+  any, closed without a merge and is not open again. While one is open or
+  merged the task waits, and its `park` decision says for what. Only the
+  lander's record ends the task of a merged PR.
+
+The later EVT place says whether the issue, or a PR, is open or closed,
+whatever comes first.
+
+A closed PR alone ends nothing. The task's next PR takes its place. While two
+are open the second one's events are refused, so that it is seen, but kept
+for when the first closes. A Ready that names no PR counts only for the PR
+followed at its place: after the close at which the earlier one gave way,
+whatever becomes of that one later. A cut can leave a proved PR out of the
+task's row, so the proofs are read again before a closure ends the task.
+
+`pull-request-closed` confirms that a PR did not land: `units/forge` states a
+merge onto main only as `pull-request-merged`. A closed PR can still be opened
+again and land after the end. The lander's record, at the head that merged,
+then corrects it: a second `task-end` decision supersedes the first. A seat
+that has its `note.closed.v1` gets no second note, since the first has started
+its closing turn. The others get `note.landed.v1`.
+
+The end is one pool revision. It frees the place in N and every limit,
+drops pending work and saves the recipients: each worker and topic of the
+task that the bridge documents show bound and not cleared. Delivery to a
+held seat cannot delay it. One `task-end` decision follows, even with nobody
+to tell, then one `note.landed.v1` or `note.closed.v1` for each seat. The row
+records each once sent. A restart checks its ID first, so none is repeated.
+A seat document whose key, `repo` or `issue` is not its seat's is passed over,
+also as proof of a bind.
+
+What went out before the end is recorded, and no more work is sent: a
+send-back whose note is out gets its decision. A bind with no known outcome
+is voided. If the bridge wrote it all the same, its decision follows and that
+worker gets the note too, as does any seat bound after the end.
+An issue opened again starts a new lifetime once the old notes are out. A
+worker that the bridge has yet to clear takes no place in it.
+Events of the earlier one, and its PRs, then change nothing. Reopening a
+closed PR is not followed: the task needs a new PR.

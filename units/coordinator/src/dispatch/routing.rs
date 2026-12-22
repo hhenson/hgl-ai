@@ -63,6 +63,21 @@ impl Routing {
         }
     }
 
+    /// Binds whose outcome is not on record, each with the decision that
+    /// records it: a review's, and that of an implementor who takes over a
+    /// pin update.
+    pub(super) fn asked<'a>(&'a self, t: &'a Task) -> impl Iterator<Item = (Bind<'a>, Draft)> {
+        let orders = [&self.review, &self.sendback].into_iter().flatten();
+        orders
+            .filter(|o| !o.sent)
+            .filter_map(|o| Some((o.step()?, o.decision(t))))
+    }
+
+    /// A send-back whose note may be out with no decision that names it.
+    pub(super) fn told(&self) -> Option<&Order> {
+        self.sendback.as_ref().filter(|o| !o.sent && o.told_first())
+    }
+
     pub(super) fn complete_turn(&mut self, m: &Message) {
         if self.waiting.as_ref().is_some_and(|w| w.completed(m)) {
             self.waiting = None;
@@ -104,7 +119,7 @@ struct Missing {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Order {
+pub(super) struct Order {
     id: String,
     trigger: u64,
     #[serde(default)]
