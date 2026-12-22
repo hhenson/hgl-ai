@@ -84,6 +84,7 @@ pub async fn run(f: &dyn Fixture) {
     Box::pin(requests_by_host(f)).await;
     a_request_with_no_answer_is_asked_again(f).await;
     fetches_a_message_by_id(f).await;
+    reads_a_message_at_its_place(f).await;
     keeps_documents_at_revisions(f).await;
     watches_a_document(f).await;
     deletes_only_the_current_revision(f).await;
@@ -900,6 +901,25 @@ pub async fn fetches_a_message_by_id(f: &dyn Fixture) {
     assert_eq!(got.place, p.place);
     assert_eq!(got.body["n"], 7);
     assert_eq!(hub.fetch("none").await.unwrap(), None);
+}
+
+pub async fn reads_a_message_at_its_place(f: &dyn Fixture) {
+    let hub = f.connect("fetch").await;
+    let one = hub
+        .publish(event("evt.fetch.x", 8).id("at-1"))
+        .await
+        .unwrap();
+    let two = hub
+        .publish(event("evt.fetch.x", 9).id("at-2"))
+        .await
+        .unwrap();
+    for (p, n) in [(&one.place, 8), (&two.place, 9)] {
+        let got = hub.read_at(p).await.unwrap().unwrap();
+        assert_eq!((&got.place, got.body["n"].as_u64()), (p, Some(n)));
+    }
+    let mut missing = two.place.clone();
+    missing.seq += 1000;
+    assert_eq!(hub.read_at(&missing).await.unwrap(), None);
 }
 
 pub async fn keeps_documents_at_revisions(f: &dyn Fixture) {

@@ -1203,6 +1203,22 @@ impl Hub for MemoryClient {
         Ok(message)
     }
 
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        let found = {
+            let state = self.hub.lock();
+            state
+                .messages
+                .iter()
+                .find(|m| &m.place == place)
+                .map(|m| (m.subject.clone(), m.decode().ok()))
+        };
+        let Some((subject, message)) = found else {
+            return Ok(None);
+        };
+        self.check_read(&subject)?;
+        Ok(message)
+    }
+
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         check_doc(name)?;
         self.check_read(name)?;
