@@ -168,8 +168,12 @@ A unit that names `envelope.v1` in its `consumes`, and has no static filter of n
 takes notes of any kind by inboxes that it opens as it runs, and reads their envelopes
 alone. The player waits for the first inbox, so `prepare` gives what opens it, and gives
 each inbox that is open, one opened meanwhile too, a note of a kind that no contract names,
-and the first the `ok` examples of the notes in `consumes`. That inbox is to take each and
-not terminate it; it may hold it. A wildcard is given the note of a seat that it reads. The
+and the first that has taken its own the `ok` examples of the notes in `consumes`. Each open
+inbox has its note at once, so the unit may read them in any order. An inbox is to take each
+and not terminate it; it may hold it. A wildcard is given the note of a seat that it reads.
+The player ends once the unit, all notes taken, has answered its health. A task of the
+unit's own that opens inboxes is not waited for by that: where a note has it open one, the
+unit's `checks` wait until it is open, or it may not be played. The
 `bad` examples are in `not_run`: it reads no body. A `consumes` with neither `envelope.v1`
 nor a note grants no inbox. An event that a unit also provides, and has no filter for, is
 its own, which it fetches by its id: no example is given.

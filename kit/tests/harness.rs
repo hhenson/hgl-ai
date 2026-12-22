@@ -1908,10 +1908,25 @@ fn a_unit_with_no_file_has_nothing_played() {
 
 /// Takes notes for each seat that the shelf names, by an inbox that it opens as the shelf
 /// changes, and reads their envelopes alone.
-struct Rooms(tokio::task::JoinHandle<()>);
+struct Rooms(tokio::task::JoinHandle<()>, Opening);
+
+/// Where a task of the unit's own opens an inbox for a note that it has taken: `true` from
+/// the note until the inbox is open. The task opens it only once a health check waits.
+#[derive(Clone, Default)]
+struct Opening(std::sync::Arc<(tokio::sync::watch::Sender<bool>, tokio::sync::Notify)>);
 
 #[async_trait]
-impl Unit for Rooms {}
+impl Unit for Rooms {
+    async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        let (opening, asked) = &*self.1.0;
+        let mut open = opening.subscribe();
+        if *open.borrow_and_update() {
+            asked.notify_one();
+            open.wait_for(|opening| !opening).await.unwrap();
+        }
+        Vec::new()
+    }
+}
 
 impl Drop for Rooms {
     fn drop(&mut self) {
@@ -1954,18 +1969,19 @@ async fn rooms(
             }
         }
     });
-    with_task(hub, task).await
+    with_task(hub, task, Opening::default()).await
 }
 
 /// A service whose task of its own reads the notes.
 async fn with_task(
     hub: std::sync::Arc<dyn hgl_ai_kit::Hub>,
     task: tokio::task::JoinHandle<()>,
+    opening: Opening,
 ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Running> {
     Service::new("rooms", "v1", hub)
         .boot(chrono::DateTime::UNIX_EPOCH, None)
         .started(chrono::DateTime::UNIX_EPOCH)
-        .start(Rooms(task))
+        .start(Rooms(task, opening))
         .await
 }
 
@@ -2081,53 +2097,95 @@ async fn notes_of<T>(
 where
     T: Future<Output = ()> + Send + 'static,
 {
+    notes_with(Opening::default(), task).await
+}
+
+async fn notes_with<T>(
+    opening: Opening,
+    task: impl FnOnce(std::sync::Arc<dyn hgl_ai_kit::Hub>) -> T,
+) -> contract::Report
+where
+    T: Future<Output = ()> + Send + 'static,
+{
     let toml = unit_toml("name = \"rooms\"\nconsumes = [\"envelope.v1\"]\n");
     contract::service(&contracts(), &toml, |hub| {
         let task = tokio::spawn(task(hub.clone()));
-        with_task(hub, task)
+        with_task(hub, task, opening)
     })
     .await
+}
+
+/// Take the next note of an inbox.
+async fn take(notes: &mut hgl_ai_kit::hub::Deliveries) {
+    use futures::StreamExt as _;
+    notes.next().await.unwrap().unwrap().ack().await.unwrap();
+}
+
+#[track_caller]
+fn assert_given(report: &contract::Report, to: &[&str]) {
+    report.assert_clean();
+    let notes = report.played.iter().filter_map(|p| p.split_once(" to "));
+    let mut notes: Vec<_> = notes.map(|(_, seat)| seat).collect();
+    notes.sort();
+    assert_eq!(notes, to, "{report:?}");
 }
 
 fn control(name: &str) -> hgl_ai_kit::Seat {
     hgl_ai_kit::Seat::Control { name: name.into() }
 }
 
-/// An inbox that a note has the unit open is given one too.
+/// An inbox that the last note has the unit open is given one too, where the unit's health
+/// waits for it to be open.
 #[tokio::test]
 async fn an_inbox_opened_by_the_last_note_is_played() {
-    use futures::StreamExt as _;
-    let report = notes_of(|hub| async move {
+    let opening = Opening::default();
+    let state = opening.clone();
+    let report = notes_with(opening, |hub| async move {
         let mut desk = hub.note_inbox("desk", &control("desk")).await.unwrap();
-        desk.deliveries
-            .next()
-            .await
-            .unwrap()
-            .unwrap()
-            .ack()
-            .await
-            .unwrap();
-        // After the hub has said that desk took it, and by another task.
-        let opened = tokio::spawn(async move {
-            tokio::task::yield_now().await;
-            hub.note_inbox("loft", &control("loft")).await.unwrap()
-        });
-        let mut loft = opened.await.unwrap();
-        loft.deliveries
-            .next()
-            .await
-            .unwrap()
-            .unwrap()
-            .ack()
-            .await
-            .unwrap();
+        take(&mut desk.deliveries).await;
+        let (opening, asked) = &*state.0;
+        opening.send_replace(true);
+        asked.notified().await;
+        let mut loft = hub.note_inbox("loft", &control("loft")).await.unwrap();
+        opening.send_replace(false);
+        take(&mut loft.deliveries).await;
         std::future::pending().await
     })
     .await;
-    report.assert_clean();
-    for from in ["envelope.v1 to control.desk", "envelope.v1 to control.loft"] {
-        assert!(report.played.iter().any(|p| p == from), "{report:?}");
-    }
+    assert_given(&report, &["control.desk", "control.loft"]);
+}
+
+/// Each open inbox has its note at once: the unit may read them in any order.
+#[tokio::test]
+async fn inboxes_are_read_in_an_order_of_the_units_own() {
+    let report = notes_of(|hub| async move {
+        let mut desk = hub.note_inbox("desk", &control("desk")).await.unwrap();
+        let mut loft = hub.note_inbox("loft", &control("loft")).await.unwrap();
+        take(&mut loft.deliveries).await;
+        // One that opens while desk's note waits.
+        let mut attic = hub.note_inbox("attic", &control("attic")).await.unwrap();
+        take(&mut attic.deliveries).await;
+        take(&mut desk.deliveries).await;
+        std::future::pending().await
+    })
+    .await;
+    assert_given(&report, &["control.attic", "control.desk", "control.loft"]);
+}
+
+/// An inbox that is closed is not open for a stream of events by its durable name.
+#[tokio::test]
+async fn a_stream_of_events_is_no_open_inbox() {
+    let report = notes_of(|hub| async move {
+        let desk = hub.note_inbox("desk", &control("desk")).await.unwrap();
+        let events = hub.consume("desk", &["evt.rooms.>".into()]).await;
+        drop(desk);
+        let mut loft = hub.note_inbox("loft", &control("loft")).await.unwrap();
+        take(&mut loft.deliveries).await;
+        std::future::pending::<()>().await;
+        drop(events);
+    })
+    .await;
+    assert_given(&report, &["control.loft"]);
 }
 
 /// An inbox that is not read has taken nothing, though another reader has its note; and
@@ -2205,7 +2263,7 @@ async fn a_note_that_a_unit_provides_and_does_not_read_is_found() {
     let toml = unit_toml(
         "name = \"rooms\"\nprovides = [\"note.assign.v1\"]\nconsumes = [\"note.assign.v1\"]\n",
     );
-    let start = |hub| with_task(hub, tokio::spawn(async {}));
+    let start = |hub| with_task(hub, tokio::spawn(async {}), Opening::default());
     let report = contract::service(&roots, &toml, start).await;
     let found = "rooms consumes note.assign.v1 but reads no subject of it";
     assert!(report.findings.iter().any(|f| f == found), "{report:?}");

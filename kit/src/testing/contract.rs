@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::Clock as _;
 use crate::clock::utc_stamp;
 use crate::command::{self, Arg, Command};
-use crate::hub::memory::{Ev, MemoryHub};
+use crate::hub::memory::{Ev, MemoryHub, NoteReader};
 use crate::hub::{Hub, Place, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::hub_process::OwnedDir;
@@ -256,15 +256,28 @@ where
     r
 }
 
+/// A note that the player has put on the hub for an inbox.
+struct Sent {
+    inbox: NoteReader,
+    from: String,
+    place: Place,
+    /// The example that it is; `None`, it is the inbox's own.
+    example: Option<Value>,
+}
+
 /// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
-/// inboxes that it has open: to each, also one that it opens meanwhile, one of a kind that
-/// no contract names; and to the first, each `ok` example of the notes that it consumes. It
-/// has each one given to it by that inbox, and holds it or settles it as it does. One
-/// closed before it took its note is waited for no more, and an example goes to the next.
-/// The unit does not read their bodies, so a `bad` example is not given: it is in
-/// [`Report::not_run`]. The first inbox is waited for: the unit has what opens it, such as
-/// a seat, by the player's fixtures. The last are those open once the unit, all given,
-/// has answered its health.
+/// inboxes that it has open: to each, as soon as it is open and whichever the unit reads
+/// first, one of a kind that no contract names; and to the first that has taken its own,
+/// each `ok` example of the notes that the unit consumes, one after another. An inbox has
+/// each one given to it, and holds it or settles it as it does. One closed before it took
+/// its note is waited for no more, and an example goes to the next. The unit does not read
+/// their bodies, so a `bad` example is not given: it is in [`Report::not_run`]. The first
+/// inbox is waited for: the unit has what opens it, such as a seat, by the player's
+/// fixtures.
+///
+/// The last are those open once the unit, all given, has answered its health. Where a task
+/// of the unit's own opens inboxes, the answer does not wait for it by itself: its
+/// `checks` wait until what a taken note opens is open.
 async fn give_to_inboxes(
     player: &mut Player,
     running: &mut Running,
@@ -300,80 +313,96 @@ async fn give_to_inboxes(
             Err(e) => r.findings.push(e),
         }
     }
-    let mut met = BTreeSet::new();
+    // Each inbox that has been given its own note, and each that has taken it.
+    let (mut met, mut ready) = (BTreeSet::new(), BTreeSet::new());
+    let mut out: Vec<Sent> = Vec::new();
     // The unit has answered its health since the last note.
     let mut answered = false;
     loop {
-        let mut open = Vec::new();
-        for inbox in hub.note_readers(name) {
+        // Closed before it took its own: if it opens again, it is a new one.
+        let open = hub.note_readers(name);
+        for sent in std::mem::take(&mut out) {
+            if hub.given(&sent.inbox, &sent.place) > 0 {
+                if sent.example.is_none() {
+                    ready.insert(sent.inbox);
+                }
+                r.played.push(sent.from.clone());
+                given.push((sent.from, sent.place));
+            } else if open.contains(&sent.inbox) {
+                out.push(sent);
+            } else if let Some(note) = sent.example {
+                examples.push_front((sent.from, note));
+            } else {
+                met.remove(&sent.inbox);
+            }
+        }
+        let mut next = Vec::new();
+        for inbox in open.iter().filter(|i| !met.contains(*i)) {
             match seat_read(&inbox.filters, &own) {
-                Some(seat) => open.push((inbox, seat)),
-                None if met.insert(inbox.clone()) => r.findings.push(format!(
+                Some(seat) => {
+                    let note = json!({
+                        "env": { "id": "", "kind": "note.x-kit-unread", "v": 1,
+                                 "sender": OPERATOR, "time": utc_stamp(player.clock.now()) },
+                        "body": {},
+                    });
+                    next.push((
+                        inbox,
+                        seat.clone(),
+                        format!("{ENVELOPE} to {seat}"),
+                        note,
+                        false,
+                    ));
+                }
+                None => r.findings.push(format!(
                     "{name} reads notes by {:?}, which no seat's notes match",
                     inbox.filters
                 )),
-                None => {}
             }
         }
-        let new = open.iter().find(|(inbox, _)| !met.contains(inbox));
-        let is_new = new.is_some();
-        let (inbox, seat, from, note) = match (new, open.first(), examples.front()) {
-            (Some((inbox, seat)), ..) => {
-                let note = json!({
-                    "env": { "id": "", "kind": "note.x-kit-unread", "v": 1, "sender": OPERATOR,
-                             "time": utc_stamp(player.clock.now()) },
-                    "body": {},
-                });
-                (inbox, seat, format!("{ENVELOPE} to {seat}"), note)
-            }
-            (None, Some((inbox, seat)), Some((from, note))) => {
-                (inbox, seat, from.clone(), note.clone())
-            }
-            _ if answered => break,
-            // What the last note has it open, it has opened by the time that it answers.
-            _ => {
-                let asked = player.ask(name, "health", json!({}));
-                let id = asked.expect("health is asked of any unit");
-                if wait(running, answering, |s| s.answered.contains(&id))
-                    .await
-                    .is_none()
-                {
-                    return given;
-                }
-                answered = true;
-                continue;
-            }
-        };
-        answered = false;
-        player.seat = seat.clone();
-        let place = match player.give(&note, true) {
-            Ok((_, place)) => place,
-            Err(e) => {
-                r.findings.push(format!("{from}: {e}"));
-                match is_new {
-                    true => _ = met.insert(inbox.clone()),
-                    false => _ = examples.pop_front(),
-                }
-                continue;
-            }
-        };
-        let took = |h: &MemoryHub| h.given(inbox, &place) > 0;
-        let done = |h: &MemoryHub| took(h) || !h.note_readers(name).contains(inbox);
-        if !on_the_hub(running, answering, &hub, done).await {
-            ended(r);
-            return given;
+        met.extend(open.iter().cloned());
+        if !out.iter().any(|sent| sent.example.is_some())
+            && let Some(inbox) = open.iter().find(|i| ready.contains(*i))
+            && let Some(seat) = seat_read(&inbox.filters, &own)
+            && let Some((from, note)) = examples.pop_front()
+        {
+            next.push((inbox, seat, from, note, true));
         }
-        // Closed before it took it: if it opens again, it is a new one.
-        if !took(&hub) {
-            met.remove(inbox);
-            continue;
+        for (inbox, seat, from, note, example) in next {
+            answered = false;
+            player.seat = seat;
+            match player.give(&note, true) {
+                Ok((_, place)) => out.push(Sent {
+                    inbox: inbox.clone(),
+                    from,
+                    place,
+                    example: example.then_some(note),
+                }),
+                Err(e) => r.findings.push(format!("{from}: {e}")),
+            }
         }
-        match is_new {
-            true => _ = met.insert(inbox.clone()),
-            false => _ = examples.pop_front(),
+        if !out.is_empty() {
+            let moved = |h: &MemoryHub| {
+                let open = h.note_readers(name);
+                open.iter().any(|i| !met.contains(i))
+                    || out
+                        .iter()
+                        .any(|s| h.given(&s.inbox, &s.place) > 0 || !open.contains(&s.inbox))
+            };
+            if !on_the_hub(running, answering, &hub, moved).await {
+                ended(r);
+                return given;
+            }
+        } else if answered {
+            break;
+        } else {
+            let asked = player.ask(name, "health", json!({}));
+            let id = asked.expect("health is asked of any unit");
+            let answer = wait(running, answering, |s| s.answered.contains(&id));
+            if answer.await.is_none() {
+                return given;
+            }
+            answered = true;
         }
-        r.played.push(from.clone());
-        given.push((from, place));
     }
     for (from, _) in examples {
         r.findings

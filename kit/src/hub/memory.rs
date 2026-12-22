@@ -107,14 +107,16 @@ pub struct Write {
 pub struct NoteReader {
     /// The identity and its durable name.
     consumer: String,
+    /// Those of notes of its open streams.
     pub filters: Vec<String>,
 }
 
 #[derive(Default)]
 struct Consumer {
     note_filters: Vec<String>,
-    /// The streams of it that its readers hold.
-    open: usize,
+    /// The note filters of each stream of it that a reader holds, where it has any. The
+    /// durable's own, `note_filters`, outlive its streams.
+    open_notes: Vec<Vec<String>>,
     // All outstanding NOTE orders, including returns and deliveries from
     // previous filters. Events on the same durable have a separate floor.
     pending_notes: BTreeSet<u64>,
@@ -552,7 +554,7 @@ impl MemoryHub {
             .collect()
     }
 
-    /// Each durable by which `unit` reads notes and whose stream it holds now, in the
+    /// Each durable of which `unit` holds a stream of notes now, in the
     /// order of their names: the inboxes that it has open.
     pub fn note_readers(&self, unit: &str) -> Vec<NoteReader> {
         let state = self.lock();
@@ -561,11 +563,17 @@ impl MemoryHub {
             .iter()
             .filter(|(name, c)| {
                 let (who, _) = name.split_once('\0').unwrap_or((name, ""));
-                c.open > 0 && !c.note_filters.is_empty() && state.unit(who).as_deref() == Some(unit)
+                !c.open_notes.is_empty() && state.unit(who).as_deref() == Some(unit)
             })
-            .map(|(name, c)| NoteReader {
-                consumer: name.clone(),
-                filters: c.note_filters.clone(),
+            .map(|(name, c)| {
+                let mut filters = Vec::new();
+                for f in c.open_notes.iter().flatten() {
+                    if !filters.contains(f) {
+                        filters.push(f.clone());
+                    }
+                }
+                let consumer = name.clone();
+                NoteReader { consumer, filters }
             })
             .collect();
         found.sort();
@@ -629,7 +637,7 @@ impl MemoryHub {
         inbox: Option<String>,
     ) -> Deliveries {
         let rx = self.changed.subscribe();
-        let open = Open::new(self, &consumer);
+        let open = Open::new(self, &consumer, &filters);
         futures::stream::try_unfold((self.clone(), rx, open), move |(hub, mut rx, open)| {
             let (consumer, filters, inbox) = (consumer.clone(), filters.clone(), inbox.clone());
             async move {
@@ -720,23 +728,31 @@ impl MemoryHub {
 struct Open {
     hub: MemoryHub,
     consumer: String,
+    /// Of its filters, those of notes.
+    notes: Vec<String>,
 }
 
 impl Open {
-    fn new(hub: &MemoryHub, consumer: &str) -> Self {
+    fn new(hub: &MemoryHub, consumer: &str, filters: &[String]) -> Self {
+        let notes = filters.iter().filter(|f| stream_of(f) == Some(NOTES));
         let open = Self {
             hub: hub.clone(),
             consumer: consumer.to_owned(),
+            notes: notes.cloned().collect(),
         };
-        open.count(|n| n + 1);
+        open.change(|open, notes| open.push(notes.to_vec()));
         open
     }
 
-    fn count(&self, f: impl FnOnce(usize) -> usize) {
+    /// A stream that reads no note is none of its consumer's note readers.
+    fn change(&self, f: impl FnOnce(&mut Vec<Vec<String>>, &[String])) {
+        if self.notes.is_empty() {
+            return;
+        }
         {
             let mut state = self.hub.lock();
             let c = state.consumers.entry(self.consumer.clone()).or_default();
-            c.open = f(c.open);
+            f(&mut c.open_notes, &self.notes);
         }
         self.hub.bump();
     }
@@ -744,7 +760,11 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        self.count(|n| n - 1);
+        self.change(|open, notes| {
+            if let Some(i) = open.iter().position(|o| o == notes) {
+                open.remove(i);
+            }
+        });
     }
 }
 
