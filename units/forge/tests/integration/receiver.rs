@@ -30,6 +30,8 @@ use std::{
 
 #[path = "receiver/hub.rs"]
 mod hub;
+#[path = "receiver/risk.rs"]
+mod risk;
 
 const MAIN: &str = "refs/heads/main";
 const TASK: &str = "refs/heads/task";

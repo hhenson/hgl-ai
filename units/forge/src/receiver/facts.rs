@@ -57,13 +57,17 @@ impl Database {
     }
 
     fn row<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Option<T>> {
+        let mut rows = self.rows(sql)?;
+        ensure!(rows.len() <= 1, "more than one row");
+        Ok(rows.pop())
+    }
+
+    fn rows<T: DeserializeOwned>(&mut self, sql: &str) -> Result<Vec<T>> {
         let text = self.text(sql)?;
         if text.is_empty() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let mut rows: Vec<T> = serde_json::from_str(&text)?;
-        ensure!(rows.len() == 1, "more than one row");
-        Ok(rows.pop())
+        Ok(serde_json::from_str(&text)?)
     }
 
     /// End the transaction. True if it was open, and so locked, until now.
@@ -260,7 +264,9 @@ impl Binding {
     /// Everything the forge holds that the evidence can rest on, as `facts` of
     /// `receiver-answer.v1` lists it. Each input of the blocking count is here:
     /// an edit can turn a P2 into a P1, the lowest comment at a place opens its
-    /// thread, and the opener's name and commit say if and where it blocks.
+    /// thread, and the opener's name and commit say if and where it blocks. The
+    /// risk evidence also rests on what any text of the pull request closes, in
+    /// each repository of the forge, and on who added and removed each label.
     fn digest(&self, db: &mut Database, repo: u64, issues: &[u64]) -> Result<String> {
         let mut ids = vec![self.issue];
         for n in issues {
@@ -272,17 +278,48 @@ impl Binding {
                     .n,
             );
         }
+        let pull = self.issue;
+        // The forge records a closing reference on the issue that it closes,
+        // whichever text has it: 1 closes, 2 reopens.
+        let closes = format!("FROM comment WHERE ref_issue_id = {pull} AND ref_action IN (1, 2)");
+        let closing: Vec<Number> = db.rows(&format!(
+            "SELECT DISTINCT issue_id AS n {closes} ORDER BY n;"
+        ))?;
+        for issue in closing {
+            if !ids.contains(&issue.n) {
+                ids.push(issue.n);
+            }
+        }
         let mut hash = Sha256::new();
-        hash.update(db.text(&format!(
-            "SELECT hex(name) AS title, hex(content) AS text FROM issue WHERE id = {};",
-            self.issue
-        ))?);
+        for query in [
+            format!(
+                "SELECT hex(name) AS title, hex(content) AS text FROM issue WHERE id = {pull};"
+            ),
+            // An ordinary comment can name an issue that is on record already.
+            format!(
+                "SELECT id, hex(content) AS text FROM comment \
+                 WHERE issue_id = {pull} AND type = 0 ORDER BY id;"
+            ),
+            format!("SELECT id, issue_id, ref_action {closes} ORDER BY id;"),
+        ] {
+            hash.update(db.text(&query)?);
+            hash.update(END);
+        }
         for id in ids {
             for query in [
-                format!("SELECT id, is_closed, is_pull FROM issue WHERE id = {id};"),
+                format!(
+                    "SELECT id, repo_id, \"index\", is_closed, is_pull FROM issue WHERE id = {id};"
+                ),
                 format!(
                     "SELECT l.id, l.name FROM issue_label i JOIN label l ON l.id = i.label_id \
                      WHERE i.issue_id = {id} ORDER BY l.id;"
+                ),
+                // The history of the labels, which outlives them.
+                format!(
+                    "SELECT id, {}, label_id, hex(content) AS added, created_unix, \
+                     (SELECT hex(l.name) FROM label l WHERE l.id = label_id) AS label \
+                     FROM comment WHERE issue_id = {id} AND type = 7 ORDER BY id;",
+                    author("poster_id")
                 ),
                 format!(
                     "SELECT id, type, {}, reviewer_team_id, official, commit_id, stale, \

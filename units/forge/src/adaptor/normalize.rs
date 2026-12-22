@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use serde_json::Value;
 
 use super::super::ForgejoForge;
-use super::{review, sync};
+use super::{review, risk::Subject, sync};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
@@ -96,13 +96,44 @@ impl Delivery {
         })
     }
 
-    pub(super) fn number(self, payload: &Value) -> Result<u64, StatusCode> {
-        let item = match self {
+    // The issue or the pull request that it is about, as it was signed.
+    fn item(self, payload: &Value) -> &Value {
+        match self {
             Self::Issue | Self::IssueLabel | Self::Comment { .. } => &payload["issue"],
             Self::Threads if !payload["pull_request"].is_object() => &payload["issue"],
             _ => &payload["pull_request"],
+        }
+    }
+
+    pub(super) fn number(self, payload: &Value) -> Result<u64, StatusCode> {
+        number(self.item(payload), payload)
+    }
+
+    /// The labels that it showed when it came, which the forge may not show any
+    /// more. Those with no usable name are none that a document can state.
+    pub(super) fn shown(self, payload: &Value) -> Vec<Value> {
+        let labels = self.item(payload)["labels"].as_array();
+        let names = labels.into_iter().flatten().map(|row| &row["name"]);
+        let usable = |name: &&Value| {
+            let name = name.as_str().map(|s| s.chars().count());
+            name.is_some_and(|count| (1..=255).contains(&count))
         };
-        number(item, payload)
+        names.filter(usable).cloned().collect()
+    }
+
+    /// Which risk documents it concerns. A closed pull request gets none.
+    pub(super) fn concerns(self, number: u64, payload: &Value) -> Subject {
+        match self {
+            Self::Issue | Self::IssueLabel | Self::Comment { pull: false } => {
+                Subject::Issue(number)
+            }
+            Self::PullRequest | Self::PullLabel | Self::Sync
+                if self.item(payload)["state"] != "closed" =>
+            {
+                Subject::Pull(number)
+            }
+            _ => Subject::Text(number),
+        }
     }
 
     fn event_type(self) -> &'static str {

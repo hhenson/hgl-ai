@@ -463,10 +463,20 @@ impl Risk {
                 state
                     .entries
                     .values()
-                    .filter(|e| e.due())
+                    // What is held has no time: the fence wakes the worker.
+                    .filter(|e| e.held == 0 && e.due())
                     .filter_map(|e| e.after)
                     .min(),
             ),
+        }
+    }
+
+    /// Until when the worker would sleep now. None: it has work.
+    #[cfg(test)]
+    pub fn sleeps(&self, now: Time) -> Option<Option<Time>> {
+        match self.next(now) {
+            Next::Run(_) => None,
+            Next::Wait(until) => Some(until),
         }
     }
 
@@ -605,6 +615,16 @@ impl Risk {
             ),
         }
     }
+}
+
+/// Give the document this label, as an event that shows it does.
+#[cfg(test)]
+pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
+    let who = IssueRef::new(
+        who["full_repo"].as_str().unwrap(),
+        who["number"].as_u64().unwrap(),
+    );
+    Sighting::shown(&who, &[json!(label)]).write(doc);
 }
 
 /// Before the first event is published: which issues each document has.

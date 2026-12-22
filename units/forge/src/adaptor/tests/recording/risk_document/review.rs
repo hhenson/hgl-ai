@@ -13,7 +13,7 @@ fn set(rig: &Rig, number: u64, labels: &[&str]) {
 }
 
 // An attempt that no event began.
-async fn asked(rig: &Rig, id: &str) -> Value {
+pub(super) async fn asked(rig: &Rig, id: &str) -> Value {
     rig.idle().await;
     rig.ingress.risk.read_asked("alpha", 40, id);
     let asks = json!([id]);
@@ -312,10 +312,13 @@ async fn a_reference_that_left_the_set_still_leads_its_rows_to_where_it_moved() 
         let doc = asked(&rig, "b").await;
         let more = subject(&doc["read"], "owner/more", 6);
         assert_eq!(more["transitions"]["state"], "unknown", "{leads_on}");
-        // Where the old place answers as itself, what was seen there stays too.
-        let row = |number| (number, "risk-high".to_owned(), Some(254));
-        let rows = [row(6), row(5)];
-        let rows = &rows[..if leads_on { 1 } else { 2 }];
+        // Each place has the order of its own timeline. Where the old one
+        // answers as itself, what was seen there stays too.
+        let row = |number, from| (number, "risk-high".to_owned(), Some(from));
+        let rows = match leads_on {
+            true => vec![row(6, 255)],
+            false => vec![row(6, 1), row(5, 254)],
+        };
         assert_eq!(seen(&doc), rows);
         assert_eq!(doc["seen"]["labels"][0]["full_repo"], "owner/more");
     }
@@ -615,4 +618,187 @@ async fn what_the_new_place_accounts_for_does_not_come_back_from_the_old_one() {
         assert_eq!(state(&doc), "known", "{id}");
         assert_eq!(seen(&doc), [(5, "risk-high".to_owned(), None)]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_last_complete_result_does_not_lead_a_reference_back() {
+    let mut world = World::new();
+    let tools = Item {
+        timeline: vec![closes(253)],
+        ..Item::default()
+    };
+    world.items.insert(("owner/tools".into(), 5), tools);
+    world.item(41).moved = Some(("owner/tools".into(), 5));
+    let rig = Rig::unbound(world).await.restarted().await;
+    let doc = asked(&rig, "z").await;
+    assert_eq!(doc["read"]["complete"], true);
+    rig.idle().await;
+    // A webhook showed the label there after that result, and no history was
+    // read there since.
+    let mut doc = rig.doc().await.unwrap();
+    doc.value["seen"] = json!({"whole":true,"labels":[
+        {"full_repo":"owner/tools","number":5,"label":"risk-high"}]});
+    let hub = rig.bus.connect(ROLE);
+    hub.doc_update(DOC, doc.value, doc.revision).await.unwrap();
+    let more = ("owner/more".to_owned(), 6);
+    rig.world(|w| {
+        w.items.insert(more.clone(), Item::default());
+        w.item(41).moved = Some(more.clone());
+    });
+    let state =
+        |doc: &Value| subject(&doc["read"], "owner/more", 6)["transitions"]["state"].clone();
+    assert_eq!(state(&asked(&rig, "a").await), "unknown");
+    rig.world(|w| {
+        let there = w.items.get_mut(&more).unwrap();
+        there.timeline.extend([
+            event(350, true, "risk-high", "2026-12-18T16:00:00Z", dev()),
+            event(351, false, "risk-high", DATE, owner()),
+        ]);
+    });
+    // The complete result before the move is still in the document here.
+    assert!(!rig.doc().await.unwrap().value["kept"].is_null());
+    for id in ["b", "c", "d"] {
+        let doc = asked(&rig, id).await;
+        assert_eq!(state(&doc), "known", "{id}");
+        assert_eq!(doc["read"]["complete"], true, "{id}");
+    }
+}
+
+const TOOLS: (&str, u64) = ("owner/tools", 5);
+const MORE: (&str, u64) = ("owner/more", 6);
+
+fn place((repo, number): (&str, u64)) -> (String, u64) {
+    (repo.to_owned(), number)
+}
+
+fn history(doc: &Value, (repo, number): (&str, u64)) -> Value {
+    subject(&doc["read"], repo, number)["transitions"]["state"].clone()
+}
+
+/// The label is added there by another and removed by the owner.
+fn added_and_removed(rig: &Rig, to: (&str, u64), id: u64) {
+    rig.world(|w| {
+        let there = w.items.get_mut(&place(to)).unwrap();
+        there.labels.clear();
+        there.timeline.extend([
+            event(id, true, "risk-high", DATE, dev()),
+            event(id + 1, false, "risk-high", DATE, owner()),
+        ]);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_counts_only_on_the_timeline_that_it_came_from() {
+    let row = |number, from| (number, "risk-high".to_owned(), Some(from));
+    let mut world = World::new();
+    let tools = Item {
+        labels: vec!["risk-high".into()],
+        timeline: vec![closes(241)],
+        ..Item::default()
+    };
+    world.items.insert(place(TOOLS), tools);
+    world.items.insert(place(MORE), Item::default());
+    world.item(41).moved = Some(place(TOOLS));
+    let rig = Rig::unbound(world).await.restarted().await;
+    // Made before the label is seen at the first place, with a greater id.
+    added_and_removed(&rig, MORE, 299);
+    let doc = asked(&rig, "a").await;
+    assert_eq!(doc["read"]["complete"], true);
+    // The first place answers as itself still.
+    rig.world(|w| w.item(41).moved = Some(place(MORE)));
+    let doc = asked(&rig, "b").await;
+    assert_eq!(history(&doc, MORE), "unknown");
+    assert_eq!(seen(&doc), [row(6, 301), row(5, 242)]);
+    let rig = rig.restarted().await;
+    let doc = asked(&rig, "c").await;
+    assert_eq!(history(&doc, MORE), "unknown");
+    assert_eq!(seen(&doc), [row(6, 301), row(5, 242)]);
+    added_and_removed(&rig, MORE, 350);
+    let doc = asked(&rig, "d").await;
+    assert_eq!(history(&doc, MORE), "known");
+    assert_eq!(seen(&doc), [row(5, 242)]);
+
+    // And back: the label is seen at the second place after the owner removed
+    // it at the first one, where the ids are greater.
+    added_and_removed(&rig, TOOLS, 399);
+    rig.world(|w| {
+        let there = w.items.get_mut(&place(MORE)).unwrap();
+        there.labels = vec!["risk-high".into()];
+        let added = event(360, true, "risk-high", LATER, dev());
+        there.timeline.push(added);
+    });
+    let doc = asked(&rig, "e").await;
+    assert_eq!(history(&doc, MORE), "known");
+    rig.world(|w| w.item(41).moved = Some(place(TOOLS)));
+    let doc = asked(&rig, "f").await;
+    assert_eq!(history(&doc, TOOLS), "unknown");
+    assert_eq!(seen(&doc), [row(6, 361), row(5, 401)]);
+    let rig = rig.restarted().await;
+    assert_eq!(history(&asked(&rig, "g").await, TOOLS), "unknown");
+    added_and_removed(&rig, TOOLS, 410);
+    let doc = asked(&rig, "h").await;
+    assert_eq!(history(&doc, TOOLS), "known");
+    assert_eq!(seen(&doc), [row(6, 361)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_that_was_left_out_has_no_order_where_a_reference_leads_since() {
+    for read in [true, false] {
+        let rig = Rig::new().await;
+        rig.idle().await;
+        let mut doc = rig.doc().await.unwrap();
+        doc.value["seen"] = json!({"labels":[],"whole":false,"from":242});
+        let hub = rig.bus.connect(ROLE);
+        hub.doc_update(DOC, doc.value, doc.revision).await.unwrap();
+        rig.world(|w| {
+            w.items.insert(place(MORE), Item::default());
+            w.item(41).moved = Some(place(MORE));
+            if !read {
+                w.down.push("owner/more/issues/6/timeline?limit=50");
+            }
+        });
+        added_and_removed(&rig, MORE, 299);
+        let from = read.then_some(301);
+        let doc = asked(&rig, "a").await;
+        assert_eq!(history(&doc, MORE), "unknown", "{read}");
+        assert_eq!(doc["seen"]["from"].as_u64(), from);
+        rig.world(|w| w.down.clear());
+        let rig = rig.restarted().await;
+        let doc = asked(&rig, "b").await;
+        assert_eq!(history(&doc, MORE), "unknown", "{read}");
+        assert_eq!(doc["seen"]["from"].as_u64(), from);
+        added_and_removed(&rig, MORE, 350);
+        let doc = asked(&rig, "c").await;
+        // With no order at all nothing clears it, as the contract has it.
+        let then = if read { "known" } else { "unknown" };
+        assert_eq!(history(&doc, MORE), then);
+        assert_eq!(doc["seen"]["from"].as_u64(), from);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_row_that_comes_along_does_not_make_the_order_there_smaller() {
+    let rig = Rig::new().await;
+    rig.idle().await;
+    let mut doc = rig.doc().await.unwrap();
+    doc.value["seen"] = json!({"whole":true,"labels":[
+        {"full_repo":"owner/more","number":6,"label":"risk-high","from":341},
+        {"full_repo":"owner/tools","number":5,"label":"risk-high","from":100,
+            "names":[{"full_repo":HERE,"number":41}]}]});
+    let hub = rig.bus.connect(ROLE);
+    hub.doc_update(DOC, doc.value, doc.revision).await.unwrap();
+    // The forge does not show the owner's removal 340 there now.
+    rig.world(|w| {
+        let there = Item {
+            timeline: vec![closes(241)],
+            ..Item::default()
+        };
+        w.items.insert(place(MORE), there);
+        w.item(41).moved = Some(place(MORE));
+    });
+    let doc = asked(&rig, "a").await;
+    let row = |number, from| (number, "risk-high".to_owned(), Some(from));
+    assert_eq!(seen(&doc), [row(6, 341), row(5, 100)]);
+    added_and_removed(&rig, MORE, 339);
+    assert_eq!(history(&asked(&rig, "b").await, MORE), "unknown");
 }
