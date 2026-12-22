@@ -116,7 +116,6 @@ EXPECTED
 gate --integration
 diff - "$LOG" <<'EXPECTED'
 kit: cargo test --locked --no-fail-fast --features integration
-checks: cargo test --locked --no-fail-fast --features integration
 first: cargo test --locked --no-fail-fast --features integration
 other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
