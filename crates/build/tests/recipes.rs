@@ -30,20 +30,20 @@ fn compiler_job_budgets_follow_the_platform() {
         ("fmt", 128, 256, 2),
         ("clippy", 512, 6144, 8),
         ("check-analyser-layers", 512, 3072, 4),
-        ("test", 512, 6144, 8),
+        ("test", 448, 5376, 8),
         ("test-full", 512, 6144, 8),
     ];
     let linux = [
-        ("runtime-plain", 1024, 10240, 36),
+        ("runtime-plain", 1024, 10240, 14),
         ("runtime-plain-test", 128, 1024, 2),
-        ("runtime-sanitize", 1536, 12288, 40),
+        ("runtime-sanitize", 1536, 12288, 14),
         ("runtime-sanitize-test", 256, 1024, 2),
-        ("sdk-plain", 1024, 20480, 36),
-        ("sdk-full", 1024, 20480, 36),
-        ("sdk-sanitize", 1536, 30720, 44),
+        ("sdk-plain", 768, 15360, 18),
+        ("sdk-full", 768, 15360, 20),
+        ("sdk-sanitize", 1024, 20480, 29),
         ("sdk-sanitize-full", 1536, 30720, 44),
         ("build-tool-test", 512, 3072, 4),
-        ("core-cases", 1280, 12288, 16),
+        ("core-cases", 1024, 9216, 11),
         ("core-doc-examples", 1280, 6144, 8),
     ];
     let mac = [
