@@ -49,9 +49,6 @@ fn why(e: &anyhow::Error) -> String {
 }
 
 async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
-    // The plan is final. A host that can check no document plans nothing
-    // now, and the tick comes again.
-    lane.can_check_builds()?;
     let mut newest = std::collections::BTreeMap::new();
     for name in h.doc_keys(lane::BUILDS).await? {
         let Some(doc) = h.doc_get(&name).await? else {
@@ -67,9 +64,11 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
         {
             continue;
         }
-        // One bad document must not cost the other units their night.
-        if let Err(e) = lane.check_build(&name, &build) {
-            tracing::warn!(%name, %e, "build left out of the night");
+        // One bad document must not cost the other units their night. The
+        // plan is final, so a host that can check none plans nothing now,
+        // and the tick comes again.
+        if let Some(why) = lane.judge_build(&name, &build)? {
+            tracing::warn!(%name, %why, "build left out of the night");
             continue;
         }
         // No seat asks for an artifact, and a run for one could not be planned.

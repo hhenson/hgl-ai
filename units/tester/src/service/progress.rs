@@ -19,8 +19,7 @@ impl Worker {
     ) -> Result<Summary> {
         let (send, queued) = tokio::sync::mpsc::unbounded_channel();
         let (over, stop) = tokio::sync::watch::channel(false);
-        let wait = chrono::Duration::seconds(self.lane.cfg.progress_wait_seconds.into());
-        let telling = tokio::spawn(tell(h, r.clone(), queued, stop, wait));
+        let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
         let result = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
@@ -93,13 +92,14 @@ impl Worker {
 
 /// Send a run's progress in order, each under its own id. The hub's absence
 /// says nothing about the tests, so it delays these events and nothing else.
-/// After the program's end what is left has `wait` in all, then it is dropped.
+/// After the program's end what is left has the wait then in force in all,
+/// and is dropped.
 async fn tell(
     h: Bus,
     r: Value,
     mut queued: tokio::sync::mpsc::UnboundedReceiver<Change>,
     over: tokio::sync::watch::Receiver<bool>,
-    wait: chrono::Duration,
+    lane: Arc<Lane>,
 ) {
     let id = r["id"].as_str().unwrap_or_default();
     let ended = || {
@@ -109,6 +109,7 @@ async fn tell(
     let late = async {
         ended().await;
         let clock = h.clock();
+        let wait = chrono::Duration::seconds(lane.figures().progress_wait_seconds.into());
         clock.until(clock.now() + wait).await;
     };
     let send_all = async {
@@ -149,18 +150,29 @@ mod tests {
     use super::*;
     use crate::{cut::Cut, examples::Examples};
     use hgl_ai_kit::testing::player::Player;
+    use std::path::{Path, PathBuf};
 
     const PROGRESS: &str = "evt.tester.progress";
 
-    /// A run whose program has ended before any of its progress was sent.
-    struct Ended {
+    /// A run with three events of progress that were not sent yet.
+    struct Run {
         p: Player,
         hub: Arc<Cut>,
-        _over: tokio::sync::watch::Sender<bool>,
+        over: tokio::sync::watch::Sender<bool>,
+        dir: tempfile::TempDir,
     }
 
-    impl Ended {
-        fn new(wait: i64) -> (Self, impl Future<Output = ()>) {
+    fn host_file(dir: &Path, wait: u32) -> PathBuf {
+        let path = dir.join("host.toml");
+        let text = format!(
+            "[tester]\nhost='test-a'\nroot={dir:?}\ncontracts={dir:?}\nprogress_wait_seconds={wait}\n"
+        );
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    impl Run {
+        fn new(wait: u32, over: bool) -> (Self, impl Future<Output = ()>) {
             let e = Examples::new();
             let p = Player::new(&e.roots()).unwrap();
             let (good, _) = p.contracts.examples("doc.tester.run.v2").unwrap();
@@ -178,17 +190,14 @@ mod tests {
                 };
                 assert!(send.send(change).is_ok());
             }
-            let (over, stop) = tokio::sync::watch::channel(true);
-            let wait = chrono::Duration::seconds(wait);
-            let telling = tell(hub.clone(), run, queued, stop, wait);
-            (
-                Self {
-                    p,
-                    hub,
-                    _over: over,
-                },
-                telling,
-            )
+            let (over, stop) = tokio::sync::watch::channel(over);
+            let dir = tempfile::tempdir().unwrap();
+            let path = host_file(dir.path(), wait);
+            let mut cfg: lane::Settings = hgl_ai_kit::settings::load_from(&path, "tester").unwrap();
+            cfg.host_file = Some(path);
+            let lane = Arc::new(Lane::new(cfg).unwrap());
+            let telling = tell(hub.clone(), run, queued, stop, lane);
+            (Self { p, hub, over, dir }, telling)
         }
         fn sent(&self) -> usize {
             let stored = self.p.hub.stored();
@@ -199,11 +208,11 @@ mod tests {
 
     #[tokio::test]
     async fn progress_left_at_the_end_is_sent_unless_the_hub_refuses_it() {
-        let (run, telling) = Ended::new(0);
+        let (run, telling) = Run::new(0, true);
         telling.await;
         assert_eq!(run.sent(), 3);
         // One attempt each, and none after the first that fails.
-        let (run, telling) = Ended::new(5);
+        let (run, telling) = Run::new(5, true);
         run.p.hub.cut(PROGRESS, 0);
         telling.await;
         assert_eq!(run.sent(), 0);
@@ -211,7 +220,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hub_that_never_answers_holds_an_ended_run_for_the_set_wait() {
-        let (run, telling) = Ended::new(5);
+        let (run, telling) = Run::new(5, true);
         run.hub.stall_publish(PROGRESS);
         tokio::pin!(telling);
         tokio::select! {
@@ -223,6 +232,20 @@ mod tests {
         assert!(futures::poll!(&mut telling).is_pending());
         run.p.clock.advance(chrono::Duration::seconds(1));
         telling.await;
+        assert_eq!(run.sent(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_wait_is_the_one_in_force_when_the_program_ends() {
+        let (run, telling) = Run::new(600, false);
+        run.hub.stall_publish(PROGRESS);
+        tokio::pin!(telling);
+        assert!(futures::poll!(&mut telling).is_pending());
+        host_file(run.dir.path(), 5);
+        run.over.send_replace(true);
+        assert!(futures::poll!(&mut telling).is_pending());
+        run.p.clock.advance(chrono::Duration::seconds(5));
+        assert!(futures::poll!(&mut telling).is_ready());
         assert_eq!(run.sent(), 0);
     }
 }

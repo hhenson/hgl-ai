@@ -364,6 +364,26 @@ fn xml_globs_allow_wildcards_in_the_suffix() {
     }
 }
 
+fn copy_hashed(
+    from: &mut impl std::io::Read,
+    to: &mut impl std::io::Write,
+) -> std::io::Result<(u64, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    let (mut size, mut hash, mut part) = (0, Sha256::new(), vec![0; 64 << 10]);
+    loop {
+        match from.read(&mut part) {
+            Ok(0) => return Ok((size, hash.finalize().into())),
+            Ok(n) => {
+                hash.update(&part[..n]);
+                to.write_all(&part[..n])?;
+                size += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
     directory: &std::os::fd::OwnedFd,
@@ -377,7 +397,7 @@ fn copy_artifact(
     use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let file = std::fs::File::from(openat(
+    let mut file = std::fs::File::from(openat(
         directory,
         name,
         OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -396,10 +416,22 @@ fn copy_artifact(
     let path = dir.join(name);
     match target.seen.entry(version) {
         std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(path);
+            entry.insert(super::Seen { path, digest: None });
         }
-        std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &path => {
-            return Ok(None);
+        std::collections::btree_map::Entry::Occupied(mut entry) if entry.get().path == path => {
+            if !meta.is_file() {
+                return Ok(None);
+            }
+            let Some(before) = entry.get().digest else {
+                return Err(std::io::Error::other("earlier artifact was not read"));
+            };
+            let limit = meta.len() + 1;
+            if copy_hashed(&mut file.by_ref().take(limit), &mut std::io::sink())?.1 == before {
+                return Ok(None);
+            }
+            // Not read again until the copy below is whole.
+            entry.get_mut().digest = None;
+            std::io::Seek::rewind(&mut file)?;
         }
         std::collections::btree_map::Entry::Occupied(_) => {
             return Err(std::io::Error::other("artifact version moved or aliased"));
@@ -410,9 +442,12 @@ fn copy_artifact(
     }
     std::fs::create_dir_all(dest)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
-    let bytes = std::io::copy(&mut file.take(meta.len() + 1), &mut tmp)?;
+    let (bytes, digest) = copy_hashed(&mut file.take(meta.len() + 1), &mut tmp)?;
     if bytes != meta.len() {
         return Err(std::io::Error::other("artifact changed during collection"));
+    }
+    if let Some(seen) = target.seen.get_mut(&version) {
+        seen.digest = Some(digest);
     }
     let to = dest.join(name);
     tmp.as_file()
