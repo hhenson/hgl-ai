@@ -234,6 +234,8 @@ impl Gate {
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
             .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
+            // One by one, so that the log has the targets' order.
+            .env("HGL_AI_V3_AT_ONCE", "1")
             .envs(env.iter().copied())
             .output()
             .unwrap()
@@ -496,8 +498,8 @@ fn a_failed_integration_test_is_named_with_its_unit() {
         "cargo",
         "case $d in units/cap) printf 'test b::two ... FAILED\\ntest a::one ... FAILED\\ntest c ... ok\\n'; exit 101;; esac",
     );
-    let (_, stderr) = assert_output(gate.run(&["--integration"]), 1, &["v3-gate: failed:"]);
-    let failed: Vec<_> = stderr
+    let (stdout, _) = assert_output(gate.run(&["--integration"]), 1, &["v3-gate: failed:"]);
+    let failed: Vec<_> = stdout
         .lines()
         .filter_map(|l| l.strip_prefix("v3-gate: FAIL "))
         .collect();
