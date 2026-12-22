@@ -61,6 +61,8 @@ pub struct Figures {
     pub recheck_seconds: u32,
     /// How long a builder has to answer a gate request.
     pub ask_seconds: u32,
+    /// How long the forge has to read a change's risk again, within the lease.
+    pub risk_seconds: u32,
     /// How long one Git command has, a push included.
     pub git_seconds: u32,
     /// The size at which an evidence page is full.
@@ -76,6 +78,7 @@ impl Default for Figures {
             retry_seconds: 30,
             recheck_seconds: 60,
             ask_seconds: 30,
+            risk_seconds: 60,
             git_seconds: 60,
             page_bytes: 128 << 10,
         }
@@ -89,6 +92,7 @@ impl Figures {
             ("retry_seconds", self.retry_seconds),
             ("recheck_seconds", self.recheck_seconds),
             ("ask_seconds", self.ask_seconds),
+            ("risk_seconds", self.risk_seconds),
             ("git_seconds", self.git_seconds),
         ] {
             ensure!(value > 0, "{name} is zero");
@@ -108,13 +112,15 @@ impl Figures {
     fn line(&self) -> String {
         format!(
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
-             recheck_seconds {}, ask_seconds {}, git_seconds {}, page_bytes {}",
+             recheck_seconds {}, ask_seconds {}, risk_seconds {}, git_seconds {}, \
+             page_bytes {}",
             self.lease_seconds,
             self.lease_refreshes,
             self.lease_retries,
             self.retry_seconds,
             self.recheck_seconds,
             self.ask_seconds,
+            self.risk_seconds,
             self.git_seconds,
             self.page_bytes
         )
@@ -131,6 +137,8 @@ pub struct Settings {
     pub hub: HubSettings,
     /// The root-owned landing settings, `file.lander.landing.v1` as TOML.
     pub landing: PathBuf,
+    /// `OWNER/{repo}`: the full name of a repository on the forge.
+    pub full_name: String,
     pub forge: Remote,
     /// The second host, which holds the staged merge.
     pub mirror: Remote,
@@ -142,7 +150,19 @@ impl Settings {
     fn read(path: &Path) -> Result<Self> {
         let settings: Self = load_from(path, "lander")?;
         settings.figures.check()?;
+        ensure!(
+            settings
+                .full_name
+                .strip_suffix("/{repo}")
+                .is_some_and(|owner| !owner.is_empty() && !owner.contains(['/', '{', '}'])),
+            "full_name is not OWNER/{{repo}}"
+        );
         Ok(settings)
+    }
+
+    /// As the forge's evidence writes it.
+    pub fn full(&self, repo: &str) -> String {
+        self.full_name.replace("{repo}", repo).to_ascii_lowercase()
     }
 }
 
@@ -186,7 +206,7 @@ impl Live {
 mod tests {
     use super::*;
 
-    const FILE: &str = "[lander]\nlanding='landing.toml'\n\
+    const FILE: &str = "[lander]\nlanding='landing.toml'\nfull_name='Acme/{repo}'\n\
         hub={url='nats://hub',credential='seed'}\n\
         forge={url='https://forge/{repo}.git'}\nmirror={url='https://second/{repo}.git'}\n";
 
@@ -205,6 +225,7 @@ mod tests {
             "retry_seconds='x'",
             "retry=5",
             "page_bytes=0",
+            "risk_seconds=0",
             "page_bytes=100000000",
             "lease_refreshes=1",
         ] {

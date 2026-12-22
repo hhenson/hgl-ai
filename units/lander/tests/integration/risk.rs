@@ -1,0 +1,343 @@
+//! The risk evidence at a dispatch: asked for once, proven, and held to the
+//! last read before the push.
+use super::*;
+use adaptor::{closes, subject};
+use hgl_ai_kit::{Reply, State as Said};
+use service::{Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, row, saved, stated, until};
+
+async fn queued(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
+        .await?;
+    let (ask, _, peers) = dispatch_inputs(r, hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&ask, h.clock().now()).await?;
+    Ok((journal, peers))
+}
+
+async fn unmoved(r: &Rig) -> Result<()> {
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_proven_and_current_document_starts_an_attempt() -> Result<()> {
+    type Reshape = fn(&mut Option<Reply>);
+    type Rewrite = fn(&mut Value);
+    let same: Reshape = |_| {};
+    let keep: Rewrite = |_| {};
+    let r = Rig::new().await?;
+    let cases: [(&str, Reshape, Rewrite); 12] = [
+        (
+            "the forge refused to refresh the risk: too large",
+            |reply| *reply = Some(Reply::refused("too large")),
+            keep,
+        ),
+        (
+            "the risk refresh is not of this request",
+            |reply| *reply = reply.take().map(Reply::repeated),
+            keep,
+        ),
+        (
+            "incomplete reply to a risk refresh",
+            |reply| *reply = Some(Reply::done()),
+            keep,
+        ),
+        (
+            "the risk evidence is not of this refresh",
+            |reply| {
+                let value = reply.as_mut().unwrap().value.as_mut().unwrap();
+                value["risk"]["refresh"] = json!("rf-9");
+            },
+            keep,
+        ),
+        ("the risk evidence is not of this refresh", same, |doc| {
+            doc["read"]["refresh"]["asks"] = json!(["another"])
+        }),
+        ("risk evidence is older than EVT 1", same, |doc| {
+            doc["read"]["refresh"]["through"] = json!(0)
+        }),
+        ("risk evidence of another stay at the head", same, |doc| {
+            doc["read"]["visit"] = json!({"by":"push","push":3})
+        }),
+        ("closing issues unknown", same, |doc| {
+            doc["read"]["complete"] = json!(false);
+            doc["read"]["closing"] = json!({"state":"unknown","reason":"cut"});
+        }),
+        ("PR tier 2 below minimum 3", same, |doc| {
+            doc["read"]["subjects"][0]["labels"]["names"] = json!(["tier-2", "risk-high"])
+        }),
+        ("PR tier 2 below minimum 3", same, |doc| {
+            doc["read"]["complete"] = json!(false);
+            doc["read"]["subjects"][1]["transitions"] = json!({"state":"unknown","reason":"cut"});
+        }),
+        (
+            "events of a closing issue are still to be read",
+            same,
+            |doc| closes(doc, subject("acme/tools", 7, &[])),
+        ),
+        (
+            "owner-question label on PR, task or closing issue",
+            same,
+            |doc| {
+                doc["read"]["subjects"][1]["labels"]["names"] =
+                    json!(["risk:ordinary", "needs-owner"])
+            },
+        ),
+    ];
+    for (why, reply, result) in cases {
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        peers.adaptor.on_reply(reply);
+        peers.adaptor.on_result(result);
+        let sent = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                async || Ok(9),
+            )
+            .await;
+        assert_eq!(sent.unwrap_err().to_string(), why);
+        assert!(journal.record().is_none(), "{why}");
+        assert_eq!(peers.adaptor.asked(), 1, "{why}");
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+/// The adaptor writes again after the attempt is saved, with the same labels
+/// and no event: once during the second check, once during the last tail read.
+#[tokio::test]
+async fn a_document_written_again_before_the_push_blocks_it() -> Result<()> {
+    for at in [2, 3] {
+        let r = Rig::new().await?;
+        let (hub, _) = MemoryHub::scripted();
+        let (mut journal, peers) = queued(&hub, &r).await?;
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let position = async || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == at {
+                peers.adaptor.refresh(34, &r.staged.head, None).await?;
+            }
+            Ok(9)
+        };
+        let sent = journal
+            .dispatch(
+                &r.remote,
+                r.staged.clone(),
+                r.mark.clone(),
+                &peers.gate(),
+                position,
+            )
+            .await;
+        let why = sent.unwrap_err().to_string();
+        assert!(why.contains("risk evidence changed during gate"), "{why}");
+        assert!(journal.record().is_some());
+        unmoved(&r).await?;
+    }
+    Ok(())
+}
+
+fn labelled(id: &str, repo: &str, number: u64, names: &[&str]) -> Message {
+    let bytes =
+        include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json");
+    let mut m = Message::decode(bytes, Place::new("EVT", 1)).unwrap();
+    m.env.id = id.into();
+    let about = m.env.about.as_mut().unwrap();
+    (about.repo, about.issue) = (Some(repo.into()), None);
+    m.body["number"] = json!(number);
+    m.body["names"] = json!(names);
+    m.body["labels"] = json!((1..=names.len()).collect::<Vec<_>>());
+    m
+}
+
+fn line_one(hub: &MemoryHub, said: &str) -> bool {
+    stated(hub, STATUS)
+        .iter()
+        .any(|m| row(m, 1).1.contains(said))
+}
+
+/// A read at the same head wakes the loop of `demo`, which an event of
+/// another repository does not, and leaves the document current.
+async fn wake(fleet: &Fleet, id: &str) -> Result<()> {
+    let facts = fleet.facts().await?;
+    let read = facts.iter().find(|m| m.body["kind"] == "pull-request-read");
+    let mut read = read.unwrap().clone();
+    read.env.id = id.into();
+    fleet.hub("forge").publish(jetstream::draft(&read)).await?;
+    Ok(())
+}
+
+/// An issue of another repository, which the change closes, turns risk-high
+/// after the attempt is saved. Nothing lands until the owner has cleared it.
+#[tokio::test]
+async fn a_closing_issue_raised_after_the_save_holds_the_landing_until_the_owner_clears_it()
+-> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let names = Arc::new(std::sync::Mutex::new((vec![], json!([]))));
+    let now = names.clone();
+    fleet.adaptor.on_result(move |doc| {
+        let (labels, latest) = now.lock().unwrap().clone();
+        let mut issue = subject("acme/tools", 7, &labels);
+        issue["transitions"]["latest"] = latest;
+        closes(doc, issue);
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let head = fleet.rig.staged.head.clone();
+    let act = async {
+        hub.until(saved).await;
+        *names.lock().unwrap() = (vec!["risk-high"], json!([]));
+        let raised = labelled("raised", "tools", 7, &["risk-high"]);
+        fleet.publish(&[raised]).await?;
+        fleet.adaptor.refresh(34, &head, None).await?;
+        hub.until(|hub| {
+            hub.writes()
+                .iter()
+                .any(|w| w.value["attempt"]["state"] == "Missed")
+        })
+        .await;
+        wake(&fleet, "read-1").await?;
+        hub.until(|hub| line_one(hub, "below minimum 3")).await;
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        let owner = json!({"id":8,"login":"Owner","owner":true});
+        let removed = json!([{"label":"risk-high","action":"removed","id":9,
+            "at":"2026-12-22T09:00:00Z","actor":owner}]);
+        *names.lock().unwrap() = (vec![], removed);
+        fleet
+            .publish(&[labelled("cleared", "tools", 7, &[])])
+            .await?;
+        fleet.adaptor.refresh(34, &head, None).await?;
+        wake(&fleet, "read-2").await?;
+        hub.until(|hub| !stated(hub, LANDED).is_empty()).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(stated(&hub, LANDED).len(), 1);
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+fn service_seconds(n: u32) -> chrono::Duration {
+    hgl_ai_lander::settings::seconds(n)
+}
+
+#[tokio::test]
+async fn without_a_document_the_ask_waits_and_says_so() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let facts = fleet.facts().await?;
+    for m in &facts {
+        let event = jetstream::draft(m);
+        fleet.hub(&m.env.sender).publish(event).await?;
+    }
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| line_one(hub, "no risk evidence")).await;
+    assert_eq!(fleet.adaptor.asked(), 0);
+    let head = &fleet.rig.staged.head;
+    fleet.adaptor.refresh(34, head, None).await?;
+    wake(&fleet, "read-again").await?;
+    until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
+    assert_eq!(fleet.adaptor.asked(), 1);
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// The forge does not answer within the figure in force. The next try asks
+/// under a new id.
+#[tokio::test]
+async fn a_silent_forge_is_waited_for_by_the_setting_and_asked_afresh() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Played::Pass).await?;
+    fleet.figures(&format!("retry_seconds={RETRY}\nrisk_seconds=7"))?;
+    let mut first = true;
+    fleet.adaptor.on_reply(move |reply| {
+        if std::mem::take(&mut first) {
+            *reply = None;
+        }
+    });
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    assert_eq!(reply.state, Said::Accepted);
+    let ask = "req.forge.refresh";
+    let act = async {
+        hub.until(|hub| stated(hub, ask).len() == 1).await;
+        fleet.clock.advance(service_seconds(7));
+        idle.notified().await;
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        assert!(!saved(&hub));
+        fleet.clock.advance(service_seconds(RETRY));
+        hub.until(|hub| !stated(hub, LANDED).is_empty()).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    let asks = stated(&hub, ask);
+    assert_eq!(asks.len(), 2);
+    assert_ne!(asks[0].env.id, asks[1].env.id);
+    assert!(asks.iter().all(|m| m.env.sender == "lander"));
+    running.stop().await?;
+    Ok(())
+}
+
+/// Stopped after the save and before the push: the next lander settles the
+/// attempt and asks again before its own.
+#[tokio::test]
+async fn a_restart_before_the_push_asks_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, saved).await;
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    drop(lander);
+    fleet.clock.advance(service_seconds(600));
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
+    let asks = fleet.adaptor.asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 2);
+    assert_ne!(asks[0].env.id, asks[1].env.id);
+    assert_eq!(asks[0].body["visit"], json!({"by":"opened"}));
+    running.stop().await?;
+    Ok(())
+}
+
+/// However long the setting, a silent forge is not waited for past the lease.
+#[tokio::test]
+async fn the_wait_for_the_forge_ends_with_the_lease() -> Result<()> {
+    let r = Rig::new().await?;
+    let (hub, clock) = MemoryHub::scripted();
+    let (mut journal, peers) = queued(&hub, &r).await?;
+    peers.adaptor.on_reply(|reply| *reply = None);
+    let mut gate = peers.gate();
+    gate.risk_wait = TTL * 100;
+    let position = async || Ok(9);
+    let sent = journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);
+    let expire = async {
+        hub.until(|hub| !stated(hub, "req.forge.refresh").is_empty())
+            .await;
+        clock.advance(TTL);
+        std::future::pending::<()>().await
+    };
+    let why = tokio::select! {
+        sent = sent => sent.unwrap_err().to_string(),
+        () = expire => unreachable!(),
+    };
+    assert_eq!(why, "the forge did not refresh the risk in time");
+    assert!(journal.record().is_none());
+    unmoved(&r).await
+}

@@ -623,7 +623,7 @@ async fn scan_race(replace: bool) -> Result<()> {
             let gate = hub.gate("get:doc.owner.thread.q-0123abca");
             assert!(send.borrow_mut().take().unwrap().send((gate, rev)).is_ok());
         }
-        Ok(hub.stored().last().unwrap().place.seq)
+        Ok(last_event(&hub))
     };
     let gate = peers.gate();
     let dispatch = journal.dispatch(&r.remote, r.staged.clone(), r.mark.clone(), &gate, position);

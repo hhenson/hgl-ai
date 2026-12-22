@@ -431,6 +431,10 @@ impl Journal {
             .clone();
         ensure!(self.refusing() != Some(&ask), "the ask is being refused");
         let active = kept.queue.begin(&ask)?;
+        // Before anything is saved: without the proof there is no attempt.
+        let until = self.lease.record().until;
+        let proof = gate.prove(self.hub.as_ref(), &ask, until).await?;
+        self.refresh().await?;
         let (decision, _) = gate
             .check(
                 self.hub.as_ref(),
@@ -438,6 +442,7 @@ impl Journal {
                 &ask,
                 &staged,
                 &mark,
+                &proof,
                 &current_evt,
             )
             .await?;
@@ -470,6 +475,7 @@ impl Journal {
                 &record.ask,
                 &record.staged,
                 &record.mark,
+                &proof,
                 &current_evt,
             )
             .await?;

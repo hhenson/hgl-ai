@@ -96,13 +96,13 @@ impl Run {
         let rig = Rig::new().await?;
         let builder = live.connect("builder", clock.clone()).await?;
         let tester = live.connect("tester", clock.clone()).await?;
-        let forge = live.connect("forge", clock.clone()).await?;
+        let forge = Arc::new(live.connect("forge", clock.clone()).await?);
         let bridge = live.connect("bridge.host-a", clock.clone()).await?;
         let rules = live.connect("rules", clock.clone()).await?;
         rules
             .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
             .await?;
-        let (ask, _, mut peers) = gate_inputs(&rig, &builder, &tester).await?;
+        let (ask, _, mut peers) = gate_inputs(&rig, &builder, &tester, forge.clone()).await?;
         let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
         let delivery = deliver(&live, h.as_ref(), draft(&ask)).await?;
         // Intake is injected until #2915. Order comes from the actual delivery.
@@ -113,7 +113,7 @@ impl Run {
         let mut events = h.consume("gate", &["evt.>".into()]).await?;
         for m in &mut peers.events {
             let publisher = match m.env.sender.as_str() {
-                "forge" => &forge,
+                "forge" => forge.as_ref(),
                 "bridge.host-a" => &bridge,
                 "builder" => &builder,
                 "tester" => &tester,

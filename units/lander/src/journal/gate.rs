@@ -10,6 +10,7 @@ use crate::{
     review_facts::MainFact,
     review_judge::{Judgement, judge},
     review_policy::PolicyDoc,
+    risk,
     standing::{Broken, Standing, Status, ends},
 };
 use anyhow::{Context, Result, ensure};
@@ -34,6 +35,12 @@ pub struct Gate<'a> {
     pub passed: &'a Passed,
     pub settings: &'a Path,
     pub scope: &'a [&'a str],
+    /// The full name of the repository on the forge.
+    pub full_repo: &'a str,
+    /// The issues, beside the task, whose events are among these.
+    pub issues: &'a risk::Issues,
+    /// How long the forge has to read the risk again.
+    pub risk_wait: chrono::Duration,
     pub unit: &'a str,
     pub work: &'a BTreeMap<String, Work>,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
@@ -46,6 +53,7 @@ pub(super) struct Decision {
     passes: Vec<DispatchPass>,
     settings: String,
     questions: Questions,
+    risk: risk::At,
 }
 
 fn judged(policy: &Result<PolicyDoc, String>, facts: &Checked<'_>) -> Result<Judgement> {
@@ -109,6 +117,7 @@ impl Decision {
         self.questions.verify(hub).await?;
         let rules = self.verify_rules(hub, facts).await?;
         self.verify_work(hub).await?;
+        self.risk.verify(hub).await?;
         self.verify_settings(settings)?;
         Ok(rules)
     }
@@ -126,7 +135,9 @@ impl Decision {
             PolicyDoc::current_revision(hub).await? == self.review.revision,
             "rules changed during gate"
         );
-        self.verify_work(hub).await
+        self.verify_work(hub).await?;
+        // The last hub read before the push (req.forge.refresh.v1, step 6).
+        self.risk.verify(hub).await
     }
 
     /// No await between these local checks and submission.
@@ -166,6 +177,30 @@ fn revocations(file: &Value) -> Result<impl Fn(&str, u64) -> bool> {
 }
 
 impl Gate<'_> {
+    /// Have the forge read the risk again for this one dispatch, no longer
+    /// than the lease lasts. Every retry asks again.
+    pub(super) async fn prove(
+        &self,
+        hub: &dyn Hub,
+        ask: &LandAsk,
+        lease: hgl_ai_kit::Time,
+    ) -> Result<risk::Proof> {
+        let target = Target {
+            repo: &ask.repo,
+            pr: ask.pr,
+            issue: ask.task(),
+            head: &ask.head,
+            main: "",
+        };
+        let originals = complete_originals(self.events, self.passed).map_err(anyhow::Error::msg)?;
+        // Not worth a read of the forge.
+        require_clear_threads(target, &originals)?;
+        let seen = crate::tier::from_originals(target, &originals)?;
+        let until = lease.min(hub.clock().now() + self.risk_wait);
+        risk::ask(hub, target, seen.stay, until).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn check<'a>(
         &self,
         hub: &dyn Hub,
@@ -173,10 +208,19 @@ impl Gate<'_> {
         ask: &'a LandAsk,
         staged: &'a Staged,
         mark: &str,
+        proof: &risk::Proof,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> Result<(Decision, Checked<'a>)> {
         let (standing, decision) = self
-            .weigh(hub, remote, ask, staged, Some(mark), current_evt)
+            .weigh(
+                hub,
+                remote,
+                ask,
+                staged,
+                Some(mark),
+                Some(proof),
+                current_evt,
+            )
             .await;
         match (standing.first, decision) {
             (None, Some(decision)) => Ok(decision),
@@ -195,9 +239,8 @@ impl Gate<'_> {
         staged: &Staged,
         mark: Option<&str>,
     ) -> Standing {
-        let through = self.events.iter().map(|m| m.place.seq);
-        let through = through.chain(self.passed.iter().map(|r| *r.end())).max();
-        self.weigh(hub, remote, ask, staged, mark, async || {
+        let through = crate::tier::covered(self.events, self.passed);
+        self.weigh(hub, remote, ask, staged, mark, None, async || {
             through.context("no EVT history")
         })
         .await
@@ -205,7 +248,9 @@ impl Gate<'_> {
     }
 
     /// Judge every prerequisite, each by itself where it can be, and give a
-    /// decision only where all of them hold.
+    /// decision only where all of them hold. Without a proof of the risk it
+    /// is no ground to push.
+    #[allow(clippy::too_many_arguments)]
     async fn weigh<'a>(
         &self,
         hub: &dyn Hub,
@@ -213,6 +258,7 @@ impl Gate<'_> {
         ask: &'a LandAsk,
         staged: &'a Staged,
         mark: Option<&str>,
+        proof: Option<&risk::Proof>,
         current_evt: impl AsyncFnOnce() -> Result<u64>,
     ) -> (Standing, Option<(Decision, Checked<'a>)>) {
         let mut st = Standing::default();
@@ -232,12 +278,20 @@ impl Gate<'_> {
             return (st, None);
         };
         st.take(4, require_clear_threads(target, &originals));
-        let labels = st.take(1, crate::tier::from_originals(target, &originals));
+        let seen = st.take(1, crate::tier::from_originals(target, &originals));
         let settings = st.take(5, self.read_settings());
-        let (Some(labels), Some((settings, file))) = (labels, settings) else {
+        let (Some(seen), Some((settings, file))) = (seen, settings) else {
             return (st, None);
         };
-        let after = labels.after;
+        let after = seen.after;
+        let read = risk::Read {
+            events: self.events,
+            through: crate::tier::covered(self.events, self.passed).unwrap_or(0),
+            issues: self.issues,
+            seen: &seen,
+        };
+        let risk = risk::labels(hub, target, self.full_repo, &read, proof).await;
+        let risk = st.take(1, risk);
         let facts = self.facts(remote, target, &originals, after, &file).await;
         let facts = st.take(2, facts);
         let policy = PolicyDoc::read(hub).await;
@@ -263,10 +317,15 @@ impl Gate<'_> {
             .passes(hub, target, staged, &originals, after, &file)
             .await;
         let gate = st.take(5, gate);
-        let tier = remote
-            .landing_tier_snapshot(target, mark, &labels, self.settings, self.scope)
-            .await;
-        let tier = st.take(1, tier);
+        let tier = match &risk {
+            Some((_, labels)) => {
+                let tier = remote
+                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope)
+                    .await;
+                st.take(1, tier)
+            }
+            None => None,
+        };
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
         st.take(1, current.await);
@@ -288,7 +347,13 @@ impl Gate<'_> {
             };
             st.take(3, bar);
         }
-        let questions = st.take(7, require_clear_questions(hub, target).await);
+        let mut subjects: risk::Issues = [target.issue, target.pr]
+            .map(|n| (risk::short(target.repo), n))
+            .into();
+        if let Some((_, labels)) = &risk {
+            subjects.extend(labels.subjects.iter().cloned());
+        }
+        let questions = st.take(7, require_clear_questions(hub, &subjects).await);
         let merge = async {
             ensure!(
                 remote.verify_target(target, mark).await? == staged.merge,
@@ -302,8 +367,14 @@ impl Gate<'_> {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
         st.take(6, remote.receiver(ask.pr).map(drop));
-        let (Some(facts), Some(review), Some((platforms, passes)), Some(questions), None) =
-            (facts, review, gate, questions, &st.first)
+        let (
+            Some(facts),
+            Some(review),
+            Some((platforms, passes)),
+            Some(questions),
+            Some((risk, _)),
+            None,
+        ) = (facts, review, gate, questions, risk, &st.first)
         else {
             return (st, None);
         };
@@ -316,6 +387,7 @@ impl Gate<'_> {
             passes,
             settings,
             questions,
+            risk,
         };
         st.take(5, decision.verify_work(hub).await);
         st.take(2, decision.verify_rules(hub, &facts).await);
@@ -478,7 +550,8 @@ pub(crate) fn current_visit(event: &Message, originals: &[&Message], after: u64)
 }
 
 // crates/gh/src/gate/owner_questions.rs and Thread::open_question_issue.
-// v1 supplies the PR and bound task. Full closing-issue scope needs #2930.
+// The subjects are the PR, its task and, by the risk document, every issue
+// that landing it closes.
 const PREFIX: &str = "doc.owner.thread.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -503,7 +576,7 @@ impl Questions {
     }
 }
 
-async fn require_clear_questions(hub: &dyn Hub, target: Target<'_>) -> Result<Questions> {
+async fn require_clear_questions(hub: &dyn Hub, subjects: &risk::Issues) -> Result<Questions> {
     let mut questions = Questions(BTreeMap::new());
     for key in hub.doc_keys(PREFIX).await? {
         let doc = hub.doc_get(&key).await?.context("missing owner thread")?;
@@ -526,13 +599,11 @@ async fn require_clear_questions(hub: &dyn Hub, target: Target<'_>) -> Result<Qu
         };
         // Until we have the forge namespace, conservatively hold on a
         // qualified reference with the same repository name and number.
-        let repo = repo.rsplit('/').next().unwrap_or_default();
-        if repo.eq_ignore_ascii_case(target.repo)
-            && number
-                .parse::<u64>()
-                .is_ok_and(|n| n == target.issue || n == target.pr)
+        if number
+            .parse::<u64>()
+            .is_ok_and(|n| subjects.contains(&(risk::short(repo), n)))
         {
-            anyhow::bail!("open owner question on PR or task");
+            anyhow::bail!("open owner question on PR, task or closing issue");
         }
     }
     questions.verify(hub).await?;
@@ -618,14 +689,9 @@ mod tests {
         let (hub, _) = MemoryHub::scripted();
         let owner = hub.connect("owner");
         let lander = hub.connect("lander");
-        let target = Target {
-            repo: "demo",
-            issue: 12,
-            pr: 34,
-            head: "",
-            main: "",
-        };
-        let check = async || require_clear_questions(&lander, target).await;
+        let subjects = [("demo", 12), ("demo", 34), ("tools", 7)];
+        let subjects = subjects.map(|(repo, n)| (repo.to_owned(), n)).into();
+        let check = async || require_clear_questions(&lander, &subjects).await;
         let mut thread = json!({
             "id":"q-0123abcd","kind":"question","title":"choice","state":"open",
             "seat":"seat-a","created_at":"20261127T100000Z","updated_at":"20261127T100000Z","seq":1
@@ -638,6 +704,8 @@ mod tests {
             ("demo#34", true),
             ("team/demo#12", true),
             ("other#12", false),
+            ("acme/tools#7", true),
+            ("demo#7", false),
             ("demo#35", false),
             ("another topic", false),
         ] {

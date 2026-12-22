@@ -4,13 +4,13 @@
 use crate::{
     evidence::{Target, complete_originals},
     git::full_head,
-    history::{History, View, concerns, is_fact},
+    history::{History, View, is_fact},
     journal::{Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
     plan::{self, State},
     queue::{LandAsk, Withdrawal, public_key},
     redact::redact,
-    schema,
+    risk, schema,
     settings::{Figures, Live, Settings, seconds},
     standing::{End, Standing, Unmet, blocked, refused},
 };
@@ -540,9 +540,11 @@ impl Lander {
             head: &ask.head,
             main: "",
         };
+        let issues = risk::issues(self.hub.as_ref(), &ask.repo, ask.pr).await?;
         let (mut view, task) = {
             let history = self.history.lock().await;
-            (history.view(target), history.task_of(&ask.repo, ask.pr))
+            let view = history.view(target, issues);
+            (view, history.task_of(&ask.repo, ask.pr))
         };
         let judged = self.judge(lane, s, ask, &view, task).await?;
         let main = judged.main.as_deref();
@@ -702,6 +704,9 @@ impl Lander {
             passed: &view.passed,
             settings: &s.landing,
             scope: &[&j.scope],
+            full_repo: &s.full(&ask.repo),
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
             unit: &unit,
             work: &j.work,
             revoked: &|_, _| false,
@@ -845,6 +850,9 @@ impl Lander {
             passed: &view.passed,
             settings: &s.landing,
             scope: &[&judged.scope],
+            full_repo: &s.full(&ask.repo),
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
             unit: &unit,
             work: &judged.work,
             revoked: &|_, _| false,
@@ -866,7 +874,7 @@ impl Lander {
             let place = self.tell(ask, body).await?;
             for seq in last.get() + 1..place {
                 let m = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
-                if m.is_none_or(|m| concerns(&m, &ask.repo, ask.task(), ask.pr)) {
+                if m.is_none_or(|m| view.concerns(&m)) {
                     return Ok(place);
                 }
             }

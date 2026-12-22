@@ -106,7 +106,15 @@ tiers.3.review_receipt = true
 "#,
     )?;
     r.remote
-        .landing_tier(target, &r.mark, &log, file.path(), scope, async || Ok(4))
+        .landing_tier(
+            target,
+            &r.mark,
+            &log,
+            file.path(),
+            scope,
+            (FULL, &risk(target, &log)),
+            async || Ok(4),
+        )
         .await
 }
 

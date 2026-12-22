@@ -1,9 +1,13 @@
 #![cfg(feature = "integration")]
 
+#[path = "integration/adaptor.rs"]
+mod adaptor;
 #[path = "integration/jetstream.rs"]
 mod jetstream;
 #[path = "integration/pending.rs"]
 mod pending;
+#[path = "integration/risk.rs"]
+mod risk;
 #[path = "integration/service.rs"]
 mod service;
 
@@ -232,14 +236,24 @@ struct Peers {
     events: Vec<Message>,
     settings: tempfile::NamedTempFile,
     work: std::collections::BTreeMap<String, Work>,
+    /// What the played adaptor reads: the events of the last gate.
+    given: Arc<std::sync::Mutex<Vec<Message>>>,
+    adaptor: adaptor::Adaptor,
+    _playing: adaptor::Playing,
 }
+static NO_ISSUES: std::sync::LazyLock<hgl_ai_lander::risk::Issues> =
+    std::sync::LazyLock::new(Default::default);
 impl Peers {
     fn gate(&self) -> Gate<'_> {
+        *self.given.lock().unwrap() = self.events.clone();
         Gate {
             events: &self.events,
             passed: &[],
             settings: self.settings.path(),
             scope: &["base", "change"],
+            full_repo: "acme/demo",
+            issues: &NO_ISSUES,
+            risk_wait: chrono::Duration::seconds(30),
             unit: "demo",
             work: &self.work,
             revoked: &|_, _| false,
@@ -247,13 +261,18 @@ impl Peers {
     }
 }
 async fn dispatch_inputs<'a>(r: &'a Rig, hub: &MemoryHub) -> Result<(Message, Checked<'a>, Peers)> {
-    gate_inputs(r, &hub.connect("builder"), &hub.connect("tester")).await
+    hub.rights(&toml::from_str(include_str!(
+        "../../../contracts/forge/hub.toml"
+    ))?);
+    let forge = Arc::new(hub.connect("forge"));
+    gate_inputs(r, &hub.connect("builder"), &hub.connect("tester"), forge).await
 }
 
 async fn gate_inputs<'a>(
     r: &'a Rig,
     builder: &dyn Hub,
     tester: &dyn Hub,
+    forge: Arc<dyn Hub>,
 ) -> Result<(Message, Checked<'a>, Peers)> {
     let mut ask = Message::decode(
         include_bytes!(
@@ -374,15 +393,27 @@ async fn gate_inputs<'a>(
         },
     )]
     .into();
+    let given = Arc::new(std::sync::Mutex::new(events.clone()));
+    let (adaptor, _playing) = adaptor::Adaptor::play(forge, adaptor::Events::Given(given.clone()));
     Ok((
         ask,
         facts,
         Peers {
+            given,
+            adaptor,
+            _playing,
             settings,
             events,
             work,
         },
     ))
+}
+
+/// The EVT tail. The hub also stores the requests to the forge.
+fn last_event(hub: &MemoryHub) -> u64 {
+    let stored = hub.stored();
+    let events = stored.iter().filter(|m| m.place.stream == "EVT");
+    events.map(|m| m.place.seq).max().unwrap()
 }
 
 const KEY: &str = "doc.lander.dispatch.demo";
@@ -590,7 +621,7 @@ async fn missed_attempt_settles_only_after_fencing_and_never_publishes() -> Resu
     msg.env.id = "bound".into();
     msg.place.seq += 1;
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     assert!(
         journal
             .dispatch(

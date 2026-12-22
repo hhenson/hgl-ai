@@ -10,6 +10,7 @@ provides = [
 consumes = [
   "doc.rules.v2", "evt.roles.ready.v1", "evt.roles.receipt.v2", "evt.roles.signoff.v2",
   "evt.bridge.turn.v2", "evt.forge.issue.v1", "evt.forge.pr.v1", "evt.forge.review.v1",
+  "doc.forge.risk.v1", "req.forge.refresh.v1",
   "doc.owner.thread.v1", "req.builder.run.v2", "evt.builder.built.v1",
   "evt.builder.built.v2", "evt.builder.not_run.v1", "doc.builder.build.v2",
   "evt.tester.verdict.v1", "evt.tester.not_run.v1", "doc.tester.run.v1",

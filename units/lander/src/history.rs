@@ -2,7 +2,10 @@
 //! places. EVT ages out (14 days in the kit's layout) and a landing needs
 //! every place from the first, so each delivery is saved here before it is
 //! acknowledged. A place never delivered stays missing and blocks a landing.
-use crate::evidence::Target;
+use crate::{
+    evidence::Target,
+    risk::{Issues, short},
+};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, hub};
 use serde::{Deserialize, Serialize};
@@ -250,11 +253,13 @@ impl History {
         })
     }
 
-    pub fn view(&self, t: Target<'_>) -> View {
+    /// `issues`: what the forge's risk evidence names beside the task. Their
+    /// own events count too, in any repository.
+    pub fn view(&self, t: Target<'_>, issues: Issues) -> View {
         let events: Vec<_> = self
             .facts
             .values()
-            .filter(|m| concerns(m, t.repo, t.issue, t.pr))
+            .filter(|m| concerns(m, t.repo, t.issue, t.pr) || names_one(m, &issues))
             .cloned()
             .collect();
         let mut passed = Vec::new();
@@ -275,6 +280,7 @@ impl History {
             repo: t.repo.into(),
             issue: t.issue,
             pr: t.pr,
+            issues,
             events,
             passed,
             through: self.head.through,
@@ -300,12 +306,25 @@ pub struct View {
     repo: String,
     issue: u64,
     pr: u64,
+    pub issues: Issues,
     pub events: Vec<Message>,
     pub passed: Vec<RangeInclusive<u64>>,
     pub through: u64,
 }
 
+fn names_one(m: &Message, issues: &Issues) -> bool {
+    let repo = m.env.about.as_ref().and_then(|a| a.repo.as_deref());
+    m.env.kind == "evt.forge.issue"
+        && repo
+            .zip(m.body["number"].as_u64())
+            .is_some_and(|(repo, n)| issues.contains(&(short(repo), n)))
+}
+
 impl View {
+    pub fn concerns(&self, m: &Message) -> bool {
+        concerns(m, &self.repo, self.issue, self.pr) || names_one(m, &self.issues)
+    }
+
     /// Read each place up to `place`, in order, without a consumer. `true`: a
     /// fact about this change arrived. `Err`: a place holds nothing readable.
     pub async fn extend(&mut self, hub: &dyn Hub, place: u64) -> Result<bool> {
@@ -316,7 +335,7 @@ impl View {
                 .read_at(&Place::new(hub::EVENTS, seq))
                 .await?
                 .with_context(|| format!("unreadable EVT {seq}"))?;
-            if concerns(&m, &self.repo, self.issue, self.pr) {
+            if self.concerns(&m) {
                 news = true;
                 self.events.push(m);
             } else {

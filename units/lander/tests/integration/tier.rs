@@ -35,6 +35,13 @@ pub(super) fn events(t: Target<'_>) -> Vec<Message> {
     vec![issue, pr, opened, read]
 }
 
+const FULL: &str = "acme/hgl-ai";
+
+/// The risk evidence that the forge would have by these events.
+fn risk(t: Target<'_>, events: &[Message]) -> Value {
+    adaptor::document(t.repo, t.pr, t.head, events)
+}
+
 async fn directory(ws: &GitWorkspace, parent: &str, name: &str, subtree: &str) -> Result<String> {
     let tree = ws
         .run_checked(
@@ -88,6 +95,7 @@ async fn recompute_both_sides_of_a_rename_and_reread_settings() -> Result<()> {
                 events,
                 settings,
                 &["sensitive/", "docs/"],
+                (FULL, &risk(t, events)),
                 async || Ok(4),
             )
             .await
@@ -205,6 +213,7 @@ tiers.3.review_receipt = true
                     events,
                     settings,
                     &["crates/", "docs/"],
+                    (FULL, &risk(t, events)),
                     async || Ok(4),
                 )
                 .await
@@ -232,7 +241,15 @@ tiers.3.review_receipt = true
         // of the Git rename lies outside this narrower assignment.
         assert!(
             r.remote
-                .landing_tier(t, &r.mark, &events, settings, &["docs/"], async || Ok(4))
+                .landing_tier(
+                    t,
+                    &r.mark,
+                    &events,
+                    settings,
+                    &["docs/"],
+                    (FULL, &risk(t, &events)),
+                    async || Ok(4),
+                )
                 .await
                 .unwrap_err()
                 .to_string()
@@ -292,6 +309,7 @@ tiers.3.review_receipt = true
                 slice,
                 file.path(),
                 &["base", "change"],
+                (FULL, &risk(t, slice)),
                 async || Ok(through),
             )
             .await

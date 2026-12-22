@@ -1,0 +1,350 @@
+//! The forge's retained risk evidence, `doc.forge.risk.v1`, and the request
+//! that has it read again, `req.forge.refresh.v1` (#2930). v2 read the forge
+//! at each use: `issue_labels_with_forge` and `risk_high_with_forge` in
+//! crates/gh/src/tier.rs. Only a document proven current gives labels. Any
+//! other is an error, so the ask waits.
+use crate::{
+    evidence::Target,
+    git::full_head,
+    schema,
+    tier::{LabelHistory, Labels, Seen, has_label},
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, Revision, State, Time, hub};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const HIGH: &str = "risk-high";
+
+/// Issues by repository, as an event names it, and number.
+pub type Issues = BTreeSet<(String, u64)>;
+
+/// The last part of a full name: what `about.repo` holds. Two owners' `demo`
+/// fall together here, which can only add evidence.
+pub(crate) fn short(repo: &str) -> String {
+    let name = repo.rsplit('/').next().unwrap_or_default();
+    name.to_ascii_lowercase()
+}
+
+/// The stay at the head: since the pull request was opened, or since a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stay {
+    Opened,
+    Push(u64),
+}
+
+impl Stay {
+    fn json(self) -> Value {
+        match self {
+            Self::Opened => json!({"by":"opened"}),
+            Self::Push(push) => json!({"by":"push","push":push}),
+        }
+    }
+}
+
+fn key(repo: &str, pr: u64) -> Result<String> {
+    let repo = hub::key_token(repo).map_err(anyhow::Error::msg)?;
+    Ok(format!("doc.forge.risk.{repo}.{pr}"))
+}
+
+/// An answered refresh. It proves one dispatch and is never saved.
+pub(crate) struct Proof {
+    request: String,
+    refresh: String,
+    revision: Revision,
+}
+
+/// Have the forge read again, under the caller's lease. `until` is whole
+/// seconds in the envelope, so it is cut and never outlives the lease.
+pub(crate) async fn ask(hub: &dyn Hub, t: Target<'_>, stay: Stay, until: Time) -> Result<Proof> {
+    let until = Time::from_timestamp(until.timestamp(), 0).context("no time")?;
+    ensure!(hub.clock().now() < until, "no time to refresh the risk");
+    let id = format!("risk-{}", hub::new_id());
+    let request = Draft::new(
+        "req.forge.refresh",
+        json!({"what":{"risk":true},"visit":stay.json()}),
+    )
+    .id(&id)
+    .about(About {
+        repo: Some(t.repo.into()),
+        issue: Some(t.issue),
+        pr: Some(t.pr),
+        head: Some(t.head.into()),
+        ..Default::default()
+    });
+    ensure!(
+        schema::accepts("req.forge.refresh.v1", &request.body),
+        "invalid risk refresh"
+    );
+    let Answer::Reply(m) = hub.request(request, until).await? else {
+        anyhow::bail!("the forge did not refresh the risk in time");
+    };
+    ensure!(hub.clock().now() <= until, "the risk refresh came too late");
+    proof(&m, id)
+}
+
+fn proof(m: &Message, id: String) -> Result<Proof> {
+    let (_, reply) = Reply::of(&m.body)
+        .filter(|(of, _)| *of == id && m.env.sender == "forge")
+        .context("invalid reply to a risk refresh")?;
+    if reply.state == State::Refused {
+        let why = reply.reason.unwrap_or_default();
+        anyhow::bail!("the forge refused to refresh the risk: {why}");
+    }
+    ensure!(
+        reply.state == State::Done && !reply.repeated,
+        "the risk refresh is not of this request"
+    );
+    let value = reply.value.unwrap_or_default();
+    let only = value.as_object().is_some_and(|v| v.len() == 1);
+    let (Some(revision), Some(refresh), true) = (
+        value["risk"]["revision"].as_u64(),
+        value["risk"]["refresh"].as_str(),
+        only,
+    ) else {
+        anyhow::bail!("incomplete reply to a risk refresh");
+    };
+    Ok(Proof {
+        request: id,
+        refresh: refresh.into(),
+        revision: Revision(revision),
+    })
+}
+
+/// Every issue that the document names, so that their events are read.
+/// Without a usable document there is none, and nothing lands either.
+pub(crate) async fn issues(hub: &dyn Hub, repo: &str, pr: u64) -> Result<Issues> {
+    let doc = hub.doc_get(&key(repo, pr)?).await?;
+    let value = doc.map(|d| d.value).unwrap_or_default();
+    let mut issues = Issues::new();
+    for part in ["read", "kept"] {
+        for s in value[part]["subjects"].as_array().into_iter().flatten() {
+            if let (Some(repo), Some(n)) = (s["full_repo"].as_str(), s["number"].as_u64()) {
+                issues.insert((short(repo), n));
+            }
+        }
+    }
+    Ok(issues)
+}
+
+/// The events read so far, against which a document is current or not.
+pub(crate) struct Read<'a> {
+    pub events: &'a [Message],
+    /// The last place covered.
+    pub through: u64,
+    /// The issues whose events are among them.
+    pub issues: &'a Issues,
+    pub seen: &'a Seen,
+}
+
+/// The document as it was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct At {
+    key: String,
+    revision: Revision,
+}
+
+impl At {
+    /// The latest value still is the one judged.
+    pub async fn verify(&self, hub: &dyn Hub) -> Result<()> {
+        ensure!(
+            hub.doc_get(&self.key)
+                .await?
+                .is_some_and(|d| d.revision == self.revision),
+            "risk evidence changed during gate"
+        );
+        Ok(())
+    }
+}
+
+/// The labels by the latest document. Without a proof this only tells where
+/// the ask stands: no landing rests on it.
+pub(crate) async fn labels(
+    hub: &dyn Hub,
+    t: Target<'_>,
+    full: &str,
+    read: &Read<'_>,
+    proof: Option<&Proof>,
+) -> Result<(At, Labels)> {
+    let key = key(t.repo, t.pr)?;
+    let doc = hub.doc_get(&key).await?;
+    let doc = doc.context("the forge has no risk evidence for the pull request")?;
+    if let Some(proof) = proof {
+        let refresh = &doc.value["read"]["refresh"];
+        ensure!(
+            doc.revision == proof.revision
+                && refresh["id"] == proof.refresh
+                && refresh["asks"]
+                    .as_array()
+                    .is_some_and(|asks| asks.iter().any(|id| *id == proof.request)),
+            "the risk evidence is not of this refresh"
+        );
+    }
+    let labels = judge(&doc.value, t, full, read)?;
+    let revision = doc.revision;
+    Ok((At { key, revision }, labels))
+}
+
+type Identity = (String, u64);
+
+fn identity(v: &Value) -> Result<Identity> {
+    let repo = v["full_repo"].as_str();
+    repo.map(str::to_owned)
+        .zip(v["number"].as_u64())
+        .context("invalid risk subject")
+}
+
+/// What the schema leaves to the reader, then the rule for `risk-high`.
+pub(crate) fn judge(doc: &Value, t: Target<'_>, full: &str, now: &Read<'_>) -> Result<Labels> {
+    ensure!(
+        schema::accepts("doc.forge.risk.v1", doc) && doc["repo"] == t.repo && doc["pr"] == t.pr,
+        "invalid risk evidence"
+    );
+    ensure!(doc["state"] == "read", "risk evidence is being refreshed");
+    let read = &doc["read"];
+    ensure!(
+        read["full_repo"] == full,
+        "risk evidence of another repository"
+    );
+    ensure!(
+        read["head"] == t.head && read["visit"] == now.seen.stay.json(),
+        "risk evidence of another stay at the head"
+    );
+    let through = read["refresh"]["through"].as_u64().unwrap_or(u64::MAX);
+    ensure!(
+        through <= now.through,
+        "risk evidence is ahead of the events read"
+    );
+
+    let own = (full.to_owned(), t.pr);
+    let mut named = BTreeSet::from([own.clone()]);
+    let task = &read["task"];
+    let task = if t.issue == t.pr {
+        ensure!(task.is_null(), "the forge binds a task to the pull request");
+        own.clone()
+    } else {
+        ensure!(
+            task["is"] == "issue" && identity(&task["named"])? == (full.to_owned(), t.issue),
+            "risk evidence without the task"
+        );
+        identity(&task["to"])?
+    };
+    named.insert(task.clone());
+    let closing = &read["closing"];
+    ensure!(closing["state"] == "known", "closing issues unknown");
+    for r in closing["references"].as_array().into_iter().flatten() {
+        match r["is"].as_str() {
+            Some("issue") => _ = named.insert(identity(&r["to"])?),
+            Some("pull-request") => {}
+            _ => anyhow::bail!("a closing issue is unknown"),
+        }
+    }
+    let mut subjects = BTreeMap::new();
+    for s in read["subjects"].as_array().into_iter().flatten() {
+        ensure!(
+            subjects.insert(identity(s)?, s).is_none(),
+            "a risk subject is there twice"
+        );
+    }
+    ensure!(
+        subjects.keys().eq(named.iter()),
+        "risk subjects are not those named"
+    );
+    let own_events = |(repo, n): &Identity| (short(repo), *n);
+    ensure!(
+        named
+            .iter()
+            .filter(|s| **s != own && **s != (full.to_owned(), t.issue))
+            .all(|s| now.issues.contains(&own_events(s))),
+        "events of a closing issue are still to be read"
+    );
+    let about: Issues = named.iter().map(own_events).collect();
+    if let Some(m) = now
+        .events
+        .iter()
+        .find(|m| m.place.seq > through && begins(m, t, &about))
+    {
+        anyhow::bail!("risk evidence is older than EVT {}", m.place.seq);
+    }
+
+    let mut found = BTreeMap::new();
+    for (id, s) in &subjects {
+        let kept = doc["kept"]["subjects"].as_array().into_iter().flatten();
+        let seen = now.seen.high.contains(&own_events(id))
+            || kept
+                .filter(|k| identity(k).is_ok_and(|k| k == *id))
+                .any(|k| names(k).is_some_and(|n| has_label(&n, HIGH)) || row(k, HIGH).is_some());
+        found.insert(id.clone(), subject(s, seen)?);
+    }
+    let pr = found[&own].clone();
+    let issue = found[&task].clone();
+    Ok(Labels {
+        issue,
+        pr,
+        closing: found
+            .into_iter()
+            .filter(|(id, _)| *id != own && *id != task)
+            .map(|(_, labels)| labels)
+            .collect(),
+        subjects: about,
+    })
+}
+
+/// Whether the adaptor reads the forge again after this event, so that the
+/// document is known to be out of date.
+fn begins(m: &Message, t: Target<'_>, subjects: &Issues) -> bool {
+    let Some(a) = m.env.about.as_ref().filter(|_| m.env.sender == "forge") else {
+        return false;
+    };
+    let repo = a.repo.as_deref().unwrap_or_default();
+    match m.env.kind.as_str() {
+        "evt.forge.pr" => {
+            let same = a.head.as_deref().filter(|h| full_head(h)) == Some(t.head);
+            repo == t.repo && a.pr == Some(t.pr) && !(m.body["kind"] == "pull-request-read" && same)
+        }
+        "evt.forge.issue" => m.body["number"]
+            .as_u64()
+            .is_none_or(|n| subjects.contains(&(short(repo), n))),
+        _ => false,
+    }
+}
+
+fn names(s: &Value) -> Option<Vec<String>> {
+    serde_json::from_value(s["labels"]["names"].clone()).ok()
+}
+
+fn row<'a>(s: &'a Value, label: &str) -> Option<&'a Value> {
+    s["transitions"]["latest"].as_array()?.iter().find(|r| {
+        r["label"]
+            .as_str()
+            .is_some_and(|l| l.eq_ignore_ascii_case(label))
+    })
+}
+
+/// v2's `risk_high_with_forge`. An unknown history clears nothing, so it
+/// leaves the floor up. Unknown labels can also hide an owner question.
+fn subject(s: &Value, seen: bool) -> Result<LabelHistory> {
+    let id = || format!("{}#{}", s["full_repo"].as_str().unwrap_or("?"), s["number"]);
+    let current = names(s).with_context(|| format!("labels of {} unknown", id()))?;
+    let known = s["transitions"]["state"] == "known";
+    let mut once = BTreeSet::new();
+    for r in s["transitions"]["latest"].as_array().into_iter().flatten() {
+        let label = r["label"].as_str().unwrap_or_default();
+        ensure!(
+            once.insert(label.to_ascii_lowercase())
+                && has_label(&current, label) == (r["action"] == "added"),
+            "labels and history of {} disagree",
+            id()
+        );
+    }
+    let cleared = known
+        && match row(s, HIGH) {
+            Some(r) => r["action"] == "removed" && r["actor"]["owner"] == true,
+            None => !seen,
+        };
+    let high = has_label(&current, HIGH) || !cleared;
+    Ok(LabelHistory { current, high })
+}
+
+#[cfg(test)]
+mod tests;

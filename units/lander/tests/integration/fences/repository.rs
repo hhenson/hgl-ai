@@ -32,7 +32,7 @@ async fn a_later_attempt_cannot_dispatch_to_another_primary() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let (a, b) = twins().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     let gate = peers.gate();
     let position = async || Ok(peers.events.len() as u64);
     assert!(
@@ -144,7 +144,7 @@ async fn a_merge_on_another_primary_cannot_turn_a_miss_into_a_landing() -> Resul
     let (hub, clock) = MemoryHub::scripted();
     let (a, b) = twins().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     assert!(
         journal
             .dispatch(
@@ -264,7 +264,7 @@ async fn a_later_attempt_cannot_move_a_copy_of_the_primary() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
     let a = Rig::new().await?;
     let (mut journal, peers) = ready(&hub, &a).await?;
-    hub.cut(KEY, 2);
+    hub.cut(KEY, 3);
     let gate = peers.gate();
     let position = async || Ok(peers.events.len() as u64);
     assert!(

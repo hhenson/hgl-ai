@@ -1,0 +1,391 @@
+use super::*;
+use hgl_ai_kit::{Place, hub::memory::MemoryHub};
+
+const HEAD: &str = "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60";
+const EXAMPLES: &str = "../../contracts/forge/doc.forge.risk.v1.examples/ok";
+
+fn target() -> Target<'static> {
+    Target {
+        repo: "demo",
+        issue: 12,
+        pr: 40,
+        head: HEAD,
+        main: "",
+    }
+}
+
+fn example(name: &str) -> Value {
+    let text = std::fs::read_to_string(format!("{EXAMPLES}/{name}.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn all_issues() -> Issues {
+    [("demo", 41), ("demo", 43), ("tools", 12)]
+        .map(|(repo, n)| (repo.to_owned(), n))
+        .into()
+}
+
+fn judged(doc: &Value, stay: Stay, high: &[(&str, u64)], events: &[Message]) -> Result<Labels> {
+    let high = high.iter().map(|(repo, n)| (short(repo), *n)).collect();
+    let seen = Seen {
+        high,
+        stay,
+        after: 0,
+    };
+    let mut issues = all_issues();
+    for s in doc["read"]["subjects"].as_array().into_iter().flatten() {
+        let (repo, n) = identity(s)?;
+        issues.insert((short(&repo), n));
+    }
+    let now = Read {
+        events,
+        through: 9_000,
+        issues: &issues,
+        seen: &seen,
+    };
+    judge(doc, target(), "acme/demo", &now)
+}
+
+fn plain(doc: &Value) -> Result<Labels> {
+    judged(doc, Stay::Opened, &[], &[])
+}
+
+fn any_high(labels: &Labels) -> bool {
+    let all = [&labels.issue, &labels.pr].into_iter();
+    all.chain(&labels.closing).any(|s| s.high)
+}
+
+/// Every example of the contract, by what this reader makes of it.
+#[test]
+fn each_contract_example_is_read_or_gives_no_credit() {
+    let mut read = BTreeMap::new();
+    for file in std::fs::read_dir(EXAMPLES).unwrap() {
+        let name = file.unwrap().file_name().into_string().unwrap();
+        let name = name.strip_suffix(".json").unwrap().to_owned();
+        let doc = example(&name);
+        let push = doc["read"]["visit"]["push"].as_u64();
+        let stay = push.map_or(Stay::Opened, Stay::Push);
+        let said = match judged(&doc, stay, &[], &[]) {
+            Ok(labels) if any_high(&labels) => "high",
+            Ok(_) => "clear",
+            Err(_) => "none",
+        };
+        read.insert(name, said);
+    }
+    let of = |said: &str| {
+        let named = read.iter().filter(|(_, s)| **s == said);
+        named.map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of("clear"),
+        [
+            "asked-for-a-landing",
+            "asked-for-routing",
+            "back-at-the-head-after-a-push",
+            "closes-nothing",
+            "closing-issue-was-moved",
+            "closing-reference-is-a-pull-request",
+            "foreign-issue-cleared-by-the-owner",
+            "removed-before-this-hub-existed",
+            "removed-by-the-owner",
+            "task-12-pr-40",
+            "tied-times-greatest-id-wins",
+        ]
+    );
+    assert_eq!(
+        of("none"),
+        [
+            "closing-issue-missing",
+            "closing-set-not-known",
+            "first-attempt",
+            "history-not-read-refreshing",
+            "linked-issue-changed-refreshing",
+            "no-task-bound",
+            "visit-not-known",
+        ]
+    );
+    assert_eq!(
+        read.len(),
+        of("clear").len() + of("none").len() + of("high").len()
+    );
+}
+
+/// v2: landing_uses_explicit_and_linked_issues_without_pr_fallback.
+#[test]
+fn landing_uses_explicit_and_linked_issues_without_pr_fallback() {
+    let doc = example("second-closing-issue-high");
+    let labels = plain(&doc).unwrap();
+    assert!(any_high(&labels) && !labels.issue.high && !labels.pr.high);
+    assert!(labels.subjects.contains(&("demo".into(), 41)));
+    // The task counts by itself, also where the change closes nothing.
+    let mut alone = example("closes-nothing");
+    for s in alone["read"]["subjects"].as_array_mut().unwrap() {
+        if s["number"] == 12 {
+            s["labels"]["names"] = json!(["Risk-High"]);
+            s["transitions"]["latest"] = json!([]);
+        }
+    }
+    assert!(plain(&alone).unwrap().issue.high);
+    // The pull request's own number is never its task.
+    alone["read"]["task"] = Value::Null;
+    alone["read"]["complete"] = json!(false);
+    let why = plain(&alone).unwrap_err().to_string();
+    assert_eq!(why, "risk evidence without the task");
+}
+
+/// v2: only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
+#[test]
+fn only_the_owner_can_clear_risk_high_on_a_pr_or_issue() {
+    let base = example("asked-for-a-landing");
+    let removed = |actor: Value| {
+        json!([{"label":"RISK-high","action":"removed","id":9,
+            "at":"2026-12-21T12:00:00Z","actor":actor}])
+    };
+    let by = |owner: bool| json!({"id":8,"login":"who","owner":owner});
+    for number in [40, 12, 41] {
+        for (latest, high) in [
+            (removed(by(true)), false),
+            (removed(by(false)), true),
+            (removed(Value::Null), true),
+            // An empty history clears nothing that was seen.
+            (json!([]), true),
+        ] {
+            let mut doc = base.clone();
+            for s in doc["read"]["subjects"].as_array_mut().unwrap() {
+                s["labels"]["names"] = json!([]);
+                s["transitions"]["latest"] = match s["number"] == number {
+                    true => latest.clone(),
+                    false => json!([]),
+                };
+            }
+            let labels = judged(&doc, Stay::Opened, &[("demo", number)], &[]).unwrap();
+            assert_eq!(any_high(&labels), high, "{number} {latest}");
+        }
+    }
+    // Never seen, and no record of it: nothing to clear.
+    let mut doc = base;
+    for s in doc["read"]["subjects"].as_array_mut().unwrap() {
+        s["labels"]["names"] = json!([]);
+        s["transitions"]["latest"] = json!([]);
+    }
+    assert!(!any_high(&plain(&doc).unwrap()));
+    // An unknown history leaves the floor up; unknown labels stop the ask.
+    doc["read"]["complete"] = json!(false);
+    doc["read"]["subjects"][2]["transitions"] = json!({"state":"unknown","reason":"cut"});
+    assert!(any_high(&plain(&doc).unwrap()));
+    doc["read"]["subjects"][2]["labels"] = json!({"state":"unknown","reason":"cut"});
+    let why = plain(&doc).unwrap_err().to_string();
+    assert_eq!(why, "labels of acme/demo#41 unknown");
+}
+
+#[test]
+fn the_last_complete_result_only_shows_what_was_seen() {
+    let mut doc = example("seen-risk-gone-without-a-record");
+    assert!(any_high(&plain(&doc).unwrap()));
+    // Even if the later read forgets it.
+    for s in doc["read"]["subjects"].as_array_mut().unwrap() {
+        s["transitions"] = json!({"state":"known","latest":[]});
+        s["labels"]["names"] = json!([]);
+    }
+    assert!(any_high(&plain(&doc).unwrap()));
+}
+
+#[test]
+fn a_document_that_fails_a_readers_check_gives_no_credit() {
+    let base = example("asked-for-a-landing");
+    assert!(plain(&base).is_ok());
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 14] = [
+        ("invalid risk evidence", |d| d["repo"] = json!("other")),
+        ("invalid risk evidence", |d| d["pr"] = json!(41)),
+        ("invalid risk evidence", |d| {
+            d["read"]["complete"] = json!("yes")
+        }),
+        ("risk evidence of another repository", |d| {
+            d["read"]["full_repo"] = json!("team/demo")
+        }),
+        ("risk evidence of another stay at the head", |d| {
+            d["read"]["head"] = json!("b".repeat(40))
+        }),
+        ("risk evidence of another stay at the head", |d| {
+            d["read"]["visit"] = json!({"by":"push","push":70})
+        }),
+        ("risk evidence is ahead of the events read", |d| {
+            d["read"]["refresh"]["through"] = json!(9_001)
+        }),
+        ("risk evidence without the task", |d| {
+            d["read"]["task"]["named"]["number"] = json!(13)
+        }),
+        ("risk evidence without the task", |d| {
+            d["read"]["task"]["named"]["full_repo"] = json!("team/demo")
+        }),
+        ("risk subjects are not those named", |d| {
+            d["read"]["subjects"].as_array_mut().unwrap().pop();
+        }),
+        ("risk subjects are not those named", |d| {
+            d["read"]["closing"]["references"]
+                .as_array_mut()
+                .unwrap()
+                .pop();
+        }),
+        ("a risk subject is there twice", |d| {
+            let list = d["read"]["subjects"].as_array_mut().unwrap();
+            list.push(list[0].clone());
+        }),
+        ("labels and history of acme/demo#41 disagree", |d| {
+            d["read"]["subjects"][2]["labels"]["names"] = json!(["risk-high"])
+        }),
+        ("labels and history of acme/demo#12 disagree", |d| {
+            let latest = &mut d["read"]["subjects"][1]["transitions"]["latest"];
+            let row = latest[0].clone();
+            latest.as_array_mut().unwrap().push(row);
+        }),
+    ];
+    for (why, edit) in cases {
+        let mut doc = base.clone();
+        edit(&mut doc);
+        assert_eq!(plain(&doc).unwrap_err().to_string(), why);
+    }
+    let seen = Seen {
+        high: Issues::new(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    let unread = Read {
+        events: &[],
+        through: 9_000,
+        issues: &Issues::new(),
+        seen: &seen,
+    };
+    let e = judge(&base, target(), "acme/demo", &unread).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "events of a closing issue are still to be read"
+    );
+}
+
+fn event(bytes: &[u8], seq: u64) -> Message {
+    let mut m = Message::decode(bytes, Place::new("EVT", seq)).unwrap();
+    let about = m.env.about.as_mut().unwrap();
+    about.repo = Some("demo".into());
+    m
+}
+
+#[test]
+fn a_change_after_the_read_makes_it_old_but_a_read_at_the_head_does_not() {
+    let doc = example("asked-for-a-landing");
+    let through = doc["read"]["refresh"]["through"].as_u64().unwrap();
+    let mut pr = event(
+        include_bytes!("../../../../contracts/forge/evt.forge.pr.v1.examples/ok/read.json"),
+        through + 1,
+    );
+    let about = pr.env.about.as_mut().unwrap();
+    about.pr = Some(40);
+    about.head = Some(HEAD.into());
+    let mut issue = event(
+        include_bytes!("../../../../contracts/forge/evt.forge.issue.v1.examples/ok/labelled.json"),
+        through + 1,
+    );
+    issue.env.about.as_mut().unwrap().issue = None;
+    let old = |m: &Message| {
+        let judged = judged(&doc, Stay::Opened, &[], std::slice::from_ref(m));
+        judged.err().map(|e| e.to_string())
+    };
+    let why = Some(format!("risk evidence is older than EVT {}", through + 1));
+    assert_eq!(old(&pr), None);
+    pr.env.about.as_mut().unwrap().head = Some("b".repeat(40));
+    assert_eq!(old(&pr), why);
+    pr.env.about.as_mut().unwrap().head = Some(HEAD.into());
+    pr.body["kind"] = json!("pull-request-edited");
+    assert_eq!(old(&pr), why);
+    pr.place.seq = through;
+    assert_eq!(old(&pr), None);
+    pr.place.seq = through + 1;
+    pr.env.about.as_mut().unwrap().pr = Some(41);
+    assert_eq!(old(&pr), None);
+    for (number, changed) in [(12, true), (41, true), (99, false)] {
+        issue.body["number"] = json!(number);
+        assert_eq!(old(&issue).is_some(), changed, "{number}");
+    }
+    issue.body["number"] = json!(41);
+    issue.env.sender = "tester".into();
+    assert_eq!(old(&issue), None);
+}
+
+fn reply(id: &str, sender: &str, reply: Reply) -> Message {
+    let bytes = json!({"env":{"id":"answer","kind":"reply.forge.refresh","v":1,
+        "time":"20261222T081600Z","sender":sender},"body":reply.body(id)});
+    Message::decode(&serde_json::to_vec(&bytes).unwrap(), Place::new("INBOX", 0)).unwrap()
+}
+
+#[test]
+fn only_the_answer_to_this_request_is_a_proof() {
+    let value = json!({"risk":{"revision":90,"refresh":"rf-0020"}});
+    let good = Reply::value(value.clone());
+    let found = proof(&reply("ask-1", "forge", good.clone()), "ask-1".into()).unwrap();
+    assert_eq!(found.revision, Revision(90));
+    assert_eq!(found.refresh, "rf-0020");
+    let mut more = value.clone();
+    more["owner-review"] = value["risk"].clone();
+    for (id, sender, answer) in [
+        ("ask-2", "forge", good.clone()),
+        ("ask-1", "builder", good.clone()),
+        ("ask-1", "forge", good.repeated()),
+        ("ask-1", "forge", Reply::accepted()),
+        ("ask-1", "forge", Reply::done()),
+        ("ask-1", "forge", Reply::refused("too large")),
+        ("ask-1", "forge", Reply::value(more)),
+        (
+            "ask-1",
+            "forge",
+            Reply::value(json!({"risk":{"revision":90}})),
+        ),
+    ] {
+        assert!(proof(&reply(id, sender, answer), "ask-1".into()).is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_document_of_another_refresh_or_revision_is_no_proof() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let forge = hub.connect("forge");
+    let lander = hub.connect("lander");
+    let doc = example("asked-for-a-landing");
+    let name = "doc.forge.risk.demo.40";
+    let seen = Seen {
+        high: Issues::new(),
+        stay: Stay::Opened,
+        after: 0,
+    };
+    let issues = all_issues();
+    let read = Read {
+        events: &[],
+        through: 9_000,
+        issues: &issues,
+        seen: &seen,
+    };
+    let find =
+        async |proof: Option<&Proof>| labels(&lander, target(), "acme/demo", &read, proof).await;
+    assert!(find(None).await.is_err());
+    let revision = forge.doc_create(name, doc.clone()).await?;
+    let proof = |request: &str, refresh: &str, revision| Proof {
+        request: request.into(),
+        refresh: refresh.into(),
+        revision,
+    };
+    let good = proof("ask-land-40-1", "rf-0020", revision);
+    let (at, _) = find(Some(&good)).await?;
+    at.verify(&lander).await?;
+    for bad in [
+        proof("ask-land-40-2", "rf-0020", revision),
+        proof("ask-land-40-1", "rf-0021", revision),
+        proof("ask-land-40-1", "rf-0020", Revision(revision.0 + 1)),
+    ] {
+        assert!(find(Some(&bad)).await.is_err());
+    }
+    // The same value under a later revision is not the one judged.
+    forge.doc_update(name, doc, revision).await?;
+    assert!(find(Some(&good)).await.is_err());
+    assert!(at.verify(&lander).await.is_err());
+    Ok(())
+}
