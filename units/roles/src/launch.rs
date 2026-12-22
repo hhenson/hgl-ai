@@ -24,6 +24,10 @@ use tokio::{
     sync::mpsc,
 };
 
+const HOST_OOM: &str = "host out of memory";
+/// 128 + SIGKILL, as cap and the adaptor report a killed command.
+const KILLED: i32 = 137;
+
 fn file(value: &Value) -> Result<tempfile::NamedTempFile> {
     let f = tempfile::NamedTempFile::new()?;
     serde_json::to_writer(&f, value)?;
@@ -165,6 +169,9 @@ pub struct Run {
     pub ending: Option<Value>,
     pub error: Option<String>,
     pub quota: bool,
+    /// The kernel killed a process of this run, below the run's own limit.
+    /// It need not be the one that ended the run.
+    host_kill: bool,
 }
 
 // cmd.seat.run.v1 permits extra adaptor fields (for example capture).
@@ -273,6 +280,11 @@ impl Run {
         self.error = Some(why);
     }
 
+    fn out_of_host_memory(&mut self) -> anyhow::Error {
+        self.ending = Some(json!({"kind":"crashed","exit":KILLED,"why":HOST_OOM}));
+        anyhow::anyhow!(HOST_OOM)
+    }
+
     fn complete_cap(
         &mut self,
         status: Option<i32>,
@@ -305,6 +317,12 @@ impl Run {
                 "cap stopped or inconsistent"
             );
             if cap["started"] != false {
+                self.host_kill = cap["method"] == "scope"
+                    && cap["oom_kills"].as_u64().is_some_and(|n| n > 0)
+                    && cap["local_oom"] == false;
+                if self.host_kill && code == KILLED {
+                    return Err(self.out_of_host_memory());
+                }
                 return Ok(code);
             }
         }
@@ -360,12 +378,16 @@ impl Run {
         Ok(())
     }
 
-    fn model_outcome(&self, code: i32) -> Result<()> {
-        let r = &self.result;
+    fn model_outcome(&mut self, code: i32) -> Result<()> {
         if self.quota {
             return Ok(());
         }
-        ensure!(r["refused"] != true, "model refused the turn");
+        ensure!(self.result["refused"] != true, "model refused the turn");
+        // The adaptor outlived the vendor CLI and reported its status.
+        if self.host_kill && self.result["ended"]["status"] == KILLED {
+            return Err(self.out_of_host_memory());
+        }
+        let r = &self.result;
         ensure!(
             code == 0,
             "{}",
@@ -632,5 +654,88 @@ mod tests {
                 .is_err()
         );
         assert_eq!(run.ending.unwrap()["limit"], "time");
+    }
+
+    /// A run as [`launch`] judges it: cap's status and result, then the adaptor's line.
+    fn judged(code: i32, cap: &Value, ended: Option<i32>) -> Run {
+        let mut run = Run {
+            cap_spawned: true,
+            ..Run::default()
+        };
+        if let Some(status) = ended {
+            run.observe(
+                json!({"line":"result","session_id":"s","result_ok":status==0,
+                "ended":{"kind":"exited","status":status}}),
+            )
+            .unwrap();
+        }
+        let done = run
+            .complete_cap(Some(code), cap.clone(), None)
+            .and_then(|code| {
+                run.validate_adaptor(code)?;
+                run.model_outcome(code)
+            });
+        if let Err(e) = done {
+            run.failed(e);
+        }
+        run
+    }
+
+    fn scope(code: i32, oom_kills: u64) -> Value {
+        json!({"started":true,"status":code,"command_status":code,"method":"scope",
+            "memory_limit":false,"time_limit":false,"stopped":false,
+            "oom_kills":oom_kills,"local_oom":false})
+    }
+
+    #[test]
+    fn a_run_the_kernel_killed_below_its_limit_names_the_host_memory() {
+        // The adaptor itself, before and after its result, and the vendor CLI under it.
+        for (code, ended) in [(137, None), (137, Some(0)), (1, Some(137))] {
+            let run = judged(code, &scope(code, 1), ended);
+            assert_eq!(
+                run.ending.as_ref().unwrap(),
+                &json!({"kind":"crashed","exit":137,"why":"host out of memory"}),
+                "{code} {ended:?}"
+            );
+            assert_eq!(run.error.as_deref(), Some("host out of memory"));
+            assert!(run.can_write());
+        }
+    }
+
+    #[test]
+    fn a_memory_kill_that_did_not_end_the_run_changes_nothing() {
+        let clean = judged(0, &scope(0, 1), Some(0));
+        assert!(clean.ending.is_none() && clean.error.is_none());
+        // The CLI failed by itself, after one of its builds was killed.
+        let own = judged(1, &scope(1, 1), Some(1));
+        assert_eq!(
+            own.ending.unwrap(),
+            json!({"kind":"crashed","exit":1,"why":"no successful model result"})
+        );
+    }
+
+    #[test]
+    fn a_kill_without_evidence_of_host_memory_is_an_ordinary_crash() {
+        let mut watchdog = scope(137, 1);
+        watchdog["method"] = "rlimit".into();
+        let mut local = scope(137, 1);
+        local["local_oom"] = true.into();
+        for cap in [scope(137, 0), watchdog, local] {
+            assert_eq!(
+                judged(137, &cap, None).ending.unwrap(),
+                json!({"kind":"crashed","why":"missing adaptor result"})
+            );
+        }
+        assert_eq!(
+            judged(1, &scope(1, 0), Some(137)).ending.unwrap(),
+            json!({"kind":"crashed","exit":137,"why":"no successful model result"})
+        );
+        let mut limit = scope(137, 1);
+        limit["memory_limit"] = true.into();
+        limit["local_oom"] = true.into();
+        assert_eq!(
+            judged(137, &limit, None).ending.unwrap(),
+            json!({"kind":"limit","limit":"memory"})
+        );
     }
 }

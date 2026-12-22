@@ -40,6 +40,10 @@ answer. A turn-level `end` also applies outside the model's run: it stops
 the forge command, `tree make` or `tree free` that waits, with its whole
 process group, and the turn fails as `controller-ended`. A push stopped
 that way stays owed, and the next round end asks the forge first.
+Where cap counts a kill for memory that was not the run's own limit, and
+that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
+with "host out of memory". Another process of the run that was killed that
+way, such as a build, does not change how the turn ended.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
