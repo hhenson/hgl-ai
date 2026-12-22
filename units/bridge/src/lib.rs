@@ -368,6 +368,7 @@ struct SeatRt {
     topics: BTreeMap<String, Document>,
     inbox: kit::Deliveries,
     replays: requests::Replays,
+    owed: held::Owed,
     pending: VecDeque<Delivery>,
     running: Option<RunningTurn>,
     retiring: bool,
@@ -601,6 +602,9 @@ impl Bridge {
     /// Bound what the queued notes hold in memory.
     fn trim(&mut self) {
         let window = self.state.tuning.held_notes;
+        for seat in self.seats.values_mut() {
+            held::trim(&mut seat.pending, window);
+        }
         for bound in self.bound.values_mut() {
             bound.trim(window);
         }

@@ -61,6 +61,19 @@ impl Away {
         }
     }
 
+    /// The deliveries of `inbox`, whose acknowledgements go away with the hub.
+    fn held(&self, inbox: Deliveries) -> Deliveries {
+        use futures::StreamExt;
+        let away = self.clone();
+        let held = move |d: Delivery| {
+            let (subject, message, n) = (d.subject.clone(), d.message.clone(), d.delivered);
+            let point = format!("ack:{}", d.place());
+            let acker = AwayAck(away.clone(), point, d.into_acker());
+            Delivery::new(subject, message, n, Box::new(acker))
+        };
+        inbox.map(move |d| d.map(&held)).boxed()
+    }
+
     async fn call<T>(
         &self,
         point: &str,
@@ -147,16 +160,12 @@ impl Hub for Away {
         self.hub.answer(request, body).await
     }
     async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
-        use futures::StreamExt;
-        let inbox = self.hub.consume(durable, filters).await?;
-        let away = self.clone();
-        let held = move |d: Delivery| {
-            let (subject, message, n) = (d.subject.clone(), d.message.clone(), d.delivered);
-            let point = format!("ack:{}", d.place());
-            let acker = AwayAck(away.clone(), point, d.into_acker());
-            Delivery::new(subject, message, n, Box::new(acker))
-        };
-        Ok(inbox.map(move |d| d.map(&held)).boxed())
+        Ok(self.held(self.hub.consume(durable, filters).await?))
+    }
+    async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<hub::NoteInbox> {
+        let mut inbox = self.hub.control_inbox(durable, name).await?;
+        inbox.deliveries = self.held(inbox.deliveries);
+        Ok(inbox)
     }
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         self.call(id, &Value::Null, self.hub.fetch(id)).await

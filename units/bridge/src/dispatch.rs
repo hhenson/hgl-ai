@@ -217,12 +217,6 @@ pub(super) fn task(msg: &Message) -> Value {
     Value::Null
 }
 
-/// The subjects of every topic of a control seat. Each part is a key token.
-fn topic_filter(name: &str) -> Result<String> {
-    let token = kit::hub::key_token(name).map_err(anyhow::Error::msg)?;
-    Ok(format!("note.topic.{token}.*.*"))
-}
-
 pub(super) fn note_key(id: &str) -> String {
     format!("doc.bridge.note.{id}")
 }
@@ -495,15 +489,12 @@ impl SeatRt {
         if !completion::recover(bus, &mut record, Some(&cfg), &mut activity, prepared).await? {
             return Ok(None);
         }
-        // A topic's notes come by the bare name, or by the topic's own parts.
-        let mut filters = seat::parts(&cfg.name)?
-            .note_filters()
-            .map_err(anyhow::Error::msg)?;
-        filters.push(topic_filter(&cfg.name)?);
         let inbox = bus
             .hub
-            .consume(&format!("control-{}", cfg.name), &filters)
+            .control_inbox(&format!("control-{}", cfg.name), &cfg.name)
             .await?;
+        let owed = held::Owed::open(&inbox, bus.hub.clock().now());
+        let inbox = inbox.deliveries;
         let mut seat = Self {
             cfg,
             _lock: lock,
@@ -512,6 +503,7 @@ impl SeatRt {
             topics: BTreeMap::new(),
             inbox,
             replays: requests::Replays::new(),
+            owed,
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -535,6 +527,7 @@ impl SeatRt {
     }
 
     pub async fn on_delivery(&mut self, bus: &Bus, d: Delivery) -> Result<()> {
+        self.owed.given(&d);
         let Ok(msg) = &d.message else {
             return Ok(d.term().await?);
         };
@@ -572,19 +565,19 @@ impl SeatRt {
                     // A restart after a topic took the note: the seat's own
                     // asks that it answers are settled before it goes.
                     if topic.is_some() && !self.answered(bus, msg).await? {
-                        self.pending.push_back(d);
+                        held::queue(&mut self.pending, d);
                         return Ok(());
                     }
                     return Ok(d.ack().await?);
                 }
                 if existing.value["seat"] != to {
-                    self.pending.push_back(d);
+                    held::queue(&mut self.pending, d);
                     return Ok(());
                 }
             }
             let to: Seat = serde_json::from_value(to)?;
             completion::taken(bus, &seat::key(&to)?, msg).await?;
-            self.pending.push_back(d);
+            held::queue(&mut self.pending, d);
         }
         Ok(())
     }
@@ -675,7 +668,8 @@ impl SeatRt {
             };
             let msg = d.message.as_ref().unwrap();
             let topic = topics::name(&self.cfg.name, msg)?;
-            if state.holding(&self.cfg, &task(msg)).is_some()
+            if self.owed.holds(msg, bus.hub.clock().now())
+                || state.holding(&self.cfg, &task(msg)).is_some()
                 || (topic.is_none()
                     && state
                         .barred(&self.cfg, &task(msg), bus.hub.clock().now())
@@ -732,7 +726,13 @@ impl SeatRt {
             };
             break (key, at, note, found);
         };
-        let d = self.pending.remove(i).unwrap();
+        let mut d = self.pending.remove(i).unwrap();
+        let msg = d.message.as_ref().unwrap();
+        let Some(whole) = held::whole(bus, msg).await? else {
+            tracing::warn!("a note of {} is gone from the hub", self.cfg.name);
+            return Ok(d.term().await?);
+        };
+        d.message = Ok(whole);
         let msg = d.message.as_ref().unwrap();
         let mut job = Job::new(
             &self.cfg,
@@ -821,26 +821,6 @@ pub async fn current(bus: &Bus, revision: u64) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_topic_filter_matches_its_topics_encoded_subject() {
-        for name in ["desk", "a_b"] {
-            let topic = kit::hub::Seat::Topic {
-                name: name.into(),
-                repo: "hgl.ai".into(),
-                issue: 12,
-            };
-            let subject = format!("note.{}", topic.key().unwrap());
-            assert!(kit::hub::matches(&topic_filter(name).unwrap(), &subject));
-        }
-        let other = kit::hub::Seat::Topic {
-            name: "a_5fb".into(),
-            repo: "demo".into(),
-            issue: 12,
-        };
-        let subject = format!("note.{}", other.key().unwrap());
-        assert!(!kit::hub::matches(&topic_filter("a_b").unwrap(), &subject));
-    }
 
     #[tokio::test(start_paused = true)]
     async fn stale_retirement_state_cannot_displace_a_legacy_holder() {

@@ -235,6 +235,30 @@ impl Bridge {
 mod tests {
     use super::*;
 
+    /// v2 roles `tests/hold.rs`: a fleet hold does not stop the seat that can
+    /// clear it, unless it names that seat.
+    #[test]
+    fn a_hold_that_names_no_seat_leaves_the_controller() {
+        let seat = |name: &str, role: &str| SeatConfig {
+            name: name.into(),
+            role: role.into(),
+            binding: json!({"host":"one"}),
+            text: String::new(),
+        };
+        let (controller, desk) = (seat("lead", "controller"), seat("desk", "designer"));
+        let hold = |extra: Value| {
+            let mut hold = json!({"id":1,"reason":"maintenance"});
+            hold.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<Hold>(hold).unwrap()
+        };
+        let fleet = hold(json!({}));
+        assert!(fleet.covers(&desk, &Value::Null));
+        assert!(!fleet.covers(&controller, &Value::Null));
+        assert!(hold(json!({"seats":["lead"]})).covers(&controller, &Value::Null));
+    }
+
     #[test]
     fn a_control_row_takes_only_a_model_the_rules_give_a_family() {
         let opts = Options {

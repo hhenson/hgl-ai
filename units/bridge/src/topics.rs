@@ -420,6 +420,11 @@ impl SeatRt {
             return Ok(Taken::Waits);
         }
         let topics = own["topics"].clone();
+        let Some(msg) = held::whole(bus, &msg).await? else {
+            tracing::warn!("a note of {name} is gone from the hub");
+            self.pending.remove(i).unwrap().term().await?;
+            return Ok(Taken::Over);
+        };
         let order = work::Order {
             cfg: &cfg,
             value: &value,
@@ -573,7 +578,9 @@ impl SeatRt {
         // own ask that admission found publishing settles before the note goes.
         if let Some(delivery) = run.delivery {
             match &delivery.message {
-                Ok(msg) if !self.answered(bus, msg).await? => self.pending.push_back(delivery),
+                Ok(msg) if !self.answered(bus, msg).await? => {
+                    held::queue(&mut self.pending, delivery);
+                }
                 _ => delivery.ack().await?,
             }
         }
