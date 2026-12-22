@@ -1,0 +1,23 @@
+{
+  "host": "host-a",
+  "seats": [
+    {
+      "seat": {
+        "kind": "control",
+        "name": "designer"
+      },
+      "role": "designer",
+      "runtime": "codex",
+      "family": "gpt",
+      "model": "gpt-6.2-sol",
+      "effort": "xhigh",
+      "activity": {
+        "observed_since": "20261219T100000Z"
+      }
+    }
+  ],
+  "folded": {
+    "place": 120900,
+    "id": "evt-2840-7c1e"
+  }
+}

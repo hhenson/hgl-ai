@@ -103,6 +103,7 @@ fn each_contract_example_is_read_or_gives_no_credit() {
             "no-task-bound",
             "removal-read-by-a-discarded-attempt",
             "risk-seen-then-no-trace-restarted",
+            "seen-again-after-a-removal-that-the-last-read-lost",
             "seen-by-a-webhook-with-its-order",
             "seen-label-did-not-fit",
             "seen-label-did-not-fit-with-its-order",

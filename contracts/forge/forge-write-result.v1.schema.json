@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "forge-write-result.v1: the value of a `done` reply to req.forge.write v2 (hgl-ai#2752). A part: an example is the value. The adaptor sends it once it has read the write back from the forge; what it cannot confirm it refuses, with the reason (reply.v1). From v2's results in crates/forge/src/forge/write.rs: CreatedIssue and CommentOutcome with PostedComment; the label writes return nothing. Added: `op` and `key`, as asked, and the results of the two dependency writes.",
+  "oneOf": [
+    {
+      "type": "object",
+      "description": "v2's CreatedIssue.",
+      "properties": {
+        "op": {
+          "const": "create_issue"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, as asked."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue."
+        },
+        "created": {
+          "type": "boolean",
+          "description": "false when an earlier attempt had made it: nothing was written now."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "number",
+        "created"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's CommentOutcome.",
+      "properties": {
+        "op": {
+          "const": "post_comment"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, as asked."
+        },
+        "outcome": {
+          "enum": [
+            "posted",
+            "declined"
+          ],
+          "description": "declined: the forge declined this identity's comment (no right to it, or the item is gone), and nothing was written."
+        },
+        "created_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "posted: when the forge recorded it, where it reported that (PostedComment.created_at). RFC 3339 in UTC with Z."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "outcome"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A label write: v2 returns nothing for it.",
+      "properties": {
+        "op": {
+          "enum": [
+            "add_label",
+            "remove_label",
+            "rename_label"
+          ]
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, as asked."
+        }
+      },
+      "required": [
+        "op",
+        "key"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "A wait of issue A on issue B, as the forge showed it when this reply was made.",
+      "properties": {
+        "op": {
+          "enum": [
+            "set_dependency",
+            "remove_dependency"
+          ]
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, as asked."
+        },
+        "issue": {
+          "type": "object",
+          "description": "A: the issue that waits.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue number."
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        },
+        "waits_on": {
+          "type": "object",
+          "description": "B: the issue that it waits on. It can be in another repository, with the same number as A.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue number."
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        },
+        "present": {
+          "type": "boolean",
+          "description": "Whether the forge shows the wait, read back. A first set is done with true and a first remove with false. Asked again under its key a set can answer false, where a later remove took the wait off: it did not write it again."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "issue",
+        "waits_on",
+        "present"
+      ]
+    }
+  ]
+}

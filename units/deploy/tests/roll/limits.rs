@@ -602,7 +602,7 @@ fn full_set() -> Value {
     old
 }
 
-async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
+pub(super) async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
     let opts = Options {
         contracts: f.opts.contracts.clone(),
         repo: f.opts.repo.clone(),

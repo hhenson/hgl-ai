@@ -502,10 +502,12 @@ impl StepContext<'_> {
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
             let dest = log_dir.join("artifacts").join(&step.name);
-            let collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
+            let mut spent = crate::exec::Spent::default();
+            let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
                 let target = crate::exec::ArtifactTarget {
                     dir: &dest,
                     kept,
+                    spent: &mut spent,
                     seen,
                 };
                 let files = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);

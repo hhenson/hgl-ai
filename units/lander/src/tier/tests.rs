@@ -275,6 +275,58 @@ fn push(events: &mut Vec<Message>, head: &str, push: u64) {
     sync.body["push"] = json!(push);
 }
 
+/// The forge's own webhook for a pull request that a Ready opened: no task
+/// and no comparison (hgl-ai#3377).
+fn bare_opening(events: &mut Vec<Message>) -> &mut Message {
+    let bare = next(events, 2);
+    bare.env.about.as_mut().unwrap().issue = None;
+    let body = bare.body.as_object_mut().unwrap();
+    body.remove("files");
+    body.remove("whole");
+    assert!(schema::accepts("evt.forge.pr.v1", &bare.body));
+    bare
+}
+
+#[test]
+fn a_bare_opening_at_the_same_head_keeps_the_comparison() {
+    let (t, events) = fixture();
+    let check = |events: &[Message]| facts::seen(t, events);
+    // After the bound opening, before its read or after it.
+    let mut late = events.clone();
+    bare_opening(&mut late);
+    assert_eq!(check(&late).unwrap().stay, Stay::Opened);
+    let mut early = late.clone();
+    early[3].place.seq = 5;
+    early[4].place.seq = 4;
+    assert_eq!(check(&early).unwrap().stay, Stay::Opened);
+    // After the push that carries it.
+    let mut pushed = events.clone();
+    push(&mut pushed, t.head, 71);
+    next(&mut pushed, 3);
+    bare_opening(&mut pushed);
+    assert_eq!(check(&pushed).unwrap().stay, Stay::Push(71));
+    // One that carries a comparison still replaces it, whole or not.
+    let mut cut = late.clone();
+    next(&mut cut, 2).body["whole"] = json!(false);
+    assert!(check(&cut).is_err());
+    bare_opening(&mut cut);
+    assert!(check(&cut).is_err());
+    next(&mut cut, 2);
+    assert!(check(&cut).is_ok());
+    // A bare one supplies none: alone, at another head or after an edit.
+    let mut alone = late.clone();
+    alone.remove(2);
+    assert!(check(&alone).is_err());
+    let mut moved = events.clone();
+    bare_opening(&mut moved).env.about.as_mut().unwrap().head = Some("b".repeat(40));
+    assert!(check(&moved).is_err());
+    let mut edited = events;
+    next(&mut edited, 3).body = json!({"kind":"pull-request-edited","revision":{"updated_at":"2026-12-18T17:00:00Z","fingerprint":"a".repeat(64)}});
+    bare_opening(&mut edited);
+    next(&mut edited, 3);
+    assert!(check(&edited).is_err());
+}
+
 #[test]
 fn draft_and_binding_are_independent_current_observations() {
     let (t, mut events) = fixture();

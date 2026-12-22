@@ -1,18 +1,21 @@
 # hgl_std: the standard library's native tests (Linux).
 # Import: hgl-ai build recipe import recipes/hgl_std.toml
 #
-# The compiler step is recipes/hgl_core.toml's, verbatim: the same hgl-compiler
-# and hgl_core pins and the same cached release build under
-# $XDG_CACHE_HOME/hgl-ai/hgl_core (one lock), so a builder compiles each pin
-# once for Core and the standard library together. Move the pins and the step
-# with Core's; the recipes tests fail when they differ. Its env file keeps
-# Core's name (hgl-core-compiler.env) for that reason, and it also carries
-# HGL_UNSUPPORTED_CASES, which this recipe does not read.
+# The compiler step is recipes/hgl_core.toml's, verbatim, with the same cached
+# release builds under $XDG_CACHE_HOME/hgl-ai/hgl_core (one lock), so a builder
+# compiles each pin once for Core and the standard library together. The recipes
+# tests fail when the step differs. Keep the hgl-compiler and hgl_core pins equal
+# to Core's; when they move one recipe at a time, the other follows directly. Its
+# env file keeps Core's name (hgl-core-compiler.env) for that reason, and it also
+# carries HGL_UNSUPPORTED_CASES, which this recipe does not read.
 #
-# The compiler carries core, so the library names only its own roots: `hgl`
-# (STD-16) and `tests` (STD-29). HGL_HGRAPH_SDK comes from the compiler step's
-# env file (the SDK of the pin's HGRAPH_TAG, under the builder's sdk table);
-# HGL_HGRAPH_DEPS comes from the same table.
+# The compiler carries core, so the library names only its own roots, in its
+# hgl.toml: `hgl` (STD-16) and `tests` (STD-29). The test step runs from the
+# checkout root and passes no roots: `hgl` finds the library's native provider
+# beside that manifest, and with roots as arguments the cases that call it do
+# not run. HGL_HGRAPH_SDK comes from the compiler step's env file (the SDK of
+# the pin's HGRAPH_TAG, under the builder's sdk table); HGL_HGRAPH_DEPS comes
+# from the same table.
 repo = "hgl_std"
 env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "ff5803561f0a1b7b485855e93be8fc3de83b41a2", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 # Files no step reads. Any other path no step names runs every step (hgl-ai#1742).
@@ -27,14 +30,14 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "211357bce665d80d7b0b0fb4560a7f826412990f"
+rev = "f9e0a70c990d8349a32fb9983ccd935799255640"
 cargo = true
 
 [[git]]
 name = "core"
 repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
-rev = "9ca7aee956c5f01b2f82aac419956220b2faf2a6"
+rev = "430dc5c79c143451b3dd2216fa28a41beb422776"
 
 [[step]]
 name = "compiler"
@@ -105,7 +108,7 @@ sdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' "$env_file" | head -n 1)
 [ -f "$sdk/hgl-sdk.txt" ] || { echo "tests-cpp: missing SDK at $sdk" >&2; exit 1; }
 export HGL_HGRAPH_SDK="$sdk"
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
-"$hgl" test hgl tests --target hgraph
+"$hgl" test --target hgraph
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "native/**", "tests/**/*.hgl", "recipes/**"]

@@ -149,6 +149,8 @@ read, and every write is guarded by its revision.
   document and session. The topic follows the seat's row at its next note.
   An end-wait for it goes to the host that serves its desk, whatever host the
   topic's binding still names. It asks for runs of its own task only.
+  Its sign-off is of its own task and is stamped as the control seat's, which
+  the sign-off names as its reviewer (#3383).
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it

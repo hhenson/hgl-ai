@@ -1,0 +1,45 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000289",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261218T171502Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406,
+      "ask": "01JFH000000000000000000189"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-171500-d4e5f6",
+    "repo": "hgl-ai",
+    "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "test-schedule",
+        "status": "skipped",
+        "trigger_skip": "trigger-mismatch",
+        "reason": "on = [nightly, release]: not a pull-request step"
+      }
+    ],
+    "errors_total": 0,
+    "warnings_total": 0,
+    "warnings": {},
+    "log_dir": "",
+    "started_at": "20261218T171500Z",
+    "recipe_rev": 41,
+    "arch": "x86_64",
+    "dirty": false,
+    "purpose": "iterate",
+    "unit": "builder",
+    "notify": "seat-a",
+    "ended_at": "20261218T171501Z",
+    "wall_ms": 0
+  }
+}

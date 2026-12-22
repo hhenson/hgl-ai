@@ -31,6 +31,20 @@ use crate::Trees;
 #[cfg(feature = "integration")]
 use crate::testing::{commit, git, remote};
 
+/// Run an async step to its end from a plain test thread.
+#[cfg(feature = "integration")]
+trait Now: Future + Sized {
+    fn now(self) -> Self::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(self)
+    }
+}
+#[cfg(feature = "integration")]
+impl<F: Future> Now for F {}
+
 #[cfg(feature = "integration")]
 struct Env {
     _dir: tempfile::TempDir,
@@ -189,11 +203,13 @@ impl Env {
     fn turn_end(&self) -> std::result::Result<Done, Refused> {
         self.trees
             .work_turn_end(&self.dir, &self.file, &rules())
+            .now()
             .unwrap()
     }
     fn checkpoint(&self, msg: &str) -> std::result::Result<Done, Refused> {
         self.trees
             .work_checkpoint(&self.dir, &self.file, msg, &rules())
+            .now()
             .unwrap()
     }
     fn record(&self) -> WorkRecord {
@@ -427,6 +443,7 @@ fn a_step_stopped_between_commit_and_push_pushes_once() {
     let made = e
         .trees
         .work_step(&e.dir, &e.file, None, &rules(), Until::Commit)
+        .now()
         .unwrap()
         .unwrap();
     let commit = made.commit.clone().unwrap();
@@ -566,14 +583,14 @@ fn no_stamp_no_commit() {
 #[test]
 fn status_reports_branch_heads_and_changed_files() {
     let e = env();
-    let s = e.trees.work_status(&e.dir, &e.file).unwrap();
+    let s = e.trees.work_status(&e.dir, &e.file).now().unwrap();
     assert_eq!(s.on.as_deref(), Some(e.branch()));
     assert_eq!((s.head, s.pushed, s.operation), (e.head(), Ok(None), None));
     assert!(s.changed.is_empty());
     e.write("a.txt", "one\n");
     let done = e.checkpoint("A").unwrap();
     e.write("b.txt", "two\n");
-    let s = e.trees.work_status(&e.dir, &e.file).unwrap();
+    let s = e.trees.work_status(&e.dir, &e.file).now().unwrap();
     assert_eq!(s.pushed, Ok(Some(done.head)));
     assert_eq!(s.changed.items, vec!["?? b.txt".to_string()]);
 }
@@ -661,7 +678,12 @@ fn an_unreachable_origin_leaves_the_new_commit_owed() {
     let e = env();
     e.flag("remote-off", true);
     e.write("a.txt", "one\n");
-    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    assert!(
+        e.trees
+            .work_turn_end(&e.dir, &e.file, &rules())
+            .now()
+            .is_err()
+    );
     let made = e.head();
     assert_ne!(made, e.file.start);
     let rec = e.record();
@@ -798,7 +820,7 @@ fn no_hook_runs_in_a_step() {
     e.turn_end().unwrap();
     e.write("b.txt", "two\n");
     e.checkpoint("B").unwrap();
-    e.trees.work_status(&e.dir, &e.file).unwrap();
+    e.trees.work_status(&e.dir, &e.file).now().unwrap();
     assert!(
         !ran.exists(),
         "{}",
@@ -826,6 +848,7 @@ impl Env {
         assert!(
             self.trees
                 .work_step(&self.dir, &self.file, None, &rules(), until)
+                .now()
                 .is_err()
         );
     }
@@ -1141,7 +1164,7 @@ fn no_file_monitor_runs_in_a_step() {
     e.turn_end().unwrap();
     e.write("b.txt", "two\n");
     e.checkpoint("B").unwrap();
-    e.trees.work_status(&e.dir, &e.file).unwrap();
+    e.trees.work_status(&e.dir, &e.file).now().unwrap();
     assert!(!ran.exists(), "the file monitor ran in a step");
     // It does run for git without the step's settings.
     let _ = e.git.output(&e.src(), ["diff", "--cached", "--quiet"]);
@@ -1178,7 +1201,12 @@ fn a_failed_ancestry_lookup_keeps_the_journal_and_the_debt() {
     e.stopped_at(Until::Ref);
     let made = e.head();
     e.flag("ancestry-off", true);
-    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    assert!(
+        e.trees
+            .work_turn_end(&e.dir, &e.file, &rules())
+            .now()
+            .is_err()
+    );
     let rec = e.record();
     assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
     assert_eq!(rec.pending.as_deref(), Some(owed.as_str()));
@@ -1291,6 +1319,7 @@ fn the_index_is_installed_only_under_its_lock() {
     let err = e
         .trees
         .work_turn_end(&e.dir, &e.file, &rules())
+        .now()
         .unwrap_err();
     assert!(err.to_string().contains("the journal is kept"), "{err}");
     assert_eq!(std::fs::read(&index).unwrap(), before, "left while locked");
@@ -1340,6 +1369,7 @@ fn the_journal_stays_through_the_final_ancestry_check() {
     assert!(
         e.trees
             .work_checkpoint(&e.dir, &e.file, "B", &rules())
+            .now()
             .is_err()
     );
     let made = e.head();
@@ -1587,6 +1617,7 @@ fn a_same_commit_switch_keeps_the_commit_out_of_the_other_index() {
     let err = e
         .trees
         .work_turn_end(&e.dir, &e.file, &rules())
+        .now()
         .unwrap_err();
     assert!(err.to_string().contains("the journal is kept"), "{err}");
     let made = e.branch_tip();
@@ -1788,7 +1819,12 @@ fn recovery_keeps_the_journal_until_its_ancestry_lookups_succeed() {
     e.stopped_at(Until::Ref);
     let made = e.head();
     e.flag("ancestry-off", true);
-    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    assert!(
+        e.trees
+            .work_turn_end(&e.dir, &e.file, &rules())
+            .now()
+            .is_err()
+    );
     let rec = e.record();
     assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
     assert_eq!(rec.pushed.as_deref(), Some(pushed.as_str()));
@@ -1928,6 +1964,7 @@ fn a_ref_lock_in_the_move_keeps_the_journal() {
     let err = e
         .trees
         .work_turn_end(&e.dir, &e.file, &rules())
+        .now()
         .unwrap_err();
     assert!(err.to_string().contains("the journal is kept"), "{err}");
     assert_eq!(
@@ -1946,6 +1983,7 @@ fn a_ref_lock_in_the_move_keeps_the_journal() {
     let err = e
         .trees
         .work_turn_end(&e.dir, &e.file, &rules())
+        .now()
         .unwrap_err();
     assert!(err.to_string().contains("the journal is kept"), "{err}");
     let made = e.record().committing.unwrap().commit;
@@ -2139,6 +2177,7 @@ fn a_running_git_defers_recovery_with_the_journal_kept() {
     let err = e
         .trees
         .work_turn_end(&e.dir, &e.file, &rules())
+        .now()
         .unwrap_err();
     assert!(err.to_string().contains("the journal is kept"), "{err}");
     assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
@@ -2163,6 +2202,7 @@ fn a_step_outside_the_bridges_pid_namespace_defers() {
         match e
             .trees
             .work_checkpoint(&e.dir, &e.file, "A", &r)
+            .now()
             .unwrap()
             .unwrap_err()
         {
@@ -2176,11 +2216,118 @@ fn a_step_outside_the_bridges_pid_namespace_defers() {
     let made = e.head();
     let mut r = rules();
     r.pid_ns = Some("pid:[1]".into());
-    let err = e.trees.work_turn_end(&e.dir, &e.file, &r).unwrap_err();
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &r)
+        .now()
+        .unwrap_err();
     assert!(err.to_string().contains("the journal is kept"), "{err}");
     assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
     assert_eq!(e.pushes(), 0);
     // In the bridge's own namespace: published.
     let done = e.turn_end().unwrap();
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}
+
+/// hgl-ai#2992: a forge that takes the connection and never answers.
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn a_push_with_no_answer_ends_whole_at_its_limit_and_stays_owed() {
+    use std::io::BufRead as _;
+    let e = env();
+    for name in ["line", "never"] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(e.root.join(name))
+            .status();
+        assert!(made.unwrap().success());
+    }
+    // The child and its parent keep the line open, so its end is the whole group's.
+    let r = e.root.display();
+    e.at(
+        "push",
+        &format!("exec 3>'{r}/line'; cat '{r}/never' & echo up >&3; wait\n"),
+    );
+    e.write("a.txt", "one\n");
+    let line = e.root.join("line");
+    let clock = async {
+        let up = tokio::task::spawn_blocking(move || {
+            let mut line = std::io::BufReader::new(std::fs::File::open(line).unwrap());
+            let mut up = String::new();
+            line.read_line(&mut up).unwrap();
+            assert_eq!(up, "up\n");
+            line
+        });
+        let line = up.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(600)).await;
+        line
+    };
+    let rules = rules();
+    let (out, mut line) = tokio::join!(e.trees.work_turn_end(&e.dir, &e.file, &rules), clock);
+    let why = out.unwrap_err().to_string();
+    assert!(
+        why.contains("push")
+            && why.ends_with("no answer within 600s: [roles] forge_answer is 600s"),
+        "{why}"
+    );
+    assert_eq!(line.read_line(&mut String::new()).unwrap(), 0);
+    let rec = e.record();
+    assert_eq!((rec.pending, rec.pushed), (Some(e.head()), None));
+    assert_eq!(e.pushes(), 0);
+
+    tokio::time::resume();
+    let done = e.trees.work_turn_end(&e.dir, &e.file, &rules).await;
+    assert!(done.unwrap().unwrap().pushed);
+    assert_eq!((e.pushes(), e.record().pending), (1, None));
+}
+
+/// hgl-ai#2991: a role that died between its merge and the launch. No model saw the merge,
+/// so nothing of it is committed as somebody's work, wherever the merge stopped.
+#[cfg(feature = "integration")]
+#[test]
+fn a_merge_that_no_model_was_shown_is_undone() {
+    let e = env();
+    e.write("both.txt", "ours\n");
+    e.turn_end().unwrap();
+    let before = e.head();
+    let base = commit(&e.git, &e.seed, "both.txt", "theirs\n", "main moved");
+    e.git
+        .run(&e.seed, ["push", "-q", "origin", "main"])
+        .unwrap();
+    e.trees.on_main(&base).now().unwrap();
+    for stopped_inside in [false, true] {
+        assert_eq!(e.trees.merge_main(&e.dir, &base).unwrap(), None);
+        let (at, conflicts) = e.trees.merging(&e.dir).unwrap().unwrap();
+        assert_eq!((at, conflicts.len()), (base.clone(), 1));
+        assert_eq!(conflicts[0].kind, "both sides added it");
+        assert!(conflicts[0].marked && !conflicts[0].pin);
+        if stopped_inside {
+            // Files written, and no merge state yet.
+            std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
+            e.write("new-on-main.txt", "theirs\n");
+        }
+        e.trees.drop_merge(&e.dir, false).unwrap();
+        assert_eq!((e.head(), e.status()), (before.clone(), String::new()));
+        assert_eq!(e.record().merging, None);
+    }
+
+    // Once shown, only an untouched one goes, and only after a failed run.
+    e.trees.merge_main(&e.dir, &base).unwrap();
+    let mut rec = e.record();
+    rec.merging.as_mut().unwrap().shown = true;
+    write_work(&e.dir, &rec).unwrap();
+    e.trees.drop_merge(&e.dir, false).unwrap();
+    e.write("both.txt", "settled\n");
+    e.trees.drop_merge(&e.dir, true).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(e.src().join("both.txt")).unwrap(),
+        "settled\n"
+    );
+    let done = e.turn_end().unwrap();
+    let parents = e
+        .git
+        .run(&e.src(), ["show", "-s", "--format=%P", &done.head])
+        .unwrap();
+    assert_eq!(parents.trim(), format!("{before} {base}"));
+    assert_eq!((e.status(), e.record().merging), (String::new(), None));
 }

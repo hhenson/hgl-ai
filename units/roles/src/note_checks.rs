@@ -11,7 +11,7 @@ fn refusal(message: impl std::fmt::Display) -> String {
 impl Trees {
     pub async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
         require_pushed(task.branch.as_deref(), head, |args| async move {
-            self.git.run(&self.checkout, args).map_err(refusal)
+            self.git.remote(&self.checkout, args).await.map_err(refusal)
         })
         .await?;
         if self.head().map_err(refusal)? != head {

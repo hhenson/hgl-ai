@@ -499,7 +499,7 @@ impl Bridge {
                     }
                     Some(done) = self.chores.join_next() => {
                         let (name, done) = done?;
-                        self.finish_chore(&name, done).await?;
+                        self.finish_chore(&name, done).await;
                     }
                     Some(retired) = self.state.retirements.join_next() => {
                         let (key, result) = retired?;

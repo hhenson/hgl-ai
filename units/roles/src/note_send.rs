@@ -1,5 +1,5 @@
 //! Inside a task turn the endpoint owns every header. It checks a review
-//! receipt here, and a Ready request at the writer's round end.
+//! receipt or a sign-off here, and a Ready request at the writer's round end.
 use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
@@ -107,7 +107,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
     })
 }
 
-fn check_target(d: &Draft, reviewer: bool) -> Result<()> {
+fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()> {
     ensure!(
         d.priority.as_deref().is_none_or(|p| p == "normal"),
         "a worker cannot prioritize"
@@ -116,15 +116,26 @@ fn check_target(d: &Draft, reviewer: bool) -> Result<()> {
         !d.body.trim().is_empty() && d.body.len() <= MAX_REQUEST_BYTES,
         "empty or oversized body"
     );
-    if reviewer {
+    if let Some(review) = review {
+        let (kinds, expected): (&[&str], _) = if review.signoff {
+            (
+                &["signoff", "blocked"],
+                "expected a sign-off or a blocked note for the coordinator",
+            )
+        } else {
+            (
+                &["receipt"],
+                "expected a reviewer receipt for the coordinator",
+            )
+        };
         ensure!(
-            d.kind == "receipt"
+            kinds.contains(&d.kind.as_str())
                 && matches!(d.to.as_deref(), None | Some("controller" | "coordinator"))
                 && d.build.is_none()
                 && d.run.is_none()
                 && d.times.is_none()
                 && d.unit.is_none(),
-            "expected a reviewer receipt for the coordinator"
+            "{expected}"
         );
     } else if matches!(d.kind.as_str(), "debug" | "write-tests") {
         ensure!(
@@ -180,7 +191,7 @@ impl TurnHandler<'_> {
 
     fn publish_for_task(&self, d: Draft) -> Result<Value> {
         let j = self.job;
-        check_target(&d, j.review.is_some())?;
+        check_target(&d, j.review.as_ref())?;
         let b = &j.binding;
         let head = self.trees.head()?;
         let mut about = j.task();
@@ -188,16 +199,18 @@ impl TurnHandler<'_> {
         let mut out = self.out.borrow_mut();
         let deferred = d.kind == "ready";
         let mut body = json!({"text":d.body});
-        let kind = match d.kind.as_str() {
-            "receipt" => {
-                let review = j.review.as_ref().context("not a review turn")?;
-                let scope = self.scope.context("no review checkout")?;
-                ensure!(out.messages.is_empty(), "already sent a receipt");
-                scope.check(self.trees, review)?;
-                about["pr"] = json!(review.pr);
+        if let Some(review) = &j.review {
+            let scope = self.scope.context("no review checkout")?;
+            ensure!(out.messages.is_empty(), "already answered the request");
+            scope.check(self.trees, review)?;
+            about["pr"] = json!(review.pr);
+            if d.kind != "blocked" {
                 body = scope.receipt(j, review, &d.body)?;
-                "evt.roles.receipt"
             }
+        }
+        let kind = match d.kind.as_str() {
+            "receipt" => "evt.roles.receipt",
+            "signoff" => "evt.roles.signoff",
             "debug" | "write-tests" => {
                 body["ask"] = json!(if d.kind == "debug" { "debug" } else { "tests" });
                 if let Some(build) = d.build {
@@ -232,9 +245,9 @@ impl TurnHandler<'_> {
         }
         // A local acknowledgement of the draft. No stream sequence or Ready
         // comment is available before the bridge publishes.
-        let env = json!({"id":id,"kind":kind,"v":if matches!(d.kind.as_str(),"done"|"receipt"){2}else{1},"about":about,
+        let env = json!({"id":id,"kind":kind,"v":if matches!(d.kind.as_str(),"done"|"receipt"|"signoff"){2}else{1},"about":about,
             "time":utc_now_stamp(),"sender":format!("bridge.{}",b.host),
-            "seat":if j.review.is_some() {"review"} else {"impl"},"worker":j.seat,"role":j.role});
+            "seat":j.seat["name"].as_str().unwrap_or(if j.review.is_some() {"review"} else {"impl"}),"worker":j.seat,"role":j.role});
         Ok(
             json!({"seq":0,"duplicate":false,"note":{"env":env,"body":body},"repo":j.repo(),
             "issue":j.issue(),"head":head,"main":self.scope.map(|s| &s.main),"family":b.family,"model":b.model,"runtime":b.runtime,
@@ -306,7 +319,7 @@ mod tests {
             .map(String::from)
             .collect::<Vec<_>>();
         let d = parse(&args, &mut std::io::empty()).unwrap();
-        check_target(&d, false).unwrap();
+        check_target(&d, None).unwrap();
         let v = serde_json::to_value(d).unwrap();
         for k in ["repo", "issue", "from", "head"] {
             assert!(v.get(k).is_none());
@@ -319,6 +332,7 @@ mod tests {
             "--kind blocked --priority high",
             "--kind assign",
             "--kind receipt",
+            "--kind signoff",
             "--kind debug --run x",
             "--kind write-tests --run 20261218-170500-9c2e41",
         ] {
@@ -327,7 +341,7 @@ mod tests {
                 .map(String::from)
                 .collect::<Vec<_>>();
             assert!(
-                check_target(&parse(&args, &mut std::io::empty()).unwrap(), false).is_err(),
+                check_target(&parse(&args, &mut std::io::empty()).unwrap(), None).is_err(),
                 "{draft}"
             );
         }

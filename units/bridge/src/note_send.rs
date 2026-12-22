@@ -312,6 +312,16 @@ impl Handler {
                 body[key] = self.cfg.binding[key].clone();
             }
         }
+        if kind == "evt.roles.signoff" && matches!(seat, kit::hub::Seat::Topic { .. }) {
+            // The envelope names the control seat alone, so no reader can see
+            // that the topic was another task's.
+            let own = seat::task(&seat);
+            ensure!(
+                own["repo"] == body["repo"]
+                    && own == json!({"repo":about.repo,"issue":about.issue}),
+                "another task"
+            );
+        }
         if kind == "evt.roles.question" {
             let thread = about.ask.as_deref().context("missing thread")?;
             ensure!(
@@ -451,7 +461,13 @@ impl Handler {
         if about != kit::About::default() {
             draft = draft.about(about);
         }
-        let draft = self.stamp(draft)?;
+        let draft = match &seat {
+            // The reviewer that a sign-off names has to be its envelope's seat.
+            kit::hub::Seat::Topic { name, .. } if kind == "evt.roles.signoff" => {
+                draft.from_seat(name, &self.cfg.role)
+            }
+            _ => self.stamp(draft)?,
+        };
         if kind.starts_with("req.") {
             self.current().await?;
             requests::submit(&self.bus, &self.doc, draft, false).await
@@ -888,6 +904,54 @@ mod relay_tests {
             p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap())
                 .is_empty()
         );
+    }
+
+    /// The lander and the coordinator credit a sign-off only where its reviewer
+    /// is the envelope's seat (#3383).
+    #[tokio::test(start_paused = true)]
+    async fn a_topics_signoff_is_stamped_as_its_control_seats_for_its_own_task() {
+        let (mut p, mut handler) = bound_relay().await;
+        handler.cfg.name = "topic.architect.demo.12".into();
+        handler.cfg.role = "architect".into();
+        let key = seat::document(&handler.cfg.name);
+        let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
+            "turn":{"id":"t1","end_id":"t1-end","notes":["one"],"prepared":{},
+                "started_at":"20261219T120000Z"}});
+        handler.bus.hub.doc_create(&key, value).await.unwrap();
+        handler.doc.lock().await.name = key;
+        let (examples, _) = p.contracts.examples("evt.roles.signoff.v2").unwrap();
+        let example = &examples
+            .iter()
+            .find(|e| e.file.ends_with("ok/v3-architect.json"))
+            .unwrap()
+            .value;
+        let message = json!({"kind":"evt.roles.signoff","about":example["env"]["about"],
+            "body":example["body"]});
+        for (path, value) in [
+            ("/about/issue", json!(13)),
+            ("/about/repo", json!("other")),
+            ("/about", json!({})),
+            ("/body/repo", json!("other")),
+        ] {
+            let mut other = message.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            let refused = handler.send(&other).await.unwrap_err();
+            assert_eq!(refused.to_string(), "another task", "{path}");
+        }
+        assert!(p.hub.stored().is_empty());
+        let sent = handler.send(&message).await.unwrap();
+        let id = sent["id"].as_str().unwrap();
+        let event = handler.bus.hub.fetch(id).await.unwrap().unwrap();
+        let control = kit::hub::Seat::Control {
+            name: "architect".into(),
+        };
+        assert_eq!(event.env.from_seat(), Some(control.clone()));
+        assert_eq!(event.body["reviewer"], json!(control));
+        assert_eq!(event.env.role.as_deref(), Some("architect"));
+        assert_eq!(event.body["model"], handler.cfg.binding["model"]);
+        let errors = p.contracts.check("evt.roles.signoff.v2", &event.to_json());
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[tokio::test(start_paused = true)]

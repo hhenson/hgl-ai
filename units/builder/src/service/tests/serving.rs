@@ -85,14 +85,6 @@ impl Site {
     }
 }
 
-/// Paused time moves only while nothing runs, so a wait that nothing can end
-/// ends here at once.
-pub(super) async fn soon<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(3600), wait)
-        .await
-        .unwrap_or_else(|_| panic!("{what} waits for ever"))
-}
-
 /// hgl-ai#3024
 #[tokio::test(start_paused = true)]
 async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
@@ -125,7 +117,7 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 
     site.worker.quiesce();
     drop(slot);
-    soon("the handover", site.worker.drained()).await;
+    site.worker.drained().await;
     for id in [SECOND, THIRD] {
         let row = site.saved(id).await;
         assert_eq!(row["status"], "queued", "{row}");
@@ -134,7 +126,7 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
 
     let next = Worker::new(Lane::new(site.fixture.lane.cfg.clone()).await.unwrap());
     next.reconcile_runs(site.h.clone()).await.unwrap();
-    soon("the successor", next.drained()).await;
+    next.drained().await;
     let fresh = site.saved(THIRD).await;
     assert_eq!(fresh["status"], "pass", "{fresh}");
     assert!(fresh["reused"].is_null(), "{fresh}");
@@ -467,6 +459,54 @@ async fn a_checkout_that_the_successor_cannot_see_is_freed_by_the_former_builder
     ownership.abort();
 }
 
+/// hgl-ai#3028, item 2: that successor takes the build and ends it after the former
+/// builder has seen that the build is still its own.
+#[tokio::test]
+async fn a_checkout_is_given_back_when_the_build_is_lost_during_its_recovery() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let root = site.fixture.root.clone();
+    let made = fs::read(root.join("make-response.json")).unwrap();
+    let made: Value = serde_json::from_slice(&made).unwrap();
+    let row = json!([{"host":"host-a","key":PLACE,"path":made["dir"],
+        "user":{"kind":"build","build":FIRST}}]);
+    fs::write(root.join("list.json"), "[]").unwrap();
+    // It does not hear of the takeover.
+    let ownership = site.worker.start(site.h.clone()).await.unwrap();
+    ownership.abort();
+    // Tree gives the checkout, but the answer is lost.
+    fs::write(root.join("make-response.json"), "{}").unwrap();
+    let preparing = site.memory.gate(&format!("wrote:{}", key(FIRST)));
+    site.submit(FIRST).await;
+    // Of the writes of the record, that of `taking_tree` is the last before tree is asked.
+    preparing.reached().await;
+    let preparing = {
+        let mut last = preparing;
+        while site.saved(FIRST).await["taking_tree"].is_null() {
+            let next = site.memory.gate(&format!("wrote:{}", key(FIRST)));
+            last.open();
+            next.reached().await;
+            last = next;
+        }
+        last
+    };
+    fs::write(root.join("list.json"), row.to_string()).unwrap();
+    let seen = site.memory.gate(&format!("get:{}", key(FIRST)));
+    preparing.open();
+    seen.reached().await;
+    let mut next = elsewhere(&site);
+    next.root = root.join("next");
+    let next = Worker::new(Lane::new(next).await.unwrap());
+    let ownership = next.start(site.h.clone()).await.unwrap();
+    let ended = site.saved(FIRST).await;
+    assert!(!pending(&ended), "{ended}");
+    assert!(!root.join("freed").exists());
+    seen.open();
+    site.worker.drained().await;
+    let freed = fs::read_to_string(root.join("freed")).unwrap();
+    assert!(freed.contains(PLACE) && freed.contains(FIRST), "{freed}");
+    ownership.abort();
+}
+
 /// hgl-ai#3028, item 2: a command that may never end keeps such a checkout.
 #[tokio::test(start_paused = true)]
 async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
@@ -494,7 +534,7 @@ async fn a_stop_does_not_wait_for_a_command_that_may_never_end() {
     // It is tried again until the stop.
     site.next_try().await;
     site.worker.quiesce();
-    soon("the stop", site.worker.drained()).await;
+    site.worker.drained().await;
     assert!(!root.join("freed").exists());
     let wake = owner::late_doc("host-a");
     assert!(site.h.doc_get(&wake).await.unwrap().is_some());
@@ -647,14 +687,14 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
         (follow, site.h.doc_watch(name).await.unwrap())
     };
     let mut next = async || shown.1.next().await.unwrap().unwrap().value;
-    let start = soon("the first figures", next()).await;
+    let start = next().await;
     assert_eq!(start["in_force"]["figures"]["step_pool_gib"], 32, "{start}");
     assert_eq!(start["in_force"]["pool_bytes"], 32u64 << 30);
 
     // A bad value, with a good one beside it: nothing changes, and the reason shows.
     // Before the build: paused time cannot end a wait while a step waits in its thread.
     let bad = set(json!({"step_pool_gib":{"host-a":40},"step_poll_ms":{"host-a":0}})).await;
-    let row = soon("the refused set", next()).await;
+    let row = next().await;
     assert_eq!(row["in_force"], start["in_force"]);
     let why = "step_poll_ms must be from 100 to 60000, not 0";
     assert_eq!(row["refused"], json!({"rules_revision":bad,"error":why}));
@@ -664,23 +704,23 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     let wait = crate::exec::ResourceWait::unbounded("the test", &Cancel::default());
     let _held = pool.build().provision(1 << 30, &wait).unwrap();
     site.submit(FIRST).await;
-    soon("the refusal", pool.blocked.notified()).await;
+    pool.blocked.notified().await;
 
     let good = set(json!({"step_pool_gib":{"host-a":40,"host-b":7},"later":{"host-a":1}})).await;
-    let row = soon("the new figures", next()).await;
+    let row = next().await;
     assert_eq!(row["in_force"]["figures"]["step_pool_gib"], 40, "{row}");
     assert_eq!(row["in_force"]["rules_revision"], good);
     assert_eq!(
         (&row["refused"], &row["unknown"]),
         (&Value::Null, &json!(["later"]))
     );
-    let ended = soon("the held step", site.ended(FIRST)).await;
+    let ended = site.ended(FIRST).await;
     assert_eq!(ended["status"], "pass", "{ended}");
     site.worker.drained().await;
 
     // Without the row the host file's figure is in force again.
     set(json!({})).await;
-    let row = soon("the host file's figures", next()).await;
+    let row = next().await;
     assert_eq!(row["in_force"]["figures"], start["in_force"]["figures"]);
     shown.0.abort();
 }
@@ -716,8 +756,8 @@ async fn figures_change_while_the_row_that_shows_them_cannot_be_written() {
     let pool = |row: &Value| row["in_force"]["figures"]["step_pool_gib"].clone();
     let follow = site.worker.follow_resources(h.clone()).await;
     let mut rows = h.doc_watch(ROW).await.unwrap();
-    let mut next = async || soon("the row", rows.next()).await.unwrap().unwrap().value;
-    let mut armed = async || soon("the retry", waits.recv()).await.unwrap();
+    let mut next = async || rows.next().await.unwrap().unwrap().value;
+    let mut armed = async || waits.recv().await.unwrap();
     let row = next().await;
     assert_eq!((pool(&row), &row["retry"]), (json!(32), &json!("30s")));
 
@@ -745,5 +785,50 @@ async fn figures_change_while_the_row_that_shows_them_cannot_be_written() {
     clock.advance(chrono::Duration::seconds(60));
     let row = next().await;
     assert_eq!((pool(&row), &row["refused"]), (json!(32), &Value::Null));
+    follow.abort();
+}
+
+/// hgl-ai#3311: the bucket of the rules is made again, so its revisions start again below
+/// the one in force. The figures there count after one retry, and each later change.
+#[tokio::test(start_paused = true)]
+async fn figures_are_followed_into_a_rules_bucket_made_again() {
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let clock = hgl_ai_kit::clock::ScriptedClock::at_epoch();
+    let (armed, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let memory = MemoryHub::new(Arc::new(Waits {
+        clock: clock.clone(),
+        armed,
+    }));
+    let h: Bus = Arc::new(memory.connect("builder"));
+    let rules = memory.connect("rules");
+    let name = "doc.rules.rules";
+    let kept = |n: u32| json!({"builder":{"step_peaks_kept":{"host-a":n}}});
+    let mut old = rules.doc_create(name, kept(60)).await.unwrap();
+    for n in 61..80 {
+        old = rules.doc_update(name, kept(n), old).await.unwrap();
+    }
+    let follow = site.worker.follow_resources(h.clone()).await;
+    let mut rows = h.doc_watch("doc.builder.resources.host-a").await.unwrap();
+    let mut next = async || {
+        let row = rows.next().await.unwrap().unwrap().value;
+        let now = &row["in_force"];
+        let kept = now["figures"]["step_peaks_kept"].as_u64();
+        (kept.unwrap(), now["rules_revision"].as_u64())
+    };
+    assert_eq!(next().await, (79, Some(old.0)));
+
+    memory.remake_stream("KV_doc_rules");
+    let new = rules.doc_create(name, kept(200)).await.unwrap();
+    assert!(new < old);
+    let retry = waits.recv().await.unwrap();
+    assert_eq!(retry, chrono::Duration::seconds(30));
+    clock.advance(retry);
+    assert_eq!(next().await, (200, Some(new.0)));
+    let later = rules.doc_update(name, kept(300), new).await.unwrap();
+    assert_eq!(next().await, (300, Some(later.0)));
     follow.abort();
 }

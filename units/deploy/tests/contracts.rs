@@ -35,7 +35,7 @@ async fn files_and_documents() {
             } else if name.starts_with("doc.builder.") {
                 "doc.builder.build.v2"
             } else {
-                "doc.tester.run.v1"
+                "doc.tester.run.v2"
             };
             schemas
                 .check(id, &h.doc_get(&name).await.unwrap().unwrap().value)
@@ -75,6 +75,19 @@ fn deploy_documents_round_trip_through_the_agent_and_service() {
                 assert!(errors.is_empty(), "{} {errors:?}", e.file.display());
             }
         }
+    }
+}
+
+// The record of a run does not say its version, so deploy reads each one as
+// the second. That must refuse no record that the first version allows.
+#[test]
+fn the_second_run_record_accepts_the_history_of_the_first() {
+    let mut c = Contracts::open(&[root()]).unwrap();
+    let (ok, _) = c.examples("doc.tester.run.v1").unwrap();
+    assert!(!ok.is_empty());
+    for e in ok {
+        let errors = c.check_value("doc.tester.run.v2", &e.value);
+        assert!(errors.is_empty(), "{} {errors:?}", e.file.display());
     }
 }
 

@@ -328,7 +328,7 @@ pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
     let mut cmd = unattended::command(&cfg.program, &cfg.env, UNATTENDED)
         .map_err(|e| NoVersion::other(format!("cannot prepare the CLI: {e}")))?;
     cmd.arg("--version").stderr(std::process::Stdio::null());
-    let (ok, bytes) = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout, cfg.cleanup())
+    let output = child::output(cmd, MAX_VERSION_OUTPUT, cfg.usage_timeout, cfg.cleanup())
         .await
         .map_err(|e| match e {
             Failure::Start(e) if e.kind() == std::io::ErrorKind::NotFound => NoVersion {
@@ -341,8 +341,8 @@ pub async fn version(cfg: &Config) -> Result<String, NoVersion> {
             Failure::TooLarge => NoVersion::other("the CLI gave no version"),
             Failure::TimedOut => NoVersion::other("the CLI's version was not given in time"),
         })?;
-    version_of(&String::from_utf8_lossy(&bytes))
-        .filter(|_| ok)
+    version_of(&String::from_utf8_lossy(&output.stdout))
+        .filter(|_| output.ok)
         .ok_or_else(|| NoVersion::other("the CLI gave no version"))
 }
 

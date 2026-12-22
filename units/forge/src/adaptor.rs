@@ -358,25 +358,26 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
     let number = delivery.number(&payload)?;
     let key = record::key(&repo.repo, number);
     let _guard = ingress.lock(&key).await;
+    let hub = ingress.hub.as_ref();
+    // Before anything replaces or drops what the hook shows: its labels are a
+    // sighting that the forge may not repeat. A changed inline comment can name
+    // a closing issue, and no event says so.
+    let names = delivery.shown(&payload);
+    let _fence = if !names.is_empty() || matches!(delivery, Delivery::Threads) {
+        let about = delivery.concerns(number, &payload);
+        let fence = ingress.risk.before(hub, &repo.repo, about, &names).await;
+        fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    } else {
+        None
+    };
     if let Delivery::Comment { pull } = delivery
         && payload["action"] != "deleted"
     {
-        let hub = ingress.hub.as_ref();
         record::resume(hub, &ingress.risk, &key).await?;
         if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
     }
-    let hub = ingress.hub.as_ref();
-    // A changed inline comment can name a closing issue, and no event says so.
-    let _fence = match delivery {
-        Delivery::Threads => {
-            let text = risk::Subject::Text(number);
-            let fence = ingress.risk.before(hub, &repo.repo, text, &[]).await;
-            fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        }
-        _ => None,
-    };
     let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
     let events = ingress
         .observations(

@@ -46,10 +46,13 @@ impl Bridge {
         let host = self.opts.host.clone();
         let lease = self.seats.values().any(|s| s.topics.contains_key(name));
         let bound = self.bound.get_mut(name).unwrap();
+        // A cleared topic still listed: its removal failed.
+        let listed = lease && bound.seen.get("cleared_by").is_some();
         if bound.chore != Chore::None
             || bound.running.is_some()
             || (!clears(&bound.seen, &host, lease)
-                && bindings::releasable(&bound.seen, &host).next().is_none())
+                && bindings::releasable(&bound.seen, &host).next().is_none()
+                && !listed)
         {
             return;
         }
@@ -67,15 +70,13 @@ impl Bridge {
             .spawn(async move { (chore.name.clone(), chore.run().await) });
     }
 
-    pub(super) async fn finish_chore(&mut self, name: &str, done: Result<()>) -> Result<()> {
-        if let Some(bound) = self.bound.get_mut(name) {
-            bound.chore = match done {
-                Ok(()) => Chore::None,
-                Err(error) => {
-                    tracing::warn!("{name} is still to be released or cleared: {error}");
-                    Chore::Failed
-                }
-            };
+    /// A failure of the chore, or of what follows it, is this seat's alone and
+    /// does not end the loop of them all. The chore comes again after a beat.
+    pub(super) async fn finish_chore(&mut self, name: &str, done: Result<()>) {
+        let Some(bound) = self.bound.get_mut(name) else {
+            return;
+        };
+        let after = async {
             bound.look(&self.bus).await?;
             // A topic leaves the list once its clearing is stated and marked.
             if bound.seen.get("cleared_by").is_some() {
@@ -83,8 +84,16 @@ impl Bridge {
                     seat.close_topic(&self.bus, name).await?;
                 }
             }
+            Ok::<_, anyhow::Error>(())
         }
-        Ok(())
+        .await;
+        bound.chore = match done.and(after) {
+            Ok(()) => Chore::None,
+            Err(error) => {
+                tracing::warn!("{name} is still to be released or cleared: {error:#}");
+                Chore::Failed
+            }
+        };
     }
 }
 

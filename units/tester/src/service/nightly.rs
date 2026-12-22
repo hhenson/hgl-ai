@@ -1,34 +1,119 @@
 //! Commit the whole tick before the first run. A later delivery must
 //! resume that selection even if the builder's inventory has changed.
+//! Its builds are frozen in the delivery. Their recipes come from builders
+//! that can be slow or away, so the worker reads those after it.
 use super::*;
 
-pub(super) async fn runs(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
-    let host = &lane.cfg.host;
-    let id = &m.env.id;
-    let name = format!("doc.tester.nightly.{id}");
-    let tick = json!({"env":m.env.fixed(),"body":m.body});
-    let read = || async { Ok(h.doc_get(&name).await?) };
-    let mut saved = match retry_unreachable(h, id, read).await? {
-        Some(doc) => doc,
-        None => {
-            let runs = select(h, lane, m).await?;
-            let plan = json!({"tick": tick, "host":host, "runs": runs});
-            ensure!(
-                serde_json::to_vec(&plan)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
-                "nightly plan exceeds hub document limit"
-            );
-            match h.doc_create(&name, plan).await {
-                Ok(_) => return Ok(runs),
-                Err(e @ (HubError::Conflict { .. } | HubError::Unreachable { .. })) => {
-                    retry_unreachable(h, id, read).await?.ok_or(e)?
+const PLANS: &str = "doc.tester.nightly.";
+// Where a plan stands. One of an older tester has no state, and its runs are
+// final.
+const CHOOSING: &str = "choosing";
+const QUEUING: &str = "queuing";
+const QUEUED: &str = "queued";
+
+impl Worker {
+    pub(super) async fn plan_night(&self, h: &dyn Hub, m: &Message) -> Result<()> {
+        let host = &self.lane.cfg.host;
+        let id = &m.env.id;
+        let name = format!("{PLANS}{id}");
+        let tick = json!({"env":m.env.fixed(),"body":m.body});
+        // Nothing here waits for a hub that is away. The kit gives the tick
+        // again, and takes requests until then.
+        let saved = match h.doc_get(&name).await? {
+            Some(doc) => doc.value,
+            None => {
+                let runs = select(h, &self.lane, m).await?;
+                let plan = json!({"tick":tick,"host":host,"runs":runs,"state":CHOOSING});
+                if serde_json::to_vec(&plan)?.len() > hgl_ai_kit::hub::nats::MAX_DOC_BYTES {
+                    let why = "nightly plan exceeds hub document limit";
+                    return Err(Refusal(why.into()).into());
                 }
+                match h.doc_create(&name, plan.clone()).await {
+                    Ok(_) => plan,
+                    Err(e @ (HubError::Conflict { .. } | HubError::Unreachable { .. })) => {
+                        h.doc_get(&name).await?.ok_or(e)?.value
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        ensure!(saved["tick"] == tick, "tick id names another nightly");
+        ensure!(saved["host"] == *host, "wrong nightly host");
+        if saved["state"] != QUEUED {
+            self.queue_night(name);
+        }
+        Ok(())
+    }
+
+    /// Finish a saved plan beside the service. Like a run it is active until
+    /// then, so a shutdown stops it and the next start takes it up.
+    fn queue_night(&self, name: String) {
+        self.activate(name, |worker, h, name, cancel| async move {
+            let finish = || worker.finish_night(h.as_ref(), &name, &cancel);
+            let Err(e) = finish().await else { return };
+            tracing::warn!(%name, %e, "nightly plan needs recovery");
+            let clock = h.clock();
+            let start = clock.now();
+            retry_on_clock(clock, start, &name, cancelled(&cancel), || async {
+                finish().await.map(Some)
+            })
+            .await
+        });
+    }
+
+    async fn finish_night(&self, h: &dyn Hub, name: &str, cancel: &Cancel) -> Result<()> {
+        loop {
+            let mut doc = h.doc_get(name).await?.context("missing nightly plan")?;
+            let runs: Vec<Value> = serde_json::from_value(doc.value["runs"].clone())?;
+            let next = match doc.value["state"].as_str() {
+                Some(QUEUED) => return Ok(()),
+                Some(CHOOSING) => {
+                    let chosen = tokio::select! {
+                        biased;
+                        _ = cancelled(cancel) => return Ok(()),
+                        chosen = choose(h, &self.lane, runs) => chosen?,
+                    };
+                    doc.value["runs"] = chosen.into();
+                    QUEUING
+                }
+                _ => {
+                    for run in runs {
+                        let id = field(&run, "id")?.to_owned();
+                        match self.queue(h, run, false).await {
+                            Ok(_) => {}
+                            Err(e) if e.is::<HubError>() => return Err(e),
+                            // No later try would take it, and the others are due.
+                            Err(e) => tracing::error!(%id, %e, "nightly run not queued"),
+                        }
+                    }
+                    QUEUED
+                }
+            };
+            doc.value["state"] = next.into();
+            match h.doc_update(name, doc.value, doc.revision).await {
+                // One that lost the race goes on from what won.
+                Ok(_) | Err(HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-    };
-    ensure!(saved.value["tick"] == tick, "tick id names another nightly");
-    ensure!(saved.value["host"] == *host, "wrong nightly host");
-    Ok(serde_json::from_value(saved.value["runs"].take())?)
+    }
+
+    /// Take up the plans that an earlier process left unfinished.
+    pub(super) async fn restore_nights(&self, h: &dyn Hub) -> Result<()> {
+        for name in h.doc_keys(PLANS).await? {
+            if *self.stop.borrow() {
+                break;
+            }
+            let Some(doc) = h.doc_get(&name).await? else {
+                continue;
+            };
+            let open = matches!(doc.value["state"].as_str(), Some(CHOOSING | QUEUING));
+            if open && doc.value["host"] == self.lane.cfg.host {
+                self.queue_night(name);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Why a recipe gave no answer, for the log.
@@ -40,6 +125,7 @@ fn why(e: &anyhow::Error) -> String {
     crate::redact::single_line(&text, HUB_MESSAGE)
 }
 
+/// A run for the newest whole artifact of each unit.
 async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
     let mut newest = std::collections::BTreeMap::new();
     for name in h.doc_keys(lane::BUILDS).await? {
@@ -80,28 +166,41 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
             newest.insert(k, (stamp, build));
         }
     }
-    // Ask for the recipes together: a builder that is away costs the tick
-    // one wait, not one for each unit.
-    let platform = crate::build::Platform::current().context("unsupported platform")?;
     let mut runs = Vec::new();
-    let read = newest.into_values().map(|((_, id), b)| async move {
-        let recipe = lane.recipe(h, &b).await;
-        (id, b, recipe)
+    for ((_, build), b) in newest.into_values() {
+        let id = next_id(m, &build);
+        let run = plan::event(h, &lane.cfg.host, &id, m, &b)?;
+        Worker::check_submission(&run).map_err(refusal)?;
+        runs.push(run);
+    }
+    Ok(runs)
+}
+
+/// Keep the runs whose artifact has a test for the night.
+async fn choose(h: &dyn Hub, lane: &Lane, runs: Vec<Value>) -> Result<Vec<Value>> {
+    let platform = crate::build::Platform::current().context("unsupported platform")?;
+    // Ask for the recipes together: a builder that is away costs the night
+    // one wait, not one for each unit.
+    let read = runs.into_iter().map(|run| async move {
+        let build = json!({"id":run["build"],"repo":run["repo"],"unit":run["unit"]});
+        let recipe = lane.recipe(h, &build).await;
+        (run, recipe)
     });
-    for (build, b, recipe) in futures::future::join_all(read).await {
+    let mut kept = Vec::new();
+    for (run, recipe) in futures::future::join_all(read).await {
         match recipe {
             Ok(r) if !crate::driver::has_night_tests(&r, platform) => continue,
             Ok(_) => {}
             // The run states what is wrong with its artifact. Leaving it
             // out here would hide a night that was due.
             Err(e) => {
+                let build = &run["build"];
                 tracing::warn!(%build, why = %why(&e), "night planned without its recipe");
             }
         }
-        let id = next_id(m, &build);
-        runs.push(plan::event(h, &lane.cfg.host, &id, m, &b)?);
+        kept.push(run);
     }
-    Ok(runs)
+    Ok(kept)
 }
 
 #[test]
