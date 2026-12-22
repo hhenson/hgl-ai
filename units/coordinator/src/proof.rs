@@ -570,6 +570,7 @@ impl Proofs {
         let rules = pool.rules;
         let contributors = history.writers.contributors()?;
         let after = history.ready_after();
+        let visit = history.visit_id();
         let mut past = Vec::new();
         let mut receipts = Vec::new();
         let mut objections = Vec::new();
@@ -691,7 +692,7 @@ impl Proofs {
                 continue;
             }
             past.push(s);
-            if !here || request.visit < after {
+            if !here || request.visit != visit {
                 continue;
             }
             if s.verdict == "findings" {

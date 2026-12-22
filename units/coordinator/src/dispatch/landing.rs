@@ -295,7 +295,7 @@ impl Dispatch {
         ask: &Ask<'_>,
     ) -> Result<()> {
         let (task, c) = (j.row.task.clone(), ask.change);
-        let visit = j.row.review.ready_after();
+        let visit = j.row.review.visit_id();
         let place = |rev: Revision| format!("{trigger}-{}-{}", rev.0, crate::review::scope(&task));
         let mut land = match &j.row.routing.land {
             Some(l) if l.stands(ask, visit) => l.clone(),

@@ -69,6 +69,7 @@ in the last slice.
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
+| `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds that one land request waits for the lander's reply. After them the lander's queue settles it |
 
@@ -211,29 +212,37 @@ of `crates/gh/src/routing.rs`, with `author_seats` and `current_seats` of
 slice 1. Bridge writers and lander events replace forge reads and comments.
 
 Work goes back for findings in a receipt that answers a request of the
-current visit, for a refusal with failure `checks_failed` or `build_failed`,
-and for a `CONFLICT`. Only the typed fields of `evt.lander.refused` count,
-and only with `retry` false at the current head. Any other refusal, a lander
-status, evidence for another visit and contradictory answers send nothing
-back. Contradictory answers still go to the controller.
+current visit, for a `BLOCKED` with failure `checks_failed` or
+`build_failed`, and for a `CONFLICT` with failure `blocked`. A `CONFLICT`
+with any other failure is refused as contradictory. Only the typed fields of
+`evt.lander.refused` count, and only with `retry` false at the current head.
+The request it answers must first be seen in this visit, and no later lander
+event may have named another main. Any other refusal, a lander status,
+evidence for another visit and contradictory answers send nothing back.
+Contradictory answers still go to the controller. A refusal that comes
+before its PR's task is known is kept with the PR until then.
 
 The author is the task's bound implementor, else the control seat whose
 topic the task is. Both get the note first, then the decision that names
 it. A control seat's topic never starts an implementor. A pin worker is
 never told. Its failure starts an implementor through the usual admission,
-where the pin update's own PR takes no second place. That order is bind,
-decision, note, and the pin's binding stays. With no room one `park`
+where only the pin update's own PR and slot are left out. A review bind that
+is still open is settled first, so that its reviewer counts. The order is
+bind, decision, note, and the pin's binding stays. With no room one `park`
 decision gives the reason, and each later event that routes the task tries
 again. An author that cannot be named goes to the controller.
 
-A send-back is made once for each visit and stays as decided. While it
-stands, no review goes out for that head. A later Ready there records one
-wait. A new head, or a push that returns to this one, starts a new visit
-and its review carries the earlier findings. A note that is out gets its
+A send-back is made once for each visit. It stays as decided once its note,
+decision or bind is out, and until then it is decided again from what is
+known. While it stands, no review goes out for that head. Each Ready that
+arrives there after the note records one wait. A new head, or a push that
+returns to this one, starts a new visit and its review carries the earlier
+findings. An earlier event that comes late starts none. A note that is out gets its
 decision even if the head has moved. A bind that has not won is made void.
 
 The note quotes the receipt from its EVT place, or the line saved in the
-task row once EVT has dropped it. Text is redacted and bounded. `branch`
+task row once EVT has dropped it. Text is redacted and bounded, first each
+part and then the whole note. What is cut keeps its EVT place. `branch`
 and `class` are left out, since no event here names them.
 
 These v2 tests are not ported:

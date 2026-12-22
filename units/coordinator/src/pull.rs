@@ -4,6 +4,7 @@
 use crate::{
     Task,
     events::{commit, timestamp},
+    refusal::{Refusal, Refusals},
 };
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Hub, Message, hub::is_repo};
@@ -146,8 +147,28 @@ impl Observation {
         }))
     }
 
+    /// The task proved to own the refused PR. Until one is proved, keep the
+    /// refusal with the PR's other facts.
+    pub async fn refused(hub: &dyn Hub, id: &str, r: &Refusal) -> Result<Option<Task>> {
+        let key = stage_key(&r.repo, r.pr)?;
+        let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
+            Some((stage, rev)) => (stage, Some(rev)),
+            None => (Stage::default(), None),
+        };
+        if let Some(issue) = staged.issue {
+            let repo = r.repo.clone();
+            return Ok(Some(Task { repo, issue }));
+        }
+        staged.refusals.record(id, r.clone(), None);
+        crate::evidence::save(hub, &key, revision, serde_json::to_value(&staged)?).await?;
+        Ok(None)
+    }
+
     // Refusal is permanent. A CAS miss instead leaves the event for redelivery.
-    pub async fn stage(&self, hub: &dyn Hub) -> Result<Result<Option<(Task, Pull)>, &'static str>> {
+    pub async fn stage(
+        &self,
+        hub: &dyn Hub,
+    ) -> Result<Result<Option<(Task, Staged)>, &'static str>> {
         let key = stage_key(&self.repo, self.number)?;
         let (mut staged, revision) = match crate::evidence::recover::<Stage>(hub, &key).await? {
             Some((stage, rev)) => (stage, Some(rev)),
@@ -172,7 +193,10 @@ impl Observation {
                     repo: self.repo.clone(),
                     issue,
                 },
-                staged.pull,
+                Staged {
+                    pull: staged.pull,
+                    refusals: staged.refusals,
+                },
             )
         })))
     }
@@ -189,6 +213,14 @@ fn stage_key(repo: &str, number: u64) -> Result<String> {
 struct Stage {
     issue: Option<u64>,
     pull: Pull,
+    #[serde(default)]
+    refusals: Refusals,
+}
+
+/// What a task takes over with its PR.
+pub(crate) struct Staged {
+    pub pull: Pull,
+    pub refusals: Refusals,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -217,6 +249,9 @@ struct Stamp {
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
+    /// The push that returned to this head, or 0 on the head's first visit.
+    /// Unlike a place, no earlier event that comes late can move it.
+    pub visit: u64,
     pub awaiting_push: bool,
     // Visit history survives invalidation of the usable evidence below.
     had_binding_or_read: bool,
@@ -393,6 +428,7 @@ impl Pull {
                 if returning {
                     retired.remove(head);
                     c.ready_after = at;
+                    c.visit = push.unwrap_or_default();
                     if let Some(read) = pending_read
                         && !matches!((read.issue, stamp.issue), (Some(a), Some(b)) if a != b)
                     {
