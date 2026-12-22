@@ -1,6 +1,10 @@
 # hgl-ai: format, lint, test, as AGENTS.md and the release check run them.
 # Linux and macOS only: the binary does not build on Windows (crates/cap is Unix).
 # Import: hgl-ai build recipe import recipes/hgl-ai.toml
+# memcap_gb (hgl-ai#1654): a cap over 1.5 times its step's highest recorded `peak_bytes`
+# is 1.3 times that peak, in GiB rounded up, at least 4 (it is also each process's address
+# space limit). Peaks are from the `build list` records of 2026-12-02 to 2026-12-22.
+# A cap that a recorded run reached is left alone.
 repo = "hgl-ai"
 env = { CARGO_TERM_COLOR = "never" }
 
@@ -27,7 +31,8 @@ paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".c
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 cargo_group = "workspace"
 parallel_safe = true
-memcap_gb = 40
+# Highest peak 22.62 GiB of 35 runs (Linux 22.62, macOS 9.90).
+memcap_gb = 30
 time = "40m"
 parser = "cargo"
 needs = ["tool:cargo"]
@@ -74,7 +79,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", "release.toml", "containers/versions.toml", ".github/workflows/release.yml"]
 cargo_group = "clippy"
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 6.10 GiB of 40 runs (Linux 6.10, macOS 5.55).
+memcap_gb = 8
 time = "30m"
 parser = "cargo"
 needs = ["tool:cargo"]
@@ -256,7 +262,8 @@ platforms = ["linux"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
 cargo_group = "v3"
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 10.31 GiB of 250 runs (Linux 10.31).
+memcap_gb = 14
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
@@ -344,7 +351,8 @@ platforms = ["linux", "macos"]
 paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "recipes/*.toml"]
 cargo_group = "role-image"
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 9.08 GiB of 32 runs (Linux 9.08, macOS 4.29).
+memcap_gb = 12
 time = "20m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -438,7 +446,8 @@ platforms = ["linux", "macos"]
 paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 parallel_safe = true
-memcap_gb = 32
+# Highest peak 14.80 GiB of 29 runs (Linux 14.80, macOS 9.40).
+memcap_gb = 20
 time = "40m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server"]
@@ -492,7 +501,8 @@ platforms = ["linux", "macos"]
 paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/deployment-literals.tsv", "ci/fixtures.sh", "ci/publish-release.sh", "ci/release-package.sh", "ci/release-plan.sh", "ci/release-tap.sh", "ci/structure-baseline.tsv", "ci/tap-app-token.sh", "ci/test-release.sh", "ci/test-sleeps-baseline.tsv", "ci/test-time-baseline.tsv", "ci/timer-loops-baseline.tsv", "ci/verify-release.sh", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 parallel_safe = true
-memcap_gb = 32
+# Highest peak 19.02 GiB of 18 runs (Linux 19.02, macOS 3.88).
+memcap_gb = 25
 time = "40m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server"]
@@ -502,7 +512,8 @@ name = "server-install-pty-integration"
 run = "cargo test --locked -p hgl-ai --features integration-tests --test server_install_pty"
 platforms = ["linux"]
 paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml"]
-memcap_gb = 16
+# Highest peak 1.32 GiB of 7 runs (Linux 1.32).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -513,7 +524,8 @@ run = "cargo test -p hgl-ai-tree --locked --features integration-tests -- a_stal
 platforms = ["linux", "macos"]
 paths = ["crates/tree/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.48 GiB of 15 runs (Linux 0.32, macOS 2.48).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -527,7 +539,8 @@ cargo test --locked -p hgl-ai --features integration-tests --test bridge_cli tre
 platforms = ["linux", "macos"]
 paths = ["crates/tree/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/hgl-ai/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "Cargo.*", ".cargo/config.toml", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 32
+# Highest peak 5.37 GiB of 15 runs (Linux 5.37, macOS 3.82).
+memcap_gb = 7
 time = "20m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server"]
@@ -565,7 +578,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test build_c
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 2.67 GiB of 15 runs (Linux 2.67, macOS 1.14).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -596,7 +610,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/build/**", "crates/build-client/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 4.86 GiB of 16 runs (Linux 4.86, macOS 2.87).
+memcap_gb = 7
 time = "20m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -634,7 +649,8 @@ platforms = ["linux"]
 paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/service/**", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 1.25 GiB of 3 runs (Linux 1.25).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git"]
@@ -669,7 +685,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 3.42 GiB of 14 runs (Linux 3.42, macOS 2.24).
+memcap_gb = 5
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -687,7 +704,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.93 GiB of 13 runs (Linux 2.93, macOS 1.29).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -698,7 +716,8 @@ run = "cargo test -p hgl-ai-install --locked --features integration-tests --test
 platforms = ["linux"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "packaging/hub-deploy/**", "packaging/hgl-approve-and-merge", "packaging/hgl-builder-step", "packaging/hgl-buildwatch", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
-memcap_gb = 8
+# Highest peak 1.32 GiB of 5 runs (Linux 1.32).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:podman", "tool:jq", "tool:flock", "tool:unshare", "tool:setpriv", "tool:prlimit", "tool:setsid", "tool:mount", "tool:getent", "tool:timeout", "tool:sync", "tool:sha256sum", "tool:install", "tool:truncate"]
@@ -711,7 +730,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/config/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.13 GiB of 5 runs (Linux 0.09, macOS 0.13).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -740,7 +760,8 @@ fi
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/install/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 1.32 GiB of 9 runs (Linux 1.32, macOS 0.69).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -761,7 +782,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/config/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "recipes/hgl-ai.toml"]
 cargo_group = "checks"
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.22 GiB of 5 runs (Linux 1.62, macOS 2.22).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -773,7 +795,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test closed_
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/src/main.rs", "crates/hgl-ai/tests/closed_stdout.rs", "crates/hgl-ai/Cargo.toml", "crates/output/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 0.29 GiB of 6 runs (Linux 0.15, macOS 0.29).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -814,7 +837,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test build_c
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.65 GiB of 12 runs (Linux 0.52, macOS 0.65).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -852,7 +876,8 @@ paths = [
     ".github/workflows/ci.yml",
 ]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 5.20 GiB of 14 runs (Linux 0.34, macOS 5.20).
+memcap_gb = 7
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -894,7 +919,8 @@ platforms = ["linux"]
 paths = ["crates/install/**", "crates/config/**", "crates/test-hub/**", "crates/hgl-ai/tests/forge_restore_gate_live.rs", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 1.32 GiB of 2 runs (Linux 1.32).
+memcap_gb = 4
 time = "15m"
 parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-server"]
@@ -907,7 +933,8 @@ env = { HGL_AI_REQUIRE_TWO_UID = "1" }
 platforms = ["linux"]
 paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "crates/install/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/proto/**", "examples/forge-landing.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 3.24 GiB of 5 runs (Linux 3.24).
+memcap_gb = 5
 time = "15m"
 parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:nats-server", "tool:podman"]
@@ -929,7 +956,8 @@ run = "cargo test --locked -p hgl-ai-seats --features integration-tests --lib th
 platforms = ["macos"]
 paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 1.29 GiB of 5 runs (macOS 1.29).
+memcap_gb = 4
 time = "10m"
 parser = "cargo"
 needs = ["tool:cargo"]
@@ -951,7 +979,8 @@ run = "cargo test --locked -p hgl-ai-roles --features integration-tests --lib te
 platforms = ["linux", "macos"]
 paths = ["skill/controller-runbook.md", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 1.65 GiB of 14 runs (Linux 0.34, macOS 1.65).
+memcap_gb = 4
 time = "10m"
 parser = "cargo"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -962,7 +991,8 @@ run = "cargo test -p hgl-ai-roles --locked --features integration-tests tests::k
 platforms = ["linux", "macos"]
 paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.15 GiB of 14 runs (Linux 0.10, macOS 0.15).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -973,7 +1003,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli
 platforms = ["linux", "macos"]
 paths = ["crates/owner/**", "crates/hgl-ai/src/cmd/owner.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/proto/src/runbook.rs", "crates/bus/src/feed.rs", "crates/test-hub/**", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.53 GiB of 6 runs (Linux 2.53, macOS 1.60).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -985,7 +1016,8 @@ run = "cargo test -p hgl-ai-roles --locked --features integration-tests tests::c
 platforms = ["linux", "macos"]
 paths = ["crates/roles/src/prompt.rs", "crates/roles/src/turn.rs", "crates/seats/src/lib.rs", "crates/roles/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.33 GiB of 8 runs (Linux 0.10, macOS 0.33).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -1019,7 +1051,8 @@ run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- li
 platforms = ["linux", "macos"]
 paths = ["crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 0.51 GiB of 12 runs (Linux 0.37, macOS 0.51).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1030,7 +1063,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/src/cmd/note.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.25 GiB of 12 runs (Linux 2.25, macOS 1.57).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1041,7 +1075,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/usage/**", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 3.72 GiB of 13 runs (Linux 0.14, macOS 3.72).
+memcap_gb = 5
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1052,7 +1087,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.20 GiB of 11 runs (Linux 0.18, macOS 0.20).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1063,7 +1099,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/install/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.22 GiB of 13 runs (Linux 0.19, macOS 0.22).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1075,7 +1112,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/tree/**", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.36 GiB of 13 runs (Linux 0.23, macOS 0.36).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1086,7 +1124,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/config/**", "crates/tree/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.31 GiB of 13 runs (Linux 0.22, macOS 0.31).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1097,7 +1136,8 @@ run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- li
 platforms = ["linux", "macos"]
 paths = ["release.toml", "crates/release/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/github/git.rs", "crates/forge/src/forge/version_only.rs", "crates/gh/src/tests/live/bump*.rs", "crates/gh/src/tier.rs", "crates/forge/src/exec.rs", "crates/forge/src/guard.rs", "crates/bus/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 1.72 GiB of 8 runs (Linux 1.72, macOS 1.21).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1110,7 +1150,8 @@ run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- fo
 platforms = ["linux"]
 paths = ["crates/forge/src/forge/forgejo.rs", "crates/forge/src/forge/forgejo/**", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/forge/src/forge/private_text.rs", "crates/forge/src/forge/write.rs", "crates/hgl-ai/src/cmd/forge.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/forge/tests/forgejo_live_write/**", "crates/gh/src/thread_resolve.rs", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/install/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 0.59 GiB of 5 runs (Linux 0.59).
+memcap_gb = 4
 time = "15m"
 parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:nats-server"]
@@ -1122,7 +1163,8 @@ run = "cargo test -p hgl-ai-forge --locked --features integration-tests --lib --
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/src/cmd/gh/release_back*", "crates/forge/src/forge/github/app.rs", "crates/forge/src/forge/github/app/**", "examples/release-back*.toml", "packaging/release-back/**", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.10 GiB of 5 runs (Linux 0.07, macOS 0.10).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:openssl"]
@@ -1135,7 +1177,8 @@ run = "cargo test -p hgl-ai-release --locked --features integration-tests --lib 
 platforms = ["linux", "macos"]
 paths = ["crates/release/**", "crates/build-client/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/release_back.rs", "crates/forge/src/forge/github/release_back.rs", "crates/forge/src/forge/forgejo/release_back.rs", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.32 GiB of 11 runs (Linux 2.32, macOS 1.37).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1162,7 +1205,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/bus/**", "crates/install/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 3.18 GiB of 12 runs (Linux 3.18, macOS 1.53).
+memcap_gb = 5
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1179,7 +1223,8 @@ cargo test -p hgl-ai-console --locked --features integration-tests --lib -- serv
 platforms = ["linux", "macos"]
 paths = ["crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/notify/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 3.23 GiB of 11 runs (Linux 3.23, macOS 1.97).
+memcap_gb = 5
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1192,7 +1237,8 @@ run = "cargo test -p hgl-ai-slack --locked --features integration-tests --lib --
 platforms = ["linux", "macos"]
 paths = ["crates/slack/**", "crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 2.97 GiB of 11 runs (Linux 2.97, macOS 2.16).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1226,7 +1272,8 @@ cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
 platforms = ["linux", "macos"]
 paths = ["crates/roles/**", "crates/bridge/**", "crates/seats/**", "crates/watchers/**", "crates/tree/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/usage/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 0.21 GiB of 13 runs (Linux 0.15, macOS 0.21).
+memcap_gb = 4
 time = "10m"
 parser = "cargo"
 needs = ["tool:cargo", "tool:git"]
@@ -1255,7 +1302,8 @@ cargo test -p hgl-ai-roles --locked --features integration-tests --lib -- tests:
 platforms = ["linux", "macos"]
 paths = ["crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/cap/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 8
+# Highest peak 1.35 GiB of 6 runs (Linux 1.35, macOS 0.83).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
@@ -1266,7 +1314,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --bin hgl-ai -
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 0.49 GiB of 10 runs (Linux 0.36, macOS 0.49).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1277,7 +1326,8 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --bin hgl-ai -
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/src/cmd/backtest.rs", "crates/hgl-ai/src/cmd/backtest/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 0.17 GiB of 10 runs (Linux 0.11, macOS 0.17).
+memcap_gb = 4
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
@@ -1296,7 +1346,8 @@ platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "checkout-target"
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 9.21 GiB of 13 runs (Linux 9.21, macOS 3.96).
+memcap_gb = 12
 time = "40m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1314,7 +1365,8 @@ cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --t
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
-memcap_gb = 32
+# Highest peak 4.35 GiB of 12 runs (Linux 4.35, macOS 2.33).
+memcap_gb = 6
 time = "40m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
@@ -1392,7 +1444,8 @@ paths = [
     ".github/workflows/ci.yml",
 ]
 parallel_safe = true
-memcap_gb = 16
+# Highest peak 2.58 GiB of 12 runs (Linux 2.58, macOS 1.89).
+memcap_gb = 4
 time = "30m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
