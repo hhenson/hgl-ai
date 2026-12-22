@@ -896,6 +896,47 @@ fn only_the_all_models_week_bucket_counts_for_a_weekly_guard() {
 }
 
 #[test]
+fn a_guard_names_the_scope_that_holds_the_model_of_an_agy_login() {
+    let mut f = fixtures();
+    f.rules.accounts.get_mut("b").unwrap().runtime = "agy".into();
+    f.usage[1].runtime = "agy".into();
+    // The windows of units/seat-agy/fixtures/agy-usage.txt.
+    f.usage[1].buckets = serde_json::from_value(json!([
+        {"scope":"gemini","window":"week","used_pct":19.0},
+        {"scope":"gemini","window":"5h","used_pct":10.0},
+        {"scope":"claude+gpt","window":"week","used_pct":10.0},
+        {"scope":"claude+gpt","window":"5h","used_pct":100.0}
+    ]))
+    .unwrap();
+    let why = f.select(1, "review-final").unwrap_err();
+    assert!(
+        why.contains(r#"no collected usage for final: the reading has only the scopes {"claude+gpt", "gemini"}"#),
+        "{why}"
+    );
+
+    f.rules.usage_dispatch = serde_json::from_value(json!({"guards":{"b":{
+        "runtime":"agy","profile":"b","model":"final","account":"0123456789ab","max_age_s":1800,
+        "limits":[{"scope":"gemini","window":"week","stop_at_pct":90}]
+    }}}))
+    .unwrap();
+    assert_eq!(f.select(1, "review-final").unwrap().host, "b");
+    f.usage[1].buckets[0].used_pct = 90.;
+    let why = f.select(1, "review-final").unwrap_err();
+    assert!(why.contains("gemini week is 90% used"), "{why}");
+
+    // A spent window of the scope counts, also one that the guard does not list.
+    f.usage[1].buckets[0].used_pct = 19.;
+    f.usage[1].buckets[1].used_pct = 100.;
+    let why = f.select(1, "review-final").unwrap_err();
+    assert!(why.contains("account spent"), "{why}");
+
+    // A guard counts for its own model alone.
+    f.usage[1].buckets[1].used_pct = 10.;
+    let why = f.select(1, "debug").unwrap_err();
+    assert!(why.contains("no collected usage for frontier"), "{why}");
+}
+
+#[test]
 fn a_window_without_a_threshold_still_needs_unused_allowance() {
     for limit in [
         json!({"scope":"all","window":"session"}),

@@ -3,7 +3,7 @@
 use crate::Account;
 use hgl_ai_kit::{Time, clock::parse_stamp};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Deserialize)]
 pub struct UsageRecord {
@@ -117,7 +117,6 @@ impl Policy {
         }) {
             return Err("account reserved".into());
         }
-        let applies = |scope: &str| scope == "all" || scope == model;
         let exhausted = |scope: &str| {
             record
                 .exhaustion
@@ -127,11 +126,12 @@ impl Policy {
         if record.limit_reached.is_some() || exhausted("all") || exhausted(model) {
             return Err("account spent".into());
         }
-        for guard in self
-            .guards
-            .values()
-            .filter(|g| g.profile == login && g.runtime == record.runtime && g.model == model)
-        {
+        let guards = || {
+            self.guards
+                .values()
+                .filter(|g| g.profile == login && g.runtime == record.runtime && g.model == model)
+        };
+        for guard in guards() {
             if guard.account != record.account
                 || (now - observed).num_seconds() > guard.max_age_s
                 || (now - collected).num_seconds() > guard.max_age_s
@@ -159,13 +159,26 @@ impl Policy {
                 }
             }
         }
-        let pct = used(
-            record
-                .buckets
-                .iter()
-                .filter(|b| applies(&b.scope))
-                .map(|b| b.used_pct),
-        )?;
+        // A vendor may report a model under a scope of its own (AGY: `gemini`).
+        // Only a guard says which scope holds the model.
+        let applies = |scope: &str| {
+            scope == "all"
+                || scope == model
+                || guards().any(|g| g.limits.iter().any(|l| l.scope == scope))
+        };
+        let mut counted = record
+            .buckets
+            .iter()
+            .filter(|b| applies(&b.scope))
+            .map(|b| b.used_pct)
+            .peekable();
+        if counted.peek().is_none() && !record.buckets.is_empty() {
+            let scopes: BTreeSet<_> = record.buckets.iter().map(|b| &b.scope).collect();
+            return Err(format!(
+                "no collected usage for {model}: the reading has only the scopes {scopes:?}, and no guard names one"
+            ));
+        }
+        let pct = used(counted)?;
         if pct >= 100.0 {
             return Err("account spent".into());
         }
