@@ -673,6 +673,23 @@ impl Dispatch {
         }
         Ok(())
     }
+
+    /// Read the slots and PR links that `state` holds into the snapshot.
+    async fn slots(hub: &dyn Hub, s: &mut Snapshot) -> Result<Vec<(Task, Value)>> {
+        let mut tasks = Vec::new();
+        for doc in documents(hub, "doc.state.task.").await? {
+            let task: Task = serde_json::from_value(doc.clone())?;
+            if doc["slot"].is_object() {
+                s.slots.insert(task.clone());
+            }
+            if let Some(n) = doc["pr"]["number"].as_u64() {
+                s.task_prs.insert(task.clone(), n);
+            }
+            tasks.push((task, doc));
+        }
+        Ok(tasks)
+    }
+
     async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
         Ok(documents(hub, "doc.usage.account.")
             .await?
@@ -689,14 +706,7 @@ impl Dispatch {
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
         let mut queued = None;
-        for doc in documents(hub, "doc.state.task.").await? {
-            let task: Task = serde_json::from_value(doc.clone())?;
-            if doc["slot"].is_object() {
-                s.slots.insert(task.clone());
-            }
-            if let Some(n) = doc["pr"]["number"].as_u64() {
-                s.task_prs.insert(task.clone(), n);
-            }
+        for (task, doc) in Self::slots(hub, s).await? {
             if task == row.task {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
@@ -783,6 +793,11 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        // Keep no copy of a refusal's text that is not masked and cut.
+        let fact = match fact {
+            Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
+            fact => fact,
+        };
         if matches!(fact, Fact::Rules | Fact::Main) || m.env.kind == "evt.lander.landed" {
             let repo = if matches!(fact, Fact::Rules) {
                 None
@@ -810,13 +825,12 @@ impl Dispatch {
         }
         let (task, initial) = if let Fact::Pull(o) = &fact {
             match o.stage(hub).await? {
-                Ok(Some((task, pull))) => (task, Some(pull)),
+                Ok(Some((task, staged))) => (task, Some(staged)),
                 Ok(None) => return Ok(Handled::Done),
                 Err(why) => return Ok(Handled::Refused(why.into())),
             }
         } else if let Fact::Refusal(r) = &fact {
-            // A refusal answers an ask for a PR whose task was proved first.
-            match crate::pull::Observation::owner(hub, &r.repo, r.pr).await? {
+            match crate::pull::Observation::refused(hub, &m.env.id, r).await? {
                 None => return Ok(Handled::Done),
                 Some(task) if r.issue.is_some_and(|n| n != task.issue) => {
                     return Ok(Handled::Refused("conflicting PR owner".into()));
@@ -841,7 +855,7 @@ impl Dispatch {
         m: &Message,
         fact: Fact,
         task: Task,
-        initial: Option<crate::pull::Pull>,
+        initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
         let tuning = self.tuning.get();
         let (mut journal, revision) =
@@ -883,9 +897,8 @@ impl Dispatch {
                 false
             }
             Fact::Refusal(refusal) => {
-                let after = row.review.visit().map_or(0, |(_, _, after)| after);
-                let refusal = refusal.bound(tuning.lander_text_bytes);
-                row.refusals.record(&m.env.id, refusal, after);
+                let now = row.review.visit();
+                row.refusals.record(&m.env.id, refusal, now.as_ref());
                 false
             }
             Fact::Receipt(_, proof) => {
@@ -899,10 +912,17 @@ impl Dispatch {
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                if let Some(order) = self.told_before(hub, row, m).await? {
+                    row.routing.repeated.push((trigger, order));
+                }
                 false
             }
             Fact::Pull(o) => {
-                match row.review.observe(hub, &o, initial.unwrap()).await? {
+                let staged = initial.context("missing staged PR")?;
+                if !row.review.has_pull() {
+                    row.refusals.absorb(staged.refusals, task.issue);
+                }
+                match row.review.observe(hub, &o, staged.pull).await? {
                     Err(why) => return Ok(Handled::Refused(why.into())),
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,

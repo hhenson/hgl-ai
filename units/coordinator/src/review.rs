@@ -21,6 +21,16 @@ pub(crate) struct History {
     pub step: Option<ReviewDecision>,
 }
 
+/// One stay of a PR at a head.
+pub(crate) struct Visit {
+    pub pr: u64,
+    pub head: String,
+    /// The same however late an earlier event comes.
+    pub id: u64,
+    /// The EVT place after which evidence can belong to it.
+    pub after: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Ready {
     at: u64,
@@ -87,12 +97,26 @@ impl History {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }
 
-    /// The open PR, its head and the EVT place its visit starts after.
-    /// Evidence and decisions for another visit never apply to this one.
-    pub fn visit(&self) -> Option<(u64, String, u64)> {
+    /// Which visit of its head the PR is on.
+    pub fn visit_id(&self) -> u64 {
+        self.pull.as_ref().map_or(0, |p| p.current().visit)
+    }
+
+    /// The open PR's current visit. Evidence and decisions for another one
+    /// never apply to it.
+    pub fn visit(&self) -> Option<Visit> {
         let pull = self.pull.as_ref().filter(|p| !p.closed)?;
         let current = pull.current();
-        Some((pull.number, current.head?.clone(), current.ready_after))
+        Some(Visit {
+            pr: pull.number,
+            head: current.head?.clone(),
+            id: current.visit,
+            after: current.ready_after,
+        })
+    }
+
+    pub fn has_pull(&self) -> bool {
+        self.pull.is_some()
     }
 
     pub fn active(&self) -> bool {
