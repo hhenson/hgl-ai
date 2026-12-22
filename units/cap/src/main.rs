@@ -45,6 +45,9 @@ pub struct Args {
     /// A writable directory. Repeat for the binding's own session.
     #[arg(long, value_name = "DIR")]
     writable: Vec<PathBuf>,
+    /// A directory to read and never write. For fetch, a checkout.
+    #[arg(long, value_name = "DIR")]
+    readable: Vec<PathBuf>,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -99,6 +102,7 @@ fn run(args: Args) -> std::io::Result<i32> {
     let launch = sandbox::Launch::prepare(
         args.profile,
         &args.writable,
+        &args.readable,
         &executable,
         &args.command[1..],
     )?;

@@ -8,7 +8,8 @@ The builder keeps the remote helper, fetch and cache layout. There is no hub cli
 
 ```
 hgl-ai cap SIZE [--time DUR] [--kill-after DUR] [--no-address-limit]
-    [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]... -- CMD...
+    [--soft SIZE] [--soft-time DUR] [--profile NAME] [--writable DIR]...
+    [--readable DIR]... -- CMD...
 ```
 
 `cmd.cap.run.v1` uses stderr. Each soft threshold emits one JSON warning.
@@ -16,9 +17,9 @@ A run ends with one JSON result including the command status, limit flags
 and measured peak when available. A launch or usage error ends with an error
 line instead. The child inherits stdin, stdout and stderr.
 
-With neither a profile nor a writable directory the run is unsandboxed.
+With no profile and no directory the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
-`build`, `test` and `fetch`. Writable directories alone select `seat`.
+`build`, `test` and `fetch`. Directories alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
 second. A reviewer can omit the test tree and grant only its session.
 `seat-codex run` can read the login's regular `auth.json` file only when
@@ -31,8 +32,13 @@ The CLI uses the binding as its home. Other seat adaptors use the
 `seat-codex` link check for `.credentials.json`. The adaptor's
 `--cwd` and `--binding` add read access only, in either split or `=VALUE`
 form. A sandboxed child gets a private directory for `TMPDIR` and
-`CLAUDE_CODE_TMPDIR`. For fetch, the first named directory is the read-only
-checkout. Additional writable grants must be disjoint from the checkout.
+`CLAUDE_CODE_TMPDIR`.
+
+`--readable` grants a directory to read and never write, in every profile. A
+readable directory that is or is inside a writable one is refused. A step may
+write a build directory inside its readable source. For fetch each readable
+directory is a checkout, and no writable grant may overlap it. A writable
+directory is writable wherever it stands. Neither flag accepts a link.
 
 Linux requires Landlock ABI 3 for filesystem grants. It grants read access
 to the resolver file even when the system keeps it outside `/etc`.

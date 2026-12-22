@@ -320,9 +320,9 @@ fn fetch_reads_the_checkout_and_writes_only_to_disjoint_grants() {
         "--profile",
         "fetch",
         "--writable",
-        "work",
-        "--writable",
         "cache",
+        "--readable",
+        "work",
         "--",
         "sh",
         "-ec",
@@ -345,25 +345,172 @@ fn fetch_rejects_overlapping_writes_before_exec() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::create_dir_all(root.join("work/src")).unwrap();
-    for extra in [".", "work", "work/src"] {
-        let args = [
-            "1G",
-            "--profile",
-            "fetch",
-            "--writable",
-            "work",
-            "--writable",
-            extra,
+    std::fs::create_dir(root.join("other")).unwrap();
+    // The second checkout is held to the same rule as the first.
+    for first in ["work", "other"] {
+        for extra in [".", "work", "work/src"] {
+            let args = [
+                "1G",
+                "--profile",
+                "fetch",
+                "--readable",
+                first,
+                "--readable",
+                "work",
+                "--writable",
+                extra,
+                "--",
+                "echo",
+                "ran",
+            ];
+            let out = cap(&args).current_dir(root).output().unwrap();
+            assert_eq!(
+                check(&args, &out)["error"],
+                "hgl-ai cap: fetch writes overlap the checkout"
+            );
+            assert!(out.stdout.is_empty());
+        }
+    }
+}
+
+// Git's own fetch writes its clone, wherever the clone stands among the grants.
+#[test]
+fn every_writable_grant_of_a_fetch_is_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for grants in [vec!["clone"], vec!["clone", "tmp"], vec!["tmp", "clone"]] {
+        for name in ["clone", "tmp"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut args = vec!["1G", "--profile", "fetch"];
+        for dir in &grants {
+            args.extend(["--writable", dir]);
+        }
+        args.extend([
             "--",
-            "echo",
-            "ran",
-        ];
+            "sh",
+            "-ec",
+            r#"for d; do echo ok > "$d/new"; done"#,
+            "sh",
+        ]);
+        args.extend(&grants);
         let out = cap(&args).current_dir(root).output().unwrap();
-        assert_eq!(
-            check(&args, &out)["error"],
-            "hgl-ai cap: fetch writes overlap the checkout"
-        );
-        assert!(out.stdout.is_empty());
+        let ran = checked_sandbox_run(&args, &out);
+        for name in ["clone", "tmp"] {
+            let written = ran && grants.contains(&name);
+            assert_eq!(root.join(name).join("new").exists(), written, "{grants:?}");
+            std::fs::remove_dir_all(root.join(name)).unwrap();
+        }
+    }
+}
+
+// A step reads its source and the shared clone, and writes only its build directory.
+#[test]
+fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["src/build", "clone", "private"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    for name in ["src/file", "clone/file", "private/file"] {
+        std::fs::write(root.join(name), "fixture").unwrap();
+    }
+    // Without a profile a readable directory alone selects a sandbox too.
+    for profile in [
+        vec!["--profile", "build"],
+        vec!["--profile", "test"],
+        vec![],
+    ] {
+        for writable in [true, false] {
+            let mut args = vec!["1G"];
+            args.extend(&profile);
+            args.extend(["--readable", "src", "--readable", "clone"]);
+            if writable {
+                args.extend(["--writable", "src/build"]);
+            }
+            args.extend([
+                "--",
+                "sh",
+                "-ec",
+                r#"cat src/file clone/file
+                if (echo no > src/file) 2>/dev/null; then exit 11; fi
+                if (echo no > src/new) 2>/dev/null; then exit 12; fi
+                if (echo no > clone/new) 2>/dev/null; then exit 13; fi
+                if rm clone/file 2>/dev/null; then exit 14; fi
+                if cat private/file 2>/dev/null; then exit 15; fi
+                if (echo ok > src/build/out) 2>/dev/null; then
+                  test "$1" = true || exit 16
+                else
+                  test "$1" = false || exit 17
+                fi"#,
+                "sh",
+                if writable { "true" } else { "false" },
+            ]);
+            let out = cap(&args).current_dir(root).output().unwrap();
+            let ran = checked_sandbox_run(&args, &out);
+            if ran {
+                assert_eq!(out.stdout, b"fixturefixture");
+            }
+            let built = root.join("src/build/out");
+            assert_eq!(built.exists(), ran && writable);
+            if built.exists() {
+                std::fs::remove_file(built).unwrap();
+            }
+        }
+    }
+    for name in ["src/file", "clone/file"] {
+        assert_eq!(std::fs::read(root.join(name)).unwrap(), b"fixture");
+    }
+}
+
+// The caller asked for no writes there: refuse, never run with the wider grant.
+// A link is refused too, or a tree could redirect the grant outside itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_readable_directory_the_run_could_write_or_a_link_is_refused_before_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("tree/clone")).unwrap();
+    std::fs::create_dir(root.join("private")).unwrap();
+    std::os::unix::fs::symlink(root.join("private"), root.join("tree/link")).unwrap();
+    std::fs::write(root.join("file"), []).unwrap();
+    for (readable, writable, error) in [
+        (
+            "tree",
+            "tree",
+            "a readable directory is inside a writable one",
+        ),
+        (
+            "tree/clone",
+            "tree",
+            "a readable directory is inside a writable one",
+        ),
+        (
+            "tree/link",
+            "private",
+            "expected a real Seatbelt grant directory",
+        ),
+        ("file", "tree", "expected a real Seatbelt grant directory"),
+    ] {
+        for profile in ["build", "seat"] {
+            let args = [
+                "1G",
+                "--profile",
+                profile,
+                "--readable",
+                readable,
+                "--writable",
+                writable,
+                "--",
+                "echo",
+                "ran",
+            ];
+            let out = cap(&args).current_dir(root).output().unwrap();
+            let record = check(&args, &out);
+            assert_eq!(record["exit"], 1);
+            assert_eq!(record["error"], format!("hgl-ai cap: {error}"));
+            assert!(out.stdout.is_empty());
+        }
     }
 }
 

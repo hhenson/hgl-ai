@@ -59,7 +59,7 @@ impl Rules {
         let scratch = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir().canonicalize()?)?;
-        opts.check_fetch_writes(scratch.path())?;
+        opts.check_readable(scratch.path())?;
         let host_file = opts.host.clone().filter(|_| opts.host_flag);
         let rules = Self {
             fd,
@@ -119,14 +119,16 @@ impl Rules {
                 rules.grant_fd(file, LANDLOCK_ACCESS_FS_READ_FILE)?;
             }
         }
-        for (index, path) in opts.writable.iter().enumerate() {
+        for path in &opts.writable {
             if opts.agy.is_some() {
                 // A swapped parent must not redirect the session write grant.
                 rules.grant_fd(&super::agy::directory(path)?, ALL)?;
                 continue;
             }
-            let checkout = opts.role == Role::Fetch && index == 0;
-            rules.grant_dir(path, if checkout { READ } else { ALL })?;
+            rules.grant_dir(path, ALL)?;
+        }
+        for path in &opts.readable {
+            rules.grant_dir(path, READ)?;
         }
         Ok(rules)
     }

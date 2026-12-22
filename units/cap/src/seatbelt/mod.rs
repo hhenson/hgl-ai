@@ -93,6 +93,14 @@ fn escape_ere(path: &str) -> String {
     literal
 }
 
+/// A checkout's .git entries, at any depth, as an extended regular expression.
+pub(crate) fn git_entries(checkout: &Path) -> io::Result<OsString> {
+    let utf8 = checkout
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF8 checkout path"))?;
+    Ok(format!("{}/(.*/)?\\.git", escape_ere(utf8)).into())
+}
+
 /// Installed role supervisors apply a fresh profile for every child. Foreground
 /// tools and test services can inherit a sandbox confirmed by the kernel.
 pub fn needs_profile(required: bool) -> io::Result<bool> {
@@ -230,14 +238,10 @@ impl Launch {
             launch.clang_temp(darwin_tmp)?;
         }
         if role == Role::Fetch {
-            // The checkout's .git entries, at any depth: never read by a fetch.
-            let utf8 = work
-                .to_str()
-                .ok_or_else(|| io::Error::other("non-UTF8 checkout path"))?;
-            launch.params.push((
-                "WORK_GIT_RE".into(),
-                format!("{}/(.*/)?\\.git", escape_ere(utf8)).into(),
-            ));
+            // Never read by a fetch.
+            launch
+                .params
+                .push(("WORK_GIT_RE".into(), git_entries(&work)?));
         }
         match network {
             Network::Seat(port) | Network::LoopbackSeat(port) => {
@@ -453,6 +457,23 @@ impl Launch {
     /// grants nothing.
     fn grant_resolved(&mut self, path: &Path) -> io::Result<()> {
         self.resolved_root(path, "file-read*")
+    }
+
+    /// A directory the caller named to read, resolved when it was checked.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn grant_readable(&mut self, path: &Path) -> io::Result<()> {
+        self.grant_resolved(path)
+    }
+
+    /// Hide a further checkout's .git from a fetch, as role-fetch does WORK's.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn deny_git(&mut self, checkout: &Path) -> io::Result<()> {
+        let key = format!("GIT_RE{}", self.params.len());
+        self.params.push((key.clone(), git_entries(checkout)?));
+        self.profile.push_str(&format!(
+            "(deny file-read* file-write*\n  (regex (string-append \"^\" (param \"{key}\") \"(/|$)\")))\n"
+        ));
+        Ok(())
     }
 
     /// The supervisor resolved this step's scratch parent and created the
