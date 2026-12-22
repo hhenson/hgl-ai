@@ -40,6 +40,59 @@ fn all(p: &Player, kind: &str) -> Vec<Message> {
 fn asks(p: &Player) -> Vec<Message> {
     all(p, "note.review")
 }
+// The upgrade follows every event slice 2 saw: move the hub's own EVT
+// places past the test's chosen places, so the migration decision the
+// next load publishes lands after them.
+fn upgrade(p: &Player, through: u64) {
+    let last = || {
+        p.hub
+            .stored()
+            .iter()
+            .filter(|s| s.place.stream == hgl_ai_kit::hub::EVENTS)
+            .map(|s| s.place.seq)
+            .max()
+            .unwrap_or(0)
+    };
+    while last() <= through {
+        let mut history = changed(0);
+        history.env.id = format!("history-{}", last());
+        inject(p, &mut history);
+    }
+}
+// State folds every EVT stored so far, and at least `through`, into the
+// task timeline. That includes the task's migration decision.
+async fn caught_up(p: &Player, through: u64) {
+    let last = p
+        .hub
+        .stored()
+        .iter()
+        .filter(|s| s.place.stream == hgl_ai_kit::hub::EVENTS)
+        .map(|s| s.place.seq)
+        .max()
+        .unwrap_or(0)
+        .max(through);
+    let folded = json!({"id":format!("event-{last}"),"place":last});
+    let key = "doc.state.timeline.demo.12";
+    if p.connect("state").doc_get(key).await.unwrap().is_some() {
+        revise(p, "state", key, |doc| doc["folded"] = folded).await;
+    } else {
+        let doc = json!({"repo":"demo","issue":12,"rows":[],"folded":folded});
+        p.connect("state").doc_create(key, doc).await.unwrap();
+    }
+}
+fn wakes(p: &Player) -> Vec<Message> {
+    all(p, "evt.coordinator.decision")
+        .into_iter()
+        .filter(|m| m.body["rule"] == "timeline-caught-up")
+        .collect()
+}
+// The watcher's publication for each covered wait, then its delivery.
+async fn wake(p: &Player, ctx: &Ctx) {
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    for m in wakes(p) {
+        play(ctx, &m).await;
+    }
+}
 fn decisions(p: &Player, action: &str) -> Vec<Message> {
     all(p, "evt.coordinator.decision")
         .into_iter()

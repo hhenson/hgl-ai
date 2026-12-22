@@ -25,6 +25,10 @@ pub(crate) struct Proofs {
     // and other heads to be judged on their own evidence.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_conflicts: BTreeSet<(u64, String)>,
+    // Signoffs after their sender's revocation cutoff whose earlier
+    // retained history was read from a timeline folded through them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    settled: BTreeSet<String>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -293,10 +297,38 @@ impl Proofs {
     }
 
     /// An earlier copy of this original has already been folded.
-    pub fn has_earlier(&self, seen: &Seen, cutoff: u64) -> bool {
+    fn has_earlier(&self, seen: &Seen, cutoff: u64) -> bool {
         self.seen
             .values()
             .any(|s| s.seq <= cutoff && s.same_original(seen))
+    }
+
+    fn unsettled_cutoff(&self, id: &str, s: &Seen, settings: &LandingSettings) -> Option<u64> {
+        s.revoked_before(settings)
+            .filter(|cutoff| !self.settled.contains(id) && !self.has_earlier(s, *cutoff))
+    }
+
+    /// Signoffs that cannot count until the task timeline shows whether a
+    /// revoked original preceded them: (id, place, cutoff).
+    pub fn unsettled(&self, settings: &LandingSettings) -> Vec<(String, u64, u64)> {
+        self.seen
+            .iter()
+            .filter_map(|(id, s)| {
+                self.unsettled_cutoff(id, s, settings)
+                    .map(|cutoff| (id.clone(), s.seq, cutoff))
+            })
+            .collect()
+    }
+
+    /// Fold a retained earlier original of the signoff `id` before it.
+    pub fn earlier(&mut self, id: &str, earlier_id: &str, earlier: Seen) {
+        if self.seen.get(id).is_some_and(|s| earlier.same_original(s)) {
+            self.record(earlier_id, earlier);
+        }
+    }
+
+    pub fn settle(&mut self, id: &str) {
+        self.settled.insert(id.to_owned());
     }
 
     pub fn mark_conflict(&mut self, signoff: bool, targets: &[(u64, String)]) {
@@ -453,9 +485,9 @@ impl Proofs {
         let mut unrequested = BTreeSet::new();
         let mut last_finding = None;
         let mut conflict = false;
-        let mut proofs: Vec<_> = self.seen.values().collect();
-        proofs.sort_by_key(|s| s.seq);
-        for s in proofs {
+        let mut proofs: Vec<_> = self.seen.iter().collect();
+        proofs.sort_by_key(|(_, s)| s.seq);
+        for (id, s) in proofs {
             if s.pr != c.pr {
                 continue;
             }
@@ -464,6 +496,10 @@ impl Proofs {
             // checkout answer is keyed by its request below; a signoff or
             // an unverified finding only by its original.
             if s.request.is_none() && !s.original.is_empty() && !unrequested.insert(&s.original) {
+                continue;
+            }
+            // A revoked original can still be delivered late.
+            if self.unsettled_cutoff(id, s, settings).is_some() {
                 continue;
             }
             let answer = s.request.map(|q| (&s.sender, &s.head, q));

@@ -1004,7 +1004,12 @@ async fn deliver_to_service(p: &Player, running: &mut hgl_ai_kit::Running, m: &m
     let status = running
         .wait(|s| s.handled.iter().any(|(_, id, _)| *id == m.env.id) || s.stuck.is_some())
         .await;
-    let (place, _, handled) = status.handled.last().unwrap();
+    // The service also reads its own decisions, so find this delivery's.
+    let (place, _, handled) = status
+        .handled
+        .iter()
+        .find(|(_, id, _)| *id == m.env.id)
+        .unwrap();
     assert_eq!(place, &m.place);
     assert_eq!(*handled, Handled::Done);
 }

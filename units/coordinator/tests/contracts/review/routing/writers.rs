@@ -203,13 +203,15 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
                 .await
                 .unwrap();
         }
-        let ready = ready(21, HEAD, Some(40));
+        // The first load after the upgrade publishes the task's migration
+        // decision. Ready parks until state has folded through it.
+        upgrade(&p, 21);
+        play(&ctx, &ready(21, HEAD, Some(40))).await;
+        assert!(asks(&p).is_empty());
         if archive {
             // Only the later start can be fetched by its turn ID. A partial
-            // ordering cannot prove the root. Ready waits for the separate
-            // EVT index after rotating back to the archive.
-            stuck(&ctx, &ready).await;
-            assert!(asks(&p).is_empty());
+            // ordering cannot prove the root. Restore the separate EVT index
+            // after rotating back to the archive.
             labels(&p, &ctx, 22, "demo", 13, "ordinary").await;
             let rows = [&first, &next]
                 .map(|m| json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind}));
@@ -220,9 +222,12 @@ async fn slice_two_pool_and_archive_recover_the_first_worker_from_retained_start
                 .doc_create("doc.state.timeline.demo.12", doc)
                 .await
                 .unwrap();
-            assert!(one(&ctx).await.choice.is_ok());
         }
-        play(&ctx, &ready).await;
+        caught_up(&p, 22).await;
+        assert!(one(&ctx).await.choice.is_ok());
+        assert!(asks(&p).is_empty());
+        // Catch-up alone wakes the row, with no rules event.
+        wake(&p, &ctx).await;
         let c = one(&ctx).await.choice.unwrap();
         assert_eq!(c.writers, ["gpt".into(), "previous".into()].into());
         assert_eq!(asks(&p).len(), 1);
@@ -349,6 +354,10 @@ async fn writer_envelopes_match_the_owing_turn_after_reload() {
                     labels(&p, &ctx, 20, "demo", 13, "ordinary").await;
                 }
                 play(&ctx, &ready(30, HEAD, Some(40))).await;
+                if legacy {
+                    caught_up(&p, 30).await;
+                    wake(&p, &ctx).await;
+                }
                 let valid = stamp == "matching";
                 let choice = one(&ctx).await.choice;
                 assert_eq!(
@@ -556,8 +565,8 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
             for m in &mut turns {
                 inject(&p, m);
             }
-            let ready = ready(20, HEAD, Some(40));
-            stuck(&ctx, &ready).await;
+            upgrade(&p, 20);
+            play(&ctx, &ready(20, HEAD, Some(40))).await;
             assert!(asks(&p).is_empty(), "{archive} {defect}");
             let done = &turns[2];
             let doc = json!({"repo":"demo","issue":12,
@@ -567,7 +576,8 @@ async fn a_legacy_pin_completion_needs_its_own_valid_retained_event() {
                 .doc_create("doc.state.timeline.demo.12", doc)
                 .await
                 .unwrap();
-            play(&ctx, &ready).await;
+            caught_up(&p, 20).await;
+            wake(&p, &ctx).await;
             let valid = defect == "none";
             assert_eq!(one(&ctx).await.choice.is_ok(), valid, "{archive} {defect}");
             assert_eq!(asks(&p).len(), usize::from(valid));
@@ -598,6 +608,7 @@ async fn slice_two(p: &Player, ctx: &Ctx, archive: bool) {
         }
     })
     .await;
+    upgrade(p, 30);
 }
 
 // The state unit folds the task's later events too, such as its labels and
@@ -643,22 +654,23 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
                 let prefix = &all[..all.len() - 1];
                 turn_timeline(&p, prefix, prefix.last().unwrap().place.seq).await;
                 labels(&p, &ctx, 25, "demo", 12, "sensitive").await;
-                let ready = ready(30, HEAD, Some(40));
-                stuck(&ctx, &ready).await;
+                play(&ctx, &ready(30, HEAD, Some(40))).await;
                 assert!(asks(&p).is_empty(), "{case} {archive}");
                 let last = all.last().unwrap();
                 revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
                     doc["rows"].as_array_mut().unwrap().push(
                         json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}),
                     );
-                    doc["folded"] = json!({"id":"event-30","place":30});
                 })
                 .await;
-                play(&ctx, &ready).await;
             } else {
                 turn_timeline(&p, &all, 30).await;
                 play(&ctx, &ready(30, HEAD, Some(40))).await;
             }
+            // Nothing routes until state folds the migration decision.
+            assert!(asks(&p).is_empty(), "{case} {archive} {grow}");
+            caught_up(&p, 30).await;
+            wake(&p, &ctx).await;
             let choice = one(&ctx).await.choice;
             assert_eq!(choice.is_ok(), valid, "{case} {archive} {grow}: {choice:?}");
             assert_eq!(
@@ -672,49 +684,126 @@ async fn slice_two_rows_compare_every_retained_candidate_without_redelivery() {
 }
 
 #[tokio::test]
-async fn a_delayed_first_fold_below_acknowledged_history_waits_for_the_timeline() {
+async fn no_delivered_place_proves_slice_two_coverage() {
     for (case, valid) in [
         ("done-extra", false),
         ("start-note", false),
         ("done-exact", true),
     ] {
-        for archive in [false, true] {
-            let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
-            let answering = p.answer_requests(&unit).await;
-            let mut turns = replayed_writer(case);
-            for m in &mut turns {
-                inject(&p, m);
+        for first in ["start-copy", "end-copy", "ready-below", "saved"] {
+            for archive in [false, true] {
+                let name = format!("{case} {first} {archive}");
+                let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+                let answering = p.answer_requests(&unit).await;
+                let mut turns = replayed_writer(case);
+                let mut copy = turns.pop().unwrap();
+                // Keep the hub's places clear of the setup's chosen places.
+                upgrade(&p, 20);
+                for m in &mut turns {
+                    inject(&p, m);
+                }
+                // A place between the retained turns and the copy that
+                // slice 2 acknowledged without changing its row.
+                let mut gap = changed(0);
+                inject(&p, &mut gap);
+                inject(&p, &mut copy);
+                for m in &turns {
+                    play(&ctx, m).await;
+                }
+                if first == "saved" {
+                    // Slice 2 folded Ready, and routed it, before the upgrade.
+                    play(&ctx, &ready(gap.place.seq, HEAD, Some(40))).await;
+                }
+                slice_two(&p, &ctx, archive).await;
+                let before = asks(&p).len();
+                let prefix: Vec<_> = turns.iter().collect();
+                turn_timeline(&p, &prefix, prefix.last().unwrap().place.seq).await;
+                // The first fold after the upgrade sits below the copy: an
+                // exact same-ID redelivery of the start or end, a Ready
+                // placed before it, or rules reaching a saved Ready.
+                match first {
+                    "start-copy" => play(&ctx, &turns[0]).await,
+                    "end-copy" => play(&ctx, &turns[1]).await,
+                    _ => (),
+                }
+                match first {
+                    "ready-below" => play(&ctx, &ready(gap.place.seq, HEAD, Some(40))).await,
+                    "saved" => play(&ctx, &changed(gap.place.seq + 100)).await,
+                    _ => play(&ctx, &ready(30, HEAD, Some(40))).await,
+                }
+                assert_eq!(asks(&p).len(), before, "{name}");
+                // State folds through the copy and the migration decision.
+                revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
+                    doc["rows"].as_array_mut().unwrap().push(
+                        json!({"place":copy.place.seq,"id":copy.env.id,"kind":copy.env.kind}),
+                    );
+                })
+                .await;
+                caught_up(&p, 30).await;
+                let restarted = service();
+                hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+                for m in wakes(&p) {
+                    assert_eq!(restarted.handle(&ctx, &m).await, Handled::Done, "{name}");
+                }
+                assert_eq!(wakes(&p).len(), 1, "{name}");
+                let choice = one(&ctx).await.choice;
+                assert_eq!(choice.is_ok(), valid, "{name}: {choice:?}");
+                // A saved Ready keeps what slice 2 already sent.
+                let sent = if first == "saved" {
+                    before
+                } else {
+                    usize::from(valid)
+                };
+                assert_eq!(asks(&p).len(), sent, "{name}");
+                assert!(answering.findings().is_empty());
             }
-            for m in &turns[..turns.len() - 1] {
-                play(&ctx, m).await;
-            }
-            slice_two(&p, &ctx, archive).await;
-            // The first fold after the upgrade is a late redelivery of the
-            // first start, below the copy slice 2 acknowledged. A timeline
-            // folded past it but not past Ready still lacks the copy.
-            let all: Vec<_> = turns.iter().collect();
-            let prefix = &all[..all.len() - 1];
-            play(&ctx, &turns[0]).await;
-            turn_timeline(&p, prefix, prefix.last().unwrap().place.seq).await;
-            let ready = ready(30, HEAD, Some(40));
-            stuck(&ctx, &ready).await;
-            assert!(asks(&p).is_empty(), "{case} {archive}");
-            revise(&p, "state", "doc.state.timeline.demo.12", |doc| {
-                let last = all.last().unwrap();
-                doc["rows"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"place":last.place.seq,"id":last.env.id,"kind":last.env.kind}));
-                doc["folded"] = json!({"id":"event-30","place":30});
-            })
-            .await;
-            play(&ctx, &ready).await;
-            let choice = one(&ctx).await.choice;
-            assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
-            assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");
-            assert!(answering.findings().is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn the_watcher_wakes_a_parked_row_once_its_timeline_catches_up() {
+    let (p, unit, ctx, _) = setup_candidate(14, false, false, Some(MAIN), None).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut turns = replayed_writer("done-exact");
+    for m in &mut turns {
+        inject(&p, m);
+    }
+    for m in &turns[..turns.len() - 1] {
+        play(&ctx, m).await;
+    }
+    slice_two(&p, &ctx, false).await;
+    turn_timeline(&p, &turns.iter().collect::<Vec<_>>(), 30).await;
+    play(&ctx, &ready(30, HEAD, Some(40))).await;
+    assert!(asks(&p).is_empty());
+    let waits = p
+        .connect("coordinator")
+        .doc_get("doc.coordinator.waits")
+        .await;
+    assert_eq!(waits.unwrap().unwrap().value["waits"][0]["issue"], 12);
+    // Started after the wait was saved, as after a restart.
+    let watcher = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    caught_up(&p, 30).await;
+    p.hub
+        .until(|hub| {
+            hub.stored().iter().any(|s| {
+                s.decode()
+                    .is_ok_and(|m| m.body["rule"] == "timeline-caught-up")
+            })
+        })
+        .await;
+    watcher.abort();
+    let woken = wakes(&p);
+    assert_eq!(woken.len(), 1);
+    play(&ctx, &woken[0]).await;
+    assert_eq!(asks(&p).len(), 1);
+    // The routed row no longer waits.
+    let waits = p
+        .connect("coordinator")
+        .doc_get("doc.coordinator.waits")
+        .await;
+    assert_eq!(waits.unwrap().unwrap().value["waits"], json!([]));
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
@@ -746,13 +835,12 @@ async fn slice_two_rows_judge_early_deliveries_only_with_the_timeline() {
                 copy.clone()
             };
             play(&ctx, &early).await;
-            let ready = ready(30, HEAD, Some(40));
-            stuck(&ctx, &ready).await;
+            play(&ctx, &ready(30, HEAD, Some(40))).await;
             assert!(asks(&p).is_empty(), "{case} {archive}");
-            // State folds Ready and the redelivery routes without any
-            // unrelated event.
+            // Catch-up alone wakes the row, with no unrelated event.
             turn_timeline(&p, &retained, 30).await;
-            play(&ctx, &ready).await;
+            caught_up(&p, 30).await;
+            wake(&p, &ctx).await;
             let choice = one(&ctx).await.choice;
             assert_eq!(choice.is_ok(), valid, "{case} {archive}: {choice:?}");
             assert_eq!(asks(&p).len(), usize::from(valid), "{case} {archive}");

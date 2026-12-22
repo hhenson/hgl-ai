@@ -18,8 +18,25 @@ struct Part {
     folded: Fold,
 }
 
+/// The first timeline part, which carries the folded place.
+pub(crate) fn key(task: &Task) -> String {
+    format!("doc.state.timeline.{}", task.key())
+}
+
+/// The place a first timeline part has been folded through.
+pub(crate) fn folded_in(first: &serde_json::Value) -> Option<u64> {
+    first["folded"]["place"].as_u64()
+}
+
+pub(crate) async fn folded(hub: &dyn Hub, task: &Task) -> Result<Option<u64>> {
+    Ok(hub
+        .doc_get(&key(task))
+        .await?
+        .and_then(|d| folded_in(&d.value)))
+}
+
 async fn read_part(hub: &dyn Hub, task: &Task, number: usize) -> Result<Option<Part>> {
-    let mut key = format!("doc.state.timeline.{}", task.key());
+    let mut key = key(task);
     if number > 1 {
         key.push_str(&format!(".{number}"));
     }

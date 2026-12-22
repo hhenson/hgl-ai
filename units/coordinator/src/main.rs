@@ -13,12 +13,21 @@ async fn main() -> Result<()> {
         Arc::new(UtcClock),
     )
     .await?;
-    let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), Arc::new(hub));
+    let hub: Arc<dyn hgl_ai_kit::Hub> = Arc::new(hub);
+    let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub.clone());
     let dispatch = Dispatch {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
         landing: toml::from_str(&std::fs::read_to_string(config.landing)?)?,
         bind_seconds: config.bind_seconds,
     };
-    dispatch.start(service).await?.join().await?;
+    let running = dispatch.start(service).await?;
+    // Parked rows wake when their task timeline catches up (wake.rs).
+    tokio::select! {
+        done = running.join() => done?,
+        watched = hgl_ai_coordinator::watch(hub) => {
+            watched?;
+            anyhow::bail!("the wait watch ended");
+        }
+    }
     Ok(())
 }

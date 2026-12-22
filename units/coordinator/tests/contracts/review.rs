@@ -62,18 +62,6 @@ async fn play(ctx: &Ctx, m: &Message) {
     );
 }
 
-// A Ready reaching slice 2 history the task timeline has not folded
-// through stays for redelivery.
-async fn stuck(ctx: &Ctx, m: &Message) {
-    assert_eq!(
-        service().handle(ctx, m).await,
-        Handled::Stuck("waiting for retained writer history".into()),
-        "{} {}",
-        m.env.kind,
-        m.place.seq
-    );
-}
-
 async fn inputs(ctx: &Ctx) -> Vec<ReviewDecision> {
     service().review_inputs(ctx.hub.as_ref()).await.unwrap()
 }

@@ -114,6 +114,12 @@ the task timeline when the event and turn IDs differ. A pin contributes
 its seat alone. Check each writer's seat and role. Paired starts and ends
 must agree on account, runtime and start time as well as model and family.
 Contradictory pin stamps and invalid heads block the chain.
+A slice 2 row publishes one task-scoped `park` decision after the upgrade.
+Its place follows all history slice 2 saw, so the row parks until the task
+timeline is folded through it. `doc.coordinator.waits` lists parked rows.
+A watcher follows those timelines and publishes a wake decision, which the
+coordinator consumes in EVT order to route the row again. A signoff after
+its sender's revocation cutoff waits the same way for any earlier original.
 Keep a digest of each fixed turn envelope and full body. Starts for the
 same turn must agree on the whole body. One completion ID can settle
 each owed end. A takeover bridge can republish a decided end unchanged.

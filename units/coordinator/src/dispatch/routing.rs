@@ -327,10 +327,57 @@ impl Dispatch {
         Ok(Some(repo.clone()))
     }
 
+    /// Read the task timeline for retained originals that precede each
+    /// post-cutoff signoff. A signoff the timeline has not folded through
+    /// stays uncredited until a later evaluation.
+    async fn settle(
+        hub: &dyn Hub,
+        task: &Task,
+        j: &mut Journal,
+        landing: &crate::LandingSettings,
+    ) -> Result<bool> {
+        let unsettled = j.row.proofs.unsettled(landing);
+        if unsettled.is_empty() {
+            return Ok(false);
+        }
+        let (rows, folded) = crate::timeline::events(hub, task, "evt.roles.signoff").await?;
+        let mut changed = false;
+        for (id, seq, cutoff) in unsettled {
+            if folded.is_none_or(|f| f < seq) {
+                continue;
+            }
+            for (earlier_id, place) in rows.iter().filter(|(_, at)| *at <= cutoff) {
+                if let Some(e) = hub.fetch(earlier_id).await?
+                    && e.place.seq == *place
+                    && let Ok(crate::events::Fact::Receipt(t, earlier)) = crate::events::fact(&e)
+                    && t == *task
+                {
+                    j.row.proofs.earlier(&id, earlier_id, *earlier);
+                }
+            }
+            j.row.proofs.settle(&id);
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let (mut j, rev) = Journal::load(hub, task, None).await?;
         let mut rev = rev.context("missing task pool")?;
-        if j.row.review.step.is_none() {
+        if Self::settle(hub, task, &mut j, &self.landing).await? {
+            rev = j.save(hub, Some(rev)).await?;
+        }
+        // Persist what the row waits for before this delivery is done.
+        let wait = (j.row.review.step.is_some() && !j.row.work.ended)
+            .then(|| {
+                let signoffs = j.row.proofs.unsettled(&self.landing);
+                let signoffs = signoffs.iter().map(|(_, seq, _)| *seq).max();
+                j.row.review.writers.waiting_for().max(signoffs)
+            })
+            .flatten();
+        crate::wake::set(hub, task, wait).await?;
+        // A parked row keeps its orders untouched until the wake.
+        if wait.is_some() || j.row.review.step.is_none() {
             return Ok(());
         }
         // The NOTE write can have succeeded just before a lost reply or

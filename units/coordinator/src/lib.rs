@@ -15,6 +15,7 @@ mod rotation;
 mod schema;
 mod tier;
 mod timeline;
+mod wake;
 mod worker;
 mod writers;
 
@@ -24,4 +25,5 @@ pub use dispatch::*;
 pub use review::{Candidate, ReviewDecision};
 pub use rotation::*;
 pub use tier::{Assessment, Bar, LandingSettings};
+pub use wake::{wakes, watch};
 pub use worker::*;

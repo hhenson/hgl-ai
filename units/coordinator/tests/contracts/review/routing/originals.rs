@@ -523,14 +523,16 @@ async fn a_new_id_copy_cannot_restore_a_revoked_signoff() {
         };
         if case == "ready-between" {
             // The original is retained but not yet delivered. Until the
-            // timeline shows what precedes the copy, Ready asks for a
-            // signoff rather than crediting the copy.
-            let waiting = Handled::Stuck("waiting for retained signoff history".into());
-            assert_eq!(d.handle(&ctx, &copy).await, waiting);
-            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
-            assert_eq!(all(&p, "note.signoff").len(), 1);
-            timeline().await;
+            // timeline shows what precedes the copy, the row parks: the copy
+            // earns no credit and no request goes out.
             assert_eq!(d.handle(&ctx, &copy).await, Handled::Done);
+            assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+            assert!(all(&p, "note.signoff").is_empty());
+            timeline().await;
+            hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+            let woken = wakes(&p);
+            assert_eq!(woken.len(), 1);
+            assert_eq!(d.handle(&ctx, &woken[0]).await, Handled::Done);
             assert_eq!(all(&p, "note.signoff").len(), 1);
             assert_eq!(d.handle(&ctx, &original).await, Handled::Done);
         } else {

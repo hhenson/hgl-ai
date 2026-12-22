@@ -402,6 +402,7 @@ impl Dispatch {
                 "evt.bridge.turn",
                 "evt.roles.done",
                 "evt.lander.landed",
+                "evt.coordinator.decision",
             ])
             .start(self)
             .await
@@ -820,17 +821,6 @@ impl Dispatch {
     ) -> Result<Handled> {
         let (mut journal, revision) = Journal::load(hub, &task, Some(m.place.seq)).await?;
         let trigger = m.place.seq;
-        // A timeline update does not wake us. Hold a Ready for slice 2
-        // history until the state unit has folded it, so its redelivery
-        // routes once retained coverage is available.
-        let waiting = matches!(fact, Fact::Ready(_)) && journal.row.review.writers.uncovered();
-        let done = || {
-            if waiting {
-                Handled::Stuck("waiting for retained writer history".into())
-            } else {
-                Handled::Done
-            }
-        };
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
         Self::publish_review(hub, &journal.row).await?;
@@ -867,34 +857,13 @@ impl Dispatch {
                 false
             }
             Fact::Receipt(_, proof) => {
-                if let Some(cutoff) = proof.revoked_before(&self.landing)
-                    && !row.proofs.has_earlier(&proof, cutoff)
-                {
-                    let (rows, folded) =
-                        crate::timeline::events(hub, &task, "evt.roles.signoff").await?;
-                    if folded.is_none_or(|f| f < m.place.seq) {
-                        return Ok(Handled::Stuck(
-                            "waiting for retained signoff history".into(),
-                        ));
-                    }
-                    for (id, place) in rows.into_iter().filter(|(_, at)| *at <= cutoff) {
-                        if let Some(e) = hub.fetch(&id).await?
-                            && e.place.seq == place
-                            && let Ok(Fact::Receipt(t, earlier)) = crate::events::fact(&e)
-                            && t == task
-                            && earlier.same_original(&proof)
-                        {
-                            row.proofs.record(&id, *earlier);
-                        }
-                    }
-                }
                 row.proofs.record(&m.env.id, *proof);
                 false
             }
             Fact::Ready(_) => {
                 match row.review.ready(m) {
                     Err(why) => return Ok(Handled::Refused(why.into())),
-                    Ok(false) => return Ok(done()),
+                    Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
                 false
@@ -983,6 +952,12 @@ impl Dispatch {
                     true
                 }
             }
+            // Judge the covered history again and publish the step; route
+            // below rechecks the task, head, rules and reservations.
+            Fact::Wake(_) => {
+                changed = true;
+                false
+            }
             Fact::Main | Fact::Rules | Fact::Other => return Ok(Handled::Done),
         };
         if attempt {
@@ -1012,7 +987,7 @@ impl Dispatch {
         {
             return self.finish(hub, &mut journal, revision, false).await;
         }
-        Ok(done())
+        Ok(Handled::Done)
     }
 }
 

@@ -30,12 +30,44 @@ pub(crate) struct Writers {
 struct Legacy {
     starts: BTreeSet<String>,
     done: BTreeSet<String>,
-    // The newest place this task has folded since the upgrade, or held
-    // for recovery. A delayed first delivery can sit below history the old
-    // row acknowledged, so every later fold raises it. Only a timeline
-    // folded through it can show every candidate for a key.
+    // The newest legacy copy held for recovery.
     #[serde(default)]
     through: Option<u64>,
+    // The EVT place of this task's migration decision. It follows every
+    // event slice 2 acknowledged, which no delivered place can show: a
+    // delivery may be delayed, and a saved Ready may never fold again.
+    // Only a timeline folded through both bounds holds every candidate.
+    #[serde(default)]
+    park: Option<u64>,
+}
+
+/// One task-scoped decision, published once after the upgrade. A timeline
+/// folded through its place has folded all slice 2 history for the task.
+pub(crate) fn migration(task: &Task) -> String {
+    format!("migrate-{}", crate::review::scope(task))
+}
+
+async fn park(hub: &dyn Hub, task: &Task, trigger: u64) -> anyhow::Result<u64> {
+    let id = migration(task);
+    if let Some(m) = hub.fetch(&id).await? {
+        anyhow::ensure!(
+            m.env.sender == hub.identity() && m.env.kind == "evt.coordinator.decision",
+            "migration decision id already used"
+        );
+        return Ok(m.place.seq);
+    }
+    let body = serde_json::json!({"trigger":trigger,"rule":"slice-2-migration","action":"park",
+        "state":"not-acted","to":null,"candidates":[],
+        "reason":"waiting for retained writer history"});
+    let event = hgl_ai_kit::Draft::new("evt.coordinator.decision", body)
+        .v(2)
+        .id(id)
+        .about(hgl_ai_kit::About {
+            repo: Some(task.repo.clone()),
+            issue: Some(task.issue),
+            ..Default::default()
+        });
+    Ok(hub.publish(event).await?.place.seq)
 }
 
 // The projected links omit notes, actions and envelope fields. Remember
@@ -281,8 +313,8 @@ impl Writers {
         }
         let owed = self.legacy.done.clone();
         let legacy = !self.legacy.starts.is_empty() || !owed.is_empty();
-        if legacy {
-            self.legacy.through = self.legacy.through.max(trigger);
+        if legacy && self.legacy.park.is_none() {
+            self.legacy.park = Some(park(hub, task, trigger.unwrap_or(0)).await?);
         }
         if starts.is_empty() && owed.is_empty() {
             return Ok(());
@@ -327,8 +359,8 @@ impl Writers {
             }
         }
         let (retained, folded) = crate::timeline::events(hub, task, "evt.bridge.turn").await?;
-        self.uncovered =
-            legacy && !matches!((self.legacy.through, folded), (Some(at), Some(f)) if f >= at);
+        let bound = self.legacy.park.max(self.legacy.through);
+        self.uncovered = legacy && !matches!((bound, folded), (Some(at), Some(f)) if f >= at);
         for (id, place) in retained {
             if let Some(m) = hub.fetch(&id).await?
                 && m.place.seq == place
@@ -377,9 +409,12 @@ impl Writers {
         }
     }
 
-    /// Slice 2 history is not yet covered by the task timeline.
-    pub fn uncovered(&self) -> bool {
+    /// The place the task timeline must be folded through before slice 2
+    /// history can be judged.
+    pub fn waiting_for(&self) -> Option<u64> {
         self.uncovered
+            .then(|| self.legacy.park.max(self.legacy.through))
+            .flatten()
     }
 
     pub fn mark_conflict(&mut self) -> bool {

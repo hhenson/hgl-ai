@@ -23,6 +23,8 @@ pub(crate) enum Fact {
     WriterConflict(Task),
     // Whether either copy is an architect signoff, and each copy's PR and head.
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
+    // The task timeline caught up with a parked row (wake.rs).
+    Wake(Task),
     Done(Worker, String),
     Other,
 }
@@ -35,7 +37,8 @@ impl Fact {
             | Self::Closed(t)
             | Self::Turn(t)
             | Self::WriterConflict(t)
-            | Self::ReceiptConflict(t, _, _) => Some(t),
+            | Self::ReceiptConflict(t, _, _)
+            | Self::Wake(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules | Self::Main | Self::Other | Self::Pull(_) => None,
@@ -408,6 +411,17 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 _ => bail!("wrong role for completion"),
             };
             Ok(Fact::Done(task(about.issue)?.worker(role), ask.into()))
+        }
+        ("evt.coordinator.decision", 2) if m.env.sender == "coordinator" => {
+            ensure!(
+                crate::schema::accepts("evt.coordinator.decision.v2", b),
+                "invalid decision"
+            );
+            if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Wake(task(about()?.issue)?))
+            } else {
+                Ok(Fact::Other)
+            }
         }
         _ => bail!("unsupported event"),
     }
