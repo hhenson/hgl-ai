@@ -1107,13 +1107,16 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
     refused(lane.remove_ended_place("host-a=hgl-ai=13"));
 }
 
-/// The cap of this tree, for the grants that the stub cannot apply. It has a directory of
-/// its own: `units/cli` also builds a program named `hgl-ai`, and the gate's units share
-/// one target directory, so there a later build puts that one in its place (hgl-ai#3445).
+/// The cap of this tree, for the grants that the stub cannot apply. It has a build
+/// directory of its own, kept beside this test program's. Cargo sets `CARGO_PKG_NAME`
+/// and more for a test, and ring's build script depends on them: in the shared
+/// directory this build would replace ring and all that uses it, async-nats included,
+/// while another unit's doc tests read those files (hgl-ai#3474). `units/cli` also builds
+/// a program named `hgl-ai`, and there it would take this one's place (hgl-ai#3445).
 #[cfg(target_os = "linux")]
 pub(crate) fn real_cap() -> String {
-    let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
-    let shared = std::env::var_os("CARGO_BUILD_BUILD_DIR").unwrap_or_else(|| target.clone());
+    let test = std::env::current_exe().unwrap();
+    let own = test.parent().unwrap().join("real-cap");
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args([
             "build",
@@ -1122,10 +1125,9 @@ pub(crate) fn real_cap() -> String {
             "hgl-ai",
             "--message-format=json",
         ])
-        .args(["--manifest-path", "../cap/Cargo.toml", "--target-dir"])
-        .arg(Path::new(&target).join("real-cap"))
-        // What is compiled already is not compiled again.
-        .env("CARGO_BUILD_BUILD_DIR", shared)
+        .args(["--manifest-path", "../cap/Cargo.toml"])
+        .env("CARGO_TARGET_DIR", &own)
+        .env("CARGO_BUILD_BUILD_DIR", &own)
         .output()
         .unwrap();
     assert!(
@@ -1133,12 +1135,14 @@ pub(crate) fn real_cap() -> String {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout)
+    let cap = String::from_utf8(out.stdout)
         .unwrap()
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find_map(|v| Some(v["executable"].as_str()?.to_owned()))
-        .unwrap()
+        .unwrap();
+    assert!(Path::new(&cap).starts_with(&own), "{cap}");
+    cap
 }
 
 /// hgl-ai#2999: under the real cap a linked checkout fetches main and is

@@ -963,6 +963,36 @@ fn cli_dispatch_layout_is_private_and_repeatable() {
 }
 
 #[test]
+fn a_staged_command_is_replaced_only_where_its_table_says_so() {
+    let f = Fixture::new();
+    let stage = |script: &str, more: &str| {
+        let profile = f.stage("cap", script) + more;
+        let manifest = f.home.join("manifest");
+        let text = fs::read_to_string(&manifest).unwrap();
+        write(&manifest, &format!("{text}commands=['cap']\n"));
+        run(&f.home, &["install", "stage"], &profile)
+    };
+    let program = f.home.join(".local/bin/v3/units/cap/bin/hgl-ai-cap");
+    let staged = || fs::read_to_string(&program).unwrap();
+    let (old, new) = ("#!/bin/sh\necho old\n", "#!/bin/sh\necho new\n");
+    ok(&stage(old, ""));
+    let out = stage(new, "");
+    assert!(!out.status.success());
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(e.contains("say replace = true"), "{e}");
+    assert_eq!(staged(), old);
+    // The new program is the staged one from then on.
+    for more in ["replace=true\n", ""] {
+        ok(&stage(new, more));
+        assert_eq!(staged(), new);
+    }
+    let front = f.home.join(".local/bin/v3/bin/cap");
+    let out = Command::new(front).output().unwrap();
+    ok(&out);
+    assert_eq!(out.stdout, b"new\n");
+}
+
+#[test]
 fn cli_cap_tree_and_checks_receive_the_exact_caller_argv() {
     let f = Fixture::new();
     let command_root = f.home.join(".local/bin/v3");

@@ -19,6 +19,9 @@ The kit owns delivery and override records. The build document holds the
 ask and result. A private admission document names the execution for a
 fingerprint. Read the original execution's replacement marker before
 using any answer. Only a builder's private log index contains log paths.
+A handler queues a build on the hub that the kit gives it, which the kit
+fences once an `unskip` ends. The worker claims and runs the build on its
+own connection.
 
 ## Running
 
