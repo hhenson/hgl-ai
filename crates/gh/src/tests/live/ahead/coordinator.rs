@@ -118,6 +118,18 @@ impl Rig {
         .unwrap()
     }
 
+    /// A coordinator with nothing kept projects the places of `warm`. Without a checkpoint
+    /// it has no positions to copy.
+    async fn same_when_fresh(&self, warm: &Value) {
+        self.r.b.state_del("coord.ahead.demo").await.unwrap();
+        self.reconcile(&mut Coordinator::default(), false)
+            .await
+            .unwrap();
+        assert_eq!(self.snapshot().await["positions"], warm["positions"]);
+        self.git.fetches();
+        self.git.wanted();
+    }
+
     async fn finish(&self, job: &BuildJob, tree: &Value, status: BuildStatus) {
         self.finish_on(job, tree, None, status).await;
     }
@@ -4673,5 +4685,138 @@ async fn foreground_citations_recommend_gate_only_for_required_builds() {
         .unwrap_err()
         .to_string();
     assert!(err.contains(&build) && !err.contains(gate), "{err}");
+    t.r.stop().await;
+}
+
+/// hgl-ai#3047: each change of the queue fetched every head twice and merged them all again.
+#[tokio::test]
+async fn a_changed_queue_fetches_only_what_the_checkout_lacks() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.git.fetches();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1, "one checkout serves the whole look");
+    // #9 is open, so its head is already here when it joins, and when it leaves.
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let joined = t.snapshot().await;
+    assert_eq!(joined["targets"].as_array().unwrap().len(), 3);
+    t.review(9, &t.c, Verdict::Findings).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 0, "the queue changed twice, no commit did");
+    let left = t.snapshot().await;
+    assert_eq!(left["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(left["positions"][1], joined["positions"][1]);
+    t.same_when_fresh(&left).await;
+
+    // A new head, then a new main: one incremental fetch each.
+    t.b = commit_on(&t.r.seed, "b", &t.b, "b.txt", "again");
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1);
+    assert_eq!(t.git.wanted(), [t.b.clone()]);
+    let moved = t.snapshot().await;
+    assert_eq!(moved["positions"][1]["head"], json!(t.b));
+    assert_eq!(moved["positions"][0], left["positions"][0]);
+    t.same_when_fresh(&moved).await;
+    t.main = commit_on(&t.r.seed, "main", &t.main, "main.txt", "again");
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1);
+    assert_eq!(t.git.wanted(), [t.main.clone()]);
+    let landed = t.snapshot().await;
+    assert_eq!(landed["main"], json!(t.main));
+    assert_eq!(landed["positions"].as_array().unwrap().len(), 2);
+    assert_ne!(landed["positions"][0], moved["positions"][0]);
+    t.same_when_fresh(&landed).await;
+    t.r.stop().await;
+}
+
+/// A release recipe classifies each exempt candidate in the checkout, not from the remote.
+#[tokio::test]
+async fn a_release_recipe_adds_no_fetch_to_a_look() {
+    let mut t = Rig::start(false).await;
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![r"\.txt$".into()];
+    let recipe = format!("{GATE_RECIPE}[release]\npaths = [\"g.txt\"]\nsteps = [\"check\"]\n");
+    hgl_ai_build::store::recipe_put(&t.r.b, &recipe, None)
+        .await
+        .unwrap();
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.git.fetches();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 1);
+    let first = t.snapshot().await;
+    assert_eq!(first["positions"][0]["skip"], json!(false), "a release cut");
+    assert_eq!(first["positions"][1]["skip"], json!(true));
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.git.fetches(), 0, "every commit is held");
+    let joined = t.snapshot().await;
+    assert_eq!(joined["targets"].as_array().unwrap().len(), 3);
+    t.same_when_fresh(&joined).await;
+    t.r.stop().await;
+}
+
+/// Main moves apart from a reviewed head: its carry is compared once for the whole look, and
+/// not again when the queue changes. Heads, receipts and holds are still read each time.
+#[tokio::test]
+async fn a_disjoint_main_advance_is_compared_once() {
+    let mut t = Rig::start(false).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let reviewed = t.main.clone();
+    t.main = commit_on(&t.r.seed, "main", &reviewed, "main.txt", "again");
+    let forge = || {
+        let fx = t.queue_forge(false);
+        fx.api.set(|r| {
+            r.commit(&reviewed, &t.r.m1);
+            r.commit(&t.main, &reviewed);
+            r.file(&t.main, "main.txt", "again");
+            for (head, path) in [(&t.r.head, "g.txt"), (&t.b, "b.txt"), (&t.c, "c.txt")] {
+                r.commit(head, &t.r.m1);
+                r.file(head, path, "head");
+            }
+        });
+        fx
+    };
+    // Whether each forge read is a comparison, up to the second read of #7 and after it.
+    let split = |fx: &Fixture| {
+        let calls = fx.api.calls();
+        let compares = |c: &crate::testutil::forgejo::Call| {
+            c.path.ends_with("/commits") || c.path.contains("/git/")
+        };
+        let pulls = calls.iter().enumerate();
+        let pulls: Vec<_> = pulls
+            .filter(|(_, c)| c.path.ends_with("/pulls/7"))
+            .collect();
+        assert!(pulls.len() > 1, "the look confirms its queue");
+        let (first, after) = calls.split_at(pulls[1].0);
+        [first, after].map(|calls| calls.iter().filter(|c| compares(c)).count())
+    };
+    let mut coord = Coordinator::default();
+    let fx = forge();
+    t.look(&mut coord, &fx).await.unwrap();
+    let [compared, again] = split(&fx);
+    assert!(compared > 0, "both receipts name the earlier main");
+    assert_eq!(again, 0, "confirmation repeats no comparison");
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 2);
+
+    // #9 was reviewed on the new main. Its joining compares nothing.
+    t.review(9, &t.c, Verdict::Clean).await;
+    let fx = forge();
+    t.look(&mut coord, &fx).await.unwrap();
+    assert_eq!(split(&fx), [0, 0]);
+    assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 3);
+
+    // A hold set before the confirmation still stops the look.
+    t.review(9, &t.c, Verdict::Findings).await;
+    let fx = forge();
+    fx.api
+        .change_on_read("pulls/8", 2, |r| r.set_labels(8, &["hold"]));
+    let held = t.look(&mut coord, &fx).await;
+    assert!(matches!(held, Err(crate::Error::Locked(_))), "{held:?}");
     t.r.stop().await;
 }

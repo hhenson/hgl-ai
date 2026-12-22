@@ -13,7 +13,7 @@ use crate::forge::{self, Forge};
 use crate::land::history::{self, GitRead, Prediction, Projection};
 use crate::{Error, Result, Settings, gate::VerdictResult, invalid, lock::LandLock};
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pr: u64,
     expected: Option<String>,
@@ -194,15 +194,15 @@ async fn fetch_projection(
     Projection::fetch_as(&s.clone_url_for(repo), main, heads, auth).await
 }
 
-async fn project(
+/// The heads of the open prefix of `targets`, and why it ends. `read` keeps the pins one
+/// look has read: evicting a car walks the rest again, and [`revalidate`] reads every head
+/// afresh before any dispatch.
+async fn pins(
     forge: &impl Forge,
-    bus: &Bus,
-    s: &Settings,
     repo: &str,
-    main: &str,
     targets: &[Target],
-    recipe: u64,
-) -> Result<Report> {
+    read: &mut BTreeMap<Target, String>,
+) -> Result<(Vec<(u64, String)>, Report)> {
     let mut report = Report::default();
     let mut heads = Vec::new();
     let mut seen = BTreeSet::new();
@@ -212,8 +212,15 @@ async fn project(
             report.stopped = Some(format!("{repo} #{pr}: listed twice"));
             break;
         }
+        if let Some(head) = read.get(target) {
+            heads.push((pr, head.clone()));
+            continue;
+        }
         match current_head(forge, repo, pr, target.expected.as_deref(), false).await? {
-            Head::Current { head, .. } => heads.push((pr, head)),
+            Head::Current { head, .. } => {
+                read.insert(target.clone(), head.clone());
+                heads.push((pr, head));
+            }
             Head::Blocked(reason) => {
                 report.pin_changed = true;
                 report.stopped = Some(reason);
@@ -221,68 +228,36 @@ async fn project(
             }
         }
     }
+    Ok((heads, report))
+}
+
+/// A manual request's projection, in a scratch repository of its own.
+async fn project(
+    forge: &impl Forge,
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    targets: &[Target],
+    recipe: u64,
+) -> Result<Report> {
+    let (heads, mut report) = pins(forge, repo, targets, &mut BTreeMap::new()).await?;
     if heads.is_empty() {
         return Ok(report);
     }
-    let mut projection = fetch_projection(forge, s, repo, main, &heads).await?;
+    let projection = fetch_projection(forge, s, repo, main, &heads).await?;
     let patterns = s.gate_rules(repo).verdicts_skip_paths;
-    let mut ahead: Vec<Part> = Vec::new();
-    let mut heads = heads.into_iter().peekable();
-    while let Some((pr, head)) = heads.next() {
-        if projection.parts.len() > MAX_TRAIN_BASE {
-            report.stopped = Some(format!(
-                "{repo} #{pr}: projected base exceeds {MAX_TRAIN_BASE} parts"
-            ));
-            break;
-        }
-        let base = projection.base.clone();
-        let parts = projection.parts.clone();
-        let Some(tree) = projection.landing_tree(&head).await? else {
-            report.stopped = Some(format!("{repo} #{pr}: merge conflict on {base}"));
-            break;
-        };
-        // Only a proof for reuse: unread, the ordinary gate still judges the position.
-        let base_tree = projection.landing_tree(&base).await.ok().flatten();
-        let url = projection.url()?;
-        let cut = crate::gate::release::position_cut(bus, url, repo, &head, &base, recipe).await?;
-        let skip = cut == crate::gate::release::Cut::No
-            && history::skips_paths(url, &base, &head, &patterns).await?;
-        let pos = Position {
-            pr,
-            head,
-            base,
-            tree,
-            base_tree,
-            parts,
-            base_main: (!ahead.is_empty()).then(|| main.to_owned()),
-            ahead: ahead.clone(),
-            skip,
-            release: Some(cut),
-            states: Vec::new(),
-        };
-        // The builder replays predecessor merges head-first. Even a clean
-        // replay can differ from the base-first landing (e.g. merge=union).
-        // Keep this PR's build but never give that base to a follower.
-        if let Some((next, _)) = heads.peek() {
-            let agrees = match projection.advance(&pos.head).await? {
-                Prediction::Contained => true,
-                Prediction::Clean(projected) => projected == pos.tree,
-                Prediction::Conflict(_) => false,
-            };
-            if !agrees {
-                report.stopped = Some(format!(
-                    "{repo} #{next}: projected base after #{pr} differs from its landing tree"
-                ));
-                report.positions.push(pos);
-                break;
-            }
-        }
-        ahead.push(Part {
-            pr,
-            head: pos.head.clone(),
-        });
-        report.positions.push(pos);
-    }
+    let scratch = Scratch {
+        path: projection.url()?.as_ref(),
+        bus,
+        repo,
+        recipe,
+        patterns: &patterns,
+    };
+    Walked::default()
+        .under(recipe, &patterns)
+        .walk(&scratch, repo, main, heads, &mut report)
+        .await?;
     Ok(report)
 }
 
@@ -669,8 +644,11 @@ impl<'a> Replacement<'a> {
 
 mod active;
 mod coordinator;
+mod walk;
 pub use coordinator::Coordinator;
 pub(super) use coordinator::{defer_ready, managed};
+use walk::Scratch;
+pub(crate) use walk::Walked;
 
 /// Only a queued job owned by this repository's --ahead request may be
 /// cancelled. If the builder wins the start CAS, report its ID instead.
