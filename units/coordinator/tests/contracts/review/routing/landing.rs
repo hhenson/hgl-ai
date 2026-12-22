@@ -213,6 +213,33 @@ async fn issue_12_asks_the_lander_for_pr_34_once_and_holds_its_place() {
 }
 
 #[tokio::test]
+async fn late_history_that_shows_a_return_asks_for_no_second_landing() {
+    let (p, unit, ctx, _) = issue_12().await;
+    let answering = p.answer_requests(&unit).await;
+    let at = |mut m: Message| {
+        m.env.about.as_mut().unwrap().pr = Some(34);
+        m
+    };
+    let mut push = pr(13, "synchronized-with-files", HEAD, Some(12));
+    push.body["whole"] = json!(true);
+    push.body["push"] = json!(13);
+    for m in [
+        push,
+        pr(14, "read", HEAD, Some(12)),
+        pr(15, "unlabelled", HEAD, None),
+        ready(16, HEAD, Some(34)),
+    ] {
+        give(&ctx, &at(m)).await;
+    }
+    assert_eq!(asked(&p).len(), 1);
+    // The push at 13 returned from NEXT, which nobody knew yet.
+    give(&ctx, &at(pr(10, "read", NEXT, Some(12)))).await;
+    give(&ctx, &changed(17)).await;
+    assert_eq!((asked(&p).len(), decisions(&p, "land").len()), (1, 1));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn candidates_freed_by_one_event_ask_by_priority_then_ready_order() {
     for first in [None, Some("other")] {
         let (mut p, unit, ctx) = prepared().await;
