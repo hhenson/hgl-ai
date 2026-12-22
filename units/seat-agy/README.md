@@ -76,21 +76,27 @@ One command at a time holds a binding: a turn to its end, `where`, `export`,
 `import` and `forget`. Another is refused at once (#2801). It locks
 `sessions/.locks/<binding>`, which stays when the directory is moved or removed,
 and the directory itself. Cap opens only the directory to a confined turn, which
-has that lock alone and cannot move it. A turn whose directory was replaced
-fails and writes no tag or capture there.
+has that lock alone and cannot move it. A turn writes its tag and capture through
+the held directory, so one whose directory was replaced fails and writes nothing
+to the successor.
 
 An import keeps the previous conversation and tag in `.hgl-import` under the
 binding until it commits. If rollback fails, export and turns stay blocked.
 Retrying import restores the previous files before installing the new bundle, and
 keeps them if that fails. A turn can write there too: a record that import would
-not have written is dropped, whatever has the tag’s or conversation’s name is
-replaced, and permissions the owner lost on the directories are given back.
-Forget removes the directory in any state. A redirected or blocked conversation
-directory still refuses an import.
+not have written is dropped, one that only lost its permissions is restored,
+whatever has the tag’s or conversation’s name is replaced, and permissions the
+owner lost on the directories are given back. Forget removes the directory in any
+state. A redirected or blocked conversation directory still refuses an import.
 
 A turn that saves its session clears it from the forgotten record. A confined
 one cannot reach the record and leaves `.hgl-saved.json` in the binding for the
-next `where`, `export` or `forget` (#2803).
+next `where`, `export` or `forget` (#2803). `where` copies the record to
+`.hgl-forgotten` in the binding, so that a confined `run --resume` can tell a
+forgotten session from an unknown one.
+
+The `limit` line of a run comes at its end, just before the result: the CLI can
+recover from an error event and from an error result (#2805).
 
 Run `sh ci/v3-gate.sh seat-agy` from the repository root. The integration
 target embeds the stand-in, manifest and contract examples for relocated

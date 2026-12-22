@@ -27,20 +27,6 @@ impl Parser {
             .then_some((self.p.input_tokens, self.p.output_tokens))
     }
 
-    /// Added (cmd.seat.run.v1 `limit`): the fields of a limit line, once a failed result
-    /// has confirmed that the allowance is spent or a rate limit holds. The CLI can still
-    /// recover from an error event.
-    pub fn limit(&self) -> Option<serde_json::Map<String, Value>> {
-        if self.p.result_ok != Some(false) || !self.quota_hint && !self.rate_limit_hint {
-            return None;
-        }
-        Some(limit_line(
-            self.quota_hint,
-            self.rate_limit_hint,
-            self.resets_hint.as_deref(),
-        ))
-    }
-
     pub fn line(&mut self, line: &str) {
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
             self.p.activity = true;
@@ -153,7 +139,7 @@ impl Parser {
     }
 }
 
-/// The limit line of cmd.seat.run.v1, from the stream or the whole run.
+/// The limit line of cmd.seat.run.v1, from the whole run.
 pub(super) fn limit_line(
     quota: bool,
     rate_limit: bool,
@@ -341,9 +327,7 @@ mod tests {
     fn a_recovered_turn_keeps_no_error_or_limit() {
         let mut p = Parser::new();
         p.line(r#"{"event":"error","message":"rate limit exceeded","status":"PERMISSION_DENIED"}"#);
-        assert_eq!(p.limit(), None, "not confirmed");
         p.line(r#"{"event":"result","result":{"status":"SUCCESS","response":"OK","resets_at":"2026-12-03T13:55:17Z"}}"#);
-        assert_eq!(p.limit(), None);
         let clean = |p: &Parsed| {
             assert!(
                 !p.quota && !p.rate_limit && !p.refused && !p.network,

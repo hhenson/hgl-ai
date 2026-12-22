@@ -568,13 +568,13 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let login = login_of(cfg, account, Some("no-login"))?;
     let unusable = |e| refuse(None, format!("the binding's directory: {e}"));
     // A busy binding is refused before the CLI is asked for its version.
-    let held = session::hold(&login, &b).map_err(unusable)?;
+    let claim = session::claim(&login, &b).map_err(unusable)?;
     let token = runtime(crate::agy::auth::active(cfg))?.map_err(|e| refuse(None, e.why))?;
     if token.is_none() {
         // A signed-out turn cannot start, so say it before cap does (#2806).
         // Leave no link to a stale token behind.
-        if let Some(dir) = held
-            && let Err(e) = session::link_login(&cfg.home, &dir, None)
+        if let Some(dir) = claim.held()
+            && let Err(e) = session::link_login(&cfg.home, dir, None)
         {
             tracing::warn!("unlinking the binding's login: {e}");
         }
@@ -583,14 +583,11 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
             format!("the login of {account} is not signed in"),
         ));
     }
-    let dir = match held {
-        Some(held) => session::ready(held),
-        None => session::prepare(&login, &b),
-    }
-    .map_err(unusable)?;
+    let dir = claim.make().and_then(session::ready).map_err(unusable)?;
     session::link_login(&cfg.home, &dir, token)
         .map_err(|e| refuse(None, format!("binding login: {e}")))?;
     session::settle(&login, &b, &dir);
+    session::carry_forgotten(&login, &b, &dir);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 

@@ -653,6 +653,80 @@ fn a_session_saved_without_the_record_is_cleared_by_the_next_command() {
     }
 }
 
+/// #2803: a confined turn cannot read the record. It has what where carried
+/// into its binding, and so gives the refusal that export gives.
+#[test]
+fn a_resume_that_cannot_read_the_record_still_says_forgotten() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let name = "gemini-4-neon-[impl-demo#12]";
+    assert_eq!(h.run("agy-a", 1, NEON, None, "go").code, 0);
+    let req = json!({"account":"agy-a","binding":binding(1)});
+    assert_eq!(h.request("forget", req).result()["forgotten"], true);
+    let dir = h.where_("agy-a", 1);
+    let record = dir.parent().unwrap().join(".forgotten");
+    let confined = |resume: Option<&str>| {
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+        let out = h.run("agy-a", 1, NEON, resume, "go");
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o700)).unwrap();
+        out
+    };
+    let why = |session: &str| {
+        let out = confined(Some(session));
+        assert_eq!(out.result()["ended"]["kind"], "cannot-start");
+        out.result()["ended"]["why"].as_str().unwrap().to_owned()
+    };
+    for (session, expected) in [
+        ("C1", "the session was forgotten"),
+        (name, "the session was forgotten"),
+        ("C2", "not a session of this binding"),
+    ] {
+        let why = why(session);
+        assert!(why.contains(expected), "{session}: {why}");
+    }
+    // A confined turn saves the session anew: lost again, it is not forgotten.
+    assert_eq!(confined(None).code, 0);
+    fs::remove_file(dir.join(hgl_ai_seat_agy::agy::session::TAG)).unwrap();
+    for prepared in [false, true] {
+        if prepared {
+            h.where_("agy-a", 1);
+        }
+        for session in ["C1", name] {
+            let why = why(session);
+            assert!(why.contains("not a session of this binding"), "{why}");
+        }
+    }
+}
+
+/// #2801: where holds a binding that has no directory yet while it asks the
+/// CLI for its version.
+#[test]
+fn a_binding_without_a_directory_is_held_during_the_version_check() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    let mut open = fifo(&h.root.join("helper"));
+    let hang = h.root.join("hang");
+    drop(fifo(&hang));
+    let dir = h.root.join("logins/agy-a/sessions/worker.impl.demo.12.1");
+    std::thread::scope(|s| {
+        let first = s.spawn(|| h.where_("agy-a", 1));
+        assert_eq!(fs::read_to_string(&hang).unwrap(), "started\n");
+        let made = dir.exists();
+        let req = json!({"account":"agy-a","binding":binding(1)});
+        let busy = h.request("forget", req);
+        // Whatever that found, let the first one end: a line for the CLI and
+        // one for its helper.
+        open.write_all(b"\n\n").unwrap();
+        assert!(!made);
+        assert!(
+            busy.stdout.contains("in use by another command"),
+            "{}",
+            busy.stdout
+        );
+        assert_eq!(first.join().unwrap(), dir);
+    });
+}
+
 /// A turn outside cap can move its own directory. No other command gets the
 /// binding meanwhile, and the turn's tag and capture do not go to a new one.
 #[tokio::test]
@@ -689,11 +763,14 @@ async fn a_turn_that_moves_its_binding_keeps_it_and_writes_nowhere_else() {
 fn a_recovered_turn_reports_no_limit() {
     let h = Host::new();
     h.signed_in("agy-a");
-    let out = h.run("agy-a", 1, NEON, None, "recovers");
-    assert_eq!(out.code, 0, "{}", out.stdout);
-    assert_eq!(kinds(&out), ["started", "usage", "result"]);
-    assert_eq!(out.result()["quota"], false);
-    assert!(out.result().get("error").is_none());
+    // After an error event, and after a whole error result.
+    for prompt in ["recovers", "retries-result"] {
+        let out = h.run("agy-a", 1, NEON, None, prompt);
+        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert_eq!(kinds(&out), ["started", "usage", "result"], "{prompt}");
+        assert_eq!(out.result()["quota"], false);
+        assert!(out.result().get("error").is_none());
+    }
 }
 
 /// A FIFO that the stand-in's processes read until the returned file closes.

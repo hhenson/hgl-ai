@@ -5,7 +5,11 @@
 //! A turn can write here and over the session files, so nothing in them may
 //! wedge import or forget (#2801). The caller holds the binding.
 use super::{TAG, conversation, id_ok, local, read, stage, write};
-use std::{fs, io, os::unix::fs::PermissionsExt as _, path::Path};
+use std::{
+    fs, io,
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+    path::Path,
+};
 
 const WORK: &str = ".hgl-import";
 const PENDING: &str = "pending";
@@ -80,7 +84,7 @@ fn restore(path: &Path, backup: &Path) -> io::Result<()> {
 
 /// The conversation of a pending record. `None`: import never writes one like
 /// this, so a turn did, and there is nothing to restore. A read that fails
-/// says neither.
+/// says neither, and the record stays.
 fn pending(work: &Path) -> io::Result<Option<String>> {
     for (name, needed) in [
         ("id", true),
@@ -89,17 +93,27 @@ fn pending(work: &Path) -> io::Result<Option<String>> {
         ("tag", false),
     ] {
         let file = work.join(name);
-        let regular = there(&file)? && file.symlink_metadata()?.is_file();
-        if !regular && (needed || there(&file)?) {
+        if !there(&file)? {
+            if needed {
+                return Ok(None);
+            }
+            continue;
+        }
+        let meta = file.symlink_metadata()?;
+        if !meta.is_file() {
             return Ok(None);
+        }
+        // A genuine file can have lost its owner's permissions, and the
+        // session restored from it has to be readable.
+        if meta.mode() & 0o600 != 0o600 {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
         }
     }
     match read(&work.join("id"), 128) {
         Ok(id) => Ok(String::from_utf8(id).ok().filter(|id| id_ok(id))),
-        // Its size, links or mode, which import would not have written.
-        Err(e) if e.raw_os_error().is_none() || e.kind() == io::ErrorKind::PermissionDenied => {
-            Ok(None)
-        }
+        // No error of the system: its size or links, which import would not
+        // have written.
+        Err(e) if e.raw_os_error().is_none() => Ok(None),
         Err(e) => Err(e),
     }
 }

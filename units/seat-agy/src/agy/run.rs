@@ -16,8 +16,8 @@ use super::parser::{Parser, limit_line};
 use super::session::{self, Tag};
 use super::{Config, SECRET_KEYS, UNATTENDED, auth};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
-use hgl_ai_kit::adaptor::capture::{Capture, Captured};
-use hgl_ai_kit::adaptor::login::{LoginError, private_dir};
+use hgl_ai_kit::adaptor::capture::Capture;
+use hgl_ai_kit::adaptor::login::LoginError;
 use hgl_ai_kit::adaptor::proc::{self, Ended};
 use hgl_ai_kit::adaptor::turn::ended;
 
@@ -152,9 +152,9 @@ async fn check_with_policy(
     }
     .map_err(login_error)?;
     let dir = session::directory(&login, &binding).map_err(|e| e.to_string())?;
-    // Held for the reads and the probe here. The turn holds it anew and
-    // checks the login again.
-    let _held = session::hold(&login, &binding).map_err(|e| e.to_string())?;
+    // Held for the reads and the probe here, also before its directory is made.
+    // The turn holds it anew and checks the login again.
+    let _held = session::claim(&login, &binding).map_err(|e| e.to_string())?;
     let pinned = if seatbelt {
         session::prepared_login(&native, &dir).map_err(|e| e.to_string())?
     } else {
@@ -329,7 +329,6 @@ pub async fn run(
     let mut parser = Parser::new();
     let mut capture = Capture::new(r.capture);
     let mut usage = false;
-    let mut limit: Option<Map<String, Value>> = None;
     let ran = proc::run(&spec, UNATTENDED, &masker, cfg.limits, &marker, |line| {
         parser.line(line);
         super::capture::line(&mut capture, line);
@@ -342,11 +341,6 @@ pub async fn run(
                 started = true;
                 out(&json!({"line": "started", "session_id": id}));
             }
-        }
-        let now = parser.limit();
-        if now.is_some() && now != limit {
-            out(&Value::Object(now.clone().unwrap_or_default()));
-            limit = now;
         }
         if !usage && let Some((i, o)) = parser.tokens() {
             usage = true;
@@ -364,7 +358,9 @@ pub async fn run(
     .await;
 
     let mut parsed = parser.finish(ran.ended.success(), &ran.stderr_tail);
-    if limit.is_none() && (parsed.quota || parsed.rate_limit) {
+    // Only the whole run says whether a limit holds: the CLI can recover from
+    // an error event and from an error result.
+    if parsed.quota || parsed.rate_limit {
         out(&Value::Object(limit_line(
             parsed.quota,
             parsed.rate_limit,
@@ -395,9 +391,9 @@ pub async fn run(
         // #2395: the capture is not among the lines; a file holds it and the result line
         // names it. The file is in the binding's directory, since the adaptor reads none
         // of the run's environment (cmd.seat.run.v1 `env`), where the turn's directory is.
-        let written = dir
-            .check()
-            .and_then(|()| write_capture(&dir, &capture.finish()));
+        let written = serde_json::to_vec(&capture.finish())
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| dir.write_capture(&bytes));
         match written {
             Ok(file) => {
                 result.insert("capture".into(), file.to_string_lossy().into_owned().into());
@@ -408,22 +404,11 @@ pub async fn run(
     (success, Value::Object(result))
 }
 
-/// The capture of one run, as v2's `Captured`: `<binding dir>/captures/<uuid>.json`.
-fn write_capture(dir: &Path, c: &Captured) -> std::io::Result<PathBuf> {
-    let captures = dir.join("captures");
-    if captures.is_symlink() {
-        return Err(std::io::Error::other("redirected capture directory"));
-    }
-    private_dir(&captures)?;
-    let file = captures.join(format!("{}.json", uuid::Uuid::new_v4()));
-    std::fs::write(&file, serde_json::to_vec(c)?)?;
-    Ok(file)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::agy::Settings;
+    use hgl_ai_kit::adaptor::login::private_dir;
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
