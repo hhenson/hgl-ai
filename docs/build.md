@@ -410,7 +410,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
   and `job_budget_mib` first ship in 2026.12.9. `min_jobs` needs reader schema 9. Builders parse even default values and
   steps for other platforms. Upgrade the named
-  builders first. A refused edit prints the saved draft path for correction or import.
+  builders first. This check covers builders only. The lander, the coordinator and
+  every other `hgl-ai` that reads the recipe parse it strictly too, and a landing
+  parses it before this check. Land a new field's support first, deploy it to the
+  lander and coordinator, then land the first recipe that uses it (hgl-ai#3076). A refused edit prints the saved draft path for correction or import.
   `--allow-old-readers` overrides only this check and prints a warning.
   Activation and import also check every applicable step's `tool:` needs against every live
   builder's probe and name each
