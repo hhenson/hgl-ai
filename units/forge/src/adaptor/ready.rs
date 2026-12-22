@@ -358,8 +358,27 @@ async fn lookup(hub: &dyn Hub, key: &str) -> Result<Option<Doc>> {
     }
 }
 
+const BINDINGS: &str = "doc.forge.binding.";
+
 fn binding_key(repo: &str, issue: u64) -> String {
-    format!("doc.forge.binding.{}", digest(&(repo, issue)))
+    format!("{BINDINGS}{}", digest(&(repo, issue)))
+}
+
+/// Every verified binding: the repository's full name, the pull request and its
+/// issue. Also one whose assignment has left the settings.
+pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u64)>> {
+    let unread = || invalid("could not read the task bindings");
+    let mut bound = Vec::new();
+    for key in hub.doc_keys(BINDINGS).await.map_err(|_| unread())? {
+        let Some(doc) = hub.doc_get(&key).await.map_err(|_| unread())? else {
+            continue;
+        };
+        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unread())?;
+        if let Some(pr) = intent.pr {
+            bound.push((intent.repository, pr, intent.issue));
+        }
+    }
+    Ok(bound)
 }
 
 // Publication commits after the PR binding. Use the original task only
@@ -493,13 +512,15 @@ async fn apply(
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
         if attempt == Attempt::Delivery
-            && record::completed(hub, &pending, &request)
+            && record::completed(hub, &ingress.risk, &pending, &request)
                 .await
                 .map_err(|_| retry())?
         {
             return Ok(());
         }
-        record::resume(hub, &pending).await.map_err(|_| retry())?;
+        record::resume(hub, &ingress.risk, &pending)
+            .await
+            .map_err(|_| retry())?;
         let verifying_claim = intent.pr.is_none();
         if verifying_claim {
             let pull = ready.current(&intent, pr).await?;
@@ -601,7 +622,9 @@ async fn apply(
     // this fresh, supplemental snapshot with webhook and startup reads.
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
-    record::resume(hub, &pending).await.map_err(|_| retry())?;
+    record::resume(hub, &ingress.risk, &pending)
+        .await
+        .map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
     if tracking.is_none() {
         intent
@@ -632,6 +655,13 @@ async fn apply(
     let (moved, progress) = record::observe_cursor(hub, repo, number, observation)
         .await
         .map_err(|_| retry())?;
+    // No attempt with another task ends well from here. A binding that is saved
+    // already can be one whose answer was lost.
+    let binding = ingress
+        .risk
+        .bind(hub, name, number, issue)
+        .await
+        .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
         intent.tips.clear();
@@ -639,6 +669,7 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
+    drop(binding);
     let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;
@@ -664,7 +695,7 @@ async fn apply(
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|_| retry())?;
-    let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
+    let result = record::publish(hub, &ingress.risk, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip
         && result == Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)

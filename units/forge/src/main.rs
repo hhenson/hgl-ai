@@ -17,13 +17,14 @@ fn main() -> anyhow::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn adaptor() -> anyhow::Result<()> {
     hgl_ai_kit::log::init("warn");
-    let cfg: Settings = settings::load("forge")?;
+    let file = settings::default_path()?;
+    let cfg: Settings = settings::load_from(&file, "forge")?;
     let hub = NatsHub::connect(
         &cfg.hub.url,
         &cfg.hub.credential_path()?,
         Arc::new(UtcClock),
     )
     .await?;
-    let receiver = Receiver::bind(&cfg, Arc::new(hub)).await?;
+    let receiver = Receiver::bind(&cfg, Some(file), Arc::new(hub)).await?;
     receiver.run().await
 }

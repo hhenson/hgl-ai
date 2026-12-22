@@ -1,5 +1,9 @@
 //! Map provider facts into contract bodies before acknowledging the delivery.
-use super::{ForgejoForge, sync};
+use super::{
+    ForgejoForge,
+    risk::{Risk, Subject},
+    sync,
+};
 use crate::fact::{Event, ForgeFact, digest, timestamp};
 use axum::http::StatusCode;
 use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
@@ -8,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod order;
-pub(super) use order::{Observation, begin_claim, observe_cursor, saved_opening};
+pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_opening};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -36,20 +40,21 @@ fn text(body: &mut Value, field: &str, value: &Value, max: usize, cut: &str) {
     }
 }
 
+pub(super) fn is_login(login: &str) -> bool {
+    let bare = login.strip_suffix("[bot]").unwrap_or(login);
+    bare.len() <= 64
+        && bare
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 fn author(body: &mut Value, login: &Value) {
-    if let Some(login) = login.as_str() {
-        let bare = login.strip_suffix("[bot]").unwrap_or(login);
-        if bare.len() <= 64
-            && bare
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && bare
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        {
-            body["author"] = json!(login);
-        }
+    if let Some(login) = login.as_str().filter(|s| is_login(s)) {
+        body["author"] = json!(login);
     }
 }
 
@@ -577,17 +582,41 @@ impl Record {
         Ok(true)
     }
 
-    async fn finish(&self, hub: &dyn Hub, recovering: bool) -> Outcome<()> {
+    // Which risk documents the event makes old.
+    fn concerns(&self) -> Option<Subject> {
+        let over = matches!(
+            self.body["kind"].as_str(),
+            Some("pull-request-closed" | "pull-request-merged")
+        );
+        match (self.kind.as_str(), self.about.pr, self.about.issue) {
+            ("evt.forge.pr", Some(pr), _) if !over => Some(Subject::Pull(pr)),
+            (_, Some(pr), _) => Some(Subject::Text(pr)),
+            ("evt.forge.issue", _, Some(issue)) => Some(Subject::Issue(issue)),
+            _ => None,
+        }
+    }
+
+    async fn finish(&self, hub: &dyn Hub, risk: &Risk, recovering: bool) -> Outcome<()> {
         let key = self.receipt();
         let seen = recovering && hub.doc_get(&key).await.map_err(lookup_error)?.is_some();
+        if !seen && self.historical {
+            let evidence = json!({"historical_push":self.body["push"], "about":self.about});
+            hub.doc_create(&key, evidence)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            return Ok(());
+        }
+        // Held until the cursor is saved, which the attempt after it reads too.
+        // So it is held also where the event is published already.
+        let names = self.body["names"].as_array().map_or(&[][..], Vec::as_slice);
+        let _fence = match (self.concerns(), self.about.repo.as_deref()) {
+            (Some(about), Some(repo)) => risk
+                .before(hub, repo, about, names)
+                .await
+                .map_err(lookup_error)?,
+            _ => None,
+        };
         if !seen {
-            if self.historical {
-                let evidence = json!({"historical_push":self.body["push"], "about":self.about});
-                hub.doc_create(&key, evidence)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-                return Ok(());
-            }
             let previous = if recovering {
                 hub.fetch(&self.id).await.map_err(lookup_error)?
             } else {
@@ -603,11 +632,8 @@ impl Record {
                 }
                 found.place.seq
             } else {
-                hub.publish(self.message())
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                    .place
-                    .seq
+                let sent = hub.publish(self.message()).await;
+                sent.map_err(|_| UNAVAILABLE)?.place.seq
             };
             hub.doc_create(&key, json!(seq))
                 .await
@@ -678,6 +704,7 @@ async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
 
 async fn drain(
     hub: &dyn Hub,
+    risk: &Risk,
     key: &str,
     mut value: Value,
     mut revision: Revision,
@@ -693,7 +720,7 @@ async fn drain(
             // Retain the original for inspection and allow catch-up to run.
             reject(hub, value).await?;
         } else {
-            pending.record.finish(hub, recovering).await?;
+            pending.record.finish(hub, risk, recovering).await?;
         }
         value = if let Some((name, at)) = pending.next {
             hub.doc_get_at(&name, at)
@@ -746,7 +773,7 @@ pub(super) async fn wait_for_unskip(hub: &dyn Hub, key: &str) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
+pub(super) async fn resume(hub: &dyn Hub, risk: &Risk, key: &str) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
@@ -763,7 +790,7 @@ pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>
             .await
             .map(Some);
     }
-    drain(hub, key, doc.value, doc.revision, true)
+    drain(hub, risk, key, doc.value, doc.revision, true)
         .await
         .map(Some)
 }
@@ -781,14 +808,19 @@ async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
 
 // The kit can replay a completed read after another delivery has taken
 // the cursor. Only an unfinished snapshot of this request needs recovery.
-pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+pub(super) async fn completed(
+    hub: &dyn Hub,
+    risk: &Risk,
+    key: &str,
+    request: &str,
+) -> Outcome<bool> {
     if recorded(hub, key, request).await? {
         return Ok(true);
     }
     if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
-        drain(hub, key, doc.value, doc.revision, true).await?;
+        drain(hub, risk, key, doc.value, doc.revision, true).await?;
         return recorded(hub, key, request).await;
     }
     Ok(false)
@@ -796,6 +828,7 @@ pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcom
 
 pub(super) async fn publish(
     hub: &dyn Hub,
+    risk: &Risk,
     repo: &ForgejoForge,
     events: Vec<Event>,
     payload: &Value,
@@ -809,7 +842,7 @@ pub(super) async fn publish(
         .or_else(|| payload["issue"]["number"].as_u64())
         .ok_or(BAD)?;
     let key = key(&first.repo, number);
-    let revision = resume(hub, &key).await?;
+    let revision = resume(hub, risk, &key).await?;
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
     for event in events {
@@ -862,7 +895,7 @@ pub(super) async fn publish(
         });
         if index == 0 {
             let at = put(hub, &key, value.clone(), revision).await?;
-            drain(hub, &key, value, at, false).await?;
+            drain(hub, risk, &key, value, at, false).await?;
         } else {
             let name = format!("doc.forge.part.{}.{index}", digest(&key));
             let previous = hub
