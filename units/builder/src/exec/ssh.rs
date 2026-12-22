@@ -1516,6 +1516,7 @@ pub struct ShellExecutor {
     /// and unrecorded callers.
     recorded: Option<RemoteOwnership>,
     cap: String,
+    checks: Option<String>,
 }
 
 pub fn supported(platform: Platform) -> std::io::Result<()> {
@@ -1555,6 +1556,7 @@ impl ShellExecutor {
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             cap: "cap".into(),
+            checks: None,
         }
     }
 
@@ -1601,6 +1603,11 @@ impl ShellExecutor {
         self
     }
 
+    pub(crate) fn with_checks(mut self, checks: &str) -> Self {
+        self.checks = Some(checks.into());
+        self
+    }
+
     pub(crate) fn with_cap(mut self, cap: &str) -> Self {
         self.cap = cap.into();
         self
@@ -1626,6 +1633,7 @@ impl ShellExecutor {
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             cap: "cap".into(),
+            checks: None,
         }
     }
 

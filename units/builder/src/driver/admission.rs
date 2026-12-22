@@ -3315,7 +3315,7 @@ mod tests {
         let pool = shared_pool(dir.path());
         let client = pool.build().client(|| {});
         let _permit = client.take(10, false).unwrap();
-        let launch = Launcher::unrecorded().start("step", &[]).unwrap();
+        let launch = Launcher::unrecorded().start("step", &[], &[]).unwrap();
         let fifo = dir.path().join("started");
         let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: a NUL-terminated path in this test's directory.

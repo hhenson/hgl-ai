@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "handoff.v1: the shape of a handoff record (roles card; page 2, the two levels of state). A part, not a message: an example is the value. Level: the task's. A short text in a fixed shape, in two parts. `model`: the model's text from a turn's result (done, next, open, found, and what it would add to a context layer); it names the turn that wrote it, and a turn replaces it only where its model gave one, so a failed turn, a turn that ran no model and a round end alone leave it as it was. `role`: what the role itself states at the round end (the head, the commits of the turn, what the turn asked for), replaced at every round end. A probe turn writes none. Every turn request carries the record in force (cmd.roles.turn). v2 has no such record.",
+  "description": "handoff.v1: the shape of a handoff record (roles card; page 2, the two levels of state). A part, not a message: an example is the value. Level: the task's. A short text in a fixed shape, in two parts. `model`: the model's text from a turn's result (done, next, open, found, and what it would add to a context layer); it names the turn that wrote it, and a turn replaces it only where its model gave one, so a failed turn, a turn that ran no model and a round end alone leave it as it was. `role`: what the role itself states at the round end (the head, the commits of the turn, outstanding ask ids), replaced at every round end. A probe turn writes none. Every turn request carries the record in force (cmd.roles.turn). v2 has no such record.",
   "type": "object",
   "properties": {
     "model": {
@@ -96,7 +96,7 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{1,160}$"
           },
-          "description": "What the turn asked for: the asks' ids (doc.bridge.seat asks)."
+          "description": "Outstanding doc.bridge.seat asks[].id across turns. Use original envelope ids for builds, direct tests and helper asks, even if an id looks like a build or run. Owner questions keep their thread ids. In the returned draft roles retains known outstanding ids minus answered ones. A new send may have no id yet. Never guess it from a work ref. Before making the handoff current the bridge fills this list from the worker's or topic's journal, including unresolved earlier turns and uncertain submissions, excluding definitive refusals. Preserve turn, head, commits, owed and the model part. Before admitting a legacy reply, replace a build-id draft list with the outstanding journal ids including the current ask. Guard the corrected handoff revision in the seat before retiring the wait. Never translate by spelling or drop a colliding envelope id. If the original request cannot be verified, follow the end-wait and reissue rule in doc.bridge.seat."
         },
         "owed": {
           "type": "boolean",

@@ -7,7 +7,7 @@
 //! `main` that moved or a recipe that changed is another key, asked for again. The
 //! requester writes no verdict: the builder's hub user alone may.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use hgl_ai_build_client::request::{self, live_builders};
@@ -498,6 +498,15 @@ fn eligible_after_work(builder: &BuilderRecord) -> bool {
     idle.ready()
 }
 
+/// What exact (head, base) pairs gave. Commits never change, so a reader that looks again
+/// can keep these. A failed read is not kept: the next asks again.
+#[derive(Default)]
+pub(crate) struct PairReads {
+    trees: Mutex<BTreeMap<(String, String), String>>,
+    /// The paths each landing tree changes against its base.
+    deltas: Mutex<BTreeMap<(String, String), Vec<String>>>,
+}
+
 /// The trees that would land, read from the repository's remote once per (head, base)
 /// (hgl-ai#600). One gate evaluation shares one across its verdict names.
 pub(crate) struct LandingTrees {
@@ -508,9 +517,9 @@ pub(crate) struct LandingTrees {
     /// The pairs (head, `main`) known to be release cuts: a reused pass must show the
     /// release steps passed (hgl-ai#2441).
     release: Mutex<std::collections::BTreeSet<(String, String)>>,
-    /// The paths each landing tree changes against its base, read once per pair. A read that
-    /// failed is not kept: the next asks again.
-    deltas: Mutex<BTreeMap<(String, String), Vec<String>>>,
+    /// A scratch repository and the commits it holds: a pair of them needs no fetch.
+    held: Option<(Arc<tempfile::TempDir>, BTreeSet<String>)>,
+    kept: Arc<PairReads>,
     /// Classifications given with the pair, for a reader with no Git remote of its own (a
     /// queue position, classified when its projection was at hand).
     seeded: Mutex<BTreeMap<(String, String), crate::gate::release::Cut>>,
@@ -551,7 +560,8 @@ impl LandingTrees {
             auth: Some(crate::forge::FetchAuth::Github(None)),
             seen: Mutex::new(BTreeMap::new()),
             release: Mutex::default(),
-            deltas: Mutex::default(),
+            held: None,
+            kept: Arc::default(),
             seeded: Mutex::default(),
         }
     }
@@ -576,7 +586,8 @@ impl LandingTrees {
             auth,
             seen: Mutex::new(BTreeMap::new()),
             release: Mutex::default(),
-            deltas: Mutex::default(),
+            held: None,
+            kept: Arc::default(),
             seeded: Mutex::default(),
         }
     }
@@ -594,6 +605,25 @@ impl LandingTrees {
             Some(url) => Self::local(url.to_owned()),
             None => Self::for_repo(s, repo, token),
         }
+    }
+
+    /// Read pairs of `commits` in `dir`, which holds them, and keep what is read in `kept`.
+    pub(crate) fn within(
+        mut self,
+        dir: Arc<tempfile::TempDir>,
+        commits: BTreeSet<String>,
+        kept: Arc<PairReads>,
+    ) -> LandingTrees {
+        self.held = Some((dir, commits));
+        self.kept = kept;
+        self
+    }
+
+    fn held(&self, head: &str, base: &str) -> Option<&std::path::Path> {
+        self.held
+            .as_ref()
+            .filter(|(_, commits)| commits.contains(head) && commits.contains(base))
+            .map(|(dir, _)| dir.path())
     }
 
     /// Whether `head` merged onto `base` is a release cut under `release`: by the paths of
@@ -635,6 +665,7 @@ impl LandingTrees {
     async fn delta(&self, head: &str, base: &str) -> std::result::Result<Vec<String>, String> {
         let pair = (head.to_owned(), base.to_owned());
         if let Some(paths) = self
+            .kept
             .deltas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -642,14 +673,18 @@ impl LandingTrees {
         {
             return Ok(paths.clone());
         }
-        let Some(auth) = &self.auth else {
-            return Err("no Git read credential".into());
+        let read = match (self.held(head, base), &self.auth) {
+            (Some(dir), _) => crate::land::history::landing_paths_in(dir, head, base).await,
+            (None, Some(auth)) => {
+                crate::land::history::landing_paths(&self.url, head, base, auth.git_read()).await
+            }
+            (None, None) => return Err("no Git read credential".into()),
         };
-        let paths = crate::land::history::landing_paths(&self.url, head, base, auth.git_read())
-            .await
+        let paths = read
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "the head does not merge onto main".to_string())?;
-        self.deltas
+        self.kept
+            .deltas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(pair, paths.clone());
@@ -691,15 +726,34 @@ impl LandingTrees {
         {
             return t.clone();
         }
-        let tree = match &self.auth {
-            Some(auth) => {
+        let kept = self
+            .kept
+            .trees
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+            .cloned();
+        let tree = match (kept, self.held(head, base), &self.auth) {
+            (Some(tree), ..) => Some(tree),
+            (_, Some(dir), _) => crate::land::history::merged_tree_in(dir, head, base)
+                .await
+                .ok()
+                .flatten(),
+            (_, _, Some(auth)) => {
                 crate::land::history::merged_tree_as(&self.url, head, base, auth.git_read())
                     .await
                     .ok()
                     .flatten()
             }
-            None => None,
+            _ => None,
         };
+        if let Some(tree) = &tree {
+            self.kept
+                .trees
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pair, tree.clone());
+        }
         self.remember(head, base, tree.clone());
         tree
     }

@@ -1,0 +1,41 @@
+{
+  "env": {
+    "id": "test-20261220-050200-cd0003",
+    "kind": "note.test",
+    "v": 1,
+    "time": "20261220T050300Z",
+    "sender": "tester",
+    "about": {
+      "repo": "x",
+      "issue": 7,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "ask-custom-final-review-x"
+    },
+    "to_parts": {"kind": "worker", "role": "review-final", "repo": "x", "issue": 7}
+  },
+  "body": {
+    "v": 1,
+    "id": "20261220-050200-cd0003",
+    "repo": "x",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "recipe_rev": 7,
+    "started_at": "20261220T050200Z",
+    "log_dir": "",
+    "status": "pass",
+    "steps": [{"name": "probe", "status": "pass"}],
+    "tests": {"passed": 2, "failed": 0, "skipped": 0},
+    "build": "20261220-050100-ab0003",
+    "for": "not/a/build",
+    "builder": "build-a",
+    "full": true,
+    "kind": "custom",
+    "purpose": "custom",
+    "unit": "demo",
+    "times": 2,
+    "notify_parts": {"kind": "worker", "role": "review-final", "repo": "x", "issue": 7}
+  }
+}

@@ -1,0 +1,288 @@
+//! Landing side of crates/gh/src/tier.rs. The comparison is local and
+//! complete. Path reductions await shared settings and count evidence.
+use crate::{
+    evidence::{Target, carry},
+    git::{full_head, parse_ls_remote_head},
+    landing::{MAIN, MARK, Remotes, landing_ref, pull_ref},
+    schema,
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Message, hub};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+mod facts;
+pub(crate) use facts::from_originals;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bar {
+    #[default]
+    Architect,
+    Owner,
+}
+
+/// Requirements only. A bar always needs its own evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    pub tier: u8,
+    pub review_receipt: bool,
+    pub bar: Option<Bar>,
+}
+
+#[derive(Deserialize)]
+struct Tier {
+    review_receipt: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Gate {
+    tier3_paths: Option<Vec<String>>,
+    global_paths: Vec<String>,
+    tiers: BTreeMap<String, Tier>,
+    review_receipt: Option<bool>,
+    owner_bar: bool,
+    owner_question_labels: Option<Vec<String>>,
+    bar: Bar,
+    signoff_paths: Vec<String>,
+}
+
+// v2 Settings::gate_rules adds each repository's prefixes to the fleet
+// defaults. file.lander.landing.v1 carries the per-repository additions.
+pub(crate) fn global_paths(settings: &Value, repo: &str) -> Result<Vec<String>> {
+    let mut paths = Gate::read(settings, repo)?.global_paths;
+    paths.extend([".github/", "Cargo.toml", "Cargo.lock"].map(String::from));
+    Ok(paths)
+}
+
+const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
+
+fn has_label(labels: &[String], name: &str) -> bool {
+    labels.iter().any(|label| label.eq_ignore_ascii_case(name))
+}
+
+fn highest_tier(labels: &[String]) -> Option<u8> {
+    TIER_LABELS
+        .into_iter()
+        .find_map(|(tier, name)| has_label(labels, name).then_some(tier))
+}
+
+impl Gate {
+    fn read(settings: &Value, repo: &str) -> Result<Self> {
+        ensure!(
+            schema::accepts("file.lander.landing.v1", settings),
+            "invalid landing settings"
+        );
+        let gate = settings["github"]["gate"]
+            .get(repo)
+            .context("missing repository gate")?;
+        Ok(serde_json::from_value(gate.clone())?)
+    }
+
+    fn assess(&self, files: &BTreeSet<String>, labels: &facts::Labels) -> Result<Assessment> {
+        // Only the owner can resolve the effective prefixes, including [].
+        let tier3_paths = self
+            .tier3_paths
+            .as_deref()
+            .context("unresolved tier3_paths")?;
+        let issue = &labels.issue.current;
+        let pr = &labels.pr.current;
+        // RepoGate defaults to needs-owner. An explicit [] disables only
+        // the label check, never the separate owner thread read.
+        let question = |name: &str| has_label(issue, name) || has_label(pr, name);
+        let open = match &self.owner_question_labels {
+            None => question("needs-owner"),
+            Some(names) => names.iter().any(|name| question(name)),
+        };
+        ensure!(!open, "owner-question label on PR or task");
+        let touches = |prefixes: &[String]| {
+            files
+                .iter()
+                .any(|path| prefixes.iter().any(|p| path.starts_with(p)))
+        };
+        let mut risks = issue.iter().filter_map(|label| {
+            let (scope, value) = label.split_once(':')?;
+            scope
+                .eq_ignore_ascii_case("risk")
+                .then_some(value.to_ascii_lowercase())
+        });
+        let risk = risks.next().context("missing task risk")?;
+        ensure!(
+            matches!(risk.as_str(), "low" | "ordinary" | "sensitive") && risks.all(|r| r == risk),
+            "invalid or conflicting task risk"
+        );
+        // Git can count lines but coordinator cannot. Even a small bug stays at 2.
+        let floor =
+            if risk == "sensitive" || labels.pr.high || labels.issue.high || touches(tier3_paths) {
+                3
+            } else {
+                2
+            };
+        let minimum = floor.max(highest_tier(issue).unwrap_or(0));
+        let tier =
+            highest_tier(pr).with_context(|| format!("missing PR tier (minimum {minimum})"))?;
+        ensure!(tier >= minimum, "PR tier {tier} below minimum {minimum}");
+        let bar = (self.owner_bar
+            && (self.bar == Bar::Owner
+                || self.signoff_paths.is_empty()
+                || touches(&self.signoff_paths)))
+        .then_some(self.bar);
+        let review_receipt = bar == Some(Bar::Architect)
+            || self
+                .tiers
+                .get(&tier.to_string())
+                .and_then(|t| t.review_receipt)
+                .or(self.review_receipt)
+                .unwrap_or(true);
+        Ok(Assessment {
+            tier,
+            review_receipt,
+            bar,
+        })
+    }
+}
+
+// units/forge/src/adaptor/ready.rs, Assignment::owns. The owner supplies
+// exact filenames and directory prefixes for the bound task.
+fn clean_path(path: &str) -> bool {
+    !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
+    ensure!(
+        !scope.is_empty()
+            && scope
+                .iter()
+                .all(|p| clean_path(p.strip_suffix('/').unwrap_or(p))),
+        "invalid landing path scope"
+    );
+    ensure!(
+        files.iter().all(|path| clean_path(path)
+            && scope.iter().any(|p| {
+                if p.ends_with('/') {
+                    path.starts_with(p)
+                } else {
+                    path == p
+                }
+            })),
+        "Git comparison outside landing path scope"
+    );
+    Ok(())
+}
+
+impl Remotes {
+    pub(crate) async fn verify_target(&self, t: Target<'_>, mark: &str) -> Result<String> {
+        let pull = pull_ref(t.pr);
+        let refs = self
+            .ws
+            .run_checked(
+                &["ls-remote", "--", &self.forge.url, MAIN, &pull, MARK],
+                Some(&self.forge),
+                None,
+            )
+            .await?;
+        for (name, expected) in [(MAIN, t.main), (&pull, t.head), (MARK, mark)] {
+            ensure!(
+                parse_ls_remote_head(&refs, name)?.as_deref() == Some(expected),
+                "landing ref moved or missing: {name}"
+            );
+        }
+        self.ws
+            .remote_ref(&self.mirror, &landing_ref(t.pr))
+            .await?
+            .context("missing staged merge")
+    }
+
+    async fn landing_paths(&self, t: Target<'_>, merge: &str) -> Result<BTreeSet<String>> {
+        let (_, mut paths) = carry::comparison(&self.ws, t.main, t.head).await?;
+        let tree = self
+            .ws
+            .merge_tree(t.main, t.head)
+            .await?
+            .context("the head conflicts with main")?;
+        ensure!(
+            self.matches_merge(merge, t.main, t.head, &tree).await?,
+            "staged merge changed"
+        );
+        // Main can rename a file edited on the branch. Preserve the original
+        // name and include the edit's destination, excluding unrelated changes
+        // already present on main.
+        paths.extend(carry::files(&self.ws, t.main, &tree, false).await?);
+        Ok(paths)
+    }
+
+    /// Call inside the repository lease, after staging the merge.
+    /// Supply the bound task's scope and unfiltered EVT history. Read the
+    /// current EVT position independently from the source after checking Git.
+    /// Reopen the root-owned file each time, including the final dispatch check.
+    /// The Git mark detects takeover and does not grant the lease.
+    pub async fn landing_tier(
+        &self,
+        t: Target<'_>,
+        mark: &str,
+        events: &[Message],
+        settings: &Path,
+        scope: &[&str],
+        current_evt: impl AsyncFnOnce() -> Result<u64>,
+    ) -> Result<Assessment> {
+        let labels = facts::labels(t, events)?;
+        let (assessment, _) = self
+            .landing_tier_snapshot(t, mark, &labels, settings, scope)
+            .await?;
+        require_current(events, current_evt().await?)?;
+        Ok(assessment)
+    }
+
+    // Dispatch must compare the actual settings used for tier and bar
+    // with those used for disjointness and platform selection.
+    pub(crate) async fn landing_tier_snapshot(
+        &self,
+        t: Target<'_>,
+        mark: &str,
+        labels: &facts::Labels,
+        settings: &Path,
+        scope: &[&str],
+    ) -> Result<(Assessment, String)> {
+        ensure!(
+            hub::is_repo(t.repo)
+                && t.issue > 0
+                && t.pr > 0
+                && t.head != t.main
+                && [t.head, t.main, mark].into_iter().all(full_head),
+            "invalid tier target"
+        );
+        let merge = self.verify_target(t, mark).await?;
+        let files = self.landing_paths(t, &merge).await?;
+        check_scope(scope, &files)?;
+        let text = std::fs::read_to_string(settings).context("cannot read landing settings")?;
+        let settings =
+            toml::from_str::<Value>(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
+        let gate = Gate::read(&settings, t.repo)?;
+        let result = gate.assess(&files, labels)?;
+        ensure!(
+            self.verify_target(t, mark).await? == merge,
+            "staged merge moved"
+        );
+        Ok((result, text))
+    }
+}
+
+// Include redeliveries in coverage even though only originals count.
+pub(crate) fn require_current(events: &[Message], position: u64) -> Result<()> {
+    let through = events
+        .iter()
+        .filter(|m| m.place.stream == hub::EVENTS)
+        .map(|m| m.place.seq)
+        .max();
+    ensure!(through == Some(position), "landing evidence is not current");
+    Ok(())
+}

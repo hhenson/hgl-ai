@@ -1,0 +1,15 @@
+{
+  "env": {
+    "id": "20261220-020100-ab0000",
+    "kind": "evt.roles.asked",
+    "v": 1,
+    "time": "20261220T013500Z",
+    "sender": "bridge.host-a",
+    "about": {"repo": "demo", "issue": 7},
+    "seat_parts": {"kind": "worker", "role": "impl", "repo": "demo", "issue": 7},
+    "role": "implementor",
+    "account": "worker-a",
+    "model": "vendor/model-1"
+  },
+  "body": {"ask": "debug", "run": "20261220-012000-cd0031", "text": "[claude] Debug the retry failure."}
+}
