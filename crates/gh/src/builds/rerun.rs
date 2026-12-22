@@ -69,8 +69,10 @@ pub(super) async fn replacement(
 pub(crate) type Failures = BTreeMap<String, Option<Replacement>>;
 
 /// An exact failure takes precedence over citations of other scopes or pairs.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn failures(
     bus: &Bus,
+    trees: &LandingTrees,
     repo: &str,
     pr: u64,
     head: &str,
@@ -105,7 +107,7 @@ pub(crate) async fn failures(
         {
             // Land has already computed this merge tree. Apply the gate's
             // same-tree reuse rule before consulting another PR's dispatch.
-            let candidates = Box::pin(tree_verdicts(bus, &source, false)).await?;
+            let candidates = Box::pin(tree_verdicts(bus, trees, &source, false)).await?;
             if reuse(&candidates, tree).is_some() {
                 continue;
             }

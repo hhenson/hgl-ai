@@ -482,6 +482,17 @@ async fn the_forge_remote_refuses_a_git_read_without_the_profile_header() {
 /// local URL in the landing gate skips the remote header and never hits the HTTP remote.
 #[tokio::test]
 async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_header() {
+    readers_reuse_an_ahead_pass(false).await;
+}
+
+/// hgl-ai#2932: the same readers under a recipe that compares against the base, where the
+/// projected base and the landed main are two commits of one tree.
+#[tokio::test]
+async fn forgejo_readers_reuse_a_base_comparison_of_the_landed_base_tree() {
+    readers_reuse_an_ahead_pass(true).await;
+}
+
+async fn readers_reuse_an_ahead_pass(marked: bool) {
     use crate::forge::Forge as _;
     use crate::land::check::{Status as CheckStatus, Verdicts};
     use crate::testutil::forgejo::Fixture;
@@ -489,6 +500,10 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
 
     let r = GateRig::start_with_slots(0).await.unwrap();
     super::train::parked_builder(&r).await;
+    if marked {
+        let text = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+        runs::recipe_put(&r.b, &text, None).await.unwrap();
+    }
     let bare = r._tmp.path().join("origin.git");
     git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
 
@@ -559,6 +574,7 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
             run.base_sha.clone_from(&job.base);
             run.status = BuildStatus::Pass;
             run.tree = Some(pos.tree.clone());
+            run.base_tree.clone_from(&pos.base_tree);
             runs::verdict_put(&r.b, job, &run, None).await.unwrap();
             runs::run_put(&r.b, &run).await.unwrap();
         }

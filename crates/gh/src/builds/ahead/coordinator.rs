@@ -529,11 +529,8 @@ impl Replacement<'_> {
                         // The job may hold an earlier main's pair that the
                         // projection reused by tree, never recording it.
                         if let Some(platform) = verdict_platform(name)
-                            && let Some((pair, _)) = active.matching(
-                                &pos.want(repo, name, old.recipe),
-                                platform,
-                                &pos.tree,
-                            )
+                            && let Some((pair, _)) =
+                                active.matching(&pos.want(repo, name, old.recipe), platform, pos)
                         {
                             stale.insert(pair.to_owned());
                         }
@@ -770,7 +767,7 @@ impl Replacement<'_> {
         let mut notices = BTreeMap::new();
         for name in &self.names {
             let want = pos.want(self.repo, name, self.recipe);
-            let mut found = tree_verdicts(self.bus, &want, true).await?;
+            let mut found = tree_verdicts(self.bus, &pos.trees(), &want, true).await?;
             // A reduced pass of a release cut is no pass of it (hgl-ai#2441).
             pos.passes_held(&mut found);
             let mut missing = true;
@@ -788,7 +785,7 @@ impl Replacement<'_> {
             }
             if missing
                 && let Some(platform) = verdict_platform(name)
-                && refill.active.matching(&want, platform, &pos.tree).is_none()
+                && refill.active.matching(&want, platform, pos).is_none()
                 && reuse(&found, &pos.tree).is_none()
             {
                 // Inspect both bases, but keep dispatch and retry history

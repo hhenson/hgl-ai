@@ -119,10 +119,26 @@ impl Rig {
     }
 
     async fn finish(&self, job: &BuildJob, tree: &Value, status: BuildStatus) {
+        self.finish_on(job, tree, None, status).await;
+    }
+
+    /// `base_tree` is what an updated builder records of its prepared base (hgl-ai#2932).
+    async fn finish_on(
+        &self,
+        job: &BuildJob,
+        tree: &Value,
+        base_tree: Option<&str>,
+        status: BuildStatus,
+    ) {
         let mut run = self.run(job).await;
         run.status = status;
         run.base_sha.clone_from(&job.base);
+        run.base_tree = base_tree.map(str::to_owned);
         run.tree = Some(tree.as_str().unwrap().to_owned());
+        if !status.is_final() {
+            runs::run_put(&self.r.b, &run).await.unwrap();
+            return;
+        }
         runs::verdict_put(&self.r.b, job, &run, None).await.unwrap();
         runs::run_put(&self.r.b, &run).await.unwrap();
     }
@@ -2994,6 +3010,69 @@ async fn a_marked_gate_replaces_a_projected_job_when_its_predecessor_lands() {
     }
 }
 
+/// hgl-ai#2932: the landed main has the projected base's tree, so a finished pass or a
+/// running build of the same merge tree on that projection still judges the successor.
+/// Another base tree, or none recorded, asks again.
+#[tokio::test]
+async fn a_marked_gate_keeps_a_projected_job_whose_base_tree_landed() {
+    for (finished, recorded, kept) in [
+        (true, "same", true),
+        (false, "same", true),
+        (true, "other", false),
+        (false, "other", false),
+        (false, "none", false),
+    ] {
+        let case = format!("finished={finished} recorded={recorded}");
+        let mut t = Rig::start(false).await;
+        let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+        runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+        let mut coord = Coordinator::default();
+        t.review(7, &t.r.head, Verdict::Clean).await;
+        t.review(8, &t.b, Verdict::Clean).await;
+        t.reconcile(&mut coord, false).await.unwrap();
+        let jobs = t.jobs().await;
+        let original = t.snapshot().await;
+        let [first, second] = [0, 1].map(|n| &original["positions"][n]);
+        let base_tree = second["base_tree"].as_str().unwrap();
+        // The successor's base holds exactly what the first landing makes.
+        assert_eq!(base_tree, first["tree"]);
+        let recorded = match recorded {
+            "same" => Some(base_tree),
+            "other" => first["base_tree"].as_str(),
+            _ => None,
+        };
+        t.finish(&jobs[0], &first["tree"], BuildStatus::Pass).await;
+        let status = if finished {
+            BuildStatus::Pass
+        } else {
+            BuildStatus::Running
+        };
+        t.finish_on(&jobs[1], &second["tree"], recorded, status)
+            .await;
+        t.main = t.land(&t.main, &t.r.head);
+        assert_ne!(jobs[1].base.as_ref(), Some(&t.main));
+        t.reconcile(&mut coord, true).await.unwrap();
+        let current = t.snapshot().await;
+        assert_eq!(current["positions"][0]["base"], t.main, "{case}");
+        assert_eq!(current["positions"][0]["base_tree"], base_tree, "{case}");
+        assert_eq!(t.jobs().await.len(), if kept { 2 } else { 3 }, "{case}");
+        if kept {
+            // The running build's own pass then answers the gate on the landed main.
+            t.finish_on(&jobs[1], &second["tree"], recorded, BuildStatus::Pass)
+                .await;
+            t.reconcile(&mut coord, true).await.unwrap();
+            let gate = t.ask("8").await;
+            assert!(
+                matches!(&gate.positions[0].states[0].1, VerdictState::Pass(v) if v.contains(&jobs[1].id)),
+                "{case}: {:?}",
+                gate.positions[0].states
+            );
+            assert_eq!(t.jobs().await.len(), 2, "{case}");
+        }
+        t.r.stop().await;
+    }
+}
+
 #[tokio::test]
 async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     use hgl_ai_proto::build::verdict_key;
@@ -3585,6 +3664,87 @@ async fn a_marked_land_citation_needs_the_live_base_even_for_the_same_tree() {
     t.finish(&jobs[2], &tree, BuildStatus::Pass).await;
     assert!(ask(&jobs[2]).await.unwrap().is_some());
     t.r.stop().await;
+}
+
+/// hgl-ai#2932: after the predecessor lands, a Land ask, `land verify-builds` with and
+/// without build IDs and the gate make one decision on a pass from the projected base.
+#[tokio::test]
+async fn every_landing_check_takes_a_marked_pass_of_the_landed_base_tree() {
+    for case in ["same", "other", "none", "vetoed", "unwritten"] {
+        let mut t = Rig::manual(false).await;
+        let bus = &t.r.b;
+        let recipe = format!("{GATE_RECIPE}env = {{ HGL_AI_REQUIRES_BASE = '1' }}\n");
+        runs::recipe_put(bus, &recipe, None).await.unwrap();
+        let report = t.ask("7 8").await;
+        let jobs = t.jobs().await;
+        let pos = &report.positions[1];
+        let recorded = match case {
+            "none" => None,
+            "other" => report.positions[0].base_tree.as_deref(),
+            _ => pos.base_tree.as_deref(),
+        };
+        assert_eq!(recorded.is_none(), case == "none");
+        let job = &jobs[1];
+        t.finish_on(job, &json!(pos.tree), recorded, BuildStatus::Pass)
+            .await;
+        let rev = t.r.rev().await;
+        let key =
+            |base: &str| hgl_ai_proto::build::verdict_key("demo", 8, t.r.name, &t.b, base, rev);
+        match case {
+            // Another base's failure of this very tree.
+            "vetoed" => {
+                let base = "f".repeat(40);
+                let raw = format!(
+                    "{} {base} fail 20261212-100000-bba001 parked r{rev} tree={}",
+                    t.b, pos.tree
+                );
+                bus.verdict_put(&key(&base), &raw).await.unwrap();
+            }
+            // Only the seat-writable run says that the gate passed.
+            "unwritten" => {
+                let raw = format!("{} {} not-run {} parked r{rev}", t.b, pos.base, job.id);
+                bus.verdict_put(&key(&pos.base), &raw).await.unwrap();
+                bus.state_put(&key(&pos.base), &raw).await.unwrap();
+            }
+            _ => {}
+        }
+        t.main = t.land(&t.main, &t.r.head);
+        assert_ne!(job.base.as_ref(), Some(&t.main));
+        let fx = t.queue_forge(true);
+        let ask = format!(
+            "Land: demo#8 head {}\nBuilds: {} {}\n",
+            t.b, t.r.name, job.id
+        );
+        let asked = verify_ask(&fx, bus, 8, &t.b, ask).await;
+        let cited = verify(&fx, bus, 8, &t.b, &[job.id.clone()].into_iter().collect()).await;
+        let uncited = fx
+            .run(async {
+                let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo")?;
+                Box::pin(crate::land::citations::verify_landing(
+                    &forge, &fx.s, bus, "demo", 8, &t.b,
+                ))
+                .await
+            })
+            .await;
+        let accepted = case == "same";
+        assert_eq!(asked.is_ok(), accepted, "{case}: {asked:?}");
+        assert_eq!(cited.is_ok(), accepted, "{case}: {cited:?}");
+        assert_eq!(uncited.is_ok(), accepted, "{case}: {uncited:?}");
+        if accepted {
+            let found = uncited.unwrap();
+            assert_eq!((&found.main, &found.tree), (&t.main, &pos.tree));
+            assert!(found.builds.iter().any(|b| b.starts_with(&job.id)));
+        }
+        let gate = t.ask("8").await;
+        let state = &gate.positions[0].states[0].1;
+        assert_eq!(
+            matches!(state, VerdictState::Pass(v) if v.contains(&job.id)),
+            accepted,
+            "{case}: {state:?}"
+        );
+        assert_eq!(t.jobs().await.len(), if accepted { 2 } else { 3 }, "{case}");
+        t.r.stop().await;
+    }
 }
 
 #[tokio::test]

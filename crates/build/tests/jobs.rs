@@ -1870,6 +1870,47 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     r.stop().await;
 }
 
+/// hgl-ai#2932: the recipes compare with `git merge-base HEAD <base>`. In a prepared
+/// checkout that is the base commit itself, so the step reads the base's content and no
+/// history, and the verdict's `base-tree` names all it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_step_reads_exactly_the_recorded_base_tree() {
+    let Some(r) = Rig::start().await else { return };
+    let seed = r.root.join("seed");
+    git(&seed, &["checkout", "-qb", "diverged", &r.heads[0]]);
+    std::fs::write(seed.join("diverged.txt"), "diverged\n").unwrap();
+    git(&seed, &["add", "diverged.txt"]);
+    git(&seed, &["commit", "-qm", "diverge from the base"]);
+    git(&seed, &["push", "-q", "origin", "diverged"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    let base = r.heads[1].clone();
+    let recipe = r#"repo='demo'
+[[step]]
+name='compare'
+env={HGL_AI_REQUIRES_BASE='1'}
+run='''
+test "$(git merge-base HEAD "$HGL_AI_BASE_SHA")" = "$HGL_AI_BASE_SHA"
+test "$HGL_AI_STRUCTURE_BASE" = "$HGL_AI_BASE_SHA"
+git rev-parse "$HGL_AI_BASE_SHA^{tree}"
+'''
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let mut gate = gate_job(&r, &hgl_ai_proto::build::new_build_id(), &head, mine());
+    gate.base = Some(base.clone());
+    send_pr(&r, &gate).await;
+    let s = r.receipt(&gate.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let log = r.root.join("work/builder/logs/lab1").join(&gate.id);
+    let read = std::fs::read_to_string(log.join("compare.log")).unwrap();
+    assert_eq!(s.base_tree.as_deref(), Some(read.trim()));
+    assert_ne!(s.base_tree, s.tree);
+    let (key, _) = verdict(&r, &head, &base).await;
+    let stored = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let verdict = hgl_ai_proto::build::VerdictValue::parse(&stored).unwrap();
+    assert_eq!(verdict.base_tree, s.base_tree);
+    r.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nightly_and_release_builds_execute_their_full_suites_without_a_gate() {
     use hgl_ai_proto::build::{EXPLICIT_BUILD_VERSION, Trigger, new_build_id};
@@ -1930,11 +1971,16 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     assert_eq!(s.base_sha.as_deref(), Some(r.heads[0].as_str()));
     let tree = git(&r.root.join("seed"), &["rev-parse", "HEAD^{tree}"]);
     assert_eq!(s.tree.as_ref(), Some(&tree));
+    let base_tree = git(
+        &r.root.join("seed"),
+        &["rev-parse", &format!("{}^{{tree}}", r.heads[0])],
+    );
+    assert_eq!(s.base_tree.as_ref(), Some(&base_tree));
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     assert_eq!(
         v.clone().unwrap(),
         format!(
-            "{} {} pass {} lab1 r{}@{} tree={tree}",
+            "{} {} pass {} lab1 r{}@{} tree={tree} base-tree={base_tree}",
             r.heads[1],
             r.heads[0],
             ok.id,

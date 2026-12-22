@@ -54,6 +54,9 @@ pub struct Position {
     pub head: String,
     pub base: String,
     pub tree: String,
+    /// Root tree of `base` (hgl-ai#2932). Absent from a position saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_tree: Option<String>,
     #[serde(skip)]
     pub states: Vec<VerdictResult>,
     parts: Vec<String>,
@@ -76,6 +79,7 @@ impl Position {
             (self.head.clone(), self.base.clone()),
             Some(self.tree.clone()),
         );
+        trees.remember_base(&self.base, self.base_tree.clone());
         if let Some(cut) = &self.release {
             trees.seed_cut(&self.head, &self.base, cut.clone());
         }
@@ -237,6 +241,7 @@ async fn project(
             report.stopped = Some(format!("{repo} #{pr}: merge conflict on {base}"));
             break;
         };
+        let base_tree = projection.landing_tree(&base).await?;
         let url = projection.url()?;
         let cut = crate::gate::release::position_cut(bus, url, repo, &head, &base, recipe).await?;
         let skip = cut == crate::gate::release::Cut::No
@@ -246,6 +251,7 @@ async fn project(
             head,
             base,
             tree,
+            base_tree,
             parts,
             base_main: (!ahead.is_empty()).then(|| main.to_owned()),
             ahead: ahead.clone(),
@@ -438,7 +444,7 @@ impl Queue {
                     let want = position.want(repo, name, recipe);
                     let mut pair = want.pair(platform);
                     if let Some((original, id)) =
-                        refill.and_then(|r| r.active.matching(&want, platform, &pos.tree))
+                        refill.and_then(|r| r.active.matching(&want, platform, position))
                     {
                         building.insert((pos.pr, platform, pos.tree.clone()), id.to_string());
                         pair = original.to_owned();

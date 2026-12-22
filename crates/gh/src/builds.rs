@@ -703,17 +703,42 @@ impl LandingTrees {
         self.remember(head, base, tree.clone());
         tree
     }
+
+    /// The root tree of the commit `base` (hgl-ai#2932): what it merges onto itself.
+    pub(crate) async fn base_tree(&self, base: &str) -> Option<String> {
+        self.of(base, base).await
+    }
+
+    /// Give the root tree of `base` read elsewhere, or that it is not known.
+    pub(crate) fn remember_base(&self, base: &str, tree: Option<String>) {
+        self.remember(base, base, tree);
+    }
+
+    /// Read the root tree of `base` once from the scratch repository `dir`, which has it. An
+    /// unread one stays unknown here, for [`Self::base_tree`] to fetch.
+    pub(crate) async fn seed_base(&self, dir: &std::path::Path, base: &str) {
+        use crate::land::history::{Prediction, merge_tree};
+        let pair = (base.to_owned(), base.to_owned());
+        let known = self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&pair);
+        if !known && let Ok(Prediction::Clean(tree)) = merge_tree(dir, base, base).await {
+            self.remember_base(base, Some(tree));
+        }
+    }
 }
 
 /// hgl-ai#600: a `pass` this pull request's builder wrote under the current recipe for a
 /// build whose merged tree is the tree `w.head` on `w.main` would land: the same content
-/// built the same way, including the same base when a step requires it. Each candidate must sit
-/// in its own (head, `main`, recipe) key and be its build's current writer's, as the
+/// built the same way, including the same base content when a step requires it. Each
+/// candidate must sit in its own (head, `main`, recipe) key and be its build's current writer's, as the
 /// exact key reads it ([`hgl_ai_build_client::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
-    let mut found = tree_verdicts(bus, w, false).await?;
+    let mut found = tree_verdicts(bus, trees, w, false).await?;
     // A reduced pass of this tree is no pass of a release cut: ask for the nightly's.
     if trees.release_marked(w.head, w.main) {
         only_release_passes(&mut found);
@@ -727,7 +752,7 @@ async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Opti
     Ok(reuse(&found, &tree))
 }
 
-/// A tree alone cannot identify the input to a comparison step.
+/// A tree alone cannot identify the input to a comparison step: it also reads its base's.
 pub(crate) fn requires_base(
     recipe: &hgl_ai_build_client::Recipe,
     platform: Option<hgl_ai_proto::build::Platform>,
@@ -740,6 +765,7 @@ pub(crate) fn requires_base(
 
 async fn tree_verdicts(
     bus: &Bus,
+    trees: &LandingTrees,
     w: &Want<'_>,
     include_own: bool,
 ) -> Result<Vec<(String, VerdictValue)>> {
@@ -790,8 +816,21 @@ async fn tree_verdicts(
             .await
             .map_err(store_err)?;
         let platform = verdict_platform(w.name);
-        if stored.is_none_or(|r| requires_base(&r.recipe, platform)) {
-            found.retain(|(_, v)| !across_bases(v));
+        if stored
+            .as_ref()
+            .is_none_or(|r| requires_base(&r.recipe, platform))
+        {
+            // The step compared the merged tree with its base's tree: a projected base and
+            // the main that landed are the same comparison when both trees are the same
+            // (hgl-ai#2932). A base tree that is absent on either side, or a recipe that
+            // cannot be read, proves nothing.
+            let recorded = |v: &VerdictValue| across_bases(v) && v.base_tree.is_some();
+            let base = if stored.is_some() && found.iter().any(|(_, v)| recorded(v)) {
+                trees.base_tree(w.main).await
+            } else {
+                None
+            };
+            found.retain(|(_, v)| !across_bases(v) || (base.is_some() && v.base_tree == base));
         }
     }
     Ok(found)
@@ -862,7 +901,7 @@ pub(crate) async fn landing_passes(
     // An exact pass of the pair, or a shared dispatch's, is the only one.
     let (raw, value) = Box::pin(read(bus, &w.key(), &w)).await?;
     if judged(&raw, &value, &w).is_none() {
-        let mut found = Box::pin(tree_verdicts(bus, &w, false)).await?;
+        let mut found = Box::pin(tree_verdicts(bus, trees, &w, false)).await?;
         if trees.release_marked(head, main) {
             only_release_passes(&mut found);
         }
@@ -2472,7 +2511,7 @@ mod live_tests {
             bus.verdict_put(&key, &pass).await.unwrap();
             let expected = reusable.then_some(VerdictState::Pass(pass));
             assert_eq!(same_tree(&bus, &trees, &want).await.unwrap(), expected);
-            let ahead = tree_verdicts(&bus, &want, true).await.unwrap();
+            let ahead = tree_verdicts(&bus, &trees, &want, true).await.unwrap();
             assert_eq!(reuse(&ahead, &tree), expected);
             // A different head with the same base and tree can reuse either plan.
             let other = "5".repeat(40);
@@ -2487,6 +2526,66 @@ mod live_tests {
                 Some(VerdictState::Pass(_))
             ));
         }
+    }
+
+    /// hgl-ai#2932: a comparison step read the merged tree and its base's. The pass covers
+    /// another base commit when both trees are equal, and only on recorded evidence.
+    #[tokio::test]
+    async fn a_base_comparison_is_reused_across_commits_of_one_base_tree() {
+        let hub = crate::live_tests::hub().unwrap();
+        let bus = crate::live_tests::bus(&hub).await;
+        let (head, b1, b2, tree) = (
+            "1".repeat(40),
+            "2".repeat(40),
+            "3".repeat(40),
+            "4".repeat(40),
+        );
+        let (base, moved) = ("6".repeat(40), "7".repeat(40));
+        let text = "repo = 'demo'\n[[step]]\nname = 'guard'\nrun = 'true'\nenv = { HGL_AI_REQUIRES_BASE = '1' }\n";
+        let (repo, recipe) = store::recipe_put(&bus, text, None).await.unwrap();
+        let want = Want {
+            forge: None,
+            repo: &repo,
+            pr: 7,
+            name: "linux",
+            head: &head,
+            main: &b2,
+            recipe,
+        };
+        let trees = |of_b2: Option<&String>| {
+            let trees = LandingTrees::local(String::new());
+            trees.remember(&head, &b2, Some(tree.clone()));
+            trees.remember_base(&b2, of_b2.cloned());
+            trees
+        };
+        let key = Want { main: &b1, ..want }.key();
+        for (recorded, live, reusable) in [
+            (Some(&base), Some(&base), true),
+            (Some(&base), Some(&moved), false),
+            (None, Some(&base), false),
+            (Some(&base), None, false),
+            (None, None, false),
+        ] {
+            let token = recorded.map_or(String::new(), |t| format!(" base-tree={t}"));
+            let pass = format!("{head} {b1} pass build1 lab1 r{recipe} tree={tree}{token}");
+            bus.verdict_put(&key, &pass).await.unwrap();
+            let found = same_tree(&bus, &trees(live), &want).await.unwrap();
+            assert_eq!(
+                found,
+                reusable.then_some(VerdictState::Pass(pass)),
+                "{recorded:?} {live:?}"
+            );
+        }
+        // A failure of the merged tree vetoes, whatever its own base's tree.
+        let pass = format!("{head} {b1} pass build1 lab1 r{recipe} tree={tree} base-tree={base}");
+        bus.verdict_put(&key, &pass).await.unwrap();
+        let trees = trees(Some(&base));
+        assert!(same_tree(&bus, &trees, &want).await.unwrap().is_some());
+        let b3 = "5".repeat(40);
+        let fail = format!("{head} {b3} fail build2 lab1 r{recipe} tree={tree} base-tree={moved}");
+        let failed = Want { main: &b3, ..want }.key();
+        bus.verdict_put(&failed, &fail).await.unwrap();
+        assert_eq!(same_tree(&bus, &trees, &want).await.unwrap(), None);
     }
 }
 

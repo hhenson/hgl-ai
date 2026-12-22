@@ -879,6 +879,7 @@ pub fn answer(mut own: Summary, leader: &Summary, how: ReuseKind, now: DateTime<
     // author job with none (`reused.from` names the gate).
     if own.base == leader.base {
         own.base_sha = leader.base_sha.clone();
+        own.base_tree = leader.base_tree.clone();
     }
     own.slot = leader.slot;
     own.log_dir = leader.log_dir.clone();
@@ -922,6 +923,10 @@ pub fn gate_answer(
         return None;
     }
     let mut s = answer(own, leader, how, now);
+    // The leader's base tree describes this merge only for the same base commit.
+    if s.base_sha != base_sha {
+        s.base_tree = None;
+    }
     s.base_sha = base_sha;
     s.tree = Some(tree.to_owned());
     Some(s)

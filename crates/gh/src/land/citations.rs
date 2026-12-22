@@ -287,6 +287,7 @@ fn sha(value: Option<&str>) -> &str {
 /// builder's release scope counts for one, and none where the change cannot be classified.
 async fn confirmed_verdicts(
     bus: &Bus,
+    trees: &crate::builds::LandingTrees,
     run: &Summary,
     main: &str,
     cut: &crate::gate::release::Cut,
@@ -297,8 +298,10 @@ async fn confirmed_verdicts(
     else {
         return Ok(confirmed);
     };
-    // A projected pass can cover another base only if neither the cited
-    // recipe nor the current gate compares against that base.
+    // Where the cited recipe or the current gate compares against its base, a projected
+    // pass covers another base only with the same root tree (hgl-ai#2932), as the gate's
+    // own reuse has it.
+    let mut same_base = None;
     if base != main {
         for revision in [None, Some(recipe)] {
             let Some(stored) = store::recipe_get(bus, &run.repo, revision)
@@ -307,8 +310,13 @@ async fn confirmed_verdicts(
             else {
                 return Ok(confirmed);
             };
-            if crate::builds::requires_base(&stored.recipe, Some(run.platform)) {
-                return Ok(confirmed);
+            if same_base.is_none()
+                && crate::builds::requires_base(&stored.recipe, Some(run.platform))
+            {
+                let Some(tree) = trees.base_tree(main).await else {
+                    return Ok(confirmed);
+                };
+                same_base = Some(tree);
             }
             if stored.revision == recipe {
                 break;
@@ -317,6 +325,25 @@ async fn confirmed_verdicts(
     }
     let alias = (run.platform == Platform::Macos).then_some("mac");
     for name in std::iter::once(run.platform.as_str()).chain(alias) {
+        // The gate refuses this reuse after any failure of the tree; so does a citation.
+        if same_base.is_some() {
+            let Some(tree) = run.tree.as_deref() else {
+                return Ok(confirmed);
+            };
+            let same_tree = store::SameTree {
+                repo: &run.repo,
+                pr,
+                name,
+                recipe,
+                tree,
+            };
+            if Box::pin(same_tree.failed(bus))
+                .await
+                .map_err(crate::store_err)?
+            {
+                continue;
+            }
+        }
         for key_for in [
             verdict_key,
             full_verdict_key,
@@ -332,6 +359,7 @@ async fn confirmed_verdicts(
                 && v.builder.as_ref() == Some(&run.host)
                 && v.recipe == Some(recipe)
                 && v.tree == run.tree
+                && (same_base.is_none() || v.base_tree == same_base)
                 && release_pass(cut, &v)
             {
                 confirmed.insert(name.to_owned());
@@ -821,16 +849,9 @@ async fn verify_inner(
         let tree = landing_tree(forge, s, repo, pr, head, &main).await?;
         (main, tree)
     };
+    let trees = crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token());
     // The cut of the change that lands, read as the gate reads it (hgl-ai#2441).
-    let cut = crate::gate::release::cut_of(
-        bus,
-        &crate::builds::LandingTrees::for_repo(s, repo, forge.git_read_token()),
-        repo,
-        head,
-        &main,
-        None,
-    )
-    .await?;
+    let cut = crate::gate::release::cut_of(bus, &trees, repo, head, &main, None).await?;
     let mut keys = if ids.iter().any(|id| id.len() == 6) {
         bus.build_keys("run.").await?
     } else {
@@ -844,7 +865,7 @@ async fn verify_inner(
     let failed = if builds_none || names.is_empty() || ids.is_empty() {
         Failures::new()
     } else {
-        Box::pin(failures(bus, repo, pr, head, &main, &tree, &names)).await?
+        Box::pin(failures(bus, &trees, repo, pr, head, &main, &tree, &names)).await?
     };
     // A protected replacement also proves its historical failed ID after
     // ordinary retention has trimmed the row. Still require its pass below.
@@ -921,7 +942,7 @@ async fn verify_inner(
             if clean_pass && !verified {
                 // A comparison may be valid in its own scope. Only a verified
                 // replacement can supply coverage for a failed gate.
-                let verdicts = Box::pin(confirmed_verdicts(bus, run, &main, &cut)).await?;
+                let verdicts = Box::pin(confirmed_verdicts(bus, &trees, run, &main, &cut)).await?;
                 verified = !verdicts.is_empty();
                 if on_builds {
                     confirmed.extend(

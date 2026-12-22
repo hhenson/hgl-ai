@@ -262,6 +262,7 @@ impl Replacement<'_> {
                         report
                     });
                 }
+                let base_tree = projection.landing_tree(main).await?;
                 // A release cut is gated on the nightly's steps whatever the exemption.
                 let cut =
                     crate::gate::release::position_cut(bus, dir, repo, head, main, self.recipe)
@@ -271,6 +272,7 @@ impl Replacement<'_> {
                     head: head.clone(),
                     base: main.into(),
                     tree,
+                    base_tree,
                     parts: Vec::new(),
                     base_main: None,
                     ahead: Vec::new(),
@@ -326,7 +328,7 @@ impl Replacement<'_> {
                     ..pos.want(repo, name, self.recipe)
                 };
                 let state = if let Some((_, id)) = verdict_platform(name)
-                    .and_then(|platform| active.matching(&want, platform, &pos.tree))
+                    .and_then(|platform| active.matching(&want, platform, pos))
                 {
                     match Box::pin(verdict_for(bus, Requests::InspectAhead, None, &want)).await? {
                         judged @ (VerdictState::Pass(_) | VerdictState::Fail(_)) => {
