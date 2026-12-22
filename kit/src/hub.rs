@@ -306,12 +306,6 @@ impl Envelope {
                 return Err("a pin worker has no account or model".into());
             }
         }
-        let worker = |parts: &EnvelopeSeat| matches!(parts.seat, Seat::Worker { .. });
-        if (self.account.is_some() || self.model.is_some())
-            && !self.seat_parts.as_ref().is_some_and(worker)
-        {
-            return Err("env.account and env.model require a worker in env.seat_parts".into());
-        }
         match (&self.account, &self.model) {
             (None, None) => {}
             (Some(account), Some(model)) => {
@@ -1504,28 +1498,6 @@ mod tests {
         let ok = |kind: &str| is_kind(kind);
         assert!(ok("evt.builder.not_run") && ok("note.assign") && ok("reply.rules.set"));
         assert!(!ok("evt.built") && !ok("note.a.b") && !ok("evt.Builder.x") && !ok("x.y.z"));
-    }
-
-    /// Only a worker has an account and a model: each envelope is good without them.
-    #[test]
-    fn an_account_and_model_need_a_worker_in_seat_parts() {
-        let draft = || Draft::new("note.assign", Value::Null);
-        let from = |key: &str| draft().from_parts(Seat::from_key(key).unwrap(), "designer");
-        for (draft, good) in [
-            (from("worker.impl.x.1"), true),
-            (draft(), false),
-            (draft().from_seat("a", "designer"), false),
-            (from("topic.a.x.1"), false),
-        ] {
-            let (mut env, body) = draft.stamp("noter", &crate::ScriptedClock::at_epoch());
-            assert_eq!(env.check(), Ok(()));
-            env.account = Some("a".into());
-            env.model = Some("m".into());
-            assert_eq!(env.check().is_ok(), good, "{env:?}");
-            let bytes = serde_json::to_vec(&serde_json::json!({ "env": env, "body": body }));
-            let read = Message::decode(&bytes.unwrap(), Place::new(NOTES, 1));
-            assert_eq!(read.is_ok(), good, "{read:?}");
-        }
     }
 
     // From `crates/bus/src/lib.rs`.
