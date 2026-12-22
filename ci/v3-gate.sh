@@ -1,10 +1,17 @@
 #!/bin/sh
 # The gate of a v3 change (hgl-ai#2382; hgl-ai#2379, section 3) until v3's own
 # builder and tester gate it. The `v3` and `v3-hub` steps of recipes/hgl-ai.toml
-# run it, for pull requests only. units/README.md states the rules it holds.
+# run it, for pull requests only: format, clippy and the unit tier. The nightly and the
+# release run the integration tier, by the steps `v3-integration`, `v3-hub-integration`
+# and `v3-landing-integration` (hgl-ai#3362). units/README.md states the rules it holds.
 #
 #   sh ci/v3-gate.sh [--hub]         the change, against its merge base
 #   sh ci/v3-gate.sh [--hub] NAME    one target: `contracts`, `kit` or a unit
+#   sh ci/v3-gate.sh --integration [--hub] [NAME]
+#                                    the integration tier of the kit and every unit, or
+#                                    of one. It judges no change and needs no base.
+#   sh ci/v3-gate.sh --integration --hub lander-receiver
+#                                    the real lander with the real receiver (hgl-ai#3358)
 #   sh ci/v3-gate-test.sh            fixture proof for unit recipes
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
@@ -29,10 +36,12 @@ usage() {
 }
 
 hub=0
+integration=0
 name=
 for arg in "$@"; do
   case $arg in
     --hub) hub=1 ;;
+    --integration) integration=1 ;;
     -*) usage "unknown option $arg" ;;
     *)
       [ -z "$name" ] || usage "name one target at most"
@@ -99,7 +108,9 @@ listed() { matches -qxF "$1" "$scratch/hub"; }
 in_run() {
   if listed "$1"; then [ "$hub" = 1 ]; else [ "$hub" = 0 ]; fi
 }
-step_of() { if listed "$1"; then echo v3-hub; else echo v3; fi; }
+tier=
+[ "$integration" = 0 ] || tier=-integration
+step_of() { if listed "$1"; then echo "v3-hub$tier"; else echo "v3$tier"; fi; }
 # The units of the tree, by their tracked files, into $scratch/units.
 git ls-files -z units >"$scratch/files.z" || die "cannot list the tracked files of units/"
 lines_of "$scratch/files.z" "$scratch/files"
@@ -148,12 +159,18 @@ base=
 : >"$scratch/selected"
 # Once units/checks exists, it holds the change and lock rules, for every run.
 checked=
-[ ! -f units/checks/Cargo.toml ] || checked=1
+[ "$integration" = 1 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
 
+pair=0
 if [ -n "$name" ]; then
   case $name in
+    lander-receiver)
+      [ "$integration$hub" = 11 ] || usage "$name needs --integration --hub"
+      pair=1
+      ;;
     contracts | kit)
-      [ "$hub" = 0 ] || usage "$name is gated by the v3 step, without --hub"
+      [ "$hub" = 0 ] || usage "$name is gated by the v3$tier step, without --hub"
+      [ "$integration$name" != 1contracts ] || usage "contracts has no integration tier"
       if [ "$name" = kit ]; then
         [ -f kit/Cargo.toml ] || usage "no kit (no kit/Cargo.toml)"
         kit=1
@@ -170,6 +187,10 @@ if [ -n "$name" ]; then
       ;;
   esac
   say "target $name; the change rule is not judged for a named target"
+elif [ "$integration" = 1 ]; then
+  say "the integration tier of every target; no change is judged"
+  [ "$hub" = 1 ] || kit=1
+  tree_units >"$scratch/selected" || die "cannot read the units"
 else
   # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main,
   # read as a commit. Unlike the `structure` step, it never falls back to main: an
@@ -281,13 +302,15 @@ targets=
 [ "$contracts" = 0 ] || targets="$targets contracts"
 [ "$kit" = 0 ] || targets="$targets kit"
 for unit in $gated; do targets="$targets units/$unit"; done
+[ "$pair" = 0 ] || targets=" lander-receiver"
 say "gates:${targets:- nothing}"
 
 # A tool that a test needs and the builder lacks fails by name.
 tools=
 [ -z "$targets" ] && [ -z "$checked" ] || tools=cargo
-[ "$kit" = 0 ] && [ -z "$gated" ] || tools="$tools nats-server"
+[ "$kit$pair" = 00 ] && [ -z "$gated" ] || tools="$tools nats-server"
 [ "$hub" = 0 ] || [ -z "$gated" ] || tools="$tools forgejo node npm"
+[ "$pair" = 0 ] || tools="$tools git forgejo"
 for tool in $tools; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing tool $tool, which the v3 targets need"
 done
@@ -316,7 +339,7 @@ verify_recipe() {
     die "$path: recipe changed"
 }
 for unit in $gated; do
-  if stub_unit "$unit"; then continue; fi
+  if [ "$integration" = 1 ] || stub_unit "$unit"; then continue; fi
   recipes="$recipes $unit"
   if [ -n "$name" ]; then
     path=units/$unit/recipe.toml
@@ -340,7 +363,7 @@ if [ -n "$checked" ]; then
   fi
   checks units
   checks literals
-else
+elif [ "$integration" = 0 ]; then
   locks=
   [ "$kit" = 0 ] || locks=" kit/Cargo.lock"
   for unit in $gated; do locks="$locks units/$unit/Cargo.lock"; done
@@ -364,8 +387,9 @@ if [ -z "$name" ] && [ -n "${HGL_AI_BUILD_ID:-}" ] && [ -d "${HGL_AI_BUILD_DIR:-
   tree=$(git rev-parse --verify 'HEAD^{tree}') || die "cannot read the tree of HEAD"
   if ! unchanged; then
     say "the checkout differs from HEAD: every target runs, and no pass is kept"
-  elif mkdir -p "$HGL_AI_BUILD_DIR/v3-gate-passed/units"; then
-    passes=$HGL_AI_BUILD_DIR/v3-gate-passed
+  elif mkdir -p "$HGL_AI_BUILD_DIR/v3-gate-passed$tier/units"; then
+    # Each tier has its own: one build may run both.
+    passes=$HGL_AI_BUILD_DIR/v3-gate-passed$tier
     pass_key="$HGL_AI_BUILD_ID $tree $base"
   else
     say "cannot keep passes in $HGL_AI_BUILD_DIR: every target runs"
@@ -393,14 +417,40 @@ run() {
   say "$dir: $*"
   (cd "$dir" && "$@") || fail "$dir: $*"
 }
+# The unit tier. Clippy with every feature keeps the integration tier compiling.
 tests() {
+  run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
   run "$1" cargo test --locked
-  run "$1" cargo test --locked --features integration
 }
 gate() {
   run "$1" cargo fmt --check
   run "$1" cargo clippy --all-targets --locked -- -D warnings
   tests "$1"
+}
+# A test command of the integration tier. Every test program runs, and each test that
+# fails is named on a line of its own: a nightly's issue takes the unit and the test from
+# these lines (hgl-ai#3362).
+integrate() {
+  dir=$1
+  shift
+  say "$dir: $*"
+  : >"$scratch/status"
+  { (cd "$dir" && "$@") 2>&1; echo $? >"$scratch/status"; } | tee "$scratch/output"
+  [ "$(cat "$scratch/status")" != 0 ] || return 0
+  fail "$dir: $*"
+  sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$scratch/output" >"$scratch/red.all" ||
+    die "$dir: cannot read the test output"
+  sorted "$scratch/red.all" "$scratch/red"
+  while IFS= read -r red; do fail "$dir: test $red"; done <"$scratch/red"
+}
+integrate_target() { integrate "$1" cargo test --locked --no-fail-fast --features integration; }
+# The lander's test plays a landing against the forge unit's own program, as Git's hook.
+gate_pair() {
+  run units/forge cargo build --locked --bins
+  receiver=${CARGO_TARGET_DIR:-$root/units/forge/target}/debug/hgl-ai-forge
+  [ -x "$receiver" ] || die "lander-receiver: no program $receiver"
+  HGL_AI_FORGE_BIN=$receiver integrate units/lander \
+    cargo test --locked --no-fail-fast --features real-receiver --test real_receiver
 }
 
 # Give Cargo one package identity per checkout. The locked manifest is the
@@ -450,6 +500,17 @@ gate_contracts() {
   fi
 }
 [ "$contracts" = 0 ] || target contracts gate_contracts
+if [ "$integration" = 1 ]; then
+  [ "$pair" = 0 ] || target lander-receiver gate_pair
+  [ "$kit" = 0 ] || target kit integrate_target kit
+  for unit in $gated; do
+    mkdir -p "$scratch/build-$unit" || die "cannot make the build directory of units/$unit"
+    HGL_AI_BUILD_DIR="$scratch/build-$unit" CARGO_NET_OFFLINE=true target "units/$unit" integrate_target "units/$unit"
+  done
+  stop_on_failure
+  say "pass:$targets"
+  exit 0
+fi
 [ "$kit" = 0 ] || target kit gate kit
 runner=
 for unit in $gated; do

@@ -16,7 +16,7 @@ const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const STUBS: &[&str] = &["cargo", "nats-server", "forgejo", "node", "npm"];
 /// What the script and git need; the tests take one away to show its failure is seen.
 const TOOLS: &[&str] = &[
-    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "rm", "cat",
+    "sh", "git", "grep", "sed", "sort", "tr", "wc", "mktemp", "mkdir", "rm", "cat", "tee",
 ];
 const SKIPPED: &str = "skipped: no v3 gate script in this checkout, its recipe or its base";
 
@@ -74,12 +74,7 @@ impl Gate {
         let tools = gate.bin.path().join("tools");
         fs::create_dir_all(&tools).unwrap();
         for tool in TOOLS {
-            let found = Command::new("sh")
-                .args(["-c", &format!("command -v {tool}")])
-                .output()
-                .unwrap();
-            let path = String::from_utf8(found.stdout).unwrap();
-            symlink(path.trim(), tools.join(tool)).unwrap();
+            gate.link_tool(tool);
         }
         let stubs = gate.bin.path().join("stubs");
         fs::create_dir_all(&stubs).unwrap();
@@ -87,6 +82,16 @@ impl Gate {
             gate.stub(stub, "");
         }
         gate
+    }
+
+    /// Puts the host's `tool` on the path of the script.
+    fn link_tool(&self, tool: &str) {
+        let found = Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .unwrap();
+        let path = String::from_utf8(found.stdout).unwrap();
+        symlink(path.trim(), self.bin.path().join("tools").join(tool)).unwrap();
     }
 
     /// A stub that logs its directory and arguments, then runs `then`.
@@ -239,8 +244,8 @@ fn gated(dir: &str) -> String {
     [
         "cargo fmt --check",
         "cargo clippy --all-targets --locked -- -D warnings",
+        "cargo clippy --all-targets --all-features --locked -- -D warnings",
         "cargo test --locked",
-        "cargo test --locked --features integration",
     ]
     .map(|command| format!("{dir}: {command}\n"))
     .concat()
@@ -434,6 +439,132 @@ fn a_named_target_runs_alone_and_on_its_own_step() {
     ] {
         assert_output(gate.run(args), 2, &[said]);
     }
+}
+
+fn integrated(dir: &str) -> String {
+    format!("{dir}: cargo test --locked --no-fail-fast --features integration\n")
+}
+
+/// hgl-ai#3362: the integration tier of every target, with no base and no change to judge.
+#[test]
+fn the_integration_run_takes_every_target_and_needs_no_base() {
+    let gate = Gate::new();
+    gate.change(&[
+        ("units/tree/src/lib.rs", "// change\n"),
+        ("kit/src/lib.rs", "// change\n"),
+    ]);
+    gate.repo
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_output(
+        gate.run(&["--integration"]),
+        0,
+        &[
+            "units/rules: gated by the v3-hub-integration step",
+            "v3-gate: pass: kit units/cap units/tree",
+        ],
+    );
+    let all = ["kit", "units/cap", "units/tree"].map(integrated).concat();
+    assert_eq!(gate.log(), all);
+    assert_output(gate.run(&["--integration", "--hub"]), 0, &[]);
+    assert_eq!(gate.log(), integrated("units/rules"));
+    assert_output(gate.run(&["--integration", "tree"]), 0, &[]);
+    assert_eq!(gate.log(), integrated("units/tree"));
+    for (args, said) in [
+        (
+            &["--integration", "contracts"][..],
+            "contracts has no integration tier",
+        ),
+        (
+            &["--integration", "lander-receiver"],
+            "lander-receiver needs --integration --hub",
+        ),
+        (&["lander-receiver"], "needs --integration --hub"),
+        (
+            &["--integration", "rules"],
+            "units/rules is gated by the v3-hub-integration step",
+        ),
+    ] {
+        assert_output(gate.run(args), 2, &[said]);
+    }
+}
+
+/// Each failed test is named with its unit, and the other units still run.
+#[test]
+fn a_failed_integration_test_is_named_with_its_unit() {
+    let gate = Gate::new();
+    gate.stub(
+        "cargo",
+        "case $d in units/cap) printf 'test b::two ... FAILED\\ntest a::one ... FAILED\\ntest c ... ok\\n'; exit 101;; esac",
+    );
+    let (_, stderr) = assert_output(gate.run(&["--integration"]), 1, &["v3-gate: failed:"]);
+    let failed: Vec<_> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("v3-gate: FAIL "))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "units/cap: cargo test --locked --no-fail-fast --features integration",
+            "units/cap: test a::one",
+            "units/cap: test b::two",
+        ]
+    );
+    assert!(gate.log().ends_with(&integrated("units/tree")));
+}
+
+/// One build may run both tiers of one tree: a pass of one is none of the other.
+#[test]
+fn a_pass_of_the_unit_tier_is_no_pass_of_the_integration_tier() {
+    let gate = Gate::new();
+    gate.change(&[("units/tree/src/lib.rs", "// change\n")]);
+    let build = tempfile::tempdir().unwrap();
+    let env = [
+        ("HGL_AI_BUILD_ID", "b1"),
+        ("HGL_AI_BUILD_DIR", build.path().to_str().unwrap()),
+    ];
+    assert_output(gate.run_env(&[], &env), 0, &[]);
+    assert_eq!(gate.log(), gated("units/tree"));
+    let again = "passed in an earlier attempt of build b1";
+    for wanted in [&integrated("units/tree")[..], ""] {
+        let (stdout, _) = assert_output(gate.run_env(&["--integration"], &env), 0, &[]);
+        assert!(gate.log().ends_with(wanted));
+        assert_eq!(stdout.contains(again), wanted.is_empty(), "{stdout}");
+    }
+    assert_eq!(gate.log(), "");
+}
+
+/// hgl-ai#3358: the lander's test gets the program that the forge unit builds.
+#[test]
+fn the_landing_run_gives_the_lander_the_real_receiver() {
+    let gate = Gate::new();
+    let target = tempfile::tempdir().unwrap();
+    let env = [("CARGO_TARGET_DIR", target.path().to_str().unwrap())];
+    for unit in ["forge", "lander"] {
+        gate.change(&[(
+            &format!("units/{unit}/Cargo.toml"),
+            "[package]\n[workspace]\n",
+        )]);
+    }
+    let run = ["--integration", "--hub", "lander-receiver"];
+    assert_output(
+        gate.run_env(&run, &env),
+        1,
+        &["FAIL lander-receiver: no program"],
+    );
+    gate.stub(
+        "cargo",
+        "case $* in build*) mkdir -p \"$CARGO_TARGET_DIR/debug\"; : >\"$CARGO_TARGET_DIR/debug/hgl-ai-forge\"; chmod +x \"$CARGO_TARGET_DIR/debug/hgl-ai-forge\";; *) [ -x \"$HGL_AI_FORGE_BIN\" ];; esac",
+    );
+    gate.link_tool("chmod");
+    assert_output(
+        gate.run_env(&run, &env),
+        0,
+        &["v3-gate: pass: lander-receiver"],
+    );
+    assert_eq!(
+        gate.log(),
+        "units/forge: cargo build --locked --bins\nunits/lander: cargo test --locked --no-fail-fast --features real-receiver --test real_receiver\n"
+    );
 }
 
 #[test]

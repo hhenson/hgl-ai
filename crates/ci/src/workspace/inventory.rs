@@ -911,6 +911,9 @@ const NOT_TEST_STEPS: &[&str] = &[
     // v3's gate runs `ci/v3-gate.sh` in each v3 package's own directory (hgl-ai#2382).
     "v3",
     "v3-hub",
+    "v3-integration",
+    "v3-hub-integration",
+    "v3-landing-integration",
 ];
 
 fn audited(recipe: &str, platform: &str) -> Result<Vec<Step>> {
