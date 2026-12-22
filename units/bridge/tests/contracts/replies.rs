@@ -376,6 +376,60 @@ async fn a_build_that_awaits_its_tests_keeps_the_wait_over_a_restart() {
     h.check();
 }
 
+/// An iterate build that names tests waits for its custom run: after the
+/// restart its pass still ends nothing, and after the run's note a further
+/// restart brings no second turn.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn an_iterate_build_with_named_tests_ends_at_its_custom_run_over_restarts() {
+    let mut h = H::new(json!([])).await;
+    let row = build_row("ask-a", BUILDS[0], "custom");
+    waiting(&h, json!([row, held()])).await;
+    let passed = builder_wrote(&h.p, &desk(), "ask-a", &row, "pass").await;
+    let plan = json!({"steps":["unit"]});
+    amend(&h, "builder", &build_doc(BUILDS[0]), |build| {
+        build["test"] = plan.clone();
+        build["asked"]["request"]["body"]["test"] = plan.clone();
+    })
+    .await;
+
+    let mut note = ready_pass(&h)["body"].clone();
+    for (key, value) in [
+        ("build", BUILDS[0]),
+        ("head", HEAD),
+        ("kind", "custom"),
+        ("purpose", "iterate"),
+    ] {
+        note[key] = json!(value);
+    }
+    let mut run = note.clone();
+    run["builder"] = json!("build-a");
+    run["unit"] = json!("demo");
+    run["notify"] = json!("desk");
+    run["asked"] = json!({"event":{"kind":"evt.builder.built","id":"built-1",
+        "build":BUILDS[0],"purpose":"iterate","unit":"demo","ask":"ask-a",
+        "steps":["unit"],"notify":"desk"}});
+    let name = format!("doc.tester.run.{}", run["id"].as_str().unwrap());
+    write(&h.p, "tester", &name, run).await;
+
+    let running = h.start().await;
+    h.state("waiting", None).await;
+    let built = reply(&h, "builder", "built", "note.build", "ask-a", &passed).await;
+    running.stop().await.unwrap();
+    let running = h.start().await;
+    let tested = reply(&h, "tester", "tested", "note.test", "ask-a", &note).await;
+    h.ack(&tested).await;
+    running.stop().await.unwrap();
+    let running = h.start().await;
+
+    assert!(!taken(&h, &built));
+    assert_eq!(ids(&h.record().await), json!(["ask-held"]));
+    assert_eq!(stated(&h, "tested"), "ask-a");
+    assert_eq!(h.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
 /// The bad examples of doc.tester.run.v2 that v1 takes: each names a target
 /// too many, so it proves nothing.
 #[cfg(feature = "integration")]
