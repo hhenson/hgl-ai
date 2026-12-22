@@ -1054,7 +1054,15 @@ fn real_cap_gives_a_fetch_the_accounts_git_configuration() {
     git(&upstream, &["update-ref", "refs/heads/main", &commit]);
     let home = root.join("home");
     fs::create_dir(&home).unwrap();
-    fs::write(home.join("config"), "[include]\n path = credentials\n").unwrap();
+    // Only for this repository, as an account can keep one forge's credential.
+    fs::write(
+        home.join("config"),
+        format!(
+            "[includeIf \"gitdir:{}\"]\n path = credentials\n",
+            clone.display()
+        ),
+    )
+    .unwrap();
     fs::write(
         home.join("credentials"),
         format!(

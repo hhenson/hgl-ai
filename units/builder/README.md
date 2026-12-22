@@ -54,8 +54,8 @@ of the dependency fetch.
 
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
-account's configuration, with its includes. Only a command that uses the
-network gets all of it. Any other gets `safe.*`. Keep the forge credential in
+account's configuration, with the includes that hold for the command's
+repository. Only a command that uses the network gets all of it. Any other gets `safe.*`. Keep the forge credential in
 that configuration (`http.<url>.extraHeader`): a credential helper or a key
 file that needs the home does not work. A step gets
 `GIT_CONFIG_GLOBAL=/dev/null` unless its recipe sets another.

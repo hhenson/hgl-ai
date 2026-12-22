@@ -252,10 +252,13 @@ fn write_git_config(cmd: &Command, path: &Path, network: bool) -> io::Result<()>
             None => query.env_remove(k),
         };
     }
-    // From the root, so that no repository's own configuration is in the answer.
+    // From the command's own directory: an includeIf can depend on its repository. The
+    // repository's own settings have another scope, and git_config leaves them out.
+    if let Some(dir) = cmd.get_current_dir() {
+        query.current_dir(dir);
+    }
     let out = query
         .args(["config", "--includes", "--show-scope", "--null", "--list"])
-        .current_dir("/")
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
@@ -1053,6 +1056,52 @@ mod tests {
         assert_eq!(list(&copy).len(), 6);
         std::fs::write(&home, "[broken").unwrap();
         assert!(write_git_config(&cmd, &dir.path().join("none"), true).is_err());
+    }
+
+    /// An include that depends on the repository holds for a command run there, and the
+    /// repository's own settings stay out of the copy.
+    #[cfg(feature = "integration")]
+    #[test]
+    fn conditional_includes_are_resolved_for_the_commands_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [repo, other, home] = ["repo", "other", "home"].map(|name| root.join(name));
+        for (dir, branch) in [(&repo, "topic"), (&other, "main")] {
+            let init = ["init", "--quiet", "--template=", "--initial-branch", branch];
+            let out = Command::new("git").args(init).arg(dir).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let own = "[demo]\n own = 1\n[include]\n path = ../../more\n";
+        std::fs::write(repo.join(".git/config"), own).unwrap();
+        std::fs::write(root.join("more"), "[demo]\n more = 1\n").unwrap();
+        std::fs::write(
+            &home,
+            format!(
+                "[includeIf \"gitdir:{}/\"]\n path = place\n\
+                 [includeIf \"onbranch:topic\"]\n path = branch\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        for (name, key) in [("place", "http"), ("branch", "safe")] {
+            std::fs::write(root.join(name), format!("[{key}]\n {name} = 1\n")).unwrap();
+        }
+        let safe = "[safe]\n\tbranch = \"1\"\n";
+        let all = format!("[http]\n\tplace = \"1\"\n{safe}");
+        for (cwd, network, want) in [
+            (&repo, true, all.as_str()),
+            (&repo, false, safe),
+            (&other, true, ""),
+        ] {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", &home)
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            let copy = tempfile::tempdir_in(&root).unwrap();
+            let copy = copy.path().join("copy");
+            write_git_config(&cmd, &copy, network).unwrap();
+            assert_eq!(std::fs::read_to_string(copy).unwrap(), want, "{cwd:?}");
+        }
     }
 
     #[test]

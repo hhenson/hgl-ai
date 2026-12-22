@@ -2,6 +2,31 @@
 //! holds the durable artifact store. Only selected inputs cross to a job.
 use super::*;
 
+// Local's linked_tree, on the remote: match tree's worktrees/<name> registration in
+// both directions. A .git file alone could name another checkout's clone.
+const TREE_CLONE: &str = r#"tree_clone() {
+  link=$src/.git
+  [ -f "$link" ] && [ ! -L "$link" ] || return 1
+  text=$(cat "$link") && dir=${text#gitdir: } && [ "$dir" != "$text" ] || return 1
+  case $dir in /*) ;; *) dir=$src/$dir ;; esac
+  dir=$(cd "$dir" && pwd -P) || return 1
+  common=${dir%/worktrees/*}
+  root=${common%/clones/*}
+  name=${common##*/}
+  case $name in "" | .* | *[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ "$dir" = "$common/worktrees/${dir##*/}" ] && [ "$common" = "$root/clones/$name" ] || return 1
+  case $src in "$root"/clones/*) return 1 ;; "$root"/*) ;; *) return 1 ;; esac
+  for file in "$dir/gitdir" "$dir/commondir"; do
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  done
+  [ "$(cat "$dir/gitdir")" = "$link" ] || return 1
+  up=$(cat "$dir/commondir") || return 1
+  case $up in /*) ;; *) up=$dir/$up ;; esac
+  [ "$(cd "$up" && pwd -P)" = "$common" ]
+}
+if tree_clone 2>/dev/null; then set -- "$@" --readable "$common"; fi
+"#;
+
 impl ShellExecutor {
     pub(crate) fn check_commands(&self, tree: &str, checks: &str) -> anyhow::Result<()> {
         let mut failed = Vec::new();
@@ -45,21 +70,12 @@ impl ShellExecutor {
     pub(super) fn capped_step(&self, ws: &Workspace, step: &StepSpec) -> String {
         let q = |s: &str| Dialect::Posix.quote(s);
         // Read the source, the clone that tree keeps for it, the pinned mirrors, the SDKs
-        // and the checks program, as a local step does. Trust the checkout's pointer only where it names
-        // tree's own clone above the checkout.
+        // and the checks program, as a local step does.
         let mut grants = format!(
             "src=$(cd {} && pwd -P) || exit 1\nset -- --readable \"$src\"\n",
             q(&ws.src)
         );
-        grants.push_str(
-            r#"if common=$(git -C "$src" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
-  root=${common%/clones/*}
-  if [ "$common" = "$root/clones/${common##*/}" ]; then
-    case "$src" in "$root"/clones/*) ;; "$root"/*) set -- "$@" --readable "$common" ;; esac
-  fi
-fi
-"#,
-        );
+        grants.push_str(TREE_CLONE);
         let mut dirs: Vec<_> = self.sdk.values().map(|dir| q(dir)).collect();
         dirs.push(q(&ws.git_dependency_dir()));
         if let Some(checks) = &self.checks {
@@ -298,18 +314,56 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
         fs::read_to_string(&grants).unwrap(),
         format!("{}\n{}\n{programs}", src.display(), clone.display())
     );
-    // A pointer to a repository that is not tree's clone grants nothing more.
+    // Only tree's clone, with a registration that names this checkout, is granted.
+    let pointer = src.join(".git");
+    let own = fs::read_to_string(&pointer).unwrap();
+    let registration = PathBuf::from(own.trim_end().strip_prefix("gitdir: ").unwrap());
     let other = remote.join("other");
-    fs::create_dir(&other).unwrap();
-    git(&other, &["init", "--quiet", "--bare"]);
-    fs::write(src.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
-    fs::write(&grants, "").unwrap();
-    let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
-    assert_eq!(run.exit, Some(0), "{run:?}");
-    assert_eq!(
-        fs::read_to_string(&grants).unwrap(),
-        format!("{}\n{programs}", src.display())
+    let foreign = remote.join("clones/foreign");
+    for repo in [&other, &foreign] {
+        fs::create_dir(repo).unwrap();
+        git(repo, &["init", "--quiet", "--bare"]);
+    }
+    let empty = git(&foreign, &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let commit = git(&foreign, &["commit-tree", "-m", "empty", &empty]);
+    let theirs = remote.join("foreign-gate/src");
+    git(
+        &foreign,
+        &[&add[..], &[theirs.to_str().unwrap(), &commit]].concat(),
     );
+    let theirs = fs::read_to_string(theirs.join(".git")).unwrap();
+    let granted = |what: &str| {
+        fs::write(&grants, "").unwrap();
+        let run = ssh.run_step(&ws, &step, &log, &Cancel::default());
+        assert_eq!(run.exit, Some(0), "{what}: {run:?}");
+        let text = fs::read_to_string(&grants).unwrap();
+        let rest = text.strip_prefix(&format!("{}\n", src.display())).unwrap();
+        rest.strip_suffix(&programs).unwrap().to_owned()
+    };
+    for (what, text) in [
+        (
+            "another repository",
+            format!("gitdir: {}\n", other.display()),
+        ),
+        ("another clone", format!("gitdir: {}\n", foreign.display())),
+        ("another clone's checkout", theirs),
+        ("no pointer", String::new()),
+    ] {
+        fs::write(&pointer, text).unwrap();
+        assert_eq!(granted(what), "", "{what}");
+    }
+    fs::write(&pointer, &own).unwrap();
+    for (name, text) in [
+        ("gitdir", format!("{}\n", dir.join("moved/.git").display())),
+        ("commondir", format!("{}\n", foreign.display())),
+    ] {
+        let file = registration.join(name);
+        let saved = fs::read(&file).unwrap();
+        fs::write(&file, text).unwrap();
+        assert_eq!(granted(name), "", "{name}");
+        fs::write(&file, saved).unwrap();
+    }
+    assert_eq!(granted("restored"), format!("{}\n", clone.display()));
     let commands = fs::read_to_string(remote.join("log")).unwrap();
     assert!(commands.contains("--profile build") && commands.contains("--no-address-limit"));
     assert!(!commands.contains(proxy.to_str().unwrap()));
