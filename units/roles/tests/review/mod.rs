@@ -625,3 +625,20 @@ fn a_full_review_with_two_merge_bases_shows_only_the_changes_own_work() {
         assert_eq!(prompt.contains("+<<<<<<<"), conflict, "{prompt}");
     }
 }
+
+/// hgl-ai#2993: Git takes a file for text unless it has a NUL byte.
+#[test]
+fn a_change_with_a_latin1_line_is_reviewed_and_the_prompt_names_the_file() {
+    let f = Fixture::reviewer();
+    fs::write(f.src.join("latin"), b"caf\xe9\n").unwrap();
+    f.git.run(&f.src, ["add", "latin"]).unwrap();
+    f.change("caf\u{e9}");
+    f.checked_review(&f.review("review", "clean"), "clean");
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("+caf\u{fffd}\n"), "{prompt}");
+    assert!(prompt.contains("+caf\u{e9}\n"), "{prompt}");
+    assert!(
+        prompt.contains("not UTF-8") && prompt.contains(" in b/latin.\n"),
+        "{prompt}"
+    );
+}

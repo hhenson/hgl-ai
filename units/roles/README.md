@@ -66,8 +66,9 @@ commit directly. It supplies the Git patch on stdin so the model needs no
 access to the shared clone. A full review uses the merge base. Where main
 and the head have several, it compares main with the tree of their merge,
 and the prompt says so and names any file that conflicts. A stack or
-fix delta starts at its exact predecessor. An unreadable patch or a prompt
-over 16 MiB fails preparation.
+fix delta starts at its exact predecessor. Text that is not UTF-8 is shown
+with replacement characters, and the prompt names its files. An unreadable
+patch or a prompt over 16 MiB fails preparation.
 
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.

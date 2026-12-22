@@ -161,6 +161,56 @@ fn listed(names: &[String]) -> String {
     out.join(", ")
 }
 
+/// The seat adaptor accepts up to 16 MiB on stdin.
+fn fits(patch: u64, prompt: &str) -> Result<()> {
+    ensure!(
+        patch + prompt.len() as u64 <= 16 << 20,
+        "review prompt with diff is too large"
+    );
+    Ok(())
+}
+
+/// Append the patch. Git writes a text line's bytes as they are, in any encoding, and the
+/// prompt is UTF-8 (hgl-ai#2993).
+fn append_patch(patch: &[u8], prompt: &mut String) -> Result<()> {
+    let text = String::from_utf8_lossy(patch);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        prompt.push_str(&format!(
+            "Some of its text is not UTF-8, and U+FFFD stands for those bytes. The checkout has them as they are, in {}.\n",
+            listed(&undecoded(patch))
+        ));
+    }
+    fits(text.len() as u64, prompt)?;
+    prompt.push_str(&text);
+    Ok(())
+}
+
+/// The files of a patch with text that is not UTF-8, named as the patch names them.
+fn undecoded(patch: &[u8]) -> Vec<String> {
+    const HEADER: &[u8] = b"diff --git ";
+    // Every line of a file's content has a prefix, so only a header starts like one.
+    let mut files: Vec<Vec<&[u8]>> = vec![];
+    for line in patch.split(|b| *b == b'\n') {
+        match files.last_mut() {
+            Some(file) if !line.starts_with(HEADER) => file.push(line),
+            _ => files.push(vec![line]),
+        }
+    }
+    files.retain(|lines| lines.iter().any(|l| std::str::from_utf8(l).is_err()));
+    let name = |lines: Vec<&[u8]>| {
+        let name = lines
+            .iter()
+            .take_while(|l| !l.starts_with(b"@@"))
+            .filter_map(|l| l.strip_prefix(b"+++ ").or(l.strip_prefix(b"--- ")))
+            .filter(|name| *name != b"/dev/null")
+            .last()
+            .or(lines[0].strip_prefix(HEADER))
+            .unwrap_or_default();
+        String::from_utf8_lossy(name).trim_end().to_owned()
+    };
+    files.into_iter().map(name).collect()
+}
+
 impl Scope {
     pub async fn checkout(
         trees: &Trees,
@@ -272,13 +322,8 @@ impl Scope {
                 ));
             }
         }
-        // The seat adaptor accepts up to 16 MiB on stdin.
-        ensure!(
-            file.as_file().metadata()?.len() + prompt.len() as u64 <= 16 << 20,
-            "review prompt with diff is too large"
-        );
-        std::io::Read::read_to_string(&mut file.as_file(), prompt)?;
-        Ok(())
+        fits(file.as_file().metadata()?.len(), prompt)?;
+        append_patch(&std::fs::read(file.path())?, prompt)
     }
 
     /// Where main and the head have several merge bases: the tree of their merge, and the
@@ -475,6 +520,36 @@ mod tests {
         j["target"]["head"] = note["env"]["about"]["head"].clone();
         j["notes"][0]["note"] = note;
         j
+    }
+
+    #[test]
+    fn a_patch_names_only_the_files_whose_text_is_not_utf8() {
+        let patch = b"diff --git a/new b/new\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+caf\xe9\n\
+            diff --git a/plain b/plain\n--- a/plain\n+++ b/plain\n@@ -1 +1 @@\n-a\n+caf\xc3\xa9\n\
+            diff --git a/old b/old\n--- a/old\n+++ /dev/null\n@@ -1,2 +0,0 @@\n--- x\n-\xff\n\
+            diff --git a/was\xe9 b/is\xe9\nrename from was\xe9\nrename to is\xe9\n";
+        assert_eq!(
+            undecoded(patch),
+            ["b/new", "a/old", "a/was\u{fffd} b/is\u{fffd}"]
+        );
+        let mut prompt = String::from("Diff follows.\n");
+        append_patch(patch, &mut prompt).unwrap();
+        assert!(
+            prompt.contains("as they are, in b/new, a/old, "),
+            "{prompt}"
+        );
+        assert!(prompt.contains("+caf\u{fffd}\n") && prompt.contains("+caf\u{e9}\n"));
+        let mut prompt = String::new();
+        append_patch("caf\u{e9}".as_bytes(), &mut prompt).unwrap();
+        assert_eq!(prompt, "caf\u{e9}");
+    }
+
+    #[test]
+    fn the_prompt_limit_counts_the_converted_patch() {
+        let patch = vec![0xff; 6 << 20];
+        assert!(fits(patch.len() as u64, "").is_ok());
+        let error = append_patch(&patch, &mut String::new()).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
     }
 
     #[test]
