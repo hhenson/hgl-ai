@@ -45,6 +45,11 @@ refused.
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 
+A start takes over each pending build record of its host by writing its
+owner revision (`owner`) in it. After that a former builder of the host
+cannot write the record. A build that the former builder still accepts goes
+to the new one, woken by `doc.builder.late.<host>`.
+
 For an SSH lane set `host` to the executor's name. The proxy holds the
 records, logs and packed artifacts. Set `remote.root`, `remote.tree`,
 `remote.checks` and `remote.cap` to paths on the executor. The lane checks

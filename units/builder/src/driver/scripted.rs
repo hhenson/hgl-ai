@@ -749,7 +749,6 @@ fn a_retry_that_cannot_start_leaves_the_failure() {
             std::fs::write(log, "error: first").unwrap();
             return StepRun {
                 exit: Some(1),
-                launched: Some(std::time::Instant::now()),
                 ..Default::default()
             };
         }

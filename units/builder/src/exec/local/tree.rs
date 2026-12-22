@@ -122,7 +122,7 @@ fn tree_lock(common: &Path, repo: &str, cancel: &Cancel) -> Result<Option<File>>
         Err(e) => return Err(e.into()),
     };
     ensure!(lock.metadata()?.is_file(), "invalid tree clone lock");
-    ResourceWait::of("the fetch of main", cancel)
+    ResourceWait::unbounded("the fetch of main", cancel)
         .until(|| match lock.try_lock() {
             Ok(()) => Ok(Some(())),
             Err(TryLockError::WouldBlock) => Ok(None),

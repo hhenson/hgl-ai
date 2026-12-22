@@ -222,6 +222,9 @@ pub struct Worker {
     shutdown: Cancel,
     /// A successor owns the lane: its records are no longer this worker's to write.
     fenced: Cancel,
+    /// The revision of the owner document that this worker wrote, 0 before it did. The
+    /// pending records that it took have it as `owner`.
+    generation: Arc<std::sync::atomic::AtomicU64>,
     finished: Arc<tokio::sync::Notify>,
 }
 impl Worker {
@@ -242,6 +245,7 @@ impl Worker {
             kept: Default::default(),
             shutdown: Cancel::default(),
             fenced: Cancel::default(),
+            generation: Default::default(),
         }
     }
     pub fn with_admin(mut self, admin: Arc<dyn Admin>) -> Self {
@@ -300,15 +304,14 @@ impl Worker {
     fn dispatch(&self, h: Bus, id: String) {
         let cancel = Cancel::default();
         let mut active = self.active.lock().unwrap();
-        // The fence cancels what is active under this lock. Start nothing after it.
-        if active.contains_key(&id) || self.fenced.is_cancelled() {
+        if active.contains_key(&id) {
             return;
         }
         active.insert(id.clone(), cancel.clone());
         let worker = self.clone();
         tokio::spawn(async move {
             let result = worker.run_job(h.clone(), &id, &cancel).await;
-            if worker.fenced.is_cancelled() {
+            if worker.lost(h.as_ref(), &id).await {
                 tracing::warn!(%id, "build left to the successor");
                 worker.leave(&id).await;
             } else {
@@ -339,7 +342,8 @@ impl Worker {
             Err(e) => tracing::error!(%id,%e,"tree needs recovery"),
         }
     }
-    /// Save the record of a build that this worker still owns.
+    /// Save the record of a build that this worker still owns. A successor's claim of
+    /// the record has a later revision, so a write under way at the takeover fails.
     async fn save(&self, h: &dyn Hub, d: &mut Doc) -> Result<()> {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
         d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
@@ -409,10 +413,16 @@ impl Worker {
         Ok(None)
     }
     async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
+        if !self.leads(h.as_ref()).await? {
+            // The record may be later than the successor's look at the queue.
+            owner::replace(h.as_ref(), &owner::late_doc(&self.lane.cfg.host), json!({})).await?;
+            return Ok(());
+        }
         let mut d = get(h.as_ref(), id).await?;
         if d.value["host"] != self.lane.cfg.host || d.value["status"] != "queued" {
             return Ok(());
         }
+        self.check_owner(&d.value)?;
         let tree_lock = self.tree_lock(&d.value);
         let Some((mut main_guard, permit)) = self
             .claim_tree(h.as_ref(), &mut d, cancel, &tree_lock)
@@ -656,6 +666,9 @@ impl Worker {
                 self.submit(h.clone(), d.value["replacement"].clone())
                     .await?;
             }
+            let id = id.to_owned();
+            let d = self.claim_record(h.as_ref(), d).await?;
+            let id = id.as_str();
             if d.value["status"] == "queued" {
                 self.dispatch(h.clone(), id.into());
             } else {
@@ -678,6 +691,7 @@ impl Worker {
         let mut d = get(h, id).await?;
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
+            self.check_owner(&d.value)?;
             let mut freed = true;
             if !d.value["taking_tree"].is_null() {
                 freed = self.free_owned(id).await?;
