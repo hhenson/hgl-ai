@@ -28,3 +28,10 @@ access = "r"
 [[access]]
 target = { kind = "by-sequence", stream = "KV_doc_owner" }
 access = "r"
+
+# The forge's risk document for a pull request (doc.forge.risk, hgl-ai#2930). The digest
+# `facts` does not stand in for it: that covers this repository's issues only, and not
+# which task is bound or who removed a label.
+[[access]]
+target = { kind = "by-sequence", stream = "KV_doc_forge" }
+access = "r"
