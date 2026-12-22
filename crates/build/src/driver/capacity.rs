@@ -132,7 +132,7 @@ impl Capacity {
     }
 
     /// The pool pays each step's charge. MemAvailable already excludes its
-    /// residency, so it pays only the growth still expected.
+    /// residency, so it pays only a share of the growth still expected.
     pub fn deduct(&mut self, pool: &mut u64, hold: Hold, jobs: usize) {
         *pool = pool.saturating_sub(hold.charged);
         self.bytes = self.bytes.saturating_sub(hold.growth);
@@ -157,11 +157,12 @@ impl Capacity {
 ///
 /// The pool charges its resident bytes plus the growth still expected: how far
 /// its reservation exceeds the most it has held so far, not its whole
-/// reservation for the whole run. MemAvailable, the safety limit, still pays
-/// regrowth up to the whole grant, since a step past one peak can reach
-/// another while a competing grant runs. Without both reads around the
-/// MemAvailable sample (no slice yet, a relaunch, or a failed read) a step gets
-/// no RSS credit: both pay the larger of its grant and the most it has held.
+/// reservation for the whole run. MemAvailable, the safety limit, pays
+/// `step_growth_percent` of the regrowth up to the whole grant, since a step
+/// past one peak can reach another while a competing grant runs. Without both
+/// reads around the MemAvailable sample (no slice yet, a relaunch, or a failed
+/// read) a step gets no RSS credit: both pay the larger of its grant and the
+/// most it has held.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Hold {
     /// Charged against the pool.
@@ -169,7 +170,8 @@ pub(super) struct Hold {
     /// Resident now: the larger of the reads either side of MemAvailable,
     /// `None` without both.
     pub resident: Option<u64>,
-    /// Charged against MemAvailable, which counted only the smaller read.
+    /// Charged against MemAvailable, which counted only the smaller read: the
+    /// configured share of the remaining growth.
     pub growth: u64,
     /// The larger read that succeeded, 0 without one: the most it is known to
     /// hold, kept as its peak even when the other read failed.
@@ -177,7 +179,14 @@ pub(super) struct Hold {
 }
 
 impl Hold {
-    pub fn new(reserved: u64, reached: u64, before: Option<u64>, after: Option<u64>) -> Self {
+    /// `percent` is `step_growth_percent`.
+    pub fn new(
+        reserved: u64,
+        reached: u64,
+        before: Option<u64>,
+        after: Option<u64>,
+        percent: u32,
+    ) -> Self {
         let seen = before.max(after).unwrap_or(0);
         let Some((before, after)) = before.zip(after) else {
             let whole = reserved.max(reached).max(seen);
@@ -189,10 +198,16 @@ impl Hold {
             };
         };
         let resident = before.max(after);
+        let remaining = reserved.max(resident) - before.min(after);
+        // Peaks are short and rarely coincide, so holding every step's whole
+        // growth idles the host: on 22 December 2026 running steps were charged
+        // 80 GB while they held 5 to 7 GB (hgl-ai#3039). The host reserve
+        // stays outside this share.
+        let growth = (u128::from(remaining) * u128::from(percent)).div_ceil(100) as u64;
         Self {
             charged: resident.saturating_add(reserved.saturating_sub(reached.max(resident))),
             resident: Some(resident),
-            growth: reserved.max(resident) - before.min(after),
+            growth,
             seen,
         }
     }
@@ -288,12 +303,12 @@ mod tests {
     fn live_capacity_counts_rss_once_and_leaves_headroom() {
         let mut free = Capacity::linux(112, 24 << 30, "MemAvailable:   117440512 kB").unwrap();
         let mut pool = 160 << 30;
-        let rising = Hold::new(27 << 30, 0, Some(21 << 30), Some(21 << 30));
+        let rising = Hold::new(27 << 30, 0, Some(21 << 30), Some(21 << 30), 50);
         free.deduct(&mut pool, rising, 20);
-        assert_eq!((pool, free.bytes, free.cores), (133 << 30, 82 << 30, 92));
-        let small = Hold::new(2 << 30, 0, Some(4 << 30), Some(4 << 30));
+        assert_eq!((pool, free.bytes, free.cores), (133 << 30, 85 << 30, 92));
+        let small = Hold::new(2 << 30, 0, Some(4 << 30), Some(4 << 30), 50);
         free.deduct(&mut pool, small, 8);
-        assert_eq!((pool, free.bytes), (129 << 30, 82 << 30));
+        assert_eq!((pool, free.bytes), (129 << 30, 85 << 30));
         assert_eq!(
             Capacity::linux(8, 4096, "MemAvailable: 1 kB")
                 .unwrap()
@@ -308,9 +323,10 @@ mod tests {
         const G: u64 = 1 << 30;
         let read = |before: u64, after: u64| (Some(before * G), Some(after * G));
         let hold = |reserved: u64, reached: u64, (before, after): (Option<u64>, Option<u64>)| {
-            Hold::new(reserved * G, reached * G, before, after)
+            Hold::new(reserved * G, reached * G, before, after, 100)
         };
         let parts = |h: Hold| (h.charged / G, h.resident.map(|r| r / G), h.growth / G);
+        // At 100 percent MemAvailable pays all the growth.
         // Not started, or no slice: the whole reservation, in both pools.
         assert_eq!(parts(hold(12, 0, (None, None))), (12, None, 12));
         // Rising: still the reservation; MemAvailable already holds the residency.
@@ -330,6 +346,27 @@ mod tests {
         assert_eq!(parts(hold(12, 11, (Some(16 * G), None))), (16, None, 16));
         assert_eq!(parts(hold(12, 11, (None, Some(16 * G)))), (16, None, 16));
         assert_eq!(hold(12, 11, (None, Some(16 * G))).seen, 16 * G);
+    }
+
+    #[test]
+    fn memavailable_pays_the_configured_share_of_the_growth_rounded_up() {
+        let hold = |percent, before, after| Hold::new(60, 55, before, after, percent);
+        for (percent, growth) in [(0, 0), (1, 1), (50, 25), (51, 26), (100, 50)] {
+            let h = hold(percent, Some(10), Some(10));
+            // The pool charge does not depend on the share.
+            assert_eq!((h.growth, h.charged), (growth, 15), "{percent}");
+            // The smaller read bounds what MemAvailable already counted.
+            assert_eq!(hold(percent, Some(10), Some(20)).growth, growth);
+            // Without both reads the whole grant counts against both.
+            for (before, after) in [(None, None), (Some(10), None), (None, Some(10))] {
+                let h = hold(percent, before, after);
+                assert_eq!((h.growth, h.charged), (60, 60), "{percent}");
+            }
+        }
+        // Rounded up: half of 9 is 5. The largest reservation does not overflow.
+        assert_eq!(Hold::new(10, 0, Some(1), Some(1), 50).growth, 5);
+        let most = Hold::new(u64::MAX, 0, Some(0), Some(0), 100);
+        assert_eq!(most.growth, u64::MAX);
     }
 
     #[test]

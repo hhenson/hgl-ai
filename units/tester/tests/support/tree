@@ -1,23 +1,21 @@
 #!/bin/sh
+# Only legacy inspection and release. Checkout and removal are forbidden.
 set -eu
-case "$1" in
-make)
-  grep -q '"issue":12' "$4"
-  grep -q '"kind":"run"' "$4"
-  dir="$(dirname "$4")/task"
-  mkdir -p "$dir"
-  printf '{"key":"test-a=demo=12","dir":"%s"}\n' "$dir"
-  ;;
-free)
-  flag="$(dirname "$4")/fail-free"
-  if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"in-use"}'; exit 1; fi
-  grep -q '"kind":"run"' "$4"
-  touch "$(dirname "$4")/free-succeeded"
-  echo '{"key":"test-a=demo=12","freed":true}'
-  ;;
-remove)
-  [ "$2" = test-a=demo=12 ] && [ "$3" = --json ] && [ "$#" = 3 ] || exit 2
-  echo '{"marked":true,"deregistered":true}'
-  ;;
-*) exit 2;;
-esac
+# The standalone tree program requires the unit name for list.
+if [ "$1" = list ]; then exit 2; fi
+if [ "$1" = tree ]; then shift; fi
+if [ "$1" = list ]; then
+  [ "$2" = --local ] && [ "$3" = --json ] || exit 2
+  cat "$(dirname "$0")/listing"
+  exit 0
+fi
+[ "$1" = free ] && [ "$2" = --json ] && [ "$3" = --request ] || exit 2
+key=test-a=demo=12
+if grep -q '"key":"test-a=seed=12"' "$4"; then key=test-a=seed=12; fi
+grep -q "\"key\":\"$key\"" "$4"
+grep -q '"kind":"run"' "$4"
+flag="$(dirname "$4")/fail-free"
+if [ -f "$flag.reply" ]; then cat "$flag.reply"; exit 1; fi
+if [ -f "$flag" ]; then mv "$flag" "$flag.used"; echo '{"code":"io"}'; exit 1; fi
+touch "$(dirname "$4")/free-succeeded"
+printf '{"key":"%s","freed":true}\n' "$key"

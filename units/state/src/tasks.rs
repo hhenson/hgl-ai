@@ -51,6 +51,7 @@ impl NotesIndex {
 pub(super) struct NoteEvidence {
     pub(super) coordinator: bool,
     seq: Option<u64>,
+    ask: Option<String>,
     from: Value,
     kind: String,
     seat: String,
@@ -73,11 +74,15 @@ impl NoteEvidence {
         if admission && !note["from"].is_null() {
             self.from = note["from"].clone();
         }
+        if admission && let Some(ask) = note["ask"].as_str() {
+            self.ask = Some(ask.into());
+        }
     }
 
     pub(super) fn complete(&self, note: &mut Value) -> Option<()> {
         for (key, known) in [
             ("seq", json!(self.seq)),
+            ("ask", json!(self.ask)),
             ("kind", json!((!self.kind.is_empty()).then_some(&self.kind))),
             ("from", self.from.clone()),
         ] {
@@ -140,11 +145,17 @@ impl NoteTarget {
 // The decision, delivery and admission can describe the same work.
 // Keep its first EVT place even when the seat changes.
 enum NoteState {
-    Pending { place: u64, target: Box<NoteTarget> },
+    Pending {
+        place: u64,
+        target: Box<NoteTarget>,
+    },
     Conflicting,
     // Admission retires the turn wait. A later decision can still
     // confirm the work at the note's original EVT place.
-    Retired { unconfirmed: Option<u64> },
+    Retired {
+        unconfirmed: Option<u64>,
+        report_for: Option<String>,
+    },
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -161,9 +172,13 @@ enum Wait {
     Work {
         unit: String,
         work: pipeline::ResultWork,
-        ask: Option<String>,
         pr: Option<u64>,
     },
+    Request {
+        key: requests::Request,
+        pr: Option<u64>,
+    },
+    Report(String, String),
     Gate,
     Ready,
     Owner {
@@ -348,13 +363,18 @@ impl Work {
             self.wait(key, "turn", kind);
         }
     }
-    fn retire_note(&mut self, id: &str, unconfirmed: Option<u64>) {
+    fn retire_note(&mut self, id: &str, unconfirmed: Option<u64>, report_for: Option<String>) {
         // The end can repeat the start's admissions before the decision.
         if matches!(self.note_states.get(id), Some(NoteState::Retired { .. })) {
             return;
         }
-        self.note_states
-            .insert(id.into(), NoteState::Retired { unconfirmed });
+        self.note_states.insert(
+            id.into(),
+            NoteState::Retired {
+                unconfirmed,
+                report_for,
+            },
+        );
         self.waiting
             .retain(|k, _| !matches!(k,Wait::Note(note,_) if note==id));
     }
@@ -382,7 +402,7 @@ impl Work {
     pub fn waiting_on_pr(&self, number: u64) -> bool {
         self.waiting
             .keys()
-            .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } if *n == number))
+            .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
     fn block(&mut self, e: &Event, detail: &str) {
         let place = e.msg.place.seq;
@@ -478,7 +498,9 @@ impl Work {
                 if let Some(id) = note["id"].as_str() {
                     self.await_turn(action, id, &to, e);
                     let origin = match self.note_states.get_mut(id) {
-                        Some(NoteState::Retired { unconfirmed }) if confirmed => unconfirmed.take(),
+                        Some(NoteState::Retired { unconfirmed, .. }) if confirmed => {
+                            unconfirmed.take()
+                        }
                         Some(NoteState::Pending { place, .. }) if confirmed => Some(*place),
                         _ => None,
                     };
@@ -522,9 +544,12 @@ impl Work {
             let kind = text(&n["kind"]);
             let note = text(&n["id"]);
             let mut unconfirmed = None;
+            let mut report_for = None;
             // A Forge push or close may have arrived since the first notice.
             // Match each note now, but keep its original position relative to a park.
-            if b["phase"] == "started"
+            // After recovery, a report's first admission can be its end.
+            let started = b["phase"] == "started";
+            if (started || kind == "report")
                 && let Some((origin, target)) = self.take_origin(note, e.msg.place.seq)
                 && self.matches_note(t, table, &target)
             {
@@ -533,8 +558,11 @@ impl Work {
                 // initiating note. A secondary sendback can be confirmed later.
                 let primary =
                     e.admitted.len() == 1 || (n["seq"].is_u64() && n["seq"] == b["note"]["seq"]);
+                if kind == "report" {
+                    report_for = Some(seat.clone());
+                }
                 match kind {
-                    _ if primary && !current => {}
+                    _ if !started || (primary && !current) => {}
                     _ if self.requires_target(kind) => {
                         if target.head.is_some() || (primary && e.head().is_some()) {
                             self.unblock(origin);
@@ -561,7 +589,23 @@ impl Work {
                     _ => {}
                 }
             }
-            self.retire_note(note, unconfirmed);
+            self.retire_note(note, unconfirmed, report_for);
+            // Retire the NOTE immediately, but consume its report only
+            // once the admission supplies the ask, possibly at turn end.
+            if kind == "report"
+                && let Some(ask) = n["ask"].as_str()
+                && let Some(NoteState::Retired { report_for, .. }) = self.note_states.get_mut(note)
+                && report_for.as_ref() == Some(&seat)
+            {
+                *report_for = None;
+                // Each ask is a unique envelope. A task topic can also
+                // admit the reply to its control's legacy ask, but only
+                // with a verified delivery to that original inbox.
+                self.waiting.retain(|key, _| {
+                    !matches!(key, Wait::Report(requester, id) if id == ask
+                        && (requester == &seat || n["report_inbox"] == *requester))
+                });
+            }
             self.note(n, kind, recipient, false, &e.stamp);
         }
         match text(&b["phase"]) {
@@ -703,7 +747,7 @@ impl Work {
             "evt.bridge.note" if b["state"] == "ended" => {
                 let id = text(&b["note"]);
                 match text(&b["end"]) {
-                    "drop" => self.retire_note(id, None),
+                    "drop" => self.retire_note(id, None, None),
                     "move" => self.move_note(id, &b["moved_to"]),
                     // The bridge publishes end=turn before the turn starts.
                     // Only the admission itself retires the wait.
@@ -714,6 +758,23 @@ impl Work {
                 self.ready(e.msg.place.seq)
             }
             "evt.roles.blocked" => self.block(e, "blocked"),
+            // Helper done closes the helper's assignment. The requester
+            // still awaits admission of the corresponding report.
+            "evt.roles.asked" => {
+                let env = &e.msg.env;
+                if let Some(seat) = env
+                    .seat_parts
+                    .as_ref()
+                    .and_then(|parts| parts.seat.key().ok())
+                    .or_else(|| {
+                        env.seat
+                            .as_ref()
+                            .map(|name| format!("control.{}", token(name)))
+                    })
+                {
+                    self.wait(Wait::Report(seat, env.id.clone()), "turn", "report");
+                }
+            }
             "evt.roles.limit" => self.wait(Wait::Allowance(String::new()), "allowance", ""),
             "evt.roles.receipt" | "evt.roles.signoff" => {
                 let kind = if e.kind == "evt.roles.receipt" {
@@ -793,27 +854,38 @@ impl Work {
                     }
                     self.progress.remove(&(e.unit.into(), id.into()));
                 }
+                if let Ok(Some(request)) = &e.request {
+                    if current
+                        && request.for_task(t)
+                        && let Some((place, wait)) = fleet.requests.get(request)
+                        && place == e.msg.place.seq
+                    {
+                        self.waiting.retain(
+                            |k, _| !matches!(k, Wait::Request { key, .. } if key == request),
+                        );
+                        self.wait(
+                            Wait::Request {
+                                key: request.clone(),
+                                pr: e.pr().map(|(_, n)| n),
+                            },
+                            text(&wait["on"]),
+                            text(&wait["reason"]),
+                        );
+                    }
+                    return;
+                }
                 let result = pipeline::ResultWork::read(e);
                 if result.replaced(table.replaced(&t.repo)) {
                     return;
                 }
-                let ask = e.about["ask"].as_str().map(str::to_owned);
                 self.waiting.retain(|key, _| match key {
-                    Wait::Work {
-                        unit,
-                        work,
-                        ask: previous,
-                        ..
-                    } if unit == e.unit => {
-                        result.id != work.id && (ask.is_none() || *previous != ask)
-                    }
+                    Wait::Work { unit, work, .. } if unit == e.unit => result.id != work.id,
                     _ => true,
                 });
                 if current && e.kind.ends_with("not_run") && !pipeline::gate_result(e) {
                     let key = Wait::Work {
                         unit: e.unit.into(),
                         work: result,
-                        ask,
                         pr: e.pr().map(|(_, n)| n),
                     };
                     self.wait(
@@ -876,6 +948,7 @@ impl Work {
         }
         let prior_count = self.waiting.len();
         self.waiting.retain(|key, _| match key {
+            Wait::Request { pr, .. } => pr.is_none_or(|n| table.accepts_pr(t, n, current)),
             Wait::Work { work, pr, .. } => {
                 !work.replaced(table.replaced(&t.repo))
                     && pr.is_none_or(|n| table.accepts_pr(t, n, current))
@@ -899,7 +972,10 @@ impl Work {
             self.waiting.retain(|key, (reason, _)| {
                 !matches!(
                     key,
-                    Wait::Landing | Wait::Ready | Wait::Work { pr: Some(_), .. }
+                    Wait::Landing
+                        | Wait::Ready
+                        | Wait::Work { pr: Some(_), .. }
+                        | Wait::Request { pr: Some(_), .. }
                 ) && !matches!(reason.as_str(), "review" | "signoff")
             });
             remove(&mut self.row, &["pr", "round"]);
@@ -1028,6 +1104,11 @@ impl Work {
             "progress",
             self.progress.values().cloned().collect(),
         );
+        // An admitted custom test note or a seat clear can retire the
+        // request without a tester verdict.
+        self.waiting.retain(
+            |k, _| !matches!(k, Wait::Request { key, .. } if fleet.requests.get(key).is_none()),
+        );
         let (name, on, detail) = self.state();
         let prev = &self.row["state"];
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
@@ -1110,6 +1191,17 @@ fn summary(e: &Event) -> Option<String> {
             b["binding"]
         )),
         "evt.builder.progress" | "evt.tester.progress" => Some(b["fields"].to_string()),
+        _ if pipeline::is_result(e.kind) => {
+            let status = if e.kind.ends_with("not_run") {
+                "not-run"
+            } else {
+                text(&b["status"])
+            };
+            match &e.request {
+                Ok(Some(r)) => Some(format!("{status} {} {}", r.ask, r.seat)),
+                _ => Some(status.into()),
+            }
+        }
         "evt.lander.landed" => Some(landed_line(
             &e.at,
             text(&e.about["repo"]),

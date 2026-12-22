@@ -4428,6 +4428,7 @@ where
                 }
                 pool
             };
+            tracing::info!(builder = %lane.label, "steps: {}", pool.mode());
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));

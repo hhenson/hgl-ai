@@ -6,6 +6,7 @@ mod fleet;
 mod pipeline;
 mod rebuild;
 mod redact;
+mod requests;
 mod schema;
 mod tasks;
 mod thread;
@@ -104,11 +105,12 @@ struct Event<'a> {
     stamp: String,
     folded: Value,
     admitted: Vec<Value>,
+    request: Result<Option<requests::Request>, ()>,
     confirmed_ready: Option<PendingReady>,
 }
 impl<'a> Event<'a> {
     fn new(m: &'a Message, at: String) -> Self {
-        Self {
+        let mut event = Self {
             msg: m,
             kind: &m.env.kind,
             unit: m.env.kind.split('.').nth(1).unwrap(),
@@ -118,8 +120,13 @@ impl<'a> Event<'a> {
             stamp: utc_stamp(m.env.time),
             folded: json!({"id":m.env.id,"place":m.place.seq}),
             admitted: Vec::new(),
+            request: Ok(None),
             confirmed_ready: None,
+        };
+        if pipeline::is_result(event.kind) {
+            event.request = requests::Request::read(&event);
         }
+        event
     }
     fn field(&self, name: &str) -> &Value {
         if self.b.get(name).is_some()
@@ -130,25 +137,41 @@ impl<'a> Event<'a> {
             &Value::Null
         }
     }
+    // req.builder.run.v2 uses issue for a gate's PR, and for a role's
+    // task otherwise. The builder copies it to either result summary.
+    fn gate_pr(&self) -> Option<u64> {
+        (self.unit == "builder" && pipeline::is_result(self.kind) && self.b["purpose"] == "gate")
+            .then(|| self.b["issue"].as_u64())
+            .flatten()
+    }
     fn tasks(&self) -> impl Iterator<Item = Task> + '_ {
         let forge_issue = self.kind == "evt.forge.issue"
             || (self.kind == "evt.forge.comment" && self.about["pr"].is_null());
         let number = forge_issue
             .then(|| Task::read(&json!({"repo":self.about["repo"],"issue":self.b["number"]})))
             .flatten();
-        number.into_iter().chain(Task::read(&self.about)).chain(
-            [
-                self.field("task"),
-                self.field("seat"),
-                self.field("worker"),
-                self.field("reviewer"),
-                &self.field("binding")["worker"],
-                self.field("target"),
-                &self.field("ready_authors")["task"],
-            ]
+        number
             .into_iter()
-            .filter_map(Task::read),
-        )
+            .chain(Task::read(&self.about))
+            .chain(
+                [
+                    self.field("task"),
+                    self.field("notify_parts"),
+                    self.field("seat"),
+                    self.field("worker"),
+                    self.field("reviewer"),
+                    &self.field("binding")["worker"],
+                    self.field("target"),
+                    &self.field("ready_authors")["task"],
+                ]
+                .into_iter()
+                .filter_map(Task::read),
+            )
+            .chain(
+                (pipeline::is_result(self.kind) && self.gate_pr().is_none())
+                    .then(|| Task::read(self.b))
+                    .flatten(),
+            )
     }
     fn task(&self) -> Option<Task> {
         self.tasks().next()
@@ -162,6 +185,7 @@ impl<'a> Event<'a> {
         let repo = self.repo()?;
         let pr = self.about["pr"]
             .as_u64()
+            .or_else(|| self.gate_pr())
             .or_else(|| self.field("pr").as_u64())?;
         Some((repo.into(), pr))
     }
@@ -180,6 +204,7 @@ impl<'a> Event<'a> {
         if self.msg.place.stream != EVENTS
             || self.msg.place.seq == 0
             || !self.kind.starts_with("evt.")
+            || self.request.is_err()
             || !schema::accepts(&format!("{name}.v{}", self.msg.env.v), self.b)
         {
             return false;
@@ -192,6 +217,21 @@ impl<'a> Event<'a> {
                 || rows(self.field("workers"))
                     .iter()
                     .any(|w| Task::read(&w["worker"]).is_some_and(|worker| worker != t)))
+        {
+            return false;
+        }
+        if self
+            .gate_pr()
+            .zip(self.about["pr"].as_u64())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return false;
+        }
+        if pipeline::is_result(self.kind)
+            && self.about["issue"]
+                .as_u64()
+                .zip(self.task())
+                .is_some_and(|(issue, t)| issue != t.issue)
         {
             return false;
         }
@@ -235,6 +275,15 @@ impl<'a> Event<'a> {
         }
         let b = self.b;
         match self.kind {
+            "evt.roles.asked" => {
+                let env = &self.msg.env;
+                !(env.seat.is_some() && env.seat_parts.is_some())
+                    && self.about["ask"].as_str().is_none_or(|ask| ask == env.id)
+                    && env.seat_parts.as_ref().is_none_or(|parts| {
+                        Task::read(&json!(parts)).is_some_and(|task| self.task() == Some(task))
+                    })
+            }
+            "evt.roles.done" if b["ask"].is_string() => b["ask"] == self.about["ask"],
             "evt.forge.issue" | "evt.forge.pr" | "evt.forge.review" | "evt.forge.comment" => {
                 repo && text(self.field("title")).len() <= 1024
                     && text(self.field("body")).len() <= 262144
@@ -324,7 +373,7 @@ fn admitted_notes(
     let b = e.b;
     let mut notes: Vec<_> = rows(&b["notes"])
         .iter()
-        .map(|n| pick(n, &["id", "seq", "kind", "from"]))
+        .map(|n| pick(n, &["id", "seq", "kind", "from", "ask"]))
         .collect();
     // The same turn must name its original admissions. An end may omit
     // their optional fields, but cannot replace a known id or fact.
@@ -399,6 +448,20 @@ fn admitted_notes(
             return None;
         }
         sources = deferred;
+    }
+    // Only the initiating note can inherit the turn envelope's ask.
+    if let Some(ask) = e.about["ask"].as_str() {
+        let single = notes.len() == 1;
+        for note in &mut notes {
+            if matches!(text(&note["kind"]), "test" | "build" | "report")
+                && (single || (note["seq"].is_u64() && note["seq"] == b["note"]["seq"]))
+            {
+                if !note["ask"].is_null() && note["ask"] != ask {
+                    return None;
+                }
+                note["ask"] = json!(ask);
+            }
+        }
     }
     Some(notes)
 }
@@ -931,7 +994,7 @@ async fn replay(
     }
     // Resolve skips before discovering links. An unskip puts the original
     // event at its place, even if its first attempt never committed.
-    for (_, msg, applied, retried) in &mut history {
+    for (at, msg, applied, retried) in &mut history {
         if let Some((take, skip, id)) = decisions.get(&msg.env.id) {
             // The kit gives the original to handle before recording unskip.
             // A successful retry must also survive a restart in that gap.
@@ -945,6 +1008,18 @@ async fn replay(
             }
             if !*applied {
                 excluded.insert(msg.env.id.clone(), json!({"id":id,"place":skip}));
+            }
+        }
+        // Older indexes could admit conflicting targets or helper asks.
+        // Apply the live checks before discovery and the requester fold.
+        if *applied
+            && (pipeline::is_result(&msg.env.kind)
+                || matches!(msg.env.kind.as_str(), "evt.roles.asked" | "evt.roles.done"))
+        {
+            let event = Event::new(msg, at.clone());
+            if !event.valid() {
+                *applied = false;
+                excluded.insert(msg.env.id.clone(), event.folded);
             }
         }
     }

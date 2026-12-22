@@ -16,16 +16,24 @@ a separate signing credential at `signer`. Both service and agents read
 the versions at that landing.
 
 The service stores the current set, proof references, pending requests and
-one signed order in `doc.deploy.set`. On a scheduler tick an ordinary roll needs
-a complete artifact and full release-test pass for every platform in each
-unit's landing. An incoming signed order needs that proof for the specified
+one signed order in `doc.deploy.set`. Each scheduler tick admits ordinary
+rolls independently. A unit needs a complete artifact and full release-test
+pass for every platform in its landing. A package also needs a full
+release pass for each exact artifact it packs on that platform, including
+older versions. Deploy status keeps the last admission failure per unit
+in `stalled` while other units roll.
+
+The agent rechecks the reserved unit's entire gate before and after staging.
+The reservation records a digest of the builds, runs and reuse chains in that
+proof. Unrelated landings do not invalidate it.
+An incoming signed order needs that proof for the specified
 build on the target host's platform, which must be in the landing.
 The gate may cover more platforms than the unit can run on. Installation
 also requires the target platform in that version's archived `unit.toml`.
 The service checks installation permission and the underlying work, including
 reuse and replacement, before signing. The agent verifies the order, confirms
-delivery through `req.deploy.roll` and rechecks the selection, manifest and
-work before and after staging. The host report journals each transition
+delivery through `req.deploy.roll` and rechecks the target manifest.
+The host report journals each transition
 and the event still owed. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
