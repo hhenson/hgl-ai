@@ -55,9 +55,23 @@ pub fn issue_from_branch(branch: &str, prefix: &str) -> Option<u64> {
 }
 
 /// The implementor task of a PR. A tree keyed to the PR wins even if it still
-/// has a title-derived branch. Otherwise reuse a task bound to the exact ref.
-pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -> u64 {
-    registered_pr_task(trees, repo, branch, pr).unwrap_or(pr)
+/// has a title-derived branch. Otherwise reuse a task bound to the exact ref,
+/// else the task the branch names (after `prefix`) when an implementor tree
+/// holds it: a tree records one branch at a time, so a task's other pull
+/// requests are found only by name (hgl-ai#3233).
+pub(crate) fn pr_task(
+    trees: &[TreeRecord],
+    repo: &str,
+    branch: &str,
+    pr: u64,
+    prefix: &str,
+) -> u64 {
+    registered_pr_task(trees, repo, branch, pr)
+        .or_else(|| {
+            issue_from_branch(branch, prefix)
+                .filter(|issue| !current_trees(trees, repo, *issue).is_empty())
+        })
+        .unwrap_or(pr)
 }
 
 /// The task whose implementor tree is on `branch`.
@@ -669,7 +683,7 @@ mod tests {
             (254, "codex/q241b-landing-fence", Some("w4")),
             (257, "codex/q241c-intent-table", None),
         ] {
-            let issue = pr_task(&trees, "alpha", branch, pr);
+            let issue = pr_task(&trees, "alpha", branch, pr, "codex/");
             assert_eq!(issue, pr);
             assert_eq!(
                 current_implementor(&trees, "alpha", issue).map(|t| t.seat.as_str()),
@@ -683,7 +697,26 @@ mod tests {
                 seat.into_iter().collect::<Vec<_>>()
             );
         }
-        assert_eq!(pr_task(&trees, "alpha", "codex/q241-parent", 243), 241);
+        assert_eq!(
+            pr_task(&trees, "alpha", "codex/q241-parent", 243, "codex/"),
+            241
+        );
+    }
+
+    /// hgl-ai#3233: one tree per task records one branch; the task's other pull
+    /// request is found by its branch name.
+    #[test]
+    fn a_tasks_other_pull_request_is_found_by_its_branch_name() {
+        let trees = [
+            tree("w4", "alpha", 231, "codex/q231-second", false),
+            tree("r1", "alpha", 300, "", true),
+        ];
+        let first = "codex/q231-first";
+        assert_eq!(pr_task(&trees, "alpha", first, 238, "codex/"), 231);
+        // No implementor tree holds the named task: the pull request is its own task.
+        for branch in ["codex/q300-x", "codex/q999-x", "other/q231-first"] {
+            assert_eq!(pr_task(&trees, "alpha", branch, 238, "codex/"), 238);
+        }
     }
 
     /// hgl-ai#44: a task moved from w1 to w2 and back reuses w1's older tree; the verdict

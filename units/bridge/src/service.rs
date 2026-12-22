@@ -111,6 +111,7 @@ pub(super) async fn start(
         contracts: Arc::new(Mutex::new(contracts)),
         publications: Default::default(),
         bound: Default::default(),
+        senders: Senders::read(&opts.contracts).map_err(kit::HubError::Invalid)?,
     };
     let (requests, rx) = mpsc::channel(16);
     let rules = hub.doc_watch(RULES).await?;
@@ -512,6 +513,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
         let binding = json!({"number":1,"host":"one","account":"login","model":"model-a",
@@ -583,6 +585,7 @@ mod tests {
             )),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let key = "doc.bridge.seat.control.desk";
         let journal = "doc.bridge.recovery.desk";
@@ -651,6 +654,7 @@ mod tests {
             contracts: bridge.bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -785,6 +789,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let mut bridge = Bridge {
             shown: Default::default(),
@@ -939,6 +944,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             contracts: bridge.bus.contracts.clone(),
+            senders: Default::default(),
         };
         let live = successor.hub.doc_get(key).await.unwrap().unwrap();
         assert!(
@@ -1029,6 +1035,7 @@ mod tests {
             contracts: Arc::new(Mutex::new(p.contracts)),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
         };
         let mut bridge = Bridge {
             shown: Default::default(),

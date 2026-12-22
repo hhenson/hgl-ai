@@ -84,7 +84,7 @@ impl Worker {
                 return Ok(None);
             }
             d.value["status"] = "running".into();
-            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+            self.save(h, d).await?;
             if h.doc_get(&control)
                 .await?
                 .is_none_or(|v| v.value["state"] == "active")
@@ -94,7 +94,7 @@ impl Worker {
             // Drain may have arrived while the claim was in flight.
             // No tree or execution has started. Restore the queued job.
             d.value["status"] = "queued".into();
-            d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
+            self.save(h, d).await?;
         }
     }
 }

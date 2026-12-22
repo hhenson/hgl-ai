@@ -23,6 +23,8 @@ struct Slot<'a> {
     step: &'a Step,
     plan: StepPlan,
     deps: Vec<usize>,
+    // A prerequisite that the run's scope left out of the plan.
+    missing: Option<String>,
     summary: Option<StepSummary>,
     prepared: Option<(StepSpec, StepSummary)>,
     // A sibling stopped the build after this grant was shown in progress.
@@ -45,9 +47,15 @@ struct Schedule<'a> {
 }
 
 impl<'a> Schedule<'a> {
-    fn new(plan: Vec<(&'a Step, StepPlan)>, summary: Summary, started: Instant) -> Self {
+    fn new(
+        plan: Vec<(&'a Step, StepPlan)>,
+        mut absent: HashMap<&'a str, String>,
+        summary: Summary,
+        started: Instant,
+    ) -> Self {
         // Recipe validation puts prerequisites first. An explicit --steps plan
         // can omit one, in which case it imposes no dependency on this run.
+        // One in `absent` was removed by the scope, and still blocks.
         let mut indices: HashMap<&str, Vec<usize>> = HashMap::new();
         let findings = (0..plan.len()).map(|_| Collect::default()).collect();
         let slots = plan
@@ -66,7 +74,16 @@ impl<'a> Schedule<'a> {
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect();
+                let missing = step.needs().into_iter().find_map(|need| match need {
+                    Need::Step(dep) => absent.get(dep.as_str()).cloned(),
+                    _ => None,
+                });
                 // Omission bypasses this step, never its prerequisites.
+                if plan.omitted
+                    && let Some(why) = &missing
+                {
+                    absent.insert(step.name.as_str(), why.clone());
+                }
                 indices.insert(
                     step.name.as_str(),
                     if plan.omitted {
@@ -79,6 +96,7 @@ impl<'a> Schedule<'a> {
                     step,
                     plan,
                     deps,
+                    missing,
                     summary: None,
                     prepared: None,
                     unlaunched_wait_ms: None,
@@ -100,6 +118,7 @@ impl<'a> Schedule<'a> {
         slot.summary.is_none()
             && (stopping
                 || slot.plan.is_skipped()
+                || slot.missing.is_some()
                 || slot.deps.iter().all(|&dep| {
                     self.slots[dep]
                         .summary
@@ -141,6 +160,11 @@ impl<'a> Schedule<'a> {
             }
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
+            st.reason = Some(why.clone());
+        } else if let Some(why) = &slot.missing {
+            // Not run rather than skipped: a pass of the other steps must not
+            // hide it. Like a blocked tool, it stops none of them.
+            st.status = StepStatus::NotRun;
             st.reason = Some(why.clone());
         } else if slot.prepared.is_some() {
             return true;
@@ -256,7 +280,7 @@ impl<'a> Schedule<'a> {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
+            .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped() && s.missing.is_none())
             .take_while(|(_, s)| s.step.parallel_safe)
             .filter(|(_, s)| {
                 s.deps.iter().all(|&dep| {
@@ -388,7 +412,8 @@ impl<'a> Schedule<'a> {
             self.unreachable = true;
             cancel.cancel();
         } else if let Some(reason) = stop {
-            if reason == HOST_OOM {
+            // A step that failed before the host ran out still fails the run.
+            if reason == HOST_OOM && st.status == StepStatus::NotRun {
                 self.summary.reason = Some(reason.clone());
             }
             self.stop_after(reason, cancel);
@@ -403,7 +428,7 @@ impl Completion {
     // Only a final worker outcome (after any retries) can stop its siblings.
     fn stop_reason(&self, opts: &super::Options) -> Option<String> {
         let st = &self.summary;
-        if st.status == StepStatus::NotRun && st.reason.as_deref() == Some(HOST_OOM) {
+        if self.host_oom {
             Some(HOST_OOM.into())
         } else if opts.gate && st.status == StepStatus::Fail {
             Some("earlier failure".into())
@@ -448,14 +473,14 @@ impl Drop for CancelOnUnwind<'_> {
 pub(super) fn run(
     ctx: &StepContext<'_>,
     plan: Vec<(&Step, StepPlan)>,
+    absent: HashMap<&str, String>,
     summary: Summary,
-    started: Instant,
     external: &Cancel,
     progress: &mut dyn FnMut(&Summary),
     width: usize,
 ) -> Driven {
     assert!(width > 0);
-    let mut state = Schedule::new(plan, summary, started);
+    let mut state = Schedule::new(plan, absent, summary, ctx.started);
     let child = Cancel::default();
     let forward = child.clone();
     let _hook = external.hook(move || forward.cancel());

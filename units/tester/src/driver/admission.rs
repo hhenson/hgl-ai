@@ -4,6 +4,7 @@
 use super::capacity::{Capacity, CpuWindow};
 use super::peaks::Peaks;
 use crate::Step;
+use crate::config::DEFAULT_MIN_JOBS;
 use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -251,6 +252,8 @@ pub struct Host {
     session_jobs: Option<usize>,
     margin: u32,
     backfill: Duration,
+    /// The least jobs of a step without `min_jobs`.
+    min_jobs: usize,
     #[cfg(test)]
     clock: Option<Clock>,
     rss: fn(&str) -> Option<u64>,
@@ -299,6 +302,7 @@ impl Host {
         ledger: &std::path::Path,
         logs: &std::path::Path,
     ) -> std::io::Result<Arc<Self>> {
+        let min_jobs = cfg.min_jobs()?;
         // SAFETY: sysconf reads immutable host properties and takes no pointers.
         let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -357,6 +361,8 @@ impl Host {
         }
         host.session_jobs = session;
         host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
+        host.min_jobs = min_jobs as usize;
+        tracing::info!("resources.step_min_jobs in force: {min_jobs}");
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
         if session.is_none() {
             host.state.get_mut().unwrap().peaks = Peaks::load(logs);
@@ -432,6 +438,7 @@ impl Host {
             session_jobs: None,
             margin: 10,
             backfill: Duration::from_secs(120),
+            min_jobs: DEFAULT_MIN_JOBS as usize,
             #[cfg(test)]
             clock: None,
             rss: |_| None,
@@ -1009,9 +1016,10 @@ impl Client {
             )));
         }
         let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
+            let least = self.host.min_jobs;
             // A pool that can profile sizes serial steps from idle cores too.
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
-                Some(share) if exclusive => free.jobs(step, 1).min(share),
+                Some(share) if exclusive => free.jobs(step, 1, least).min(share),
                 Some(share) => step.job_budget_mib.map_or(share, |mib| {
                     share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
                 }),
@@ -1031,9 +1039,9 @@ impl Client {
                             bytes -= candidate.memcap_bytes();
                         }
                     }
-                    free.jobs(step, groups.len())
+                    free.jobs(step, groups.len(), least)
                 }
-                None => free.jobs(step, starting),
+                None => free.jobs(step, starting, least),
             };
             let bytes = if !self.host.reserves_limit() && step.memory_per_job_mib.is_some() {
                 minimum.max(step.job_bytes().saturating_mul(jobs as u64))
@@ -2017,6 +2025,44 @@ mod tests {
         }
         drop(grant);
         assert_eq!(next.admit(1, "demo", &step, 1).unwrap().unwrap().jobs, 8);
+    }
+
+    /// The reservation follows the granted jobs, and never passes free memory.
+    /// The recipe's `min_jobs` wins over the host's setting.
+    #[test]
+    fn min_jobs_reserves_what_it_grants_and_stays_inside_free_memory() {
+        let fields = "memory_per_job_mib=512\njob_budget_mib=6144";
+        let plain = step(fields);
+        let long = step(&format!("{fields}\nmin_jobs=8"));
+        for (step, least, gib, jobs, reserved) in [
+            (&long, 2, 64, 8, 4 << 30),
+            (&long, 2, 3, 6, 3 << 30),
+            (&long, 5, 64, 8, 4 << 30),
+            (&plain, 2, 64, 2, 1 << 30),
+            (&plain, 5, 64, 5, 5 << 29),
+        ] {
+            let mut pool = Host::with_ledger(
+                64 << 30,
+                move || {
+                    Ok(Capacity {
+                        since: None,
+                        bytes: gib << 30,
+                        cores: 0,
+                    })
+                },
+                true,
+                None,
+            );
+            Arc::get_mut(&mut pool).unwrap().min_jobs = least;
+            let grant = pool
+                .build()
+                .client(|| {})
+                .admit(0, "demo", step, 8)
+                .unwrap()
+                .unwrap();
+            assert_eq!(grant.jobs, jobs);
+            assert_eq!(pool.state.lock().unwrap().reserved, reserved);
+        }
     }
 
     #[test]

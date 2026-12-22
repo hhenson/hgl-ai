@@ -5,6 +5,7 @@ use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
 mod admission;
+mod away;
 mod election;
 #[cfg(feature = "integration")]
 use crate::integration::examples;
@@ -60,6 +61,7 @@ impl Site {
         lane.arch = here["arch"].as_str().unwrap().into();
         fs::create_dir(lane.cfg.root.join("placement")).unwrap();
         fs::write(lane.cfg.root.join("placement/demo"), RECIPE).unwrap();
+        sign(h.as_ref(), host).await;
         Self {
             h,
             worker: Worker::new(lane),
@@ -91,6 +93,17 @@ impl Site {
         .await
         .unwrap();
     }
+}
+
+/// A builder that runs, where a test needs no more of it.
+async fn up(memory: &MemoryHub, host: &str) {
+    let h = memory.connect(&format!("builder.{host}"));
+    sign(&h, host).await;
+}
+
+async fn sign(h: &dyn Hub, host: &str) {
+    let holds = crate::waits::Waits::default().alive_for;
+    alive::beat(h, host, 0, holds, true).await.unwrap();
 }
 
 fn ready(id: &str) -> Draft {
@@ -246,6 +259,7 @@ async fn pinned_copy_reaches_only_its_own_host() {
 async fn placement_combines_pins_cpu_sdk_load_and_change_affinity() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let mut cfg = site.worker.lane.cfg.clone();
     let peer = cfg.peers.get_mut(MAC).unwrap();
     peer.platform = Platform::Linux;
@@ -825,7 +839,11 @@ mod execution {
             .validate_local(h, &r["asked"], None)
             .await
             .unwrap();
-        let job = linux.worker.prepare(h, &r).await.unwrap();
+        let job = linux
+            .worker
+            .prepare(h, &r, &Default::default())
+            .await
+            .unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
         linux.worker.free(&job.tree_key, SECOND).await.unwrap();
     }

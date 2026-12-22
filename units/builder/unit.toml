@@ -8,7 +8,7 @@ provides = [
   "file.builder.recipe.v1", "build-log.v1",
 ]
 consumes = [
-  "file.release.release.v1",
+  "file.release.release.v1", "doc.rules.v2",
   "evt.coordinator.decision.v2", "evt.lander.landed.v1",
   "cmd.tree.make.v1", "cmd.tree.copy.v1", "cmd.tree.list.v1", "cmd.tree.free.v1", "cmd.tree.remove.v2",
   "cmd.cap.run.v1", "cmd.checks.change.v1", "cmd.checks.contracts.v1",

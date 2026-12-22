@@ -1,0 +1,10 @@
+{
+  "builder": {
+    "step_peak_runs": {
+      "build-1": 80
+    },
+    "step_peaks_kept": {
+      "build-1": 200
+    }
+  }
+}

@@ -143,7 +143,14 @@ pub(super) async fn publish_notice(bus: &Bus, turn: &Value) -> Result<()> {
     end["state"] = json!("ended");
     end["end"] = json!("turn");
     end["turn"] = json!(id);
-    bus.publish_once("evt.bridge.note", 1, &notice_id(id), &end)
+    // The reply's ask stays on its note's admission, from the claim on.
+    let note = turn["notes"][0].as_str().context("missing note")?;
+    let found = turn["matched"].get(note).or_else(|| {
+        let claim = &turn["claim"];
+        (claim["note"] == note && claim["match"]["kind"] != "question").then(|| &claim["match"])
+    });
+    let ask = found.and_then(|ask| ask["id"].as_str());
+    bus.publish_about("evt.bridge.note", 1, &notice_id(id), &end, ask)
         .await
 }
 
@@ -224,20 +231,27 @@ pub(super) async fn recover(
         msg
     };
     let mut next = doc.value.clone();
-    // The note may be gone. A turn from before `answers` has only its note.
-    if turn["answers"].is_array() {
-        dispatch::clear(&mut next, &turn["answers"]);
-    } else if let Some(msg) = msg {
-        dispatch::clear_answers(&mut next, &msg);
-    }
     next["turn"] = turn;
+    // The note may be gone. A turn from before `answers` has only its note.
+    if next["turn"]["answers"].is_array() {
+        replies::commit(&doc.name, &mut next);
+    } else if let Some(msg) = msg {
+        let ids = dispatch::admitted_before(&next, &msg);
+        dispatch::clear(&mut next, &ids);
+    }
     decide(bus, doc, next, TurnOut::failed("restart")).await?;
     activity.turn_ended(bus.hub.clock().now());
     Ok(true)
 }
 
 async fn undo(bus: &Bus, doc: &mut Record) -> Result<bool> {
-    // Interrupted between the seat write and the note write.
+    // Interrupted between the seat write and the note write. That claim may
+    // still land: fence it before the reservation goes, and look again where
+    // it has.
+    work::admitted(bus, &doc.value).await?;
+    if admission(bus, &doc.value).await?.is_some() {
+        return Ok(false);
+    }
     let mut next = doc.value.clone();
     next.as_object_mut().unwrap().remove("turn");
     doc.save(bus, next).await?;

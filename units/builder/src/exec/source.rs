@@ -596,6 +596,29 @@ fn partial_archive(archives: &Fd, name: &str) -> Result<(String, std::fs::File),
     }
 }
 
+/// Remove what [`partial_archive`] made and a killed builder left in `archives`. Its
+/// caller knows that no publisher is alive.
+pub(super) fn drop_partials(archives: &Path) -> Result<(), String> {
+    if !archives.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let dir = open_dir(archives)?;
+    let entries = rustix::fs::Dir::read_from(&dir).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name.starts_with(".partial-")
+            && kind(&dir, name)? == Some(rustix::fs::FileType::RegularFile)
+        {
+            rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty())
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Publish the verified `run/archive` as `name` in `archives`: a copy into a file of
 /// its own, then a rename. Concurrent publishers of one pin each rename their own
 /// copy of the same bytes.

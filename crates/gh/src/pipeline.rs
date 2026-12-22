@@ -323,8 +323,14 @@ fn held_by(s: &Settings, repo: &str, labels: &[String]) -> Option<String> {
 }
 
 /// The implementor seats of a pull request's task, with their families.
-fn author_of(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -> Vec<(String, String)> {
-    let issue = state::pr_task(trees, repo, branch, pr);
+fn author_of(
+    trees: &[TreeRecord],
+    repo: &str,
+    branch: &str,
+    pr: u64,
+    prefix: &str,
+) -> Vec<(String, String)> {
+    let issue = state::pr_task(trees, repo, branch, pr, prefix);
     let mut out: Vec<(String, String)> = trees
         .iter()
         .filter(|t| t.task.repo == repo && t.task.issue == issue && !t.review)
@@ -706,6 +712,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             repo,
             info.map_or("", |i| i.branch.as_str()),
             pr,
+            &s.branch_prefix,
         );
         let seats = authors
             .iter()

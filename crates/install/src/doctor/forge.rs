@@ -1300,24 +1300,17 @@ fn configured_protection_problems(
     lander: &str,
     protection: &ForgeProtection,
 ) -> Vec<String> {
-    // The fields the provision owns: the enforced settings when the configuration states
-    // them, else the lander-only landing fields. Another rule's approvals, status checks
-    // and signing are somebody's policy and are never a difference.
-    let fields = if crate::forge::provision::has_enforced_settings(protection) {
-        crate::forge::provision::configured_fields(lander, protection)
-    } else {
-        crate::forge::provision::landing_fields(lander)
-    };
-    fields
-        .as_object()
-        .map(|fields| {
-            fields
-                .iter()
-                .filter(|(key, wanted)| value.get(*key) != Some(*wanted))
-                .map(|(key, _)| format!("{key} differs from [forge]"))
+    // Only the fields the provision owns, by its own comparison. Another rule's approvals,
+    // status checks and signing are somebody's policy and are never a difference.
+    let fields = crate::forge::provision::configured_fields(lander, protection);
+    crate::forge::provision::protection_differences(value, &fields).map_or_else(
+        || vec!["unreadable".to_string()],
+        |keys| {
+            keys.iter()
+                .map(|key| format!("{key} differs from [forge]"))
                 .collect()
-        })
-        .unwrap_or_else(|| vec!["unreadable".to_string()])
+        },
+    )
 }
 
 async fn protection_check(
@@ -1352,13 +1345,18 @@ async fn protection_check(
             if problems.is_empty() {
                 let enforced =
                     configured.is_some_and(crate::forge::provision::has_enforced_settings);
+                let extra = configured.map_or(&[][..], |p| &p.push_users);
+                let pushes = crate::forge::provision::push_names(lander, extra).join(", ");
                 Check::ok(
                     name,
                     if enforced {
-                        format!("{} protection matches [forge]", f.main_branch)
+                        format!(
+                            "{} protection matches [forge]; pushes only by {pushes}",
+                            f.main_branch
+                        )
                     } else {
                         format!(
-                            "{} moves only by {lander}; administrators are bound",
+                            "{} moves only by {pushes}; administrators are bound",
                             f.main_branch
                         )
                     },
@@ -1903,6 +1901,26 @@ required_approvals = 1
             "an inventory check sent a write as the owner: {:?}",
             http.seen()
         );
+    }
+
+    #[tokio::test]
+    async fn a_configured_push_user_passes_the_doctor_and_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut with = inventory();
+        let protection = &mut with.repositories.get_mut("one").unwrap().protection;
+        protection.push_users = vec!["extra".into()];
+        let w = provisioned();
+        w.protection.lock().unwrap()["push_whitelist_usernames"] = json!(["extra", "lander"]);
+        for (inventory, level, detail) in [
+            (&with, Level::Ok, "pushes only by lander, extra"),
+            (&inventory(), Level::Fail, "push_whitelist_usernames"),
+        ] {
+            let out = checks_with_inventory(&sys, &forge(dir.path()), inventory, &w.http()).await;
+            let c = by_name(&out, "forge protection one");
+            assert_eq!(c.level, level, "{c:?}");
+            assert!(c.detail.contains(detail), "{c:?}");
+        }
     }
 
     #[tokio::test]
@@ -3064,6 +3082,7 @@ required_approvals = 1
             required_statuses: vec!["linux".into()],
             require_up_to_date: true,
             required_approvals: 1,
+            ..Default::default()
         };
         let mut value = crate::forge::provision::configured_fields("lander", &protection);
         value["enable_status_check"] = json!(true);
@@ -3092,6 +3111,48 @@ required_approvals = 1
             configured_protection_problems(&value, "lander", &protection),
             vec!["push_whitelist_usernames differs from [forge]".to_string()]
         );
+        // The configured extra push user is expected, in any order, with or without enforced
+        // settings; without it, with another name or as a merge user it is a difference.
+        for merge_users in [vec![], vec!["lander".to_string()]] {
+            let protection = ForgeProtection {
+                push_users: vec!["extra".into()],
+                merge_users,
+                ..Default::default()
+            };
+            let mut value = crate::forge::provision::configured_fields("lander", &protection);
+            for (key, names, ok) in [
+                ("push_whitelist_usernames", json!(["lander", "extra"]), true),
+                ("push_whitelist_usernames", json!(["extra", "lander"]), true),
+                ("push_whitelist_usernames", json!(["lander"]), false),
+                ("push_whitelist_usernames", json!(["extra"]), false),
+                (
+                    "push_whitelist_usernames",
+                    json!(["lander", "other"]),
+                    false,
+                ),
+                (
+                    "push_whitelist_usernames",
+                    json!(["lander", "extra", "other"]),
+                    false,
+                ),
+                (
+                    "merge_whitelist_usernames",
+                    json!(["lander", "extra"]),
+                    false,
+                ),
+            ] {
+                let before = value[key].take();
+                value[key] = names;
+                let problems = configured_protection_problems(&value, "lander", &protection);
+                let wanted = if ok {
+                    vec![]
+                } else {
+                    vec![format!("{key} differs from [forge]")]
+                };
+                assert_eq!(problems, wanted, "{}", value[key]);
+                value[key] = before;
+            }
+        }
         // Enforced settings: each enforced field is compared and named.
         let protection = ForgeProtection {
             merge_users: vec!["lander".into()],

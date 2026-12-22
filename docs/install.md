@@ -110,6 +110,10 @@ by hand, never in tracked files. Hub credentials are NKeys unless stated otherwi
 | Proxy builder SSH key | Proxy builder user | Authenticate to the remote builder host. |
 | Agent CLI sign-ins | Seat OS user | Authenticate each installed agent runtime. |
 
+The coordinator's pre-check fetches with the repository's configured forge token;
+it needs no git credential helper. `doctor` runs the same fetch for each repository
+whose token file is present and reports one it cannot fetch.
+
 See [hub users](install-profiles.md#hub-users) for role grants and provisioning,
 [console setup](install-profiles.md#console-hub-host) for sign-in and notification
 secrets, and [auto-land setup](install-profiles.md#auto-land-owner-setup) for the
