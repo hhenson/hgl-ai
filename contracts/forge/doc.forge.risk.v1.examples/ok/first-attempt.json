@@ -1,0 +1,12 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "state": "refreshing",
+  "refreshing": {
+    "id": "rf-0001",
+    "through": 398,
+    "causes": [
+      "event"
+    ]
+  }
+}

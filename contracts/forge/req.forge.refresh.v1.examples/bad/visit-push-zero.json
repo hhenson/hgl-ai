@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "ask-land-40-1",
+    "kind": "req.forge.refresh",
+    "v": 1,
+    "time": "20261222T081500Z",
+    "sender": "lander",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60"
+    },
+    "until": "20261222T082000Z",
+    "reply": "_INBOX.lander.ask-land-40-1"
+  },
+  "body": {
+    "what": {
+      "owner-review": true,
+      "risk": true
+    },
+    "visit": {
+      "by": "push",
+      "push": 0
+    }
+  }
+}
