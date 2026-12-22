@@ -110,6 +110,10 @@ pub struct Roll {
     pub force: Option<String>,
     #[serde(default)]
     pub builds: Map<String, String>,
+    // The place of a signed order's build that was unknown, and that no
+    // fence refused, when the order was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Flight {

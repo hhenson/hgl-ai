@@ -118,21 +118,33 @@ impl Deploy {
         }
     }
 
-    // The plan, with the limits that now apply to it.
+    // The plan, with the limits that now apply to it. Changed ones are saved
+    // before the caller edits the plan: it can still refuse the request, and
+    // the next file can be a bad one.
     async fn load(&self, h: &dyn Hub) -> Result<(Plan, Revision)> {
-        let (mut p, rev) = Plan::load(h).await?;
-        p.limits.refresh(self.options.file.as_deref());
+        let (mut p, mut rev) = Plan::load(h).await?;
+        if p.limits.refresh(self.options.file.as_deref()) {
+            rev = p.save(h, rev).await?;
+        }
         Ok((p, rev))
     }
 
     async fn reduce(&self, h: &dyn Hub) -> Result<()> {
-        let (mut p, rev) = self.load(h).await?;
+        // A full set has no room for new limits until it is pruned.
+        let (mut p, rev) = Plan::load(h).await?;
+        let limits = p.limits.refresh(self.options.file.as_deref());
         let before = json!(p);
-        // An older service named a pending attempt only in its retries. The
-        // prune follows `runs`, and would drop that name.
-        p.restore_attempts(h, &self.options.repo).await?;
-        self.proof(h).reduce(&mut p).await?;
-        if json!(p) != before {
+        let pruned = async {
+            // An older service named a pending attempt only in its retries.
+            // The prune follows `runs`, and would drop that name.
+            p.restore_attempts(h, &self.options.repo).await?;
+            self.proof(h).reduce(&mut p).await
+        };
+        if let Err(e) = pruned.await {
+            self.load(h).await?;
+            return Err(e);
+        }
+        if limits || json!(p) != before {
             p.save(h, rev).await?;
         }
         Ok(())
@@ -216,23 +228,23 @@ impl Deploy {
         if let Some(s) = &roll.signed {
             let op = &s.order.operation;
             let key = host_key(&op.host);
-            // Without a report nothing tells the build's place yet.
-            if h.doc_get(&key).await?.is_some()
-                && let platform = self.proof(h).host(&key).await?.platform
-                && let Some(fence) = plan.build_fence(&op.build, &op.unit, &op.version, &platform)
-            {
-                bail!(
-                    "build {} is no longer kept, {fence} was dropped after it",
-                    op.build
-                );
-            }
+            let host = match h.doc_get(&key).await? {
+                Some(_) => Some(self.proof(h).host(&key).await?),
+                None => None,
+            };
+            roll.awaits = plan.awaits(op, host.as_ref())?;
         }
         self.queue(h, m, (plan, rev), roll).await
     }
 
     async fn event(&self, h: &dyn Hub, m: &Message) -> Result<()> {
-        let (mut p, rev) = self.load(h).await?;
+        // The save below stores the limits, once there is room for them.
+        let (mut p, rev) = Plan::load(h).await?;
+        let limits = p.limits.refresh(self.options.file.as_deref());
         if m.place.seq <= p.seq {
+            if limits {
+                p.save(h, rev).await?;
+            }
             return Ok(());
         }
         p.restore_attempts(h, &self.options.repo).await?;

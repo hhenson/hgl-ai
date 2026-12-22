@@ -93,8 +93,11 @@ version, or of a unit with no landing in the set, is refused.
 
 Dropped results leave a fence: a build or run that is unknown and no newer
 than one dropped at its place is ignored, with a warning in the log that
-names both. A signed order for such a build is refused. Deploy's own orders
-carry a sequence number, and are valid only as the flight.
+names both. A signed order for such a build is refused. If the target host has
+no report, a fence of any platform refuses it. An order can name a build that
+is still to come: that build is taken at the order's own place, even if a
+fence passes it meanwhile. Deploy's own orders carry a sequence number, and
+are valid only as the flight.
 
 A host report keeps the outcome of each finished order, which refuses a copy
 of it. When it retires outcomes, the oldest sequence goes first. Orders without
