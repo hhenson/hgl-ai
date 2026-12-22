@@ -523,6 +523,7 @@ impl Journal {
             .await?;
         ensure!(current == decision, "landing decision changed");
         remote.ready(&record.staged, &record.mark).await?;
+        (gate.held)().await?;
         let hub = self.hub.clone();
         let rules = current
             .before_acceptance(hub.as_ref(), &facts, gate.settings)

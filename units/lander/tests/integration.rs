@@ -339,6 +339,7 @@ impl Peers {
             work: &self.work,
             revoked: &|_, _| false,
             news: &|| false,
+            held: &|| Box::pin(async { Ok(()) }),
         }
     }
 }

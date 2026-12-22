@@ -16,6 +16,7 @@ use crate::{
     standing::{Broken, Standing, Status, ends, on},
 };
 use anyhow::{Context, Result, ensure};
+use futures::future::LocalBoxFuture;
 use hgl_ai_kit::{
     Hub, Message,
     hub::{Revision, StreamState},
@@ -74,6 +75,8 @@ pub struct Gate<'a> {
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
     /// Whether an event about the change was delivered after these.
     pub news: &'a dyn Fn() -> bool,
+    /// Called once both checks of an attempt hold, before the push.
+    pub held: &'a dyn Fn() -> LocalBoxFuture<'a, Result<()>>,
 }
 
 #[derive(PartialEq, Eq)]

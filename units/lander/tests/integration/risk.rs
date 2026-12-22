@@ -3,7 +3,9 @@
 use super::*;
 use adaptor::{closes, closes_moved, subject};
 use hgl_ai_kit::{Reply, State as Said};
-use service::{Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, row, saved, stated, until};
+use service::{
+    Fleet, LANDED, REFUSED, RETRY, STATUS, Work as Played, landed, row, saved, stated, until,
+};
 
 async fn queued(hub: &MemoryHub, r: &Rig) -> Result<(Journal, Peers)> {
     hub.connect("rules")
@@ -270,11 +272,14 @@ async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
     let document = format!("get:{}", adaptor::key(34));
     let act = async {
         hub.until(saved).await;
-        // After the last tail, the one read left is that of the document.
+        // Both checks held once it says ready. Of the two reads of the
+        // document that follow, the last tail read is before the second.
+        let mut last = 0;
         loop {
             let read = hub.gate(&document);
             read.reached().await;
-            if readies(&hub) == 2 {
+            last += readies(&hub);
+            if last == 2 {
                 let forge = fleet.hub("forge");
                 let place = forge.publish(jetstream::draft(&edited)).await?.place.seq;
                 let taken = |w: &Value| w["through"].as_u64() >= Some(place);
@@ -306,6 +311,96 @@ async fn an_edit_delivered_during_the_last_read_stops_the_push() -> Result<()> {
     assert!(stated(&hub, LANDED).is_empty());
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     running.stop().await?;
+    Ok(())
+}
+
+/// The adaptor writes the document again while the attempt is saved: the
+/// second check refuses the proof, and no status has said ready. The next
+/// attempt has its own proof and lands.
+#[tokio::test]
+async fn an_ask_is_not_called_ready_when_its_document_changes_at_the_save() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let state = |hub: &MemoryHub, is: &str| {
+        let mut writes = hub.writes().into_iter();
+        writes.any(|w| w.name == KEY && w.value["attempt"]["state"] == is)
+    };
+    let act = async {
+        // The first write after the save is held: the second check follows.
+        loop {
+            let write = hub.gate(&format!("put:{KEY}"));
+            write.reached().await;
+            if saved(&hub) {
+                let head = &fleet.rig.staged.head;
+                fleet.adaptor.refresh(34, head, None).await?;
+                write.open();
+                break;
+            }
+            write.open();
+        }
+        hub.until(|hub| state(hub, "Missed") || landed(hub)).await;
+        assert!(!landed(&hub));
+        assert_eq!((readies(&hub), fleet.adaptor.asked()), (0, 1));
+        assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+        wake(&fleet, "read-again").await?;
+        hub.until(landed).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!((readies(&hub), fleet.adaptor.asked()), (1, 2));
+    running.stop().await?;
+    Ok(())
+}
+
+/// A finding is stated after both checks held, and is not delivered here: the
+/// last read of the tail finds it. The missed attempt is not called ready.
+#[tokio::test]
+async fn an_event_at_the_tail_stops_the_push_and_takes_ready_back() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let mut late = facts.last().unwrap().clone();
+    assert_eq!(late.env.kind, "evt.forge.review");
+    late.env.id = "late".into();
+    late.body["blocking"] = json!(1);
+    late.body["unresolved"] = json!(1);
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let document = format!("get:{}", adaptor::key(34));
+    let act = async {
+        loop {
+            let read = hub.gate(&document);
+            read.reached().await;
+            if readies(&hub) == 1 {
+                running.stop().await?;
+                // Without a new document, so that only the tail shows it.
+                let forge = fleet.hub("forge");
+                forge.publish(jetstream::draft(&late)).await?;
+                read.open();
+                break;
+            }
+            read.open();
+        }
+        let over = |hub: &MemoryHub| {
+            let last = stated(hub, STATUS).pop();
+            landed(hub) || last.is_some_and(|m| m.body["outcome"] != "ready")
+        };
+        hub.until(over).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, LANDED).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
     Ok(())
 }
 
@@ -353,13 +448,7 @@ async fn an_ask_is_not_called_ready_before_its_own_read_is_judged() -> Result<()
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
     let act = async {
-        // The attempt is over once its status follows the one that began it.
-        let again = |hub: &MemoryHub| {
-            let all = stated(hub, STATUS);
-            let asked = |m: &&Message| row(m, 1).1.contains("read the risk again");
-            all.iter().filter(asked).count() == 2 || readies(hub) > 0
-        };
-        hub.until(again).await;
+        hub.until(|_| fleet.adaptor.asked() == 1).await;
         assert_eq!(readies(&hub), 0);
         wake(&fleet, "read-again").await?;
         hub.until(|hub| line_one(hub, "below minimum 3")).await;
