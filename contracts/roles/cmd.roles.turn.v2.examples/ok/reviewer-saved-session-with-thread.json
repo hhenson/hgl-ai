@@ -137,12 +137,48 @@
           "family": "gpt",
           "model": "gpt-5",
           "verdict": "clean",
-          "evidence": "Checked drain."
+          "evidence": "Checked drain.",
+          "receipt_checkout": {
+            "request": 116702,
+            "base": "main",
+            "main": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344"
+          }
         },
         "about": {
           "repo": "demo",
+          "issue": 7,
           "pr": 40,
           "head": "c5fd961c9f737a955a308050062e7a2c34ee67c3"
+        }
+      },
+      {
+        "kind": "evt.roles.run",
+        "about": {
+          "repo": "demo",
+          "issue": 7
+        },
+        "body": {
+          "kind": "provider_turn",
+          "runtime": "codex",
+          "account": "3bcf6776aae8",
+          "host": "host-a",
+          "seat": {
+            "kind": "worker",
+            "role": "review",
+            "repo": "demo",
+            "issue": 7
+          },
+          "task": {
+            "repo": "demo",
+            "issue": 7
+          },
+          "binding": 1,
+          "provider": "gpt",
+          "family": "gpt",
+          "model": "gpt-5",
+          "at": "20261220T100500Z",
+          "input_tokens": 120000,
+          "output_tokens": 4200
         }
       }
     ],
