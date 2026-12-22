@@ -77,7 +77,8 @@ impl Command for Test {
             match cmd.as_str() {
                 "serve" => {
                     ensure!(args.is_empty(), "unexpected arguments");
-                    let cfg: Settings = settings::load_from(&path, "tester")?;
+                    let mut cfg: Settings = settings::load_from(&path, "tester")?;
+                    cfg.host_file = Some(path);
                     serve(hub, cfg).await
                 }
                 _ => client(hub.as_ref(), cmd, args, ctx.request.clone()).await,

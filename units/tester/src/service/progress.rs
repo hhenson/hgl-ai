@@ -19,7 +19,7 @@ impl Worker {
     ) -> Result<Summary> {
         let (send, queued) = tokio::sync::mpsc::unbounded_channel();
         let (over, stop) = tokio::sync::watch::channel(false);
-        let wait = chrono::Duration::seconds(self.lane.cfg.progress_wait_seconds.into());
+        let wait = chrono::Duration::seconds(self.lane.figures().progress_wait_seconds.into());
         let telling = tokio::spawn(tell(h, r.clone(), queued, stop, wait));
         let result = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();

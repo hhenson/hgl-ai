@@ -72,7 +72,9 @@ impl Worker {
         let d = get(h, field(&m.body, "id")?).await?;
         let leader = get(h, work(&d.value)).await?.value;
         ensure!(leader["host"] == self.lane.cfg.host, "wrong log host");
-        let gone = || Reply::value(json!({"gone":"with-task","task":task(&leader)}));
+        // The run can have gone with a task that it is no longer taken to be for.
+        let owner = task(&leader).or_else(|| former_task(&leader));
+        let gone = || Reply::value(json!({"gone":"with-task","task":owner}));
         if leader["gone"] == true {
             return Ok(gone());
         }

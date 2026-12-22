@@ -2,6 +2,7 @@
 use crate::{
     build::check_build_id,
     cap::Method,
+    config::Figures,
     driver,
     exec::{Cancel, Workspace, launch::Launcher, local::Local},
     live::Live,
@@ -32,22 +33,20 @@ pub struct Settings {
     /// Only needed to release claims and locate output from pre-#2869 runs.
     pub tree: Option<PathBuf>,
     pub contracts: PathBuf,
-    /// How long the builder may take to answer one read of an artifact.
-    #[serde(default = "artifact_wait_seconds")]
-    pub artifact_wait_seconds: u32,
-    /// How long a run that has ended waits for its last progress events.
-    #[serde(default = "progress_wait_seconds")]
-    pub progress_wait_seconds: u32,
+    #[serde(flatten)]
+    pub figures: Figures,
+    /// Where the figures are read again. Without it they stay as they are.
+    #[serde(skip)]
+    pub host_file: Option<PathBuf>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
     #[serde(default)]
     pub resources: crate::config::Builder,
 }
-fn artifact_wait_seconds() -> u32 {
-    300
-}
-fn progress_wait_seconds() -> u32 {
-    5
+/// The figures last read well, and why the host file was refused since.
+struct InForce {
+    figures: Figures,
+    refused: Option<String>,
 }
 pub struct Lane {
     pub cfg: Settings,
@@ -56,6 +55,7 @@ pub struct Lane {
     admission: Option<Arc<driver::admission::Host>>,
     // Opened at the first build document. The settings name the directory.
     contracts: Mutex<Option<Contracts>>,
+    figures: Mutex<InForce>,
 }
 
 pub const BUILDS: &str = "doc.builder.build.";
@@ -83,6 +83,13 @@ pub fn task(r: &Value) -> Option<Value> {
         ),
     };
     let issue = r["about"]["issue"].as_u64().filter(|_| !shared)?;
+    Some(json!({"repo":r["repo"],"issue":issue}))
+}
+/// The task that a tester from before hgl-ai#2886 took a run to be for. Such a
+/// run can still have its place, its output or its end recorded under it.
+pub fn former_task(r: &Value) -> Option<Value> {
+    let about = &r["about"];
+    let issue = about["issue"].as_u64().or_else(|| about["pr"].as_u64())?;
     Some(json!({"repo":r["repo"],"issue":issue}))
 }
 
@@ -145,7 +152,7 @@ async fn fetch(
     dest: &Path,
     inputs: &mut BTreeMap<PathBuf, [u8; 32]>,
     cancel: &Cancel,
-    wait: chrono::Duration,
+    lane: &Lane,
 ) -> Result<()> {
     ensure!(compatible(b), "no tester on this platform");
     let initial_files = inputs.len();
@@ -176,7 +183,7 @@ async fn fetch(
             loop {
                 ensure!(!cancel.is_cancelled(), "ended");
                 let (size, mode, data) = tokio::select! {
-                    part = range(h, b, path, offset, wait) => part?,
+                    part = range(h, b, path, offset, lane.artifact_wait()) => part?,
                     _ = stop.notified() => bail!("ended")
                 };
                 ensure!(
@@ -207,18 +214,8 @@ impl Lane {
     }
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
-        let wait = cfg.artifact_wait_seconds;
-        ensure!(
-            (1..=3600).contains(&wait),
-            "artifact_wait_seconds is not 1 to 3600"
-        );
-        let progress = cfg.progress_wait_seconds;
-        ensure!(progress <= 600, "progress_wait_seconds is not 0 to 600");
-        tracing::info!(
-            artifact_wait_seconds = wait,
-            progress_wait_seconds = progress,
-            "settings in force"
-        );
+        cfg.figures.check().map_err(anyhow::Error::msg)?;
+        tracing::info!(figures = %cfg.figures, "settings in force");
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
         let logs = cfg.root.join("logs");
@@ -238,60 +235,125 @@ impl Lane {
         Ok(Self {
             live: Live::new(&logs),
             launcher: Launcher::recorded(records, method),
+            figures: Mutex::new(InForce {
+                figures: cfg.figures.clone(),
+                refused: None,
+            }),
             cfg,
             admission,
             contracts: Mutex::default(),
         })
     }
-    fn artifact_wait(&self) -> chrono::Duration {
-        chrono::Duration::seconds(self.cfg.artifact_wait_seconds.into())
-    }
-    /// Use the reader of the builder's contract. An error is this host's own
-    /// fault and says nothing about a document. It is not kept: a repair of
-    /// the directory is seen by the next use.
-    fn build_reader<T>(&self, read: impl FnOnce(&mut Contracts) -> T) -> Result<T> {
-        let mut contracts = self.contracts.lock().unwrap();
-        if contracts.is_none() {
-            let open = || {
-                let mut open = Contracts::open(std::slice::from_ref(&self.cfg.contracts))?;
-                let schema = open
-                    .schema(BUILD_CONTRACT)
-                    .ok_or(format!("no contract {BUILD_CONTRACT}"))?
-                    .to_owned();
-                // Also every schema that it refers to.
-                match open.schemas.check_words(&schema) {
-                    problems if problems.is_empty() => Ok(open),
-                    problems => Err(problems.join(", ")),
+    /// The figures in force. A host file that cannot be read, or that has a
+    /// figure out of its range, leaves the last good ones.
+    pub fn figures(&self) -> Figures {
+        let mut now = self.figures.lock().unwrap();
+        let Some(path) = &self.cfg.host_file else {
+            return now.figures.clone();
+        };
+        // All settings, so that a file cut short does not pass for defaults.
+        use hgl_ai_kit::settings::{ConfigError, load_from};
+        let read = load_from::<Settings>(path, "tester")
+            .map_err(|e| match e {
+                // The parser goes on to quote the line, whatever it holds.
+                ConfigError::Parse { source, .. } => {
+                    let text = source.to_string();
+                    text.lines().next().unwrap_or_default().to_owned()
                 }
-            };
-            let open = open().map_err(|e: String| {
-                let why = crate::redact::single_line(&e, 200);
-                anyhow::anyhow!("cannot check build documents: {why}")
-            })?;
-            *contracts = Some(open);
+                e => e.to_string(),
+            })
+            .and_then(|s| s.figures.check().map(|()| s.figures));
+        match read {
+            Ok(figures) => {
+                if figures != now.figures {
+                    tracing::info!(from = %now.figures, to = %figures, "settings changed");
+                    now.figures = figures;
+                }
+                now.refused = None;
+            }
+            Err(e) => {
+                let e = crate::redact::single_line(&e, crate::client::summary::HUB_MESSAGE);
+                if now.refused.as_ref() != Some(&e) {
+                    tracing::warn!(why = %e, in_force = %now.figures, "settings refused");
+                    now.refused = Some(e);
+                }
+            }
         }
-        Ok(read(contracts.as_mut().unwrap()))
+        now.figures.clone()
     }
-    /// Whether this host can judge a build document at all.
-    pub fn can_check_builds(&self) -> Result<()> {
-        self.build_reader(|_| ())
+    /// The figures in force, for those who ask the running service.
+    pub fn figures_check(&self) -> hgl_ai_kit::Check {
+        let figures = self.figures().to_string();
+        match self.figures.lock().unwrap().refused {
+            None => hgl_ai_kit::Check::ok("figures", figures),
+            Some(_) => hgl_ai_kit::Check::warn(
+                "figures",
+                format!("{figures}: the last good ones, the host file is refused"),
+                "correct [tester] in the host file, the tester's log says why",
+            ),
+        }
+    }
+    fn artifact_wait(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
+    }
+    /// What the builder's contract has against `record`. An error is this
+    /// host's own fault and says nothing about the document.
+    fn build_errors(&self, record: &Value) -> Result<Vec<String>> {
+        let mut contracts = self.contracts.lock().unwrap();
+        if let Some(open) = &mut *contracts {
+            let errors = open.check(BUILD_CONTRACT, record);
+            if errors.is_empty() {
+                return Ok(errors);
+            }
+            // The files can be gone since they were opened, and a reader
+            // reports that as an error of the document. Open them again.
+            *contracts = None;
+        }
+        let open = || {
+            let mut open = Contracts::open(std::slice::from_ref(&self.cfg.contracts))?;
+            let schema = open
+                .schema(BUILD_CONTRACT)
+                .ok_or(format!("no contract {BUILD_CONTRACT}"))?
+                .to_owned();
+            // Also every schema that it refers to.
+            match open.schemas.check_words(&schema) {
+                problems if problems.is_empty() => Ok(open),
+                problems => Err(problems.join(", ")),
+            }
+        };
+        let mut open = open().map_err(|e: String| {
+            let why = crate::redact::single_line(&e, 200);
+            anyhow::anyhow!("cannot check build documents: {why}")
+        })?;
+        let errors = open.check(BUILD_CONTRACT, record);
+        *contracts = Some(open);
+        Ok(errors)
     }
     /// Another unit wrote this document. Nothing in it selects, names or
-    /// judges a run until the whole of it fits the builder's contract.
+    /// judges a run until the whole of it fits the builder's contract. The
+    /// answer is what is wrong with it. An error is as in `build_errors`.
+    pub fn judge_build(&self, name: &str, record: &Value) -> Result<Option<String>> {
+        let errors = self.build_errors(record)?;
+        if !errors.is_empty() {
+            let why = crate::redact::single_line(&errors.join(", "), 200);
+            return Ok(Some(format!("invalid build document: {why}")));
+        }
+        let named = || {
+            let id = field(record, "id")?;
+            check_build_id(id)?;
+            ensure!(
+                name.strip_prefix(BUILDS) == Some(id),
+                "build document names another build"
+            );
+            Ok(())
+        };
+        Ok(named().err().map(|e| e.to_string()))
+    }
     pub fn check_build(&self, name: &str, record: &Value) -> Result<()> {
-        let errors = self.build_reader(|reader| reader.check(BUILD_CONTRACT, record))?;
-        ensure!(
-            errors.is_empty(),
-            "invalid build document: {}",
-            crate::redact::single_line(&errors.join(", "), 200)
-        );
-        let id = field(record, "id")?;
-        check_build_id(id)?;
-        ensure!(
-            name.strip_prefix(BUILDS) == Some(id),
-            "build document names another build"
-        );
-        Ok(())
+        match self.judge_build(name, record)? {
+            None => Ok(()),
+            Some(why) => bail!(why),
+        }
     }
     /// A build's own test recipe alone, without the pack around it.
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
@@ -512,7 +574,15 @@ impl Lane {
         Ok(())
     }
 
-    pub fn remove(&self, t: &Value, ids: &[String], legacy: &[String]) -> Result<()> {
+    /// Remove the output of the runs `ids` of a task. Its directory goes whole,
+    /// but for the output of the runs `keep`, which are for no task.
+    pub fn remove(
+        &self,
+        t: &Value,
+        ids: &[String],
+        legacy: &[String],
+        keep: &[String],
+    ) -> Result<()> {
         // Derive deletion targets from the task and the run records,
         // never the index. Both layouts can predate index publication.
         for id in ids.iter().chain(legacy) {
@@ -521,7 +591,21 @@ impl Lane {
         if !legacy.is_empty() {
             self.remove_legacy(t, legacy)?;
         }
-        cleanup::task(&self.task_root(t)?)?;
+        let root = self.task_root(t)?;
+        let mut kept = false;
+        if !keep.is_empty() && root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                if keep.iter().any(|id| entry.file_name() == id.as_str()) {
+                    kept = true;
+                } else {
+                    cleanup::task(&entry.path())?;
+                }
+            }
+        }
+        if !kept {
+            cleanup::task(&root)?;
+        }
         let index = self.cfg.root.join("index");
         if !index.try_exists()? {
             return Ok(());
@@ -556,7 +640,7 @@ impl Lane {
         );
         let root = dir.join("work");
         let mut inputs = BTreeMap::new();
-        fetch(h, &b, &root, &mut inputs, cancel, self.artifact_wait()).await?;
+        fetch(h, &b, &root, &mut inputs, cancel, self).await?;
         let pack = root.join("artifacts/pack");
         let mut env = vec![
             ("HGL_AI_BUILD_ID".into(), field(r, "build")?.to_owned()),
@@ -570,15 +654,7 @@ impl Lane {
             );
             let under = pack.join("under-test");
             fs::create_dir(&under)?;
-            fetch(
-                h,
-                &source,
-                &under,
-                &mut inputs,
-                cancel,
-                self.artifact_wait(),
-            )
-            .await?;
+            fetch(h, &source, &under, &mut inputs, cancel, self).await?;
             env.push((
                 "HGL_AI_UNDER_TEST".into(),
                 under.join("artifacts").display().to_string(),
@@ -761,7 +837,7 @@ fn task_cleanup_is_scoped_even_with_a_missing_or_misdirected_index() {
     fs::write(index.join(&ids[1]), serde_json::to_vec(&other).unwrap()).unwrap();
     let task = task(&first).unwrap();
     for _ in 0..2 {
-        lane.remove(&task, &ids, &[]).unwrap();
+        lane.remove(&task, &ids, &[], &[]).unwrap();
         assert!(!dir.exists() && !second.exists());
         assert!(other.exists());
         assert!(index.join(other.file_name().unwrap()).is_file());
