@@ -179,7 +179,10 @@ impl Remote {
                 let log = fs::read_to_string(self.root.join("step.log"));
                 panic!("no command started: {line} {log:?}");
             };
+            // If `then` fails, the work must still end: the scope waits for it.
+            let end = EndOnPanic(nonce);
             then(nonce, pid);
+            drop(end);
             (nonce.into(), work.join().unwrap())
         })
     }
@@ -238,6 +241,17 @@ impl Remote {
     }
     fn freed(&self) -> bool {
         self.root.join("freed").exists()
+    }
+}
+
+/// Ends the command of this nonce if the test fails meanwhile.
+struct EndOnPanic<'a>(&'a str);
+
+impl Drop for EndOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            hgl_ai_builder::container::kill_carriers(self.0);
+        }
     }
 }
 
@@ -591,6 +605,19 @@ fn a_command_that_does_not_start_fails_its_test() {
     Remote::new().during(|| "refused", |_, _| {});
 }
 
+#[test]
+#[should_panic(expected = "a failed check")]
+fn a_failed_check_ends_the_command_that_its_test_waits_for() {
+    let remote = Remote::new();
+    let live = || {
+        let mut live = Command::new("/bin/sh");
+        live.args(["-c", &remote.blocked()]);
+        live.env("HGL_AI_RECORD", "e123456789abcdef0123456789abcdef");
+        live.status()
+    };
+    let _ = remote.during(live, |_, _| panic!("a failed check"));
+}
+
 /// hgl-ai#3015: the first start ran on a clock that was two hours fast.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_after_the_clock_went_back_takes_the_remote_over() {
@@ -639,13 +666,11 @@ fn a_start_drains_a_record_that_is_empty_or_cut_off() {
     };
     let ssh = remote.unowned();
     ssh.set_owner(2, 1).unwrap();
-    let mut found = None;
-    let (nonce, ended) = remote.during(live, |_, _| {
-        found = Some(ssh.take_over(&Cancel::default()));
+    let (_, ended) = remote.during(live, |nonce, _| {
+        assert_eq!(nonce, cut);
+        let found = ssh.take_over(&Cancel::default()).unwrap();
+        assert_eq!((found.records, found.killed), (2, 1));
     });
-    assert_eq!(nonce, cut);
-    let found = found.unwrap().unwrap();
-    assert_eq!((found.records, found.killed), (2, 1));
     use std::os::unix::process::ExitStatusExt as _;
     assert_eq!(ended.signal(), Some(libc::SIGKILL));
     assert!(!dir.exists());
