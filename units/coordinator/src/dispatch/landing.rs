@@ -6,6 +6,7 @@ use super::routing::published;
 use super::*;
 use crate::{
     Candidate,
+    again::Later,
     lander::{Answer as Said, Review, What},
     proof::Checked,
     refusal::{Refusal, Refusals},
@@ -71,6 +72,27 @@ enum Standing {
     Dropped,
     Landed(u64),
     Closed(u64),
+}
+
+/// What came of a change's land ask.
+pub(super) enum Asked {
+    /// Nothing more is due here.
+    Settled,
+    /// What the lander said can change the route: it refused the request
+    /// itself, or a status that it gave earlier now counts.
+    Changed,
+    /// The ask waits for the lander, and is due again then.
+    Later(Later),
+}
+
+impl Asked {
+    fn told(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Settled
+        }
+    }
 }
 
 impl Land {
@@ -536,9 +558,9 @@ impl Dispatch {
         })
     }
 
-    /// Take the change's one ask as far as the lander's record allows. True
-    /// if what the lander said here can change the route: it refused the
-    /// request itself, or a status it gave earlier now counts.
+    /// Take the change's one ask as far as the lander's record allows. A
+    /// lander that does not answer is no error: the step stays at `Asking`,
+    /// and every other task goes on (#3407).
     pub(super) async fn land(
         &self,
         hub: &dyn Hub,
@@ -546,7 +568,7 @@ impl Dispatch {
         mut rev: Revision,
         trigger: u64,
         ask: &Ask<'_>,
-    ) -> Result<bool> {
+    ) -> Result<Asked> {
         let (task, c) = (j.row.task.clone(), ask.change);
         let now = j.row.review.visit().context("missing visit")?;
         // The lander's record comes before our memory of what we asked.
@@ -583,7 +605,7 @@ impl Dispatch {
             land.state = Standing::Dropped;
             put(hub, j, &land, rev).await?;
             self.show_drop(hub, &j.row).await?;
-            return Ok(false);
+            return Ok(Asked::Settled);
         }
         // Save what the queue shows with the step, before anything is sent.
         // A drop can empty the queue before a replay reads it again.
@@ -597,7 +619,7 @@ impl Dispatch {
         // Our own entry cannot be meant to follow a drop. Say so at once.
         let changed = met.is_some_and(|new| new || (!drops.is_empty() && land.listed_ours()));
         if !land.open() {
-            return Ok(changed || fresh);
+            return Ok(Asked::told(changed || fresh));
         }
         if published(hub, &land.decision(&task), None).await?.is_none() {
             // An unpublished step can stand under the new rules.
@@ -609,24 +631,29 @@ impl Dispatch {
             hub.publish(land.decision(&task)).await?;
         }
         if !matches!(land.state, Standing::Asking) {
-            return Ok(changed);
+            return Ok(Asked::told(changed));
         }
-        // The refusal that ended the last ask took it out of the queue.
-        ensure!(
-            entry.is_none(),
-            "waiting for the ended land ask to leave the lander's queue"
-        );
         let tuning = self.tuning.get();
+        let clock = hub.clock();
+        let again = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
+        // The refusal that ended the last ask has yet to take it out of the
+        // queue.
+        if entry.is_some() {
+            return Ok(Asked::Later(Later::Record(again())));
+        }
+        if let Some(at) = crate::again::quiet(hub).await? {
+            return Ok(Asked::Later(Later::Held(at)));
+        }
         let wait = std::time::Duration::from_secs(tuning.land_ask_seconds as u64);
         unchanged(hub, ask.rules, rev).await?;
-        let (clock, sent) = (hub.clock(), hub.clock().now());
+        let sent = clock.now();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(land.ask(&task), sent + ASK_LASTS) => answer?,
-            () = clock.until(sent + wait) => bail!("land ask unanswered"),
+            answer = hub.request(land.ask(&task), sent + ASK_LASTS) => Some(answer?),
+            () = clock.until(sent + wait) => None,
         };
-        let Answer::Reply(answer) = answer else {
-            bail!("land ask unanswered")
+        let Some(Answer::Reply(answer)) = answer else {
+            return Ok(Asked::Later(Later::Unanswered(again())));
         };
         let (reply_id, reply) = Reply::of(&answer.body).context("invalid lander reply")?;
         ensure!(land.request == reply_id, "land reply id mismatch");
@@ -642,18 +669,16 @@ impl Dispatch {
                     _ => false,
                 };
                 put(hub, j, &land, rev).await?;
-                Ok(changed)
+                Ok(Asked::told(changed))
             }
             // It answers an earlier try. The one just sent can still be taken.
-            State::Refused if late(&reply) => {
-                bail!("an earlier try of the land ask came late: waiting for this one")
-            }
+            State::Refused if late(&reply) => Ok(Asked::Later(Later::Record(again()))),
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
                 let reason = crate::redact::single_line(&reason, tuning.lander_text_bytes);
                 land.denied(ask, trigger, reason);
                 put(hub, j, &land, rev).await?;
-                Ok(true)
+                Ok(Asked::Changed)
             }
         }
     }

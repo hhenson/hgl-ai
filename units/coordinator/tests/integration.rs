@@ -587,36 +587,44 @@ async fn the_built_program_takes_a_task_from_ready_through_a_send_back_to_its_la
     );
 }
 
+/// Two review stages, each with a model of its own.
+fn two_stages(rules: &mut Value) {
+    rules["review"] = example("rules/doc.rules.v2.examples/ok/review-2026-12-19")["review"].clone();
+    rules["models"]["claude-opus-5-5"] = json!({"family":"gpt"});
+    for model in [REVIEWER, FINAL] {
+        rules["models"][model] = json!({"family":"gemini"});
+    }
+    let implement = rules["mix"][0].clone();
+    let offer = |model: &str| json!([{"model":model,"accounts":["codex-b"]}]);
+    rules["mix"] = json!([implement,
+        {"role":"review","class":"complex","models":offer(REVIEWER)},
+        {"role":"review-final","class":"complex","models":offer(FINAL)}]);
+}
+
+impl Played {
+    /// Take the first task through both reviews, which makes its ask due.
+    async fn reviewed(&self, binds: &mut Deliveries) {
+        let author = self.bind(binds).await;
+        self.notes(&author, &["note.assign"]).await;
+        self.offer("gpt", TURN, HEAD, "opened-with-files").await;
+        for model in [REVIEWER, FINAL] {
+            let reviewer = self.bind(binds).await;
+            let request = self.notes(&reviewer, &["note.review"]).await.remove(0);
+            self.review(&request, model, "clean").await;
+        }
+    }
+}
+
 /// Nothing has landed and nothing is queued, so no lander event names `main`
 /// before this ask (#3386).
 #[tokio::test]
 async fn the_built_program_asks_for_the_first_landing_after_both_reviews() {
-    let (live, played, _dir, settings) = rig(|rules| {
-        rules["review"] =
-            example("rules/doc.rules.v2.examples/ok/review-2026-12-19")["review"].clone();
-        rules["models"]["claude-opus-5-5"] = json!({"family":"gpt"});
-        for model in [REVIEWER, FINAL] {
-            rules["models"][model] = json!({"family":"gemini"});
-        }
-        let implement = rules["mix"][0].clone();
-        let offer = |model: &str| json!([{"model":model,"accounts":["codex-b"]}]);
-        rules["mix"] = json!([implement,
-            {"role":"review","class":"complex","models":offer(REVIEWER)},
-            {"role":"review-final","class":"complex","models":offer(FINAL)}]);
-    })
-    .await;
+    let (live, played, _dir, settings) = rig(two_stages).await;
     let mut binds = played.bridge.requests("bridge").await.unwrap();
     let mut asks = played.lander.requests("lander").await.unwrap();
     played.label(FIRST).await;
     let _program = Program::start(&settings);
-    let author = played.bind(&mut binds).await;
-    played.notes(&author, &["note.assign"]).await;
-    played.offer("gpt", TURN, HEAD, "opened-with-files").await;
-    for model in [REVIEWER, FINAL] {
-        let reviewer = played.bind(&mut binds).await;
-        let request = played.notes(&reviewer, &["note.review"]).await.remove(0);
-        played.review(&request, model, "clean").await;
-    }
+    played.reviewed(&mut binds).await;
     let (ask, d) = next(&mut asks).await;
     assert_eq!(ask.env.kind, "req.lander.land");
     assert_eq!(ask.env.about.as_ref().unwrap().head.as_deref(), Some(HEAD));
@@ -625,4 +633,39 @@ async fn the_built_program_asks_for_the_first_landing_after_both_reviews() {
     d.ack().await.unwrap();
     let events = stored(&live, EVENTS).await;
     assert!(events.iter().all(|kind| !kind.starts_with("evt.lander.")));
+}
+
+/// The kit gives no other event while one is stuck, so an ask that has no
+/// answer must not be stuck (#3407).
+#[tokio::test]
+async fn the_built_program_goes_on_while_the_lander_does_not_answer() {
+    let (live, played, _dir, settings) = rig(|rules| {
+        two_stages(rules);
+        rules["tasks_in_hand"] = json!(2);
+    })
+    .await;
+    let tuning = "[coordinator.tuning]\nland_ask_seconds = 1\nland_retry_seconds = 1\n";
+    let text = fs::read_to_string(&settings).unwrap() + tuning;
+    fs::write(&settings, text).unwrap();
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    let mut asks = played.lander.requests("lander").await.unwrap();
+    played.label(FIRST).await;
+    let _program = Program::start(&settings);
+    played.reviewed(&mut binds).await;
+    let (ask, d) = next(&mut asks).await;
+    assert_eq!(ask.env.kind, "req.lander.land");
+    // The ask has no answer, and the second task still gets its worker.
+    played.label(SECOND).await;
+    let second = played.bind(&mut binds).await;
+    assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
+    played.notes(&second, &["note.assign"]).await;
+
+    // No event comes with the answer. The timer finds it.
+    let reply = Reply::done().body(&ask.env.id);
+    played.lander.answer(&ask, reply).await.unwrap();
+    d.ack().await.unwrap();
+    let clock = Arc::new(UtcClock);
+    let hub = live.connect("coordinator", clock).await.unwrap();
+    let mut waits = hub.doc_watch("doc.coordinator.asks").await.unwrap();
+    while waits.next().await.unwrap().unwrap().value["asks"] != json!([]) {}
 }

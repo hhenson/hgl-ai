@@ -1,10 +1,11 @@
 //! One outstanding review, one independent architect request and one
 //! send-back per PR.
 //! Commit each intent under the pool revision before any external write.
-use super::landing::Ask;
+use super::landing::{Ask, Asked};
 use super::*;
 use crate::{
     Bar, Candidate,
+    again::Later,
     proof::Checked,
     redact::single_line,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
@@ -510,6 +511,12 @@ impl Dispatch {
     }
 
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+        let later = Box::pin(self.routed(hub, task, trigger)).await?;
+        crate::again::set(hub, task, trigger, later).await
+    }
+
+    /// Gives when to try the land ask again, if it waits for the lander.
+    async fn routed(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<Option<Later>> {
         let tuning = self.tuning.get();
         let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
@@ -552,7 +559,7 @@ impl Dispatch {
         crate::wake::set(hub, task, wait).await?;
         // A parked row makes no new order until the wake.
         if wait.is_some() || j.row.review.step.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         let rules_doc = hub.doc_get(RULES).await?.context("missing rules")?;
         let rules: Rules = serde_json::from_value(rules_doc.value.clone())?;
@@ -649,7 +656,7 @@ impl Dispatch {
                     j.row.routing.waiting = None;
                     j.row.routing.blocked = None;
                     j.save(hub, Some(rev)).await?;
-                    return Box::pin(self.route(hub, task, trigger)).await;
+                    return Box::pin(self.routed(hub, task, trigger)).await;
                 }
                 sendback =
                     sendback::correct(hub, &j.row, c, &pool, &objections, known, &tuning).await?;
@@ -896,7 +903,7 @@ impl Dispatch {
                     } else if !reviewing && !waits {
                         j.row.routing.unbound = Some(sendback::Unbound::new(&order, &why, &tuning));
                         j.save(hub, Some(rev)).await?;
-                        return Box::pin(self.route(hub, task, trigger)).await;
+                        return Box::pin(self.routed(hub, task, trigger)).await;
                     }
                 }
             }
@@ -904,11 +911,13 @@ impl Dispatch {
         }
         if let Some(ask) = &ask {
             // A request that the lander refuses at once has no later event.
-            if Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
-                return Box::pin(self.route(hub, task, trigger)).await;
-            }
+            return match Box::pin(self.land(hub, &mut j, rev, trigger, ask)).await? {
+                Asked::Changed => Box::pin(self.routed(hub, task, trigger)).await,
+                Asked::Settled => Ok(None),
+                Asked::Later(later) => Ok(Some(later)),
+            };
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn retire(&self, hub: &dyn Hub, j: &mut Journal, order: &Order) -> Result<Evidence> {

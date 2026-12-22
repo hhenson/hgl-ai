@@ -77,6 +77,7 @@ service one level above the test program, never from a build-time path.
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request. The request itself stays good for 14 days |
+| `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -303,6 +304,18 @@ day, so a later try is a new message, and it can meet the kept refusal of an
 earlier try that came late. That refusal does not end the ask: the lander can
 still take the later try, and a second id beside it could undo a drop. Any
 other refusal goes to the controller.
+
+A lander that does not answer holds back only the asks (#3407). The step
+stays at `Asking` and the event is done, so other tasks go on. The next ask
+of any change goes out `land_retry_seconds` later: a lander that is down
+costs one wait for a reply in that time, not one per change.
+`doc.coordinator.asks` lists the changes that wait, each with the time of its
+next try. A watcher publishes a `land-again` decision at that time, which the
+coordinator consumes to route the change again. An event of the lander about
+the ask is taken up when it comes. An ended ask that is still in the lander's
+queue, and the kept refusal of a late try, wait in the same list and hold back
+no other change. The health check `land-asks` warns while a lander does not
+answer, with the time since when and that of the next try.
 
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request in the step's first save, before anything is sent: a drop can

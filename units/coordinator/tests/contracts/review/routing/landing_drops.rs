@@ -295,8 +295,7 @@ async fn a_late_reply_to_an_earlier_try_makes_no_second_ask() {
         // The hub no longer knows the id, and still has the late reply. The
         // retry is a new message that the lander has not seen yet.
         p.clock.advance(chrono::Duration::minutes(23 * 60 + 10));
-        let end = lands().handle(&keeping(&ctx, late), &m).await;
-        assert!(matches!(end, Handled::Stuck(_)), "{end:?}");
+        give(&keeping(&ctx, late), &m).await;
         assert_eq!(asked(&p).len(), 2);
         lander.takes(&p, 1).await;
         assert_eq!(*lander.0.lock().unwrap(), std::slice::from_ref(&first));
