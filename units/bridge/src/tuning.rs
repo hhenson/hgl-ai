@@ -4,6 +4,8 @@
 //! `settings` shows those.
 use super::*;
 
+const BEAT_S: u32 = 30;
+
 /// Whole seconds, or beats of the bridge's 30 s. None may be 0.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -18,6 +20,9 @@ pub struct Tuning {
     /// A late note for a clearing that is not marked yet is looked at again
     /// after this.
     pub late_note_s: u32,
+    /// A control seat's call that the hub did not answer is made again after
+    /// this. At most a beat, for the lease ends two beats after a missed one.
+    pub hub_retry_s: u32,
     /// Each login is read again after this, or sooner where a guard of the
     /// rules takes only younger figures.
     pub usage_every_s: u32,
@@ -37,6 +42,7 @@ impl Default for Tuning {
             debt_retry_s: 3600,
             quiet_beats: 10,
             late_note_s: 30,
+            hub_retry_s: 2,
             usage_every_s: 900,
             usage_min_s: 60,
             usage_limit_s: 300,
@@ -46,12 +52,13 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 8] {
+    fn rows(&self) -> [(&'static str, u32); 9] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
             ("quiet_beats", self.quiet_beats),
             ("late_note_s", self.late_note_s),
+            ("hub_retry_s", self.hub_retry_s),
             ("usage_every_s", self.usage_every_s),
             ("usage_min_s", self.usage_min_s),
             ("usage_limit_s", self.usage_limit_s),
@@ -64,6 +71,9 @@ impl Tuning {
             Some((key, _)) => Err(kit::settings::ConfigError::Invalid(format!(
                 "[bridge.tuning] {key} is 0"
             ))),
+            None if self.hub_retry_s > BEAT_S => Err(kit::settings::ConfigError::Invalid(format!(
+                "[bridge.tuning] hub_retry_s is over {BEAT_S}, the beat"
+            ))),
             None => Ok(self),
         }
     }
@@ -74,6 +84,10 @@ impl Tuning {
 
     pub(super) fn debt_retry(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.debt_retry_s.into())
+    }
+
+    pub(super) fn hub_retry(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.hub_retry_s.into())
     }
 
     pub(super) fn late_note(&self) -> std::time::Duration {
@@ -96,6 +110,10 @@ pub(super) struct Shown(Arc<Mutex<(Tuning, Option<String>)>>);
 impl Shown {
     pub fn set(&self, tuning: Tuning, wrong: Option<String>) {
         *self.0.lock().unwrap() = (tuning, wrong);
+    }
+
+    pub fn tuning(&self) -> Tuning {
+        self.0.lock().unwrap().0
     }
 
     pub fn check(&self) -> kit::Check {
@@ -180,6 +198,8 @@ mod tests {
             "quiet_beats=0",
             "quiet_beats=-1",
             "quiet_beats='x'",
+            "hub_retry_s=0",
+            "hub_retry_s=31",
             "quite_beats=3",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");

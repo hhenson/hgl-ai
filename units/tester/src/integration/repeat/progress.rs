@@ -100,3 +100,35 @@ async fn an_end_still_stops_a_run_whose_progress_is_not_published() {
     assert!(events(&p, "evt.tester.verdict").is_empty());
     server.abort();
 }
+
+#[tokio::test]
+async fn a_step_that_the_trigger_leaves_out_is_no_suite_that_remains() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut request = requests::custom(&p, &built);
+    request["body"]["steps"] = json!(["unit", "night"]);
+    request["body"]["worktree_trigger"] = "full".into();
+    request["body"].as_object_mut().unwrap().remove("times");
+    let reply = ask(&mut p, &mut service, "req.tester.run.v1", &request).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    w.drained().await;
+    let note = &events(&p, "note.test")[0].body;
+    assert_eq!(note["steps"][1]["name"], "night");
+    assert_eq!(note["steps"][1]["status"], "skipped");
+    let left: Vec<_> = events(&p, PROGRESS)
+        .iter()
+        .map(|m| {
+            let fields = m.body["fields"].as_array().unwrap();
+            let left = fields.iter().find(|f| f["name"] == "suites_left").unwrap();
+            left["value"].as_u64().unwrap()
+        })
+        .collect();
+    assert_eq!(left.first(), Some(&1), "{left:?}");
+    assert_eq!(left.last(), Some(&0), "{left:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}

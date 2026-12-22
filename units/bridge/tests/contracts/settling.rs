@@ -4,6 +4,7 @@ use super::*;
 use hgl_ai_kit::hub::{self, NoteInbox, Revision, Revisions, SendReceipt};
 use hgl_ai_kit::{Deliveries, Doc, Hub, HubError, Time};
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 const OTHER: &str = "req-0205-aaaa";
 
@@ -14,6 +15,10 @@ struct Lossy {
     gone: Vec<&'static str>,
     /// The read of a document that fails, after some more of it.
     read: Mutex<Option<(String, usize)>>,
+    /// That read has been made.
+    made: watch::Sender<bool>,
+    /// It fails only while this is true: a test holds it to order the hosts.
+    open: watch::Sender<bool>,
 }
 
 impl Lossy {
@@ -22,6 +27,8 @@ impl Lossy {
             hub: Arc::new(w.h.p.hub.connect(&format!("bridge.{host}"))),
             gone,
             read: Default::default(),
+            made: watch::Sender::new(false),
+            open: watch::Sender::new(true),
         })
     }
     fn lose(&self, name: &str, after: usize) {
@@ -29,6 +36,10 @@ impl Lossy {
     }
     fn lost(&self) -> bool {
         self.read.lock().unwrap().is_none()
+    }
+    /// Once the read to lose is made.
+    async fn made(&self) {
+        self.made.subscribe().wait_for(|made| *made).await.unwrap();
     }
 }
 
@@ -95,6 +106,8 @@ impl Hub for Lossy {
             }
         };
         if fails {
+            self.made.send_replace(true);
+            self.open.subscribe().wait_for(|open| *open).await.unwrap();
             return Err(HubError::Unreachable {
                 url: "memory".into(),
                 reason: format!("a lost read of {name}"),
@@ -410,6 +423,14 @@ async fn displaced_through_each_lost_read(name: &str, runs: bool) {
         assert_eq!(reply["state"], "done", "{reply}");
         writes[1].open();
         w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+        // A lost read sets the seat aside until the next beat, and only this
+        // test steps the clock: a beat before the read retries nothing (#3342).
+        // The old host's command can end, and look, after the other host has
+        // published.
+        tokio::select! {
+            () = hub.made() => {}
+            () = w.acked_by(&place, 2) => {}
+        }
         w.beats(3).await;
         w.acked_by(&place, 2).await;
         running.stop().await.unwrap();
@@ -420,6 +441,66 @@ async fn displaced_through_each_lost_read(name: &str, runs: bool) {
             return;
         }
     }
+}
+
+/// The order that hung (#3342): the other host ends the turn and takes its
+/// copy first, and only then does the old host's look fail. The old host's
+/// next beat looks again, and its copy is acknowledged.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at_a_beat() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
+    let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+    let (second, _theirs) = w.second().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    let place = w.assign("moved").await;
+    w.until(DOC, |d| d["turn"]["prepared"].is_object()).await;
+    hub.open.send_replace(false);
+    hub.lose(DOC, 0);
+    let mut over = there("impl", 2);
+    over["over"] = json!(true);
+    assert_eq!(w.ask(over).await["state"], "done");
+    hub.made().await;
+    w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    w.acked_by(&place, 1).await;
+    hub.open.send_replace(true);
+    w.beats(1).await;
+    w.acked_by(&place, 2).await;
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+/// A hub fault after a chore is that seat's alone. The loop of them all goes
+/// on, and the chore comes again after a beat (#3342). Here the cleared
+/// topic's removal from its seat's list fails.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_fault_after_a_chore_leaves_the_loop_running_and_is_made_good_at_a_beat() {
+    let mut w = W::new().await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[desk-demo#12]","result_ok":true}}));
+    let running = w.start().await;
+    let place = w.h.send_task("open").await;
+    w.h.ack(&place).await;
+    w.h.p.hub.cut(SEAT, 0);
+    let note = Draft::new("note.landed", json!({"text":"Landed"}))
+        .id("landed")
+        .about(demo());
+    let coordinator = w.h.p.connect("coordinator");
+    let landed = coordinator.send_note("desk", note).await.unwrap().place;
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    // Answered by a loop that still runs, after it took the chore's end.
+    w.bind("review", 1).await;
+    assert_eq!(w.h.record().await["topics"].as_array().unwrap().len(), 1);
+    w.beats(1).await;
+    w.until(SEAT, |d| d["topics"] == json!([])).await;
+    w.h.ack(&landed).await;
+    running.stop().await.unwrap();
+    w.check();
 }
 
 /// A debt paid and not yet stated so keeps the tree: another worker starts

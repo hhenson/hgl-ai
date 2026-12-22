@@ -52,7 +52,7 @@ use crate::hub::cred::Credential;
 use crate::hub::{
     Acker, Answer, Deliveries, Delivery, Doc, DocWrite, Draft, EVENTS, EventStep, HOST_PREFIX, Hub,
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
-    Seat, SendReceipt, StreamState, binding, check_durable, check_event_filters,
+    Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
     check_inbox_filters, check_kv_key, check_message_stream, check_name, event_step, first_after,
     gap_before, is_host, is_sender, is_token, reply_kind, stream_and_subject, unit_of,
 };
@@ -493,6 +493,7 @@ impl NatsHub {
             config,
             consumer,
             last: None,
+            watched: None,
         })
     }
 
@@ -783,6 +784,35 @@ struct Reader {
     /// The stream sequence of the last message given, after which an ephemeral reader
     /// made again starts.
     last: Option<u64>,
+    /// Of a watch: the document, and when its bucket was made. In another one, `last` is
+    /// the place of nothing that it has read.
+    watched: Option<(String, time::OffsetDateTime)>,
+}
+
+impl Reader {
+    /// The bucket of a watch is still the one that it began in. Asked after a consumer is
+    /// made, it holds of that consumer too: a creation time never comes back.
+    async fn check_bucket(&self) -> Result<()> {
+        let Some((name, made)) = &self.watched else {
+            return Ok(());
+        };
+        let info = self.conn.stream_info(&self.stream).await?;
+        if goes_on(*made, self.last, info.created, info.state.last_sequence) {
+            return Ok(());
+        }
+        Err(bucket_made_again(name))
+    }
+}
+
+/// A stream made at `created` and now at `end` is the one made at `made` that has given
+/// `last`. One put back from an older copy keeps its time and ends before it.
+fn goes_on(
+    made: time::OffsetDateTime,
+    last: Option<u64>,
+    created: time::OffsetDateTime,
+    end: u64,
+) -> bool {
+    created == made && last.is_none_or(|last| last <= end)
 }
 
 #[async_trait]
@@ -822,7 +852,7 @@ impl Pull for Reader {
             config.deliver_policy = DeliverPolicy::ByStartSequence { start_sequence };
         }
         self.consumer = self.conn.open(&self.stream, config).await?;
-        Ok(())
+        self.check_bucket().await
     }
 
     fn connected(&self) -> bool {
@@ -1583,25 +1613,25 @@ impl Hub for NatsHub {
         let bucket = bucket(unit);
         // From a sequence, not the last revision: a reader made again before its first pull
         // starts where this one did, so no revision written meanwhile is passed over.
-        let store = self.store(&bucket).await?;
-        let current = store.entry(key).await;
+        // The bucket is asked first, and not its kept handle, which says what it was once.
+        let stream = format!("KV_{bucket}");
+        let info = self.conn.stream_info(&stream).await?;
+        let current = self.store(&bucket).await?.entry(key).await;
         let current = current.map_err(|e| self.conn.failed(&format!("reading {name}"), e))?;
         let start_sequence = match current {
             Some(e) if e.operation == kv::Operation::Put => e.revision,
             Some(e) => e.revision + 1,
-            None => {
-                let status = store.status().await;
-                let status =
-                    status.map_err(|e| self.conn.failed(&format!("reading {bucket}"), e))?;
-                status.info.state.last_sequence + 1
-            }
+            None => info.state.last_sequence + 1,
         };
         let config = pull::Config {
             deliver_policy: DeliverPolicy::ByStartSequence { start_sequence },
             filter_subject: format!("$KV.{bucket}.{key}"),
             ..Default::default()
         };
-        let reader = self.reader(&format!("KV_{bucket}"), config).await?;
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((name.to_owned(), info.created));
+        reader.last = Some(start_sequence - 1);
+        reader.check_bucket().await?;
         let name = name.to_owned();
         Ok(pulled(reader)
             // doc_delete publishes PURGE. Keep skipping raw DEL and server
@@ -1768,6 +1798,21 @@ mod tests {
         let after = stream.consumer_info(&name).await.unwrap();
         assert_eq!(after.config.filter_subjects, other);
         assert_eq!(after.config.max_ack_pending, 1);
+    }
+
+    #[test]
+    fn a_reader_goes_on_only_in_the_stream_it_began_in() {
+        let made = time::OffsetDateTime::UNIX_EPOCH;
+        let later = made + Duration::from_nanos(1);
+        for (last, created, end, on) in [
+            (None, made, 0, true),
+            (Some(20), made, 20, true),
+            (Some(20), made, 19, false),
+            (Some(20), later, 30, false),
+            (None, later, 0, false),
+        ] {
+            assert_eq!(goes_on(made, last, created, end), on, "{last:?} {end}");
+        }
     }
 
     fn refusal(code: u64) -> ConsumerError {

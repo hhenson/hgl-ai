@@ -115,8 +115,9 @@ names the seat program of a runtime where it is not `seat-<runtime>`.
 of that program.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
-`late_note_s` (30), `usage_every_s` (900), `usage_min_s` (60),
-`usage_limit_s` (300) and `usage_age_s` (3600). The file is read again at each beat of 30 s, so a change
+`late_note_s` (30), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`usage_min_s` (60), `usage_limit_s` (300) and `usage_age_s` (3600). The file is
+read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
@@ -130,6 +131,22 @@ Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
 id limit.
+
+## A hub that goes away
+
+`outage.rs`: a call that the hub does not answer for a control seat is made
+again every `hub_retry_s`, up to the lease deadline, 90 s after the last beat
+that refreshed the seats. The step waits as a whole, so a finished turn, a
+delivery and an admission are kept. A write whose answer was lost counts as
+done where the document has its value. A lost lease still ends the loop at
+once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
+fails alone and is tried again as before.
+
+When the seat loop ends, for whatever reason, the service ends in its error,
+so `Bridge::start(..).await?.join().await?` returns it. `Bridge::serve`, and so
+the program, ends at once in that error, for its manager to start it again: exit
+10 where the hub was away for longer than the lease. An outage
+while the bridge still starts ends it in the same way.
 
 ## Workers and topics
 
@@ -170,6 +187,8 @@ read, and every write is guarded by its revision.
   document and session. The topic follows the seat's row at its next note.
   An end-wait for it goes to the host that serves its desk, whatever host the
   topic's binding still names. It asks for runs of its own task only.
+  Its sign-off is of its own task and is stamped as the control seat's, which
+  the sign-off names as its reviewer (#3383).
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it

@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "ov2-01JFKC00000000000000000023",
+    "kind": "req.lander.override",
+    "v": 2,
+    "time": "20261218T163356Z",
+    "sender": "operator",
+    "until": "20261218T163456Z",
+    "reply": "_INBOX.demo.2"
+  },
+  "body": {
+    "way": "drop",
+    "item": {
+      "repo": "demo",
+      "pr": 12,
+      "head": "96f595fd1ab5d1bbab7a0b8d0dd8c4d9a3b5e2f0",
+      "at": 7
+    },
+    "reason": "the ask is for a head that is gone"
+  }
+}

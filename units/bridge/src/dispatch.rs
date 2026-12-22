@@ -8,6 +8,7 @@ impl Bridge {
     // Recover after startup or a claim that never opened a live seat.
     // Never open a consumer for these retired seats.
     pub(super) async fn recover_retired(&mut self) -> Result<()> {
+        let bus = self.bus.waiting();
         for key in std::mem::take(&mut self.state.retiring_docs) {
             let name = &key[CONTROL.len()..];
             if self.seats.contains_key(name) {
@@ -18,14 +19,14 @@ impl Bridge {
                 self.state.retiring_docs.push(key);
                 continue;
             }
-            let Some(old) = self.bus.hub.doc_get(&key).await? else {
+            let Some(old) = bus.hub.doc_get(&key).await? else {
                 continue;
             };
             let pending = old.value["events"]
                 .as_array()
                 .is_some_and(|events| !events.is_empty());
             let journal = if pending {
-                recovery::read(&self.bus, &key).await?
+                recovery::read(&bus, &key).await?
             } else {
                 recovery::Journal::default()
             };
@@ -51,7 +52,7 @@ impl Bridge {
                 self.state.retiring_docs.push(key);
                 continue;
             };
-            let prepared = match completion::prepare(&self.bus, &old.value).await {
+            let prepared = match completion::prepare(&bus, &old.value).await {
                 Ok(plan) => plan,
                 Err(error) => {
                     tracing::warn!("retirement of {key} still pending: {error}");
@@ -75,7 +76,7 @@ impl Bridge {
                     .any(|end| end["published"] == false)
                 && pending;
             if only_events && !sealed {
-                self.bus.check("doc.bridge.seat.v2", &old.value)?;
+                bus.check("doc.bridge.seat.v2", &old.value)?;
                 doc.value = old.value;
             } else {
                 let next = if sealed {
@@ -83,7 +84,7 @@ impl Bridge {
                 } else {
                     old.value
                 };
-                if !doc.save_if_current(&self.bus, next).await? {
+                if !doc.save_if_current(&bus, next).await? {
                     // A helper may have completed our sealed claim first.
                     // Recheck the seat on the next pass.
                     self.state.retiring_docs.push(key);
@@ -96,9 +97,9 @@ impl Bridge {
                         .data_dir
                         .join("activity")
                         .join(format!("{name}.json")),
-                    self.bus.hub.clock().now(),
+                    bus.hub.clock().now(),
                 );
-                if !completion::recover(&self.bus, &mut doc, None, &mut activity, prepared).await? {
+                if !completion::recover(&bus, &mut doc, None, &mut activity, prepared).await? {
                     self.state.retiring_docs.push(key);
                     continue;
                 }
@@ -114,12 +115,13 @@ impl Bridge {
     // a remote sender. Offer a handoff only when a successor can claim it.
     // A full seat replays without renewing its existing lease.
     pub(super) async fn retire(&mut self, record: Document, lock: FileLock) -> Result<()> {
-        let mut doc = self.bus.record(&record).await?;
+        let bus = self.bus.waiting();
+        let mut doc = bus.record(&record).await?;
         let events = events::pending(&doc.value)?;
         if events.is_empty() {
             // An in-flight write may still commit after the retirement
             // read. Recheck ownership on the next beat if it won the CAS.
-            if !doc.release(&self.bus).await? {
+            if !doc.release(&bus).await? {
                 self.state.retiring_docs.push(doc.name.clone());
             }
             return Ok(());
@@ -137,13 +139,13 @@ impl Bridge {
             // longest hub host (32 ASCII bytes) and any resulting revision.
             next["serving"] = json!("a".repeat(32));
             if recovery::seat_write_fits(&next, Revision(u64::MAX))? {
-                if let Err(error) = recovery::retire(&self.bus, &doc).await {
+                if let Err(error) = recovery::retire(&bus, &doc).await {
                     tracing::warn!("retirement of {} still pending: {error}", doc.name);
                     self.state.retiring_docs.push(doc.name.clone());
                     return Ok(());
                 }
                 next.as_object_mut().unwrap().remove("serving");
-                if !doc.save_if_current(&self.bus, next).await? {
+                if !doc.save_if_current(&bus, next).await? {
                     self.state.retiring_docs.push(doc.name.clone());
                     return Ok(());
                 }
@@ -155,7 +157,7 @@ impl Bridge {
             .context("missing seat")?
             .to_owned();
         drop(doc);
-        let bus = self.bus.clone();
+        let bus = bus.direct();
         self.state.retirements.spawn(async move {
             let _lock = lock;
             let result = async {
@@ -781,7 +783,7 @@ impl SeatRt {
         let (decision, rx) = mpsc::channel(4);
         let warning = Arc::new(Mutex::new(None));
         let relay = crate::note_send::Handler::new(
-            bus.clone(),
+            bus.direct(),
             self.cfg.clone(),
             self.doc.clone(),
             (job.id.clone(), job.id.clone()),
@@ -860,6 +862,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let mut cfg = SeatConfig {
             name: "desk".into(),

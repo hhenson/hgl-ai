@@ -14,7 +14,7 @@ pub mod slots;
 pub mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::testing::player::Contracts;
-use hgl_ai_kit::{Answer, Draft, Hub, Message, Reply, Revision, clock::utc_stamp};
+use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::utc_stamp};
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
@@ -59,13 +59,37 @@ async fn put(h: &dyn Hub, key: &str, value: Value, revision: Revision) -> Result
     })
 }
 
+fn conflict(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(HubError::Conflict { .. }))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("no answer from {0}")]
+struct NoAnswer(String);
+
+/// The answer is final for its request ID: the hub keeps it for a day, also
+/// where the cause has passed. Only a new ID asks again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0} refused: {1}")]
+struct Refusal(String, String);
+
+/// A read or a call that failed and can work the next time. It says nothing
+/// about what was asked, so it is no refusal.
+fn passing(e: &anyhow::Error) -> bool {
+    e.chain().any(|e| {
+        e.is::<std::io::Error>()
+            || e.is::<NoAnswer>()
+            || matches!(e.downcast_ref(), Some(HubError::Unreachable { .. }))
+    })
+}
+
 async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
     let Answer::Reply(msg) = h
         .request(draft, h.clock().now() + chrono::Duration::seconds(30))
         .await?
     else {
-        bail!("no answer from {kind}")
+        return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
     Ok(reply)
@@ -74,17 +98,15 @@ async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
 async fn ask(h: &dyn Hub, draft: Draft) -> Result<Value> {
     let kind = draft.kind.clone();
     let reply = request_reply(h, draft).await?;
-    ensure!(
-        reply.state != hgl_ai_kit::State::Refused,
-        "{kind} refused: {}",
-        reply.reason.as_deref().unwrap_or("no reason")
-    );
+    if reply.state == hgl_ai_kit::State::Refused {
+        let why = reply.reason.unwrap_or_else(|| "no reason".into());
+        return Err(Refusal(kind, why).into());
+    }
     let value = reply.value.unwrap_or_default();
-    if kind == "req.rules.set" {
-        ensure!(
-            value.get("stale").is_none() && value["state"] != "stale" && value["status"] != "stale",
-            "rules revision changed"
-        );
+    if kind == "req.rules.set"
+        && (value.get("stale").is_some() || value["state"] == "stale" || value["status"] == "stale")
+    {
+        return Err(Refusal(kind, "rules revision changed".into()).into());
     }
     Ok(value)
 }
@@ -147,6 +169,9 @@ pub struct Host {
     // As the agent read them. The set has those of the service.
     #[serde(default)]
     pub limits: limits::InForce,
+    /// Hold to how often rules refused to clear it.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub refused_clears: Map<u64, u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -167,9 +192,16 @@ pub struct Record {
     #[serde(default)]
     pub failed_builds: Set<String>,
     pub completed: Option<String>,
+    /// The completed order, where it ended before the install and nothing
+    /// refused it: a restart or a failed read. It can be given again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted: Option<String>,
     #[serde(default)]
     pub switch_seq: u64,
     pub rollback: Option<Value>,
+    /// How often rules refused the pin of the roll-back that is pending.
+    #[serde(default, skip_serializing_if = "proof::is_zero")]
+    pub refused_pins: u32,
 }
 impl std::ops::Deref for Record {
     type Target = DeployRecord;

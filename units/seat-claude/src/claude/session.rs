@@ -108,6 +108,12 @@ pub fn write_tag(dir: &Path, tag: &Tag) -> std::io::Result<()> {
     std::fs::rename(tmp, dir.join(TAG))
 }
 
+/// The binding's current session, where `session` is its name or id. It comes before the
+/// forgotten list: a new session has the name of the one forgotten before it (#3020).
+fn current(dir: &Path, session: &str) -> Option<Tag> {
+    read_tag(dir).filter(|t| t.name == session || t.id == session)
+}
+
 /// Whether `session` (a name or an id) was forgotten under this binding.
 pub fn forgotten(login: &Path, b: &Binding, session: &str) -> bool {
     std::fs::read_to_string(forgotten_mark(login, b)).is_ok_and(|t| t.lines().any(|l| l == session))
@@ -146,13 +152,11 @@ pub fn resume(
     resume: &str,
     cwd: &Path,
 ) -> Result<String, Refusal> {
-    if forgotten(login, b, resume) {
+    let tag = current(dir, resume);
+    if tag.is_none() && forgotten(login, b, resume) {
         return Err(Refusal::new("forgotten", "the session was forgotten"));
     }
-    let id = match read_tag(dir) {
-        Some(tag) if tag.name == resume => tag.id,
-        _ => resume.to_string(),
-    };
+    let id = tag.map_or_else(|| resume.to_string(), |t| t.id);
     if !id_ok(&id) {
         return Err(Refusal::new("no-session", "not a session's name or id"));
     }
@@ -179,14 +183,15 @@ pub struct Exported {
 /// Write the binding's session `session` (its name or id) to `out`, in the CLI's own
 /// form: its session file. Nothing of the session changes.
 pub fn export(login: &Path, b: &Binding, session: &str, out: &Path) -> Result<Exported, Refusal> {
-    if forgotten(login, b, session) {
-        return Err(Refusal::new("forgotten", "the session was forgotten"));
-    }
     let dir = binding_dir(login, b);
     let none = || Refusal::new("no-session", "no such session in this binding");
-    let tag = read_tag(&dir)
-        .filter(|t| t.name == session || t.id == session)
-        .ok_or_else(none)?;
+    let tag = current(&dir, session).ok_or_else(|| {
+        if forgotten(login, b, session) {
+            Refusal::new("forgotten", "the session was forgotten")
+        } else {
+            none()
+        }
+    })?;
     let file = find(&dir, &tag.id).ok_or_else(none)?;
     let bytes = read_bounded(&file).map_err(|e| Refusal::io("reading the session", e))?;
     let mut f =

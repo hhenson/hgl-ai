@@ -1,0 +1,23 @@
+{
+  "repo": "demo",
+  "issue": 12,
+  "last": {
+    "seq": 116210,
+    "kind": "escalate",
+    "sender": "coordinator",
+    "recipient": "controller",
+    "at": "20261219T113001Z"
+  },
+  "slot": {
+    "seq": 88010
+  },
+  "waits": {
+    "on": "controller",
+    "detail": "no route for stage review",
+    "since": "20261219T113000Z"
+  },
+  "folded": {
+    "place": 120803,
+    "id": "evt-0412-7c1e"
+  }
+}

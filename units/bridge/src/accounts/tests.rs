@@ -67,6 +67,7 @@ impl T {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let (asks, asked) = mpsc::unbounded_channel();
         Self {

@@ -411,6 +411,7 @@ mod tests {
             publications: Default::default(),
             bound: Default::default(),
             senders: Default::default(),
+            link: None,
         };
         let seat = json!({"kind":"worker","role":role,"repo":"demo","issue":12});
         let mut binding = json!({"number":1,"host":PLAYED_HOST});

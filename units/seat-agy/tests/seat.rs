@@ -1140,8 +1140,28 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
         h.run("agy-a", 1, NEON, None, "prompt").result()["ended"]["kind"],
         "cannot-start"
     );
+    assert_eq!(usage().result()["code"], "not-signed-in");
     h.set_program(&h.root.join("missing"));
     assert_eq!(usage().result()["code"], "not-installed");
+}
+
+/// #3031: a good login is not signed out because the models could not be read, and
+/// the turn may be tried again.
+#[test]
+fn a_failed_models_check_is_not_a_signed_out_login() {
+    let h = Host::new();
+    h.signed_in("agy-a");
+    fs::write(h.root.join("offline"), "").unwrap();
+    let usage = h.call(&["usage", "--account=agy-a", "--json"], b"");
+    assert_eq!(usage.code, 1, "{}", usage.stdout);
+    assert_eq!(usage.result(), &json!({"error": "agy models check failed"}));
+    let run = h.run("agy-a", 1, NEON, None, "prompt");
+    assert_eq!(
+        run.result()["ended"],
+        json!({"kind": "spawn-failed", "why": "agy models check failed"})
+    );
+    fs::remove_file(h.root.join("offline")).unwrap();
+    assert_eq!(h.run("agy-a", 1, NEON, None, "prompt").code, 0);
 }
 
 #[test]

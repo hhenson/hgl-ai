@@ -61,7 +61,7 @@ impl Parser {
         let quiet = matches!(
             str_at(&v, "type"),
             Some("system" | "rate_limit_event" | "result")
-        );
+        ) || refusal_text(&v);
         self.p.activity |= !quiet;
         self.claude(&v);
     }
@@ -100,7 +100,17 @@ impl Parser {
                 let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 self.p.result_ok = Some(!is_error);
                 if is_error {
+                    // A turn that failed part way has no `result`: `errors` says why.
+                    let errors: Vec<&str> = v["errors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|e| !e.trim().is_empty())
+                        .collect();
+                    let errors = errors.join("; ");
                     let msg = str_at(v, "result")
+                        .or(Some(errors.as_str()).filter(|e| !e.is_empty()))
                         .or(str_at(v, "subtype"))
                         .unwrap_or("error result");
                     self.error(msg);
@@ -140,12 +150,22 @@ impl Parser {
             if self.p.quota || self.p.rate_limit {
                 self.p.resets = self.resets_hint;
             }
-            // Added (cmd.seat.run.v1 `refused`): an error result that is neither a spent
-            // allowance nor a passing cause, from a CLI that exited by itself.
-            self.p.refused = self.p.result_ok == Some(false) && !self.p.quota && !self.p.network;
+            // Added (cmd.seat.run.v1 `refused`): an error result before work began that is
+            // neither a spent allowance nor a passing cause. A turn that failed after
+            // some work is not a vendor refusal (#3020).
+            self.p.refused = !self.p.activity
+                && self.p.result_ok == Some(false)
+                && !self.p.quota
+                && !self.p.network;
         }
         self.p
     }
+}
+
+/// The CLI's own message in the model's place, which gives a vendor's refusal before the
+/// error result (2.1.354). It is the refusal protocol, not work.
+fn refusal_text(v: &Value) -> bool {
+    str_at(v, "type") == Some("assistant") && v["message"]["model"] == "<synthetic>"
 }
 
 #[cfg(test)]
@@ -218,8 +238,26 @@ mod tests {
         );
         assert!(!p.quota, "{p:?}");
         assert!(p.error.is_some());
-        // Added: an error result that is not a spent allowance is a refusal.
-        assert!(p.refused, "{p:?}");
+        // Added: a turn that failed after some work is not a refusal.
+        assert!(p.activity && !p.refused, "{p:?}");
+    }
+
+    /// #3020: the CLI's shapes of a refusal and of a failure part way through.
+    #[test]
+    fn only_an_error_before_any_work_is_a_refusal() {
+        let said = |model: &str| {
+            format!(r#"{{"type":"assistant","message":{{"model":"{model}","content":[]}}}}"#)
+        };
+        let refusal = r#"{"type":"result","is_error":true,"result":"API Error: 400 refused"}"#;
+        let p = parse(&format!("{}\n{refusal}", said("<synthetic>")), false, "");
+        assert!(p.refused && !p.activity, "{p:?}");
+        let failed = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["ENOSPC: no space left on device","second"]}"#;
+        let p = parse(&format!("{}\n{failed}", said("claude-opus-5-5")), false, "");
+        assert!(!p.refused && p.activity, "{p:?}");
+        assert_eq!(
+            p.error.as_deref(),
+            Some("ENOSPC: no space left on device; second")
+        );
     }
 
     #[test]

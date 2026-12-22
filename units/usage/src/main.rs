@@ -1,5 +1,6 @@
 use anyhow::Result;
 use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
+use hgl_ai_usage::way;
 use std::sync::Arc;
 
 #[derive(serde::Deserialize)]
@@ -19,18 +20,35 @@ impl command::Command for Usage {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
-        let cfg: Settings = settings::load_from(&ctx.host_file()?, "usage")?;
+        let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+        let args = args.strip_prefix(&["usage"]).unwrap_or(&args);
+        // A way out is read whole before the hub is reached, and its list needs no hub.
+        let order = match args {
+            ["override", ..] if ctx.request.is_some() => {
+                return Err(command::Usage("override takes no --request".into()).into());
+            }
+            ["override"] => return Ok(way::list()),
+            ["override", rest @ ..] => Some(way::parse(rest)?),
+            _ => None,
+        };
+        let path = ctx.host_file()?;
+        // The hub takes an override from the operator alone, so it goes with the caller's
+        // own `[hub]`. All else is the unit's, with `[usage.hub]`.
+        let cfg: settings::HubSettings = if order.is_some() {
+            settings::load_from(&path, "hub")?
+        } else {
+            settings::load_from::<Settings>(&path, "usage")?.hub
+        };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
-                let hub = NatsHub::connect(
-                    &cfg.hub.url,
-                    &cfg.hub.credential_path()?,
-                    Arc::new(UtcClock),
-                )
-                .await?;
-                if ctx.args.is_empty() || ctx.args == ["serve"] || ctx.args == ["usage", "serve"] {
+                let hub =
+                    NatsHub::connect(&cfg.url, &cfg.credential_path()?, Arc::new(UtcClock)).await?;
+                if let Some(order) = order {
+                    return order.send(&hub).await;
+                }
+                if args.is_empty() || args == ["serve"] {
                     hgl_ai_usage::start(Arc::new(hub)).await?.join().await?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 }

@@ -1630,13 +1630,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "211357bce665d80d7b0b0fb4560a7f826412990f",
+                "f9e0a70c990d8349a32fb9983ccd935799255640",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "9ca7aee956c5f01b2f82aac419956220b2faf2a6",
+                "430dc5c79c143451b3dd2216fa28a41beb422776",
                 false
             ),
         ]
@@ -1876,7 +1876,7 @@ fn hgl_core_run_output_step_and_selection() {
     );
 }
 
-/// hgl-ai#1771: hgl_std runs `hgl test hgl tests --target hgraph` on Linux with
+/// hgl-ai#1771: hgl_std runs `hgl test --target hgraph` on Linux with
 /// Core's compiler pin and Core's compiler step (so one cached release build
 /// serves both recipes), and takes the SDK and deps from the builder's sdk
 /// table.
@@ -1929,8 +1929,10 @@ fn hgl_std_recipe_shares_core_compiler_and_runs_hgraph_tests() {
 
     let tests = step_of(&std, "tests-cpp");
     let run = tests.run_for(Platform::Linux).unwrap();
+    // hgl-ai#3313: roots given as arguments hide hgl.toml, and with it the
+    // library's native provider.
     assert!(
-        run.contains("\"$hgl\" test hgl tests --target hgraph\n")
+        run.contains("\"$hgl\" test --target hgraph\n")
             && run.contains("sed -n 's/^HGL_HGRAPH_SDK=//p'")
             && run.contains("export HGL_HGRAPH_SDK=\"$sdk\""),
         "{run}"

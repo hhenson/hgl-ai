@@ -857,6 +857,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
             unit: &unit,
             work: &j.work,
             revoked: &|_, _| false,
@@ -926,14 +927,16 @@ impl Lander {
                 State::Open(request) => {
                     let id = request.id.clone().context("missing gate id")?;
                     let build = request.body["id"].as_str().unwrap_or_default();
+                    let past = gate.earlier(platform);
+                    let past = past.map_or(String::new(), |why| format!(" ({why})"));
                     waits.push(match lane.asked.get(&id) {
                         Some((_, Some(why))) => {
                             return Err(plan::unasked(platform, "build", why));
                         }
-                        Some((_, None)) => format!("{platform}: build {build} asked"),
+                        Some((_, None)) => format!("{platform}: build {build} asked{past}"),
                         None => {
                             j.open.push(*request);
-                            format!("{platform}: no build yet")
+                            format!("{platform}: no build yet{past}")
                         }
                     });
                     j.gating = true;
@@ -1018,6 +1021,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
             unit,
             work: &judged.work,
             revoked: &|_, _| false,
@@ -1093,6 +1097,10 @@ impl Lander {
                     UNPROVEN.into()
                 }
             };
+            // What the forge showed for this attempt alone, such as a hold.
+            if let Some(unmet) = e.downcast_ref::<Unmet>().filter(|u| u.is_on(7)) {
+                judged.standing.replace(7, unmet.clone().into());
+            }
             let body = judged.unproven(ask, place, &why)?;
             if lane.told.get(&ask.request) != Some(&body) {
                 self.tell(ask, &body).await?;

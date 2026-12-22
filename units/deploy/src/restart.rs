@@ -129,15 +129,26 @@ pub async fn step(
             continue;
         };
         if action == Restart::Done && ids.contains(&id) {
-            // Every successful clear advances the document revision.
+            // Every successful clear advances the document revision. A
+            // refused one leaves it, so the count makes the next ID.
             let rules = h.doc_get(RULES).await?.context("missing rules")?;
             let body = json!({"key":format!("dispatch_hold.{id}"),"value":null,"by":"deploy","reason":"services up after reboot","if_revision":rules.revision.0});
-            ask(
-                h,
-                Draft::new("req.rules.set", body).id(digest(("clear", id, rules.revision))),
-            )
-            .await?;
+            let refused = host.refused_clears.get(&id).copied();
+            let request = match refused {
+                None => digest(("clear", id, rules.revision)),
+                Some(n) => digest(("clear", id, rules.revision, n)),
+            };
+            match ask(h, Draft::new("req.rules.set", body).id(request)).await {
+                Err(e) if e.is::<Refusal>() => {
+                    tracing::warn!(hold = id, error = %e, "cannot clear the hold");
+                    host.refused_clears
+                        .insert(id, refused.unwrap_or_default() + 1);
+                    continue;
+                }
+                answer => answer?,
+            };
         }
+        host.refused_clears.remove(&id);
         if action == Restart::Refused {
             tracing::warn!(hold = id, "bridge did not stop");
         }

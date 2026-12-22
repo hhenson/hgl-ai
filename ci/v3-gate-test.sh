@@ -23,6 +23,8 @@ STUB
 chmod +x "$work/bin/cargo"
 for tool in nats-server forgejo node npm; do ln -s cargo "$work/bin/$tool"; done
 export PATH="$work/bin:$PATH"
+# Only the attempt cases below are a build.
+unset HGL_AI_BUILD_ID HGL_AI_BUILD_DIR
 cd "$work/repo"
 git init -q
 echo /target/ >.gitignore
@@ -255,6 +257,127 @@ reject 'unsupported envelope reference'
 grep -F 'FAIL units/other: recipe.toml' "$work/out"
 reject 'unsupported envelope reference' --hub
 grep -F 'FAIL units/rules: recipe.toml' "$work/out"
+
+# A second attempt of a build runs only what has not passed, at the same tree and base.
+git restore --source="$good" --staged --worktree .
+echo '# fixture' >>ci/v3-hub-units.txt
+cat >>units/other/recipe.toml <<'TOML'
+[[step]]
+name = "flaky"
+run = 'test -f "$LOG.fixed"'
+TOML
+commit
+mkdir "$work/build"
+attempt() {
+  # A subshell: some shells keep an assignment made on a function call.
+  (HGL_AI_BUILD_ID=$1 HGL_AI_BUILD_DIR="$work/build" HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^)
+  export HGL_AI_BUILD_ID HGL_AI_BUILD_DIR HGL_AI_STRUCTURE_BASE
+  shift
+  "$@")
+}
+one_by_one() { (HGL_AI_V3_AT_ONCE=1 && export HGL_AI_V3_AT_ONCE && gate "$@"); }
+ran() { grep -qx "$1" "$LOG"; }
+skipped() { grep -F "$1: passed in an earlier attempt" "$work/out"; }
+attempt b1 reject 'FAIL units/other: recipe.toml'
+ran first && ran other
+touch "$LOG.fixed"
+attempt b1 gate >"$work/out"
+skipped units/first
+! ran first && ran other
+# The verdict still names every target.
+grep -E '^v3-gate: pass:.* units/first units/other$' "$work/out"
+attempt b1 gate >"$work/out"
+skipped units/other
+test ! -s "$LOG"
+# Another build, an untracked file, a named target and another tree each run it again.
+attempt b2 gate >"$work/out"
+ran first && ran other
+echo stray >stray
+attempt b2 gate >"$work/out"
+ran first && ran other
+rm stray
+attempt b2 gate first >"$work/out"
+ran first
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+attempt b2 gate >"$work/out"
+ran first && ran other
+# No pass is kept of a target that left the checkout changed, or of one that ends after it.
+rm "$LOG.fixed"
+sed 's/^run = .test -f.*/run = "echo stray >stray"/' units/other/recipe.toml >"$work/stray"
+cp "$work/stray" units/other/recipe.toml
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+attempt b3 one_by_one >"$work/out"
+rm units/other/stray
+attempt b3 gate >"$work/out"
+skipped units/first
+ran other
+rm units/other/stray
+
+# Two units run side by side: each waits for the other, so one by one they never end.
+git restore --source="$good" --staged --worktree .
+mkfifo "$work/one" "$work/two"
+export ONE="$work/one" TWO="$work/two"
+meet() {
+  cat >>"units/$1/recipe.toml" <<TOML
+[[step]]
+name = "meet"
+run = '''$2'''
+TOML
+}
+meet first 'echo "threads $RUST_TEST_THREADS"; echo go >"$ONE" && read -r x <"$TWO"'
+meet other 'read -r x <"$ONE" && echo go >"$TWO"; echo "failed late"; exit 1'
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+base=$(git rev-parse HEAD^)
+(HGL_AI_STRUCTURE_BASE=$base HGL_AI_V3_AT_ONCE=2 RUST_TEST_THREADS=5
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE RUST_TEST_THREADS
+reject '  units/other: recipe.toml')
+# Each unit gets half of the test threads. One unit's failure keeps the other's result.
+grep -x 'threads 3' "$work/out"
+grep -x 'v3-gate: units/first: ends' "$work/out"
+if grep -x 'v3-gate: units/other: ends' "$work/out"; then exit 1; fi
+# Each target's output is whole: no line of another one is inside it.
+sed -n '/^v3-gate: units\/other: recipe.toml$/,/^failed late$/p' "$work/out" >"$work/block"
+if grep units/first "$work/block"; then exit 1; fi
+# A bad figure gives the default, and says so.
+git restore --source="$good" "$recipe"
+for bad in 0 x 101 ''; do
+  (HGL_AI_V3_AT_ONCE=$bad && export HGL_AI_V3_AT_ONCE && gate first) >"$work/out"
+  grep -x 'v3-gate: runs 4 at once (HGL_AI_V3_AT_ONCE).*' "$work/out"
+done
+(HGL_AI_V3_TEST_SHARE=no RUST_TEST_THREADS=8 && export HGL_AI_V3_TEST_SHARE RUST_TEST_THREADS &&
+  gate first) >"$work/out"
+grep -F ', each with 4 test threads (HGL_AI_V3_TEST_SHARE=50)' "$work/out"
+# A recipe step sees nothing of the runner's own package.
+cat >"$recipe" <<TOML
+$repo_line
+unit = "first"
+[[step]]
+name = "clean"
+run = "! env | grep -E '^CARGO(_PKG_.*|_MANIFEST_.*)?='"
+TOML
+gate first
+# The release profile is not optimised, unless the setting says so.
+cat >>"$recipe" <<'TOML'
+[[step]]
+name = "profile"
+run = 'echo "opt $CARGO_PROFILE_RELEASE_OPT_LEVEL units ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-own}"'
+TOML
+gate first >"$work/out"
+grep -x 'opt 0 units 256' "$work/out"
+for level in 3 fast; do
+  (HGL_AI_V3_RELEASE_OPT=$level && export HGL_AI_V3_RELEASE_OPT && gate first) >"$work/out"
+  grep -E '^opt|release builds at|not a number' "$work/out" >>"$work/levels"
+done
+diff - "$work/levels" <<'EXPECTED'
+v3-gate: release builds at optimisation level 3 (HGL_AI_V3_RELEASE_OPT)
+opt 3 units own
+v3-gate: HGL_AI_V3_RELEASE_OPT=fast is not a number from 0 to 3: the default, 0, is used
+v3-gate: release builds at optimisation level 0 (HGL_AI_V3_RELEASE_OPT)
+opt 0 units 256
+EXPECTED
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"

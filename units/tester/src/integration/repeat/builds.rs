@@ -279,6 +279,112 @@ async fn a_night_waits_when_a_contract_goes_missing_after_its_first_use() {
     }
 }
 
+/// The saved plan of `tick`, once `ready` holds for it.
+async fn plan(h: &dyn Hub, tick: &Value, ready: impl Fn(&Value) -> bool) -> Value {
+    let name = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
+    let mut writes = h.doc_watch(&name).await.unwrap();
+    loop {
+        let plan = writes.next().await.unwrap().unwrap().value;
+        if ready(&plan) {
+            return plan;
+        }
+    }
+}
+
+/// A recipe that no builder gives yet delays its night and nothing else. The
+/// night keeps its builds, also when the tester stops meanwhile.
+#[tokio::test]
+async fn a_night_that_waits_for_a_recipe_holds_up_no_request_and_keeps_its_builds() {
+    for restart in [false, true] {
+        let e = Examples::new();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // The gate's program waits for a line that never comes.
+        let first = "20261219-101502-3cb902";
+        let check = "artifacts/pack/tests/check";
+        let wait = b"#!/bin/sh\nmkfifo never && read line <never\n".to_vec();
+        let (built, server) = pack(&p).await;
+        let gate = built["body"]["id"].as_str().unwrap();
+        server.abort();
+        let _ = server.await;
+        let files = |own| {
+            let recipe = b"repo='demo'\nunit='builder'\n[[step]]\nname='unit'\nrun='tests/check'\n\
+                [[step]]\nname='night'\non=['nightly']\nrun='tests/check'\n";
+            BTreeMap::from([
+                (RECIPE.to_owned(), recipe.to_vec()),
+                (check.to_owned(), b"#!/bin/sh\ntrue\n".to_vec()),
+                (format!("{gate}:{check}"), own),
+            ])
+        };
+        let server = builder(&p, files(wait.clone())).await;
+        let good = "20261219-110000-abcdef";
+        artifact(&p, &built, good, |_| {}).await;
+        let (mut w, mut service) = start(&p, &e, dir.path()).await;
+        let h = p.connect("tester");
+        let mut starts = h
+            .consume("test", &["evt.tester.progress".into()])
+            .await
+            .unwrap();
+        deliver_build(&mut p, &mut service, &built).await;
+        starts.next().await.unwrap().unwrap().ack().await.unwrap();
+        server.abort();
+        let _ = server.await;
+
+        // From here on the builder takes a request and does not answer it.
+        let mut asked = p.connect("builder").requests("builder").await.unwrap();
+        let tick = tick(&p);
+        deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
+        let open = asked.next().await.unwrap().unwrap();
+        assert_eq!(open.message.as_ref().unwrap().body["id"], good);
+        let mut end = fixture(&p, "override.tester.v2", "end.json");
+        end["body"]["item"]["id"] = first.into();
+        let reply = ask(&mut p, &mut service, "override.tester.v2", &end).await;
+        assert_eq!(reply, Reply::done());
+        assert_eq!(events(&p, "evt.tester.not_run")[0].body["id"], first);
+        let saved = plan(h.as_ref(), &tick, |_| true).await;
+        assert_eq!(saved["state"], "choosing");
+
+        // A newer artifact is not this night's, whoever finishes it.
+        artifact(&p, &built, "20261219-120000-000001", |d| {
+            d["started_at"] = "20261219T120000Z".into();
+        })
+        .await;
+        let server = if restart {
+            service.stop().await.unwrap();
+            w.shutdown().await;
+            assert_eq!(plan(h.as_ref(), &tick, |_| true).await, saved);
+            drop((open, asked));
+            let server = builder(&p, files(wait)).await;
+            (w, service) = start(&p, &e, dir.path()).await;
+            w.finish_discovery().await;
+            server
+        } else {
+            // The first request is lost, and its wait ends.
+            drop((open, asked));
+            let server = builder(&p, files(wait)).await;
+            p.clock.advance(chrono::Duration::seconds(301));
+            server
+        };
+        w.drained().await;
+        let done = plan(h.as_ref(), &tick, |p| p["state"] == "queued").await;
+        assert_eq!(done["runs"], saved["runs"]);
+        let verdicts = events(&p, "evt.tester.verdict");
+        assert_eq!(verdicts.len(), 1, "{:?}", events(&p, "evt.tester.not_run"));
+        assert_eq!(verdicts[0].body["build"], good);
+        assert_eq!(verdicts[0].body["purpose"], "nightly");
+        // A finished plan is not taken up again.
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        let runs = h.doc_keys("doc.tester.run.").await.unwrap();
+        let (w, _service) = start(&p, &e, dir.path()).await;
+        w.finish_discovery().await;
+        w.drained().await;
+        assert_eq!(h.doc_keys("doc.tester.run.").await.unwrap(), runs);
+        assert_eq!(events(&p, "evt.tester.verdict").len(), 1);
+        server.abort();
+    }
+}
+
 fn host_file(dir: &Path, wait: u32) -> String {
     let contracts = dir.join("contracts");
     format!(
@@ -356,7 +462,7 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
         let mut service = serve(h.clone(), &e, &w).await;
         std::fs::write(&path, host_file(dir.path(), wait)).unwrap();
         let tick = tick(&p);
-        let place = p.give_raw("evt.scheduler.tick.v1", &tick).unwrap();
+        deliver(&mut p, &mut service, "evt.scheduler.tick.v1", &tick).await;
         let ask = asked.next().await.unwrap().unwrap();
         let env = &ask.message.as_ref().unwrap().env;
         let given = env.until.unwrap() - env.time;
@@ -364,9 +470,7 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
         p.clock.advance(chrono::Duration::seconds(61));
         if planned == 1 {
             // The wait is over before the answer comes.
-            service
-                .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
-                .await;
+            plan(h.as_ref(), &tick, |p| p["state"] != "choosing").await;
         }
         let m = ask.message.as_ref().unwrap();
         let value = json!({"size":day.len(),"mode":0o644,"data":STANDARD.encode(day)});
@@ -374,11 +478,7 @@ async fn a_slow_recipe_decides_the_night_within_the_configured_wait() {
             .await
             .unwrap();
         ask.ack().await.unwrap();
-        service
-            .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
-            .await;
-        let plan = format!("doc.tester.nightly.{}", tick["env"]["id"].as_str().unwrap());
-        let plan = h.doc_get(&plan).await.unwrap().unwrap().value;
+        let plan = plan(h.as_ref(), &tick, |p| p["state"] != "choosing").await;
         assert_eq!(
             plan["runs"].as_array().unwrap().len(),
             planned,

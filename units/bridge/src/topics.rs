@@ -249,17 +249,18 @@ impl SeatRt {
     /// A cleared topic leaves the list that a new session is given.
     pub(super) async fn close_topic(&mut self, bus: &Bus, name: &str) -> Result<()> {
         let topic = json!(seat::parts(name)?);
-        self.topics.remove(name);
         let mut doc = bus.record(&self.doc).await?;
-        if !list(&doc.value, "topics").contains(&topic) {
-            return Ok(());
+        if list(&doc.value, "topics").contains(&topic) {
+            let mut next = doc.value.clone();
+            next["topics"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| *t != topic);
+            doc.save(bus, next).await?;
         }
-        let mut next = doc.value.clone();
-        next["topics"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| *t != topic);
-        doc.save(bus, next).await
+        // Only now: a removal that failed is made again.
+        self.topics.remove(name);
+        Ok(())
     }
 
     /// The seat's document names a topic before the topic has its own.

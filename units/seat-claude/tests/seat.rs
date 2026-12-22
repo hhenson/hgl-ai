@@ -89,6 +89,7 @@ impl Host {
             .arg(&self.host_file)
             .current_dir(&self.root)
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env("HOME", &self.root)
             .envs(ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -633,6 +634,118 @@ fn usage_is_the_logins_record_or_why_there_is_none() {
         (out.code, &out.result()["code"]),
         (1, &json!("not-signed-in"))
     );
+}
+
+fn fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: path is a live NUL-terminated filename inside the disposable host.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+/// Both the stand-in's processes read the FIFO until the returned end closes.
+fn held_fifo(path: &Path) -> std::fs::File {
+    fifo(path);
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+/// The groups the stand-in led since the last call, each of them gone.
+fn assert_groups_gone(h: &Host, count: usize) {
+    use hgl_ai_kit::adaptor::proc::{TreeId, members};
+    let file = h.root.join("groups");
+    let groups = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(groups.lines().count(), count, "{groups}");
+    for group in groups.lines() {
+        let tree = TreeId {
+            marker: None,
+            pgid: Some(group.parse().unwrap()),
+        };
+        assert_eq!(members(&tree), [0i32; 0], "group {group} is left");
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+/// `call` with a CLI that never answers, at its time limit. Only the clock moves, once
+/// the CLI says that it runs.
+async fn at_its_limit<T: std::fmt::Debug>(
+    h: &Host,
+    call: impl AsyncFnOnce(&hgl_ai_seat_claude::claude::Config) -> T,
+) -> T {
+    let mut ctx = hgl_ai_kit::command::Ctx::default();
+    ctx.env.insert("HOME".into(), h.root.clone().into());
+    ctx.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let cfg = hgl_ai_seat_claude::claude::Config::load(&h.host_file, &ctx).unwrap();
+    let hang = h.root.join("hang");
+    fifo(&hang);
+    let said = hang.clone();
+    tokio::time::pause();
+    let started = tokio::task::spawn_blocking(move || std::fs::read_to_string(said).unwrap());
+    let call = call(&cfg);
+    tokio::pin!(call);
+    tokio::select! {
+        r = &mut call => {
+            // The reader would wait for ever.
+            std::fs::write(&hang, "").unwrap();
+            panic!("ended before its limit: {r:?}");
+        }
+        s = started => assert_eq!(s.unwrap(), "started\n"),
+    }
+    tokio::time::advance(cfg.usage_timeout).await;
+    tokio::time::resume();
+    call.await
+}
+
+/// #3020: the CLI's exit ends each check, although a helper in its group still holds the
+/// output, and the helper goes with it. So it does where the CLI never answers.
+#[tokio::test]
+async fn a_check_ends_with_its_cli_and_takes_its_group_with_it() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let _open = held_fifo(&h.root.join("helper"));
+    let describe = h.call(&["describe", "--json"], b"");
+    assert_eq!(describe.result()["version"], "2.1.0", "{}", describe.stdout);
+    assert_groups_gone(&h, 1);
+    let usage = h.call(&["usage", "--account", "claude-a", "--json"], b"");
+    assert_eq!(usage.code, 0, "{}", usage.stdout);
+    assert_groups_gone(&h, 2);
+    let version = at_its_limit(&h, async |cfg| {
+        hgl_ai_seat_claude::claude::version(cfg).await
+    })
+    .await;
+    let why = version.unwrap_err().why;
+    assert_eq!(why, "the CLI's version was not given in time");
+    assert_groups_gone(&h, 1);
+}
+
+/// #3020: a new session has the name of the one forgotten before it, and is found by it.
+#[test]
+fn a_session_after_forget_is_found_by_its_name() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    let old = h.run("claude-a", 1, OPUS, None, "first");
+    let forget = json!({"account": "claude-a", "binding": binding(1)});
+    assert_eq!(h.request("forget", forget).code, 0);
+    let new = h.run("claude-a", 1, OPUS, None, "second");
+    let name = format!("{OPUS}-[impl-demo#12]");
+    let export = |session: &Value| {
+        h.request(
+            "export",
+            json!({"account": "claude-a", "binding": binding(1), "session": session,
+                   "out": h.root.join("b.jsonl").to_string_lossy()}),
+        )
+    };
+    let by_name = export(&json!(name));
+    assert_eq!(by_name.code, 0, "{}", by_name.stdout);
+    let again = h.run("claude-a", 1, OPUS, Some(&name), "go on");
+    assert_eq!(again.code, 0, "{}", again.stdout);
+    assert_eq!(again.result()["session_id"], new.result()["session_id"]);
+    // The forgotten one stays forgotten by its own id.
+    let gone = export(&old.result()["session_id"]);
+    assert_eq!(gone.result()["code"], "forgotten", "{}", gone.stdout);
 }
 
 #[test]

@@ -229,6 +229,8 @@ impl Gate {
             .env("ROOT", &self.root)
             .env("LOG", self.bin.path().join("log"))
             .env("HGL_AI_CI", env!("CARGO_BIN_EXE_hgl-ai-ci"))
+            // One by one, so that the log has the targets' order.
+            .env("HGL_AI_V3_AT_ONCE", "1")
             .envs(env.iter().copied())
             .output()
             .unwrap()

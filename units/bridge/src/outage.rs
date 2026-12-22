@@ -1,0 +1,347 @@
+//! The hub as the seat loop has it for its control seats. A call that the hub
+//! does not answer is made again until it is answered: the loop's own lease
+//! deadline ends the wait. So no caller sees half of a step, and a finished
+//! turn, a delivery or an admission is never dropped for a short outage.
+//!
+//! Work that has its own answer to a failure keeps the hub itself
+//! ([`Bus::direct`]): a worker's seat, a turn's relay, a chore, a replay.
+use super::*;
+use kit::{
+    Answer, Clock, Deliveries, HubError, Place,
+    hub::{Acker, EventStep, NoteInbox, Result, Revisions, Seat, SendReceipt, StreamState},
+};
+use tokio::sync::watch;
+
+#[derive(Clone, Debug)]
+enum SeatLoop {
+    /// Nothing is held yet: a failure ends the start, and the process with it.
+    Starts,
+    Serves,
+    Over(HubError),
+}
+
+#[derive(Clone)]
+pub(super) struct Link {
+    hub: Arc<dyn Hub>,
+    shown: tuning::Shown,
+    seats: Arc<watch::Sender<SeatLoop>>,
+    /// Why the call that waits now was not answered.
+    fault: Arc<Mutex<Option<HubError>>>,
+}
+
+/// Whether the hub did not answer, so that nothing is known against the call.
+pub(super) fn away(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<HubError>(),
+        Some(HubError::Unreachable { .. })
+    )
+}
+
+impl Bus {
+    /// The same bus, whose calls wait an outage out.
+    pub fn waiting(&self) -> Self {
+        let mut bus = self.clone();
+        if let Some(link) = &self.link {
+            bus.hub = Arc::new(link.clone());
+        }
+        bus
+    }
+
+    /// The same bus, whose calls fail where the hub does not answer.
+    pub fn direct(&self) -> Self {
+        let mut bus = self.clone();
+        if let Some(link) = &self.link {
+            bus.hub = link.hub.clone();
+        }
+        bus
+    }
+}
+
+/// Held by the task of the seat loop: however the task ends, the loop is over.
+pub(super) struct Serving(Link);
+
+impl Serving {
+    /// The hub's own failure stays what it is, for the exit code of the process.
+    pub fn failed(&self, error: anyhow::Error) {
+        self.0.over(match error.downcast::<HubError>() {
+            Ok(why) => why,
+            Err(error) => HubError::Invalid(format!("seat loop stopped: {error:#}")),
+        });
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.0.over(HubError::Invalid("seat loop stopped".into()));
+    }
+}
+
+impl Link {
+    pub fn new(hub: Arc<dyn Hub>, shown: tuning::Shown) -> Self {
+        Self {
+            hub,
+            shown,
+            seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
+            fault: Default::default(),
+        }
+    }
+
+    pub fn serving(&self) -> Serving {
+        Serving(self.clone())
+    }
+
+    /// From here on seats are held, and an outage is waited out.
+    pub fn serves(&self) {
+        self.seats.send_replace(SeatLoop::Serves);
+    }
+
+    /// The loop has ended. The first reason stands.
+    pub fn over(&self, why: HubError) {
+        self.seats.send_if_modified(|seats| {
+            let first = !matches!(seats, SeatLoop::Over(_));
+            if first {
+                *seats = SeatLoop::Over(why);
+            }
+            first
+        });
+    }
+
+    /// Why the seats were not refreshed in time.
+    pub fn overdue(&self) -> HubError {
+        const WHY: &str = "seat lease refresh overdue";
+        match self.fault.lock().unwrap().clone() {
+            Some(HubError::Unreachable { url, reason }) => HubError::Unreachable {
+                url,
+                reason: format!("{WHY}: {reason}"),
+            },
+            _ => HubError::Invalid(WHY.into()),
+        }
+    }
+
+    /// Waits for the end of the seat loop, and gives its reason.
+    pub async fn ended(&self) -> HubError {
+        let mut seats = self.seats.subscribe();
+        // The sender lives as long as `self`, so the wait ends only at the end.
+        let over = seats.wait_for(|s| matches!(s, SeatLoop::Over(_))).await;
+        match over.as_deref() {
+            Ok(SeatLoop::Over(why)) => why.clone(),
+            _ => HubError::Invalid("seat loop stopped".into()),
+        }
+    }
+
+    /// Make `call` until the hub answers it. `call` is told whether an earlier
+    /// try may have been done though its answer was lost.
+    async fn wait<T, F>(&self, what: &str, mut call: impl FnMut(bool) -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let mut again = false;
+        loop {
+            let error = match call(again).await {
+                Err(e @ HubError::Unreachable { .. })
+                    if matches!(*self.seats.borrow(), SeatLoop::Serves) =>
+                {
+                    e
+                }
+                answered => {
+                    if again {
+                        *self.fault.lock().unwrap() = None;
+                        tracing::info!("{what}: the hub answers again");
+                    }
+                    return answered;
+                }
+            };
+            if !again {
+                tracing::warn!("{what} waits for the hub: {error}");
+            }
+            again = true;
+            *self.fault.lock().unwrap() = Some(error.clone());
+            let clock = self.hub.clock();
+            let next = clock.now() + self.shown.tuning().hub_retry();
+            tokio::select! {
+                () = clock.until(next) => {}
+                _ = self.ended() => return Err(error),
+            }
+        }
+    }
+
+    /// One guarded write. Where an earlier try of it was done after all, the
+    /// document has this very value past `at`, and that is its answer.
+    async fn write(&self, name: &str, value: Value, at: Option<Revision>) -> Result<Revision> {
+        let value = &value;
+        self.wait(name, |again| async move {
+            let written = match at {
+                None => self.hub.doc_create(name, value.clone()).await,
+                Some(at) => self.hub.doc_update(name, value.clone(), at).await,
+            };
+            match written {
+                Err(lost @ HubError::Conflict { .. }) if again => {
+                    match self.hub.doc_get(name).await? {
+                        Some(live) if Some(live.revision) > at && live.value == *value => {
+                            Ok(live.revision)
+                        }
+                        _ => Err(lost),
+                    }
+                }
+                written => written,
+            }
+        })
+        .await
+    }
+
+    fn held(&self, d: Delivery) -> Delivery {
+        let (subject, message, delivered) = (d.subject.clone(), d.message.clone(), d.delivered);
+        let acker = Held {
+            link: self.clone(),
+            what: format!("the settlement of {}", d.place()),
+            acker: d.into_acker(),
+        };
+        Delivery::new(subject, message, delivered, Box::new(acker))
+    }
+}
+
+/// A delivery whose settlement waits an outage out. Dropped, it comes again.
+struct Held {
+    link: Link,
+    what: String,
+    acker: Box<dyn Acker>,
+}
+
+#[async_trait::async_trait]
+impl Acker for Held {
+    async fn ack(&self) -> Result<()> {
+        self.link.wait(&self.what, |_| self.acker.ack()).await
+    }
+    async fn nak(&self, delay: std::time::Duration) -> Result<()> {
+        self.link.wait(&self.what, |_| self.acker.nak(delay)).await
+    }
+    async fn term(&self) -> Result<()> {
+        self.link.wait(&self.what, |_| self.acker.term()).await
+    }
+    async fn in_progress(&self) -> Result<()> {
+        self.link
+            .wait(&self.what, |_| self.acker.in_progress())
+            .await
+    }
+    fn superseded(self: Box<Self>) {
+        self.acker.superseded();
+    }
+}
+
+#[async_trait::async_trait]
+impl Hub for Link {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+
+    async fn publish(&self, mut event: Draft) -> Result<SendReceipt> {
+        // One id for every try, so that the hub keeps one of them.
+        event.id.get_or_insert_with(new_id);
+        let event = &event;
+        self.wait(&event.kind, |_| self.hub.publish(event.clone()))
+            .await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> Result<SendReceipt> {
+        self.wait(&request.env.kind, |_| self.hub.pass(request, host))
+            .await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> Result<()> {
+        let body = &body;
+        self.wait(&request.env.kind, |_| {
+            self.hub.answer(request, body.clone())
+        })
+        .await
+    }
+
+    /// The service reads its requests here. They end with the seat loop, in
+    /// its error, so that the service and the process do.
+    async fn requests(&self, unit: &str) -> Result<Deliveries> {
+        let requests = self.hub.requests(unit).await?;
+        let read = (requests, self.clone());
+        Ok(
+            futures::stream::unfold(read, |(mut requests, link)| async move {
+                let next = tokio::select! {
+                    biased;
+                    why = link.ended() => Err(why),
+                    next = requests.next() => next?,
+                };
+                Some((next, (requests, link)))
+            })
+            .boxed(),
+        )
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> Result<Deliveries> {
+        let inbox = self
+            .wait(durable, |_| self.hub.consume(durable, filters))
+            .await?;
+        let link = self.clone();
+        Ok(inbox.map(move |d| d.map(|d| link.held(d))).boxed())
+    }
+
+    async fn fetch(&self, id: &str) -> Result<Option<Message>> {
+        self.wait(id, |_| self.hub.fetch(id)).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> Result<bool> {
+        self.wait(durable, |_| self.hub.settled(identity, durable, place))
+            .await
+    }
+    async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
+        self.wait(name, |_| self.hub.doc_get(name)).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> Result<Option<Doc>> {
+        self.wait(name, |_| self.hub.doc_get_at(name, revision))
+            .await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> Result<Revision> {
+        self.write(name, value, None).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
+        self.write(name, value, Some(revision)).await
+    }
+    async fn doc_watch(&self, name: &str) -> Result<Revisions> {
+        self.wait(name, |_| self.hub.doc_watch(name)).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.wait(prefix, |_| self.hub.doc_keys(prefix)).await
+    }
+
+    // Not called for a control seat. A caller answers for a failure itself.
+    async fn send_note(&self, seat: &str, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn note_inbox(&self, durable: &str, seat: &Seat) -> Result<NoteInbox> {
+        self.hub.note_inbox(durable, seat).await
+    }
+    async fn read_at(&self, place: &Place) -> Result<Option<Message>> {
+        self.hub.read_at(place).await
+    }
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
+    }
+    async fn stream_state(&self, of: &str) -> Result<StreamState> {
+        self.hub.stream_state(of).await
+    }
+    async fn event_next(
+        &self,
+        filters: &[String],
+        after: &Place,
+        through: &Place,
+    ) -> Result<EventStep> {
+        self.hub.event_next(filters, after, through).await
+    }
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
+}

@@ -14,6 +14,18 @@ use std::time::Duration;
 enum Cli {
     /// Run one command tree under memory and time limits.
     Cap(Args),
+    /// Cap's own step inside the scope: confine this process, then become the command.
+    #[cfg(target_os = "linux")]
+    #[command(name = sandbox::STEP, hide = true)]
+    Step {
+        /// The inherited ruleset and the pipe that says why the command did not start.
+        #[arg(long, allow_negative_numbers = true)]
+        ruleset: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        refused: i32,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -115,7 +127,7 @@ fn run(args: Args) -> std::io::Result<i32> {
 }
 
 fn main() -> ExitCode {
-    let Cli::Cap(args) = match Cli::try_parse() {
+    let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),
         Err(e) => {
@@ -126,7 +138,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(args) {
+    let done = match cli {
+        Cli::Cap(args) => run(args),
+        #[cfg(target_os = "linux")]
+        Cli::Step {
+            ruleset,
+            refused,
+            command,
+        } => return ExitCode::from(sandbox::confine_and_exec(ruleset, refused, &command) as u8),
+    };
+    match done {
         Ok(status) => ExitCode::from(status as u8),
         Err(e) => {
             eprintln!("{PREFIX}: {}", e.to_string().escape_debug());
