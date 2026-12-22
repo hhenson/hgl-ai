@@ -530,6 +530,20 @@ impl Host {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn with_sample(
+        total: u64,
+        sample: impl Fn() -> std::io::Result<Capacity> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::with_ledger(total, sample, true, None)
+    }
+
+    /// The wake of a release, without one.
+    #[cfg(test)]
+    pub(super) fn wake_waiters(&self) {
+        self.state.lock().unwrap().notify();
+    }
+
     fn with_ledger(
         total: u64,
         sample: impl Fn() -> std::io::Result<Capacity> + Send + Sync + 'static,
@@ -640,11 +654,12 @@ impl Host {
 
     /// The step mode `builder list` and `doctor` show, on one line.
     pub fn mode(&self) -> String {
+        let growth = format!(
+            "{}% of remaining growth held back, at least the largest step's",
+            self.growth_percent
+        );
         if self.allows_slices {
-            return format!(
-                "parallel steps (step slices; {}% of remaining growth held back, at least the largest step's)",
-                self.growth_percent
-            );
+            return format!("parallel steps (step slices; {growth})");
         }
         let aborts = self.aborts.load(Ordering::SeqCst);
         let aborted = match aborts {
@@ -658,6 +673,10 @@ impl Host {
         let serial = self.serial.lock().unwrap().clone();
         match serial {
             None if self.profiles => format!("distinct step trees verified{aborted}"),
+            // The builds beside each other still share the growth.
+            None if cfg!(target_os = "linux") => {
+                format!("serial steps (cannot distinguish process trees; {growth})")
+            }
             None => "serial steps (cannot distinguish process trees)".into(),
             Some(why) => {
                 // The backoff, not the countdown: the text changes only when a probe
@@ -2392,10 +2411,14 @@ mod tests {
         for (set, percent) in [(None, 25), (Some(0), 0), (Some(100), 100)] {
             let host = native(set).unwrap();
             assert_eq!(host.growth_percent, percent);
-            if host.allows_slices {
-                assert!(host.mode().contains(&format!(
-                    "{percent}% of remaining growth held back, at least the largest step's"
-                )));
+            // With step slices or without, as the machine has them.
+            let growth = format!("{percent}% of remaining growth held back, at least the largest");
+            assert!(host.mode().contains(&growth), "{}", host.mode());
+            for (slices, start) in [(true, "parallel steps ("), (false, "serial steps (")] {
+                let mut host = Host::new(100, 32, slices);
+                Arc::get_mut(&mut host).unwrap().growth_percent = percent;
+                let mode = host.mode();
+                assert!(mode.starts_with(start) && mode.contains(&growth), "{mode}");
             }
         }
         let refused = native(Some(101)).err().unwrap().to_string();

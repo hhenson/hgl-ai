@@ -1323,6 +1323,7 @@ printf unfinished >&2"#,
     #[cfg(feature = "integration")]
     #[test]
     fn a_step_counts_no_cpu_time_of_a_step_beside_it() {
+        use std::io::{Read as _, Write as _};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         // The idle step holds a pipe open from before the busy one starts
@@ -1331,21 +1332,38 @@ printf unfinished >&2"#,
             .args([root.join("begun"), root.join("end")])
             .status();
         assert!(fifos.unwrap().success());
+        // Held open both ways, so no open of a pipe waits for the other side.
+        let pipe = |name| {
+            let mut open = std::fs::File::options();
+            open.read(true).write(true).open(root.join(name)).unwrap()
+        };
+        let (begun, end) = (pipe("begun"), pipe("end"));
         let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
         let run = |name: &str, body: &str| {
             let mut cmd = Command::new("/bin/sh");
             cmd.args(["-c", body]).current_dir(root);
             let log = root.join(format!("{name}.log"));
-            let launch = launcher.start(name, &[root], &[]).unwrap();
-            launch.run(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default())
+            let launch = launcher.start(name, &[root], &[])?;
+            Ok::<_, std::io::Error>(launch.run(
+                &cmd,
+                CapSpec::new(1 << 30),
+                &log,
+                &Cancel::default(),
+            ))
         };
         let (idle, busy) = std::thread::scope(|s| {
-            let idle = s.spawn(|| run("idle", "echo >begun; read -r line <end"));
-            std::fs::read(root.join("begun")).unwrap();
+            let idle = s.spawn(|| {
+                let ran = run("idle", "echo >begun; read -r line <end");
+                // Also where it failed before its own line: the read below ends.
+                (&begun).write_all(b"\n").unwrap();
+                ran
+            });
+            (&begun).read_exact(&mut [0]).unwrap();
             let busy = run("busy", "i=0; while [ $i -lt 800000 ]; do i=$((i+1)); done");
-            std::fs::write(root.join("end"), b"\n").unwrap();
+            (&end).write_all(b"\n").unwrap();
             (idle.join().unwrap(), busy)
         });
+        let (idle, busy) = (idle.unwrap(), busy.unwrap());
         for r in [&idle, &busy] {
             assert_eq!(r.exit, Some(0), "{r:?}");
         }

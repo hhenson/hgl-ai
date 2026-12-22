@@ -205,8 +205,20 @@ impl<'a> Schedule<'a> {
         false
     }
 
+    /// Whether the step whose wait is shown was refused again in this look, and can
+    /// still start beside step `index`: other group, and a free place in `width`.
+    fn still_waits(&self, index: usize, running: usize, width: usize) -> bool {
+        let shown = self.summary.admission.as_ref().map(|w| &w.step);
+        shown.is_some()
+            && shown == self.waiting.as_ref().map(|w| &w.step)
+            && running + 1 < width
+            && self
+                .slots
+                .iter()
+                .any(|s| Some(&s.step.name) == shown && s.group() != self.slots[index].group())
+    }
+
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
-        self.summary.admission = None;
         let slot = &mut self.slots[index];
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         st.time_limit_secs = Some(spec.time.as_secs());
@@ -329,7 +341,12 @@ impl<'a> Schedule<'a> {
                 &ready,
                 width,
             ) {
-                Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(Some(permit)) => {
+                    if !self.still_waits(i, running, width) {
+                        self.summary.admission = None;
+                    }
+                    return Ok(self.dispatch(i, Some(permit)));
+                }
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => {
                     blocked = true;
@@ -536,35 +553,37 @@ pub(super) fn run(
                     Err(Idle::Retry) => continue,
                     Err(Idle::Done) => break,
                     // Show what holds the next step before waiting (hgl-ai#2904).
-                    Err(Idle::Wait) if state.wait_changed() && !state.unreachable => {
-                        if let Some(wait) = &state.summary.admission {
-                            tracing::info!(build = %state.summary.id, "{}", waiting(wait));
+                    Err(Idle::Wait) => {
+                        if state.wait_changed() && !state.unreachable {
+                            if let Some(wait) = &state.summary.admission {
+                                tracing::info!(build = %state.summary.id, "{}", waiting(wait));
+                            }
+                            state.publish(progress);
                         }
-                        state.publish(progress);
-                        continue;
-                    }
-                    // Another builder process's release wakes nobody here: a shared
-                    // pool looks again each second (hgl-ai#1530).
-                    Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
-                        Ok(event) => (None, event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some((policy, _)) = admission {
-                                policy.host.retry_waiter();
-                                if running > 0 {
-                                    policy.host.refresh_capacity();
+                        // Another builder process's release wakes nobody here: a shared
+                        // pool looks again each second (hgl-ai#1530).
+                        let event = if shared {
+                            match rx.recv_timeout(LEDGER_POLL) {
+                                Ok(event) => event,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    if let Some((policy, _)) = admission {
+                                        policy.host.retry_waiter();
+                                        if running > 0 {
+                                            policy.host.refresh_capacity();
+                                        }
+                                    }
+                                    None
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    unreachable!("this thread holds a sender")
                                 }
                             }
-                            (None, None)
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            unreachable!("this thread holds a sender")
-                        }
-                    },
-                    Err(Idle::Wait) => (
-                        None,
-                        rx.recv()
-                            .expect("a worker, pool or cancellation wakes the build"),
-                    ),
+                        } else {
+                            rx.recv()
+                                .expect("a worker, pool or cancellation wakes the build")
+                        };
+                        (None, event)
+                    }
                 },
             };
             if let Some(event) = event {
