@@ -273,6 +273,16 @@ shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base. Ready
 keys carry a policy version, so older passes answer no gate (#2913).
 
+## Commit stamp
+
+Deploy verifies a roll by `running_commit` in the started service's `up`.
+An artifact build of `hgl-ai` compiles with `HGL_AI_BUILD_COMMIT` set to
+the unit's version, taken from the verified checkout of main. A recipe
+cannot set it. No other build has it. The stamp is part of the work and
+admission identity: a gate's pass does not answer for the artifact, and
+a later request for the same version and tree reuses the stamped work.
+Other repositories have no stamp, so a gate answers for their artifacts.
+
 ## Compiler cache
 
 Set `sccache` to the local wrapper executable and run a server outside
@@ -320,7 +330,7 @@ the same target kind go under `pack/variants/<index>/`.
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
 checks and tree programs are fixtures. On Linux two tests build
-`units/cap` from this tree and run under it. No live JetStream is needed.
+`units/cap` from this tree and run under it. One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery
 and cleanup. No per-host layout is enabled by these tests.
@@ -329,3 +339,9 @@ The integration test compiles a Cargo binary and a failing test program.
 It checks the packed executables, progress, one result, fetching a
 program, reuse, replacement and asking again. The test program and the
 release test recipe are packed without running either.
+Another builds and packs the `usage` service of this tree for two
+landings whose version is not the head, with a gate and a repeated
+request for each. It starts the packed programs on a live hub, puts the
+first back after the second, and reads each `up` and health. It needs
+`nats-server` and the checkout, so it is a target of its own (`stamp`)
+that `tests.toml` does not name.

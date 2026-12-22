@@ -304,8 +304,8 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         [&id, &doc.value["id"], new, &third]
             .map(|id| json!({"key":"host-a=hgl-ai=12","user":{"kind":"build","build":id}}))
     );
-    // The gate and main build state the same work under their own
-    // commits. Neither may point to the intermediate statement.
+    // The gate states the same work under its own commit, and may not point to
+    // the intermediate statement. The build of main has a stamp, so it is new work.
     let examples = p.contracts.examples("req.builder.run.v2").unwrap().0;
     let mut artifact_id = Value::Null;
     for (purpose, key) in [
@@ -346,17 +346,18 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         assert_eq!(d.value["base_sha"], head);
         assert_eq!(d.value["head"], head);
         assert_eq!(d.value["purpose"], purpose);
-        assert_eq!(&d.value["reused"]["from"], new);
         if purpose == "gate" {
+            assert_eq!(&d.value["reused"]["from"], new);
             assert!(!root.join("copy.json").exists(), "Ready covered the merge");
         } else {
+            assert!(d.value["reused"].is_null(), "{}", d.value);
             assert_eq!(d.value["version"], head);
             artifact_id = asked;
         }
     }
     assert_eq!(
         fs::read_to_string(root.join("build/checked")).unwrap(),
-        "change\ncontracts\nunits\nliterals\n"
+        "change\ncontracts\nunits\nliterals\ncontracts\nunits\nliterals\n"
     );
     let example = p
         .contracts
