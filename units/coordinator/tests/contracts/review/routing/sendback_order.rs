@@ -41,7 +41,7 @@ async fn a_late_read_of_an_earlier_head_starts_no_new_visit() {
         play(&ctx, &ready(14, NEXT, Some(40))).await;
         assert_eq!(asks(&p).len(), 1);
         let failed = if gate {
-            let mut m = refused(15, "BLOCKED", "checks_failed");
+            let mut m = asked(refused(15, "BLOCKED", "checks_failed"), "req-next");
             m.env.about.as_mut().unwrap().head = Some(NEXT.into());
             m
         } else {
@@ -388,6 +388,48 @@ async fn a_status_dates_the_request_that_a_later_failure_answers() {
         assert_eq!(told(&p), (sent, sent), "{known}");
         assert!(answering.findings().is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_request_from_before_a_known_change_of_head_sends_nothing_back() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let at_next = |mut m: Message, request: &str| {
+        m.env.about.as_mut().unwrap().head = Some(NEXT.into());
+        if m.env.kind == "evt.lander.status" {
+            m.body["head"] = json!(NEXT);
+        }
+        asked(m, request)
+    };
+    // The lander saw NEXT before the other head was read at 10. No forge
+    // event says so, and the push at 13 looks like its first visit.
+    play(&ctx, &at_next(status(8, MAIN), "req-old")).await;
+    play(&ctx, &pr(10, "read", HEAD, Some(12))).await;
+    play(&ctx, &next_turn(12)).await;
+    push(&ctx, 13, NEXT).await;
+    play(&ctx, &ready(16, NEXT, Some(40))).await;
+    let failed = |seq| refused(seq, "BLOCKED", "checks_failed");
+    play(&ctx, &at_next(failed(17), "req-old")).await;
+    assert_eq!(told(&p), (0, 0));
+    play(&ctx, &at_next(failed(18), "req-new")).await;
+    assert_eq!(told(&p), (1, 1));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_that_names_no_real_main_is_refused_and_hides_no_failure() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    let mut wait = asked(refused(21, "WAIT", "checks_failed"), "req-wait");
+    wait.body["retry"] = json!(true);
+    wait.body["main"] = json!("0".repeat(40));
+    let outcome = service().handle(&ctx, &wait).await;
+    assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    play(&ctx, &refused(20, "BLOCKED", "checks_failed")).await;
+    assert_eq!(told(&p), (1, 1));
+    assert!(answering.findings().is_empty());
 }
 
 #[tokio::test]
