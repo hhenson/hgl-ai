@@ -87,7 +87,11 @@ impl Worker {
                 // been cut short in between: see `former_task`.
                 let removed = match task(&leader) {
                     Some(_) => !self.lane.has_output(id)?,
-                    None => leader["freed"] == true && !self.lane.has_log(id)?,
+                    None => {
+                        leader["freed"] == true
+                            && leader["apart"] != true
+                            && self.lane.output_lost(&leader).unwrap_or(false)
+                    }
                 };
                 if let Some(t) = &owner
                     && removed
