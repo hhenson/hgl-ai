@@ -49,11 +49,11 @@ bootstrap() {
     stamp=$(version "$server" "$binary")
     printf 'bootstrap %s over none\n' "$stamp" > "$state/a/journal"
     sync_set "$state/a/new"
-    /usr/bin/sync -d "$state/a/journal"
+    fsync "$state/a/journal"
     publish_phase "$state/a" complete
-    /usr/bin/sync -d "$state" "$base"
+    fsync "$state" "$base"
     /usr/bin/ln -s a "$state/live"
-    /usr/bin/sync -d "$state"
+    fsync "$state"
 }
 
 sudoers() {
