@@ -80,6 +80,11 @@ Both change only when the step or the reason changes or a figure moves by
 4 GiB or 16 cores. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
+A smaller request may pass a waiting one until that has waited
+`resources.step_backfill_seconds` (default 120). After that a step that asks
+1 GiB or less may still pass it while it does not fit. The steps that passed
+one this way hold at most 4 GiB together, over both builders in a handover.
+
 ## Grants
 
 Each command runs under cap with the directories it may write and those it

@@ -37,6 +37,12 @@ type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
 /// their summed expected growth at the median and 21% at p90 (hgl-ai#3066).
 const GROWTH_PERCENT: u32 = 25;
 
+/// A step asking at most this may pass a request that does not fit after its
+/// backfill bound (hgl-ai#3155), while such steps hold at most
+/// `PASSED_BYTES` together.
+const SMALL_BYTES: u64 = 1 << 30;
+const PASSED_BYTES: u64 = 4 << 30;
+
 /// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
 /// build-only Mac can give steps nearly all of it (hgl-ai#2364); else 24 GiB on
 /// Linux and an eighth of RAM on macOS.
@@ -96,8 +102,12 @@ pub(super) struct PoolView {
     /// fixed share.
     pub mem_available: bool,
     pub idle_cores: bool,
-    /// Another builder process's protected waiter, a cleanup or a failed check.
+    /// A cleanup, a peer's whole-pool hold or a failed check.
     pub paused: bool,
+    /// Another builder process's protected waiter goes first.
+    peer_first: bool,
+    /// Reserved by the steps that passed a protected request, or that may have.
+    passed: u64,
 }
 
 impl PoolView {
@@ -252,6 +262,8 @@ impl WaitTime {
 struct Waiting {
     key: (u64, usize),
     minimum: u64,
+    /// What its last check asked for, once sized: at least `minimum`.
+    request: u64,
     since: Duration,
     suspended_at: Option<Duration>,
     prior: WaitTime,
@@ -284,6 +296,9 @@ struct Running {
     /// cleans up or holds a macOS profile, not a step (hgl-ai#2904).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hold: bool,
+    /// A small step that passed a protected request (hgl-ai#3155).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    passed: bool,
 }
 
 impl Running {
@@ -365,6 +380,9 @@ pub struct Host {
     backfill: Duration,
     /// Share of the running steps' summed growth held back ([`Growth::held`]).
     growth_percent: u32,
+    /// `SMALL_BYTES` and `PASSED_BYTES`; 0 in a scripted pool, where nothing passes.
+    small: u64,
+    passed: u64,
     #[cfg(test)]
     clock: Option<Clock>,
     rss: fn(&str) -> Option<u64>,
@@ -486,6 +504,7 @@ impl Host {
         host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
         host.growth_percent = growth_percent;
+        (host.small, host.passed) = (SMALL_BYTES, PASSED_BYTES);
         if session.is_none() {
             let mut peaks = Peaks::load(logs);
             peaks.share(ledger.join(PEAKS));
@@ -568,6 +587,8 @@ impl Host {
             },
             backfill: Duration::from_secs(120),
             growth_percent: GROWTH_PERCENT,
+            small: 0,
+            passed: 0,
             #[cfg(test)]
             clock: None,
             rss: |_| None,
@@ -811,7 +832,7 @@ impl Host {
             Some(ledger) => ledger.peers(&mut running, since, now)?,
             None => Peers::default(),
         };
-        let paused = peers.blocked || peers.held || state.draining;
+        let paused = peers.held || state.draining;
         if paused {
             pool = 0;
         }
@@ -840,6 +861,8 @@ impl Host {
             mem_available: self.measures.mem_available,
             idle_cores: free.idle_measured,
             paused,
+            peer_first: peers.blocked,
+            passed: peers.unitemized,
             ..PoolView::default()
         };
         // Keep the most each live launch has held, through failed reads. One
@@ -854,6 +877,9 @@ impl Host {
                 reached.insert(slice.clone(), peak.max(hold.seen));
             }
             view.charged = view.charged.saturating_add(hold.charged);
+            if r.passed {
+                view.passed = view.passed.saturating_add(r.bytes);
+            }
             match hold.resident {
                 Some(bytes) => {
                     view.resident = view.resident.saturating_add(bytes);
@@ -1345,6 +1371,7 @@ impl Client {
                 Err(paused)
             }
         };
+        let asked = decided.as_ref().err().map_or(0, |why| why.request);
         let mut permit = decided
             .map_err(|why| *self.blocked.lock().unwrap() = Some(why))
             .ok();
@@ -1373,10 +1400,12 @@ impl Client {
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 waiter.minimum = minimum;
+                waiter.request = asked;
             } else if queue {
                 state.queue.push_back(Waiting {
                     key,
                     minimum,
+                    request: asked,
                     since: requested,
                     prior: state.paused.remove(&key).unwrap_or_default(),
                     suspended_at: None,
@@ -1429,19 +1458,40 @@ impl Client {
         if self.host.census_holds.load(Ordering::SeqCst) != 0 {
             return refused(AdmissionBlock::Paused, minimum, None);
         }
+        // A protected request that does not fit holds back all but small steps
+        // (hgl-ai#3155). What it holds back does not in turn stop a small one.
+        let may_pass = |bytes: u64| {
+            bytes <= self.host.small && view.passed.saturating_add(bytes) <= self.host.passed
+        };
+        if view.peer_first && !may_pass(minimum) {
+            return refused(AdmissionBlock::Paused, minimum, None);
+        }
         if minimum > free.bytes {
             return refused(view.refuses(minimum), minimum, None);
         }
-        if let Some(ahead) = state
-            .eligible()
-            .take_while(|w| w.key != key)
-            .find(|w| w.minimum <= free.bytes || w.elapsed(now).queued >= self.host.backfill)
-        {
-            return refused(AdmissionBlock::Backfill, minimum, Some(ahead.minimum));
+        let mut protected = None;
+        for w in state.eligible().take_while(|w| w.key != key) {
+            let held = view.peer_first || protected.is_some();
+            let fits = w.minimum <= free.bytes && (!held || may_pass(w.request));
+            if !fits && w.elapsed(now).queued >= self.host.backfill {
+                protected.get_or_insert(w.minimum);
+            }
+            if fits || (protected.is_some() && !may_pass(minimum)) {
+                return refused(AdmissionBlock::Backfill, minimum, Some(w.minimum));
+            }
         }
         let (jobs, bytes) = size(free);
         if bytes > free.bytes {
             return refused(view.refuses(bytes), bytes, None);
+        }
+        let passed = view.peer_first || protected.is_some();
+        if passed && !may_pass(bytes) {
+            let reason = if protected.is_some() {
+                AdmissionBlock::Backfill
+            } else {
+                AdmissionBlock::Paused
+            };
+            return refused(reason, bytes, protected);
         }
         let id = state.next_id;
         state.next_id += 1;
@@ -1455,6 +1505,7 @@ impl Client {
                 profile: None,
                 launched: None,
                 hold: false,
+                passed,
             },
         );
         state.reserved += bytes;
@@ -1928,6 +1979,7 @@ impl Ledger {
                 profile: None,
                 launched: None,
                 hold: true,
+                passed: false,
             };
             entries.push(&remainder);
         }
@@ -2375,6 +2427,7 @@ mod tests {
         for (set, percent) in [(None, 25), (Some(0), 0), (Some(100), 100)] {
             let host = native(set).unwrap();
             assert_eq!(host.growth_percent, percent);
+            assert_eq!((host.small, host.passed), (1 << 30, 4 << 30));
             if host.allows_slices {
                 assert!(host.mode().contains(&format!(
                     "{percent}% of remaining growth held back, at least the largest step's"
@@ -2758,6 +2811,76 @@ mod tests {
         let head = ask(&a, 1, 70, 123).unwrap();
         assert!(ask(&b, 0, 5, 124).is_some());
         drop(head);
+    }
+
+    /// hgl-ai#3155: a 56 GiB request that did not fit held back eleven later
+    /// steps for up to 482 s, eight of them under 1 GiB.
+    #[test]
+    fn small_steps_pass_a_protected_request_that_does_not_fit_up_to_a_total() {
+        let mut host = Host::new(100, 16, true);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        (pool.small, pool.passed) = (5, 12);
+        let time = host.script_clock();
+        let client = || host.build().client(|| {});
+        let (large, other) = (client(), client());
+        let busy = other.take(60, false).unwrap();
+        assert!(large.take(70, true).is_none());
+        time(120);
+        // Over the small limit, by its estimate or once sized: waits as before,
+        // and holds back no small step behind it.
+        let (middle, sized) = (client(), client());
+        assert!(middle.take(6, true).is_none());
+        let ask = |bytes| {
+            let mut state = host.state.lock().unwrap();
+            sized.request(&mut state, 0, 1, || Duration::ZERO, true, |_| (1, bytes))
+        };
+        assert!(ask(6).is_none());
+        let why = sized.blocked().unwrap();
+        assert_eq!(
+            (why.reason, why.request, why.ahead),
+            (AdmissionBlock::Backfill, 6, Some(70))
+        );
+        let first = other.take(5, false).unwrap();
+        let _second = other.take(5, false).unwrap();
+        assert!(other.take(5, false).is_none(), "12 together at most");
+        let _third = other.take(2, false).unwrap();
+        assert!(other.take(1, false).is_none());
+        drop(first);
+        assert!(other.take(5, false).is_some());
+        // Once the large request fits it goes first.
+        drop(busy);
+        assert!(other.take(1, false).is_none());
+        assert!(large.take(70, true).is_some());
+    }
+
+    /// The total counts both builder processes, and each may pass the other's
+    /// protected request.
+    #[test]
+    fn small_steps_pass_a_peers_protected_request_within_one_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = || {
+            let mut host = shared_pool(dir.path());
+            let pool = Arc::get_mut(&mut host).unwrap();
+            (pool.small, pool.passed) = (5, 8);
+            host.script_clock()(120);
+            host
+        };
+        let (outgoing, incoming) = (pool(), pool());
+        let old = outgoing.build().client(|| {});
+        let new = incoming.build().client(|| {});
+        let _busy = old.take(60, false).unwrap();
+        let mut state = outgoing.state.lock().unwrap();
+        let large = old.request(&mut state, 0, 70, || Duration::ZERO, true, |_| (1, 70));
+        assert!(large.is_none());
+        state.queue[0].since = Duration::ZERO;
+        state.waiter_dirty = true;
+        drop(state);
+        outgoing.retry_waiter();
+        assert!(new.take(6, false).is_none());
+        assert_eq!(new.blocked().unwrap().reason, AdmissionBlock::Paused);
+        let _here = new.take(5, false).unwrap();
+        assert!(old.take(4, false).is_none(), "5 of the 8 are the peer's");
+        assert!(old.take(3, false).is_some());
     }
 
     #[test]
