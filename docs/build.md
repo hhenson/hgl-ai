@@ -795,7 +795,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     steps of both builders form one line by the time they joined, each sized for
     the memory and cores free at that check. An earlier step that could start
     goes first: any step of the same builder, and the other builder's once past
-    its bound. If a sibling takes its Cargo
+    its bound. A step never passes a protected request ahead of one that could
+    start, in either builder and within its bound too. If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
     It rejoins at the tail when eligible again, retaining time already
     spent waiting toward the backfill bound. Other ready steps keep
