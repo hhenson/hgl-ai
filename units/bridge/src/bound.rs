@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 use std::sync::Weak;
 
 /// One record per bound document in this process, so its writers take turns.
+/// A close that was busy runs again after a beat.
+const CLOSE_AGAIN: chrono::Duration = chrono::Duration::seconds(30);
+
 /// A record lives as long as a seat or a task holds it.
 #[derive(Default)]
 pub(super) struct Documents(Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<Record>>>>);
@@ -55,7 +58,8 @@ pub(super) struct Bound {
     pub chore: chores::Chore,
     said: Value,
     /// The binding whose statement as bound is on the hub.
-    stated: Value,
+    /// The bindings whose statement this bridge has made or found.
+    stated: std::collections::BTreeSet<u64>,
     /// Beats since a cleared worker's last note.
     quiet: u32,
 }
@@ -171,7 +175,7 @@ impl Bound {
             replays: requests::Replays::new(),
             chore: Default::default(),
             said: Value::Null,
-            stated: Value::Null,
+            stated: Default::default(),
             quiet: 0,
         }
     }
@@ -237,19 +241,38 @@ impl Bound {
             work::publish_ends(bus, &mut doc).await?;
         }
         self.look(bus).await?;
-        let Some(binding) = bindings::in_force(&self.seen).filter(|b| b["host"] == host) else {
-            return Ok(());
-        };
-        // The bridge can stop between the bind's write and its statement.
-        if self.stated != binding["number"]
-            && !self.cleared()
-            && !list(&self.seen, "turns")
-                .iter()
-                .any(|t| t["body"]["binding"] == binding["number"])
-        {
-            state_bound(bus, &self.name, binding, rules).await?;
+        // A binding that no turn could run under is neither stated nor
+        // served: the seat stays aside. Unread rules hold every seat instead.
+        if self.worker() && !rules.is_null() {
+            work::config(&self.name, &self.seen, rules, None)
+                .context("the binding in force cannot run")?;
         }
-        self.stated = binding["number"].clone();
+        // The bridge can stop between a bind's write and its statement, and
+        // another bind can follow before the retry: each is stated, in order.
+        let unstated: Vec<_> = list(&self.seen, "bindings")
+            .iter()
+            .filter(|b| b["host"] == host && b.get("step").is_some())
+            .filter(|b| {
+                b["number"]
+                    .as_u64()
+                    .is_some_and(|n| !self.stated.contains(&n))
+            })
+            .cloned()
+            .collect();
+        for binding in unstated {
+            let ran = list(&self.seen, "turns")
+                .iter()
+                .any(|t| t["body"]["binding"] == binding["number"]);
+            // Each is checked as if in force: a later bind voids it.
+            let mut alone = binding.clone();
+            alone.as_object_mut().map(|b| b.remove("void"));
+            let fits = rules.is_null()
+                || work::config(&self.name, &json!({"bindings":[alone]}), rules, None).is_ok();
+            if !self.cleared() && !ran && fits {
+                state_bound(bus, &self.name, &binding, rules).await?;
+            }
+            self.stated.insert(binding["number"].as_u64().unwrap());
+        }
         Ok(())
     }
 
@@ -496,9 +519,29 @@ impl Bound {
         }
         let now = bus.hub.clock().now();
         let cut = self.seen.get("turn").is_some();
-        let debt = bindings::due(&self.seen, host, now);
-        let notes = !self.pending.is_empty() && tree == Tree::Free && !self.over();
-        if (cut && self.seen["turn"]["round"] != true) || (!cut && debt.is_none() && !notes) {
+        // A closure waits for every round end owed here: removing the place
+        // would lose that work (roles, close). Its debt is tried each hour.
+        let closes = |d: &Delivery| {
+            d.message
+                .as_ref()
+                .is_ok_and(|m| work::ends_task(m, &self.seat))
+        };
+        let closing = self.seen.get("closing").is_some() || self.pending.iter().any(closes);
+        let debt = bindings::due(&self.seen, host, now, closing);
+        let owes = bindings::owing(&self.seen, host).next().is_some();
+        let again = self.seen.get("closing").filter(|c| {
+            !owes
+                && tree == Tree::Free
+                && kit::clock::parse_stamp(c["at"].as_str().unwrap_or_default())
+                    .is_none_or(|at| now - at >= CLOSE_AGAIN)
+        });
+        let notes = !self.pending.is_empty()
+            && tree == Tree::Free
+            && !self.over()
+            && self.seen.get("closing").is_none();
+        if (cut && self.seen["turn"]["round"] != true)
+            || (!cut && debt.is_none() && !notes && again.is_none())
+        {
             return Ok(());
         }
         let cfg = match work::config(&self.name, &self.seen, &state.rules, None) {
@@ -527,9 +570,39 @@ impl Bound {
                 control: None,
                 note: None,
                 owing: Some(debt),
+                again: false,
                 rules,
             };
             let job = order.job(bus).await?.context("no job")?;
+            if matches!(
+                work::begin(bus, &self.doc, &job, None, rules).await?,
+                work::Begun::Started
+            ) {
+                let (doc, name) = (self.doc.clone(), self.name.clone());
+                let job = (job.id.clone(), job);
+                self.running = Some(work::run(bus, opts, cfg, doc, job, name, turns));
+            }
+            return self.look(bus).await;
+        }
+        if let Some(closing) = again {
+            // The close runs again with the note that it ran for.
+            let id = closing["note"].as_str().context("no closing note")?;
+            let Some(msg) = bus.hub.fetch(id).await? else {
+                tracing::warn!("{}: the closing note {id} is gone", self.name);
+                return Ok(());
+            };
+            let order = work::Order {
+                cfg: &cfg,
+                value: &self.seen,
+                control: None,
+                note: Some((&msg, 1)),
+                owing: None,
+                again: true,
+                rules,
+            };
+            let Some(job) = order.job(bus).await? else {
+                return Ok(());
+            };
             if matches!(
                 work::begin(bus, &self.doc, &job, None, rules).await?,
                 work::Begun::Started
@@ -550,12 +623,18 @@ impl Bound {
                 i += 1;
                 continue;
             }
+            let last = work::ends_task(msg, &self.seat);
+            if last && owes {
+                i += 1;
+                continue;
+            }
             let order = work::Order {
                 cfg: &cfg,
                 value: &self.seen,
                 control: None,
                 note: Some((msg, d.delivered)),
-                owing,
+                owing: if last { None } else { owing },
+                again: false,
                 rules,
             };
             let Some(job) = order.job(bus).await? else {
@@ -594,10 +673,15 @@ impl Bound {
             return Ok(());
         }
         let binding = bindings::in_force(&self.seen).context("no binding")?;
+        let cfg = work::config(&self.name, &self.seen, &state.rules, None);
+        if self.worker() && self.running.is_none() && !state.invalid {
+            cfg.as_ref()
+                .map_err(|e| anyhow::anyhow!("the binding in force cannot run: {e:#}"))?;
+        }
         let mut body = seat_event(&self.name, binding, &state.rules, "idle")?;
         body["activity"] = json!(self.activity.advertise());
         body["binding"] = json!({"number":binding["number"],"host":binding["host"]});
-        let hold = work::config(&self.name, &self.seen, &state.rules, None)
+        let hold = cfg
             .ok()
             .and_then(|cfg| state.holding(&cfg, &seat::task(&self.seat)));
         let queued = self.pending.len();
@@ -636,6 +720,17 @@ impl Bound {
         self.serves(host) && !self.over()
     }
 
+    /// Whether the drain may answer for this worker: it has nothing here,
+    /// its binding can run nothing, or it serves and its held statement is out.
+    pub(super) fn settled_for_drain(&self, host: &str, rules: &Value) -> bool {
+        !self.here(host)
+            || self.over()
+            || (self.running.is_none()
+                && !rules.is_null()
+                && work::config(&self.name, &self.seen, rules, None).is_err())
+            || (self.serves(host) && self.said["state"] == "held")
+    }
+
     /// What this worker does to the tree of its task on this host.
     fn tree_state(&self, host: &str) -> Tree {
         let here = self.here(host);
@@ -669,15 +764,16 @@ pub(super) fn turn_event(turn: &Value) -> Value {
 /// A note of a cleared seat ends as a drop that names the clearing of `name`.
 pub(super) async fn drop_note(bus: &Bus, name: &str, at: u64, msg: &Message) -> Result<()> {
     let key = dispatch::note_key(&msg.env.id);
-    loop {
+    let dropped = loop {
         let old = bus.hub.doc_get(&key).await?;
         let mut note = match &old {
             Some(d) => d.value.clone(),
             // The seat whose document the revision is of.
             None => json!({"seat":seat::parts(name)?,"note":msg.env.id,"seq":msg.place.seq}),
         };
-        if note.get("end").is_some() {
-            break;
+        // An end that a turn wrote is that turn's: there is no drop to state.
+        if let Some(end) = note.get("end") {
+            break end["kind"] == "drop" && end.get("cleared").is_some();
         }
         note["end"] = json!({"kind":"drop","cleared":{"revision":at},
             "at":utc_stamp(bus.hub.clock().now())});
@@ -686,11 +782,14 @@ pub(super) async fn drop_note(bus: &Bus, name: &str, at: u64, msg: &Message) -> 
             Err(kit::HubError::Conflict { .. }) => continue,
             other => {
                 other?;
-                break;
+                break true;
             }
         }
+    };
+    if dropped {
+        completion::dropped(bus, name, msg).await?;
     }
-    completion::dropped(bus, name, msg).await
+    Ok(())
 }
 
 pub(super) async fn next(bound: &mut BTreeMap<String, Bound>) -> (String, Result<Step>) {
@@ -743,10 +842,14 @@ pub(super) async fn late(bus: &Bus, d: Delivery) -> Result<()> {
     if let Some(seat @ Seat::Worker { .. }) = msg.env.recipient() {
         let name = seat::key(&seat)?;
         if let Some(doc) = bus.hub.doc_get(&seat::document(&name)).await?
-            && drained(&doc.value)
             && bindings::host(&doc.value) == Some(bus.host()?)
             && let Some(at) = doc.value["cleared_by"]["revision"].as_u64()
         {
+            if !drained(&doc.value) {
+                // The worker's own inbox may take it, or close first: this
+                // inbox looks again after the drain could have come.
+                return Ok(d.nak(std::time::Duration::from_secs(30)).await?);
+            }
             drop_note(bus, &name, at, msg).await?;
             return Ok(d.ack().await?);
         }
@@ -860,6 +963,19 @@ impl Bridge {
                     .push((b.name.clone(), b.tree_state(host)));
             }
         }
+        // A seat whose document could not be read may run or owe there: its
+        // tree is reserved until the next beat reads it.
+        for name in &self.astray {
+            if !self.bound.contains_key(name)
+                && let Ok(seat) = seat::parts(name)
+                && let Some(tree) = seat::tree(&seat, host)
+            {
+                trees
+                    .entry(tree)
+                    .or_default()
+                    .push((name.clone(), Tree::Busy));
+            }
+        }
         trees
     }
 
@@ -960,14 +1076,23 @@ impl Bridge {
                 let mut old = doc.revision.is_some().then(|| doc.value.clone());
                 // A turn that `--over` writes over is settled first: its note
                 // is fenced, and the start of one that ran is published.
+                // Whether it would write at all builds no end: that needs the
+                // turn's start, which the cut may have to rebuild.
                 let mut admitted = true;
+                let mut answered = None;
                 let displaces = matches!(
-                    bindings::bind(old.as_ref(), body, &msg.env.id, host, true, now)?,
+                    bindings::bind(old.as_ref(), body, &msg.env.id, host, false, now)?,
                     bindings::Bind::Write(_)
                 ) && old.as_ref().is_some_and(|v| v.get("turn").is_some());
                 if displaces && let Some(value) = &mut old {
                     match work::cut(&self.bus, value, &self.state.rules).await? {
-                        Some(work::Cut::Admitted(turn)) => value["turn"] = turn,
+                        Some(work::Cut::Admitted(turn)) => {
+                            // The note ran: what it answered is settled here.
+                            if let Some(note) = turn["notes"][0].as_str() {
+                                answered = self.bus.hub.fetch(note).await?;
+                            }
+                            value["turn"] = turn;
+                        }
                         Some(work::Cut::Not) => admitted = false,
                         None => {}
                     }
@@ -975,7 +1100,10 @@ impl Bridge {
                 match bindings::bind(old.as_ref(), body, &msg.env.id, host, admitted, now)? {
                     bindings::Bind::Done => break,
                     bindings::Bind::Refused(why) => return Ok(Reply::refused(why)),
-                    bindings::Bind::Write(next) => {
+                    bindings::Bind::Write(mut next) => {
+                        if let Some(note) = &answered {
+                            dispatch::clear_answers(&mut next, note);
+                        }
                         if !void {
                             if self.state.invalid || self.state.rules.is_null() {
                                 return Ok(Reply::refused("the rules could not be read"));
@@ -1011,5 +1139,65 @@ impl Bridge {
             self.track(&name).await;
         }
         Ok(Reply::done())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(id: &str) -> Message {
+        let (env, body) = Draft::new("note.assign", json!({"text":"work"}))
+            .id(id)
+            .stamp("coordinator", &kit::ScriptedClock::at_epoch());
+        Message {
+            env,
+            body,
+            place: kit::Place::new("notes", 3),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_is_stated_only_for_a_note_that_a_drop_ended() {
+        let contracts = std::path::PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+        };
+        let name = "worker.impl.demo.12";
+        let seat = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let ran = json!({"seat":seat,"note":"ran","seq":2,
+            "end":{"kind":"turn","turn":"20261218T000000Z-one-impl-demo-12-1","at":"20261218T000000Z"}});
+        bus.hub
+            .doc_create("doc.bridge.note.ran", ran)
+            .await
+            .unwrap();
+        drop_note(&bus, name, 7, &note("ran")).await.unwrap();
+        assert!(p.hub.stored().is_empty());
+        let end = &bus
+            .hub
+            .doc_get("doc.bridge.note.ran")
+            .await
+            .unwrap()
+            .unwrap()
+            .value["end"];
+        assert_eq!(end["kind"], "turn");
+        // A note with no end gets the drop, stated once however often.
+        for _ in 0..2 {
+            drop_note(&bus, name, 7, &note("late")).await.unwrap();
+        }
+        let doc = bus
+            .hub
+            .doc_get("doc.bridge.note.late")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.value["end"]["cleared"]["revision"], 7);
+        let stated = p.hub.stored();
+        assert_eq!(stated.len(), 1);
+        assert_eq!(stated[0].decode().unwrap().body["note"], "late");
     }
 }

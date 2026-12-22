@@ -82,9 +82,10 @@ pub(super) fn attempted(value: &Value, end: &Value) -> bool {
 }
 
 /// The debt that a run alone takes up now: the newest that no run took up.
-/// A push of the tree pays every debt before it too. A task that is over has
-/// no next note to take it up, so its newest debt is tried again each hour.
-pub(super) fn due<'a>(value: &'a Value, host: &str, now: Time) -> Option<&'a Value> {
+/// A push of the tree pays every debt before it too. A task that is over, or
+/// whose closure waits (`closing`), has no next note to take it up, so its
+/// newest debt is tried again each hour.
+pub(super) fn due<'a>(value: &'a Value, host: &str, now: Time, closing: bool) -> Option<&'a Value> {
     let owed: Vec<_> = owing(value, host).collect();
     if let Some(debt) = owed.iter().rev().find(|t| !attempted(value, &t["id"])) {
         return Some(debt);
@@ -92,8 +93,8 @@ pub(super) fn due<'a>(value: &'a Value, host: &str, now: Time) -> Option<&'a Val
     let newest = owed.last()?;
     let tried = attempt(value, &newest["id"])?;
     let at = kit::clock::parse_stamp(tried["body"]["ended_at"].as_str()?)?;
-    (value.get("ended").is_some() && value["cleared"] != true && now - at >= RETRY)
-        .then_some(newest)
+    let over = value.get("ended").is_some() || closing;
+    (over && value["cleared"] != true && now - at >= RETRY).then_some(newest)
 }
 
 const RETRY: chrono::Duration = chrono::Duration::hours(1);
@@ -263,6 +264,12 @@ pub(super) fn append(value: &mut Value, mut binding: Value) -> Result<()> {
 pub(super) fn fits(rules: &Value, request: &Value, host: &str) -> std::result::Result<(), String> {
     let role = &request["worker"]["role"];
     if role == "pin" {
+        if ["account", "model", "session"]
+            .iter()
+            .any(|key| request.get(*key).is_some())
+        {
+            return Err("a pin worker's binding is of its host alone".into());
+        }
         return Ok(());
     }
     let (Some(account), Some(model)) = (request["account"].as_str(), request["model"].as_str())
@@ -447,20 +454,25 @@ mod tests {
             end("a", "one", "20261217T200000Z", None),
             end("b", "one", "20261217T210000Z", None),
         ]);
-        assert_eq!(due(&doc, "one", now()).unwrap()["id"], "b");
-        assert!(due(&doc, "two", now()).is_none());
+        assert_eq!(due(&doc, "one", now(), false).unwrap()["id"], "b");
+        assert!(due(&doc, "two", now(), false).is_none());
         let turns = doc["turns"].as_array_mut().unwrap();
         turns.push(end("r", "one", "20261217T233000Z", Some("b")));
         // `a` was never taken up alone, but a push for `b` pays it too.
-        assert_eq!(due(&doc, "one", now()).unwrap()["id"], "a");
+        assert_eq!(due(&doc, "one", now(), false).unwrap()["id"], "a");
         let turns = doc["turns"].as_array_mut().unwrap();
         turns.push(end("s", "one", "20261217T233000Z", Some("a")));
-        assert!(due(&doc, "one", now()).is_none());
+        assert!(due(&doc, "one", now(), false).is_none());
         doc["ended"] = json!({"seq":3});
-        assert!(due(&doc, "one", now()).is_none());
+        assert!(due(&doc, "one", now(), false).is_none());
         let later = now() + chrono::Duration::hours(1);
-        assert_eq!(due(&doc, "one", later).unwrap()["id"], "b");
+        assert_eq!(due(&doc, "one", later, false).unwrap()["id"], "b");
+        // A closure that waits retries it the same way, before the task ends.
+        let mut waiting = doc.clone();
+        waiting.as_object_mut().unwrap().remove("ended");
+        assert!(due(&waiting, "one", later, false).is_none());
+        assert_eq!(due(&waiting, "one", later, true).unwrap()["id"], "b");
         doc["cleared"] = json!(true);
-        assert!(due(&doc, "one", later).is_none());
+        assert!(due(&doc, "one", later, false).is_none());
     }
 }

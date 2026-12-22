@@ -430,7 +430,7 @@ impl Bridge {
                                 }
                             }
                         } else {
-                            let reply = self.answer_soft_limit(&r.msg).await?;
+                            let reply = self.answer_run(&r.msg).await;
                             let _ = r.reply.send(reply);
                         }
                     }

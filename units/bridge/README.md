@@ -42,24 +42,34 @@ read, and every write is guarded by its revision.
 
 A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
-worker or a topic waits while the text is not whole. A first-round review
-starts a new session even where one is saved. A turn's family is the rules'
-`models.<model>.family`; a topic may take its row's `family`.
+worker or a topic waits while the text is not whole. A first-round review of
+any reviewer role starts a new session even where one is saved. A turn's
+family is the rules' `models.<model>.family`, and a model without a row takes
+no work. Only a topic binding that names no model takes its row's `family`. A
+binding that no turn could run under, such as a pin with a login, is neither
+stated nor served. Each binding of this host that a bind wrote is stated once.
 
 A writer's turn starts at the newest link of the task's branch across the
 writers' documents. The bridge runs alone the newest owed round end that no
 run took up. If the forge refuses it again, the next note's turn takes it
 up, with the refusal. A push pays every debt of its host; each keeps its own
-committed head. An ended task's debt is tried again each hour, and the
-clearing waits for it. Work that `--over` left behind stays owed on its
+committed head. An ended or closing task's debt is tried again each hour, and
+the clearing waits for it. A closing note waits while its host owes work. A
+closing turn that ended busy, or that a restart cut short, runs again after
+30 s on a free tree, and the task ends with the one that ran. Work that `--over` left behind stays owed on its
 host and keeps the tree there. A restart that cut a turn short runs the
 turn's round end alone first, then states the turn failed.
 
-A bridge ends its run whose turn a bind took over or back. A bind whose
+A bridge ends its run whose turn a bind took over or back. A bind after a
+note's write settles its answers, and the note does not run. A handoff record
+that neither the document nor its turn names is removed at take. A worker
+whose document cannot be read holds its task's tree. A bind whose
 outcome a failure left unknown is answered at its deadline from
 the document. A cleared worker keeps its inbox for ten quiet beats, then
 marks `cleared_by.drained` and closes it. The bridge's `late-notes` inbox
-drops later notes of drained workers here and terminates the rest.
+naks a cleared worker's note until it drains, then drops it, and terminates
+the rest. A restart drain answers stopped once each worker here is over, can
+run nothing, or has stated held.
 
 Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 `first` and `notice`; `cleared_by.revision`, the clearing that is

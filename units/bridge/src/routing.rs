@@ -126,7 +126,7 @@ impl Bridge {
             return Ok(());
         }
         let answer = if valid(&self.bus, &msg) {
-            self.answer_soft_limit(&msg).await?
+            self.answer_run(&msg).await
         } else {
             Reply::refused("invalid run request")
         };
@@ -172,6 +172,7 @@ mod tests {
                 RULES,
                 json!({
                     "accounts":{"login":{"host":"first","user":"user","runtime":"codex"}},
+                    "models":{"model-a":{"family":"gpt"}},
                     "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}]
                 }),
             )

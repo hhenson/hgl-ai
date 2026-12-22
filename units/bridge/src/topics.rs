@@ -266,22 +266,25 @@ impl SeatRt {
         let rules = bus.hub.doc_get(RULES).await?.context("no rules")?;
         self.follow(bus, &doc, &topic, &rules).await?;
         if last && !(distils && !list(&value, "turns").is_empty()) {
-            value = {
-                let mut doc = doc.lock().await;
+            // The topic ends with no turn. Its clearing drops this note. A
+            // send of the topic that closure would retire is confirmed first,
+            // checked again at the revision that the closing write replaces.
+            let mut doc = doc.lock().await;
+            loop {
                 doc.reload(bus).await?;
-                doc.value.clone()
-            };
-            // A send of the topic that closure would retire is confirmed first.
-            let journal = dispatch::journal(bus, &seat::document(name), &value).await?;
-            if dispatch::publishing(&value, &journal, &msg) {
-                return Ok(Taken::Waits);
+                let journal = dispatch::journal(bus, &seat::document(name), &doc.value).await?;
+                if dispatch::publishing(&doc.value, &journal, &msg) {
+                    return Ok(Taken::Waits);
+                }
+                let Some(next) = close(&doc.value, &msg, now) else {
+                    break;
+                };
+                if doc.save_if_current(bus, next).await? {
+                    break;
+                }
             }
-            // The topic ends with no turn. Its clearing drops this note.
+            drop(doc);
             self.answered(bus, &msg).await?;
-            doc.lock()
-                .await
-                .amend(bus, &|value: &Value| Ok(close(value, &msg, now)))
-                .await?;
             return Ok(Taken::Waits);
         }
         value = {
@@ -310,6 +313,7 @@ impl SeatRt {
             control: Some((&self.cfg, topics)),
             note: Some((&msg, delivered)),
             owing: None,
+            again: false,
             rules: state.revision,
         };
         let Some(job) = order.job(bus).await? else {

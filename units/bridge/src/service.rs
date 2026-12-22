@@ -82,9 +82,13 @@ pub(super) async fn bind_written(bus: &Bus, msg: &Message) -> Result<bool> {
     Ok(if msg.body["void"] == true {
         list("voided").contains(&msg.body["number"])
     } else {
-        list("bindings")
-            .iter()
-            .any(|b| b["step"] == msg.body["step"] && b["number"] == msg.body["number"])
+        // As the bind itself decides a step done (`bindings::bind`).
+        list("bindings").iter().any(|b| {
+            b["step"] == msg.body["step"]
+                && ["number", "host", "account", "model"]
+                    .iter()
+                    .all(|key| b[*key] == msg.body[*key])
+        })
     })
 }
 
@@ -215,6 +219,11 @@ impl Bridge {
                     && self.turns.is_empty()
                     && self.chores.is_empty()
                     && self.bound.values().all(|b| b.running.is_none())
+                    && self
+                        .bound
+                        .values()
+                        .all(|b| b.settled_for_drain(host, &self.state.rules))
+                    && self.astray.is_empty()
                     && self.state.unavailable.is_empty()
                     && self.state.retiring_docs.is_empty()
                     && self.state.retirements.is_empty()
@@ -325,7 +334,20 @@ impl Bridge {
         self.retire(seat.doc, seat._lock).await
     }
 
-    pub(super) async fn answer_soft_limit(&mut self, msg: &Message) -> Result<Reply> {
+    /// A request's answer. A seat that moves or changes under it is the
+    /// request's failure alone: the asker asks again, and a saved reply
+    /// answers a repeat of one that was decided.
+    pub(super) async fn answer_run(&mut self, msg: &Message) -> Reply {
+        match self.answer_soft_limit(msg).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                tracing::warn!("run request {} not answered: {error:#}", msg.env.id);
+                Reply::refused("the seat changed while answering: ask again")
+            }
+        }
+    }
+
+    async fn answer_soft_limit(&mut self, msg: &Message) -> Result<Reply> {
         let body = &msg.body;
         if let Some(wait) = body.get("wait") {
             let Some(record) = self.document_of(&wait["seat"])? else {
@@ -443,6 +465,43 @@ impl RunningTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_bind_is_done_only_for_the_binding_that_its_step_wrote() {
+        let contracts = PathBuf::from("../../contracts");
+        let p = kit::testing::player::Player::new(std::slice::from_ref(&contracts)).unwrap();
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(p.contracts)),
+            publications: Default::default(),
+            bound: Default::default(),
+        };
+        let worker = json!({"kind":"worker","role":"impl","repo":"demo","issue":12});
+        let binding = json!({"number":1,"host":"one","account":"login","model":"model-a",
+            "step":"dec-1","request":"r"});
+        let doc = json!({"seat":worker,"repo":"demo","issue":12,"bindings":[binding]});
+        bus.hub
+            .doc_create("doc.bridge.seat.worker.impl.demo.12", doc)
+            .await
+            .unwrap();
+        let ask = |body: Value| {
+            let (env, body) = Draft::new("req.bridge.bind", body)
+                .stamp("coordinator", &kit::ScriptedClock::at_epoch());
+            Message {
+                env,
+                body,
+                place: kit::Place::new("requests", 1),
+            }
+        };
+        let same = json!({"worker":worker,"number":1,"host":"one","account":"login",
+            "model":"model-a","step":"dec-1"});
+        assert!(bind_written(&bus, &ask(same.clone())).await.unwrap());
+        for (key, other) in [("host", "two"), ("account", "other"), ("model", "model-b")] {
+            let mut body = same.clone();
+            body[key] = json!(other);
+            assert!(!bind_written(&bus, &ask(body)).await.unwrap(), "{key}");
+        }
+    }
 
     #[derive(Clone, Copy)]
     enum ReplayPhase {

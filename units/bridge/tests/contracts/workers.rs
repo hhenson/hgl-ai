@@ -216,6 +216,15 @@ impl W {
         assert_eq!(m.body["state"], "accepted");
     }
 
+    /// Step the clock `n` beats. Each beat writes the control seat's lease.
+    async fn beats(&self, n: usize) {
+        for _ in 0..n {
+            let seen = self.h.p.hub.writes().len();
+            self.h.p.clock.advance(chrono::Duration::seconds(31));
+            self.h.p.hub.until(|hub| hub.writes().len() > seen).await;
+        }
+    }
+
     /// Wait for the newest write of a document that `ready` takes.
     async fn until(&self, name: &str, ready: impl Fn(&Value) -> bool) -> Value {
         self.h
@@ -589,7 +598,8 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
         json!({"host":PLAYED_HOST,"refusal":"hook declined","committed":H1})
     );
     // Another worker of the task waits for the tree. Once it has the note,
-    // a request that the same loop answers after it is a scheduling step.
+    // a bind that names this host, which this loop alone answers, and a beat
+    // are scheduling steps. Either bridge may take a run request.
     let review = w
         .note("review", "look", "note.review", json!({"text":"look"}))
         .await;
@@ -601,6 +611,9 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
                 .any(|e| e.body["note"] == "look" && e.body["state"] == "taken")
         })
         .await;
+    w.bind("review", 1).await;
+    w.beats(1).await;
+    // The owing host keeps the worker: a bind elsewhere is not done.
     let reply = w.ask(there("impl", 2)).await;
     assert_ne!(reply["state"], "done", "{reply}");
     let reviewer = w.h.doc("doc.bridge.seat.worker.review.demo.12").await;
@@ -1276,15 +1289,26 @@ async fn a_bound_statement_that_fails_after_the_write_is_done_and_stated_later()
     let reply = w.ask(here("impl", 1)).await;
     assert_eq!(reply["state"], "done", "{reply}");
     assert!(w.seats("bound").is_empty());
+    // Another bind before the retry: neither statement is lost.
+    let reply = w.ask(here("impl", 2)).await;
+    assert_eq!(reply["state"], "done", "{reply}");
     w.h.p.clock.advance(chrono::Duration::seconds(31));
     w.h.p
         .hub
         .until(|hub| {
             messages(hub, "evt.bridge.seat")
                 .iter()
-                .any(|e| e.body["state"] == "bound")
+                .filter(|e| e.body["state"] == "bound")
+                .count()
+                == 2
         })
         .await;
+    let numbers: Vec<_> = w
+        .seats("bound")
+        .iter()
+        .map(|b| b["binding"]["number"].clone())
+        .collect();
+    assert_eq!(numbers, [json!(1), json!(2)]);
     // The seat loop goes on.
     let place = w.assign("after").await;
     w.h.ack(&place).await;
@@ -1504,21 +1528,23 @@ async fn a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop() {
         .await;
     w.until(DOC, |d| d.get("cleared_by").is_some()).await;
     w.h.ack(&landed).await;
-    // Each beat writes the control seat's lease. Ten quiet beats drain the worker.
-    for _ in 0..11 {
-        let seen = w.h.p.hub.writes().len();
-        w.h.p.clock.advance(chrono::Duration::seconds(31));
-        w.h.p.hub.until(|hub| hub.writes().len() > seen).await;
-    }
+    // Before the drain the worker's inbox drops a note. The late inbox gives
+    // it back for later, and does not end it.
+    let early = w.assign("early").await;
+    w.h.ack(&early).await;
+    w.h.p
+        .hub
+        .until(|hub| hub.events(&early).iter().any(|e| matches!(e, Ev::Nak(_))))
+        .await;
+    assert!(!w.h.p.hub.events(&early).contains(&Ev::Term));
+    // Ten quiet beats drain the worker.
+    w.beats(11).await;
     let doc = w.until(DOC, |d| d["cleared_by"]["drained"] == true).await;
     assert_eq!(doc["cleared"], true);
     // Its inbox is closed: the bridge's late inbox drops the note.
     let late = w.assign("late").await;
     w.h.ack(&late).await;
     assert_eq!(w.h.doc("doc.bridge.note.late").await["end"]["kind"], "drop");
-    let dropped = w.h.events("evt.bridge.note").pop().unwrap();
-    assert_eq!(dropped.body["note"], "late");
-    assert_eq!(dropped.body["end"], "drop");
     running.stop().await.unwrap();
     // A restart does not open it again, and drops the next one the same way.
     let running = w.start().await;
@@ -1529,6 +1555,16 @@ async fn a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop() {
         "drop"
     );
     assert_eq!(w.roles.runs().len(), 2);
+    // A note that a turn ended is not stated dropped, and each drop once,
+    // though the late inbox read every note again after the restart.
+    let mut drops: Vec<_> =
+        w.h.events("evt.bridge.note")
+            .into_iter()
+            .filter(|e| e.body["end"] == "drop")
+            .map(|e| e.body["note"].as_str().unwrap().to_owned())
+            .collect();
+    drops.sort();
+    assert_eq!(drops, ["early", "late", "later"]);
     running.stop().await.unwrap();
     w.check();
 }
@@ -1559,5 +1595,392 @@ async fn a_turn_displaced_under_its_live_bridge_stops_no_other_seat() {
     assert_eq!(w.roles.runs().len(), 2);
     running.stop().await.unwrap();
     second.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
+    let mut w = W::new().await;
+    let path = contracts().join("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    let mut doc: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    // Its host is gone. Only the turn's note end says that it ran.
+    let last = doc["bindings"].as_array().unwrap().len() - 1;
+    doc["bindings"][last]["host"] = json!("third");
+    doc["bindings"][last]["account"] = json!("login");
+    doc["bindings"][last]["model"] = json!("model-a");
+    doc.as_object_mut().unwrap().remove("handoff");
+    let number = doc["bindings"][last]["number"].as_u64().unwrap() + 1;
+    let turn = doc["turn"].clone();
+    assert!(turn.get("start").is_none());
+    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+    hub.doc_create(DOC, doc).await.unwrap();
+    let note = format!("doc.bridge.note.{}", turn["notes"][0].as_str().unwrap());
+    hub.doc_create(
+        &note,
+        json!({"seat":worker("impl"),"note":turn["notes"][0],
+        "end":{"kind":"turn","turn":turn["id"],"at":turn["started_at"]}}),
+    )
+    .await
+    .unwrap();
+    let (second, _theirs) = w.second().await;
+    let mut over = there("impl", number);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("turn").is_none());
+    let end = doc["turns"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(end["id"], turn["end_id"]);
+    assert_eq!(end["body"]["outcome"], "displaced");
+    assert_eq!(end["body"]["family"], "gpt");
+    let start = &w.turns("started")[0].body;
+    assert_eq!(start["id"], turn["id"]);
+    assert_eq!(start["host"], "third");
+    // The interrupted writer started at the last link before it.
+    assert_eq!(start["start_head"], doc["turns"][0]["body"]["end_head"]);
+    second.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (second, theirs) = w.second().await;
+    w.bind("impl", 1).await;
+    // The worker waits on a build. Its answer is the note that races.
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let live = bridge.doc_get(DOC).await.unwrap().unwrap();
+    let mut asked = live.value.clone();
+    asked["asks"] = json!([{"id":"req-0104-7c1e","kind":"build",
+        "turn":"20261217T000000Z-gone","task":{"repo":"demo","issue":12}}]);
+    bridge.doc_update(DOC, asked, live.revision).await.unwrap();
+    let start = w.h.p.hub.gate(&format!("put:{DOC}"));
+    let about = kit::About {
+        ask: Some("req-0104-7c1e".into()),
+        ..demo()
+    };
+    let note = Draft::new("note.build", json!({"text":"built"}))
+        .id("built")
+        .about(about);
+    let builder = w.h.p.connect("builder");
+    let place = builder
+        .send_note_to(&worker("impl"), note)
+        .await
+        .unwrap()
+        .place;
+    // Held before the start's write, then before the write that settles the
+    // answer, after the note's end.
+    start.reached().await;
+    let settle = w.h.p.hub.gate(&format!("put:{DOC}"));
+    start.open();
+    settle.reached().await;
+    let lost = w.h.doc(DOC).await["turn"].clone();
+    assert_eq!(
+        w.h.doc("doc.bridge.note.built").await["end"]["turn"],
+        lost["id"]
+    );
+    let mut over = there("impl", 2);
+    over["over"] = json!(true);
+    let reply = w.ask(over).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    settle.open();
+    w.h.ack(&place).await;
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["asks"], json!([]), "{doc:#}");
+    assert_eq!(doc["turns"][0]["id"], lost["end_id"]);
+    assert_eq!(doc["turns"][0]["body"]["outcome"], "displaced");
+    assert!(w.roles.runs().is_empty());
+    assert!(theirs.runs().is_empty());
+    assert!(w.turns("failed").is_empty());
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closure_waits_for_the_owed_round_end_and_then_closes_without_it() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answer(1, refused(H1));
+    w.roles
+        .answer(2, failed(json!({"owed_end":paid(H1, false)})));
+    w.assign("owing").await;
+    w.until(DOC, |d| d["turns"][1]["published"] == true).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    // The closure does not run while the round end is owed.
+    let landed = w
+        .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+        .await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.note")
+                .iter()
+                .any(|e| e.body["note"] == "landed")
+        })
+        .await;
+    w.beats(1).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    assert!(w.h.doc(DOC).await.get("ended").is_none());
+    // An hour on, the run alone is tried again. It pays, and the close runs.
+    w.roles.answer(
+        3,
+        json!({"outcome":"clean","messages":[],"owed_end":paid(H1, true)}),
+    );
+    w.roles
+        .answers(json!({"outcome":"clean","messages":[],"place_removed":true}));
+    // 115 beats of 31 s are short of the hour since the attempt.
+    w.beats(115).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    w.beats(2).await;
+    w.h.ack(&landed).await;
+    let doc = w.until(DOC, |d| d["cleared"] == true).await;
+    assert!(doc["turns"][0]["owed"]["done"].is_object());
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 4);
+    assert!(runs[2].get("notes").is_none());
+    assert_eq!(runs[3]["notes"][0]["note"]["env"]["id"], "landed");
+    assert!(runs[3].get("owed").is_none());
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_close_runs_again_and_the_task_ends_with_the_one_that_ran() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.roles.answer(
+        2,
+        json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]}),
+    );
+    w.roles
+        .answers(json!({"outcome":"clean","messages":[],"place_removed":true}));
+    let landed = w
+        .note("impl", "landed", "note.landed", json!({"text":"Landed"}))
+        .await;
+    w.h.ack(&landed).await;
+    let doc = w.until(DOC, |d| d["closing"].is_object()).await;
+    assert!(doc.get("ended").is_none());
+    assert_eq!(doc["closing"]["note"], "landed");
+    w.h.p.clock.advance(chrono::Duration::seconds(31));
+    let doc = w.until(DOC, |d| d["cleared"] == true).await;
+    assert_eq!(doc["ended"]["seq"], landed.seq);
+    assert!(doc.get("closing").is_none());
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[2]["notes"], runs[1]["notes"]);
+    // The run again admits no note of its own: it states only its end.
+    let again = &doc["turns"][2]["body"];
+    assert_eq!(again["notes"], json!([]));
+    assert_eq!(
+        w.h.doc("doc.bridge.note.landed").await["end"]["turn"],
+        doc["turns"][1]["body"]["id"]
+    );
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_topic_closure_checks_again_for_a_send_marked_before_its_write() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let running = w.start().await;
+    let place = w.h.send_task("open").await;
+    w.h.ack(&place).await;
+    let turn = w.h.doc(TOPIC).await["turns"][0]["body"]["id"].clone();
+    // The closing write is held after its check.
+    let close = w.h.p.hub.gate(&format!("put:{TOPIC}"));
+    let note = Draft::new("note.closed", json!({"text":"Closed"}))
+        .id("closed")
+        .about(demo());
+    let coordinator = w.h.p.connect("coordinator");
+    let closed = coordinator.send_note("desk", note).await.unwrap().place;
+    close.reached().await;
+    // Meanwhile a replay marks the topic's question for publication.
+    let example = contracts().join("roles/evt.roles.question.v1.examples/ok/ask.json");
+    let example: Value = serde_json::from_slice(&std::fs::read(example).unwrap()).unwrap();
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let live = bridge.doc_get(TOPIC).await.unwrap().unwrap();
+    let mut marked = live.value.clone();
+    let about = json!({"ask":"q-0123abcd","repo":"demo","issue":12});
+    marked["asks"] = json!([{"id":"q-0123abcd","kind":"question","turn":turn,
+        "task":{"repo":"demo","issue":12},"event_id":"ev-0123abcd","operation":"send"}]);
+    marked["events"] = json!([{"id":"ev-0123abcd","kind":"evt.roles.question","v":1,
+        "turn":turn,"sender":format!("bridge.{}", w.h.opts.host),"role":"designer",
+        "about":about,"body":example["body"],"publishing":true}]);
+    bridge
+        .doc_update(TOPIC, marked, live.revision)
+        .await
+        .unwrap();
+    close.open();
+    // The closure waits. The replay at the next beat sends it, then the
+    // topic ends: the send is not retired.
+    w.beats(1).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.roles.question").is_empty())
+        .await;
+    w.beats(1).await;
+    let doc = w.until(TOPIC, |d| d["ended"].is_object()).await;
+    w.h.ack(&closed).await;
+    assert!(
+        w.h.events("evt.roles.question")
+            .iter()
+            .any(|e| e.env.id == "ev-0123abcd"),
+        "{doc:#}"
+    );
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_writer_whose_document_cannot_be_taken_keeps_its_tree() {
+    let mut w = W::new().await;
+    // The implementor's document cannot be taken: it names another seat.
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let mut wrong = json!({"seat":{"kind":"worker","role":"impl","repo":"demo","issue":13},
+        "repo":"demo","issue":12,"bindings":[{"number":1,"host":PLAYED_HOST,
+        "account":"login","model":"model-a","step":"dec-impl-1","request":"r"}]});
+    let made = bridge.doc_create(DOC, wrong.clone()).await.unwrap();
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    w.roles.answers(quiet());
+    let review = w
+        .note("review", "look", "note.review", json!({"text":"look"}))
+        .await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.note")
+                .iter()
+                .any(|e| e.body["note"] == "look")
+        })
+        .await;
+    w.beats(1).await;
+    assert!(w.roles.runs().is_empty());
+    // Once it is read, the tree is free and the reviewer runs.
+    wrong["seat"]["issue"] = json!(12);
+    bridge.doc_update(DOC, wrong, made).await.unwrap();
+    w.beats(1).await;
+    w.h.ack(&review).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let live = bridge.doc_get(DOC).await.unwrap().unwrap();
+    let mut asked = live.value.clone();
+    asked["asks"] = json!([{"id":"old","kind":"build","turn":"20261217T000000Z-gone",
+        "task":{"repo":"demo","issue":12}}]);
+    bridge.doc_update(DOC, asked, live.revision).await.unwrap();
+    // The cancellation's write is held. The seat moves meanwhile.
+    let save = w.h.p.hub.gate(&format!("put:{DOC}"));
+    let body = json!({"wait":{"seat":worker("impl"),"task":{"repo":"demo","issue":12},
+        "ask":"old"},"decision":{"action":"end"},"reason":"cancel"});
+    let id = w.h.p.ask("bridge", "run", body).unwrap();
+    save.reached().await;
+    // The other host starts once this one holds the request: either bridge
+    // may take a run request, and only this one answers it here.
+    let (second, _theirs) = w.second().await;
+    let reply = w.ask(there("impl", 2)).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    save.open();
+    w.h.p
+        .hub
+        .until(|hub| !hub.replies().is_empty() && w.h.p.reply(&id).is_some())
+        .await;
+    assert_eq!(w.h.p.reply(&id).unwrap().body["state"], "refused");
+    // The bridge goes on serving its other seats.
+    w.roles.answers(quiet());
+    let plain = w.h.send("plain").await;
+    w.h.ack(&plain).await;
+    assert_eq!(w.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_drain_waits_for_a_held_statement_that_failed() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    // The control seat's held statement goes out; the worker's fails.
+    w.h.p.hub.cut("evt.bridge.seat", 1);
+    let mut rules = worker_rules();
+    rules["dispatch_hold"] = json!({"holds":[{"id":7,"by":"operator","reason":"maintenance",
+        "at":"20261219T120000Z","host":PLAYED_HOST,"restart":true}]});
+    w.h.change(rules).await;
+    w.beats(2).await;
+    w.h.p
+        .hub
+        .until(|hub| !messages(hub, "evt.bridge.drain").is_empty())
+        .await;
+    let drain = &w.h.events("evt.bridge.drain")[0];
+    assert_eq!(drain.body["outcome"], "stopped");
+    assert!(
+        drain.body["seats"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(worker("impl"))),
+        "{}",
+        drain.body
+    );
+    let held =
+        w.h.events("evt.bridge.seat")
+            .into_iter()
+            .find(|s| s.body["state"] == "held" && s.body["seat"] == json!(worker("impl")))
+            .unwrap();
+    assert!(held.place.seq < drain.place.seq);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stored_pin_binding_with_a_login_is_neither_stated_nor_served() {
+    let mut w = W::new().await;
+    let bridge: std::sync::Arc<dyn hgl_ai_kit::Hub> =
+        std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{}", w.h.opts.host)));
+    let name = "doc.bridge.seat.worker.pin.demo.12";
+    let stored = json!({"seat":worker("pin"),"repo":"demo","issue":12,
+        "bindings":[{"number":1,"host":PLAYED_HOST,"account":"login","model":"model-a",
+            "step":"dec-pin","request":"r"}]});
+    bridge.doc_create(name, stored).await.unwrap();
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answers(quiet());
+    let bump = w
+        .note("pin", "bump", "note.pin", json!({"text":"bump"}))
+        .await;
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.beats(2).await;
+    let pin = |e: &&Message| e.body["seat"]["role"] == "pin";
+    let said: Vec<_> = messages(&w.h.p.hub, "evt.bridge.seat")
+        .iter()
+        .filter(pin)
+        .map(|e| e.body["state"].clone())
+        .collect();
+    assert!(said.is_empty(), "{said:?}");
+    assert!(!w.h.p.hub.events(&bump).contains(&Ev::Ack));
+    assert!(w.roles.runs().iter().all(|r| r["role"] != "pin-updater"));
+    running.stop().await.unwrap();
     w.check();
 }
