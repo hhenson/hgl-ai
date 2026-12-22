@@ -670,7 +670,7 @@ impl Launch {
                 }
             });
         }
-        let before = children_cpu();
+        let mut cpu = None;
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             let Some(((mut child, pid), _hook)) = cancel.launch(|| {
@@ -716,18 +716,20 @@ impl Launch {
             let exited = wait_for_exit(&child);
             *pid.lock().unwrap() = None;
             self.finish(exited.is_ok().then_some(&child));
-            let status = child.wait();
+            let status = reap(&child);
             let line = output
                 .join()
                 .map_err(|_| io::Error::other("cap reader failed"))?;
             exited?;
-            let status = status?
+            let (status, used) = status?;
+            cpu = Some(used);
+            let status = status
                 .code()
                 .ok_or_else(|| io::Error::other("cap interrupted"))?;
             apply_reply(&mut r, status, line?)
         })();
         r.wall = started.elapsed();
-        r.cpu = Some(children_cpu().saturating_sub(before));
+        r.cpu = cpu;
         if cancel.is_cancelled() {
             r.stopped = true;
         } else if let Err(e) = result {
@@ -1118,17 +1120,32 @@ fn busy_retry(mut start: impl FnMut() -> io::Result<Output>) -> io::Result<Outpu
     Err(busy.unwrap_or_else(|| io::Error::other("busy")))
 }
 
-/// User and system time of reaped children so far.
-fn children_cpu() -> Duration {
-    // SAFETY: `ru` is a valid rusage to write into.
+/// Reap `child` with the user and system time of it and what it reaped.
+/// RUSAGE_CHILDREN would also count the steps of other runs. The caller has
+/// closed its stdin and does not wait on it again.
+fn reap(child: &std::process::Child) -> io::Result<(std::process::ExitStatus, Duration)> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut status = 0;
+    // SAFETY: a zeroed rusage is a valid value.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) } != 0 {
-        return Duration::ZERO;
+    loop {
+        // SAFETY: this is our own unreaped child. Both outputs are valid to write.
+        let rc = unsafe { libc::wait4(child.id() as libc::pid_t, &mut status, 0, &mut ru) };
+        if rc >= 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
     }
     let tv = |t: libc::timeval| {
         Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
     };
-    tv(ru.ru_utime) + tv(ru.ru_stime)
+    Ok((
+        std::process::ExitStatus::from_raw(status),
+        tv(ru.ru_utime) + tv(ru.ru_stime),
+    ))
 }
 
 #[cfg(test)]
@@ -1300,6 +1317,40 @@ printf unfinished >&2"#,
                 .unwrap()
                 .ends_with("unfinished")
         );
+    }
+
+    /// hgl-ai#3134
+    #[cfg(feature = "integration")]
+    #[test]
+    fn a_step_counts_no_cpu_time_of_a_step_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // The idle step holds a pipe open from before the busy one starts
+        // until after it has ended.
+        let fifos = Command::new("mkfifo")
+            .args([root.join("begun"), root.join("end")])
+            .status();
+        assert!(fifos.unwrap().success());
+        let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
+        let run = |name: &str, body: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", body]).current_dir(root);
+            let log = root.join(format!("{name}.log"));
+            let launch = launcher.start(name, &[root], &[]).unwrap();
+            launch.run(&cmd, CapSpec::new(1 << 30), &log, &Cancel::default())
+        };
+        let (idle, busy) = std::thread::scope(|s| {
+            let idle = s.spawn(|| run("idle", "echo >begun; read -r line <end"));
+            std::fs::read(root.join("begun")).unwrap();
+            let busy = run("busy", "i=0; while [ $i -lt 800000 ]; do i=$((i+1)); done");
+            std::fs::write(root.join("end"), b"\n").unwrap();
+            (idle.join().unwrap(), busy)
+        });
+        for r in [&idle, &busy] {
+            assert_eq!(r.exit, Some(0), "{r:?}");
+        }
+        let (idle, busy) = (idle.cpu.unwrap(), busy.cpu.unwrap());
+        assert!(idle < busy / 2, "idle {idle:?}, busy {busy:?}");
     }
 
     #[test]
