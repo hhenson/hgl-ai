@@ -138,7 +138,8 @@ struct State {
     /// Every publish, note and request attempt (subject, id), in call order.
     sent_calls: Vec<(String, String)>,
     consumers: HashMap<String, Consumer>,
-    events: Vec<(Place, Ev)>,
+    /// By which consumer, too: each settles a message for itself alone.
+    events: Vec<(String, Place, Ev)>,
     replies: HashMap<String, Message>,
     /// Every reply sent, with its subject, taken or not.
     answered: Vec<(String, Message)>,
@@ -549,9 +550,16 @@ impl MemoryHub {
         self.lock()
             .events
             .iter()
-            .filter(|(p, e)| p == place && *e != Ev::Progress)
-            .map(|(_, e)| e.clone())
+            .filter(|(_, p, e)| p == place && *e != Ev::Progress)
+            .map(|(_, _, e)| e.clone())
             .collect()
+    }
+
+    /// Whether `reader` itself, and not another reader of it, ended the message at `place`.
+    pub fn ended_by(&self, reader: &NoteReader, place: &Place) -> bool {
+        let by =
+            |(c, p, e): &(String, Place, Ev)| *c == reader.consumer && p == place && *e == Ev::Term;
+        self.lock().events.iter().any(by)
     }
 
     /// Each durable of which `unit` holds a stream of notes now, in the
@@ -591,7 +599,7 @@ impl MemoryHub {
 
     pub fn progress_count(&self, place: &Place) -> usize {
         let state = self.lock();
-        let progress = |(p, e): &&(Place, Ev)| p == place && *e == Ev::Progress;
+        let progress = |(_, p, e): &&(String, Place, Ev)| p == place && *e == Ev::Progress;
         state.events.iter().filter(progress).count()
     }
 
@@ -718,8 +726,9 @@ impl MemoryHub {
         self.bump();
     }
 
-    fn record(&self, place: &Place, e: Ev) {
-        self.lock().events.push((place.clone(), e));
+    fn record(&self, consumer: &str, place: &Place, e: Ev) {
+        let event = (consumer.to_owned(), place.clone(), e);
+        self.lock().events.push(event);
         self.bump();
     }
 }
@@ -780,13 +789,17 @@ impl MemoryAck {
     fn first(&self) -> bool {
         !self.settled.swap(true, Ordering::SeqCst)
     }
+
+    fn record(&self, e: Ev) {
+        self.hub.record(&self.consumer, &self.place, e);
+    }
 }
 
 #[async_trait]
 impl Acker for MemoryAck {
     async fn ack(&self) -> Result<()> {
         self.hub.take_cut(&format!("ack:{}", self.place))?;
-        self.hub.record(&self.place, Ev::Ack);
+        self.record(Ev::Ack);
         if self.first() {
             self.hub.settle(&self.consumer, self.order, true);
         }
@@ -794,7 +807,7 @@ impl Acker for MemoryAck {
     }
 
     async fn nak(&self, delay: Duration) -> Result<()> {
-        self.hub.record(&self.place, Ev::Nak(delay));
+        self.record(Ev::Nak(delay));
         if !self.first() {
             return Ok(());
         }
@@ -816,7 +829,7 @@ impl Acker for MemoryAck {
     async fn term(&self) -> Result<()> {
         let point = format!("term:{}/{}", self.place.stream, self.place.seq);
         self.hub.pass(&point).await;
-        self.hub.record(&self.place, Ev::Term);
+        self.record(Ev::Term);
         if self.first() {
             self.hub.settle(&self.consumer, self.order, true);
         }
@@ -824,7 +837,7 @@ impl Acker for MemoryAck {
     }
 
     async fn in_progress(&self) -> Result<()> {
-        self.hub.record(&self.place, Ev::Progress);
+        self.record(Ev::Progress);
         Ok(())
     }
 

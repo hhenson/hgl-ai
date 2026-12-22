@@ -2220,15 +2220,16 @@ async fn an_inbox_closed_before_it_takes_its_note_is_not_played() {
 async fn a_wildcard_inbox_is_given_a_seat_that_it_reads() {
     use futures::StreamExt as _;
     use hgl_ai_kit::SeatKind::{Control, Topic, Worker};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static UNREAD: AtomicUsize = AtomicUsize::new(0);
+    let unread = &UNREAD;
     let run = async |filters: Vec<String>| {
         notes_of(|hub| async move {
             let mut notes = hub.consume("notes", &filters).await.unwrap();
             while let Some(d) = notes.next().await {
                 let d = d.unwrap();
-                match d.message.is_ok() {
-                    true => d.ack().await.unwrap(),
-                    false => d.term().await.unwrap(),
-                }
+                unread.fetch_add(d.message.is_err().into(), Relaxed);
+                d.ack().await.unwrap();
             }
         })
         .await
@@ -2252,6 +2253,60 @@ async fn a_wildcard_inbox_is_given_a_seat_that_it_reads() {
     assert_eq!(
         findings,
         ["rooms reads notes by [\"note.a.b\"], which no seat's notes match"]
+    );
+    assert_eq!(unread.load(Relaxed), 0);
+}
+
+/// A wildcard beside a seat's own inbox ends each note for itself alone, as one for the
+/// notes of seats that are gone does: no refusal by either. What the seat's own inbox ends
+/// is one, and the examples go to it, not to the wildcard (hgl-ai#2540).
+#[tokio::test]
+async fn a_note_is_refused_by_the_inbox_of_its_seat_alone() {
+    use futures::StreamExt as _;
+    let mut roots = contracts();
+    roots.push(data::contracts().join("roles"));
+    let toml = unit_toml("name = \"rooms\"\nconsumes = [\"envelope.v1\", \"note.assign.v1\"]\n");
+    let run = async |refused: &'static str| {
+        contract::service(&roots, &toml, |hub| {
+            let reader = hub.clone();
+            let task = tokio::spawn(async move {
+                let desk = reader.note_inbox("desk", &control("desk")).await.unwrap();
+                let all = reader.consume("all", &["note.control.*".into()]).await;
+                let (mut desk, mut all) = (desk.deliveries, all.unwrap());
+                loop {
+                    let (d, end) = tokio::select! {
+                        d = all.next() => (d.unwrap().unwrap(), true),
+                        d = desk.next() => {
+                            let d = d.unwrap().unwrap();
+                            let end = d.message.as_ref().unwrap().env.kind == refused;
+                            (d, end)
+                        }
+                    };
+                    match end {
+                        true => d.term().await.unwrap(),
+                        false => d.ack().await.unwrap(),
+                    }
+                }
+            });
+            with_task(hub, task, Opening::default())
+        })
+        .await
+    };
+    let report = run("").await;
+    report.assert_clean();
+    let mut played = report.played.iter();
+    assert!(
+        played.any(|p| p == "envelope.v1 to control.played-to"),
+        "{report:?}"
+    );
+    let findings = run("note.x-kit-unread").await.findings;
+    let own = "envelope.v1 to control.desk: rooms refuses a note it takes by its envelope";
+    assert_eq!(findings, [own]);
+    let findings = run("note.assign").await.findings;
+    let example = |f: &String| f.contains("note.assign.v1.examples/ok/") && f.contains("refuses");
+    assert!(
+        !findings.is_empty() && findings.iter().all(example),
+        "{findings:?}"
     );
 }
 

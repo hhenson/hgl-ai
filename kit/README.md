@@ -170,7 +170,9 @@ alone. The player waits for the first inbox, so `prepare` gives what opens it, a
 each inbox that is open, one opened meanwhile too, a note of a kind that no contract names,
 and the first that has taken its own the `ok` examples of the notes in `consumes`. Each open
 inbox has its note at once, so the unit may read them in any order. An inbox is to take each
-and not terminate it; it may hold it. A wildcard is given the note of a seat that it reads.
+and not terminate it; it may hold it. A wildcard is given the note of a seat that it reads,
+made up by the player, and may terminate it, for itself alone; the examples go to an inbox
+that names its seat, where one is open.
 The player ends once the unit, all notes taken, has answered its health. A task of the
 unit's own that opens inboxes is not waited for by that: where a note has it open one, the
 unit's `checks` wait until it is open, or it may not be played. The

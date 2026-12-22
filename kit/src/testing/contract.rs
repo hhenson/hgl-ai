@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::Clock as _;
 use crate::clock::utc_stamp;
 use crate::command::{self, Arg, Command};
-use crate::hub::memory::{Ev, MemoryHub, NoteReader};
+use crate::hub::memory::{MemoryHub, NoteReader};
 use crate::hub::{Hub, Place, matches};
 use crate::service::{Handled, Running, Status};
 use crate::testing::hub_process::OwnedDir;
@@ -245,10 +245,11 @@ where
     }
     end(running, &answering, &name, &mut r).await;
     drop(answering);
-    for (from, place) in notes {
-        if player.hub.events(&place).contains(&Ev::Term) {
+    for sent in notes {
+        if sent.named && player.hub.ended_by(&sent.inbox, &sent.place) {
             r.findings.push(format!(
-                "{from}: {name} refuses a note it takes by its envelope"
+                "{}: {name} refuses a note it takes by its envelope",
+                sent.from
             ));
         }
     }
@@ -259,17 +260,27 @@ where
 /// A note that the player has put on the hub for an inbox.
 struct Sent {
     inbox: NoteReader,
+    /// The inbox names the seat, so the unit serves it ([`names`]).
+    named: bool,
     from: String,
     place: Place,
     /// The example that it is; `None`, it is the inbox's own.
     example: Option<Value>,
 }
 
+/// Whether a filter of `inbox` is `seat`'s own. A wildcard also reads the notes of seats
+/// that the unit does not serve, and the player makes one up for it: to end such a note,
+/// for that inbox alone, is no refusal.
+fn names(inbox: &NoteReader, seat: &str) -> bool {
+    inbox.filters.iter().any(|f| *f == format!("note.{seat}"))
+}
+
 /// The notes of a unit that takes them by their envelopes alone ([`ENVELOPE`]), given to the
 /// inboxes that it has open: to each, as soon as it is open and whichever the unit reads
 /// first, one of a kind that no contract names; and to the first that has taken its own,
-/// each `ok` example of the notes that the unit consumes, one after another. An inbox has
-/// each one given to it, and holds it or settles it as it does. One closed before it took
+/// each `ok` example of the notes that the unit consumes, one after another: to one that
+/// names its seat, where one is open. An inbox has each one given to it, and holds it or
+/// settles it as it does; one that names the seat is not to end it. One closed before it took
 /// its note is waited for no more, and an example goes to the next. The unit does not read
 /// their bodies, so a `bad` example is not given: it is in [`Report::not_run`]. The first
 /// inbox is waited for: the unit has what opens it, such as a seat, by the player's
@@ -284,7 +295,7 @@ async fn give_to_inboxes(
     answering: &Answering,
     unit: &UnitToml,
     r: &mut Report,
-) -> Vec<(String, Place)> {
+) -> Vec<Sent> {
     let mut given = Vec::new();
     let (hub, name, own) = (player.hub.clone(), &unit.name, player.seat.clone());
     let ended = |r: &mut Report| {
@@ -324,10 +335,10 @@ async fn give_to_inboxes(
         for sent in std::mem::take(&mut out) {
             if hub.given(&sent.inbox, &sent.place) > 0 {
                 if sent.example.is_none() {
-                    ready.insert(sent.inbox);
+                    ready.insert(sent.inbox.clone());
                 }
                 r.played.push(sent.from.clone());
-                given.push((sent.from, sent.place));
+                given.push(sent);
             } else if open.contains(&sent.inbox) {
                 out.push(sent);
             } else if let Some(note) = sent.example {
@@ -360,19 +371,26 @@ async fn give_to_inboxes(
             }
         }
         met.extend(open.iter().cloned());
+        // To one that names its seat, where one is open: what it does with them is judged.
+        let seats = open
+            .iter()
+            .filter_map(|i| Some((i, seat_read(&i.filters, &own)?)));
+        let (named, others): (Vec<_>, Vec<_>) = seats.partition(|(i, seat)| names(i, seat));
+        let mut takers = if named.is_empty() { others } else { named }.into_iter();
         if !out.iter().any(|sent| sent.example.is_some())
-            && let Some(inbox) = open.iter().find(|i| ready.contains(*i))
-            && let Some(seat) = seat_read(&inbox.filters, &own)
+            && let Some((inbox, seat)) = takers.find(|(i, _)| ready.contains(*i))
             && let Some((from, note)) = examples.pop_front()
         {
             next.push((inbox, seat, from, note, true));
         }
         for (inbox, seat, from, note, example) in next {
             answered = false;
+            let named = names(inbox, &seat);
             player.seat = seat;
             match player.give(&note, true) {
                 Ok((_, place)) => out.push(Sent {
                     inbox: inbox.clone(),
+                    named,
                     from,
                     place,
                     example: example.then_some(note),
