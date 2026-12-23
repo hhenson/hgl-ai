@@ -50,18 +50,18 @@
               "hold",
               "off"
             ],
-            "description": "Only where `open` is false: the cause of the model that can work again first, the first in the order of the words, and of two with one cause the one with the earliest `until`. `until`, `detail`, `scope`, `window` and `stop_at_pct` are that model's. `off` where `models` is empty. The words are those of a model."
+            "description": "Only where `open` is false: the cause of the model that can work again first, since one is enough: the first of the models' causes in the order that `cause` of a model gives. `until`, `detail`, `scope`, `window` and `stop_at_pct` are that model's. `off` where `models` is empty. The words are those of a model."
           },
           "until": {
             "type": "string",
             "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-            "description": "The earliest time at which the cause can end by itself: the window's reset, the end of the reservation or of the hold; the latest of them where the cause stands more than once. Absent where nothing states one, or where it has passed: then the next reading, or a person, ends it. After a reset the coordinator can still need a new reading."
+            "description": "The earliest time at which the cause can end by itself: the window's reset, the end of the reservation or of the hold. Absent where nothing states one, as for a hold with no end, whatever else has one; and where it has passed. Then the next reading, or a person, ends it. After a reset the coordinator can still need a new reading."
           },
           "detail": {
             "type": "string",
             "minLength": 1,
             "maxLength": 200,
-            "description": "One line for a person: a hold's reason, or the coordinator's own text for the refusal. No reader takes it apart."
+            "description": "One line for a person. hold: the hold's reason and nothing else. Any other cause: the coordinator's own text for the refusal. No reader takes it apart."
           },
           "scope": {
             "type": "string",
@@ -111,18 +111,18 @@
                     "hold",
                     "off"
                   ],
-                  "description": "Only where `open` is false. full: every place of a limit in `accounts` is taken, so it works and takes no more. stop: a window is at the rules' own figure (usage_dispatch.guards, `stop_at_pct`). spent: the vendor's limit is reached. reserved: a reservation of the rules has begun and not ended. unread: no reading says what is left: none at all, one too old, one of another vendor account than the guard names, or none with a figure for the model. signed-out: the login is not signed in (from hgl-ai#3917 on). hold: a dispatch hold on the fleet, the host, the account or every role that the mix offers it for. off: the rules give it no worker: a limit of 0, or no row of the mix. The words are in the order from what ends by itself to what needs a person (hgl-ai#3885). Where several stand against one model, the last of them in this order is stated, since all must end."
+                  "description": "Only where `open` is false. full: every place of a limit in `accounts` is taken, so it works and takes no more. stop: a window is at the rules' own figure (usage_dispatch.guards, `stop_at_pct`). spent: the vendor's limit is reached. reserved: a reservation of the rules has begun and not ended. unread: no reading says what is left: none at all, one too old, one of another vendor account than the guard names, or none with a figure for the model. signed-out: the login is not signed in (from hgl-ai#3917 on). hold: a dispatch hold on the fleet, the host, the account or every role that the mix offers it for; where each role has its own, the hold of the role that is free first. off: the rules give it no worker: a limit of 0, or no row of the mix. Where several stand against one model, two of one word too, the one that ends last is stated, since all must end. The order: `full`; then each with a known end, by its time, where a time that has passed counts as now; then each with no known end. Those that this leaves equal are in the order of the words above, which goes from what ends by itself to what needs a person. `until`, `detail`, `scope`, `window` and `stop_at_pct` are of the one that is stated, and never of another."
                 },
                 "until": {
                   "type": "string",
                   "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-                  "description": "The earliest time at which the cause can end by itself: the window's reset, the end of the reservation or of the hold; the latest of them where the cause stands more than once. Absent where nothing states one, or where it has passed: then the next reading, or a person, ends it. After a reset the coordinator can still need a new reading."
+                  "description": "The earliest time at which the cause can end by itself: the window's reset, the end of the reservation or of the hold. Absent where nothing states one, as for a hold with no end, whatever else has one; and where it has passed. Then the next reading, or a person, ends it. After a reset the coordinator can still need a new reading."
                 },
                 "detail": {
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 200,
-                  "description": "One line for a person: a hold's reason, or the coordinator's own text for the refusal. No reader takes it apart."
+                  "description": "One line for a person. hold: the hold's reason and nothing else. Any other cause: the coordinator's own text for the refusal. No reader takes it apart."
                 },
                 "scope": {
                   "type": "string",
@@ -149,6 +149,36 @@
                   "type": "integer",
                   "minimum": 0,
                   "description": "The limit of this model on the account in doc.rules `accounts`, in workers. Absent: none of its own."
+                },
+                "stops": {
+                  "type": "array",
+                  "description": "The rules' own stop figures for this model on the account, whether it is open or not, so that a reader can mark them beside what is used: one for each window that a guard of usage_dispatch for the account and the model gives a `stop_at_pct`, and the lowest where two give one. By scope and then by window. Absent: none, so only the vendor's limit stops it.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "scope": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "The window's scope, as in `buckets` of doc.usage.account."
+                      },
+                      "window": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "The window's name, as in `buckets` of doc.usage.account."
+                      },
+                      "stop_at_pct": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 100,
+                        "description": "The percent used at which the rules stop the window."
+                      }
+                    },
+                    "required": [
+                      "scope",
+                      "window",
+                      "stop_at_pct"
+                    ]
+                  }
                 }
               },
               "required": [

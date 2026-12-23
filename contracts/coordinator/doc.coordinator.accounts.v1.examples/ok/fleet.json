@@ -17,12 +17,31 @@
           "scope": "all",
           "window": "week",
           "stop_at_pct": 65,
-          "workers": 2
+          "workers": 2,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "5h",
+              "stop_at_pct": 90
+            },
+            {
+              "scope": "all",
+              "window": "week",
+              "stop_at_pct": 65
+            }
+          ]
         },
         "claude-haiku-5-5": {
           "open": true,
           "workers": 1,
-          "limit": 2
+          "limit": 2,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "week",
+              "stop_at_pct": 80
+            }
+          ]
         }
       }
     },
