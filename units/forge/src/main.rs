@@ -1,17 +1,23 @@
 use hgl_ai_forge::adaptor::{Receiver, Settings};
+use hgl_ai_forge::command::Issues;
 use hgl_ai_kit::{UtcClock, hub::nats::NatsHub, settings};
+use std::process::{ExitCode, Termination as _};
 use std::sync::Arc;
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // Git runs this program as a hook of the forge's repositories. It has a
     // hub identity of its own and no API token there.
     if let Some((first, rest)) = args.split_first()
         && first == "receive"
     {
-        return hgl_ai_forge::receiver::run(rest);
+        return hgl_ai_forge::receiver::run(rest).report();
     }
-    adaptor()
+    // The front passes its group word on, also after `help`.
+    if args.iter().take(2).any(|arg| arg == "issues") {
+        return hgl_ai_kit::command::main(&Issues);
+    }
+    adaptor().report()
 }
 
 #[tokio::main(flavor = "current_thread")]

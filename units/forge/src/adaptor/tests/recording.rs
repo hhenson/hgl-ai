@@ -9,6 +9,9 @@ const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
+    // No worker of the copy runs here, and nothing can be written at this place.
+    let place = Some("/dev/null/copy".into());
+    let find = find::Texts::new(vec![repo.clone()], place, FindFigures::default(), None);
     let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
         docs: risk::Documents::new(&repos, Figures::default(), None),
@@ -16,6 +19,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
+        find,
         later: Default::default(),
         writes: write::Writes::new(WriteFigures::default(), None),
         rows: ready::Rows::new(Default::default(), None),
@@ -153,6 +157,10 @@ async fn contracts_for_signed_facts_and_read() {
     let dir = contracts();
     let path = dir.path().join("unit.toml");
     std::fs::write(&path, include_str!("../../../unit.toml")).unwrap();
+    // Its `after` is of another adaptor's search: `issues` has that one refused.
+    let next = "forge/req.forge.find.v1.examples/ok/every-field.json";
+    std::fs::remove_file(dir.path().join(next)).unwrap();
+    let copy = dir.path().join("copy");
     let bound = "bridge/doc.bridge.seat.v2.examples/ok/worker-running.json";
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
@@ -170,6 +178,8 @@ async fn contracts_for_signed_facts_and_read() {
         service.repos.insert("owner/demo".into(), demo);
         service.docs = risk::Documents::new(&service.repos, Figures::default(), None);
         service.rows = binding::rows(&["demo", "hgl-ai"]);
+        let copied = service.repos.values().cloned().collect();
+        service.find = find::Texts::new(copied, Some(copy), FindFigures::default(), None).public();
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
@@ -377,6 +387,7 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 }
 
 mod binding;
+mod issues;
 mod recovery;
 mod risk_document;
 mod writes;
