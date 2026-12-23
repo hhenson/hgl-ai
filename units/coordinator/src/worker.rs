@@ -140,7 +140,7 @@ pub struct Holds {
 }
 
 impl Holds {
-    fn covers(&self, worker: &Worker, host: &str, login: Option<&str>) -> bool {
+    pub(crate) fn covers(&self, worker: &Worker, host: &str, login: Option<&str>) -> bool {
         // Rules owns expiry. Only the revision removing a hold releases it.
         self.holds.iter().any(|hold| {
             let target = &hold["covers"];

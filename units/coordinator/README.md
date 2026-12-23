@@ -110,6 +110,7 @@ service one level above the test program, never from a build-time path.
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
+| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
@@ -551,11 +552,17 @@ So `unit.toml` does not list the contract in `provides`.
 | has a worker, and `--account` is given | binds that worker again, on this account |
 
 Against a step that binds, these do not stand: N, the repository cap, account
-limits and usage, a hold, `start_labels` and a missing place in the queue. The
-answer and the decision's reason name what was set aside; where N is full, the
-repository cap is not looked at. The candidate with the fewest against it is taken, then the order of the mix. The task counts
-toward N from then on. A step that binds needs a class, and an account and
-model that the mix offers for it.
+limits and usage, a hold, `start_labels`, a missing place in the queue and the
+review plan (room for every review, by a reviewer who stays independent). The
+command prints what was set aside, from the kit's record of the request, and
+the decision's reason names it too. Where N is full, the repository cap is not
+looked at. The candidate with the fewest against it is taken, then the order
+of the mix. The task counts toward N from then on. A step that binds needs a
+class, and an account and model that the mix offers: for that class, or for
+any class if `--model` names the model.
+
+A hold is set aside for the bind alone. The bridge starts no turn under it, so
+the note waits until the hold ends, also for a worker that is bound already.
 
 A step is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end), and
@@ -565,9 +572,18 @@ the task waits on as before.
 The step is saved in the task's row before anything goes out, and its IDs come
 from the request. A restart finishes it once. Its decision has the rule
 `override` and names the request. If a bind has no answer after `step_tries`,
-the command says that the outcome is not known. The bind stays open. It is
-finished when the bridge states it, or by the next step for the task, which
-is then refused and says so.
+the command says that the outcome is not known. The bind stays open and keeps
+its place in N and on the account. It is finished when the bridge states it, or
+by the next step for the task, which is then refused and says so.
+
+Without either, a timer tries it again (#3585). `doc.coordinator.steps` lists
+each step from before its bind goes out until it is over. A watcher publishes a
+`step-again` decision when `step_retry_seconds` have passed, which the
+coordinator consumes to ask once more. No answer then holds up no other event:
+the step waits for the next time. If the bridge refuses the bind, one `park`
+decision says so, and the task waits on as before. Then the tasks that wait are
+offered the room. The health check `open-steps` warns while a step has no
+answer, and `why` shows each new try.
 
 ## Why a task stands where it does
 

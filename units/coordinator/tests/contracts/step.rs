@@ -326,6 +326,9 @@ async fn a_restart_at_any_write_finishes_the_step_once() {
         (false, "note", 0),
         (false, "note", 1),
         (false, "doc.coordinator.pool", 1),
+        (false, "doc.coordinator.steps", 0),
+        (false, "doc.coordinator.steps", 1),
+        (true, "doc.coordinator.steps", 1),
         (true, "doc.coordinator.pool", 0),
         (true, "note", 0),
         (true, "note", 1),
@@ -419,6 +422,127 @@ async fn a_bind_with_no_answer_is_finished_when_the_bridge_states_it() {
     assert!(answering.findings().is_empty());
 }
 
+const RETRY: chrono::Duration = chrono::Duration::seconds(300);
+
+/// The wakes of open steps, once the coordinator's watch has published this
+/// many.
+async fn watched(p: &Player, ctx: &Ctx, n: usize) -> Vec<Message> {
+    let again = || {
+        let mut found = sent(p, "evt.coordinator.decision");
+        found.retain(|m| m.body["rule"] == "step-again");
+        found
+    };
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    p.hub.until(|_| again().len() >= n).await;
+    watch.abort();
+    again()
+}
+
+async fn open_steps(ctx: &Ctx) -> (hgl_ai_kit::Level, String) {
+    let mut checks = dispatch().checks(ctx).await;
+    checks.retain(|c| c.name == "open-steps");
+    let check = checks.pop().unwrap();
+    (check.level, check.detail)
+}
+
+/// Nothing else happens on the hub: no event of the task, no other end.
+#[tokio::test]
+async fn a_bind_with_no_answer_is_tried_again_by_the_timer_and_shown_until_then() {
+    use hgl_ai_kit::Level;
+    let (p, unit, ctx) = unanswered().await;
+    let (level, detail) = open_steps(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("1 waiting"), "{detail}");
+
+    // Still nobody: the event is done, so nothing else is held up.
+    p.clock.advance(RETRY);
+    let first = watched(&p, &ctx, 1).await.remove(0);
+    let binds = sent(&p, "req.bridge.bind").len();
+    let d = dispatch();
+    let (end, ()) = tokio::join!(d.handle(&ctx, &first), async {
+        p.hub
+            .until(|_| sent(&p, "req.bridge.bind").len() > binds)
+            .await;
+        p.clock.advance(chrono::Duration::seconds(30));
+    });
+    assert_eq!(end, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert_eq!(open_steps(&ctx).await.0, Level::Warn);
+
+    let answering = p.answer_requests(&unit).await;
+    p.clock.advance(RETRY);
+    let second = watched(&p, &ctx, 2).await.remove(1);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), [2385, 66]);
+    assert_eq!(open_steps(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_late_refusal_is_told_and_frees_the_place_for_the_others() {
+    let (mut p, unit, ctx) = unanswered().await;
+    // The step holds the second place.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(2);
+    })
+    .await;
+    // The bridge had none of its binds, and made the number void.
+    let bind = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    let doc = json!({"seat":bind["worker"],"repo":"hgl-ai","issue":66,"bindings":[],
+        "voided":[bind["number"]]});
+    let bridge = p.connect("bridge.host-a");
+    let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
+    bridge.doc_create(key, doc).await.unwrap();
+    let refused = Reply::refused("tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let _answering = p.answer_requests(&unit).await;
+    p.clock.advance(RETRY);
+    let again = watched(&p, &ctx, 1).await.remove(0);
+    assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
+    let mut told = sent(&p, "evt.coordinator.decision");
+    told.retain(|m| m.body["reason"] == "bind refused: tree in use");
+    let told: Vec<_> = told.iter().map(|m| m.env.about.as_ref()).collect();
+    let told: Vec<_> = told.iter().map(|a| a.unwrap().issue.unwrap()).collect();
+    // The step's own task, then the first of those that wait.
+    assert_eq!(told[..2], [66, 77]);
+    assert_eq!(open_steps(&ctx).await.0, hgl_ai_kit::Level::Ok);
+}
+
+#[tokio::test]
+async fn a_hold_and_the_label_that_keeps_an_issue_out_are_named() {
+    let (p, _, ctx, _) = idle().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"},
+            "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+    })
+    .await;
+    let aside = set_aside(take(&ctx, &request("ov-1", 2385, assign())).await);
+    assert_eq!(aside, ["dispatch hold: the note waits until it ends"]);
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    let why = decision.body["reason"].as_str().unwrap();
+    assert!(why.contains("the note waits until it ends"), "{why}");
+
+    let (p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut out = m.clone();
+    out.place.seq = 8;
+    out.env.id = "labelled-66-again".into();
+    out.body["number"] = json!(66);
+    let names = out.body["names"].as_array_mut().unwrap();
+    names.push(json!("needs-owner"));
+    revise(&p, "state", "doc.state.task.hgl-ai.66", |r| {
+        r.as_object_mut().unwrap().remove("queue");
+        r["folded"] = json!({"place":8,"id":"labelled-66-again"});
+    })
+    .await;
+    assert_eq!(dispatch().handle(&ctx, &out).await, Handled::Done);
+    let aside = set_aside(take(&ctx, &request("ov-1", 66, assign())).await);
+    assert_eq!(aside[0], "it is not in the queue: its label needs-owner");
+    assert!(answering.findings().is_empty());
+}
+
 struct Asks(Arc<dyn Hub>, tokio::runtime::Handle);
 
 impl command::Command for Asks {
@@ -457,8 +581,9 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         tokio::task::spawn_blocking(run).await.unwrap()
     };
     let step = "coordinator override step hgl-ai#66 assign --reason now --id ov-1";
-    assert_eq!(ask(step).await, (0, "done ov-1\n".into()));
-    assert_eq!(ask(step).await, (0, "done before ov-1\n".into()));
+    let aside = "  set aside: tasks in hand: 1 of 1\n";
+    assert_eq!(ask(step).await, (0, format!("done ov-1\n{aside}")));
+    assert_eq!(ask(step).await, (0, format!("done before ov-1\n{aside}")));
     assert_eq!(assigned(&p), [2385, 66]);
     let (code, said) = ask("override step hgl-ai#999 assign --reason now --id ov-2").await;
     assert_eq!(code, 1);

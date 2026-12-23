@@ -60,6 +60,8 @@ pub(crate) enum Fact {
     Wake(Task),
     /// A land ask is due again.
     Again(Task),
+    /// An operator's step is still open.
+    StepAgain(Task),
     Done(Worker, String),
     Other,
 }
@@ -77,7 +79,8 @@ impl Fact {
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
             | Self::Wake(t)
-            | Self::Again(t) => Some(t),
+            | Self::Again(t)
+            | Self::StepAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules
@@ -462,8 +465,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
-            } else if b["rule"] == crate::again::RULE && b["state"] == "not-acted" {
+            } else if b["rule"] == crate::again::LAND.rule && b["state"] == "not-acted" {
                 Ok(Fact::Again(task(about()?.issue)?))
+            } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
+                Ok(Fact::StepAgain(task(about()?.issue)?))
             } else {
                 Ok(Fact::Other)
             }

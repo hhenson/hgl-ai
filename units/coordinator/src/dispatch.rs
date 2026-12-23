@@ -1094,6 +1094,10 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        if let Fact::StepAgain(task) = &fact {
+            Box::pin(self.step_again(hub, task, m.place.seq)).await?;
+            return Ok(Handled::Done);
+        }
         let landed = m.env.kind == "evt.lander.landed";
         let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
             Ok(found) => found,
@@ -1484,7 +1488,7 @@ impl Dispatch {
             }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
-            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) => {
+            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) | Fact::StepAgain(_) => {
                 return Ok(Handled::Done);
             }
         };
@@ -1585,7 +1589,8 @@ impl Unit for Dispatch {
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
             self.tuning.check(),
-            crate::again::check(ctx.hub.as_ref()).await,
+            crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
+            crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
         ]
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
