@@ -176,6 +176,13 @@ export function sentence(title) {
 
 const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
 
+/** The round, behind the step in words. A correction belongs to no review yet. */
+function rounds({ round, state }) {
+  if (!round) return "";
+  if (state?.name === "FIXING") return `, after review ${round}`;
+  return round > 1 ? `, round ${round}` : "";
+}
+
 /** `title` is the issue's, from the task's thread. */
 export function row(key, t, status, title = "") {
   const name = `${t.repo}#${t.issue}`;
@@ -194,6 +201,7 @@ export function row(key, t, status, title = "") {
     since: t.state?.since ?? null,
     workers: workers(t),
     round: t.round || null,
+    says: rounds(t),
     priority: t.priority === true,
     pr: t.pr ? { name: `#${t.pr.number}`, url: link(status.pr_url, t.repo, t.pr.number) } : null,
   };
@@ -317,6 +325,121 @@ export const timeline = (rows) =>
     change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
     sender: r.sender,
   })).reverse();
+
+// ---- A task's story -------------------------------------------------------------------
+
+/** A step that is over, in words, and what its time is counted as. */
+const DID = {
+  CODING: ["Written", "Writing"],
+  FIXING: ["Corrected", "Writing"],
+  DEBUGGING: ["The cause of a failure was looked for", "Writing"],
+  BUILDING: ["Built", "Build and test"],
+  TESTING: ["Tested", "Build and test"],
+  REVIEWING: ["Reviewed", "Review"],
+  LANDING: ["Landing tried", "Landing"],
+};
+
+/** The events that say how a step ended: the step, and the words for their status. */
+const RESULT = { pass: "passed", fail: "failed" };
+const VERDICT = { clean: "nothing found", findings: "changes asked for" };
+const OUTCOME = {
+  "evt.builder.built": ["BUILDING", RESULT],
+  "evt.builder.not_run": ["BUILDING", {}, "not run"],
+  "evt.tester.verdict": ["TESTING", RESULT],
+  "evt.tester.not_run": ["TESTING", {}, "not run"],
+  "evt.roles.receipt": ["REVIEWING", VERDICT],
+  "evt.lander.refused": ["LANDING", {}, "refused"],
+};
+
+/** One entry for each review, its findings in one list, without the replies to them. */
+function whole(reviews) {
+  const of = new Map();
+  for (const r of reviews) {
+    if (!of.has(r.id)) of.set(r.id, { at: time(r.at), verdict: r.verdict, body: r.body ?? "", findings: new Map() });
+    for (const [i, f] of (r.findings ?? []).entries()) {
+      const key = f.thread ?? f.id ?? `${r.id} ${i}`;
+      const { findings } = of.get(r.id);
+      if (!findings.has(key)) findings.set(key, { where: [f.path, f.line].filter(Boolean).join(":"), says: f.body, resolved: f.resolved === true });
+    }
+  }
+  return [...of.values()].map((r) => ({ ...r, findings: [...r.findings.values()] }));
+}
+
+/**
+ * A task's timeline as its story: the rounds, each with its steps, how long each took, what
+ * it waited for before it, and what the reviews found. A round ends where the change is
+ * corrected after a review that asked for it. The lengths are between the hub's own times.
+ */
+export function story(rows, reviews, now) {
+  const steps = [];
+  let [open, waits] = [null, []];
+  const close = (at) => {
+    if (open) open.to = at;
+    if (open?.name === "WAITING") {
+      waits.push({ for: step("WAITING", open.for).replace(/^Waits:? /, ""), ms: at - open.from });
+      steps.pop();
+    }
+    open = null;
+  };
+  let asked = false;
+  for (const r of rows) {
+    const at = time(r.at);
+    const [name, words, fixed] = OUTCOME[r.kind] ?? [];
+    if (name) {
+      const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
+      const before = steps.at(open ? -2 : -1);
+      if (open?.name === "WAITING" && before?.name === name && !before.outcomes.length) {
+        // The turn's end came first.
+        before.outcomes.push(says);
+      } else if (open?.name !== name) {
+        // It ran beside another step, which the task's state was.
+        steps.push({ name, from: at, to: at, beside: true, outcomes: [says], waits: [] });
+        if (open) steps.push(steps.splice(steps.indexOf(open), 1)[0]);
+      } else if (says) open.outcomes.push(says);
+      asked ||= name === "REVIEWING" && says === VERDICT.findings;
+    }
+    if (!r.change || (open && open.name === r.change.to && open.for === r.change.for)) continue;
+    close(at);
+    const to = r.change.to;
+    const next = to === "FIXING" && asked;
+    if (next) asked = false;
+    open = { name: to, for: r.change.for, from: at, to: null, outcomes: [], waits: [], next };
+    if (to !== "WAITING") [open.waits, waits] = [waits, []];
+    steps.push(open);
+  }
+  if (open?.name === "WAITING") open.waits = waits;
+  const landed = rows.some((r) => r.kind === "evt.lander.landed");
+
+  const rounds = [];
+  const spent = new Map();
+  const spend = (what, ms) => spent.set(what, (spent.get(what) ?? 0) + ms);
+  for (const s of steps) {
+    if (!rounds.length || s.next) rounds.push({ n: rounds.length + 1, begins: s.from, steps: [] });
+    const done = s.name === "DONE";
+    const ms = (s.to ?? now) - s.from;
+    const [did, counts] = DID[s.name] ?? [step(s.name, s.for), "Waiting"];
+    if (!done && !s.beside) spend(counts, ms);
+    for (const w of s.waits) spend("Waiting", w.ms);
+    rounds.at(-1).steps.push({
+      name: s.name,
+      now: s.to === null && !done,
+      says: done ? (landed ? "Landed" : "Closed") : s.to === null ? step(s.name, s.for) : did,
+      outcome: [...new Set(s.outcomes.filter(Boolean))].join(", "),
+      from: s.from,
+      took: done || s.beside ? null : ms,
+      waits: s.waits.filter((w) => w.ms >= 60_000),
+      reviews: [],
+    });
+  }
+  for (const r of whole(reviews)) {
+    if (r.at === null || r.verdict === "approved" || !(r.findings.length || r.body)) continue;
+    // It is on the forge soon after the review's end, and before the correction begins.
+    const round = rounds.findLast((x) => x.begins <= r.at) ?? rounds[0];
+    const at = round?.steps.findLast((s) => s.name === "REVIEWING" && s.from <= r.at) ?? round?.steps.at(-1);
+    at?.reviews.push(r);
+  }
+  return { rounds, spent: [...spent].map(([what, ms]) => ({ what, ms })).filter((s) => s.ms >= 60_000).sort((a, b) => b.ms - a.ms) };
+}
 
 // ---- Health ---------------------------------------------------------------------------
 

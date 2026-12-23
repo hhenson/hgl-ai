@@ -94,7 +94,7 @@ const taskRow = (row) =>
   h("li", { class: row.person ? "person" : null },
     h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
     h("div", null, way(row),
-      h("b", null, row.person ? "● " : "", row.step, row.round > 1 ? `, round ${row.round}` : ""),
+      h("b", null, row.person ? "● " : "", row.step, row.says),
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
     h("span", { title: clock(row.since) }, model.ago(row.since, now())));
 
@@ -193,28 +193,81 @@ async function readTimeline(key) {
   const place = model.folded(state.docs, key);
   const held = state.timeline;
   if (held?.key === key && held.place === place && !(held.why && Date.now() > held.again)) return;
-  const before = state.timeline?.key === key ? state.timeline : { rows: null };
+  const before = state.timeline?.key === key ? state.timeline : { told: null };
   state.timeline = { ...before, key, place };
   const wanted = state.timeline;
   try {
     const answer = await fetch(`api/timeline/${encodeURIComponent(key)}`);
     const body = await answer.json();
     if (!answer.ok) throw new Error(body.why);
-    Object.assign(wanted, { rows: model.timeline(body.rows), why: null });
+    Object.assign(wanted, { told: body, why: null });
   } catch (e) {
     Object.assign(wanted, { why: String(e.message ?? e), again: Date.now() + 5_000 });
   }
   draw();
 }
 
+/** What is open stays so when the page is drawn again. */
+const unfolded = new Set();
+const fold = (key, label, ...inside) =>
+  h("details", { "data-key": key, open: unfolded.has(key) ? "" : null }, h("summary", null, label), ...inside);
+document.addEventListener("toggle", (e) => {
+  const key = e.target.dataset?.key;
+  if (key) unfolded[e.target.open ? "add" : "delete"](key);
+}, true);
+
+const findingView = (f) =>
+  h("li", { class: f.resolved ? "quiet" : null }, prose(f.says), f.where ? h("small", null, f.where, f.resolved ? ", resolved" : "") : null);
+
+const reviewView = (r) =>
+  r.findings.length
+    ? h("ul", { class: "findings" }, r.findings.map(findingView))
+    : h("p", { class: "findings" }, prose(r.body));
+
+const stepView = (s) => {
+  const waited = s.waits.map((w) => `${model.length(w.ms)} ${w.for}`);
+  const took = s.took === null ? "" : s.now ? `for ${model.length(s.took)}` : model.length(s.took);
+  return h("li", { class: s.now ? "now" : null },
+    h("time", null, model.clock(s.from, now())),
+    h("div", null, h("b", null, s.says, s.outcome ? `: ${s.outcome}` : ""),
+      h("small", null, [took, waited.length && `${took ? "after" : "After"} waiting ${list(waited)}`].filter(Boolean).join(", ")),
+      s.reviews.map(reviewView)));
+};
+
+const eventsTable = (rows) =>
+  table(["When", "Event", "What it says", "Step after it", "From"], model.timeline(rows).map((r) =>
+    h("tr", null,
+      cell("", { class: "nowrap" }, clock(r.at)),
+      cell("", { title: r.kind }, r.event),
+      cell("", null, r.says),
+      cell("", { class: "step" }, r.change ? r.change.to : ""),
+      cell("from", { class: "quiet" }, r.sender))));
+
+function storyView(key, { rows, reviews, no_reviews: without }) {
+  const { rounds, spent } = model.story(rows, reviews, now());
+  const most = Math.max(1, ...spent.map((s) => s.ms));
+  return [
+    without ? h("p", { class: "empty card" }, `What the reviews found cannot be shown: ${without}`) : null,
+    h("div", { class: "beside" },
+      h("section", null, rounds.length ? rounds.toReversed().map((r) => [
+        rounds.length > 1 ? h("h3", null, `Round ${r.n}`) : null,
+        h("ol", { class: "story" }, r.steps.toReversed().map(stepView)),
+      ]) : h("p", { class: "empty card" }, "Nothing has happened to it yet.")),
+      spent.length ? h("section", null, h("h2", null, "Where the time went"), h("div", { class: "card spent" }, spent.map((s) =>
+        h("div", null, h("span", null, s.what), h("span", { class: "quiet" }, model.length(s.ms)),
+          h("progress", { max: most, value: s.ms, "aria-label": s.what }))))) : null),
+    fold(`events ${key}`, `All ${some(rows.length, "event")}`, eventsTable(rows)),
+  ];
+}
+
 function taskView(key) {
   const row = model.task(state.docs, key, state.status);
-  const { rows, why } = state.timeline?.key === key ? state.timeline : {};
+  const { told, why } = state.timeline?.key === key ? state.timeline : {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
   return [
     back(),
     row ? [
-      h("h2", null, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
+      h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
         fact("Step", way(row), h("b", null, row.step), row.detail ? h("small", null, row.detail) : null),
         fact("Since", clock(row.since)),
@@ -223,14 +276,8 @@ function taskView(key) {
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
-    rows ? table(["When", "Event", "What it says", "Step after it", "From"], rows.map((r) =>
-      h("tr", null,
-        cell("", { class: "nowrap" }, clock(r.at)),
-        cell("", { title: r.kind }, r.event),
-        cell("", null, r.says),
-        cell("", { class: "step" }, r.change ? r.change.to : ""),
-        cell("from", { class: "quiet" }, r.sender)))) : null,
-    !rows && !why ? h("p", { class: "empty card" }, "Reading the timeline…") : null,
+    told ? storyView(key, told) : null,
+    !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
   ];
 }
 

@@ -100,7 +100,14 @@ async fn timeline(State(app): State<Arc<App>>, Path(key): Path<String>) -> Respo
         return fail(StatusCode::NOT_FOUND, "no such task");
     }
     match feed::timeline(app.hub.as_ref(), &key).await {
-        Ok(Some(rows)) => Json(json!({ "rows": rows })).into_response(),
+        Ok(Some(rows)) => {
+            // The timeline stands without them, and the page says that they are missing.
+            let (reviews, why) = match feed::reviews(app.hub.as_ref(), &key).await {
+                Ok(reviews) => (reviews, None),
+                Err(e) => (Vec::new(), Some(single_line(&e.to_string(), 300))),
+            };
+            Json(json!({ "rows": rows, "reviews": reviews, "no_reviews": why })).into_response()
+        }
         Ok(None) => fail(
             StatusCode::NOT_FOUND,
             "the hub has no timeline of this task",

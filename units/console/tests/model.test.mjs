@@ -66,6 +66,8 @@ test("a row says the step, the wait, the workers and the links in words", () => 
   assert.deepEqual(row.workers.map((w) => `${w.who}: ${w.does}`),
     ["claude-opus-5-5 @ claude-a: writes", "gpt-6.2-sol @ codex-b: reviews (spec)"]);
   assert.equal(row.issue, "https://forge.example/o/demo/issues/7");
+  const says = (name, round) => model.row("demo.7", task(7, { name }, { round }), STATUS).says;
+  assert.deepEqual([says("REVIEWING", 1), says("REVIEWING", 2), says("FIXING", 1), says("CODING", 0)], ["", ", round 2", ", after review 1", ""]);
   assert.deepEqual(row.pr, { name: "#40", url: "https://forge.example/o/demo/pulls/40" });
   // A state or a reason that this version does not know is shown as it is stated.
   assert.equal(model.step("WAITING", "moon"), "Waits: moon");
@@ -247,4 +249,62 @@ test("a time of today is the time alone, 24 hours, in the reader's zone", () => 
     if (zone === undefined) delete process.env.TZ;
     else process.env.TZ = zone;
   }
+});
+
+const stamp = (clock) => `20261223T${clock.replace(":", "")}00Z`;
+const event = (clock, kind, to, reason, summary) => ({
+  at: stamp(clock), kind: `evt.${kind}`, summary, ...(to && { change: { to, ...(reason && { for: reason }) } }),
+});
+const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
+  s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
+
+test("a timeline is told in rounds, each step with its time, its waits and its result", () => {
+  const rows = [
+    event("06:10", "bridge.seat", "WAITING", "turn"),
+    event("06:13", "bridge.turn", "CODING"),
+    event("06:14", "bridge.note"),
+    event("08:00", "bridge.turn", "WAITING", "build"),
+    event("08:05", "builder.progress", "BUILDING"),
+    event("08:14", "builder.built", "WAITING", "review", "pass ready demo"),
+    event("08:30", "bridge.turn", "REVIEWING"),
+    event("09:00", "roles.receipt", null, null, "findings"),
+    event("09:01", "bridge.note", "WAITING", "turn"),
+    event("09:21", "bridge.turn", "FIXING"),
+    event("10:00", "bridge.turn", "WAITING", "review"),
+    event("10:10", "bridge.turn", "REVIEWING"),
+    // The turn's end can come before its receipt, and a build can run beside a review.
+    event("10:15", "builder.built", null, null, "fail gate demo"),
+    event("10:40", "bridge.turn", "WAITING", "queue"),
+    event("10:40", "roles.receipt", null, null, "clean"),
+  ];
+  const finding = (thread, body) => ({ id: Number(thread), thread, body, path: "src/a.rs", line: 4, at: stamp("09:01") });
+  const reviews = [
+    { id: 1, verdict: "changes-requested", at: "2026-12-23T09:01:30Z", findings: [finding("7", "P1: a value is lost"), finding("7", "Mended.")] },
+    { id: 1, verdict: "changes-requested", at: "2026-12-23T09:01:30Z", findings: [finding("9", "P2: no test")] },
+    { id: 2, verdict: "approved", at: "2026-12-23T10:41:00Z", body: "clean" },
+  ];
+  const { rounds, spent } = model.story(rows, reviews, NOW);
+  assert.deepEqual(rounds.map((r) => told(r.steps)), [[
+    ["Written", "", "1 h 47 min", "3 min for its next turn to start"],
+    ["Built", "passed", "9 min", "5 min for a build"],
+    ["Reviewed", "changes asked for", "31 min", "16 min for a review"],
+  ], [
+    ["Corrected", "", "39 min", "20 min for its next turn to start"],
+    ["Built", "failed", null, ""],
+    ["Reviewed", "nothing found", "30 min", "10 min for a review"],
+    ["Waits for its turn to land", "", "1 h 20 min", ""],
+  ]]);
+  assert.deepEqual(rounds.flatMap((r) => r.steps.filter((s) => s.now).map((s) => s.name)), ["WAITING"]);
+  // The replies to a finding are not findings, and a review can be in two parts.
+  assert.deepEqual(rounds[0].steps[2].reviews.map((r) => r.findings.map((f) => `${f.says} ${f.where}`)),
+    [["P1: a value is lost src/a.rs:4", "P2: no test src/a.rs:4"]]);
+  assert.deepEqual(rounds[1].steps.flatMap((s) => s.reviews), []);
+  assert.deepEqual(spent.map((s) => [s.what, model.length(s.ms)]),
+    [["Writing", "2 h 26 min"], ["Waiting", "2 h 14 min"], ["Review", "1 h 1 min"], ["Build and test", "9 min"]]);
+});
+
+test("a story ends with the landing, and one without events is empty", () => {
+  const rows = [event("06:10", "bridge.turn", "LANDING"), event("06:20", "lander.landed", "DONE")];
+  assert.deepEqual(model.story(rows, [], NOW).rounds.map((r) => told(r.steps)), [[["Landing tried", "", "10 min", ""], ["Landed", "", null, ""]]]);
+  assert.deepEqual(model.story([], [], NOW), { rounds: [], spent: [] });
 });
