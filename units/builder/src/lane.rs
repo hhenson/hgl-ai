@@ -1172,8 +1172,21 @@ impl Lane {
         );
         let synthetic = !job.recipe.steps.iter().any(|s| s.name == "pack");
         let total = (job.recipe.steps.len() + usize::from(synthetic)) as u32;
-        start.total_steps = Some(total);
+        start.total_steps = None;
         progress(&start);
+        // The packing below is a step that runs, also where the plan left out the
+        // recipe's own `pack`.
+        let without = job.opts.without.as_deref() == Some("pack");
+        let left_out = job.whole.is_some()
+            && !job.opts.left_out.contains("pack")
+            && (job.opts.plan.as_ref())
+                .and_then(|plan| plan.get("pack"))
+                .is_some_and(|p| p.is_skipped());
+        let packs = u32::from(!without && (synthetic || left_out));
+        let counted = |s: &Summary| Summary {
+            total_steps: s.total_steps.map(|n| n + packs),
+            ..s.clone()
+        };
         let driven = driver::drive(
             self.exec.as_ref(),
             &job.ws,
@@ -1181,13 +1194,18 @@ impl Lane {
             &job.meta,
             &job.opts,
             cancel,
-            progress,
+            &mut |s| progress(&counted(s)),
         );
         let mut summary = driven.summary;
+        let runs = counted(&summary).total_steps;
         if driven.unreachable {
             bail!("executor lost supervision")
         }
         summary.total_steps = Some(total);
+        let running = |s: &Summary| Summary {
+            total_steps: runs,
+            ..s.clone()
+        };
         // The tester reads the packed tests.toml, from a step that passed. Where the plan
         // left out the recipe's own `pack`, the packing below is that row.
         if job.whole.is_some() && summary.status == BuildStatus::Pass {
@@ -1197,12 +1215,10 @@ impl Lane {
                     || s.reason.is_some()
             });
         }
-        if synthetic
-            && (summary.status != BuildStatus::Pass || job.opts.without.as_deref() == Some("pack"))
-        {
+        if synthetic && (summary.status != BuildStatus::Pass || without) {
             let mut row = crate::build::StepSummary::new("pack", crate::build::StepStatus::Skipped);
             row.reason = Some(
-                if job.opts.without.as_deref() == Some("pack") {
+                if without {
                     "left out by the override (without)"
                 } else {
                     "build did not pass"
@@ -1210,16 +1226,17 @@ impl Lane {
                 .into(),
             );
             summary.steps.push(row);
-            progress(&summary);
+            progress(&running(&summary));
         } else if summary.status == BuildStatus::Pass
-            && job.opts.without.as_deref() != Some("pack")
+            && !without
             && !summary
                 .steps
                 .iter()
                 .any(|s| s.name == "pack" && s.status == crate::build::StepStatus::Skipped)
         {
-            if synthetic {
-                let mut start = summary.clone();
+            let adds = !summary.steps.iter().any(|s| s.name == "pack");
+            if adds {
+                let mut start = running(&summary);
                 start.steps.push(crate::build::StepSummary::new(
                     "pack",
                     crate::build::StepStatus::Running,
@@ -1239,8 +1256,8 @@ impl Lane {
                 summary.status = BuildStatus::Fail;
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
-            if synthetic {
-                progress(&summary);
+            if adds {
+                progress(&running(&summary));
             }
         }
         crate::store::write_builder_final(&job.opts.log_dir, &summary, 0)?;

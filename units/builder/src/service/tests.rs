@@ -733,6 +733,115 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     );
 }
 
+/// hgl-ai#3877: position and words, as the builds before it leave the line.
+#[tokio::test(start_paused = true)]
+async fn queued_records_say_what_they_wait_for() {
+    let (memory, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut docs = Vec::new();
+    for (id, issue) in [(FIRST, 12), (SECOND, 12), (THIRD, 13)] {
+        let mut r = record(id, "queued");
+        r["issue"] = issue.into();
+        h.doc_create(&key(id), r).await.unwrap();
+        docs.push(get(h.as_ref(), id).await.unwrap());
+    }
+    let [first, second, third] = &mut docs[..] else {
+        unreachable!()
+    };
+    let trees = [&*first, &*second, &*third].map(|d| worker.tree_lock(&d.value));
+    let ends = [(); 3].map(|()| Cancel::default());
+    let says = async |id: &str| {
+        let r = get(h.as_ref(), id).await.unwrap().value;
+        let reason = r["reason"].as_str().unwrap_or_default().to_owned();
+        (r["queue_position"].as_u64(), reason)
+    };
+    let slots = worker.slots.available_permits();
+    let busy = worker.slots.acquire_many(slots as u32).await.unwrap();
+    let mut one = Box::pin(worker.claim_tree(h.as_ref(), first, &ends[0], &trees[0]));
+    let mut two = Box::pin(worker.claim_tree(h.as_ref(), second, &ends[1], &trees[1]));
+    let mut three = Box::pin(worker.claim_tree(h.as_ref(), third, &ends[2], &trees[2]));
+    assert!(one.as_mut().now_or_never().is_none());
+    assert!(two.as_mut().now_or_never().is_none());
+    let tree = "waits for the checkout of demo#12, which an earlier build has";
+    assert_eq!(says(SECOND).await, (Some(2), tree.into()));
+    // THIRD came last, but has its checkout. The hub loses the reply to nothing here: it
+    // refuses one write, which the next try makes good.
+    memory.cut(&key(THIRD), 0);
+    assert!(three.as_mut().now_or_never().is_none());
+    assert_eq!(says(THIRD).await, (None, String::new()));
+    assert!(two.as_mut().now_or_never().is_none());
+    assert_eq!(says(SECOND).await, (Some(3), tree.into()));
+    ends[0].cancel();
+    assert!(one.await.is_err());
+    assert!(three.as_mut().now_or_never().is_none());
+    let (position, reason) = says(THIRD).await;
+    assert_eq!(position, Some(1));
+    assert!(reason.contains("host-a"), "{reason}");
+    drop(busy);
+    let (_tree, _slot) = three.await.unwrap().unwrap();
+    assert_eq!(says(THIRD).await, (None, String::new()));
+    let row = get(h.as_ref(), THIRD).await.unwrap().value;
+    assert_eq!(row["status"], "running");
+}
+
+/// hgl-ai#3877: the hub wrote what a queued build waits for and its reply was lost.
+#[tokio::test(start_paused = true)]
+async fn a_lost_reply_to_a_statement_ends_no_build() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    h.doc_create(&key(FIRST), record(FIRST, "queued"))
+        .await
+        .unwrap();
+    let mut d = get(h.as_ref(), FIRST).await.unwrap();
+    let mut stated = d.value.clone();
+    stated["queue_position"] = 1.into();
+    h.doc_update(&d.name, stated, d.revision).await.unwrap();
+    let mut row = Row::of(&mut d);
+    let state = |r: &mut Value| r["queue_position"] = 2.into();
+    assert!(!worker.state(h.as_ref(), &mut row, state).await);
+    assert!(worker.state(h.as_ref(), &mut row, state).await);
+    let saved = get(h.as_ref(), FIRST).await.unwrap();
+    assert_eq!(saved.value["queue_position"], 2);
+    assert_eq!(saved.revision, d.revision);
+
+    // A successor's record is not written, however often it is tried.
+    let mut taken = saved.value;
+    taken["owner"] = 9.into();
+    h.doc_update(&d.name, taken.clone(), d.revision)
+        .await
+        .unwrap();
+    worker
+        .generation
+        .store(8, std::sync::atomic::Ordering::SeqCst);
+    let mut row = Row::of(&mut d);
+    for _ in 0..3 {
+        let state = |r: &mut Value| r["queue_position"] = 3.into();
+        assert!(!worker.state(h.as_ref(), &mut row, state).await);
+    }
+    assert_eq!(get(h.as_ref(), FIRST).await.unwrap().value, taken);
+}
+
+/// hgl-ai#3877
+#[tokio::test(start_paused = true)]
+async fn a_restart_leaves_no_step_running_and_no_place_in_the_queue() {
+    let (_, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    let mut r = record(FIRST, "running");
+    r["queue_position"] = 2.into();
+    r["total_steps"] = 3.into();
+    r["steps"] = json!([{"name":"lint","status":"pass"},{"name":"test","status":"running"}]);
+    h.doc_create(&key(FIRST), r).await.unwrap();
+    worker.recover(h.as_ref(), FIRST, None).await.unwrap();
+    let r = get(h.as_ref(), FIRST).await.unwrap().value;
+    assert_eq!(r["reason"], "builder restarted");
+    assert_eq!(r["steps"][0]["status"], "pass");
+    assert_eq!(r["steps"][1]["status"], "stopped");
+    assert!(r["queue_position"].is_null() && r["total_steps"].is_null());
+}
+
 // v2 tests/jobs.rs, using the document and request boundary.
 #[tokio::test(start_paused = true)]
 async fn a_malformed_id_is_refused_and_writes_nothing() {
