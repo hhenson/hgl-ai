@@ -672,12 +672,22 @@ impl Launch {
             let missing_launch = self.packed
                 && matches!(&reply, CapReply::Result(out)
                 if !out.stopped && !out.memory_limit && !out.time_limit && out.packed_exit != Some(out.command_status));
+            let refused = match &reply {
+                CapReply::Result(out) => out.packed_refused.clone(),
+                CapReply::Error(_) => None,
+            };
             let complete = matches!(reply, CapReply::Result(_));
             apply_reply(&mut r, status, reply)?;
             if missing_launch || (r.launched.is_none() && r.error.is_none()) {
                 r.launched = None;
                 r.exit = None;
-                r.error = Some("test command could not start or report its exit".into());
+                r.error = Some(match refused {
+                    Some(why) => {
+                        let why = crate::redact::single_line(&why, 240);
+                        format!("test command could not start: {why}")
+                    }
+                    None => "test command could not start or report its exit".into(),
+                });
             }
             if complete && let Some((held, _)) = self.recorded.take() {
                 held.remove()?;
@@ -829,6 +839,8 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
 struct Outcome {
     #[serde(skip)]
     packed_exit: Option<i32>,
+    #[serde(skip)]
+    packed_refused: Option<String>,
     started: Option<bool>,
     method: Option<String>,
     local_oom: Option<bool>,
@@ -892,6 +904,7 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
     let mut line = Vec::new();
     let mut result: Option<Outcome> = None;
     let mut packed_exit = None;
+    let mut packed_refused = None;
     let mut invalid = false;
     let mut diagnostic = None;
     let mut long_line = false;
@@ -908,12 +921,17 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line
+                    && let Some(why) = line.strip_prefix(packed::REFUSED.as_bytes())
+                {
+                    packed_refused = Some(String::from_utf8_lossy(why).into_owned());
+                } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"
                 {
                     result = serde_json::from_value(value).ok();
                     if let Some(out) = &mut result {
                         out.packed_exit = packed_exit;
+                        out.packed_refused = packed_refused.take();
                     }
                     invalid |= result.is_none();
                 } else {
