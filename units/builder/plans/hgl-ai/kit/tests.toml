@@ -1,0 +1,42 @@
+# The kit's whole suite: each test program that recipe.toml builds, from a pack laid out as
+# kit/README.md says ("Tests from a pack").
+repo = "hgl-ai"
+unit = "kit"
+
+[[step]]
+name = "unit"
+run = "tests/hgl_ai_kit"
+parser = "cargo"
+needs = ["tool:nats-server"]
+time = "20m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "harness"
+run = "tests/harness"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "sample-unit"
+run = "tests/sample_unit"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "nats"
+run = "tests/nats"
+parser = "cargo"
+needs = ["tool:nats-server"]
+time = "20m"
+
+[[step]]
+name = "proc"
+run = "tests/proc"
+parser = "cargo"
+time = "10m"

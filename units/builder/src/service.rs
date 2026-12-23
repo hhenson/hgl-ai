@@ -699,6 +699,11 @@ impl Worker {
         let mut job =
             tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null, &cancel))
                 .await??;
+        ensure!(
+            !crate::unit::is_area(field(r, "unit")?),
+            "the builder cannot pack {} yet (hgl-ai#2689)",
+            field(r, "unit")?
+        );
         if r["unit"] == "release" {
             self.resolve_packages(h, &mut job, r).await?;
         }
@@ -832,7 +837,8 @@ impl Worker {
             }
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
-                if error.is::<crate::lane::InvalidSteps>() {
+                if error.is::<crate::lane::InvalidSteps>() || error.is::<crate::lane::WrongTarget>()
+                {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
                 self.finish(h, d, Some(&error.to_string())).await

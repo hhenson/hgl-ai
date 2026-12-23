@@ -120,16 +120,20 @@ impl Worker {
             Some(field(&d.value, "recipe")?.to_owned())
         } else if let Some(src) = self.lane.cfg.placement_sources.get(repo) {
             let lane = self.lane.clone();
-            let src = src.clone();
-            let path = format!("{head}:{}", crate::unit::path(unit, "recipe.toml"));
+            let (src, head) = (src.clone(), head.to_owned());
+            // A unit that is not on main yet has its reviewed plan there.
+            let mut paths = vec![format!("{}/recipe.toml", crate::unit::plan(repo, unit))];
+            if !crate::unit::is_area(unit) {
+                paths.insert(0, crate::unit::path(unit, "recipe.toml"));
+            }
             // The object store is a hint. Only checkout can reject the
             // candidate. Keep errors from activated snapshots and hub reads.
             let candidate = tokio::task::spawn_blocking(move || {
-                let out = lane.exec.git(&src, &["show", &path]).ok()?;
-                if !out.ok {
-                    return None;
-                }
-                crate::Recipe::parse(&out.stdout).ok()
+                paths.iter().find_map(|path| {
+                    let show = ["show", &format!("{head}:{path}")];
+                    let out = lane.exec.git(&src, &show).ok()?;
+                    out.ok.then(|| crate::Recipe::parse(&out.stdout).ok())?
+                })
             })
             .await?;
             return Ok(candidate.filter(|r| r.unit.as_deref() == Some(unit) && r.repo == repo));

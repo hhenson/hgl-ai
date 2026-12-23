@@ -151,7 +151,8 @@ impl Lane {
                 .as_ref()
                 .context("remote configuration missing")?;
             let out = ssh
-                .tree_command(
+                .unit_command(
+                    "tree",
                     remote.tree.as_deref().context("missing tree path")?,
                     cmd,
                     args,
@@ -177,5 +178,38 @@ impl Lane {
         drop(request);
         let result: Value = serde_json::from_slice(&out.stdout).context("unreadable tree reply")?;
         Ok((out.status.code(), result))
+    }
+
+    /// `checks change` of this lane on the trees of `request`: its exit and its result. The
+    /// request is a file on the execution site, since a large change has no room in a
+    /// remote command line.
+    pub(super) fn checks_change(
+        &self,
+        ws: &Workspace,
+        request: &Value,
+    ) -> Result<(Option<i32>, Value)> {
+        const FILE: &str = "change.json";
+        let staged = tempfile::tempdir_in(&self.cfg.root)?;
+        let file = staged.path().join(FILE);
+        fs::write(&file, serde_json::to_vec(request)?)?;
+        let checks = self.checks()?;
+        let (code, stdout) = if let Some(ssh) = &self.ssh {
+            let dir = format!("{}/change-{}", ws.tmp, crate::build::new_build_id());
+            let args = ["--request", &format!("{dir}/{FILE}")];
+            let out = ssh
+                .upload_tree(staged.path(), &dir)
+                .and_then(|()| ssh.unit_command("checks", checks, "change", &args, None))
+                .map_err(|e| anyhow::anyhow!("checks change: {e:?}"))?;
+            ssh.remove(&dir)
+                .map_err(|e| anyhow::anyhow!("checks change: {e:?}"))?;
+            (out.code, out.stdout.into_bytes())
+        } else {
+            let mut command = Command::new(checks);
+            command.args(["change", "--json", "--request"]).arg(&file);
+            let out = command.stdin(Stdio::null()).output()?;
+            (out.status.code(), out.stdout)
+        };
+        // Without a result it can judge nothing, whatever its exit.
+        Ok((code, serde_json::from_slice(&stdout).unwrap_or(Value::Null)))
     }
 }
