@@ -19,7 +19,7 @@ line instead. The child inherits stdin, stdout and stderr.
 
 With no profile and no directory the run is unsandboxed.
 Profiles are `seat`, `implementor`, `reviewer`, `test-writer`, `debugger`,
-`build`, `test` and `fetch`. Directories alone select `seat`.
+`build`, `test`, `fetch` and `source`. Directories alone select `seat`.
 The caller supplies the writable tree first and the binding's directory
 second. A reviewer can omit the test tree and grant only its session.
 `seat-codex run` can read the login's regular `auth.json` file only when
@@ -42,6 +42,13 @@ directory is writable wherever it stands. Neither flag accepts a link.
 Directories are compared by identity, not by name. Linux grants the ones it
 compared, even if a parent is replaced meanwhile.
 
+`source` is for the listing and extraction of a recipe source (hgl-ai#3097). The
+caller names the run directory with `--writable`. The run writes there and in its
+private scratch only, reads nothing else of a home, and has no network, loopback
+included: on Linux the filter below refuses `socket` and `socketpair` for every
+family, so `--sockets` is refused, and on macOS Seatbelt denies `network*`. The
+memory and time limits are those of any run.
+
 Linux requires Landlock ABI 3 for filesystem grants. It grants read access
 to the resolver file even when the system keeps it outside `/etc`.
 
@@ -50,14 +57,14 @@ hgl-ai#3096, neither the login's nor one of its own. Otherwise it could ask the
 user's systemd or another daemon to start a process outside the sandbox and the
 cap (hgl-ai#3001). A seccomp filter refuses `socket(AF_UNIX)`, datagram
 `socketpair` and `io_uring_setup` with an error. Stream and seqpacket pairs and
-the network stay. Where the filter cannot be installed, the command does not
-start. The filter does not stop a command from using a socket it was given, so
-the command inherits standard input, output and error and no other descriptor.
-A caller must not give it a datagram or listening Unix socket as one of those.
-The command enters its scope first; the hidden `cap-step` then applies the
-sandbox and becomes the command. A cap inside a sandboxed run cannot reach
-systemd, so it uses `rlimit`: its size is then also an address-space limit on
-each process, which can refuse a program that a scope would run. Pass
+the network stay, except in `source`. Where the filter cannot be installed, the
+command does not start. The filter does not stop a command from using a socket
+it was given, so the command inherits standard input, output and error and no
+other descriptor. A caller must not give it a datagram or listening Unix socket
+as one of those. The command enters its scope first; the hidden `cap-step` then
+applies the sandbox and becomes the command. A cap inside a sandboxed run cannot
+reach systemd, so it uses `rlimit`: its size is then also an address-space limit
+on each process, which can refuse a program that a scope would run. Pass
 `--no-address-limit` for a program that reserves far more than it uses. The
 outer scope still holds the whole tree.
 

@@ -35,6 +35,8 @@ pub enum Profile {
     #[value(alias = "tester")]
     Test,
     Fetch,
+    /// A recipe source's listing and extraction: its run directory, and no network.
+    Source,
 }
 
 impl Profile {
@@ -42,6 +44,7 @@ impl Profile {
         match self {
             Self::Build | Self::Test => Role::BuilderStep,
             Self::Fetch => Role::Fetch,
+            Self::Source => Role::Source,
             _ => Role::Seat,
         }
     }
@@ -176,6 +179,11 @@ impl LaunchOptions {
         Ok(())
     }
 
+    // Whether the run may read the tools installed under the service's home.
+    fn home_tools(&self) -> bool {
+        !matches!(self.role, Role::Fetch | Role::Source)
+    }
+
     fn readable(mut self, dirs: &[PathBuf]) -> io::Result<Self> {
         self.readable = dirs
             .iter()
@@ -191,6 +199,9 @@ impl LaunchOptions {
         };
         if cfg!(not(target_os = "linux")) {
             return Err(io::Error::other("--sockets is for Linux only"));
+        }
+        if self.role == Role::Source {
+            return Err(io::Error::other("the source profile has no sockets"));
         }
         let root = Root::open(dir)?;
         if !self.writable.iter().any(|write| root.within(write)) {
@@ -406,6 +417,7 @@ impl Launch {
             // net-local excludes SSH and v2's default egress proxy port.
             Role::BuilderStep => Network::Local(3128),
             Role::Fetch => Network::Fetch,
+            Role::Source => Network::None,
         };
         let mut run = seatbelt::Launch::prepare(
             opts.role,
@@ -426,7 +438,7 @@ impl Launch {
             run.deny_tree(&placeholder)?;
         }
         run.grant_program(program)?;
-        if opts.role != Role::Fetch
+        if opts.home_tools()
             && let Ok(home) = seatbelt::service_home()
         {
             run.toolchain(&home)?;
@@ -1069,7 +1081,13 @@ fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
     let dir = tempfile::tempdir().unwrap();
     let checkout = dir.path().canonicalize().unwrap();
     let program = Path::new("/bin/sh");
-    for profile in [Profile::Seat, Profile::Fetch, Profile::Build, Profile::Test] {
+    for profile in [
+        Profile::Seat,
+        Profile::Fetch,
+        Profile::Build,
+        Profile::Test,
+        Profile::Source,
+    ] {
         let dirs: &[PathBuf] = if matches!(profile, Profile::Seat) {
             &[]
         } else {
@@ -1120,6 +1138,11 @@ fn private_scratch_is_outside_work_and_builder_loopback_is_local() {
                 assert!(rules.contains(r#"(allow network-bind (local ip "localhost:*"))"#));
                 assert!(rules.contains(r#"(allow network-outbound (remote ip "localhost:*"))"#));
                 assert_eq!(params["PROXY_PORT"], "3128");
+            }
+            Role::Source => {
+                assert_eq!(work, checkout);
+                assert!(rules.contains("(deny network*)"));
+                assert!(!rules.contains("(allow network"));
             }
         }
     }

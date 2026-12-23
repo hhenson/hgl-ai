@@ -1,0 +1,5 @@
+; Part 2 of 4, a recipe source's listing and extraction (hgl-ai#3097), after
+; fetch-base.sb and with net-none.sb. Parameters: WORK (the run directory, read
+; and write). The launcher grants the program, and nothing of any home.
+(allow file-read-metadata (path-ancestors (param "WORK")))
+(allow file-read* file-write* (subpath (param "WORK")))

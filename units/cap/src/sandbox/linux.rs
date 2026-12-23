@@ -2,7 +2,7 @@
 //! Require Landlock ABI 3 (including truncate), or fail before starting the command.
 //! The command enters its scope first. A hidden step of cap ([`confine_and_exec`]) then
 //! applies the policy to itself and becomes the command, so the command needs no bus.
-use super::{LaunchOptions, Role, Root, broker, filter};
+use super::{LaunchOptions, Role, Root, broker, filter, filter::Sockets};
 use linux_raw_sys::landlock::*;
 use std::ffi::OsString;
 use std::fs::File;
@@ -27,6 +27,8 @@ pub(super) struct Rules {
     host_file: Option<std::path::PathBuf>,
     // Where the run may have named Unix sockets.
     sockets: Option<Arc<Root>>,
+    // Whether the run may make the network's sockets.
+    network: bool,
 }
 
 // Pin the regular file itself. A replacement link must not redirect the grant.
@@ -73,6 +75,7 @@ impl Rules {
             scratch,
             host_file,
             sockets: opts.sockets.clone(),
+            network: opts.role != Role::Source,
         };
         rules.grant_fd(&private.dir, ALL)?;
         for dir in [
@@ -101,7 +104,7 @@ impl Rules {
                 LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE,
             )?;
         }
-        if opts.role != Role::Fetch
+        if opts.home_tools()
             && let Some(home) = std::env::var_os("HOME")
         {
             for path in [
@@ -197,6 +200,7 @@ impl Rules {
             scratch: self.scratch.path().into(),
             host_file: self.host_file.clone(),
             sockets,
+            network: self.network,
         })
     }
 }
@@ -221,6 +225,7 @@ pub(crate) struct Step {
     host_file: Option<std::path::PathBuf>,
     // The step's end of the line, the supervisor's, and the directory it serves.
     sockets: Option<(OwnedFd, UnixStream, Arc<Root>)>,
+    network: bool,
 }
 
 impl Step {
@@ -235,6 +240,9 @@ impl Step {
         ];
         if let Some((its, ..)) = &self.sockets {
             line.extend(["--sockets".into(), its.as_raw_fd().to_string().into()]);
+        }
+        if !self.network {
+            line.push("--no-network".into());
         }
         line.extend(["--".into(), program]);
         line.extend(args);
@@ -309,9 +317,10 @@ pub fn confine_and_exec(
     ruleset: RawFd,
     refused: RawFd,
     sockets: Option<RawFd>,
+    no_network: bool,
     command: &[OsString],
 ) -> i32 {
-    let (code, message) = match start(ruleset, sockets, command) {
+    let (code, message) = match start(ruleset, sockets, no_network, command) {
         Ok(never) => match never {},
         Err(refusal) => refusal,
     };
@@ -329,6 +338,7 @@ pub fn confine_and_exec(
 fn start(
     ruleset: RawFd,
     sockets: Option<RawFd>,
+    no_network: bool,
     command: &[OsString],
 ) -> Result<std::convert::Infallible, (i32, String)> {
     let sandbox = |e: io::Error| (1, format!("cannot apply the sandbox: {e}"));
@@ -349,7 +359,12 @@ fn start(
     {
         return Err(sandbox(io::Error::last_os_error()));
     }
-    let filter = filter::sockets(sockets.is_some()).map_err(sandbox)?;
+    let allow = match (no_network, sockets) {
+        (true, _) => Sockets::None,
+        (false, Some(_)) => Sockets::Asked,
+        (false, None) => Sockets::Network,
+    };
+    let filter = filter::sockets(allow).map_err(sandbox)?;
     restrict(ruleset, sockets, &filter).map_err(sandbox)?;
     let mut error = Command::new(program).args(args).exec();
     if error.raw_os_error() == Some(libc::ENOEXEC) {
@@ -414,7 +429,7 @@ fn a_parent_changed_after_the_check_does_not_redirect_a_grant() {
         if (echo no > checked/write/new) 2>/dev/null; then exit 12; fi"#,
     );
     cmd.arg("sh").arg(&root);
-    let filter = filter::sockets(false).unwrap();
+    let filter = filter::sockets(Sockets::Network).unwrap();
     let fd = rules.fd.as_raw_fd();
     // SAFETY: only raw system calls in the child. `rules` outlives it.
     unsafe {
