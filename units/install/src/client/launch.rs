@@ -1,7 +1,6 @@
 //! A command tree visible to cap and private service inputs outside it.
 //! No argv, PATH or environment fragments come from the operator's TOML.
 use super::*;
-use crate::sys::shell_quote;
 
 enum Input {
     Program(PathBuf, String),
@@ -140,6 +139,11 @@ fn reviewed(policy: &Policy, what: &str) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("invalid {what}"))
 }
 
+/// Where a worker keeps its work, in the base.
+pub(super) fn work_root(unit: &str) -> &'static str {
+    if unit == "builder" { "build" } else { "test" }
+}
+
 fn arg(path: &Path) -> Result<String> {
     Ok(shell_quote(path.to_str().context("bad launch path")?))
 }
@@ -205,12 +209,9 @@ case "${{PATH-}}" in
     "$bin":*) gitdir=${{PATH#*:}}; gitdir=${{gitdir%%:*}} ;;
     /*:{SYSTEM_PATH}) gitdir=${{PATH%:{SYSTEM_PATH}}} ;;
 esac
-case "$gitdir" in
-    *[!a-zA-Z0-9_./@+-]*|/usr/bin) gitdir= ;;
-    /*) [ -x "$gitdir/git" ] || gitdir= ;;
-    *) gitdir= ;;
-esac
-export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
+{git}
+export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
+                git = mac::GIT_CHECK,
             )
         } else {
             format!("export PATH={}", shell_quote(&service_path(&host.home)))
@@ -536,15 +537,16 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
                 cfg.insert("tree".into(), tree.settings(host, &s.host)?);
                 cfg.insert("hub".into(), hub.into());
                 let builder = name == "builder";
-                let work = host.base.join(if builder { "build" } else { "test" });
+                let work = host.base.join(work_root(name));
                 host.managed.dir(&work)?;
                 files::directory(&work, false)?;
                 set("host", s.host.clone().into())?;
                 set("root", work.display().to_string().into())?;
-                set(
-                    "contracts",
-                    host.base.join("contracts").display().to_string().into(),
-                )?;
+                let contracts = match settings.contracts.get(name) {
+                    Some(sha) => mac::contracts_at(&host.base, sha),
+                    None => host.base.join("contracts"),
+                };
+                set("contracts", contracts.display().to_string().into())?;
                 set("tree", bin.join("tree").display().to_string().into())?;
                 env = format!("export HGL_AI_CAP={}\n", arg(&bin.join("cap"))?);
                 if builder {
@@ -599,10 +601,14 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
+        let path = if host.role == Role::Build {
+            mac::environment(host)?
+        } else {
+            format!("export PATH={}", shell_quote(&service_path(&host.home)))
+        };
         let launcher = format!(
-            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}export PATH={}\nexec {}{args}\n",
+            "#!/bin/sh\nset -eu\n[ \"$#\" -eq 0 ] || exit 2\numask 077\nexport HGL_AI_HOST_FILE={}\n{env}{path}\nexec {}{args}\n",
             arg(&config)?,
-            shell_quote(&service_path(&host.home)),
             arg(&exe)?
         );
         let hash = digest(launcher.as_bytes());
@@ -731,6 +737,12 @@ impl Ready {
             }
         }
         !self.moved.is_empty()
+    }
+
+    /// Whether this puts a program or a launcher of `app` in its place.
+    pub(super) fn launches(&self, host: &Host, app: &str) -> bool {
+        let of = ["bin", "services/bin"].map(|dir| host.base.join(dir).join(app));
+        self.pending.iter().any(|(path, _)| of.contains(path))
     }
 
     /// The services of which this replaces the program or its launcher, and
@@ -879,7 +891,7 @@ pub(crate) mod fixtures {
     /// fork can inherit the descriptor these fixtures or `Bundle::install` used to
     /// write it, until that child execs (hgl-ai#1083, #1961). Nothing ran, so a retry
     /// is side-effect-free; the failed exec and a yield are the pacing, not a clock.
-    trait Run {
+    pub(in crate::client) trait Run {
         fn run(&mut self) -> std::io::Result<ExitStatus>;
     }
 
@@ -1393,6 +1405,7 @@ pub(crate) mod fixtures {
         let host = Host {
             file: base.join("host.toml"),
             base: base.clone(),
+            role: Role::Hub,
             home: home.clone(),
             managed: Managed::new(&home, home.metadata()?.uid()),
             _lock: files::DirectoryLock::acquire(File::open(&base)?)?,
