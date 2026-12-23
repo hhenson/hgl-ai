@@ -682,7 +682,8 @@ impl Launch {
                 r.launched = None;
                 r.exit = None;
                 r.error = Some(match refused {
-                    Some(why) => {
+                    Some(Refused { why, absent }) => {
+                        r.absent = absent;
                         let why = crate::redact::single_line(&why, 240);
                         format!("test command could not start: {why}")
                     }
@@ -835,12 +836,19 @@ fn wait_for_exit(child: &std::process::Child) -> io::Result<()> {
         }
     }
 }
+/// Why the launcher ran no program to its end.
+#[derive(Clone)]
+struct Refused {
+    why: String,
+    /// `run` names what the pack does not have.
+    absent: bool,
+}
 #[derive(serde::Deserialize)]
 struct Outcome {
     #[serde(skip)]
     packed_exit: Option<i32>,
     #[serde(skip)]
-    packed_refused: Option<String>,
+    packed_refused: Option<Refused>,
     started: Option<bool>,
     method: Option<String>,
     local_oom: Option<bool>,
@@ -921,9 +929,14 @@ fn cap_output(mut reader: impl io::Read, mut dest: impl io::Write) -> io::Result
                 if !long_line && let Some(code) = line.strip_prefix(packed::EXIT.as_bytes()) {
                     packed_exit = std::str::from_utf8(code).ok().and_then(|s| s.parse().ok());
                 } else if !long_line
-                    && let Some(why) = line.strip_prefix(packed::REFUSED.as_bytes())
+                    && let Some((why, absent)) = [(packed::REFUSED, false), (packed::ABSENT, true)]
+                        .into_iter()
+                        .find_map(|(mark, absent)| {
+                            Some((line.strip_prefix(mark.as_bytes())?, absent))
+                        })
                 {
-                    packed_refused = Some(String::from_utf8_lossy(why).into_owned());
+                    let why = String::from_utf8_lossy(why).into_owned();
+                    packed_refused = Some(Refused { why, absent });
                 } else if !long_line
                     && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line)
                     && value["cap"] == "result"

@@ -950,3 +950,50 @@ async fn an_event_too_large_for_a_run_is_refused_and_the_next_one_runs() {
     w.shutdown().await;
     server.abort();
 }
+
+/// hgl-ai#4213: the run ended as not run, and no note reached the worker.
+#[tokio::test]
+async fn a_worker_whose_step_names_a_missing_file_is_told_at_the_first_try() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let recipe = b"repo='demo'
+unit='builder'
+[[step]]
+name='live'
+run='toolchain/test-live'
+parser='cargo'
+";
+    let own = BTreeMap::from([("artifacts/pack/tests.toml".into(), recipe.to_vec())]);
+    let (packed, server) = pack_with(&p, own).await;
+    let seat = worker_seat("impl", "demo");
+    let built = ready(
+        &p,
+        seat.clone(),
+        "20261220-020100-ab0010",
+        "ask-one",
+        &packed,
+    )
+    .await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver(&mut p, &mut service, BUILT, &built).await;
+    w.drained().await;
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1);
+    let (env, body) = (&notes[0].env, &notes[0].body);
+    assert_eq!(json!(env.recipient().unwrap()), seat);
+    assert_eq!(json!(env.about.as_ref().unwrap().ask), "ask-one");
+    assert_eq!(body["status"], "fail");
+    let why = "test command could not start: toolchain/test-live of `run` is missing";
+    assert_eq!(body["steps"][0]["reason"], why);
+    let told = body["tests"]["failures"][0]["message"].as_str().unwrap();
+    assert!(told.starts_with(why), "{told}");
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
