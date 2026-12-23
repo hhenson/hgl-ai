@@ -2,43 +2,56 @@
 use super::*;
 use hgl_ai_kit::Revisions;
 
-const CHECK: &str = "artifacts/pack/tests/check";
-const GATE_RUN: &str = "20261219-101502-3cb902";
+pub(super) const CHECK: &str = "artifacts/pack/tests/check";
+pub(super) const GATE_RUN: &str = "20261219-101502-3cb902";
 
 /// Packed tests that each wait for one line of the test.
-struct Gate {
+pub(super) struct Gate {
     line: std::fs::File,
-    program: Vec<u8>,
+    up: std::fs::File,
+    pub(super) program: Vec<u8>,
     _dir: tempfile::TempDir,
 }
 
 impl Gate {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let gate = dir.path().join("gate");
-        let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
-        // SAFETY: a valid path that ends in NUL.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        // Open at both ends, so that neither side waits for the other to open.
-        let mut both = std::fs::OpenOptions::new();
-        let line = both.read(true).write(true).open(&gate).unwrap();
+        let pipe = |name: &str| {
+            let pipe = dir.path().join(name);
+            let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+            // SAFETY: a valid path that ends in NUL.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            // Open at both ends, so that neither side waits for the other to open.
+            let mut both = std::fs::OpenOptions::new();
+            let file = both.read(true).write(true).open(&pipe).unwrap();
+            (file, pipe)
+        };
+        let ((line, gate), (up, at)) = (pipe("gate"), pipe("up"));
         let program = format!(
-            "#!/bin/sh\nread line <'{}'\necho 'test unit ... ok'\n",
-            gate.display()
+            "#!/bin/sh\nexec 3<'{}'\necho >'{}'\nread line <&3\necho 'test unit ... ok'\n",
+            gate.display(),
+            at.display()
         );
         Self {
             line,
+            up,
             program: program.into_bytes(),
             _dir: dir,
         }
     }
-    fn open(&mut self) {
+    /// One of the tests has the gate open to read: it ends with this gate.
+    pub(super) async fn reached(&self) {
+        let mut up = self.up.try_clone().unwrap();
+        let read = move || std::io::Read::read_exact(&mut up, &mut [0]).unwrap();
+        tokio::task::spawn_blocking(read).await.unwrap();
+    }
+    pub(super) fn open(&mut self) {
         std::io::Write::write_all(&mut self.line, b"go\n").unwrap();
     }
 }
 
 /// The record as it is once `is` holds.
-async fn until(record: &mut Revisions, is: impl Fn(&Value) -> bool) -> Value {
+pub(super) async fn until(record: &mut Revisions, is: impl Fn(&Value) -> bool) -> Value {
     loop {
         let doc = record.next().await.unwrap().unwrap();
         if is(&doc.value) {
@@ -47,23 +60,28 @@ async fn until(record: &mut Revisions, is: impl Fn(&Value) -> bool) -> Value {
     }
 }
 
-fn runs_unit(r: &Value) -> bool {
+pub(super) fn runs_unit(r: &Value) -> bool {
     r["status"] == "running" && r["steps"][0]["status"] == "running"
 }
 
-fn waits(r: &Value, at: Option<u64>, why: &str) -> bool {
+pub(super) fn waits(r: &Value, at: Option<u64>, why: &str) -> bool {
     r["status"] == "queued" && r["queue_position"].as_u64() == at && r["reason"] == why
 }
 
 /// The run that tests `build`, which has one.
-async fn run_of(h: &dyn Hub, build: &Value) -> String {
+pub(super) async fn run_of(h: &dyn Hub, build: &Value) -> String {
     let runs = crate::service::records(h).await.unwrap();
     let run = runs.iter().find(|r| r["build"] == *build).unwrap();
     format!("doc.tester.run.{}", run["id"].as_str().unwrap())
 }
 
 /// A further build of `built`, with the builder's record of it.
-async fn another(p: &Player, built: &Value, id: &str, change: impl Fn(&mut Value)) -> Value {
+pub(super) async fn another(
+    p: &Player,
+    built: &Value,
+    id: &str,
+    change: impl Fn(&mut Value),
+) -> Value {
     let mut other = built.clone();
     other["env"]["id"] = format!("built-{id}").into();
     other["body"]["id"] = id.into();
