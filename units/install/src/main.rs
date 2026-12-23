@@ -32,6 +32,7 @@ mod reader;
 mod receiver;
 mod requests;
 mod start;
+mod store;
 pub mod sys;
 mod tools;
 mod tty;
