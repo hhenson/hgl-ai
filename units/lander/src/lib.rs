@@ -10,6 +10,7 @@ pub mod history;
 mod hygiene;
 pub mod journal;
 pub mod landing;
+mod loss;
 pub mod overrides;
 mod plan;
 pub mod queue;

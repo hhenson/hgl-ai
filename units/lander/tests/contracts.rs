@@ -151,7 +151,7 @@ fn a_push_replaces_the_ask_and_a_foreign_request_changes_nothing() {
     assert_eq!(q, before);
 }
 
-use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
+use hgl_ai_kit::{Hub, StreamState, hub::memory::MemoryHub};
 use hgl_ai_lander::{builds::Want, evidence::Target};
 
 #[tokio::test]
@@ -1161,6 +1161,13 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
     let head = |n: u64| format!("{n:040x}");
     let mut drops = Vec::new();
+    let evt = h.stream_state("evt.>").await?;
+    let made = evt.created;
+    let at = |created, last| StreamState {
+        created,
+        last,
+        ..evt.clone()
+    };
     // The last drop is of the first head again.
     for (seq, n) in (1..=60).chain([1]).enumerate() {
         let seq = seq as u64 + 1;
@@ -1169,7 +1176,12 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
         journal.enqueue(&m, intake()).await?;
         let item = front(&journal);
         let by = format!("drop-{seq}");
-        assert!(journal.drop_ask(&by, &item, 1000 + seq).await?.is_some());
+        assert!(
+            journal
+                .drop_ask(&by, &item, &at(made, 1000 + seq))
+                .await?
+                .is_some()
+        );
         drops.push((n, 1000 + seq));
     }
     let writes = hub.writes().into_iter().filter(|w| w.name == DISPATCH);
@@ -1178,12 +1190,34 @@ async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Re
     // One more write moves the last of them.
     journal.enqueue(&ask(90, "more", 51, "a"), intake()).await?;
     assert!(journal.release().await?);
-    let journal = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
     for (n, after) in drops.into_iter().skip(1) {
-        assert_eq!(journal.dropped_at(50, 50, &head(n)).await?, Some(after));
-        assert_eq!(journal.dropped_at(51, 50, &head(n)).await?, None);
-        assert_eq!(journal.dropped_at(50, 51, &head(n)).await?, None);
+        assert_eq!(
+            journal.dropped_at(50, 50, &head(n), made).await?,
+            Some(after)
+        );
+        assert_eq!(journal.dropped_at(51, 50, &head(n), made).await?, None);
+        assert_eq!(journal.dropped_at(50, 51, &head(n), made).await?, None);
     }
-    assert_eq!(journal.dropped_at(50, 50, &head(61)).await?, None);
+    assert_eq!(journal.dropped_at(50, 50, &head(61), made).await?, None);
+    // EVT made again: each of those is from before all of it, and a drop in it
+    // is the newer one at a lower place (#3257).
+    let again = made + chrono::Duration::seconds(1);
+    let first = journal.dropped_at(50, 50, &head(1), again).await?;
+    assert_eq!(first, Some(0));
+    let mut m = ask(91, "ask-91", 50, "a");
+    m.env.about.as_mut().unwrap().head = Some(head(1));
+    journal.enqueue(&m, intake()).await?;
+    // An ask for 51 is before it.
+    let a = journal.queue().asks().iter().find(|a| a.pr == 50).unwrap();
+    let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+    let dropped = journal.drop_ask("again", &item, &at(again, 3)).await?;
+    assert!(dropped.is_some());
+    // The next write moves it over the old one.
+    journal
+        .enqueue(&ask(92, "ask-92", 52, "a"), intake())
+        .await?;
+    let first = journal.dropped_at(50, 50, &head(1), again).await?;
+    assert_eq!(first, Some(3));
     Ok(())
 }
