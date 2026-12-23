@@ -1,11 +1,15 @@
-use std::path::Path;
+#[path = "support/inputs.rs"]
+mod inputs;
 
 #[test]
 fn command_examples() {
-    let unit = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let contracts = inputs::staged(|_| true);
+    let unit = tempfile::tempdir().unwrap();
+    let unit = unit.path().join("unit.toml");
+    std::fs::write(&unit, include_str!("../unit.toml")).unwrap();
     let report = hgl_ai_kit::testing::contract::command(
-        &[unit.join("../../contracts")],
-        &unit.join("unit.toml"),
+        &[contracts.path().to_owned()],
+        &unit,
         &hgl_ai_roles::Roles::default(),
     );
     report.assert_clean();

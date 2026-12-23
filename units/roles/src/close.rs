@@ -477,9 +477,8 @@ mod tests {
         assert!(!is_closing(&example("assign")));
         let c = Closing::parse(&v).unwrap();
         assert_eq!(c.key(), "host-b=demo=12");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contracts/roles/cmd.roles.turn.v2.examples/ok/landed-distil.json");
-        let expected: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let expected =
+            crate::job::contract("roles/cmd.roles.turn.v2.examples/ok/landed-distil.json");
         assert_eq!(json!(c.distil()), expected["result"]["messages"]);
     }
 
