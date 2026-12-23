@@ -59,7 +59,9 @@ answer has its own event and none of these.
 `hgl-ai thread record`, for the operator's session, keeps what is said in the terminal: the
 owner's words (`--of owner`) and the operator's (`--of operator`). They go into the conversation
 of their day, which is made with the first of them, with `via: terminal`. It is a record only:
-no event, no note, so no turn.
+no event, no note, so no turn. The owner's message to it from the page or Slack is refused, as
+nobody would be told of it: a new conversation is the way on. Decisions are made, corrected and
+struck in it as in any thread.
 
 - **The day** is that of the operator's machine, unless `--day` names it.
 - **`--left-out`** says that pasted text is missing. The words have "pasted text, left out" in

@@ -525,6 +525,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.messages.push(message(format!("Answer: {said}")));
         }
         Body::OwnerMessage { body } => {
+            // Its seat is the operator's, which no bridge serves: a note would wait for ever.
+            if let Some(day) = &t.day {
+                return Err(refuse(format!(
+                    "{} is a record of the terminal on {day}, and nobody is told of a message in \
+                     it: start a new conversation",
+                    t.id
+                )));
+            }
             if body.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
