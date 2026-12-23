@@ -177,8 +177,8 @@ of the dependency fetch.
 
 - A step writes its build directory, its scratch and its Cargo home. It reads
   its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
-  cache seed, the lane's toolchains and the directories of `checks` and
-  `sccache`. Unlike v2, a step cannot write its checkout.
+  cache seed, the lane's toolchains and the directory of `checks`. Unlike v2,
+  a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
   its crates, and later ones reuse them. No two branches share it. A step cannot
@@ -402,13 +402,10 @@ a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Compiler cache
 
-Set `sccache` to the local wrapper executable and run a server outside
-the step sandbox per compiler and platform. Set its `SCCACHE_DIR` to
-`<root>/sccache/<namespace>` and `SCCACHE_SERVER_UDS` to `socket` there.
-The namespace is the hex SHA-256 of the platform, toolchain fingerprint
-and trimmed Git listing of the root and unit Rust pins, separated by NUL.
-Cold and measurement builds and lanes without a listening server bypass
-the wrapper.
+Rust steps have no compiler cache. Run no sccache server for them: it would
+start the compiler that a step names outside the step sandbox and its limits
+(#3101). The builder ignores a former `sccache` setting and passes no
+`RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to a step.
 
 ## Commands
 

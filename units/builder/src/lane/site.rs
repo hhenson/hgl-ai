@@ -35,10 +35,6 @@ impl Lane {
         }
     }
 
-    pub(super) fn local_wrapper(&self) -> Option<&PathBuf> {
-        self.cfg.sccache.as_ref().filter(|_| self.ssh.is_none())
-    }
-
     pub(super) fn logs(&self, ws: &Workspace, id: &str, task: bool) -> Result<PathBuf> {
         if task && self.ssh.is_none() {
             Ok(Path::new(&ws.src)

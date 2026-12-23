@@ -1283,6 +1283,61 @@ denied 'cat "$common/../../../secret"'
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
 }
 
+/// hgl-ai#3101: a compiler cache's server runs outside the sandbox and starts what its
+/// client names. A step gets no wrapper, also where the former setting names one and a
+/// server listens where the builder looked for it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_gives_a_step_no_compiler_wrapper() {
+    use sha2::{Digest, Sha256};
+    use std::os::fd::AsRawFd;
+    let recipe = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='seen'\n\
+                  run='env > \"$HGL_AI_BUILD_DIR/env\"'\n";
+    let mut fixture = LinkedFixture::with_recipe(recipe).await;
+    fixture.use_real_cap();
+    let service = fixture.root.join("service");
+    let cfg = serde_json::from_value(json!({"host":"host-a","root":service,"contracts":"unused",
+        "tree":fixture.root.join("tree"),"checks":fixture.lane.cfg.checks,"toolchain":"fixture",
+        "sccache":"/usr/bin/true"}))
+    .unwrap();
+    fixture.lane = Lane::new(cfg).await.unwrap();
+    // A socket's address is short, whatever the length of the test's directory.
+    let open = fs::File::open(&service).unwrap();
+    let short = format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd());
+    fixture.lane.cfg.root = short.into();
+    let namespace = Sha256::digest(format!("{}\0fixture\0", fixture.lane.platform()));
+    let cache = fixture.lane.cfg.root.join("sccache");
+    let cache = cache.join(hex::encode(namespace));
+    fs::create_dir_all(&cache).unwrap();
+    let _server = std::os::unix::net::UnixListener::bind(cache.join("socket")).unwrap();
+
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+    fixture.play("make", "host-a=hgl-ai=12", &task);
+    let record = json!({"id":"20261218-163500-4c2a41","repo":"hgl-ai","issue":12,
+        "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{
+        "issue":12,"repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
+    let lane = &fixture.lane;
+    let job = lane
+        .prepare(&record, Value::Null, &Default::default())
+        .unwrap();
+    let summary = lane
+        .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}"
+    );
+    let env = fs::read_to_string(Path::new(&job.ws.build).join("env")).unwrap();
+    let names: Vec<_> = env
+        .lines()
+        .filter_map(|l| Some(l.split_once('=')?.0))
+        .collect();
+    assert!(names.contains(&"HGL_AI_BUILD_DIR"), "{names:?}");
+    let wrapper = |name: &&str| crate::cache::sets_rust_wrapper(name);
+    assert!(!names.iter().any(wrapper), "{names:?}");
+}
+
 /// A crate of a registry unpacks into the Cargo home. The account's is closed to a step,
 /// so each checkout has its own, for an ordinary build and for the lander's gate.
 #[cfg(target_os = "linux")]
