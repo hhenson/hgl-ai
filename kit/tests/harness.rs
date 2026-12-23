@@ -737,6 +737,39 @@ fn a_closed_output_ends_a_line_quietly_but_keeps_a_failed_result_failed() {
     assert_eq!(err, b"echo: nothing to say\n");
 }
 
+/// Serves as a unit does: its work, and so its log, is on other threads.
+struct Serving(std::cell::Cell<bool>);
+
+impl Command for Serving {
+    fn unit(&self) -> &str {
+        "serving"
+    }
+    fn version(&self) -> &str {
+        "v1"
+    }
+    fn run(&self, _: &command::Ctx) -> anyhow::Result<Done> {
+        use std::io::Write as _;
+        let worker = std::thread::spawn(|| {
+            // One line past the filter, and one on each output itself.
+            tracing::warn!("a line of another thread");
+            drop(writeln!(std::io::stderr(), "a line of another thread"));
+            drop(writeln!(command::stdout(), "a line of another thread"));
+        });
+        worker.join().expect("the worker ends");
+        self.0.set(true);
+        Ok(Done::new(json!({}), ""))
+    }
+}
+
+/// hgl-ai#3740: `main` held standard error while the command ran, so the first warning of
+/// a runtime thread stopped a serving unit for good. A return of that hangs here.
+#[test]
+fn main_leaves_the_outputs_to_the_threads_of_a_serving_command() {
+    let serving = Serving(false.into());
+    command::main(&serving);
+    assert!(serving.0.get());
+}
+
 #[test]
 fn a_line_is_flushed_before_the_result_with_and_without_json() {
     for json in [false, true] {
