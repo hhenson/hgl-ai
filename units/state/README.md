@@ -74,6 +74,11 @@ correlates a result with its ask, within that seat and task.
 
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
+The wait of a `limited` seat is on `seat`: the arms of `waits` in
+`doc.state.seat.v2` refuse `account`. Its `detail` names the account and the
+fullest window of its last `evt.bridge.account`, with the window's reset.
+That is not the end of the wait. The bridge can stop a seat at a limit of the
+rules, below 100% and in another window, and `evt.bridge.seat` does not say why.
 Replay retains the other asks. A release verdict ends its test wait.
 Recovery can publish an older start late. State compares distinct stored
 start stamps from one tester first, then matching run starts in EVT order.
