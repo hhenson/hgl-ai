@@ -1,0 +1,137 @@
+//! `READY=1` to the service manager that started this process, by v2's `notify_ready`
+//! (`crates/hgl-ai/src/cmd/bridge.rs`): once the service takes its requests and no check
+//! of its health fails. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS,
+//! nothing here runs and no check is asked.
+
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use super::alive::Every;
+use crate::way::{Check, Level};
+
+const SOCKET: &str = "NOTIFY_SOCKET";
+
+/// Seconds until health is asked again, where the host file does not say.
+const DEFAULT: u64 = 5;
+
+/// The most: systemd gives a start 90 seconds by default.
+const MOST: u64 = 60;
+
+static OF_PROCESS: OnceLock<Option<OsString>> = OnceLock::new();
+
+/// The socket of this process, read once.
+pub(super) fn socket() -> Option<OsString> {
+    let read = || std::env::var_os(SOCKET).filter(|s| !s.is_empty());
+    OF_PROCESS.get_or_init(read).clone()
+}
+
+/// Keep the socket for this process alone: no program that it starts gets the name.
+pub(crate) fn take_socket() {
+    if socket().is_some() {
+        // SAFETY: a program's `main` calls this first, before any other thread starts.
+        unsafe { std::env::remove_var(SOCKET) };
+    }
+}
+
+/// The notice that is still to be sent.
+pub(super) struct Ready {
+    socket: OsString,
+    every: Every,
+    /// When health is asked next, on the hub's clock.
+    pub(super) again: crate::Time,
+    /// Why it is not sent, once it was tried.
+    why: Option<String>,
+}
+
+impl Ready {
+    pub(super) fn new(socket: OsString, file: Option<PathBuf>, now: crate::Time) -> Self {
+        Self {
+            socket,
+            every: Every::new(file, "ready_every", DEFAULT, MOST),
+            again: now,
+            why: None,
+        }
+    }
+
+    /// Send the notice where no check fails. `false`: not sent, and tried again.
+    pub(super) fn tell(&mut self, checks: &[Check], now: crate::Time) -> bool {
+        let failing: Vec<_> = checks
+            .iter()
+            .filter(|c| c.level == Level::Fail)
+            .map(|c| c.name.as_str())
+            .collect();
+        let why = match failing.is_empty() {
+            true => match send(&self.socket) {
+                Ok(()) => {
+                    tracing::info!("ready: the service manager is told");
+                    return true;
+                }
+                Err(e) => format!("the service manager cannot be told: {e}"),
+            },
+            false => format!("not ready, as these fail: {}", failing.join(", ")),
+        };
+        let refused = self.every.reread();
+        let every = i64::try_from(self.every.secs).expect("at most MOST");
+        self.again = now + chrono::Duration::seconds(every);
+        let why = match refused {
+            Some(refused) => format!("{why}; {refused}"),
+            None => format!("{why}; tried again every {every}s"),
+        };
+        // Logged as it changes, not at each try.
+        if self.why.as_ref() != Some(&why) {
+            tracing::warn!(%why, "ready");
+            self.why = Some(why);
+        }
+        false
+    }
+
+    /// For `health`. A warning, so that it never holds the notice up itself.
+    pub(super) fn check(&self) -> Option<Check> {
+        let fix = "mend the failing checks, or [kit] ready_every of the host file";
+        self.why.as_ref().map(|why| Check::warn("ready", why, fix))
+    }
+}
+
+/// It never waits: a full socket is an error, and the notice is tried again.
+#[cfg(target_os = "linux")]
+fn send(socket: &OsStr) -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let to = match socket.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(socket)?,
+    };
+    let from = UnixDatagram::unbound()?;
+    from.set_nonblocking(true)?;
+    from.send_to_addr(b"READY=1", &to).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send(_: &OsStr) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixDatagram;
+
+    use super::*;
+
+    /// systemd's own socket is a path; the other tests use an abstract name.
+    #[test]
+    fn a_socket_by_its_path_is_told() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-ready").unwrap();
+        // By a descriptor of the directory: a socket's address holds about 100 bytes.
+        let open = std::fs::File::open(dir.path()).unwrap();
+        let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
+        let manager = UnixDatagram::bind(&name).unwrap();
+        send(name.as_ref()).unwrap();
+        let mut buf = [0; 64];
+        let n = manager.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+    }
+}
