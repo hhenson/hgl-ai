@@ -27,7 +27,7 @@ pub struct GateUnit {
 /// The work that proved one target on one platform: its EVT places and the
 /// revision of each record behind them.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct Proof {
+struct Proved {
     unit: String,
     platform: String,
     build: u64,
@@ -49,7 +49,7 @@ pub struct Record {
     /// All that was proved, which can be more than what changed. A record from
     /// before this field has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    proofs: Vec<Proof>,
+    proofs: Vec<Proved>,
     /// The designer's read, of a change of the contracts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<crate::contract_read::Read>,

@@ -1,6 +1,6 @@
 //! Every required target with explicit platform verdicts, and exact-head
 //! evidence. The test peers supply scope, recipes and the current EVT position.
-use super::{GateUnit, LandAsk, Proof, Remotes, Staged};
+use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
     attempt::{Bound, Evidence, digest},
     builds::{Change, DispatchPass, Want},
@@ -151,11 +151,11 @@ impl Decision {
     }
 
     /// The exact evidence, for the record of the attempt.
-    pub(super) fn proofs(&self) -> Vec<Proof> {
+    pub(super) fn proofs(&self) -> Vec<Proved> {
         let targets = self.targets.iter();
         let each = targets.flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
         each.zip(&self.passes)
-            .map(|((unit, platform), pass)| Proof {
+            .map(|((unit, platform), pass)| Proved {
                 unit: unit.clone(),
                 platform: platform.clone(),
                 build: pass.build,

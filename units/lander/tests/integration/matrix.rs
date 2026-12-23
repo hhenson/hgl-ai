@@ -164,8 +164,14 @@ async fn one_missing_proof_of_the_kit_holds_main() -> Result<()> {
     ws.run_checked(&["update-ref", MAIN, &moved], None, None)
         .await?;
     // The loops start again, as after a restart.
+    // No proof of the earlier main counts on this one.
+    let none_left = |hub: &MemoryHub| {
+        stated(hub, STATUS).iter().any(|m| {
+            m.body["main"] == json!(moved) && row(m, 5).1.contains("7 of 7 proofs missing")
+        })
+    };
     until(&lander, &hub, |hub| {
-        landed(hub) || ended(hub) || says(hub, 5, "7 of 7 proofs missing")
+        landed(hub) || ended(hub) || none_left(hub)
     })
     .await;
     assert!(!landed(&hub) && !ended(&hub));
@@ -352,8 +358,8 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     let event = &stated(&hub, LANDED)[0];
     assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
     assert_eq!(event.body["units"], json!([]));
-    let gates = vec![("contracts".to_owned(), "linux".to_owned())];
-    assert_eq!(asked(&fleet), gates);
+    let gate = ("contracts".to_owned(), "linux".to_owned());
+    assert_eq!(asked(&fleet), [gate]);
     // The receiver compares the places of the read too.
     let attempt = attempts(&fleet.rig.primary)[0].to_string();
     for kind in ["evt.roles.done", "evt.roles.blocked"] {

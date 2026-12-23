@@ -76,7 +76,7 @@ impl Record {
 mod tests {
     use super::*;
     use crate::{
-        journal::{GateUnit, LandAsk, Proof, Staged, State},
+        journal::{GateUnit, LandAsk, Proved, Staged, State},
         review_facts::{Carry, Proof},
         review_judge::{Judgement, Taken},
     };
@@ -162,7 +162,7 @@ mod tests {
             assert_eq!(record.landed()?.body["units"], json!([]), "{target}");
         }
         // The other proofs of the kit's gate are no release artifacts.
-        let proof = |unit: &str, platform: &str| Proof {
+        let proof = |unit: &str, platform: &str| Proved {
             unit: unit.into(),
             platform: platform.into(),
             build: 7,
