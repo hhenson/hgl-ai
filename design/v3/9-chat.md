@@ -335,8 +335,10 @@ in scratch sessions.
 - What the mod knows of a message stays in memory until it is sent, and is written nowhere.
 - What goes in passes the redaction that **roles** has. That is the second guard.
 - It works in a terminal only. In another app every message is left out.
-- The owner's own terminal has not been tried, and one that sends a paste slowly, as single
-  keys, would defeat it. So it is checked there first, and records nothing before that.
+- A terminal that sends a paste slowly, as single keys, would defeat it. The owner's own does
+  not: he tried it on 23 December with Claude Code 2.1.353. Typed words were kept, and a
+  pasted word was left out. Not tried there: dictated words, and a message with both typed and
+  pasted text. That message is tried before the mod records anything.
 
 ## What wakes it, later
 
@@ -461,8 +463,9 @@ the question cards are under way (hgl-ai#3825, point 8) and come first.
    From here on the forge adaptor writes each decision on its issue. Until then the operator
    does, as today.
 6. **console:** the card with its tap. **This is the first version.**
-7. The terminal's words, first checked in the owner's terminal, and the old decisions. Both
-   need step 1 only, so they can come earlier. Then `req.forge.find`.
+7. The terminal's words, after a message with both typed and pasted text is tried in the
+   owner's terminal, and the old decisions. Both need step 1 only, so they can come earlier.
+   Then `req.forge.find`.
 8. `ways` and their page, if the owner agrees. Then `wakes`, stage by stage, with the right of
    **notifier** to send the deputy a note. Then the acts, one at a time.
 
