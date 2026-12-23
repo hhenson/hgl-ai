@@ -22,6 +22,8 @@ use std::{
 mod admission;
 #[path = "roll/attempts.rs"]
 mod attempts;
+#[path = "roll/cancelled.rs"]
+mod cancelled;
 #[path = "roll/evidence.rs"]
 mod evidence;
 #[path = "roll/hand_over.rs"]

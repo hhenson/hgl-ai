@@ -440,6 +440,7 @@ impl Plan {
             }
         }
         roll.since = now;
+        roll.taken_at = Some(self.seq);
         self.asks.insert(id.into(), roll);
         Ok(true)
     }
@@ -512,6 +513,7 @@ impl Plan {
         hosts: &Map<String, Host>,
         at: &str,
     ) {
+        self.keep_target(op, request, hosts);
         let same = |r: &Roll| r.unit == op.unit && r.version == op.version;
         let met: Vec<_> = self
             .asks
@@ -535,6 +537,25 @@ impl Plan {
             r.adopted = true;
             r.since = at.into();
             r.interrupted = 0;
+        }
+    }
+
+    // Want what an override or a signed order rolled, or the next tick undoes
+    // it. A signed order is for one host and so cannot change what is wanted
+    // on another. `Deploy::round` asks for a pin there.
+    fn keep_target(&mut self, op: &Operation, request: Option<&str>, hosts: &Map<String, Host>) {
+        let Some(roll) = request.and_then(|id| self.asks.get(id)) else {
+            return;
+        };
+        let everywhere = || {
+            let mut records = hosts.values().filter_map(|h| h.units.get(&op.unit));
+            records.all(|r| r.installed.as_ref() == Some(&op.version))
+        };
+        if (roll.force.is_some() || roll.signed.is_some() && everywhere())
+            && let Some(at) = roll.taken_at
+            && self.roll_of(&op.unit).is_none_or(|(_, last)| *last <= at)
+        {
+            self.set_roll(&op.unit, Some((op.version.clone(), at)));
         }
     }
 

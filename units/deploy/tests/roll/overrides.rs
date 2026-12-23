@@ -34,7 +34,7 @@ async fn install(f: &mut Fleet, host: &str) {
 }
 
 // The agent stops in `Checking`, and its next start finds the old image.
-async fn stop_in_checking(f: &Fleet, p: &Plan) {
+pub(super) async fn stop_in_checking(f: &Fleet, p: &Plan) {
     let mut local = Fake::new(false);
     local.stage = Some(tokio::sync::Barrier::new(2));
     tokio::select! {
