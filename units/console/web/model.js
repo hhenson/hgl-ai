@@ -10,6 +10,7 @@ const DEPLOYED = "doc.deploy.host.";
 const HOST = "doc.state.host.";
 const ACCOUNT = "doc.usage.account.";
 const ASKED = "doc.owner.thread.";
+const LOAD = "doc.bridge.load.";
 
 /** The documents under a prefix, each with the rest of its name. */
 const under = (docs, prefix) =>
@@ -731,6 +732,76 @@ export function allowances(docs, now) {
       soon: soon ?? null,
     };
   });
+}
+
+// ---- Machines -------------------------------------------------------------------------
+
+const SIZES = [["TB", 1e12], ["GB", 1e9], ["MB", 1e6], ["kB", 1e3]];
+
+/** A number of bytes, or two in the unit of the second: `70 of 196 GB`. */
+export function bytes(n, of = n) {
+  const [unit, size] = SIZES.find(([, s]) => of >= s) ?? ["B", 1];
+  const say = (x) => (x / size).toFixed(of / size < 10 && size > 1 ? 1 : 0);
+  return `${of === n ? "" : `${say(n)} of `}${say(of)} ${unit}`;
+}
+
+/** What the page draws of a machine's past, each with the figure of `now` that is its top. */
+export const PAST = {
+  cpu: { name: "CPU", of: "cpu_pct" },
+  memory: { name: "Memory", of: "mem_used_bytes", top: "mem_total_bytes" },
+  busy: { name: "Disk busy", of: "disk_busy_pct" },
+};
+
+/** Pieces of one line, each a list of `{ at, share }`: none where a figure is not known. */
+function pieces(load, { of, top }) {
+  const all = top ? load.now?.[top] : 100;
+  const rows = all ? (load.history ?? []) : [];
+  const out = [];
+  let last = null;
+  for (const row of rows) {
+    const [at, n] = [time(row.at), row[of]];
+    if (n === undefined) { last = null; continue; }
+    // A row that is missing: the machine, or its bridge, did not run.
+    if (last === null || at - last > 1500 * load.history_every_s) out.push([]);
+    out.at(-1).push({ at, share: Math.min(100, (100 * n) / all) });
+    last = at;
+  }
+  return out;
+}
+
+/**
+ * Each machine with its load as its bridge last wrote it. One that is silent has no figures
+ * of now: `silent` says since when.
+ */
+export function machines(docs, now) {
+  return under(docs, LOAD).map(([, load]) => {
+    const n = load.now ?? {};
+    const silent = now - time(load.at) > 3000 * load.every_s;
+    const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
+    const loads = [n.load_1, n.load_5, n.load_15];
+    return {
+      host: load.host,
+      at: load.at,
+      silent,
+      cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },
+      memory: silent ? null : part(n.mem_used_bytes, n.mem_total_bytes),
+      disk: silent ? null : part(n.disk_used_bytes, n.disk_total_bytes),
+      busy: silent || n.disk_busy_pct === undefined ? null : { share: n.disk_busy_pct, says: "" },
+      rate: silent || n.disk_bytes_per_s === undefined ? "" : `${bytes(n.disk_bytes_per_s)}/s`,
+      loads: silent || loads.includes(undefined) ? "" : loads.map((x) => x.toFixed(1)).join(", "),
+      past: Object.entries(PAST).map(([id, line]) => {
+        const all = pieces(load, line);
+        const points = all.flat();
+        return { id, name: line.name, pieces: all, points, most: points.reduce((m, p) => (m && m.share >= p.share ? m : p), null) };
+      }).filter((line) => line.points.length > 1),
+    };
+  }).sort((p, q) => text(p.host, q.host));
+}
+
+/** The point of a line that is nearest to `part`, 0 to 1, of its width. */
+export function nearest(points, part) {
+  const at = points[0].at + part * (points.at(-1).at - points[0].at);
+  return points.reduce((m, p) => (Math.abs(p.at - at) < Math.abs(m.at - at) ? p : m));
 }
 
 /** When a time is, seen from now. */
