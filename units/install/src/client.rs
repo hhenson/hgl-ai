@@ -105,6 +105,15 @@ struct Figures {
     store_fail_percent: Option<u32>,
 }
 impl Figures {
+    fn any(self) -> bool {
+        let figures = [
+            self.adaptor_seconds,
+            self.store_warn_percent,
+            self.store_fail_percent,
+        ];
+        figures.iter().any(Option::is_some)
+    }
+
     fn over(self, now: Limits, role: Role) -> Result<Limits> {
         ensure!(
             role == Role::Hub
@@ -861,7 +870,7 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some(),
+            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some_and(Figures::any),
             "no reviewed programs, manifests or limits"
         );
         let mut settings = if self.tables.contains_key("install") {
