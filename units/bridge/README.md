@@ -288,7 +288,8 @@ A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
 thread and the notes before beside a saved session too: roles decides whether
-its round starts anew. A turn's
+its round starts anew. An author (`impl`) is given the thread beside a saved
+session, for the comments made since, and not the notes (#3795). A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither
@@ -359,6 +360,15 @@ time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
 run nothing, or has stated held.
 
+A bind with `again` for a cleared worker starts its next life, after its issue was
+opened again (#3785). A clearing not yet stated is stated first, and the notes
+here that came for the old life are dropped. The write takes away `cleared`,
+`cleared_by`, `ended`, `closing` and the old asks, and marks the new binding
+`again`; `bindings`, `voided` and `turns` stay. From that binding on is the life now
+(`bindings::life`): the first session is given no note, handoff or debt from
+before it, and a push pays none. Old copies of a session are still released, each
+by its host. Each life has a clearing event of its own.
+
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
@@ -426,6 +436,25 @@ via `doc.bridge.replay.<host>`. Each attempt has a separate entry.
 The sender replays the saved drafts concurrently under their original
 IDs and identity. Only the current holder updates the seat. An
 uncertain outcome leaves the draft for recovery.
+
+### What a turn's relay serves
+
+`note_send.rs` takes `read`, `list` and `send` of `cmd.bridge.relay` (#3669).
+
+- `read` and `list` have one limit: `doc.rules.rules`, and what lies under
+  `doc.state.`, `doc.owner.thread.`, `doc.builder.build.`, `doc.tester.run.` and
+  `doc.rules.archive.`, the kept revisions of the rules. A prefix above one of
+  these is refused. A document that is not there is answered `missing`.
+- `version()` says which role may send which kind. `req.coordinator.again` is the
+  controller's alone.
+- A refusal gives the bridge's own reason in one line, masked and cut. An error of
+  the hub or of a library gives no detail.
+- A request with no answer gives `unknown` with its id. So does a build or test
+  request whose draft may be saved, since a replay may send it. An event that is
+  not confirmed gives its id in `error` alone.
+- `evt.roles.question` names its thread in `about.ask`. A `message` may go to a
+  question (`q-`) or to a conversation that the owner started (`c-`, #3867); `ask`
+  and `withdraw` name a question. A message leaves no ask open.
 
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one

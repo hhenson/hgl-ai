@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Seat;
+use hgl_ai_kit::hub;
 
 /// The `HGL_STATE` key holding the [`Holds`] document.
 pub const KEY: &str = "dispatch_hold";
@@ -21,8 +22,28 @@ pub struct Holds {
     pub holds: Vec<Hold>,
 }
 
-/// One hold. A seat is held when the hold's host (if any) is the host serving it, and
-/// the hold names the seat or, naming none, every seat but the controller.
+/// A seat as it is served, for [`Hold::covers`].
+#[derive(Debug, Clone, Copy)]
+pub struct Served<'a> {
+    pub host: &'a str,
+    pub account: Option<&'a str>,
+    /// The role of a control seat's row. A worker's role is in its parts.
+    pub role: &'a str,
+    pub seat: &'a hub::Seat,
+}
+
+impl Served<'_> {
+    fn role(&self) -> &str {
+        match self.seat {
+            hub::Seat::Worker { role, .. } => role,
+            _ => self.role,
+        }
+    }
+}
+
+/// One hold. With `covers`, that scope alone says which seats are held. Without it a seat
+/// is held when the hold's host (if any) is the host serving it, and the hold names the
+/// seat or, naming none, every seat but the controller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     pub id: u64,
@@ -44,19 +65,22 @@ pub struct Hold {
 }
 
 impl Hold {
-    /// Whether this hold covers `seat` served on `host`. The controller is held only
-    /// when named.
-    pub fn covers(&self, host: &str, seat: &Seat, controller: &Seat) -> bool {
-        if self.host.as_deref().is_some_and(|h| h != host) {
+    /// Whether this hold covers the seat `at`. A restart hold covers its whole host, and a
+    /// typed scope all that it names: both take in the controller. Any other hold covers
+    /// the controller only when it names it.
+    pub fn covers(&self, at: &Served) -> bool {
+        let restart = self.restart == Some(true);
+        if !restart && let Some(scope) = &self.covers {
+            return typed(scope, at);
+        }
+        if self.host.as_deref().is_some_and(|h| h != at.host) {
             return false;
         }
-        if self.restart == Some(true) {
-            return true;
-        }
         if self.seats.is_empty() {
-            seat != controller
+            restart || at.role() != "controller"
         } else {
-            self.seats.contains(seat)
+            let name = at.seat.written();
+            self.seats.iter().any(|s| s.as_str() == name)
         }
     }
 
@@ -96,6 +120,26 @@ impl Hold {
     }
 }
 
+/// Whether a typed scope of doc.rules names the seat `at`. A kind that this version does
+/// not know holds, as at the bridge.
+fn typed(scope: &serde_json::Value, at: &Served) -> bool {
+    match scope["kind"].as_str() {
+        Some("fleet") => true,
+        Some("host") => scope["host"] == at.host,
+        Some("account") => at.account.is_some_and(|a| scope["account"] == a),
+        Some("role") => scope["role"] == at.role(),
+        Some("task") => match at.seat {
+            hub::Seat::Worker { repo, issue, .. } | hub::Seat::Topic { repo, issue, .. } => {
+                scope["task"]["repo"] == *repo && scope["task"]["issue"] == *issue
+            }
+            hub::Seat::Control { .. } => false,
+        },
+        Some("seat") => serde_json::from_value::<hub::Seat>(scope["seat"].clone())
+            .is_ok_and(|seat| seat == *at.seat),
+        _ => true,
+    }
+}
+
 impl Holds {
     /// Parse the stored value; an absent key is no hold.
     pub fn parse(value: Option<&str>) -> Result<Holds, String> {
@@ -105,9 +149,9 @@ impl Holds {
         }
     }
 
-    /// The first hold covering `seat` served on `host`, if any.
-    pub fn holding(&self, host: &str, seat: &Seat, controller: &Seat) -> Option<&Hold> {
-        self.holds.iter().find(|h| h.covers(host, seat, controller))
+    /// The first hold covering the seat `at`, if any.
+    pub fn holding(&self, at: &Served) -> Option<&Hold> {
+        self.holds.iter().find(|h| h.covers(at))
     }
 
     /// Add a hold and return its id.
@@ -161,6 +205,7 @@ pub fn check_host(h: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn seat(s: &str) -> Seat {
         Seat::new(s).unwrap()
@@ -181,23 +226,115 @@ mod tests {
         }
     }
 
+    fn control(name: &str) -> hub::Seat {
+        hub::Seat::Control { name: name.into() }
+    }
+
+    fn on(h: &Hold, host: &str, role: &str, seat: &hub::Seat) -> bool {
+        h.covers(&Served {
+            host,
+            account: Some("claude-a"),
+            role,
+            seat,
+        })
+    }
+
     #[test]
     fn scope_and_the_controller() {
-        let c = seat("controller");
+        let covers = |h: &Hold, host: &str, name: &str| {
+            let role = if name == "lead" {
+                "controller"
+            } else {
+                "designer"
+            };
+            on(h, host, role, &control(name))
+        };
         let all = hold(None, &[]);
-        assert!(all.covers("h1", &seat("w1"), &c));
-        assert!(!all.covers("h1", &c, &c), "the controller is exempt");
+        assert!(covers(&all, "h1", "w1"));
+        assert!(!covers(&all, "h1", "lead"), "the controller is exempt");
         let host = hold(Some("h1"), &[]);
-        assert!(host.covers("h1", &seat("w1"), &c));
-        assert!(!host.covers("h2", &seat("w1"), &c));
-        assert!(!host.covers("h1", &c, &c));
-        let named = hold(None, &["w1", "controller"]);
-        assert!(named.covers("h2", &seat("w1"), &c));
-        assert!(named.covers("h2", &c, &c), "held when named");
-        assert!(!named.covers("h2", &seat("w2"), &c));
+        assert!(covers(&host, "h1", "w1"));
+        assert!(!covers(&host, "h2", "w1"));
+        assert!(!covers(&host, "h1", "lead"));
+        let named = hold(None, &["w1", "lead"]);
+        assert!(covers(&named, "h2", "w1"));
+        assert!(covers(&named, "h2", "lead"), "held when named");
+        assert!(!covers(&named, "h2", "w2"));
         let both = hold(Some("h1"), &["w1"]);
-        assert!(both.covers("h1", &seat("w1"), &c));
-        assert!(!both.covers("h2", &seat("w1"), &c));
+        assert!(covers(&both, "h1", "w1"));
+        assert!(!covers(&both, "h2", "w1"));
+        let mut restart = hold(Some("h1"), &[]);
+        restart.restart = Some(true);
+        assert!(covers(&restart, "h1", "lead"), "a restart stops it too");
+        assert!(!covers(&restart, "h2", "lead"));
+    }
+
+    #[test]
+    fn a_typed_scope_covers_only_what_it_names() {
+        let worker = |role: &str, issue| hub::Seat::Worker {
+            role: role.into(),
+            repo: "demo".into(),
+            issue,
+        };
+        let topic = hub::Seat::Topic {
+            name: "desk".into(),
+            repo: "demo".into(),
+            issue: 7,
+        };
+        // Host, role of the row, seat. A worker's row role is never read.
+        let seats = [
+            ("h1", "controller", control("lead")),
+            ("h1", "designer", control("desk")),
+            ("h2", "designer", topic),
+            ("h1", "", worker("impl", 7)),
+            ("h2", "", worker("review", 8)),
+        ];
+        for (scope, held) in [
+            (json!({"kind":"fleet"}), [true; 5]),
+            (
+                json!({"kind":"host","host":"h1"}),
+                [true, true, false, true, false],
+            ),
+            (json!({"kind":"host","host":"h3"}), [false; 5]),
+            (
+                json!({"kind":"role","role":"controller"}),
+                [true, false, false, false, false],
+            ),
+            (
+                json!({"kind":"role","role":"designer"}),
+                [false, true, true, false, false],
+            ),
+            (
+                json!({"kind":"role","role":"impl"}),
+                [false, false, false, true, false],
+            ),
+            (json!({"kind":"role","role":"triage"}), [false; 5]),
+            (
+                json!({"kind":"seat","seat":{"kind":"control","name":"lead"}}),
+                [true, false, false, false, false],
+            ),
+            (
+                json!({"kind":"seat","seat":{"kind":"control","name":"desk"}}),
+                [false, true, false, false, false],
+            ),
+            (
+                json!({"kind":"seat","seat":{"kind":"worker","role":"impl","repo":"demo","issue":7}}),
+                [false, false, false, true, false],
+            ),
+            (
+                json!({"kind":"task","task":{"repo":"demo","issue":7}}),
+                [false, false, true, true, false],
+            ),
+            (json!({"kind":"account","account":"claude-a"}), [true; 5]),
+            (json!({"kind":"account","account":"claude-b"}), [false; 5]),
+        ] {
+            let mut h = hold(None, &[]);
+            h.covers = Some(scope.clone());
+            let got = seats
+                .each_ref()
+                .map(|(host, role, seat)| on(&h, host, role, seat));
+            assert_eq!(got, held, "{scope}");
+        }
     }
 
     #[test]

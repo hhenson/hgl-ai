@@ -139,16 +139,16 @@ pub async fn at(h: &dyn Hub, n: u64) -> Result<Value> {
     check_archive(n, &document, archived.as_ref())?;
     Ok(document)
 }
-pub async fn log(h: &dyn Hub) -> Result<Vec<Value>> {
-    let mut revisions: Vec<_> = h
-        .doc_keys("doc.rules.archive.")
-        .await?
-        .iter()
-        .filter_map(|s| key_revision(s))
-        .collect();
+/// The revisions that the archive holds, oldest first.
+pub async fn revisions(h: &dyn Hub) -> Result<Vec<u64>> {
+    let keys = h.doc_keys("doc.rules.archive.").await?;
+    let mut revisions: Vec<_> = keys.iter().filter_map(|s| key_revision(s)).collect();
     revisions.sort_unstable();
+    Ok(revisions)
+}
+pub async fn log(h: &dyn Hub) -> Result<Vec<Value>> {
     let mut out = Vec::new();
-    for n in revisions {
+    for n in revisions(h).await? {
         let mut value = h
             .doc_get(&revision_key(n))
             .await?
@@ -344,12 +344,7 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                 }
                 // As in runbook repair, never restart the id sequence when
                 // the current key is missing but its history survived.
-                let latest = h
-                    .doc_keys("doc.rules.archive.")
-                    .await?
-                    .iter()
-                    .filter_map(|k| key_revision(k))
-                    .max();
+                let latest = revisions(h).await?.last().copied();
                 if let Some(j) = &journal {
                     ensure!(
                         j.value["current"].as_u64() == Some(latest.unwrap_or(0)),
@@ -419,12 +414,11 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                     edit::authorize_change(m, &old, next)?;
                 }
                 // v2 CapsWrite: a retry which has already converged is
-                // unchanged even when the caller's snapshot is stale.
+                // unchanged even when the caller's snapshot is stale. A
+                // revert compares after its holds are normalized.
                 if let Some(expected) = m.body["if_revision"].as_u64()
                     && base.0 != expected
-                    && (legacy
-                        || m.body.get("key").is_none()
-                        || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
+                    && (legacy || !plan.as_ref().is_ok_and(|(next, _)| next == &old))
                 {
                     let result =
                         json!({"state":"stale","stale":{"expected":expected,"current":base}});
@@ -445,7 +439,8 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             validate::document(h, &document, &old, &event).await?;
         }
         // Reaffirming identical legacy rows still needs a new checked revision.
-        if !legacy && document == old && event.get("reverted_to").is_none() {
+        // So does recovery, even of an empty document: its current key is missing.
+        if !legacy && document == old && matches!(input, Input::Request(_)) {
             let result = json!({"state":"unchanged","revision":base});
             let id = event["request"].as_str().context("missing request id")?;
             if let Some(reply) =
