@@ -381,9 +381,12 @@ the task waits for a new Ready.
   scan would report a landed task's issue as opened, and the coordinator would take
   it as a new task. What cannot be closed yet is left out of the scan, and is read
   once it is settled. The first start reads all of EVT, one call for each event.
-- An issue that the landing leaves open is not read again then: the read could report
-  it as opened, and the coordinator would queue the landed task again. The scan of a
-  later start still can, so close it by hand before that.
+- An issue that the landing leaves open is not stated as opened by a later start or
+  repeated read, whatever else changes on it: the coordinator would queue the landed task
+  again. It is stated once the issue's timeline has a reopening since the landing, also
+  one from while the adaptor was away. The times are the lander's and the forge's, so
+  their clocks must agree. A document from before #3716 has no time of the landing: the
+  time of its last write counts. The override `read` states the issue in any case.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves

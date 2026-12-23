@@ -7,7 +7,7 @@ use super::{
     ForgejoForge, Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
-    ready, risk,
+    ready, risk, sync,
 };
 use crate::{
     MAX_JSON,
@@ -15,7 +15,7 @@ use crate::{
     http::{Method, Request},
     sha_at,
 };
-use hgl_ai_kit::{Check, EventStep, Handled, Hub, HubError, Message, Place, hub::EVENTS};
+use hgl_ai_kit::{Check, EventStep, Handled, Hub, HubError, Message, Place, Time, hub::EVENTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -62,6 +62,9 @@ struct Landed {
     /// The task's issue was not known to be closed when this was settled.
     #[serde(default)]
     left_open: bool,
+    /// When the lander said so. None: the document is from before #3716.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<Time>,
 }
 
 impl Landed {
@@ -99,6 +102,7 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
         merge: merge.ok_or_else(refuse)?.to_owned(),
         settled: false,
         left_open: false,
+        at: Some(msg.env.time),
     })
 }
 
@@ -107,6 +111,8 @@ pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
     open: Mutex<BTreeMap<String, Landed>>,
+    /// The last settled landing of each issue, by repository and number.
+    last: Mutex<BTreeMap<(String, u64), Time>>,
     gone: Mutex<Option<Gone>>,
 }
 
@@ -139,6 +145,7 @@ impl Landings {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
             open: Mutex::default(),
+            last: Mutex::default(),
             gone: Mutex::default(),
         }
     }
@@ -164,6 +171,20 @@ impl Landings {
         let key = landed.key();
         self.open.lock().unwrap().insert(key.clone(), landed);
         self.due.add(key, now);
+    }
+
+    /// `written`: when its document was, which stands in for a time that it lacks.
+    fn settled(&self, landed: &Landed, written: Time) {
+        let Some(issue) = landed.issue else { return };
+        let at = landed.at.unwrap_or(written);
+        let mut last = self.last.lock().unwrap();
+        let entry = last.entry((landed.repo.clone(), issue)).or_insert(at);
+        *entry = at.max(*entry);
+    }
+
+    fn last(&self, repo: &str, issue: u64) -> Option<Time> {
+        let last = self.last.lock().unwrap();
+        last.get(&(repo.to_owned(), issue)).copied()
     }
 
     /// Whether this issue or pull request has landed and may still have to be closed.
@@ -278,9 +299,13 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let unread = |_| crate::invalid("could not read the landings");
     for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
         let doc = hub.doc_get(&key).await.map_err(unread)?;
-        let Some(doc) = doc.filter(|doc| doc.value["settled"] != true) else {
+        let Some(doc) = doc else { continue };
+        if doc.value["settled"] == true {
+            if let Ok(landed) = serde_json::from_value::<Landed>(doc.value) {
+                ingress.landings.settled(&landed, doc.created);
+            }
             continue;
-        };
+        }
         match serde_json::from_value::<Landed>(doc.value) {
             Ok(landed) => ingress.landings.add(landed, hub.clock().now()),
             // Its attempt says so in the health check.
@@ -380,21 +405,47 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         landed.left_open = !closed.map_err(|why| (landed.name(), why))?;
     }
     landed.settled = true;
+    // The document is written anew now, so keep the time that it had.
+    landed.at = landed.at.or(Some(doc.created));
     match hub.doc_update(key, json!(landed), doc.revision).await {
         Ok(_) | Err(HubError::Conflict { .. }) => (),
         Err(_) => return Err((landed.name(), HUB.into())),
     }
+    ingress.landings.settled(&landed, doc.created);
     ingress.landings.open.lock().unwrap().remove(key);
     if let Some((repo, _)) = ours(ingress, &landed) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
-        // A read of an open issue can state it as opened, and after a landing the
-        // coordinator takes that for a reopening (#3707).
+        // One that was left open has no closure to state (#3707).
         if let Some(issue) = landed.issue.filter(|_| !landed.left_open) {
             ingress.defer(repo, issue);
         }
     }
     Ok(())
+}
+
+/// Whether this open issue has been open since its last landing. To state it as opened
+/// would queue the landed task again (#3716).
+pub(super) async fn left_open(
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    issue: u64,
+) -> crate::Result<bool> {
+    let Some(landed) = ingress.landings.last(&repo.repo, issue) else {
+        return Ok(false);
+    };
+    let path = format!("{}/issues/{issue}/timeline", repo.repo_api(&repo.repo)?);
+    for row in repo.list("issue timeline", &path).await? {
+        if row["type"] == "reopen" {
+            let at = sync::date(&row["created_at"]);
+            let at = at.ok_or_else(|| crate::invalid("a reopening has no time"))?;
+            // Both are in whole seconds. In the same one, rather state it.
+            if at >= landed {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the task's issue is known to be closed now.
