@@ -9,6 +9,7 @@ const RUN = "doc.tester.run.";
 const DEPLOYED = "doc.deploy.host.";
 const HOST = "doc.state.host.";
 const ACCOUNT = "doc.usage.account.";
+const ASKED = "doc.owner.thread.";
 
 /** The documents under a prefix, each with the rest of its name. */
 const under = (docs, prefix) =>
@@ -325,6 +326,77 @@ export const timeline = (rows) =>
     change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
     sender: r.sender,
   })).reverse();
+
+// ---- Questions ------------------------------------------------------------------------
+
+const ENDED = { withdrawn: "Withdrawn by the seat that asked", closed: "Closed by the operator" };
+
+/** What was answered, in the words of the option that it took. */
+function answered(q) {
+  const { choice, option, text: own, note: more } = q.answer;
+  const label = choice === "accept" ? option ?? q.suggested : option;
+  const line = q.options?.find((o) => o.label === label)?.line;
+  const said = choice === "reject" ? "None of these" : [label, line].filter(Boolean).join(": ");
+  return [said, own, more].filter(Boolean).join(". ") || choice;
+}
+
+/** What became of the answer, in its order: received, taken, what came of it. */
+function became({ answer, messages = [] }) {
+  const out = [{ at: time(answer.at), says: answer.relayed ? "Received, through the operator" : "Received" }];
+  if (answer.taken_by) out.push({ at: time(answer.taken_at), says: `Taken by ${answer.taken_by}` });
+  else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
+  else out.push({ at: null, says: "Still on its way to who asked" });
+  const came = messages.findLast((m) => m.outcome);
+  if (came) out.push({ at: time(came.at), says: came.body });
+  return out;
+}
+
+/**
+ * The questions to the owner: the open ones, those that hold up a task first and then the
+ * oldest; and those that are over, the newest first.
+ */
+export function questions(docs, status) {
+  const rows = under(docs, ASKED).filter(([, q]) => q.kind === "question").map(([, q]) => {
+    const [, repo, n] = /^([\w.-]+)#(\d+)$/.exec(q.issue ?? "") ?? [];
+    const key = repo ? `${repo}.${n}` : null;
+    const t = docs[TASK + key];
+    return {
+      id: q.id,
+      title: q.title,
+      open: q.state === "open",
+      asks: q.question || q.title,
+      context: q.context ?? "",
+      example: q.example ?? "",
+      reason: q.reason ?? "",
+      options: (q.options ?? []).map((o) => ({ ...o, best: o.label === q.suggested })),
+      about: repo ? { key: t ? key : null, url: link(status.issue_url, repo, n), says: sentence(titled(docs, key)).says || q.issue } : null,
+      // The task itself says that it waits for an answer.
+      holds: Boolean(t && !t.closed_at && t.state?.name === "WAITING" && t.state.for === "owner"),
+      priority: q.priority ?? "",
+      seat: q.seat,
+      since: q.created_at,
+      last: q.updated_at,
+      answer: q.answer ? answered(q) : "",
+      became: q.answer ? became(q) : [],
+      ended: ENDED[q.state] ?? "",
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      older: q.older ?? 0,
+    };
+  });
+  return {
+    open: rows.filter((q) => q.open).sort((a, b) => b.holds - a.holds || text(a.since, b.since)),
+    over: rows.filter((q) => !q.open).sort((a, b) => text(b.last, a.last)),
+  };
+}
+
+/** Those that have every word of `words`, in any part of them. */
+export function found(rows, words) {
+  const all = words.toLowerCase().split(/\s+/).filter(Boolean);
+  return rows.filter((q) => {
+    const said = [q.id, q.title, q.asks, q.context, q.answer, q.about?.says, ...q.options.map((o) => o.line), ...q.messages.map((m) => m.says)].join(" ").toLowerCase();
+    return all.every((w) => said.includes(w));
+  });
+}
 
 // ---- A task's story -------------------------------------------------------------------
 

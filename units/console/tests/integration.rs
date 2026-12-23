@@ -141,7 +141,7 @@ impl Page {
 #[tokio::test]
 async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let units = [
-        "console", "state", "rules", "builder", "tester", "deploy", "usage",
+        "console", "state", "rules", "builder", "tester", "deploy", "usage", "owner",
     ];
     let live = LaidOut::start(&layout(), &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
@@ -176,6 +176,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
+        ("doc.owner.thread", "doc.owner.thread.v1"),
     ] {
         let unit = of.split('.').nth(1).unwrap();
         let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
