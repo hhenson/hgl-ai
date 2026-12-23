@@ -47,7 +47,7 @@ impl Site {
         };
         let cfg = serde_json::from_value(json!({"host":host, "root":path.join("service"),
             "tree":path.join("tree"), "checks":Path::new("tests/support/checks").canonicalize().unwrap(),
-            "toolchain":"fixture","contracts":"unused","peers":{(peer):other}})).unwrap();
+            "toolchain":"fixture","peers":{(peer):other}})).unwrap();
         let mut lane = Lane::for_shell(cfg).await.unwrap();
         let local = Local::new(
             lane.cfg.root.clone(),
@@ -1425,6 +1425,42 @@ mod execution {
         let bodies: Vec<_> = built.map(|s| s.decode().unwrap().body).collect();
         assert_eq!(bodies.len(), 3);
         assert!(bodies.iter().all(|b| b["stamp"].is_null()));
+    }
+
+    /// hgl-ai#4085: deploy and the hub's rights read them there, and no event has them.
+    #[tokio::test]
+    async fn the_record_of_an_artifact_has_the_files_of_its_landed_commit() {
+        let repo = tempfile::tempdir().unwrap();
+        origin(repo.path());
+        let rights = "\n# Its rights: \u{e9}\nunit = 'demo'\n\n";
+        fs::create_dir_all(repo.path().join("contracts/demo")).unwrap();
+        fs::write(repo.path().join("contracts/demo/hub.toml"), rights).unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-m", "landed"]);
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.checkout(repo.path(), false);
+        let h = site.h.as_ref();
+        let mut event = landed(&head);
+        event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+        site.worker.handle(site.h.clone(), &event).await.unwrap();
+        site.worker.drained().await;
+        let rows = records(h).await.unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(row["status"], "pass", "{row}");
+        assert_eq!(row["head"], head.as_str());
+        let files = json!({"contracts/demo/hub.toml":rights,
+            "units/demo/unit.toml":"name='demo'\n"});
+        assert_eq!(row["files"], files);
+        let mut contracts = Contracts::built().unwrap();
+        let errors = contracts.check_value("doc.builder.build.v2", row);
+        assert!(errors.iter().all(|e| !e.contains("files")), "{errors:?}");
+        let sent = memory.stored();
+        let built = sent.iter().find(|s| s.subject == "evt.builder.built");
+        assert!(built.unwrap().decode().unwrap().body["files"].is_null());
     }
 
     /// The gate made it, so its work stays in force for the gate.

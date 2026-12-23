@@ -344,6 +344,14 @@ agent)
     roll three 4
     ctl start $back
     has three 4
+    # No whole version: an empty line, or one that was cut off.
+    for part in '' "$(release 4 | cut -c1-20)"; do
+        echo "$part" > $marker
+        # Else systemd refuses the sixth start in ten seconds.
+        ctl reset-failed $back
+        ctl start $back
+        has three 4
+    done
     rm $marker
     ctl start $back
     has three 4

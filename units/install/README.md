@@ -1071,17 +1071,25 @@ From then on deploy alone replaces the program, and `stage` refuses to. Settings
 as before: name the staged program, `.local/share/hgl-v3/services/bin/UNIT`. `install pair
 UNIT` again writes changed figures into the services, without a restart.
 
-**The way back**: take the unit out of the agent's settings, restart the agent, then `install
-pair UNIT --back`. The single service gets the program that the pair has now. It refuses
-during a roll, and while an old process of the pair still works. A pair whose new version is
-broken where deploy cannot put it back goes this way too: back, stage the fix, and `install
-pair UNIT --release COMMIT.BUILD`.
+**The way back**: take the unit out of `[deploy.agent.units]`, restart the agent, then `install
+pair UNIT --back`. The agent reads its units only at its start. Take a unit out only while no
+order for it is under way: `flight` in `hgl-ai deploy status` has the order. The single service
+gets the program that the pair has now. `--back` refuses during a roll, and while an old
+process of the pair still works.
+
+A pair that gets ready only with a new version goes this way too, as its helper refuses each
+install: back, stage the fix, and `install pair UNIT --release COMMIT.BUILD`. A unit that
+deploy calls `broken` is another case. Its order is still under way, and an agent without the
+unit stops at it. Leave the unit in, repair it and end the order first, as units/deploy says
+at `hgl-ai deploy override end`.
 
 **Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
 their program is replaced, and systemd starts the new one. If the agent does not get ready
 within `agent_start_seconds`, `hgl-v3-deploy-agent-back.service` puts the version before back,
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
-before it installed it. Its first program here must say `READY=1` (#4088).
+before it installed it. Its first program here must say `READY=1` and note that version (#4088,
+PR #4194): an older one notes nothing, so nothing is put back if the next version does not
+start. Nor does an older one remove the file, so do not roll to one later without watching it.
 
 `[limits.pair]` of a stage has the figures. They go into the services with the next `install
 pair`, and doctor shows them:

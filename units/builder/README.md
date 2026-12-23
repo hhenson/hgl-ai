@@ -32,9 +32,11 @@ own connection.
 ## Running
 
 `hgl-ai-builder builder serve` reads the kit's hub settings and
-`[builder]`. Set `host`, `root`, `contracts`, `toolchain` (the installed
+`[builder]`. Set `host`, `root`, `toolchain` (the installed
 compiler fingerprint), `tree` and `checks`. The last two are executable
-paths. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
+paths. The builder checks messages with the contracts that it was built with
+(#4085). It ignores a former `contracts` setting, which an older builder still
+needs. `HGL_AI_CAP` selects the cap program. Optional `sdk`, `git_urls`,
 `resources`, `rust_default` and `remote` configure the executor.
 
 `[builder.waits]` sets the builder's waits, each a duration such as `30s`
@@ -453,6 +455,17 @@ The build record holds the stamp in `stamp`. At its start a builder replaces
 each of its host's passing `hgl-ai` artifacts without one, as `fresh` does,
 and builds it again, releases last. Deploy refuses a replaced build, also in
 a roll that has already chosen it, and rolls the new one after its tests.
+
+## Files of the landed commit
+
+The record of an artifact build has in `files` what deploy and the hub's rights
+need of the landed commit, by path and with the whole text (#4085): the unit's
+`unit.toml`, each `contracts/<owner>/hub.toml` and, for the unit `release`, its
+`release.toml`. The builder reads them by Git object in the verified checkout of
+main, also where a gate's work answers the build. A link in place of one, or a
+text that is not UTF-8, ends the build as not run. No event has `files`, and
+`build list` leaves it out: `build status ID` shows it. Records from before this
+have none, and the builder does not add it to them.
 
 ## Compiler cache
 
