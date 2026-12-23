@@ -48,6 +48,8 @@ mod threads;
 mod tiers;
 use normalize::Delivery;
 pub use tiers::Figures as TierFigures;
+mod write;
+pub use write::Figures as WriteFigures;
 
 pub const ROLE: &str = "forge";
 
@@ -76,6 +78,8 @@ pub struct Settings {
     pub tier: TierFigures,
     #[serde(default)]
     pub landed: LandedFigures,
+    #[serde(default)]
+    pub write: WriteFigures,
     #[serde(default)]
     pub receipt: ReceiptFigures,
 }
@@ -107,6 +111,7 @@ struct Ingress {
     landings: landings::Landings,
     receipts: receipts::Receipts,
     later: later::Later,
+    writes: write::Writes,
     stats: Arc<Stats>,
 }
 
@@ -138,8 +143,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]` and `[forge.receipt]`
-    /// are read again there.
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.write]` and
+    /// `[forge.receipt]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -157,6 +162,7 @@ impl Receiver {
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
+        let writes = write::Writes::new(cfg.write.valid()?, file.clone());
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
@@ -224,6 +230,7 @@ impl Receiver {
                 landings,
                 receipts,
                 later: Default::default(),
+                writes,
                 repos,
                 hub,
                 stats: Arc::default(),
