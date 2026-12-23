@@ -147,7 +147,8 @@ notes it is `Denied` for each id that is not an event's, as the id may be of its
 
 A program carries the contracts that it was built with (hgl-ai#4083): each schema and each
 `hub.toml` of the tree's `contracts/`, as text, 1.6 MB. So an old and a new version of a unit
-on one host each read their own. A program that never opens them does not hold them.
+on one host each read their own. Only a program that uses `Contracts`, `Schemas` or
+`Layout::built` holds them, whichever way it opens them.
 
 | From the program | In place of |
 | --- | --- |
