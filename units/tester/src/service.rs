@@ -382,7 +382,7 @@ fn unreachable(e: &anyhow::Error) -> bool {
 
 // A delivery can resume after a write took effect but before the
 // kit recorded its answer. Retry reads and idempotent operations only.
-async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
+pub(crate) async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     h: &dyn Hub,
     id: &str,
     operation: impl Fn() -> F,
