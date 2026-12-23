@@ -8,7 +8,7 @@ const LINUX: &str = "['linux-x86_64']";
 const BOTH: &str = "['linux-x86_64','macos-arm64']";
 const ROWS: [(&str, &str); 5] = [
     ("builder", BOTH),
-    ("contracts", LINUX),
+    ("contracts", BOTH),
     ("demo", LINUX),
     ("kit", BOTH),
     ("next", BOTH),
@@ -31,6 +31,15 @@ fn rows(without: &str) -> String {
         .collect()
 }
 
+/// The same rows, with this one for Linux alone.
+fn short(target: &str) -> String {
+    let row = |on: &str| format!("units.{target}]\nverdicts={on}\n");
+    rows("").replace(&row(BOTH), &row(LINUX))
+}
+
+/// The repository's own platforms, in v2's names.
+const DEFAULT: &str = "verdicts=['linux','mac']\n";
+
 /// A main with three units, the kit, the contracts and the plans of both, and a
 /// head that writes these files.
 async fn rig(files: &[&str]) -> Result<Rig> {
@@ -38,9 +47,8 @@ async fn rig(files: &[&str]) -> Result<Rig> {
     let ws = r.primary.clone();
     let mut base = unit_commit(&ws, &[], "", &[("a", "1\n")]).await?;
     let mut there: Vec<(String, String)> = Vec::new();
-    for unit in ["builder", "demo", "next"] {
-        // No proof depends on what the change's own manifest says of platforms.
-        let manifest = format!("name='{unit}'\nplatforms=['linux-x86_64']\n");
+    for (unit, on) in [("builder", BOTH), ("demo", LINUX), ("next", BOTH)] {
+        let manifest = format!("name='{unit}'\nplatforms={on}\n");
         for (file, text) in [
             ("unit.toml", manifest.as_str()),
             ("recipe.toml", TESTS),
@@ -224,6 +232,13 @@ async fn an_unproved_inventory_asks_for_no_gate() -> Result<()> {
             None,
             "not in the tree: gone",
         ),
+        (short("kit"), true, None, "row kit lacks macos-arm64"),
+        (
+            DEFAULT.to_owned() + &short("next"),
+            true,
+            None,
+            "row next lacks macos-arm64",
+        ),
         (rows(""), false, None, "needs the installed checks"),
         (rows(""), true, other, "see a change of contracts"),
         (rows(""), true, Some("no JSON"), "could not judge"),
@@ -254,6 +269,36 @@ async fn an_unproved_inventory_asks_for_no_gate() -> Result<()> {
         assert_eq!(stated(&hub, LANDED)[0].body["units"], json!([]));
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// The change's own manifest drops the platform that the row lacks. The one on
+/// main still shows it.
+#[tokio::test]
+async fn a_unit_cannot_land_on_fewer_platforms_than_main_names() -> Result<()> {
+    let mut rig = rig(&["units/next/src/a"]).await?;
+    let ws = rig.primary.clone();
+    let less = format!("name='next'\nplatforms={LINUX}\n");
+    let head = with_text(&ws, &rig.staged.head, "units/next/unit.toml", &less).await?;
+    for name in [SOURCE, "refs/pull/34/head"] {
+        ws.run_checked(&["update-ref", name, &head], None, None)
+            .await?;
+    }
+    let main = rig.staged.main.clone();
+    rig.staged = rig.remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+    let units = DEFAULT.to_owned() + &short("next");
+    let (fleet, hub) = set_up(rig, &units, Work::Pass).await?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || says(hub, 1, "row next lacks macos-arm64")
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub) && asked(&fleet).is_empty());
+    Fleet::rows(fleet.dir.path(), &(DEFAULT.to_owned() + &rows("")))?;
+    until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+    let units = json!([{"unit":"next","platforms":["linux-x86_64","macos-arm64"]}]);
+    assert_eq!(stated(&hub, LANDED)[0].body["units"], units);
+    running.stop().await?;
     Ok(())
 }
 
@@ -309,7 +354,7 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     let (lander, running) = begin(&fleet).await?;
     let over = |hub: &MemoryHub| landed(hub) || ended(hub);
     until(&lander, &hub, |hub| {
-        over(hub) || says(hub, 1, "the designer's read of the contract")
+        over(hub) || says(hub, 1, "the coordinator's request for the designer's read")
     })
     .await;
     assert!(!over(&hub) && asked(&fleet).is_empty());
@@ -317,18 +362,33 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     let review = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
     let mut review = review.unwrap().clone();
     let bridge = fleet.hub("bridge.host-a");
+    let about = About {
+        repo: Some("demo".into()),
+        issue: Some(12),
+        pr: Some(34),
+        head: Some(fleet.rig.staged.head.clone()),
+        ..Default::default()
+    };
+    let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{STEP}"),
+        "time":"20261219T145900Z"});
+    let request = json!({"trigger":3,"rule":"contract-read","action":"forward","to":"designer",
+        "reason":"a contract change","candidates":[],"state":"applied","note":note});
+    let request = Draft::new("evt.coordinator.decision", request);
+    let request = request.v(2).id(STEP).about(about.clone());
+    fleet.hub("coordinator").publish(request).await?;
+    until(&lander, &hub, |hub| {
+        over(hub) || says(hub, 1, "missing: the designer's read of the contract")
+    })
+    .await;
+    assert!(!over(&hub) && asked(&fleet).is_empty());
     let designer = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
     let seat = serde_json::from_value(designer.clone())?;
     let done = Draft::new("evt.roles.done", json!({"text":"The contract is right."}))
         .v(2)
         .id("designer-done")
         .about(About {
-            repo: Some("demo".into()),
-            issue: Some(12),
-            pr: Some(34),
-            head: Some(fleet.rig.staged.head.clone()),
             step: Some(STEP.into()),
-            ..Default::default()
+            ..about
         })
         .from_parts(seat, "designer");
     bridge.publish(done).await?;
@@ -358,11 +418,15 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     let event = &stated(&hub, LANDED)[0];
     assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
     assert_eq!(event.body["units"], json!([]));
-    let gate = ("contracts".to_owned(), "linux".to_owned());
-    assert_eq!(asked(&fleet), [gate]);
+    let gates = ["linux", "macos"].map(|os| ("contracts".to_owned(), os.to_owned()));
+    assert_eq!(asked(&fleet), gates);
     // The receiver compares the places of the read too.
     let attempt = attempts(&fleet.rig.primary)[0].to_string();
-    for kind in ["evt.roles.done", "evt.roles.blocked"] {
+    for kind in [
+        "evt.coordinator.decision",
+        "evt.roles.blocked",
+        "evt.roles.done",
+    ] {
         assert!(attempt.contains(kind), "{attempt}");
     }
     let saved = fleet.hub("lander").doc_get(KEY).await?.unwrap().value;

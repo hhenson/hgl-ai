@@ -1,9 +1,10 @@
 //! The designer's read of a contract change (hgl-ai#2693), judged again here.
-//! It holds by two statements of one bridge: the designer's done for one step
-//! at this head, and the clean end of the turn that took that step's note in.
+//! The coordinator's decision asks one designer for it, by a note. It holds by two
+//! statements of one bridge: that designer's done for that step at this head, and
+//! the clean end of the turn that took that note in.
 //! The final review has to begin after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
-use crate::{evidence::Target, review_facts::Receipt, schema::accepts};
+use crate::{evidence::Target, history::READ_RULE, review_facts::Receipt, schema::accepts};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message,
@@ -17,6 +18,8 @@ use std::collections::BTreeSet;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Read {
     step: String,
+    /// The coordinator's request.
+    asked: u64,
     done: u64,
     ended: u64,
 }
@@ -40,49 +43,76 @@ fn turn<'a>(m: &'a Message, phase: &str, seat: &Seat) -> Option<&'a str> {
         .then_some(host)
 }
 
-fn took(m: &Message, key: &str, value: &Value) -> bool {
-    let mut notes = m.body["notes"].as_array().into_iter().flatten();
-    notes.any(|note| note[key] == *value)
+fn took(m: &Message, is: impl Fn(&Value) -> bool) -> bool {
+    m.body["notes"].as_array().is_some_and(|n| n.iter().any(is))
 }
 
-/// The designer's word on one step for this change at this head.
+/// The coordinator's request for the read of this change at this head. Its id
+/// is the step, and it names the designer and the note.
+struct Request<'a> {
+    m: &'a Message,
+    to: &'a str,
+}
+
+fn request<'a>(m: &'a Message, t: Target<'_>) -> Option<Request<'a>> {
+    let (b, about) = (&m.body, m.env.about.as_ref()?);
+    let ours = m.place.stream == hub::EVENTS
+        && m.env.kind == "evt.coordinator.decision"
+        && m.env.v == 2
+        && m.env.sender == "coordinator"
+        && m.env.check().is_ok()
+        && accepts("evt.coordinator.decision.v2", b)
+        && b["rule"] == READ_RULE
+        && b["action"] == "forward"
+        && b["state"] == "applied"
+        && b["note"]["id"] == format!("note-{}", m.env.id)
+        && about.repo.as_deref() == Some(t.repo)
+        && about.issue == Some(t.issue)
+        && about.pr == Some(t.pr)
+        && about.head.as_deref() == Some(t.head);
+    let to = b["to"].as_str()?;
+    ours.then_some(Request { m, to })
+}
+
+impl Request<'_> {
+    /// Whether this is its note, among those that a turn took in.
+    fn is_note(&self, note: &Value) -> bool {
+        let sent = &self.m.body["note"];
+        note["id"] == sent["id"] && (note["seq"].is_null() || note["seq"] == sent["seq"])
+    }
+}
+
+/// The designer's word on that request.
 struct Word<'a> {
     m: &'a Message,
     seat: Seat,
-    step: &'a str,
     objects: bool,
 }
 
-fn word<'a>(m: &'a Message, t: Target<'_>) -> Option<Word<'a>> {
+fn word<'a>(m: &'a Message, t: Target<'_>, asked: &Request<'_>) -> Option<Word<'a>> {
     let done = bridge(m, "evt.roles.done", 2).is_some() && accepts("evt.roles.done.v2", &m.body);
     let objects =
         bridge(m, "evt.roles.blocked", 1).is_some() && accepts("evt.roles.blocked.v1", &m.body);
     let about = m.env.about.as_ref()?;
-    let step = about.step.as_deref()?;
     let seat = m.env.from_seat()?;
-    let Seat::Topic { repo, issue, .. } = &seat else {
+    let Seat::Topic { name, repo, issue } = &seat else {
         return None;
     };
     let ours = (done || objects)
         && m.env.role.as_deref() == Some("designer")
+        && name == asked.to
+        && about.step.as_ref() == Some(&asked.m.env.id)
         && repo == t.repo
         && *issue == t.issue
         && about.repo.as_deref() == Some(t.repo)
         && about.issue == Some(t.issue)
         && about.pr == Some(t.pr)
         && about.head.as_deref() == Some(t.head)
-        && about.note.as_ref().is_none_or(|n| *n == note(step));
-    ours.then_some(Word {
-        m,
-        seat,
-        step,
-        objects,
-    })
-}
-
-/// The coordinator's note for a step (`Order::note_id`).
-fn note(step: &str) -> String {
-    format!("note-{step}")
+        && about
+            .note
+            .as_ref()
+            .is_none_or(|n| asked.m.body["note"]["id"] == **n);
+    ours.then_some(Word { m, seat, objects })
 }
 
 /// `originals` in the order of their places, and `after` the place that began
@@ -93,11 +123,20 @@ pub(crate) fn check(
     after: u64,
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Read> {
+    // The newest: a later request of this visit replaces the earlier.
+    let asked = originals.iter().filter(|m| m.place.seq > after);
+    let asked = asked.filter_map(|m| request(m, t)).next_back();
+    let asked = asked.context(
+        "missing: the coordinator's request for the designer's read of the contract at this head",
+    )?;
     let counts = |m: &Message| m.place.seq > after && !revoked(&m.env.sender, m.place.seq);
     let counted: Vec<&Message> = originals.iter().copied().filter(|m| counts(m)).collect();
-    let word = counted.iter().filter_map(|m| word(m, t)).next_back();
+    let word = counted
+        .iter()
+        .filter_map(|m| word(m, t, &asked))
+        .next_back();
     let word = word.context("missing: the designer's read of the contract at this head")?;
-    let (done, step) = (word.m.place.seq, word.step);
+    let done = word.m.place.seq;
     ensure!(
         !word.objects,
         "the designer does not pass this contract: EVT {done}"
@@ -112,12 +151,11 @@ pub(crate) fn check(
         !originals.iter().any(wrote),
         "the designer wrote this contract change and cannot read it alone"
     );
-    let asked = Value::from(note(step));
     let ended = counted.iter().find(|m| {
         m.place.seq > done
             && m.env.sender == word.m.env.sender
             && turn(m, "ended", &word.seat).is_some()
-            && took(m, "id", &asked)
+            && took(m, |note| asked.is_note(note))
     });
     let ended = ended.context("missing: the end of the designer's turn that took the read in")?;
     ensure!(
@@ -126,7 +164,8 @@ pub(crate) fn check(
         ended.place.seq
     );
     Ok(Read {
-        step: step.into(),
+        step: asked.m.env.id.clone(),
+        asked: asked.m.place.seq,
         done,
         ended: ended.place.seq,
     })
@@ -147,7 +186,7 @@ pub(crate) fn early(
         let began = originals.iter().rfind(|m| {
             (after + 1..seq).contains(&m.place.seq)
                 && turn(m, "started", &seat).is_some()
-                && took(m, "seq", request)
+                && took(m, |note| note["seq"] == *request)
         })?;
         (request.is_u64() && began.place.seq > read.ended).then_some(())
     };
@@ -205,9 +244,20 @@ mod tests {
         event(seq, "evt.bridge.turn", 2, env, body)
     }
 
-    /// The done, the end of its turn, the start of the final review and its receipt.
+    fn asked(seq: u64, step: &str, head: &str) -> Message {
+        let about = json!({"repo":"demo","issue":12,"pr":34,"head":head});
+        let env = json!({"id":step,"sender":"coordinator","about":about});
+        let note = json!({"stream":"NOTE","seq":19,"id":format!("note-{step}"),
+            "time":"20261219T145900Z"});
+        let body = json!({"trigger":3,"rule":"contract-read","action":"forward","to":"designer",
+            "reason":"a contract change","candidates":[],"state":"applied","note":note});
+        event(seq, "evt.coordinator.decision", 2, env, body)
+    }
+
+    /// The done, the end of its turn, the start of the final review and its
+    /// receipt. Last the request, which came first.
     fn read(head: &str) -> Vec<Message> {
-        let note = json!({"id":note(STEP),"seq":19});
+        let note = json!({"id":format!("note-{STEP}"),"seq":19});
         let review = json!({"id":"note-review","seq":20});
         let env = json!({"about":{"repo":"demo","issue":12,"pr":34,"head":head},
             "seat_parts":reviewer(),"role":"reviewer","account":"review-a","model":"gemini-4-neon"});
@@ -217,6 +267,7 @@ mod tests {
             turned(11, "ended", designer(), note),
             turned(12, "started", reviewer(), review),
             event(13, "evt.roles.receipt", 2, env, receipt),
+            asked(8, STEP, head),
         ]
     }
 
@@ -248,8 +299,8 @@ mod tests {
             main: MainFact::Current,
             carry: Carry::Exact,
         };
-        let read = judged(events, 9).unwrap();
-        let early = early(&sorted(events), 9, &read, &[receipt]);
+        let read = judged(events, 7).unwrap();
+        let early = early(&sorted(events), 7, &read, &[receipt]);
         early.is_empty()
     }
 
@@ -257,9 +308,10 @@ mod tests {
     fn a_read_holds_by_its_done_its_end_and_a_later_final_review() {
         let head = "a".repeat(40);
         let read_events = read(&head);
-        let read = judged(&read_events, 9).unwrap();
+        let read = judged(&read_events, 7).unwrap();
         let expected = Read {
             step: STEP.into(),
+            asked: 8,
             done: 10,
             ended: 11,
         };
@@ -345,7 +397,7 @@ mod tests {
                 "cannot read it alone",
             ),
         ] {
-            let e = judged(&events, 9).unwrap_err().to_string();
+            let e = judged(&events, 7).unwrap_err().to_string();
             assert!(e.contains(why), "{why}: {e}");
         }
         // From before the branch's present visit.
@@ -354,17 +406,59 @@ mod tests {
         // The designer's last word counts.
         let mut objects = whole();
         objects.push(said(14, "evt.roles.blocked", 1, &head));
-        let e = judged(&objects, 9).unwrap_err().to_string();
+        let e = judged(&objects, 7).unwrap_err().to_string();
         assert!(e.contains("does not pass this contract"), "{e}");
-        objects[4].place.seq = 9;
-        judged(&objects, 8).unwrap();
+        objects[5].place.seq = 9;
+        judged(&objects, 7).unwrap();
+    }
+
+    /// Another seat can send the designer a note of any id, and the designer can
+    /// name any step. Only the coordinator's own request makes it the read.
+    #[test]
+    fn only_the_coordinators_request_makes_a_done_the_read() {
+        let head = "a".repeat(40);
+        let request = "the coordinator's request for the designer's read";
+        let word = "missing: the designer's read of the contract";
+        let edit = |f: &dyn Fn(&mut Message)| {
+            let mut events = read(&head);
+            f(&mut events[4]);
+            events
+        };
+        let mut none = read(&head);
+        none.pop();
+        let mut newer = read(&head);
+        newer.push(asked(9, "read-9-7-demo-12", &head));
+        let mut other_note = read(&head);
+        other_note[1].body["notes"][0]["seq"] = json!(18);
+        for (events, why) in [
+            (none, request),
+            (edit(&|m| m.env.sender = "operator".into()), request),
+            (edit(&|m| m.body["rule"] = json!("ready-review")), request),
+            (edit(&|m| m.body["action"] = json!("escalate")), request),
+            (edit(&|m| m.body["note"]["id"] = json!("note-x")), request),
+            (
+                edit(&|m| m.env.about.as_mut().unwrap().pr = Some(35)),
+                request,
+            ),
+            (
+                edit(&|m| m.env.about.as_mut().unwrap().head = Some("c".repeat(40))),
+                request,
+            ),
+            // For another seat, or replaced by a later one.
+            (edit(&|m| m.body["to"] = json!("architect")), word),
+            (newer, word),
+            (other_note, "the end of the designer's turn"),
+        ] {
+            let e = judged(&events, 7).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        }
     }
 
     #[test]
     fn a_revoked_bridge_gives_no_read() {
         let (head, main) = ("a".repeat(40), "b".repeat(40));
         let events = read(&head);
-        let e = check(target(&head, &main), &sorted(&events), 9, |_, _| true).unwrap_err();
+        let e = check(target(&head, &main), &sorted(&events), 7, |_, _| true).unwrap_err();
         assert!(e.to_string().contains("the designer's read"), "{e}");
     }
 }

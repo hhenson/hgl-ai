@@ -16,6 +16,8 @@ use std::{
     path::Path,
 };
 
+/// The platforms of the kit and of the contracts, whatever their rows say.
+const BOTH: [&str; 2] = ["linux-x86_64", "macos-arm64"];
 /// What a directory under `units/` holds if it is a whole unit.
 const MANIFESTS: [&str; 3] = ["unit.toml", "recipe.toml", "tests.toml"];
 
@@ -95,17 +97,46 @@ fn whole(there: &BTreeMap<String, BTreeSet<String>>, rows: &Value) -> Result<()>
     Ok(())
 }
 
-fn manifest(unit: &str, text: Option<&str>) -> Result<()> {
+/// The platforms that a manifest names.
+fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
     let manifest: Option<Value> = text.and_then(|text| toml::from_str(text).ok());
-    let whole = manifest.is_some_and(|m| {
-        m["name"] == unit && m["platforms"].as_array().is_some_and(|p| !p.is_empty())
-    });
-    match whole {
-        true => Ok(()),
-        false => Err(fails(
-            1,
-            format!("units/{unit}/unit.toml does not name the unit and its platforms"),
-        )),
+    let platforms = manifest
+        .filter(|m| m["name"] == unit)
+        .and_then(|m| serde_json::from_value::<Vec<String>>(m["platforms"].clone()).ok())
+        .filter(|platforms| !platforms.is_empty());
+    platforms.ok_or_else(|| {
+        let why = format!("units/{unit}/unit.toml does not name the unit and its platforms");
+        fails(1, why)
+    })
+}
+
+/// v2 names a system alone, and each stands for one platform.
+fn platform(name: &str) -> &str {
+    match name {
+        "linux" => "linux-x86_64",
+        "mac" | "macos" => "macos-arm64",
+        "windows" => "windows-x86_64",
+        name => name,
+    }
+}
+
+/// The repository's own `verdicts`, v2's names as file.lander.landing.v1 maps
+/// them. Without the key there are none, as in v2.
+fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
+    let names = file["github"]["gate"][repo]["verdicts"].as_array();
+    let names = names.into_iter().flatten().filter_map(Value::as_str);
+    names.map(|name| platform(name).to_owned()).collect()
+}
+
+/// A row too short for its target would prove less than the change needs.
+fn covers<'a>(row: &GateUnit, needed: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let lacks = |platform: &&str| !row.platforms.iter().any(|p| p == platform);
+    match needed.into_iter().find(lacks) {
+        None => Ok(()),
+        Some(platform) => {
+            let why = format!("the landing settings' row {} lacks {platform}", row.unit);
+            Err(fails(1, why))
+        }
     }
 }
 
@@ -125,17 +156,42 @@ impl Source<'_> {
             }
             None => {}
         }
-        let mut targets = vec![self.row(primary)?];
+        let changed = self.row(primary)?;
+        if plan::is_area(primary) {
+            covers(&changed, BOTH)?;
+        }
+        let defaults = defaults(self.file, self.repo);
+        // What the repository asks for where a unit runs.
+        let needed = |platforms: &[String]| -> BTreeSet<String> {
+            let named = platforms.iter().filter(|p| defaults.contains(*p));
+            named.cloned().collect()
+        };
+        if plan::is_unit(primary) && !defaults.is_empty() {
+            let platforms = self.own_platforms(primary).await?;
+            covers(&changed, needed(&platforms).iter().map(String::as_str))?;
+        }
+        let mut targets = vec![changed];
         if primary == KIT {
-            for unit in self.units(rows).await? {
-                targets.push(self.row(&unit)?);
+            for (unit, platforms) in self.units(rows).await? {
+                let row = self.row(&unit)?;
+                covers(&row, needed(&platforms).iter().map(String::as_str))?;
+                targets.push(row);
             }
         }
         Ok(targets)
     }
 
-    /// The owner's row alone gives the platforms. A manifest of the change
-    /// neither adds one nor takes one away.
+    /// The platforms of a changed unit, by its manifest on main: the change's
+    /// own cannot drop one. Only a unit that is new there has its own alone.
+    async fn own_platforms(&self, unit: &str) -> Result<Vec<String>> {
+        let Staged { main, merge, .. } = self.staged;
+        let files = [main, merge].map(|at| format!("{at}:units/{unit}/unit.toml"));
+        let found = self.ws.texts(&files).await?;
+        manifest(unit, found.iter().flatten().next().map(String::as_str))
+    }
+
+    /// The platforms of a gate are those of the owner's row. A manifest can only
+    /// show that the row lacks one.
     fn row(&self, unit: &str) -> Result<GateUnit> {
         let platforms = platforms(self.file, self.repo, unit)?;
         ensure!(
@@ -228,26 +284,38 @@ impl Source<'_> {
         Ok(units)
     }
 
-    /// Every unit of the merge, by its tree and by the owner's rows.
-    async fn units(&self, rows: &Value) -> Result<Vec<String>> {
+    /// Every unit of the merge, by its tree and by the owner's rows, with the
+    /// platforms of its manifest on main.
+    async fn units(&self, rows: &Value) -> Result<Vec<(String, Vec<String>)>> {
         let there = self.tree(&self.staged.merge).await?;
-        if self.tree(&self.staged.main).await? != there {
-            return Err(blocked("a change of the kit adds or removes a unit"));
+        let before = self.tree(&self.staged.main).await?;
+        if before != there {
+            let names: BTreeSet<_> = before.keys().chain(there.keys()).collect();
+            let moved = names
+                .into_iter()
+                .filter(|u| before.get(*u) != there.get(*u));
+            let units = listed(&moved.cloned().collect());
+            let why =
+                format!("a change of the kit adds or removes a unit or its manifest: {units}");
+            return Err(blocked(why));
         }
         whole(&there, rows)?;
         if there.contains_key("release") {
             return Err(on(1, "no packed inputs for the release unit"));
         }
         let units: Vec<String> = there.into_keys().collect();
-        let merge = &self.staged.merge;
+        let main = &self.staged.main;
         let files: Vec<_> = units
             .iter()
-            .map(|unit| format!("{merge}:units/{unit}/unit.toml"))
+            .map(|unit| format!("{main}:units/{unit}/unit.toml"))
             .collect();
-        for (unit, text) in units.iter().zip(self.ws.texts(&files).await?) {
-            manifest(unit, text.as_deref())?;
+        let texts = self.ws.texts(&files).await?;
+        let mut found = Vec::new();
+        for (unit, text) in units.into_iter().zip(texts) {
+            let platforms = manifest(&unit, text.as_deref())?;
+            found.push((unit, platforms));
         }
-        Ok(units)
+        Ok(found)
     }
 }
 
@@ -334,8 +402,31 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_lacks_a_needed_platform_is_named() {
+        let file = |verdicts: Value| json!({"github":{"gate":{"demo":{"verdicts":verdicts}}}});
+        let of = |verdicts: Value| defaults(&file(verdicts), "demo");
+        assert!(of(Value::Null).is_empty());
+        assert!(of(json!(["linux", "mac"])).iter().eq(BOTH));
+        assert!(
+            of(json!(["macos", "linux-arm64"]))
+                .iter()
+                .eq(["linux-arm64", "macos-arm64"])
+        );
+        let row = GateUnit {
+            unit: "kit".into(),
+            platforms: vec!["linux-x86_64".into()],
+        };
+        covers(&row, ["linux-x86_64"]).unwrap();
+        let e = covers(&row, BOTH).unwrap_err();
+        assert!(e.to_string().contains("row kit lacks macos-arm64"), "{e}");
+        // The owner can still set it.
+        assert!(!ends_ask(&e));
+    }
+
+    #[test]
     fn a_manifest_names_its_unit_and_a_platform() {
-        manifest("tree", Some("name='tree'\nplatforms=['linux-x86_64']\n")).unwrap();
+        let whole = "name='tree'\nplatforms=['linux-x86_64']\n";
+        assert_eq!(manifest("tree", Some(whole)).unwrap(), ["linux-x86_64"]);
         for text in [
             None,
             Some("name="),

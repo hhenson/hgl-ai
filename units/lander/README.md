@@ -98,6 +98,9 @@ change cannot choose its own. The rows are read again at each check of an attemp
   that names a file is a prefix too: `README.md` covers `README.md.old`.
 - A path of `units/repository/`, `units/kit/` or `units/contracts/` is refused: the names
   are reserved (`contracts/README.md`). A change of two targets is refused.
+- So is a change of `recipes/` with recipe examples under `contracts/`, which
+  `units/checks/one-area.tsv` lets go together and the builder takes as `repository`. The
+  coordinator asks for no landing of it either. v2 lands it until it is retired.
 - **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
   ask goes on once the owner has set it. That is a repository with no row, and one with
   only `repository` whose `main` or merge has a `units/*/unit.toml`.
@@ -118,11 +121,16 @@ No ask, label or result adds to it or takes from it.
 | `kit`, also with locks of units | `kit` and every unit | `lander.checks` |
 | `contracts` | `contracts` | `lander.checks`, and the designer's read |
 
-- **Platforms** are the `verdicts` of each target's own row. No `unit.toml` adds or removes
-  one, so a change cannot lower its gate. A row with `left_out` is refused, as before.
-- **Inventory**, for `kit`: main and the merge have the same units, each with `unit.toml`,
-  `recipe.toml` and `tests.toml`, and the rows name exactly these. If not, line 1 `fails`
-  with the unit's name, no build is asked for and the ask waits.
+- **Platforms** are the `verdicts` of each target's own row, and a row that is too short
+  lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
+  needs each platform that both its `unit.toml` on main and the repository's own
+  `verdicts` name. Of a unit that is new, its own `unit.toml` counts. If one is lacking,
+  line 1 `fails` with the row and the platform, and the ask waits. A row with `left_out` is
+  refused, as before.
+- **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`, and
+  the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
+  no build is asked for and the ask waits. A change that adds or removes a unit or one of
+  these files beside the kit ends the ask, with the unit's name.
 - **`checks change`** gets the changed paths of the merge, a rename by both names, as the
   builder sends them. Its areas have to be those that the lander sees. A refusal ends the
   ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
@@ -135,12 +143,14 @@ No ask, label or result adds to it or takes from it.
 - The attempt in `doc.lander.dispatch` keeps all `proofs`: target, platform, both EVT
   places and the revision of each work record. The landed event has none of them.
 
-**The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). At
-this visit of the head a designer's topic of the task sent `evt.roles.done` with the PR,
-head and step, and its turn with the note `note-<step>` ended clean later on the same
-bridge. A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
+**The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
+coordinator asks for it at this visit of the head: its newest `forward` decision with the
+rule `contract-read` for the PR and head names the designer and the note. That designer's
+topic of the task sent `evt.roles.done` with the PR, the head and the decision's ID as
+`step`, and its turn that took that note in ended clean later on the same bridge. A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
 Until it holds, line 1 is `missing` and no gate is asked for. A review whose turn did not
-start after that end cannot take the last stage. An attempt binds both event kinds then.
+start after that end cannot take the last stage. An attempt binds these event
+kinds too then.
 
 **Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
 until it can pack them (#2689), and no role can send the designer's read
@@ -492,8 +502,9 @@ both refs before the next holder reconciles the missed push.
   The builder's own statement supplies the build recipe revision. The
   test recipe revision is the digest of the staged merge's `tests.toml`.
 - The kit and the contracts were proved against played peers only (#2695).
-- No contract gives the platforms on which a release carries each unit, so the rows alone
-  give them. A platform that a `unit.toml` names and its row does not is not reported.
+- No contract gives the platforms on which a release carries each unit, so a release adds
+  none. A platform that a `unit.toml` names, and neither its row nor the repository's
+  `verdicts`, is not reported: `linux-arm64` has no builder.
 - For a first unit the lander does not read the reviewed plan. The builder holds the
   change to it.
 - A change to `units/release/` has no gate, and with that unit in the tree the kit has
