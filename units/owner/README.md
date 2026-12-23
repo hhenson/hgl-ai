@@ -132,7 +132,7 @@ paste shows as typed there, it stays off, and the operator enters decisions by c
   session's memory and goes with the next words; it is lost where the session ends before.
 - **Options** in the settings of Claude Code, `pluginConfigs` under `owner-terminal`: `command`
   (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words.
-- **Tests:** `tests/terminal.mjs` plays a session, with 14 cases of the box, in the integration tier
+- **Tests:** `tests/terminal.mjs` plays a session, with 22 cases of the box, in the integration tier
   (node). The program itself is not run there. Tried by hand in 2.1.354 with a stand-in for the
   model and for `hgl-ai`: typed words, a short and a long paste, a line break, the history, a
   message that waits for a running turn, a form.
