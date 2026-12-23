@@ -33,7 +33,8 @@ async fn needs_tap(ctx: &Ctx, m: &Message) {
     refuse_intact(ctx, m).await;
     let reply = Rules.request(ctx, m).await;
     assert_eq!(reply.value, Some(json!({"needs":"tap"})), "{reply:?}");
-    assert!(reply.reason.unwrap().contains("needs the owner's tap"));
+    let reason = reply.reason.unwrap();
+    assert!(reason.ends_with(" needs a tap by the owner"), "{reason}");
 }
 /// Refused for `why`, and not for want of a tap.
 async fn refused(ctx: &Ctx, m: &Message, why: &str) {

@@ -62,9 +62,14 @@ pub(super) struct Routing {
     // The findings that the author disputes or has disputed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disputes: Vec<dispute::Dispute>,
-    // The allowance that the reviewer of an open dispute waits for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dispute_short: Option<Short>,
+    // The allowance that a review, a dispute's answer or a takeover waits for
+    // before it is asked for. Rows from before #4138 have it for a dispute.
+    #[serde(
+        default,
+        alias = "dispute_short",
+        skip_serializing_if = "Option::is_none"
+    )]
+    review_short: Option<Short>,
     waiting: Option<Waiting>,
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
@@ -91,6 +96,12 @@ enum Slot {
 }
 
 impl Routing {
+    /// Whether a review or a takeover waits for a place on an account.
+    pub(super) fn waits_for_room(&self) -> bool {
+        let orders = [&self.review, &self.sendback].into_iter().flatten();
+        orders.map(|o| o.intent.waits).any(|w| w == Some(For::Room))
+    }
+
     fn slot(&mut self, slot: Slot) -> &mut Option<Order> {
         match slot {
             Slot::Signoff => &mut self.signoff,
@@ -134,6 +145,9 @@ struct Intent {
     whole: String,
     #[serde(default)]
     missing: Option<Missing>,
+    // What a park waits for, if that ends with no person's help.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waits: Option<For>,
     // The worker this step binds or reuses: a reviewer, or the implementor
     // that takes over a pin update.
     reviewer: Option<(Worker, Binding)>,
@@ -218,6 +232,7 @@ impl Intent {
             reason,
             whole: String::new(),
             missing: None,
+            waits: None,
             reviewer: None,
             rule: None,
             text: None,
@@ -232,6 +247,18 @@ impl Intent {
         Self {
             words: None,
             ..self.clone()
+        }
+    }
+    /// No worker can be picked. One that a place or an allowance alone would
+    /// give is a wait, and any other is the controller's (#4138).
+    fn refused(c: &Candidate, rules: &Rules, why: Refusal, max_bytes: usize) -> Self {
+        let waits = why.wait();
+        if waits.is_none() {
+            return Self::escalate(c, rules, why.why.into(), max_bytes);
+        }
+        Self {
+            waits,
+            ..Self::new(c, "park", None, single_line(&why.why, max_bytes))
         }
     }
     fn escalate(c: &Candidate, rules: &Rules, why: Why, max_bytes: usize) -> Self {
@@ -252,9 +279,13 @@ impl Order {
         let old = &self.intent;
         match old.action.as_str() {
             "escalate" => (),
-            // One wait per head, whatever keeps it waiting now.
+            // One wait per head for each word, whatever the text says now.
             "park" => {
-                return old.action == want.action && old.pr == want.pr && old.head == want.head;
+                return old.action == want.action
+                    && old.pr == want.pr
+                    && old.head == want.head
+                    && old.waits == want.waits
+                    && old.missing == want.missing;
             }
             _ => return old.planned() == *want,
         }
@@ -296,7 +327,11 @@ impl Order {
         };
         let mut body = json!({"trigger":self.trigger,"action":i.action,"rule":i.rule.as_deref().unwrap_or("ready-review"),
             "to":to,"reason":format!("rules r{}: {}",self.revision.0,i.reason),"candidates":[],
-            "state":if i.recipient.is_some(){"applied"}else{"not-acted"}});
+            "state":if i.recipient.is_some()||i.waits.is_some(){"applied"}else{"not-acted"}});
+        // State reads what a task waits for from an applied decision alone.
+        if let Some(word) = i.waits {
+            body["for"] = json!(word);
+        }
         if let Some((w, b)) = &i.reviewer {
             body["binding"] = json!(b);
             body["binding"]["worker"] = w.parts();
@@ -475,7 +510,7 @@ fn plan_item(
         if waits && let Some(read) = unread {
             return Ok(read.reason(c, pool.rules, &tuning));
         }
-        let mut pass = Intent::escalate(c, pool.rules, why.into(), tuning.escalation_bytes);
+        let mut pass = Intent::refused(c, pool.rules, why, tuning.escalation_bytes);
         pass.missing = Some(Missing {
             rule: rule.clone(),
             path: path.clone(),
@@ -1000,11 +1035,17 @@ impl Dispatch {
                 stop.rule = Some("area-unserved".into());
                 review = Some(stop);
             }
+            // Any account that is back can help, also where a full one is the
+            // first cause. A dispute waits for its own.
+            let mut asked = [&review, &sendback].into_iter().flatten();
+            if dispute.is_none() && asked.any(|i| i.waits.is_some()) {
+                spent = rules.spent(&usage, hub.clock().now());
+            }
         }
         if j.row.routing.waits_for_account() || !spent.is_empty() {
             // It waits for an account only while no reviewer can be picked.
-            let refused = |i: &Intent| i.action == "escalate" && i.missing.is_some();
-            if !review.as_ref().is_some_and(refused) {
+            let refused = |i: &Intent| i.waits.is_some() || i.missing.is_some();
+            if ![&review, &sendback].into_iter().flatten().any(refused) {
                 spent.clear();
             }
             if j.row.routing.await_usage(trigger, spent) {

@@ -66,7 +66,7 @@ pub fn rows() -> impl Iterator<Item = &'static str> {
 
 /// Unit owner asked without a tap for what needs one.
 #[derive(Debug, thiserror::Error)]
-#[error("{0} needs the owner's tap")]
+#[error("{0} needs a tap by the owner")]
 pub struct NeedsTap(String);
 
 /// Whose rights a request has. This alone judges by `tapped`, which only unit owner may
