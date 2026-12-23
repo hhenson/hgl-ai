@@ -21,6 +21,8 @@ use std::{
     sync::Arc,
 };
 
+mod scope;
+
 const HOST: &str = "host-a";
 /// Where a worker is bound over a turn that runs on [`HOST`].
 const OTHER: &str = "host-b";
@@ -127,7 +129,10 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
-        let layout = Layout::read("../../contracts".as_ref()).unwrap();
+        let dir = OwnedDir::new("bridge").unwrap();
+        let single = dir.path().join("contracts");
+        let contracts = scope::scoped("../../contracts".as_ref(), single, false);
+        let layout = Layout::read(&contracts).unwrap();
         let bridge = format!("bridge.{HOST}");
         let other = format!("bridge.{OTHER}");
         let units = [
@@ -156,7 +161,6 @@ impl Rig {
             .await
             .unwrap();
 
-        let dir = OwnedDir::new("bridge").unwrap();
         let at = dir.path().to_str().unwrap().to_owned();
         fs::create_dir(dir.path().join("bin")).unwrap();
         for (name, text) in [("roles", ROLES), ("seat-codex", ADAPTOR)] {
@@ -167,7 +171,6 @@ impl Rig {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.path().join("key"), live.credential(&bridge).render()).unwrap();
-        let contracts = fs::canonicalize("../../contracts").unwrap();
         let file = format!(
             "[bridge]\nhost = '{HOST}'\nroles = '{at}/bin/roles'\ndata_dir = '{at}/bridge'\n\
              contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\

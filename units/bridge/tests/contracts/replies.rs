@@ -1032,17 +1032,7 @@ async fn an_older_wait_and_a_topics_wait_of_one_task_hold_neither_reply() {
 /// The contracts as they are once the builder and the tester run on each host,
 /// under `dir`.
 fn cut_over(dir: &Path) -> PathBuf {
-    let to = dir.join("cutover");
-    copy_fixtures(&contracts(), &to);
-    for unit in ["builder", "tester"] {
-        let file = to.join(unit).join("hub.toml");
-        let text = std::fs::read_to_string(&file).unwrap();
-        let identity = format!("identity = \"{unit}\"");
-        assert!(text.contains(&identity) && !text.contains("per_host = true"));
-        let per_host = format!("{identity}\nper_host = true");
-        std::fs::write(&file, text.replace(&identity, &per_host)).unwrap();
-    }
-    to
+    scope::scoped(&contracts(), dir.join("cutover"), true)
 }
 
 #[tokio::test(start_paused = true)]
