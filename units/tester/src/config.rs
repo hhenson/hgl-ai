@@ -69,6 +69,8 @@ pub struct Figures {
     pub step_artifacts_mib: u32,
     /// What a run takes of the artifacts of one build.
     pub build_artifacts_gib: u32,
+    /// After how long the hub gives a request again that a standby returned.
+    pub standby_return_seconds: u32,
     /// The testers on the other hosts, by the host in their hub identity.
     /// They count only where this tester's own identity names its host.
     pub peers: BTreeMap<String, Peer>,
@@ -81,6 +83,7 @@ impl Default for Figures {
             progress_wait_seconds: 5,
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
+            standby_return_seconds: 2,
             peers: BTreeMap::new(),
         }
     }
@@ -101,6 +104,9 @@ impl Figures {
         }
         if !(1..=1024).contains(&self.build_artifacts_gib) {
             return Err("build_artifacts_gib is not 1 to 1024".into());
+        }
+        if !(1..=300).contains(&self.standby_return_seconds) {
+            return Err("standby_return_seconds is not 1 to 300".into());
         }
         for (host, peer) in &self.peers {
             if !hgl_ai_kit::hub::is_host(host) {
@@ -132,13 +138,15 @@ impl std::fmt::Display for Figures {
             progress_wait_seconds: progress,
             step_artifacts_mib: step,
             build_artifacts_gib: build,
+            standby_return_seconds: standby,
             peers,
         } = self;
         write!(
             f,
             "artifact_wait_seconds={artifact} artifact_tries={tries} \
              progress_wait_seconds={progress} \
-             step_artifacts_mib={step} build_artifacts_gib={build}"
+             step_artifacts_mib={step} build_artifacts_gib={build} \
+             standby_return_seconds={standby}"
         )?;
         for (host, peer) in peers {
             write!(f, " peers.{host}={peer}")?;
@@ -172,7 +180,7 @@ fn the_least_jobs_of_a_step_are_a_setting() {
 }
 
 #[test]
-fn the_limits_of_artifacts_are_settings() {
+fn the_limits_and_waits_are_settings() {
     let read = |text: &str| toml::from_str::<Figures>(text).unwrap();
     for (text, step, build) in [
         ("", 256 << 20, 16),
@@ -192,12 +200,14 @@ fn the_limits_of_artifacts_are_settings() {
     assert!(
         read("")
             .to_string()
-            .contains(" step_artifacts_mib=256 build_artifacts_gib=16")
+            .contains(" step_artifacts_mib=256 build_artifacts_gib=16 standby_return_seconds=2")
     );
     for (text, name) in [
         ("step_artifacts_mib=1048577", "step_artifacts_mib"),
         ("build_artifacts_gib=0", "build_artifacts_gib"),
         ("build_artifacts_gib=1025", "build_artifacts_gib"),
+        ("standby_return_seconds=0", "standby_return_seconds"),
+        ("standby_return_seconds=301", "standby_return_seconds"),
     ] {
         assert!(read(text).check().unwrap_err().starts_with(name), "{text}");
     }

@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "v2-01JFM394700000000000000005",
+    "kind": "req.owner.answer",
+    "v": 2,
+    "time": "20261223T160000Z",
+    "sender": "console",
+    "until": "20261223T160200Z"
+  },
+  "body": {
+    "id": "c-39470001",
+    "type": "correct",
+    "decision": "dec-3947-0002",
+    "line": "Release weekly, on Tuesdays.",
+    "issue": "demo#14",
+    "user": "github:owner-login"
+  }
+}

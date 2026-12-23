@@ -1,0 +1,41 @@
+{
+  "id": "c-39640001",
+  "kind": "conversation",
+  "title": "What to do next",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261223T160000Z",
+  "updated_at": "20261223T160300Z",
+  "seq": 120,
+  "messages": [
+    {
+      "id": "req-3964-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261223T160000Z",
+      "body": "A release every two weeks. And ask whether a date has a time zone.",
+      "via": "page"
+    }
+  ],
+  "proposals": [
+    {
+      "id": "prop-3964-x",
+      "at": "20261223T160100Z",
+      "act": "task",
+      "request": {
+        "kind": "req.forge.write",
+        "body": {
+          "op": "create_issue",
+          "key": "deputy:prop-3964-task",
+          "first_attempt": "2026-12-23T16:01:00Z",
+          "repo": "demo",
+          "title": "The builder keeps its log after a restart",
+          "body": "The log of a build is gone after the builder restarts."
+        }
+      },
+      "sentence": "File a task: the builder keeps its log after a restart.",
+      "note": "note-3964-0001",
+      "state": "open"
+    }
+  ]
+}

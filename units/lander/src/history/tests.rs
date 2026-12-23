@@ -18,7 +18,7 @@ async fn event(hub: &MemoryHub, kind: &str, pr: u64) -> Message {
 }
 
 async fn load(hub: &MemoryHub) -> History {
-    History::load(Arc::new(hub.connect("lander")))
+    History::open(Arc::new(hub.connect("lander")))
         .await
         .unwrap()
 }
@@ -33,8 +33,8 @@ fn target(pr: u64) -> Target<'static> {
     }
 }
 
-fn seen(h: &History, pr: u64) -> (Vec<u64>, Vec<(u64, u64)>) {
-    let v = h.view(target(pr), Issues::new());
+async fn seen(h: &mut History, pr: u64) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let v = h.view(target(pr), Issues::new()).await.unwrap();
     (
         v.events.iter().map(|m| m.place.seq).collect(),
         v.passed.iter().map(|r| (*r.start(), *r.end())).collect(),
@@ -56,12 +56,12 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
         assert_eq!(h.take(&m, 1).await.unwrap(), is_fact(&m));
         assert!(!h.take(&m, 1).await.unwrap());
     }
-    for h in [&h, &load(&hub).await] {
+    for h in [&mut h, &mut load(&hub).await] {
         assert_eq!((h.through(), h.missing()), (4, &[][..]));
-        assert_eq!(seen(h, 1), (vec![1, 2, 4], vec![(3, 3)]));
-        assert_eq!(seen(h, 2), (vec![3], vec![(1, 2), (4, 4)]));
-        assert_eq!(h.task_of("demo", 2), Some(102));
-        assert_eq!(h.task_of("other", 2), None);
+        assert_eq!(seen(h, 1).await, (vec![1, 2, 4], vec![(3, 3)]));
+        assert_eq!(seen(h, 2).await, (vec![3], vec![(1, 2), (4, 4)]));
+        assert_eq!(h.task_of("demo", 2).await.unwrap(), Some(102));
+        assert_eq!(h.task_of("other", 2).await.unwrap(), None);
     }
     let pages = hub.connect("lander").doc_keys(PAGES).await.unwrap();
     assert_eq!(pages.len(), 4);
@@ -91,14 +91,17 @@ async fn the_events_of_a_named_issue_are_kept_in_view_in_any_repository() {
             .unwrap();
         h.take(&m, BIG).await.unwrap();
     }
-    let places = |issues: &[(&str, u64)]| {
+    let cases = [
+        (vec![], vec![]),
+        (vec![("demo", 41)], vec![1]),
+        (vec![("tools", 41), ("demo", 42)], vec![2, 3]),
+    ];
+    for (issues, want) in cases {
         let issues = issues.iter().map(|(r, n)| (r.to_string(), *n)).collect();
-        let v = h.view(target(1), issues);
-        v.events.iter().map(|m| m.place.seq).collect::<Vec<_>>()
-    };
-    assert!(places(&[]).is_empty());
-    assert_eq!(places(&[("demo", 41)]), [1]);
-    assert_eq!(places(&[("tools", 41), ("demo", 42)]), [2, 3]);
+        let v = h.view(target(1), issues).await.unwrap();
+        let places: Vec<_> = v.events.iter().map(|m| m.place.seq).collect();
+        assert_eq!(places, want);
+    }
 }
 
 #[tokio::test]
@@ -116,12 +119,12 @@ async fn a_skipped_place_stays_missing_until_it_is_delivered() {
     let mut h = load(&hub).await;
     assert_eq!(h.missing(), [(2, 2), (4, 4)]);
     // In neither list, so the judge finds the history incomplete.
-    let v = h.view(target(1), Issues::new());
+    let v = h.view(target(1), Issues::new()).await.unwrap();
     assert!(crate::evidence::complete_originals(&v.events, &v.passed).is_err());
     h.take(&all[1], BIG).await.unwrap();
     h.take(&all[3], BIG).await.unwrap();
     assert_eq!((h.through(), h.missing()), (5, &[][..]));
-    let v = h.view(target(1), Issues::new());
+    let v = h.view(target(1), Issues::new()).await.unwrap();
     assert!(crate::evidence::complete_originals(&v.events, &v.passed).is_ok());
 }
 
@@ -136,9 +139,10 @@ async fn a_page_written_without_its_head_is_taken_again() {
         hub.cut(HEAD, 0);
         h.take(&second, page_bytes).await.unwrap_err();
         let mut h = load(&hub).await;
-        assert_eq!(seen(&h, 1), (vec![1], vec![]));
+        assert_eq!(seen(&mut h, 1).await, (vec![1], vec![]));
         assert!(h.take(&second, page_bytes).await.unwrap());
-        assert_eq!(seen(&load(&hub).await, 1), (vec![1, 2], vec![]));
+        let mut h = load(&hub).await;
+        assert_eq!(seen(&mut h, 1).await, (vec![1, 2], vec![]));
     }
 }
 
@@ -153,7 +157,7 @@ async fn another_writer_is_a_conflict_and_a_reload_sees_its_facts() {
     let mut b = load(&hub).await;
     assert!(!b.take(&first, BIG).await.unwrap());
     b.take(&second, BIG).await.unwrap();
-    assert_eq!(seen(&b, 1), (vec![1, 2], vec![]));
+    assert_eq!(seen(&mut b, 1).await, (vec![1, 2], vec![]));
 }
 
 #[tokio::test]
@@ -183,9 +187,10 @@ async fn two_readers_of_a_full_page_cannot_overwrite_each_other() {
     let e = stale.take(&all[2], 1).await.unwrap_err();
     assert!(e.is::<HubError>(), "{e}");
     let mut stale = load(&hub).await;
-    assert_eq!(seen(&stale, 1), (vec![1, 2], vec![]));
+    assert_eq!(seen(&mut stale, 1).await, (vec![1, 2], vec![]));
     stale.take(&all[2], 1).await.unwrap();
-    assert_eq!(seen(&load(&hub).await, 1), (vec![1, 2, 3], vec![]));
+    let mut h = load(&hub).await;
+    assert_eq!(seen(&mut h, 1).await, (vec![1, 2, 3], vec![]));
 }
 
 #[tokio::test]
@@ -222,14 +227,13 @@ async fn the_time_evt_was_made_is_saved_before_the_first_event_and_kept() {
     same_evt(&own, made).await.unwrap();
 
     hub.remake_stream("EVT");
-    let mut h = load(&hub).await;
-    let m = event(&hub, "evt.forge.pr", 1).await;
-    h.take(&m, BIG).await.unwrap();
-    for h in [&h, &load(&hub).await] {
-        assert_eq!(h.made(), made);
-        let e = same_evt(&own, h.made()).await.unwrap_err();
-        assert!(e.is::<Remade>(), "{e}");
-    }
+    // Only a start goes over to the new one.
+    let h = History::load(Arc::new(hub.connect("lander")))
+        .await
+        .unwrap();
+    assert_eq!(h.made(), made);
+    let e = same_evt(&own, h.made()).await.unwrap_err();
+    assert!(e.is::<Remade>(), "{e}");
 
     let doc = own.doc_get(HEAD).await.unwrap().unwrap();
     let mut value = doc.value;
@@ -247,6 +251,384 @@ async fn two_first_starts_agree_on_one_time() {
     let (hub, _) = MemoryHub::scripted();
     hub.cut("stream:EVT", 0);
     let own = hub.connect("lander");
-    assert!(History::load(Arc::new(own)).await.is_err());
+    assert!(History::open(Arc::new(own)).await.is_err());
     assert!(hub.writes().is_empty());
+}
+
+#[tokio::test]
+async fn an_evt_made_again_begins_a_new_copy_beside_the_old_one() {
+    for stopped in [false, true] {
+        let (hub, _) = MemoryHub::scripted();
+        let own = hub.connect("lander");
+        let mut h = load(&hub).await;
+        // Enough that its first facts are in its index.
+        for _ in 0..=LISTED {
+            let m = event(&hub, "evt.forge.pr", 1).await;
+            h.take(&m, 1).await.unwrap();
+        }
+        assert!(h.head.root.is_some());
+        let old = own.doc_get(HEAD).await.unwrap().unwrap().value;
+        let mut pages = own.doc_keys(PAGES).await.unwrap();
+        let index = "doc.lander.evidence.index.";
+        pages.extend(own.doc_keys(index).await.unwrap());
+        hub.remake_stream("EVT");
+        let first = event(&hub, "evt.forge.review", 2).await;
+        if stopped {
+            // The old head is kept, and still the one in force.
+            hub.cut(HEAD, 0);
+            let start = History::open(Arc::new(hub.connect("lander"))).await;
+            assert!(start.is_err());
+            assert_eq!(own.doc_get(HEAD).await.unwrap().unwrap().value, old);
+            assert_eq!(own.doc_keys(ENDED).await.unwrap().len(), 1);
+        }
+        let mut new = load(&hub).await;
+        assert_eq!((new.through(), new.missing()), (0, &[][..]));
+        assert_eq!((new.head.facts, &new.head.root), (0, &None));
+        let before = Before {
+            made: h.made(),
+            through: LISTED as u64 + 1,
+        };
+        assert_eq!(new.head.before, Some(before));
+        let kept = own.doc_keys(ENDED).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        let kept = own.doc_get(&kept[0]).await.unwrap().unwrap();
+        assert_eq!(kept.value, old);
+        assert!(new.take(&first, 1).await.unwrap());
+        for h in [&mut new, &mut load(&hub).await] {
+            assert_eq!(seen(h, 1).await, (vec![], vec![(1, 1)]));
+            assert_eq!(h.task_of("demo", 1).await.unwrap(), None);
+            assert_eq!(seen(h, 2).await, (vec![1], vec![]));
+            let lost = h.lost().unwrap();
+            assert!(lost.ranges.is_empty() && lost.seats.is_some());
+            assert_eq!(lost.remade, Some(h.made()));
+        }
+        for page in pages {
+            assert!(own.doc_get(&page).await.unwrap().is_some());
+        }
+    }
+}
+
+/// The bridge's stream can have been another one when those events came.
+#[tokio::test]
+async fn the_time_of_the_seat_documents_speaks_only_for_a_later_loss() {
+    for early in [false, true] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut all = Vec::new();
+        let mut h = None;
+        if early {
+            h = Some(load(&hub).await);
+        }
+        for _ in 0..5 {
+            all.push(event(&hub, "evt.forge.pr", 1).await);
+        }
+        let mut h = match h {
+            Some(h) => h,
+            None => load(&hub).await,
+        };
+        assert!(h.lost().is_none());
+        h.take(&all[0], BIG).await.unwrap();
+        h.take(&all[4], BIG).await.unwrap();
+        let lost = h.lost().unwrap();
+        assert_eq!(lost.ranges, Vec::from_iter([(2, 4)].map(|(a, b)| a..=b)));
+        assert_eq!(lost.seats.is_some(), early);
+        // Neither a restart nor another EVT makes up for it.
+        assert_eq!(load(&hub).await.lost(), Some(lost));
+        hub.remake_stream("EVT");
+        for _ in 0..2 {
+            let lost = load(&hub).await.lost().unwrap();
+            assert_eq!(lost.seats.is_some(), early);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_head_from_before_the_seat_time_gets_it_at_the_next_start() {
+    let (hub, _) = MemoryHub::scripted();
+    let own = hub.connect("lander");
+    let first = event(&hub, "evt.forge.pr", 1).await;
+    let mut h = load(&hub).await;
+    h.take(&first, BIG).await.unwrap();
+    let doc = own.doc_get(HEAD).await.unwrap().unwrap();
+    let mut value = doc.value;
+    value.as_object_mut().unwrap().remove("seats").unwrap();
+    own.doc_update(HEAD, value, doc.revision).await.unwrap();
+    let mut h = load(&hub).await;
+    assert_eq!(h.head.seats.unwrap().after, 1);
+    assert_eq!(seen(&mut h, 1).await, (vec![1], vec![]));
+    // It is saved once: a stream made again since is another one.
+    hub.remake_stream("KV_doc_bridge");
+    assert_eq!(load(&hub).await.head.seats, h.head.seats);
+}
+
+/// The kit gives a message set aside again at the place it had (`unskip`).
+#[tokio::test]
+async fn a_message_of_an_evt_that_is_gone_is_not_taken() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut old = Vec::new();
+    for _ in 0..3 {
+        old.push(event(&hub, "evt.forge.pr", 1).await);
+    }
+    let mut h = load(&hub).await;
+    h.take(&old[0], BIG).await.unwrap();
+    let bare = |m: &Message| Message {
+        place: Place::new(hub::EVENTS, m.place.seq),
+        ..m.clone()
+    };
+    // Of this EVT it counts at its place, also where no time was kept.
+    assert!(h.take(&bare(&old[1]), BIG).await.unwrap());
+
+    hub.remake_stream("EVT");
+    let mut h = load(&hub).await;
+    let refused = async |h: &mut History, m: &Message| {
+        let e = h.take(m, BIG).await.unwrap_err().to_string();
+        assert!(e.contains("not shown to be of the EVT"), "{e}");
+    };
+    // Its place is empty yet, and then another event's.
+    let mut new = Vec::new();
+    for _ in 0..4 {
+        for m in [&old[2], &bare(&old[2])] {
+            refused(&mut h, m).await;
+        }
+        new.push(event(&hub, "evt.forge.pr", 2).await);
+    }
+    assert_eq!((h.through(), h.missing()), (0, &[][..]));
+    for m in &new {
+        assert!(h.take(m, BIG).await.unwrap());
+        refused(&mut h, &old[2]).await;
+    }
+    for h in [&mut h, &mut load(&hub).await] {
+        assert_eq!((h.through(), h.missing()), (4, &[][..]));
+        assert_eq!(seen(h, 1).await.0, Vec::<u64>::new());
+        assert_eq!(seen(h, 2).await.0, vec![1, 2, 3, 4]);
+    }
+}
+
+/// hgl-ai#3776. Each fact has a page of its own here.
+#[tokio::test]
+async fn full_pages_are_put_away_and_every_fact_stays_at_its_place() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let count = 3 * LISTED as u64;
+    let mut late = None;
+    for seq in 1..=count {
+        // Pull request 1 has the first place and the last, 2 all others.
+        let pr = if seq == 1 || seq == count { 1 } else { 2 };
+        let m = event(&hub, "evt.forge.pr", pr).await;
+        // One place comes only after its neighbours were put away.
+        match seq {
+            2 => late = Some(m),
+            _ => assert!(h.take(&m, 1).await.unwrap()),
+        }
+    }
+    assert_eq!(h.missing(), [(2, 2)]);
+    h.take(&late.unwrap(), 1).await.unwrap();
+    assert!(h.head.pages.len() <= LISTED && h.recent.len() <= LISTED);
+    assert_eq!(h.head.indexed + h.recent.len() as u64, count);
+    assert_eq!(h.read.len(), 0);
+    for w in hub.writes().iter().filter(|w| w.name == HEAD) {
+        assert!(w.value.to_string().len() < 2048, "{}", w.value);
+    }
+    for h in [&mut h, &mut load(&hub).await] {
+        assert_eq!((h.through(), h.missing()), (count, &[][..]));
+        let want = (vec![1, count], vec![(2, count - 1)]);
+        assert_eq!(seen(h, 1).await, want);
+        // Only the page of the first was read again.
+        assert_eq!(h.read.len(), 1);
+        let of_2 = h.of_pull("demo", 2).await.unwrap();
+        let places: Vec<_> = of_2.iter().map(|m| m.place.seq).collect();
+        assert_eq!(places, (2..count).collect::<Vec<_>>());
+        assert!(h.read.len() <= KEPT);
+        assert_eq!(h.task_of("demo", 1).await.unwrap(), Some(101));
+        for seq in [1, 2, count] {
+            let place = Place::new(hub::EVENTS, seq);
+            let own = hub.connect("lander");
+            let m = own.read_at(&place).await.unwrap().unwrap();
+            assert!(!h.take(&m, 1).await.unwrap());
+        }
+    }
+}
+
+/// Fill enough pages that all earlier facts are in the index.
+async fn put_away_all(hub: &MemoryHub, h: &mut History) {
+    for _ in 0..=LISTED {
+        let m = event(hub, "evt.forge.comment", 9).await;
+        h.take(&m, 1).await.unwrap();
+    }
+}
+
+/// The head of a copy made before there was an index names all its pages.
+#[tokio::test]
+async fn a_long_list_of_pages_is_put_away_in_steps() {
+    let (hub, _) = MemoryHub::scripted();
+    let count = 3 * LISTED as u64;
+    let mut pages = Vec::new();
+    let own = hub.connect("lander");
+    for _ in 0..count {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        let id = hub::new_id();
+        let value = json!({"facts": [row(&m)]});
+        own.doc_create(&format!("{PAGES}{id}"), value)
+            .await
+            .unwrap();
+        pages.push(id);
+    }
+    let made = own.stream_state("evt.>").await.unwrap().created;
+    let head = json!({"made":made,"through":count,"missing":[],"pages":pages,"facts":count});
+    own.doc_create(HEAD, head).await.unwrap();
+    let mut h = load(&hub).await;
+    for step in 1..=3 {
+        let m = event(&hub, "evt.forge.pr", 1).await;
+        h.take(&m, 1).await.unwrap();
+        assert_eq!(h.head.indexed, step * LISTED as u64);
+        let all: Vec<_> = (1..=count + step).collect();
+        assert_eq!(seen(&mut h, 1).await, (all.clone(), vec![]));
+        h = load(&hub).await;
+        assert_eq!(seen(&mut h, 1).await, (all, vec![]));
+    }
+}
+
+#[tokio::test]
+async fn a_place_in_the_index_that_its_page_lacks_is_an_error() {
+    for case in ["gone", "empty", "twice", "changed"] {
+        let (hub, _) = MemoryHub::scripted();
+        let mut h = load(&hub).await;
+        for _ in 0..2 {
+            let m = event(&hub, "evt.forge.review", 1).await;
+            h.take(&m, BIG).await.unwrap();
+        }
+        let first = format!("{PAGES}{}", h.head.pages[0]);
+        put_away_all(&hub, &mut h).await;
+        assert!(h.head.indexed >= 2);
+        let own = hub.connect("lander");
+        let doc = own.doc_get(&first).await.unwrap().unwrap();
+        let mut rows = doc.value["facts"].as_array().unwrap().clone();
+        match case {
+            "empty" => rows.clear(),
+            // As many rows as before, and the second place is not among them.
+            "twice" => rows[1] = rows[0].clone(),
+            "changed" => {
+                let mut other = rows[0].clone();
+                other["message"]["body"]["pr"] = json!(3);
+                rows.push(other);
+            }
+            _ => {}
+        }
+        if case == "gone" {
+            own.doc_delete(&first, doc.revision).await.unwrap();
+        } else {
+            let value = json!({"facts": rows});
+            own.doc_update(&first, value, doc.revision).await.unwrap();
+        }
+        let mut h = load(&hub).await;
+        let e = h.view(target(1), Issues::new()).await.err().unwrap();
+        let want = match case {
+            "gone" => "lost evidence page",
+            "twice" => "lost evidence at EVT 2",
+            "changed" => "conflicting evidence at EVT 1",
+            _ => "lost evidence at EVT 1",
+        };
+        assert!(e.to_string().starts_with(want), "{case}: {e}");
+        // Another change does not rest on that page.
+        assert!(h.view(target(5), Issues::new()).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn an_open_pull_request_is_found_in_the_index_until_it_is_over() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let forge = hub.connect("forge");
+    let tell = async |pr: u64, kind: &str| {
+        let about = About {
+            repo: Some("demo".into()),
+            pr: Some(pr),
+            ..Default::default()
+        };
+        let draft = Draft::new("evt.forge.pr", json!({"kind":kind})).about(about);
+        let place = forge.publish(draft).await.unwrap().place;
+        forge.read_at(&place).await.unwrap().unwrap()
+    };
+    for (pr, kind) in [
+        (1, "pull-request-opened"),
+        (2, "pull-request-opened"),
+        (3, "pull-request-opened"),
+        (2, "pull-request-closed"),
+    ] {
+        h.take(&tell(pr, kind).await, 1).await.unwrap();
+    }
+    put_away_all(&hub, &mut h).await;
+    let mut h = load(&hub).await;
+    let told = h.told("demo", &[]).await.unwrap();
+    assert_eq!(told, [(1, Some(1)), (3, Some(3))].into());
+    assert!(h.told("other", &[]).await.unwrap().is_empty());
+    // A visit is still kept for the closed one, and none was told of 8.
+    let told = h.told("demo", &[2, 8]).await.unwrap();
+    assert_eq!(told, [(1, Some(1)), (2, None), (3, Some(3))].into());
+    // A late read does not open it again. A close counts at once.
+    for (pr, kind) in [(2, "pull-request-read"), (3, "pull-request-merged")] {
+        h.take(&tell(pr, kind).await, 1).await.unwrap();
+    }
+    let want: BTreeMap<_, _> = [(1, Some(1)), (2, None), (3, None)].into();
+    assert_eq!(h.told("demo", &[]).await.unwrap(), want);
+    put_away_all(&hub, &mut h).await;
+    let told = h.told("demo", &[]).await.unwrap();
+    assert_eq!(told, [(1, Some(1))].into());
+}
+
+/// An event can carry a repository name of any size, once for each number.
+#[tokio::test]
+async fn a_long_name_makes_no_large_document_of_the_index() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut h = load(&hub).await;
+    let long = "x".repeat(400 << 10);
+    let body = json!({"repo":long,"number":1,"pr":2,"issue":3});
+    let forge = hub.connect("forge");
+    let place = forge.publish(Draft::new("evt.forge.pr", body)).await;
+    let place = place.unwrap().place;
+    let m = forge.read_at(&place).await.unwrap().unwrap();
+    h.take(&m, BIG).await.unwrap();
+    put_away_all(&hub, &mut h).await;
+    for w in hub.writes() {
+        if w.name.starts_with("doc.lander.evidence.index.") {
+            assert!(w.value.to_string().len() < 64 << 10);
+        }
+    }
+    let t = Target {
+        repo: &long,
+        ..target(2)
+    };
+    let mut h = load(&hub).await;
+    let v = h.view(t, Issues::new()).await.unwrap();
+    assert_eq!(v.events, [m]);
+}
+
+/// A fact can only be judged if the index leads to it.
+#[tokio::test]
+async fn the_index_finds_each_fact_that_concerns_a_change() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut m = event(&hub, "evt.forge.pr", 1).await;
+    let about = m.env.about.clone();
+    for (repo, body) in [
+        (Some("demo"), json!({"pr":1})),
+        (Some("demo"), json!({"number":101})),
+        (Some("Demo"), json!({"number":1})),
+        (Some("other"), json!({"seat":{"repo":"demo","issue":101}})),
+        (None, json!({"task":{"issue":101}})),
+        (None, json!({"repo":"demo"})),
+        (None, json!({"repo":"demo","number":1})),
+        (None, json!({})),
+    ] {
+        m.env.about = about.clone().filter(|_| repo.is_some()).map(|mut a| {
+            (a.repo, a.pr, a.issue) = (repo.map(str::to_owned), None, None);
+            a
+        });
+        m.body = body;
+        let wanted: Vec<_> = [Some("demo"), None]
+            .into_iter()
+            .flat_map(|r| [Some(101), Some(1), None].map(|n| subject(r, n)))
+            .collect();
+        let found = subjects(&m).iter().any(|s| wanted.contains(s));
+        assert!(found, "{:?}", m.body);
+        assert_eq!(concerns(&m, "demo", 101, 1), repo != Some("Demo"));
+    }
 }

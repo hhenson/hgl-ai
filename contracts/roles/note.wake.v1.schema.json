@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "note.wake: unit notifier's, to the deputy: an event that a row of `wakes` in doc.rules names. New in v3 (hgl-ai#3983). It is information and no assignment. The deputy answers in a thread, by a message whose `note` is this note's id; the event goes to the owner whatever it says. Checks that the schema cannot state: the sender is unit notifier, and env.to is the deputy.",
+  "type": "object",
+  "required": [
+    "event",
+    "stage"
+  ],
+  "properties": {
+    "event": {
+      "description": "The event that woke it: the first, where several were gathered.",
+      "type": "object",
+      "required": [
+        "kind",
+        "id",
+        "title",
+        "link"
+      ],
+      "properties": {
+        "kind": {
+          "description": "The event's kind.",
+          "type": "string",
+          "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$"
+        },
+        "id": {
+          "description": "Its envelope's id.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "title": {
+          "description": "The title that the owner gets, as unit notifier made it.",
+          "type": "string",
+          "minLength": 1
+        },
+        "link": {
+          "description": "Where the owner reads it.",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "more": {
+      "description": "How many other events of the same subject were gathered into this wake. Absent: none.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "stage": {
+      "description": "The row's stage. A row at `count` sends no note.",
+      "type": "string",
+      "enum": [
+        "beside",
+        "instead"
+      ]
+    },
+    "until": {
+      "description": "instead: until when the event waits for the deputy's message.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "stage": {
+          "const": "beside"
+        },
+        "until": {
+          "enum": [],
+          "description": "Absent: the event has gone out already."
+        }
+      }
+    },
+    {
+      "properties": {
+        "stage": {
+          "const": "instead"
+        }
+      },
+      "required": [
+        "until"
+      ]
+    }
+  ]
+}

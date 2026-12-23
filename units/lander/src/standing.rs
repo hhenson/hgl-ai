@@ -214,6 +214,14 @@ impl Standing {
         None
     }
 
+    /// Say why an item holds, if it does.
+    pub(crate) fn says(&mut self, item: usize, why: &str) {
+        let row = self.rows.get_mut(&item);
+        if let Some(row) = row.filter(|r| r.status == Status::Holds) {
+            row.record = line(why);
+        }
+    }
+
     /// The service knows more about a gate that has not passed than the judge.
     pub(crate) fn replace(&mut self, item: usize, unmet: anyhow::Error) {
         self.rows.remove(&item);

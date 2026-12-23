@@ -31,7 +31,8 @@ the command line.
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
    apply retains the running process, store, keys and application settings.
-   Use this sequence with application units stopped and disabled. The
+   The first installation needs the application units stopped and disabled. What
+   may change while they run is in "A change of a running hub". The
    operator key stays in the private hub credential directory. Shared reads
    remain broad pending #2479. Only a new installation with its private
    initialization record can create streams. Missing established
@@ -43,9 +44,7 @@ the command line.
    checks every older stream and bucket, makes the new empty bucket, and
    then records it. An interrupted apply goes on at the next run. A
    recorded bucket that is missing still refuses, and nothing is made.
-   `receiver` has a key and a bucket but is no service. While v3 services run
-   or are enabled, prepare, apply and verify pass only if the hub need not
-   change.
+   `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
    the seat home supply only that host's private 0600 bridge credential. The
    Mac has no operator key. Remote deploy agents are deferred until each
@@ -172,7 +171,7 @@ the command line.
    Stage and doctor check the host generation, file digests and Linux
    application definitions after setup. Keep the original bootstrap stub
    unchanged before staging. A changed managed file stops adoption.
-   Quiesce and disable applications before reconciling hub grants.
+   Hub grants change as "A change of a running hub" says.
 5. Stage selected seat adaptors and cap. Keep vendor programs private on
    the staged path. Run
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
@@ -484,8 +483,11 @@ proxy are yours to check before the command, which cannot see them (#4030):
   `sign_in`. One that the hub's login holds only reads.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
-  HTTPS port of the same name, and an agent behind one of those gets it. #4030 makes the
-  cookie alone worth nothing.
+  HTTPS port of the same name, and an agent behind one of those gets it. The cookie alone is
+  worth nothing (#4030).
+- **On v2's host name the browser sends v2's session cookie to the console.** So the proxy
+  never gives that name to a console under the hub's login, where agents run. The console
+  takes other services' cookies off each request before it reads one.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
@@ -747,7 +749,8 @@ first, and a refusal there has changed nothing.
 
 The hub stops for a snapshot, so the v3 services must be stopped and disabled
 before the first run, and before a run that changes the hub. It is one of the
-checks. The command starts those that its file names. Start the others again
+checks. A snapshot is named for what the hub has then, `# now` of `install profile`.
+A run that does not change the hub also takes the one of the hub's last start. The command starts those that its file names. Start the others again
 yourself.
 
 **First condition: v2's landings are stopped until the command has ended.** It
@@ -959,31 +962,139 @@ the names of the readers: correct the cause and run the same command again. Unti
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
 
-## A new service on a running hub
+## A change of a running hub
 
-A service that is new in this installer, such as the notifier (#3787) or the console
-(#3825), needs a key
-on a hub from before it. Until the hub has it, `doctor` and `stage` of the new
-installer refuse. No v3 service has to stop for it:
+A newer installer can bring other rights, a new unit or a new service (#4080). Until the
+hub has them, its `doctor` and `stage` refuse. No v3 service has to stop for what is only
+added:
 
 1. `install profile` prints the profile of the hub that runs here. Feed it to
-   `install prepare`. It must say `the hub takes new keys by a reload`.
+   `install prepare`. It must say `the hub takes this change by a reload`.
 2. Feed it to `install apply`, then to `install verify`.
-3. Stage and start the service as in "First start beside v2". For the console run
+3. Stage and start a new service as in "First start beside v2". For the console run
    `install console FILE` in place of all three, see "The owner's page".
 
-Apply writes the key, the definition of the service and the hub's configuration,
+| Change | While v3 services run |
+| --- | --- |
+| A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
+| `memory_mib` or `file_mib` larger | By a reload |
+| `reply_age_seconds` | At once |
+| A right, a key, a unit or a host goes | Refused, and named. Which versions still use it is not known here |
+| `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
+| Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
+| Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
+
+A refusal has written nothing. With the services stopped and disabled, apply takes rights
+away and makes the store smaller by a restart of the hub.
+
+Apply writes the keys, the definitions of services and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
-waits on them stay. No reload changes the server's name, so the file keeps it, with
-the generation of the new text beside it. Apply ends once the hub knows every key.
+waits on them stay. It does so twice: NATS 2.15.3 serves the account of a new unit only
+from the next reload on. No reload changes the server's name, so the
+file keeps it, with the generation of the new text beside it. A change by a restart gives
+a new name. Apply ends once the hub knows every key.
 It waits `reload_seconds` of the profile for that, 30 if not set, asks every
 `reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
 The console's key may also change, or go to a login of its own, this way.
-This holds only where keys are all that is new. For any other change of the
-configuration, such as a new unit in the contracts or another limit, `prepare`
-names the services that must stop first, and apply restarts the hub.
+
+## A service and its pair
+
+Deploy rolls a service without a gap if it is a pair: two services of which one runs, both
+with one program that only root and deploy's helper can write (units/deploy, "Service
+pairs"). A unit goes there from its single service, one at a time, and back (#4069).
+
+**Root's part is one command, once for all units.** FILE is a plain file of root's:
+
+```toml
+account = "hgl-v3"                  # the v3 service login, which lingers
+manager_seconds = 540               # the default: how long one step of a helper may wait
+step_wait = "10m"                   # the default, for each question to a helper
+
+[helper]                            # units/deploy/helper of the reviewed release
+path = "/reviewed/helper"
+sha256 = "..."                      # see below
+
+[unit.lander]                       # one for each unit
+path = "/reviewed/hgl-ai-lander"      # the program that is staged now
+sha256 = "..."
+release = "COMMIT.BUILD"            # the commit, and the builder's ID of its build
+hands_over = false                  # the default: true for bridge, builder and tester
+```
+
+`helper.sha256` is that of `sha256sum common.sh hgl-ai-deploy pair.sh systemd-user-pair` in
+that directory. The digests in FILE cover the helper and the programs, so the command
+names two digests, of the installer and of FILE, and root uses its own copies of both:
+
+```sh
+sudo sh -euc 'umask 077; dir=$(mktemp -d ~root/pairs.XXXXXXXX)
+cp -- "$1" "$dir/install"; cp -- "$2" "$dir/pairs.toml"; cd "$dir"
+printf "%s  install\n%s  pairs.toml\n" "$3" "$4" | sha256sum -c --strict
+chmod 700 install; ./install install pairs pairs.toml' pairs INSTALLER FILE SHA256 SHA256
+```
+
+- It checks everything first, and a refusal has changed nothing. It touches no service.
+- For each unit it makes `/opt/hgl-v3/units/UNIT` whole or not at all: the helper, the
+  program, `stage` of the login and the helper's journal, which starts with `release`.
+- `/etc/sudoers.d/hgl-v3-units` lets the login use fixed words of each helper, with no
+  argument of its own: what the agent uses, and `install-idle`, `verify` and, for deploy,
+  plain `status`. `verify` changes no service.
+- Again for a further unit or a new helper: units that are there keep their program and
+  journal, also if FILE no longer names them. During a roll it refuses. It changes neither
+  the login nor `hands_over` of a unit: go back first, and remove its directory as root.
+- **What this protects** is the journal, and with it the way back: a new program cannot
+  write what it is put back to. It is no wall against the hub's login, which can stop its
+  own services, start others and give the helper any program. So the console is refused
+  here. It keeps its own login and `install console FILE`.
+
+**The move**, as the login. For bridge, builder and tester choose a time when nothing runs
+on them: the single service ends its work with systemd's own limit.
+
+1. `install pair UNIT`. If the staged program is not the one that root installed, it wants
+   its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
+   Then it stops that one, starts the selected slot and asks the helper for `ready to roll`.
+   A slot that is not ready within `wait_seconds` is stopped, and the single service runs again.
+2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
+   journal of each unit that it has, and would roll a unit that is no pair:
+
+   ```toml
+   [program.deploy-agent.settings.agent.units.lander]
+   helper = "/opt/hgl-v3/units/lander/hgl-ai-deploy"
+   stage = "/opt/hgl-v3/units/lander/stage"
+   binary = "/opt/hgl-v3/units/lander/bin/lander"
+   artifact = "compile/hgl-ai-lander"
+   service = true                    # false for deploy itself
+   ```
+
+From then on deploy alone replaces the program, and `stage` refuses to. Settings are staged
+as before: name the staged program, `.local/share/hgl-v3/services/bin/UNIT`. `install pair
+UNIT` again writes changed figures into the services, without a restart.
+
+**The way back**: take the unit out of the agent's settings, restart the agent, then `install
+pair UNIT --back`. The single service gets the program that the pair has now. It refuses
+during a roll, and while an old process of the pair still works. A pair whose new version is
+broken where deploy cannot put it back goes this way too: back, stage the fix, and `install
+pair UNIT --release COMMIT.BUILD`.
+
+**Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
+their program is replaced, and systemd starts the new one. If the agent does not get ready
+within `agent_start_seconds`, `hgl-v3-deploy-agent-back.service` puts the version before back,
+only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
+before it installed it. Its first program here must say `READY=1` (#4088).
+
+`[limits.pair]` of a stage has the figures. They go into the services with the next `install
+pair`, and doctor shows them:
+
+| Figure | Default | Of |
+| --- | --- | --- |
+| `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
+| `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
+| `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
+| `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
+
+Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
+the agent's `reboot` helper, which nothing here supplies.
 
 ## Host changes
 

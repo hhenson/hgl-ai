@@ -296,6 +296,18 @@ fn a_tightened_contract_is_rejected_by_its_rule() {
 }
 
 #[test]
+fn a_new_value_in_a_closed_list_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let wider = PROPS.replace("\"minimum\":0", "\"enum\":[0,1]");
+    let schema = |props: &str| schema(props, "\"id\",\"n\"");
+    gate.change(&[(SCHEMA, &schema(&wider))]);
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    gate.change(&[(SCHEMA, &schema(&wider.replace("[0,1]", "[0,1,2]")))]);
+    gate.rejects("closed-list", SCHEMA);
+}
+
+#[test]
 fn a_new_required_field_is_rejected_by_its_rule() {
     let gate = Gate::new();
     let props = format!("{PROPS},\"note\":{{\"type\":\"string\"}}");
@@ -353,6 +365,19 @@ fn a_deployment_literal_in_the_contracts_is_rejected_by_its_rule() {
         &format!("unit = \"tree\"\n# see https://{host}/x\n"),
     )]);
     gate.rejects("deployment-literal", "contracts/tree/hub.toml");
+}
+
+#[test]
+fn a_new_sleep_in_test_code_is_rejected_by_its_rule() {
+    // Spelt apart, so that this file does not count its own fixture.
+    let waits = "#[test]\nfn t() {\n    SLEEP(TICK);\n}\n".replace("SLEEP", "sleep");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &waits)]);
+    gate.rejects("test-sleeps", LIB);
+    let marked = waits.replace("TICK);", "TICK); // test-sleeps: exception: a fixture");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &marked)]);
+    gate.accepts();
 }
 
 #[test]

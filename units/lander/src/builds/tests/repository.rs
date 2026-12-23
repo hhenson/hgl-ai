@@ -305,6 +305,17 @@ async fn a_build_step_of_a_repository_can_say_which_paths_chose_it() {
 }
 
 #[tokio::test]
+async fn a_build_step_of_a_repository_can_be_left_out_by_the_landed_recipe() {
+    let mut row = left_out("docs");
+    let mut g = Gate::planned(json!([{"name":"unit"}]));
+    g.builds("steps", json!([{"name":"compile","status":"pass"}, row]));
+    g.pass().await.unwrap();
+    row["reason"] = json!("stopped");
+    g.builds("steps", json!([{"name":"compile","status":"pass"}, row]));
+    assert!(g.pass().await.is_err());
+}
+
+#[tokio::test]
 async fn a_release_cut_is_proved_by_its_steps_and_not_by_the_comparison() {
     let cut = &["docs/releases/1.md"];
     let gate = |plan: Value, compared: bool, paths: &[&str]| {

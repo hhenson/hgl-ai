@@ -437,7 +437,54 @@ pub struct ArtifactTarget<'a> {
     pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
     /// The most bytes of one attempt.
     pub limit: u64,
+    pub again: &'a mut dyn Again,
 }
+
+/// Whether to copy a file again after a fault of the host (hgl-ai#4038). Such a fault says
+/// nothing of the change.
+pub trait Again {
+    /// Wait until the next try. `false`: there is none, so the file is lost.
+    fn again(&mut self, cancel: &Cancel) -> bool;
+    /// A file was copied, so the host is well.
+    fn copied(&mut self) {}
+}
+
+/// The tries that `[builder.waits]` allows, as it is at each of them.
+pub struct Tries {
+    waits: crate::waits::Live,
+    /// The first fault since a copy went well.
+    since: Option<std::time::Instant>,
+}
+
+impl Tries {
+    pub fn new(waits: crate::waits::Live) -> Self {
+        Self { waits, since: None }
+    }
+}
+
+impl Again for Tries {
+    fn again(&mut self, cancel: &Cancel) -> bool {
+        let waits = self.waits.get();
+        let since = self.since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed() + waits.artifact_retry > waits.artifact_copy {
+            return false;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _hook = cancel.hook(move || {
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(waits.artifact_retry);
+        !cancel.is_cancelled()
+    }
+    fn copied(&mut self) {
+        self.since = None;
+    }
+}
+
+/// The builder's host failed, and not the change.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct HostFault(pub String);
 
 /// What the artifacts of one step may take, `step_artifacts_mib`. The running builds share
 /// it, so a change counts for each step that ends after it.
@@ -467,33 +514,57 @@ pub struct Collected {
     /// The files that it did not keep, each with the reason (hgl-ai#3897). One that this
     /// attempt has a newer copy of, or that was seen before, is not among them.
     pub left_out: Vec<String>,
+    /// The files that a fault of the host kept from being copied, each with the fault.
+    pub lost: Vec<String>,
 }
 
 impl Collected {
     /// `name` comes from the step, so it is made fit to show.
     pub fn leave(&mut self, name: &str, why: impl std::fmt::Display) {
         let name = crate::redact::single_line(name, 200);
-        self.note(format!("{name} {why}"));
+        note(&mut self.left_out, format!("{name} {why}"));
     }
-    fn note(&mut self, left: String) {
-        if !self.left_out.contains(&left) {
-            self.left_out.push(left);
-        }
+    /// The same for a fault of the host.
+    pub fn lose(&mut self, name: &str, why: impl std::fmt::Display) {
+        let name = crate::redact::single_line(name, 200);
+        let why = crate::redact::single_line(&why.to_string(), 200);
+        note(&mut self.lost, format!("{name}: {why}"));
     }
-    /// Add what a later pass over the same patterns left out.
-    pub fn also(&mut self, left_out: Vec<String>) {
-        left_out.into_iter().for_each(|left| self.note(left));
+    /// Add what a later pass over the same patterns did not keep.
+    pub fn also(&mut self, left_out: Vec<String>, lost: Vec<String>) {
+        left_out
+            .into_iter()
+            .for_each(|left| note(&mut self.left_out, left));
+        lost.into_iter().for_each(|lost| note(&mut self.lost, lost));
     }
     /// The first of the files that were left out, and how many more.
     pub fn why(&self) -> Option<String> {
-        const SHOWN: usize = 3;
-        let shown = self.left_out.get(..SHOWN).unwrap_or(&self.left_out);
-        let more = match self.left_out.len() - shown.len() {
-            0 => String::new(),
-            n => format!("; and {n} more"),
-        };
-        (!shown.is_empty()).then(|| format!("artifact left out: {}{more}", shown.join("; ")))
+        first(&self.left_out).map(|files| format!("artifact left out: {files}"))
     }
+    /// The same for a fault of the host.
+    pub fn fault(&self) -> Option<HostFault> {
+        first(&self.lost).map(|files| {
+            HostFault(format!(
+                "the builder could not copy an artifact (waits.artifact_copy): {files}"
+            ))
+        })
+    }
+}
+
+fn note(files: &mut Vec<String>, file: String) {
+    if !files.contains(&file) {
+        files.push(file);
+    }
+}
+
+fn first(files: &[String]) -> Option<String> {
+    const SHOWN: usize = 3;
+    let shown = files.get(..SHOWN).unwrap_or(files);
+    let more = match files.len() - shown.len() {
+        0 => String::new(),
+        n => format!("; and {n} more"),
+    };
+    (!shown.is_empty()).then(|| format!("{}{more}", shown.join("; ")))
 }
 
 impl ArtifactTarget<'_> {
@@ -694,7 +765,8 @@ pub trait Executor: Send + Sync {
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
-    /// `env`) into `dest`, stopping at `cancel`; returns the copies and what it left out.
+    /// `env`) into `dest`, stopping at `cancel`; returns the copies, what it left out and
+    /// what a fault of the host lost.
     fn collect(
         &self,
         ws: &Workspace,

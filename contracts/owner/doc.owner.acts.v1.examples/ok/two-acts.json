@@ -1,0 +1,22 @@
+{
+  "rows": [
+    {
+      "act": "task",
+      "cards": 20,
+      "unchanged": 20,
+      "declined": 0,
+      "replaced": 0,
+      "undone": 0,
+      "offer": true
+    },
+    {
+      "act": "rule",
+      "cards": 7,
+      "unchanged": 4,
+      "declined": 2,
+      "replaced": 1,
+      "undone": 1,
+      "offer": false
+    }
+  ]
+}

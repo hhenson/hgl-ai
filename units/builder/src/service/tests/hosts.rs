@@ -880,6 +880,10 @@ mod execution {
             .record_landing(h, "demo", 12, json!({"ended":true,"builds":[FIRST]}))
             .await
             .unwrap();
+        peer.worker.lane.cfg.waits.set(crate::waits::Waits {
+            look_retry: std::time::Duration::from_secs(7),
+            ..Default::default()
+        });
         let retry = peer.worker.retry_due(h);
         tokio::pin!(retry);
         assert!(retry.as_mut().now_or_never().is_none());
@@ -893,7 +897,9 @@ mod execution {
             .await
             .unwrap();
         assert!(h.doc_get(landing::WAKE).await.unwrap().is_none());
-        clock.advance(chrono::Duration::seconds(30));
+        clock.advance(chrono::Duration::seconds(6));
+        assert!(retry.as_mut().now_or_never().is_none());
+        clock.advance(chrono::Duration::seconds(1));
         assert!(retry.as_mut().now_or_never().is_some());
         peer.worker.resume_landings(h).await.unwrap();
         assert_eq!(

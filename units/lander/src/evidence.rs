@@ -30,7 +30,8 @@ pub(crate) fn originals(events: &[Message]) -> Result<Vec<&Message>, String> {
     ordered_originals(events, None)
 }
 
-/// Places read from EVT that hold nothing about the change judged.
+/// Places of EVT that hold nothing about the change judged: read, or lost and
+/// proved to be from before it (`loss.rs`).
 pub type Passed = [std::ops::RangeInclusive<u64>];
 
 /// A tier check rebuilds label history from the whole EVT prefix: each place
@@ -99,7 +100,7 @@ fn ordered_originals<'a>(
     Ok(first)
 }
 
-fn bridge(m: &Message, kind: &str) -> bool {
+pub(crate) fn bridge(m: &Message, kind: &str) -> bool {
     m.place.stream == hub::EVENTS
         && m.place.seq > 0
         && m.env.kind == kind
@@ -424,8 +425,9 @@ impl<'a> Checked<'a> {
 
     /// The last finding at this head that no later clean review answers. A receipt that
     /// can earn no credit answers nothing: none of a seat that wrote the change, and none
-    /// that every stage of the rule in `judged` refuses. Without a rule no review holds
-    /// either, and only a receipt of a family that wrote the change is left out.
+    /// that every stage of the rule in `judged` refuses. Without a rule none of a family
+    /// that wrote the change, and none of a `main` that is not carried to the current one:
+    /// the landing settings can waive the review, and then this alone stops the landing.
     pub(crate) fn unanswered_finding(
         &self,
         policy: Result<&PolicyDoc, &str>,
@@ -439,7 +441,7 @@ impl<'a> Checked<'a> {
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
-            None => !self.by_writer_family(r),
+            None => !self.by_writer_family(r) && !matches!(r.main, MainFact::NotCarried(_)),
         };
         let mut old_main = false;
         for r in &self.receipts {

@@ -1,0 +1,27 @@
+{
+  "wakes": {
+    "rows": [
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "count"
+      },
+      {
+        "event": "evt.watcher.stall",
+        "when": {
+          "kind": [
+            "stuck_bridge"
+          ]
+        },
+        "stage": "beside",
+        "per_day": 10
+      },
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "instead",
+        "minutes": 10,
+        "per_day": 5
+      }
+    ],
+    "gather_minutes": 5
+  }
+}

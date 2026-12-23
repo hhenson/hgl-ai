@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words; and, each optional (#3947), what a thread records for search and decisions. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
+  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words; and, each optional (#3947), what a thread records for search and decisions; and (hgl-ai#3964) `proposals`. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
   "type": "object",
   "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "seq"],
   "properties": {
@@ -135,6 +135,246 @@
           "key": { "description": "rule, hold: the key of doc.rules.", "type": "string", "minLength": 1 },
           "revision": { "description": "rule, hold: the revision of doc.rules that has it.", "type": "integer", "minimum": 1 }
         }
+      }
+    },
+    "proposals": {
+      "description": "Added (hgl-ai#3964): what the deputy proposed in this thread, and what a plain button of the owner asked. One is never changed: only its `state` and what follows from it.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "at", "act", "sentence", "state"],
+        "properties": {
+          "id": { "description": "The proposal's id.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+          "at": {
+            "description": "When it was recorded.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "act": {
+            "description": "The act, as evt.roles.proposed has it.",
+            "type": "string",
+            "enum": [
+              "task",
+              "pass",
+              "decision",
+              "priority",
+              "rule",
+              "way",
+              "again",
+              "end_run",
+              "land",
+              "deploy"
+            ]
+          },
+          "sentence": {
+            "description": "The deputy's sentence.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+          },
+          "request": {
+            "description": "The request, as the proposal has it; none for `pass` and `decision`.",
+            "$ref": "../roles/act-request.v1.schema.json"
+          },
+          "to": {
+            "description": "pass: the seat that the question goes to, by its name in the rules.",
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+          },
+          "message": {
+            "description": "pass, decision: the id of the owner's message in that thread that the act rests on. It is named, since one turn can answer several.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          },
+          "line": {
+            "description": "decision: the owner's decision in one line.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+          },
+          "issue": {
+            "description": "decision: the issue it is about, `repo#n`.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$"
+          },
+          "instead_of": {
+            "description": "decision: the older decision that this one replaces, with its thread.",
+            "type": "object",
+            "required": ["thread", "id"],
+            "properties": {
+              "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
+              "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" }
+            }
+          },
+          "note": {
+            "description": "The id of the note that started the deputy's turn.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          },
+          "state": {
+            "description": "waiting: for the owner's tap. doing: the request is recorded and on its way. done. declined: by the owner. refused: by the table or by the unit that was asked, with `reason`. replaced: by a newer proposal. closed: with its thread.",
+            "type": "string",
+            "enum": ["waiting", "doing", "done", "declined", "refused", "replaced", "closed"]
+          },
+          "shows": {
+            "description": "What the card shows under the sentence. Unit owner read it itself: never the deputy's words.",
+            "type": "object",
+            "properties": {
+              "key": { "description": "rule: the key of doc.rules.", "type": "string", "minLength": 1 },
+              "now": {
+                "description": "rule: the key's value when the card was made; null where it had none. deploy: the version that is installed."
+              },
+              "then": {
+                "description": "rule: its value after the change; null where that removes it. deploy: the version to roll."
+              },
+              "repo": {
+                "description": "land: the repository.",
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+              },
+              "pr": { "description": "land: the pull request.", "type": "integer", "minimum": 1 },
+              "head": { "description": "land: its head.", "type": "string", "pattern": "^[0-9a-f]{40}$" },
+              "unit": { "description": "deploy: the unit.", "type": "string", "minLength": 1 },
+              "title": {
+                "description": "task: the issue's title. land, priority: the title of what it names.",
+                "type": "string"
+              },
+              "text": {
+                "description": "task: the issue's text, or the words that are added to it.",
+                "type": "string"
+              }
+            }
+          },
+          "by": {
+            "description": "Once it has ended: what let it through, the owner's tap or the table of powers.",
+            "type": "string",
+            "enum": ["tap", "table"]
+          },
+          "user": { "description": "tap: the signed-in user who tapped.", "type": "string", "minLength": 1 },
+          "ended_at": { "description": "When it ended.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+          "reason": { "description": "refused: why.", "type": "string", "minLength": 1 },
+          "change": {
+            "description": "done: the id of its row in `changes`.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,160}$"
+          },
+          "taken_by": {
+            "description": "pass: the seat whose turn took the question, written as `seat`.",
+            "type": "string",
+            "minLength": 1
+          },
+          "taken_at": {
+            "description": "pass: when that turn took it.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "dropped": {
+            "description": "pass: why its note was given up. Never beside `taken_by`.",
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "oneOf": [
+          {
+            "properties": {
+              "act": { "enum": ["task", "priority"] },
+              "request": { "properties": { "kind": { "const": "req.forge.write" } } },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "message": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "issue": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["request"]
+          },
+          {
+            "properties": {
+              "act": { "enum": ["rule", "way"] },
+              "request": { "properties": { "kind": { "const": "req.rules.set" } } },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "message": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "issue": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["request"]
+          },
+          {
+            "properties": {
+              "act": { "const": "again" },
+              "request": { "properties": { "kind": { "enum": ["req.builder.again", "req.tester.again"] } } },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "message": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "issue": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["request"]
+          },
+          {
+            "properties": {
+              "act": { "const": "end_run" },
+              "request": { "properties": { "kind": { "const": "req.bridge.run" } } },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "message": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "issue": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["request"]
+          },
+          {
+            "properties": {
+              "act": { "const": "land" },
+              "request": {
+                "properties": {
+                  "kind": { "const": "req.lander.land" },
+                  "about": { "required": ["repo", "pr", "head"] }
+                },
+                "required": ["about"]
+              },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "message": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "issue": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["request"]
+          },
+          {
+            "properties": {
+              "act": { "const": "deploy" },
+              "request": { "properties": { "kind": { "const": "req.deploy.roll" } } },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "message": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "issue": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["request"]
+          },
+          {
+            "description": "A question passed on: a note and no request.",
+            "properties": {
+              "act": { "const": "pass" },
+              "request": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "line": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "instead_of": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["to", "message"]
+          },
+          {
+            "description": "A decision of the owner in one line: no request.",
+            "properties": {
+              "act": { "const": "decision" },
+              "request": { "enum": [], "description": "Absent: no value passes an empty enum." },
+              "to": { "enum": [], "description": "Absent: no value passes an empty enum." }
+            },
+            "required": ["line", "message"]
+          }
+        ]
       }
     },
     "seq": { "description": "The stream sequence of the last message folded in.", "type": "integer", "minimum": 0 },

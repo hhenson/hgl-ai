@@ -19,6 +19,7 @@ use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
+pub use restart::Boot;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -162,6 +163,8 @@ pub struct Host {
     pub platform: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub units: Map<String, Record>,
     #[serde(default)]
     pub services: Set<String>,
@@ -176,6 +179,19 @@ pub struct Host {
     /// Of the document that it was read from.
     #[serde(skip)]
     pub revision: u64,
+    /// Units that the agent's settings no longer hold, as the service reads the report.
+    /// Only their journals count: an order's sequence is above each of them.
+    #[serde(skip)]
+    pub left: Map<String, Record>,
+}
+
+impl Host {
+    pub(crate) fn boot(&self) -> restart::Boot {
+        restart::Boot {
+            at: self.boot.clone(),
+            id: self.boot_id.clone(),
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -213,6 +229,16 @@ pub struct Record {
     /// not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub withdrawn: bool,
+}
+impl Record {
+    /// No order of the unit is under way, and nothing of one is still to be sent.
+    fn at_rest(&self) -> bool {
+        self.state == State::Idle && self.pending.is_none()
+    }
+    /// The agent forgot what is installed, as its settings no longer hold the unit.
+    fn left(&self) -> bool {
+        self.at_rest() && self.installed.is_none() && self.build.is_empty()
+    }
 }
 impl std::ops::Deref for Record {
     type Target = DeployRecord;

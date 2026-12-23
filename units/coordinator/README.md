@@ -194,6 +194,15 @@ for a fresh comparison and the consumer continues.
 An edit drops the draft read until the next one. The comparison stands only if
 the edit states that the base did not change (`base_changed` false, #3738).
 Otherwise the review waits for a fresh comparison, which a new Ready brings.
+
+A PR that closed and opens again is reviewed again (#2970). An opening placed
+after the last close starts a new visit, which needs its own comparison, read,
+labels and Ready from after that opening. Nothing from before it, or from
+between the two, brings the candidate back, in whatever order it comes.
+Receipts and signoffs for the same head still count. A merge is final. The
+worker sends the new Ready; an idle one gets a turn by
+`hgl-ai coordinator override step REPO#N assign --reason TEXT`.
+
 The coordinator publishes a wait as `not-acted`. It publishes a candidate as
 `applied` with its `tier`, and again when the tier at the head changes: the
 forge adaptor puts the tier label on the PR by it (#3382). `review_inputs` checks the saved facts against current rules
@@ -708,8 +717,14 @@ that landing had to wait for the forge.
 
 An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.
-Events of the earlier one, and its PRs, then change nothing. Reopening a
-closed PR is not followed: the task needs a new PR.
+Events of the earlier one, and its PRs, then change nothing. An old PR that
+never merged is the task's again once it is opened after the issue was (#2970):
+open the issue first, then the PR. One that was opened before the issue has to
+be closed and opened again: the opening that the forge states for a Ready of an
+open PR is no reopening. To know that, the new row also reads from EVT when the
+old PRs opened and closed since the end. A landing that comes before the PR's
+opening is kept until that is known. The PR then needs the same fresh evidence as any PR
+that opens again. A PR that merged or landed stays with its lifetime.
 
 ## An operator's step
 

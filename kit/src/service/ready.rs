@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use super::alive::Every;
+use crate::clock::Clock;
+use crate::settings;
 use crate::way::{Check, Level};
 
 const SOCKET: &str = "NOTIFY_SOCKET";
@@ -31,6 +33,23 @@ pub(crate) fn take_socket() {
     if socket().is_some() {
         // SAFETY: a program's `main` calls this first, before any other thread starts.
         unsafe { std::env::remove_var(SOCKET) };
+    }
+}
+
+/// For a program that runs without a [`Service`](super::Service), such as an agent: call
+/// this once it does its work. It ends when the notice is sent, and at once where there is
+/// nobody to tell. A notice that cannot be sent is logged and tried again every
+/// `ready_every`, so run it beside the work.
+pub async fn tell_ready(clock: &dyn Clock) {
+    if let Some(socket) = socket() {
+        let file = settings::process_path().ok();
+        until_told(Ready::new(socket, file, clock.now()), clock).await;
+    }
+}
+
+async fn until_told(mut ready: Ready, clock: &dyn Clock) {
+    while !ready.tell(&[], clock.now()) {
+        clock.until(ready.again).await;
     }
 }
 
@@ -133,5 +152,25 @@ mod tests {
         let mut buf = [0; 64];
         let n = manager.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"READY=1");
+    }
+
+    #[tokio::test]
+    async fn a_program_without_a_service_tells_once_the_socket_is_there() {
+        let dir = crate::testing::hub_process::OwnedDir::new("kit-ready").unwrap();
+        let open = std::fs::File::open(dir.path()).unwrap();
+        let name = format!("/proc/self/fd/{}/notify", open.as_raw_fd());
+        let clock = crate::clock::ScriptedClock::new(chrono::DateTime::UNIX_EPOCH);
+        let ready = Ready::new(name.clone().into(), None, clock.now());
+        let mut telling = std::pin::pin!(until_told(ready, &clock));
+        assert!(futures::poll!(telling.as_mut()).is_pending());
+        let manager = UnixDatagram::bind(&name).unwrap();
+        manager.set_nonblocking(true).unwrap();
+        assert!(futures::poll!(telling.as_mut()).is_pending());
+        clock.advance(chrono::Duration::seconds(DEFAULT as i64));
+        telling.await;
+        let mut buf = [0; 64];
+        let n = manager.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+        assert!(manager.recv(&mut buf).is_err(), "told once");
     }
 }
