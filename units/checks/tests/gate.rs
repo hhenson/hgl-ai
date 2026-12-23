@@ -296,6 +296,18 @@ fn a_tightened_contract_is_rejected_by_its_rule() {
 }
 
 #[test]
+fn a_new_value_in_a_closed_list_is_rejected_by_its_rule() {
+    let gate = Gate::new();
+    let wider = PROPS.replace("\"minimum\":0", "\"enum\":[0,1]");
+    let schema = |props: &str| schema(props, "\"id\",\"n\"");
+    gate.change(&[(SCHEMA, &schema(&wider))]);
+    gate.repo
+        .git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    gate.change(&[(SCHEMA, &schema(&wider.replace("[0,1]", "[0,1,2]")))]);
+    gate.rejects("closed-list", SCHEMA);
+}
+
+#[test]
 fn a_new_required_field_is_rejected_by_its_rule() {
     let gate = Gate::new();
     let props = format!("{PROPS},\"note\":{{\"type\":\"string\"}}");
