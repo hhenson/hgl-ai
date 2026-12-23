@@ -31,8 +31,14 @@ fn reviewed() -> Fixture {
 }
 
 impl Fixture {
-    /// A control seat has the one place of the account.
+    /// Another task's worker has the one place of the account.
     fn full(&mut self, login: &str) {
+        let issue = 90 + u64::from(login.as_bytes()[0]);
+        self.bound(issue, "review", login, "balanced");
+        self.limit(login, 1);
+    }
+    /// A control seat has it, which no end of a task frees.
+    fn seated(&mut self, login: &str) {
         self.rules.seat.push(Control {
             name: format!("ctl-{login}"),
             account: Some(login.into()),
@@ -265,6 +271,52 @@ fn a_family_is_the_cause_only_where_no_other_one_has_an_account() {
         .push(serde_json::from_value(offer("final", &["c"])).unwrap());
     f.full("c");
     assert_eq!(review(&f).word(), Some(For::Room));
+    // It is there, so `b` of the writer's family is no cause beside it.
+    f.limit("c", 0);
+    assert_eq!(review(&f).word(), Some(For::Owner));
+    f.rules.accounts.remove("c");
+    assert_eq!(review(&f).word(), Some(For::Family));
+}
+
+#[test]
+fn a_barred_account_does_not_hide_the_limit_of_an_independent_one() {
+    let mut f = reviewed();
+    f.rules.mix[1]
+        .models
+        .push(serde_json::from_value(offer("balanced", &["a"])).unwrap());
+    assert!(f.select(1, "impl").is_ok());
+    f.limit("b", 0);
+    f.limit("c", 0);
+    f.rules.mix[2].models[0].accounts = vec!["d".into()];
+    f.rules.accounts.insert(
+        "d".into(),
+        serde_json::from_value(json!({"host":"d","user":"user","runtime":"codex"})).unwrap(),
+    );
+    f.usage.push(record("d", "d", 50., NOW, NOW));
+    says(&f, For::Owner);
+    f.limit("c", 2);
+    assert!(f.select(1, "impl").is_ok());
+}
+
+#[test]
+fn a_limit_that_no_end_of_a_task_can_free_is_the_owners() {
+    let mut f = alone(&["a"]);
+    f.seated("a");
+    says(&f, For::Owner);
+    f.limit("a", 2);
+    f.model_limit("a", 1);
+    says(&f, For::Owner);
+
+    // Both reviews have only `b`, which has one place.
+    let mut f = reviewed();
+    f.rules.mix[1].models[0].accounts = vec!["b".into()];
+    f.limit("b", 1);
+    says(&f, For::Owner);
+    // With two it is enough, and another task's worker there is a wait.
+    f.limit("b", 2);
+    assert!(f.select(1, "impl").is_ok());
+    f.bound(9, "review", "b", "frontier");
+    says(&f, For::Room);
 }
 
 #[test]

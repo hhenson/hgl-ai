@@ -301,7 +301,7 @@ impl Dispatch {
             },
             None => again::set(&STEP, hub, task, trigger, None).await?,
         }
-        Box::pin(self.fill_room(hub, trigger)).await
+        Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
     /// Finish an open repeat of a review request before the task is routed on.

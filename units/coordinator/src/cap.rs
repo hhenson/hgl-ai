@@ -283,13 +283,19 @@ impl Counts {
 }
 
 impl Pool<'_> {
-    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+    /// The places that control seats hold. No end of a task frees them.
+    pub(crate) fn seats(&self) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
             if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
                 counts.add(account, model);
             }
         }
+        counts
+    }
+
+    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+        let mut counts = self.seats();
         let s = self.snapshot;
         for (w, h) in &s.workers {
             if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {

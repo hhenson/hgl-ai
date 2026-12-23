@@ -49,9 +49,10 @@ A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of
 the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
-until N is full (#3407). Only one that gets a worker, that the bridge
-refuses, or that waits for something else than its last `park` says while N has
-room, has a new decision. State slots and open pull requests count toward the repository
+until N is full (#3407). Other rules and an allowance that is back can change
+what a task waits for, so then each is tried, also with a full N. Only one that
+gets a worker, that the bridge refuses, or that waits for something else than
+its last `park` says, has a new decision. State slots and open pull requests count toward the repository
 cap. A pull request that an end is known to have closed does not, even while
 state still shows it open: nothing offers the room again once state catches up.
 A bind that such an offer began holds its place, so a redelivery finishes it
@@ -66,8 +67,8 @@ The `park` of a refusal states what the task waits for in `for` (#3886):
 | `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
 | `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
 | `hold` | a dispatch hold |
-| `family` | no account of a family that may review |
-| `owner` | something is wrong or missing, or a limit is 0, where no place ever comes free |
+| `family` | no account of a family that may review, whatever stands against one |
+| `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
 
 One of several accounts is enough, so the first in this order counts. All that
 stands against one account must end, and the author and each review need a

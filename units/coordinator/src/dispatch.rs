@@ -1036,7 +1036,10 @@ impl Dispatch {
     /// want of it, in owner priority, then label order. None of them has an
     /// event of its own to try it again (#3407). One that `start_labels` holds
     /// waits with them until other rules list its labels (#3612).
-    async fn fill_room(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
+    ///
+    /// `causes`: the event can have changed what the tasks wait for, so each is
+    /// tried, also while N is full.
+    async fn fill_room(&self, hub: &dyn Hub, trigger: u64, causes: bool) -> Result<()> {
         let Some((mut all, mut revision)) = rows(hub).await? else {
             return Ok(());
         };
@@ -1104,17 +1107,18 @@ impl Dispatch {
             let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
+            let mut at_limit = false;
             if !retry {
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
                 let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
-                let at_limit = rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit);
+                at_limit =
+                    refused.is_some() && rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit);
                 // One that waits for something else now says so, or the owner
-                // would not see that it needs them. While N is full it waits
-                // for a place in any case.
+                // would not see that it needs them.
                 let word = refused.and_then(|s| s.choice.as_ref().err()?.word());
-                let told = at_limit || word == j.row.parked;
+                let told = word == j.row.parked;
                 if let Some(step) = refused
                     && ((j.row.closing.replayed != trigger && told)
                         || hub.fetch(&step.id()).await?.is_some())
@@ -1126,8 +1130,8 @@ impl Dispatch {
                         j.save(hub, Some(rev)).await?;
                     }
                     tried(&j.row);
-                    if at_limit {
-                        full = true;
+                    full |= at_limit;
+                    if at_limit && !causes {
                         break;
                     }
                     continue;
@@ -1143,6 +1147,10 @@ impl Dispatch {
             self.park(hub, &mut j, done.1).await?;
             tried(&j.row);
             crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
+            full |= at_limit;
+            if at_limit && !causes {
+                break;
+            }
         }
         // Without a place no allowance helps. The end that makes one offers it
         // to them all, so none of them waits for an account until then.
@@ -1367,7 +1375,7 @@ impl Dispatch {
             for input in self.review_inputs(hub).await? {
                 Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
             }
-            Box::pin(self.fill_room(hub, m.place.seq)).await?;
+            Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
@@ -1413,7 +1421,7 @@ impl Dispatch {
             }
             // An end makes room, and so can other rules.
             if rules || landed || began {
-                Box::pin(self.fill_room(hub, m.place.seq)).await?;
+                Box::pin(self.fill_room(hub, m.place.seq, rules)).await?;
             }
             return Ok(result);
         }
@@ -1446,7 +1454,7 @@ impl Dispatch {
         }
         // A label of the new lifetime can have come before it began.
         if ended || opened || began || answered {
-            Box::pin(self.fill_room(hub, m.place.seq)).await?;
+            Box::pin(self.fill_room(hub, m.place.seq, false)).await?;
         }
         Ok(result)
     }

@@ -113,9 +113,10 @@ impl Refusal {
         Self::new(Cause::Wrong, why)
     }
 
-    /// A limit that is reached. One of 0 never has a place.
-    pub(crate) fn limit(limit: usize, why: impl Into<String>) -> Self {
-        let cause = if limit == 0 { Cause::Off } else { Cause::Full };
+    /// A limit that is reached. `places` are those that tasks can have of it:
+    /// where there are none, none ever comes free.
+    pub(crate) fn limit(places: usize, why: impl Into<String>) -> Self {
+        let cause = if places == 0 { Cause::Off } else { Cause::Full };
         Self::new(cause, why)
     }
 

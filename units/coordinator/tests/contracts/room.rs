@@ -159,6 +159,34 @@ async fn a_waiting_task_says_once_that_it_needs_the_owner_now() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// Other rules can change what a task waits for while N stays full.
+#[tokio::test]
+async fn a_full_n_does_not_keep_an_old_word() {
+    let (mut p, unit, ctx, _) = full().await;
+    let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    let e = serde_json::to_vec(&e).unwrap();
+    let mut want = vec!["room", "room"];
+    for (seq, workers, word) in [(10, 0, "owner"), (11, 9, "room"), (12, 9, "")] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+                a["workers"] = json!(workers);
+            }
+        })
+        .await;
+        if !word.is_empty() {
+            want.extend([word, word]);
+        }
+        let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+        changed.env.id = format!("rules-{seq}");
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+            assert_eq!(waits_for(&p), want, "{seq}");
+        }
+    }
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn one_end_can_admit_several_in_label_order() {
     let (p, unit, ctx, m) = full().await;
