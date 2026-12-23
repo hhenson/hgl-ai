@@ -449,8 +449,8 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
 
 | Runtime | Turn | Resume | Model and effort |
 | --- | --- | --- | --- |
-| `claude` | `claude -p --output-format stream-json --verbose` | `--resume ID` from the last turn's `session_id` | `--model`, `--effort` |
-| `codex` | `codex exec --json --strict-config -` | `codex exec resume --json --strict-config ID -` | `-m`, `-c model_reasoning_effort=E`, `-c model_reasoning_summary=concise` |
+| `claude` | `claude -p --output-format stream-json --verbose --strict-mcp-config` | `--resume ID` from the last turn's `session_id` | `--model`, `--effort` |
+| `codex` | `codex exec --json --strict-config --disable apps -` | `codex exec resume --json --strict-config --disable apps ID -` | `-m`, `-c model_reasoning_effort=E`, `-c model_reasoning_summary=concise` |
 | `agy` | `agy --input-format stream-json --output-format stream-json` | `--conversation ID` | `--model SLUG-EFFORT`, `--effort` |
 | `kimi` | `kimi --output-format stream-json --prompt=PROMPT` | `--session=ID` from `session.resume_hint` | `-m`, `KIMI_MODEL_THINKING_EFFORT` |
 
@@ -459,6 +459,10 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
   in stream mode. Kimi print mode requires a command-line argument. The launcher
   passes it at exec and rejects prompts over 100 KiB or containing NUL. Each turn's
   prompt is kept in the task directory's `prompts/`.
+- A turn gets none of its account's apps or connectors, mail among them (hgl-ai#3661).
+  `claude` has `ENABLE_CLAUDEAI_MCP_SERVERS=false` and `--strict-mcp-config`, which
+  also keeps out the MCP servers of the user, the project and plugins. `codex` has
+  `--disable apps`; the servers of its `config.toml` stay.
 - A seat keeps one session per task, so context carries across that task's
   turns and is dropped when the task ends. Reviewers always start fresh.
 - The bridge runs each turn under `cap` with the seat's limit, in its own slice,

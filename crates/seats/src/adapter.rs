@@ -71,6 +71,8 @@ fn command_with_env(
                 s(&mut a, &["--resume", id]);
             }
             s(&mut a, &["--permission-mode", "bypassPermissions"]);
+            // No MCP server of the user, the project or a plugin (hgl-ai#3661).
+            s(&mut a, &["--strict-mcp-config"]);
             if seatbelt {
                 s(&mut a, &["--settings", r#"{"sandbox":{"enabled":false}}"#]);
             }
@@ -85,6 +87,8 @@ fn command_with_env(
             // `permissions` (no profiles) fails the turn instead of ignoring them and
             // running read-only, without network (hgl-ai#59). `doctor` probes both.
             s(&mut a, &["--json", "--strict-config"]);
+            // Not the account's apps, mail among them (hgl-ai#3661).
+            s(&mut a, &["--disable", "apps"]);
             s(&mut a, &models);
             if t.capture {
                 // Ask for the reasoning summary the turn record keeps (hgl-ai#728);
@@ -156,6 +160,8 @@ fn command_with_env(
         // Print mode stops background tasks still running 10 minutes after its last
         // message (hgl-ai#1864). Wait for them; the turn's time limit bounds the wait.
         env.push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()));
+        // Nor the account's connectors, mail among them (hgl-ai#3661).
+        env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
     }
     if t.resolved.runtime == Runtime::Kimi {
         env.push(("NO_COLOR".into(), "1".into()));
@@ -792,6 +798,7 @@ mod tests {
                 "S1",
                 "--permission-mode",
                 "bypassPermissions",
+                "--strict-mcp-config",
                 "--add-dir",
                 "/w/w1/r-1",
                 "--add-dir",
@@ -810,7 +817,14 @@ mod tests {
             resolved: &plain,
             ..t
         };
-        assert!(!strs(&command(Path::new("claude"), &fresh)).contains(&"--resume".to_string()));
+        let c = command(Path::new("claude"), &fresh);
+        assert!(!strs(&c).contains(&"--resume".to_string()));
+        // hgl-ai#3661: a fresh turn too gets no connector and no other MCP server.
+        assert!(strs(&c).contains(&"--strict-mcp-config".to_string()));
+        assert!(
+            c.env
+                .contains(&("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()))
+        );
     }
 
     #[test]
@@ -848,6 +862,8 @@ mod tests {
             "exec",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
             "-m",
             "gpt-6.1-sol",
             "-c",
@@ -878,6 +894,8 @@ mod tests {
             "resume",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
             "-m",
             "gpt-6.1-sol",
             "-c",

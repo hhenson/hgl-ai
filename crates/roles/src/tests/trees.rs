@@ -477,11 +477,13 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
         assert_eq!(c.env.get(k), Some(&v), "{k}");
     }
     assert_eq!(
-        &c.args[..5],
+        &c.args[..7],
         [
             "exec",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
             "-m",
             "gpt-test-frontier"
         ]
