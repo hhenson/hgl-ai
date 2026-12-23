@@ -424,6 +424,7 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
         reload_seconds: crate::reload_seconds(),
+        reply_age_seconds: crate::reply_age_seconds(),
         other_hosts: text
             .lines()
             .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
@@ -925,7 +926,15 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
         if !plan.initializing {
-            hub::provision(&js, &layout, Missing::Allow(&plan.adding)).await?;
+            let keep = hub::ReplyAge::Keep;
+            let now = hub::provision(&js, &layout, Missing::Allow(&plan.adding), keep).await?;
+            if now != p.reply_age() {
+                report!(
+                    "the hub keeps a reply {} s now, apply sets {} s without a restart (reply_age_seconds)",
+                    now.as_secs(),
+                    p.reply_age_seconds
+                );
+            }
         }
         if running != name {
             check_removals(&plan, &js).await?;
@@ -1077,7 +1086,16 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         Mode::Apply => Missing::Add(&plan.adding),
         _ => Missing::Refuse,
     };
-    hub::provision(&js, &layout, missing).await?;
+    let age = match mode {
+        Mode::Apply => hub::ReplyAge::Set(p.reply_age()),
+        Mode::Verify => hub::ReplyAge::Is(p.reply_age()),
+        _ => hub::ReplyAge::Keep,
+    };
+    let age = hub::provision(&js, &layout, missing, age).await?;
+    report!(
+        "the hub keeps a reply {} s (reply_age_seconds)",
+        age.as_secs()
+    );
     if mode == Mode::Apply {
         crate::forge::check_established(&paths.root.join("store"), &layout, &Default::default())?;
         let mut names = plan.given.clone();
