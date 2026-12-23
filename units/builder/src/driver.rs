@@ -915,7 +915,11 @@ fn drive_at_width<const WIDTH: usize>(
     if let Some(unit) = recipe.unit.as_deref()
         && unit != crate::unit::REPOSITORY
     {
-        workspace.src = format!("{}/{}", ws.src, crate::unit::dir(unit));
+        workspace.src = format!(
+            "{}/{}",
+            ws.src,
+            crate::unit::dir(crate::unit::package(unit))
+        );
     }
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(&workspace, opts.cargo.as_ref(), &sources, log_dir, cancel) {

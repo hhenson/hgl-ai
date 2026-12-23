@@ -274,6 +274,65 @@ before removing its own task place. Completion wakes pending cleanups. A
 pending join also retries after 30 seconds if a wake fails or tree
 removal is busy.
 
+## The target of a change
+
+A gate or Ready build of `hgl-ai` is of the unit that the change is one of
+(#2688). The builder asks the installed `checks change` for the areas before it
+reads a recipe or reuses work of the tree. It sends the changed paths itself,
+from immutable Git objects: a gate's merged tree against its base, Ready's tree
+against the merge base of its head and the fetched main.
+
+| Areas | Ready | Gate |
+| --- | --- | --- |
+| one `units/<unit>` | that unit | that unit |
+| `kit`, also with locks of units | `kit` | `kit`, or any unit on main |
+| `contracts` | `contracts` | `contracts` |
+| `other`, also with `contracts` | `repository` | `repository` |
+
+Everything else ends as not run with the cause `invalid-request`: another
+unit, a change that `checks change` refuses, one without a file, and an answer
+that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
+other repositories have no such rule. Ready keys from before it (`ready.v2`)
+answer no gate.
+
+## Reviewed plans
+
+A target without a recipe of its own on main is built by a plan that landed
+before the change: `plans/<repo>/<target>/` of this unit, with `recipe.toml` and
+`tests.toml` as a unit has them. The builder reads it by Git object at the pinned
+main, a gate's base. The candidate's own copy counts for nothing. A change of a
+plan is a change of this unit, and is in force once it has landed.
+
+- `kit` and `contracts` always have one, and both run in `kit/`: the whole suite
+  of the kit, and its test program `contracts`. A `recipe.toml` in either
+  directory counts for nothing.
+- A first unit, one that main does not have, needs a plan of its name. It also
+  holds `unit.toml`, and the unit's `scripts/`, `rehearsal/` and `rehearsal.toml`
+  if there are any. The candidate must have each of these files with the same
+  mode and content, and no other of the packed ones. This platform must be in its
+  `platforms`. Once the unit is on main its own recipe applies, and the plan can
+  go. A unit on main whose recipe is missing or broken is no first unit.
+
+A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
+as are links, a file without a step for this platform, and a name of another unit
+or repository. A step may not name a tracked file of the candidate that is not in
+the plan. A gate or Ready build by a plan takes no `steps`, and there is no
+artifact by one.
+
+The work key has the recipe, as ever, and the tree id of the plan's directory: a
+change to `tests.toml` or a script alone is other work. The key of a Ready pass
+has the main that it was built against.
+
+`kit` and `contracts` are off: a build of either ends as not run after its plan is
+resolved, until the builder can pack them (#2689). No plan for a first unit is
+registered.
+
+The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
+prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
+and never from the candidate. Their tests run here as the recipe, driver and
+`stamp` cases. Left out: recipe revisions in the service's store, since a plan is a
+file of main.
+
 ## Comparison base
 
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
@@ -388,6 +447,9 @@ The integration test compiles a Cargo binary and a failing test program.
 It checks the packed executables, progress, one result, fetching a
 program, reuse, replacement and asking again. The test program and the
 release test recipe are packed without running either.
+The tests of the target play `checks change`. `real_checks_` asks the program of
+`units/checks` of this tree about the same changes, from a checkout, so
+`tests.toml` leaves it out as it does `real_cap_`.
 Another builds and packs the `usage` service of this tree for two
 landings whose version is not the head, with a gate and a repeated
 request for each. It starts the packed programs on a live hub, puts the

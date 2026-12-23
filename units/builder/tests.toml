@@ -1,11 +1,12 @@
 repo = "hgl-ai"
 unit = "builder"
 
-# The tests of the real cap build `units/cap`, which a pack does not hold: the integration
-# tier runs them from a checkout, as it does the tester's (hgl-ai#3712).
+# The tests of the real cap and the real checks build `units/cap` and `units/checks`, which
+# a pack does not hold: the integration tier runs them from a checkout, as it does the
+# tester's (hgl-ai#3712).
 [[step]]
 name = "engine"
-run = "tests/hgl_ai_builder --skip real_cap_"
+run = "tests/hgl_ai_builder --skip real_cap_ --skip real_checks_"
 time = "20m"
 
 [[step]]

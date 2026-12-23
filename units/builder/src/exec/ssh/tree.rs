@@ -113,8 +113,10 @@ impl ShellExecutor {
         format!("{command} \"$@\" -- /bin/sh -c {}", q(&child))
     }
 
-    pub(crate) fn tree_command(
+    /// A command of the installed program of `unit`, at `path`. Only one of tree writes.
+    pub(crate) fn unit_command(
         &self,
+        unit: &str,
         path: &str,
         cmd: &str,
         args: &[&str],
@@ -145,12 +147,11 @@ impl ShellExecutor {
         if ps {
             call.push_str("\nexit $LASTEXITCODE");
         }
-        self.exec_recorded(
-            "tree",
-            std::slice::from_ref(&self.work_dir),
-            &call,
-            GIT_TIMEOUT,
-        )
+        let writes = match unit {
+            "tree" => std::slice::from_ref(&self.work_dir),
+            _ => &[],
+        };
+        self.exec_recorded(unit, writes, &call, GIT_TIMEOUT)
     }
     pub(crate) fn prepare_tree(&self, build: &str, tmp: &str) -> Result<(), HostError> {
         supported(self.platform).map_err(|e| HostError::Failed(e.to_string()))?;
@@ -252,7 +253,7 @@ fn remote_requires_healthy_commands_and_runs_checks_through_cap_in_the_given_tre
     )
     .unwrap();
     let result = ssh
-        .tree_command(&tree, "copy", &[], Some(&request))
+        .unit_command("tree", &tree, "copy", &[], Some(&request))
         .unwrap();
     assert!(result.ok, "{}", result.stderr);
     let result: Value = serde_json::from_str(&result.stdout).unwrap();
