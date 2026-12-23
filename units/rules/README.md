@@ -17,6 +17,13 @@ hgl-ai hold list
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3.
 
+An edit or revert whose result equals the current document returns
+`unchanged` at the current revision, with no event or history entry. A revert
+compares after its holds are renumbered, and the order of holds is no change.
+A changed account, or one that a set names, needs a live login for its whole
+group (host, user, runtime). A revert that leaves an account group as it is
+does not check its logins.
+
 The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.
@@ -40,12 +47,6 @@ change by compare-and-set. On restart or retry the writer finishes the
 pending document, immutable archive, event and request receipt before
 taking another edit. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
-
-An edit or revert whose result equals the current document returns
-`unchanged` at the current revision, with no event or history entry. A revert
-compares after its holds are renumbered. A changed account, or one that a set
-names, needs a live login for its whole group (host, user, runtime). A revert
-that leaves an account group as it is does not check its logins.
 
 ## Urgent events
 

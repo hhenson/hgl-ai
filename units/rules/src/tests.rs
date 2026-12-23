@@ -999,6 +999,79 @@ async fn an_effective_no_op_revert_leaves_history_and_events_unchanged() {
     assert_eq!(current(&ctx).await, before.value);
 }
 
+fn hold_ids(doc: &Value) -> Vec<u64> {
+    let holds = doc["dispatch_hold"]["holds"].as_array().unwrap();
+    holds.iter().map(|h| h["id"].as_u64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_revert_to_renumbered_holds_in_force_is_unchanged() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let mut both = Value::Null;
+    for id in [1, 2] {
+        let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+        row["id"] = json!(id);
+        both = ok(
+            &ctx,
+            &set(&format!("add{id}"), &format!("dispatch_hold.{id}"), row),
+        )
+        .await;
+    }
+    ok(&ctx, &set("clear", "dispatch_hold.1", Value::Null)).await;
+    let back = ok(&ctx, &revert("back", &both["revision"])).await;
+    assert_eq!(back["state"], "changed");
+    let before = h.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(hold_ids(&before.value), [2, 3]);
+    let log = store::log(h).await.unwrap();
+    assert_eq!(log.last().unwrap()["renumbered"], json!([{"was":1,"id":3}]));
+    let events = bus.stored().len();
+    let mut stale = revert("stale", &back["revision"]);
+    stale.body["if_revision"] = both["revision"].clone();
+    for m in [&revert("now", &back["revision"]), &stale] {
+        assert_eq!(
+            ok(&ctx, m).await,
+            json!({"state":"unchanged","revision":before.revision})
+        );
+    }
+    assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+    assert_eq!(store::log(h).await.unwrap(), log);
+    assert_eq!(bus.stored().len(), events);
+}
+
+/// Earlier versions stored a renumbered hold before those with lower ids.
+#[tokio::test]
+async fn holds_stored_out_of_order_are_no_change_in_a_revert() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let rows: Vec<_> = [3, 2]
+        .into_iter()
+        .map(|id| {
+            let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+            row["id"] = json!(id);
+            row
+        })
+        .collect();
+    let stored = json!({"tasks_in_hand":1,"dispatch_hold":{"next":4,"holds":rows}});
+    let n = h.doc_create(RULES, stored.clone()).await.unwrap();
+    let before = h.doc_get(RULES).await.unwrap().unwrap();
+    let mut stale = revert("stale", &json!(n));
+    stale.body["if_revision"] = json!(0);
+    for m in [&revert("now", &json!(n)), &stale] {
+        assert_eq!(ok(&ctx, m).await, json!({"state":"unchanged","revision":n}));
+    }
+    assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+    assert!(store::log(h).await.unwrap().is_empty());
+    assert!(bus.stored().is_empty());
+    // An effective revert names only what changed.
+    ok(&ctx, &set("cap", "tasks_in_hand", json!(2))).await;
+    let undo = ok(&ctx, &revert("undo", &json!(n))).await;
+    assert_eq!(undo["state"], "changed");
+    assert_eq!(current(&ctx).await, stored);
+    let log = store::log(h).await.unwrap();
+    assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
+}
+
 async fn with_model() -> Ctx {
     let (_, ctx) = fixture();
     let m = login("a", 1, true);
