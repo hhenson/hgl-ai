@@ -77,7 +77,8 @@ after the turn's end: the bridge holds the login back by the same rule. The list
 keeps the time by login (`ran_out`). The request then goes out again, once:
 
 - a review that stands and has no receipt is planned anew. The next account that
-  the mix offers and the review rule allows gets it under a new binding;
+  the mix offers and the review rule allows gets it under a new binding. The
+  answer to a dispute waits for its own account;
 - an implementor with no Ready in hand gets the coordinator's last note to it
   again, with the rule `allowance-spent`. If its own account has room by a later
   reading, it keeps its binding and so its session. Else another account is
@@ -151,7 +152,7 @@ failures (hgl-ai#3833).
 | `review_reason_bytes` | 256 | 16 to 16384 | One reason in the judge's text, such as a refused proof or a path's miss |
 | `policy_id_bytes` | 80 | 16 to 16384 | An id quoted from review rows that are refused |
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
-| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
+| `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note, and the author's text in a review's |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
 | `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
@@ -417,9 +418,9 @@ again under the same rules. An author that cannot be named goes to the controlle
 A send-back is made once for each visit. It stays as decided once its note,
 decision or bind is out, and until then it is decided again from what is
 known. While it stands, no review goes out for that head. Each Ready that
-arrives there after the note records one wait. A new head, or a push that
-returns to this one, starts a new visit and its review carries the earlier
-findings. An order belongs to the visit in which its Ready stands, by EVT
+arrives there after the note records one wait, except one that opens a dispute
+(below). A new head, or a push that returns to this one, starts a new visit and
+its review carries the earlier findings. An order belongs to the visit in which its Ready stands, by EVT
 place, so an earlier event that comes late sends nothing again. A note that is out gets its
 decision even if the head has moved. A bind that has not won is made void.
 
@@ -431,6 +432,40 @@ and `class` are left out, since no event here names them.
 For a merge conflict the note's `conflict.base` is the `main` of the newest such
 refusal, which the role merges (#3086). Any other send-back has no `conflict`.
 If the next head conflicts with a newer `main`, its own send-back names that one.
+
+### A dispute of the findings
+
+The first Ready at a head that was sent back for findings there disputes them
+(#3107; the owner's ruling is in #3082). The send-back gives way to one
+`note.review` at that head, to the reviewer that found them, in the binding that
+gave them. Its stamp has that head as `earlier` and that reviewer's findings. The
+`review` decision for the head says what is disputed.
+
+| The Ready or the answer | Next |
+| --- | --- |
+| a clean answer | what the policy asks next: a review, or the landing |
+| findings again | one more send-back, which says that only a new head enters review again |
+| a Ready while the reviewer has the dispute | nothing |
+| a Ready after findings that followed a dispute | one wait |
+| a Ready while a failed gate or a conflict of this head stands | one wait |
+
+No other binding is asked: none has read the change. While that one cannot be
+used, one `escalate` says so, and each later event that routes the task tries
+again. If its allowance is spent, the task is listed for the `allowance-reset`
+of that account, also where the dispute's own turn ran out.
+
+Each head and stage has one dispute, also if a push returns to the head. It is
+saved in the task's row before the request, so a restart asks once. A final
+reviewer answers for its own findings. With `after_findings` on an earlier
+stage, as in the policy of 2026-12-19, a clean answer of the final reviewer
+still leaves that earlier review due again, and then the final one: the lander
+counts no receipt from before a finding. A signer's findings are not covered.
+
+The request for each round after a reviewer's first, at a new head too, ends
+with the author's text of the Ready that it is for, read from EVT at its place,
+masked, quoted and cut at `sendback_evidence_bytes`. If EVT no longer has it,
+the note says so. The text does not make a request new: a second Ready at a head
+under review asks for no second review.
 
 ### A Ready that the forge refused
 
