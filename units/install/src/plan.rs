@@ -330,6 +330,8 @@ struct Plan {
     files: Vec<(PathBuf, String)>,
     dirs: Vec<PathBuf>,
     config_changed: bool,
+    /// The change only adds keys, which the running hub takes by a reload.
+    joins: bool,
     old: Option<String>,
     journal: Option<String>,
 }
@@ -421,6 +423,7 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         monitor: monitor.port(),
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
+        reload_seconds: crate::reload_seconds(),
         other_hosts: text
             .lines()
             .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
@@ -672,6 +675,12 @@ impl Plan {
         }
         let keys = Keys { admin, users };
         let conf = keys.render(layout, p, root)?;
+        let joined = match &old {
+            Some(old) => hub::joined(old, &conf)?,
+            None => None,
+        };
+        let joins = joined.is_some();
+        let conf = joined.unwrap_or(conf);
         let config_changed = old.as_deref() != Some(&conf);
         let base = root.parent().unwrap();
         let mut dirs = Vec::new();
@@ -760,9 +769,34 @@ impl Plan {
             files,
             dirs,
             config_changed,
+            joins,
             old,
             journal,
         })
+    }
+
+    /// Whether the server that runs as `running` still has to read its
+    /// configuration again. A server of this name was started with the file, or
+    /// with one that had fewer keys. The journal then names it twice, until it
+    /// has shown that it knows them all.
+    fn reloads(&self, running: Option<&str>, name: &str) -> bool {
+        let unread = || {
+            let names = self.journal.as_deref().unwrap_or_default();
+            names.lines().eq([name, name])
+        };
+        running == Some(name) && ((self.joins && self.config_changed) || unread())
+    }
+
+    /// Whether all it writes, beside the configuration, are keys and the
+    /// definitions of services.
+    fn only_joins(&self, paths: &Paths) -> bool {
+        let creds = paths.root.join("credentials");
+        self.dirs.is_empty()
+            && self.adding.is_empty()
+            && self.retiring.is_empty()
+            && self.files.iter().all(|(path, _)| {
+                path.parent() == Some(&creds) || services().any(|role| *path == paths.unit(role))
+            })
     }
 
     fn accepts(&self, running: &str) -> Result<()> {
@@ -905,7 +939,8 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         );
         (None, 0, 0)
     };
-    let current = before.as_ref() == Some(&name);
+    let reload = plan.reloads(before.as_deref(), &name);
+    let current = before.as_ref() == Some(&name) && !reload;
     if matches!(mode, Mode::Prepare | Mode::Apply) {
         host.capacity(&paths, memory, storage)?;
     }
@@ -932,16 +967,23 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             "stop and disable these v3 services first: {}",
             busy.join(", ")
         );
+        let unchanged = plan.files.is_empty()
+            && plan.dirs.is_empty()
+            && !plan.config_changed
+            && current
+            && plan.adding.is_empty();
         ensure!(
-            plan.files.is_empty()
-                && plan.dirs.is_empty()
-                && !plan.config_changed
-                && current
-                && plan.adding.is_empty(),
+            unchanged || (reload && mode != Mode::Verify && plan.only_joins(&paths)),
             "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first",
             busy.join(", ")
         );
         report!("applications left as they are: {}", busy.join(", "));
+    }
+    if reload {
+        report!(
+            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds)",
+            p.reload_seconds
+        );
     }
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
@@ -972,7 +1014,12 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     host.inspect(&paths, true)? == pid,
                     "service changed before activation"
                 );
-                host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
+                if reload {
+                    host.control(&["kill", "--signal=HUP", SERVICE])?;
+                    plan.keys.known(&host.url(), p.reload_seconds).await?;
+                } else {
+                    host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
+                }
             }
         }
         // Recovery can only finish cleanup on a matching running

@@ -1,4 +1,5 @@
 use super::*;
+use futures::StreamExt as _;
 use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
 use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
 use std::collections::BTreeSet;
@@ -45,6 +46,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         monitor: 0,
         memory_mib: 128,
         file_mib: 256,
+        reload_seconds: 30,
         other_hosts: vec![],
         remove_hosts: vec![],
     };
@@ -297,6 +299,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
             "deploy",
             "forge",
             "lander",
+            "notifier",
             "operator",
             "receiver",
             "rules",
@@ -398,6 +401,7 @@ struct FixtureManager {
     profile: Profile,
     hub: std::cell::RefCell<Option<hgl_ai_kit::testing::hub_process::TestHub>>,
     starts: std::cell::Cell<usize>,
+    reloads: std::cell::Cell<usize>,
     interrupt: std::cell::Cell<bool>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
@@ -412,6 +416,7 @@ impl FixtureManager {
             profile: p.clone(),
             hub: Default::default(),
             starts: Default::default(),
+            reloads: Default::default(),
             interrupt: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
@@ -428,6 +433,25 @@ impl FixtureManager {
             .start();
         self.hub.replace(Some(hub));
         self.starts.set(self.starts.get() + 1);
+    }
+
+    /// The running server reads `conf`, with what `launch` changed in its file.
+    fn reload(&self, conf: &str) -> Result<()> {
+        let hub = self.hub.borrow();
+        let hub = hub.as_ref().context("no hub")?;
+        let old = fs::read_to_string(hub.conf_path())?;
+        let ports = old.lines().find(|l| l.starts_with("ports_file_dir"));
+        let conf = conf
+            .replace("127.0.0.1:0", "127.0.0.1:-1")
+            .replace("\nport: 0\n", "\nport: -1\n");
+        fs::write(
+            hub.conf_path(),
+            format!("{conf}\n{}\n", ports.context("ports file")?),
+        )?;
+        self.reloads.set(self.reloads.get() + 1);
+        // SAFETY: the hub is a child of this process and not reaped yet.
+        ensure!(unsafe { libc::kill(hub.pid() as libc::pid_t, libc::SIGHUP) } == 0);
+        Ok(())
     }
 }
 
@@ -472,6 +496,10 @@ impl Manager for FixtureManager {
             ["start" | "restart", SERVICE] => {
                 let paths = Paths::open(&self.profile)?;
                 self.launch(&fs::read_to_string(paths.root.join("nats.conf"))?);
+            }
+            ["kill", "--signal=HUP", SERVICE] => {
+                let paths = Paths::open(&self.profile)?;
+                self.reload(&fs::read_to_string(paths.root.join("nats.conf"))?)?;
             }
             _ => anyhow::bail!("unexpected control call"),
         }
@@ -1111,5 +1139,123 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
     }
     assert_eq!(fs::read(paths.root.join("nats.conf"))?, conf);
     assert_eq!(manager.starts.get(), 1);
+    Ok(())
+}
+
+/// The hub as an installer left it that knew no service `unit`: no key, no line
+/// in the configuration and no service definition. Its bucket was made.
+fn without(paths: &Paths, unit: &str) -> Result<String> {
+    let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    let (_, body) = conf.split_once('\n').context("header")?;
+    let mark = format!("  # {unit}");
+    let lines = body.lines().filter(|l| !l.ends_with(&mark));
+    let body: String = lines.map(|l| format!("{l}\n")).collect();
+    use sha2::Digest;
+    let name = format!("hgl-v3-{:x}", sha2::Sha256::digest(&body));
+    let old = format!("server_name: {name}\n{body}");
+    write(&paths.root.join("nats.conf"), &old)?;
+    write(&paths.root.join("generation"), &name)?;
+    fs::remove_file(paths.root.join(format!("credentials/{unit}.cred")))?;
+    fs::remove_file(paths.unit(unit))?;
+    Ok(old)
+}
+
+#[tokio::test]
+async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let old = without(&paths, "notifier")?;
+    manager.launch(&old);
+    let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
+    let name = hub::checked_name(&old)?;
+    manager.busy.replace(vec!["builder".into(), "rules".into()]);
+
+    // Services that wait on the hub all the while, as they do.
+    let creds = paths.root.join("credentials");
+    let connect = async |name: &str| -> Result<NatsHub> {
+        let key = Credential::load(name, &creds.join(format!("{name}.cred")))?;
+        let clock = std::sync::Arc::new(hgl_ai_kit::UtcClock);
+        Ok(NatsHub::connect_with(&manager.url(), &key, clock).await?)
+    };
+    let raw = Credential::load("rules", &creds.join("rules.cred"))?;
+    let raw = async_nats::ConnectOptions::new()
+        .nkey(raw.keypair().seed()?)
+        .custom_inbox_prefix(raw.inbox_prefix())
+        .connect(manager.url())
+        .await?;
+    let connects = || {
+        let connects = &raw.statistics().connects;
+        connects.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(connects(), 1);
+    let builder = connect("builder").await?;
+    let operator = connect("operator").await?;
+    let mut asks = builder.requests("builder").await?;
+    let waiting = tokio::spawn(async move { asks.next().await });
+
+    // Another change still needs them stopped, also together with a new key.
+    p.file_mib += 1;
+    let why = run(&p, &manager, Mode::Apply).await.unwrap_err();
+    assert!(why.to_string().contains("must change while"), "{why}");
+    p.file_mib -= 1;
+    let read = || fs::read_to_string(paths.root.join("nats.conf"));
+    assert_eq!(read()?, old);
+
+    run(&p, &manager, Mode::Prepare).await?;
+    let why = run(&p, &manager, Mode::Verify).await.unwrap_err();
+    assert!(why.to_string().contains("must change while"), "{why}");
+    assert_eq!(read()?, old);
+
+    // Stopped after the new file, before the hub read it. The next run knows.
+    manager.interrupt.set(true);
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert_eq!(manager.reloads.get(), 0);
+    assert_ne!(read()?, old);
+    assert!(connect("notifier").await.is_err());
+    assert!(run(&p, &manager, Mode::Verify).await.is_err());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (1, starts));
+    assert_eq!(manager.inspect(&paths, true)?, pid);
+    assert_eq!(hub::checked_name(&read()?)?, name);
+    assert_eq!(fs::read_to_string(paths.root.join("generation"))?, name);
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.reloads.get(), 1);
+
+    // The one that waited gets its request, and no connection was lost.
+    let notifier = connect("notifier").await?;
+    notifier
+        .doc_create("doc.notifier.begun", serde_json::json!({}))
+        .await?;
+    let now = operator.clock().now();
+    let health = Draft::new("req.builder.health", serde_json::json!({}));
+    let ask = operator.request(health, now + std::time::Duration::from_secs(60));
+    let (answer, got) = tokio::join!(ask, async {
+        let taken = waiting.await?.context("no request")??;
+        let request = taken.message.as_ref().ok().context("malformed")?;
+        assert_eq!(request.env.kind, "req.builder.health");
+        builder
+            .answer(
+                request,
+                serde_json::json!({"id": request.env.id, "state": "done"}),
+            )
+            .await?;
+        taken.ack().await?;
+        anyhow::Ok(())
+    });
+    got?;
+    assert!(matches!(answer?, hgl_ai_kit::Answer::Reply(_)));
+    assert_eq!(connects(), 1);
+
+    // An edited header is refused, and a full change gives a name of its own.
+    let conf = read()?;
+    let edited = conf.replacen(&name, "hgl-v3-other", 1);
+    assert!(hub::checked_name(&edited).is_err());
+    manager.busy.replace(vec![]);
+    p.file_mib += 1;
+    let next = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
+    assert!(!next.joins && next.config_changed);
+    assert_ne!(hub::checked_name(&next.conf)?, name);
     Ok(())
 }
