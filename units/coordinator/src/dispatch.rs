@@ -166,6 +166,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // The workers that stand still, and the turns that the controller gave.
+    #[serde(default)]
+    one_more: Box<routing::OneMore>,
     // Readies that the forge refused, until each is handed back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unserved: Vec<routing::HandBack>,
@@ -190,9 +193,6 @@ struct Row {
     // The implementor's last refused commit (#4243).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_commit: Option<routing::RefusedCommit>,
-    // The workers that stand still, and the turns that the controller gave.
-    #[serde(default)]
-    one_more: Box<routing::OneMore>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -258,6 +258,7 @@ impl Row {
             parked: None,
             last_note: None,
             stepped: None,
+            one_more: Default::default(),
             unserved: Vec::new(),
             refused_ready: None,
             unassigned: None,
@@ -266,7 +267,6 @@ impl Row {
             spent: None,
             failures: BTreeMap::new(),
             refused_commit: None,
-            one_more: Default::default(),
         }
     }
 

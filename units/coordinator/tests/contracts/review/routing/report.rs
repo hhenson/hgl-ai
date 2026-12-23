@@ -549,6 +549,9 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
     }
 }
 
+#[path = "one_more.rs"]
+mod one_more;
+
 #[path = "rerun.rs"]
 mod rerun;
 
@@ -560,6 +563,3 @@ mod failed;
 
 #[path = "commit.rs"]
 mod commit;
-
-#[path = "one_more.rs"]
-mod one_more;

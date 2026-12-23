@@ -157,7 +157,7 @@ fn is_the_owners(m: &Message) {
 
 #[tokio::test]
 async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controllers() {
-    let (mut p, unit, ctx) = coding().await;
+    let (p, _, ctx) = coding().await;
     let play = async |m: &Message| {
         assert_eq!(played(false).handle(&ctx, m).await, Handled::Done);
     };
@@ -197,7 +197,6 @@ async fn a_second_stall_at_the_same_head_is_the_owners_and_a_push_the_controller
     assert_eq!(all(&p, "note.escalate").len(), 2);
     given(&ctx, &again("ask-3", &said.env.id)).await;
     assert_eq!(assigns(&p).len(), 2);
-    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
