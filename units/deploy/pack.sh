@@ -18,8 +18,10 @@ cat "$work/built" > "$work/messages"
 # keeps, and it leaves a larger file out (hgl-ai#3891).
 CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false build test --no-run
 # Cargo also builds the program in that profile. The builder packs each program that is
-# named here, so that one is left out.
-jq -c 'select(.reason != "compiler-artifact" or .executable == null or .profile.test)' \
+# named here, so that one is left out. So are the two tests that need rootless Podman,
+# which tests.toml does not run (hgl-ai#3921).
+jq -c 'select(.reason != "compiler-artifact" or .executable == null or
+        (.profile.test and (.target.name | IN("helper", "deploy_deadline") | not)))' \
     "$work/built" >> "$work/messages"
 cat "$work/messages"
 jq -r 'select(.reason == "compiler-artifact" and .executable != null)
@@ -31,9 +33,9 @@ while read -r kind name test program; do
         test/*/true) cp "$program" "$dir/tests/$name" ;;
     esac
 done
-for name in unit agent contracts roll deploy_deadline helper command_health; do test -x "$dir/tests/$name"; done
+for name in unit agent contracts roll command_health; do test -x "$dir/tests/$name"; done
 cp "$out/hgl-ai-deploy" "$dir/"
-cp -R helper unit.toml tests.toml recipe.toml "$dir/"
+cp unit.toml tests.toml recipe.toml "$dir/"
 cp -R ../../contracts "$work/"
 tar -cf "$out/deploy-tests.tar" -C "$work" units contracts
 size=$(wc -c < "$out/deploy-tests.tar")

@@ -1,0 +1,19 @@
+{
+  "host": "host-a",
+  "seats": [
+    {
+      "seat": "deputy",
+      "role": "deputy",
+      "runtime": "claude",
+      "family": "claude",
+      "model": "model-b",
+      "activity": {
+        "observed_since": "20261223T090000Z"
+      }
+    }
+  ],
+  "folded": {
+    "place": 121200,
+    "id": "evt-3953-0003"
+  }
+}

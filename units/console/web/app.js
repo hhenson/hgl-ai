@@ -347,7 +347,7 @@ const storeSays = (s) => [h("small", { class: s.mark || null }, s.level), s.old 
 
 const machine = (m) => {
   const used = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), figure("span", share(x.share))), bar(x.share, null, false)) : null;
-  const figures = [used("CPU", m.cpu), used("Memory", m.memory), used("Disk", m.disk)].filter(Boolean);
+  const figures = [used("CPU", m.cpu), used("Memory", m.memory), ...m.disks.map((d) => used(d.name, d.used))].filter(Boolean);
   return h("li", { class: "card", "data-row": m.host }, h("b", null, m.host),
     m.silent ? silence(m) : figures.length || m.store ? figures : h("small", null, "It states no figure."),
     m.store ? [h("div", { class: "ends" }, h("small", null, `Hub's store ${m.store.says}`), figure("span", share(m.store.share))),
@@ -361,11 +361,16 @@ function machinesView() {
 }
 
 const machineRow = (m, stores) => {
-  const used = (label, x) => cell(label, null, x ? [share(x.share), x.says ? h("small", null, x.says) : null] : m.silent ? "" : h("span", { class: "quiet" }, "not stated"));
+  const quiet = () => h("span", { class: "quiet" }, "not stated");
+  const says = (x) => [share(x.share), x.says ? h("small", null, x.says) : null];
+  const used = (label, x) => cell(label, null, x ? says(x) : m.silent ? "" : quiet());
+  // Each volume under its name, in the same order in both cells.
+  const each = (label, of) => cell(label, null, m.named ? m.disks.map((d) => h("div", { class: "volume" }, h("b", null, d.name), of(d))) : m.disks.map(of));
   return h("tr", { "data-row": m.host },
     cell("", null, m.host, m.silent ? silence(m) : null),
-    used("CPU", m.cpu), used("memory", m.memory), used("disk", m.disk),
-    cell("disk busy", null, m.busy ? share(m.busy.share) : "", m.rate ? h("small", null, m.rate) : null),
+    used("CPU", m.cpu), used("memory", m.memory),
+    each("disk", (d) => d.used ? [says(d.used), m.named ? bar(d.used.share, null, false) : null] : quiet()),
+    each("disk busy", (d) => [d.busy === null ? "" : share(d.busy), d.rate ? h("small", null, d.rate) : null]),
     stores ? cell("hub's store", null, m.store ? [share(m.store.share), h("small", null, m.store.says), storeSays(m.store)] : "") : null,
     cell("load of 1, 5, 15 min", null, m.loads),
     cell("read", { class: "nowrap" }, clock(m.at)));

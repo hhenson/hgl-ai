@@ -1,0 +1,49 @@
+{
+  "accounts": {
+    "claude-a": {
+      "host": "host-a",
+      "user": "hgl",
+      "runtime": "claude"
+    },
+    "claude-b": {
+      "host": "host-a",
+      "user": "hgl2",
+      "runtime": "claude"
+    }
+  },
+  "models": {
+    "model-a": {
+      "family": "claude"
+    },
+    "model-b": {
+      "family": "claude"
+    }
+  },
+  "deputy": {
+    "name": "deputy",
+    "host": "host-a",
+    "models": {
+      "quick": {
+        "accounts": [
+          "claude-a",
+          "claude-b"
+        ]
+      },
+      "deep": {
+        "model": "model-b",
+        "accounts": [
+          "claude-b"
+        ],
+        "effort": "high"
+      }
+    },
+    "default": "quick",
+    "limits": {
+      "task": 20
+    },
+    "decisions_issue": {
+      "repo": "demo",
+      "issue": 12
+    }
+  }
+}

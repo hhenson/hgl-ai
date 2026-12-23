@@ -126,8 +126,9 @@ object with `task`, `timeline` (null) and `why`, in place of the rows.
 
 Host `tree_inventory` keeps all heartbeat rows without paths. A test or
 debug tree's row gets a `seat`, as seat parts, from a turn of that worker
-in either order, never from the inventory. The seat stays until a heartbeat
-no longer lists the tree. The v1 rows cannot hold a worker's parts, so
+in either order, never from the inventory. The turn must admit a note other
+than the task's closure, whose turn removes the tree. The seat stays until a
+heartbeat no longer lists the tree. The v1 rows cannot hold a worker's parts, so
 `trees` here and in the task document leave it out. The v1
 `trees` field keeps main trees even when idle. Tasks and copies need
 a seat or builder. Missing task `review` flags default to `false`.

@@ -1,0 +1,20 @@
+{
+  "parts": {
+    "kind": "control",
+    "name": "deputy"
+  },
+  "role": "deputy",
+  "runtime": "claude",
+  "family": "claude",
+  "model": "model-b",
+  "host": "host-a",
+  "state": "idle",
+  "folded": {
+    "place": 121200,
+    "id": "evt-3953-0003"
+  },
+  "task": {
+    "repo": "demo",
+    "issue": 12
+  }
+}

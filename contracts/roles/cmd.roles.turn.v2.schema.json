@@ -666,6 +666,29 @@
             }
           },
           "description": "Added (#2445): the versions (commits) of the three base layers that the turn's prompt is built on; a new session starts with them in their order (page 2, context in layers)."
+        },
+        "owner_thread": {
+          "type": "object",
+          "properties": {
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The document's revision on the hub."
+            },
+            "record": {
+              "$ref": "../owner/doc.owner.thread.v1.schema.json"
+            }
+          },
+          "required": [
+            "revision",
+            "record"
+          ],
+          "description": "Added (hgl-ai#3953), for the deputy: the thread that the note's words are in, doc.owner.thread at that revision, read when the turn starts. Not `thread`, which is the task's."
+        },
+        "since": {
+          "type": "string",
+          "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+          "description": "Added (hgl-ai#3953), for the deputy: when the seat's last turn started, UTC. What was done since then is what the turn is told of. Absent: it had none."
         }
       },
       "required": [
@@ -675,7 +698,7 @@
         "binding",
         "target"
       ],
-      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`.",
+      "description": "The turn request: v2 Job (crates/bridge/src/turn.rs), less its in-process handles. Added: `binding`, as v2 Job.seat and Job.binding_idx resolve it; `role`; `rules`; `override`. Left out: `stop`, `stop_control`, `soft_limit_replies` (the control exchange below), `slot`, `tick_notes` and `resolved_receipts`. Added (#2445): the seat by its parts, the worker's binding, the handoff record in force, for a new session the task's text and the earlier notes, a probe's answer to expect, an owed round end, and a control seat's topic and open topics. Gone with the reviewer's copy: `copies` and `tree_gone`. Added (hgl-ai#3953), for the deputy: `owner_thread` and `since`.",
       "oneOf": [
         {
           "required": [

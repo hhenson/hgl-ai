@@ -234,8 +234,11 @@ impl Fleet {
                             self.seat(e, out);
                         }
                         let own = own_tree(e);
+                        // A close removes the tree. Its end, or its run again,
+                        // can follow the heartbeat that no longer lists it.
                         if current
-                            && b["phase"] != "round-end-done"
+                            && !e.admitted.is_empty()
+                            && !admits_close(e)
                             && let Some(key) = &own
                         {
                             let seat = pick(&b["seat"], &["kind", "role", "repo", "issue"]);

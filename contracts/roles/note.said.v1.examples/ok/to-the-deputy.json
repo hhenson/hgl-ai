@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "note-3953-0001",
+    "kind": "note.said",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "owner",
+    "to": "deputy",
+    "about": {
+      "ask": "c-39470001"
+    }
+  },
+  "body": {
+    "text": "[owner] Did the last release break anything?\n",
+    "by": "HPH",
+    "thread": "c-39470001",
+    "message": "req-3953-0001",
+    "model": "deep"
+  }
+}

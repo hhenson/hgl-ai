@@ -86,6 +86,13 @@ pub struct Plan {
     // Sequence of the newest order this service signed.
     pub orders: u64,
     pub flight: Option<Flight>,
+    // Requests to end a flight, by ID.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub ends: Map<String, end::End>,
+    // Host to the flight that was ended while it was gone. Its agent has yet to
+    // give that order up.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub ended: Map<String, Flight>,
     pub blocked: Option<String>,
     // Units whose last order ended before the install. See `Cancelled`.
     #[serde(skip_serializing_if = "Map::is_empty")]

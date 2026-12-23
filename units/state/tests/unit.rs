@@ -570,12 +570,38 @@ async fn a_test_tree_takes_its_seat_from_its_own_turn_in_either_order() {
         apply(&Projector::default(), &c, host.clone(), 3).await;
         let doc = get(&c, "host.host-a").await;
         assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
-        // A tree made again under the same key waits for a turn of its own.
+        let close = |phase, run, again| {
+            let mut turn = close_turn(false, "landed", phase, run, again);
+            turn["env"]["about"]["issue"] = json!(40);
+            for part in ["seat", "target", "task"] {
+                turn["body"][part]["issue"] = json!(40);
+            }
+            turn["body"]["seat"]["role"] = json!("test");
+            turn["body"]["role"] = json!("test-writer");
+            turn
+        };
+        apply(&p, &c, close("started", 1, false), 4).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
+        // The close removed the tree. Neither its end nor its run again
+        // gives a seat to the tree that is made again under the same key.
         let gone = example("evt.bridge.host.v1", "probe-failed");
-        apply(&p, &c, gone, 4).await;
-        apply(&p, &c, host, 5).await;
+        apply(&p, &c, gone, 5).await;
+        apply(&p, &c, close("ended", 1, false), 6).await;
+        apply(&p, &c, close("started", 2, true), 7).await;
+        apply(&p, &c, close("ended", 2, true), 8).await;
+        apply(&p, &c, host, 9).await;
         let doc = get(&c, "host.host-a").await;
         assert_eq!(inventory_seats(&doc), [("", &legacy)]);
+        // A turn of its own gives it one again.
+        let mut turn = test_tree_turn("started");
+        turn["body"]["id"] = json!("20261219T090000Z-host-a-test-demo-40-2-1");
+        turn["body"]["note"]["seq"] = json!(115940);
+        turn["body"]["notes"][0]["id"] = json!("work-again");
+        turn["body"]["notes"][0]["seq"] = json!(115940);
+        apply(&p, &c, turn, 10).await;
+        let doc = get(&c, "host.host-a").await;
+        assert_eq!(inventory_seats(&doc), [(KEY, &seat), ("", &legacy)]);
     }
 }
 

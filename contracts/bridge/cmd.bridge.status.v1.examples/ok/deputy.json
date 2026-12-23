@@ -1,0 +1,36 @@
+{
+  "args": [
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "hosts": [
+      {
+        "host": "host-a",
+        "updated_at": "20261223T160200Z",
+        "memcap_gb": 32,
+        "work_root_free_gb": 100,
+        "bridge": {
+          "id": "instance",
+          "pid": 1,
+          "upgrading": false
+        },
+        "seats": [
+          {
+            "seat": {
+              "kind": "control",
+              "name": "deputy"
+            },
+            "role": "deputy",
+            "runtime": "claude",
+            "family": "claude",
+            "model": "model-b",
+            "state": "idle",
+            "account": "claude-b"
+          }
+        ]
+      }
+    ],
+    "notes": []
+  }
+}

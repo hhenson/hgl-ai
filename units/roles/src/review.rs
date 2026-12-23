@@ -575,11 +575,17 @@ impl Scope {
             !review.signoff || matches!(receipt.verdict, Verdict::Clean),
             "a sign-off is clean. Send a blocked note with the objections instead"
         );
+        ensure!(
+            review.signoff || receipt.request.is_none(),
+            "the role states the request of a receipt"
+        );
         let mut body = serde_json::to_value(receipt)?;
+        let request = j.items()[0].seq;
         if review.signoff {
+            body["request"] = json!(request);
             return Ok(body);
         }
-        let mut checkout = json!({"request":j.items()[0].seq,"base":review.base,"main":self.main});
+        let mut checkout = json!({"request":request,"base":review.base,"main":self.main});
         if let Some(stream) = &review.stamp.stream {
             checkout["stream"] = json!(stream);
         }
@@ -611,6 +617,9 @@ struct ReviewReceipt {
     evidence: String,
     #[serde(default)]
     limitations: String,
+    /// A sign-off's, which the role sets: what the model wrote is not used.
+    #[serde(default, skip_serializing)]
+    request: Option<serde::de::IgnoredAny>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     findings: Vec<ReceiptFinding>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -814,8 +823,9 @@ mod tests {
         v.as_object_mut().unwrap().remove("thread");
         let j = Job::parse(&v).unwrap();
         assert_eq!(j.resume(), v["topic"]["session"].as_str());
-        let prompt = prompt::signoff(&j, j.review.as_ref().unwrap(), &scope());
+        let prompt = prompt::signoff(&j, j.review.as_ref().unwrap(), &scope(), false);
         assert!(!prompt.contains("Task thread") && prompt.contains("covers its own head only"));
+        assert!(!prompt.contains("hgl-ai status"));
         v["binding"]["session"] = json!("another-session");
         assert!(Job::parse(&v).is_err());
     }
@@ -830,8 +840,15 @@ mod tests {
             "family":j.binding.family,"model":j.binding.model,"verdict":"clean",
             "evidence":"Read against page 3.","limitations":""});
         let check = |v: &Value| scope.receipt(&j, review, &v.to_string());
-        // The contract names no bridge stamp of a receipt for a sign-off.
-        assert_eq!(check(&valid).unwrap(), valid);
+        // The place of the turn's own note, whatever the model says it answers.
+        let mut sent = valid.clone();
+        sent["request"] = json!(j.items()[0].seq);
+        assert_eq!(check(&valid).unwrap(), sent);
+        for given in [json!(1), json!("mine"), Value::Null] {
+            let mut own = valid.clone();
+            own["request"] = given;
+            assert_eq!(check(&own).unwrap(), sent);
+        }
         for (key, value) in [
             ("kind", json!("review")),
             ("verdict", json!("findings")),

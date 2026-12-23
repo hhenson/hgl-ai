@@ -374,6 +374,12 @@ fn repeats_close(b: &Value) -> bool {
         && b["from_turn"].is_null()
 }
 
+fn admits_close(e: &Event) -> bool {
+    e.admitted
+        .iter()
+        .any(|n| matches!(text(&n["kind"]), "closed" | "landed"))
+}
+
 fn has_note_evidence(msg: &Message) -> bool {
     matches!(msg.env.kind.as_str(), "evt.bridge.turn" | "evt.bridge.note")
         || (msg.env.kind == "evt.coordinator.decision"
@@ -732,10 +738,7 @@ impl Picture {
     fn track_turn(&mut self, e: &Event) {
         let key = turn_key(e);
         // A turn that never prepared states its closure only at its end.
-        if e.admitted
-            .iter()
-            .any(|n| matches!(text(&n["kind"]), "closed" | "landed"))
-        {
+        if admits_close(e) {
             self.closes.insert(key.0.clone());
         } else if e.b["phase"] == "started" && !e.admitted.is_empty() {
             self.closes.remove(&key.0);

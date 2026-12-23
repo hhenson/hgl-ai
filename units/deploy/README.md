@@ -68,7 +68,9 @@ The service checks installation permission and the underlying work, including
 reuse and replacement, before signing. The agent verifies the order, confirms
 delivery through `req.deploy.roll` and rechecks the target manifest.
 The host report journals each transition
-and the event still owed. The service waits for completion before signing
+and the event still owed. The agent also saves it between any two waits: a
+helper's call, at most 600 seconds, an inspection or an ask. So a host at work
+never looks gone. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
 Deploy reads both versions of the builder's event and of the tester's record,
@@ -116,7 +118,25 @@ the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest. An override stays queued until each
 host has the build. It ends when a host joins on a platform that it has no
-build for.
+build for, and when only hosts that get no order now are left.
+
+Deploy has one order under way for all hosts. One that can no longer end by
+itself is ended with `hgl-ai deploy override end FLIGHT --reason TEXT`, FLIGHT
+the order's ID in `flight` of deploy status. There are two such cases:
+
+- Its unit is `broken`. Repair it by hand first: the version of the order or the
+  one before it must be installed, healthy and, for a service, started since the
+  switch. The agent only looks. An unrepaired unit is refused with what is wrong.
+  A build that failed stays failed, and its roll-back is still pinned.
+- Its host is gone: it has no report, or health has `missing-round` for it. The
+  others go on. A gone host gets no order. If it returns, its agent does not
+  install the ended order, and takes it back if it was installed but not handed
+  over. Until then, or while the unit is still broken, the flight is in `ended`
+  and that host gets no other order.
+
+Any other flight is refused. The request is in `ends` of deploy status until a
+tick decides it, at the latest after `wait`. The command shows `pending` and the
+request's ID after 30 seconds. Give the same `--id` again for the outcome.
 
 A restart or a failed read before the install does not end an override or a
 rollback, unless `interruptions` orders in a row end so. A refusal or a
@@ -130,7 +150,7 @@ in `closed`, unless the rules pin the unit at the order's version.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. All but the last three of these
+The hub refuses a document above 1 MiB + 64 KiB. All but the last five of these
 figures keep both documents below that. Each is a setting in `[deploy.limits]`
 of the host file:
 
@@ -147,12 +167,15 @@ of the host file:
 | `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
+| `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. |
+| `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 
 The service and each agent read their own host's file again at each use, so a
 change needs no restart. It counts from the next event or tick. A health check
 under way ends with the figures that it began with. All the figures are
 checked together: `0 < rest < retire < warn < pressure <= 0.926`,
-`0 < health_every_seconds <= health_restored_seconds <= 300`, each count is at
+`0 < health_every_seconds <= health_restored_seconds <= 300`,
+`720 + fetch_save_seconds <= missing_round_seconds <= 86400`, each count is at
 least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
@@ -217,7 +240,7 @@ service reads them again on each tick:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `wait` | `"24h"` | How long a request can wait, above 0: a number with `s`, `m`, `h` or `d`. |
+| `wait` | `"24h"` | How long a request, also one to end a flight, can wait, above 0: a number with `s`, `m`, `h` or `d`. |
 | `closed` | `32` | How many ended requests deploy status lists. The oldest go sooner if the set comes to `pressure`. |
 
 `requests` in deploy status shows the values in force. If the file or a value
@@ -228,7 +251,8 @@ its default.
 
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
-`doc.deploy.host.HOST`. Its versions and health conditions then go too.
+`doc.deploy.host.HOST`. If its order cannot finish, delete the report and end
+the flight. Its versions and health conditions then go too.
 
 ## Host boundary
 
@@ -339,5 +363,13 @@ starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with
 scripted managers. This helper test is independent of release selection.
+
+`tests.toml` leaves out `tests/helper.rs` and `tests/deploy_deadline.rs`. They
+need rootless Podman, which cannot start in the profile that the tester gives
+each step (hgl-ai#3921). They run from a checkout on Linux, by `sh ci/v3-gate.sh
+--integration deploy`, or for one head by `hgl-ai build run --platform linux
+--steps v3-integration --head SHA`. A pull request that changes `helper/` gives
+that command's result.
+
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).
