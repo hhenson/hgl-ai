@@ -12,6 +12,8 @@ use std::{
 mod beside;
 #[path = "tests/first.rs"]
 mod first;
+#[path = "tests/pins.rs"]
+mod pins;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -229,8 +231,8 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
     let mut layout = hub::contracts()?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server, None)?;
-    let builder = paths.root.join("credentials/builder.cred");
-    let original = fs::read(&builder)?;
+    let key = paths.root.join("credentials/state.cred");
+    let original = fs::read(&key)?;
     layout.requests.retain(|r| r.name != "req.builder.run");
     let next = Plan::build(&p, &paths, &server, &layout)?;
     assert!(next.config_changed);
@@ -249,9 +251,9 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
         hub::checked_name(&next.conf)?
     );
     next.install(&paths, &server, None)?;
-    assert!(fs::read(&builder)? == original);
+    assert!(fs::read(&key)? == original);
     assert!(!Plan::build(&p, &paths, &server, &layout)?.config_changed);
-    fs::write(&builder, Credential::generate("builder")?.render())?;
+    fs::write(&key, Credential::generate("state")?.render())?;
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
     Ok(())
 }
@@ -259,7 +261,7 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
 #[test]
 fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     let (_dir, mut p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
     let plan = Plan::build(&p, &paths, &server, &layout)?;
     let base = paths.root.parent().unwrap();
     assert!(!base.join("bin/bridge").exists());
@@ -899,7 +901,7 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
 #[test]
 fn installed_worker_pins_block_scope_change_before_grant_updates() -> Result<()> {
     let (_dir, p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server, None)?;
     let host = crate::client::Host::open_at(p.home.clone(), false)?;
@@ -955,13 +957,13 @@ async fn dropped_hub_during_access_and_account_checks_exits_ten() -> Result<()> 
     let clock = Arc::new(hgl_ai_kit::UtcClock);
     let operator =
         NatsHub::connect_with(&manager.url(), &connect("operator")?, clock.clone()).await?;
-    let builder = NatsHub::connect_with(&manager.url(), &connect("builder")?, clock).await?;
+    let state = NatsHub::connect_with(&manager.url(), &connect("state")?, clock).await?;
     hub::check_access(&operator, &layout).await?;
-    hub::check_access(&builder, &layout).await?;
+    hub::check_access(&state, &layout).await?;
     manager.hub.take().unwrap().stop_graceful();
     let (denial, read, account) = tokio::join!(
         hub::check_access(&operator, &layout),
-        hub::check_access(&builder, &layout),
+        hub::check_access(&state, &layout),
         js.query_account()
     );
     for e in [
@@ -1021,9 +1023,9 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
         list.split(", ").map(str::to_owned).collect::<BTreeSet<_>>()
     };
     let old_conf = fs::read_to_string(paths.root.join("nats.conf"))?;
-    hub_of("builder")
+    hub_of("state")
         .await?
-        .doc_create("doc.builder.keep", serde_json::json!({"n": 1}))
+        .doc_create("doc.state.keep", serde_json::json!({"n": 1}))
         .await?;
 
     // A hub from before the record of buckets: its configuration names them.
@@ -1091,7 +1093,7 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
             assert!(grants(&conf, &key.identity).is_superset(&grants(&old_conf, &key.identity)));
         }
     }
-    let kept = hub_of("builder").await?.doc_get("doc.builder.keep").await?;
+    let kept = hub_of("state").await?.doc_get("doc.state.keep").await?;
     assert_eq!(kept.context("lost document")?.value["n"], 1);
 
     // The bucket is as the layout makes it.
@@ -1219,8 +1221,8 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     manager.launch(&old);
     let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
     let name = hub::checked_name(&old)?;
-    manager.busy.replace(vec!["builder".into(), "rules".into()]);
-    enabled(&paths, "builder")?;
+    manager.busy.replace(vec!["state".into(), "rules".into()]);
+    enabled(&paths, "state")?;
     enabled(&paths, "rules")?;
 
     // Services that wait on the hub all the while, as they do.
@@ -1241,9 +1243,9 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
         connects.load(std::sync::atomic::Ordering::Relaxed)
     };
     assert_eq!(connects(), 1);
-    let builder = connect("builder").await?;
+    let state = connect("state").await?;
     let operator = connect("operator").await?;
-    let mut asks = builder.requests("builder").await?;
+    let mut asks = state.requests("state").await?;
     let waiting = tokio::spawn(async move { asks.next().await });
 
     // Another change still needs them stopped, also together with a new key.
@@ -1283,13 +1285,13 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
         .doc_create("doc.notifier.begun", serde_json::json!({}))
         .await?;
     let now = operator.clock().now();
-    let health = Draft::new("req.builder.health", serde_json::json!({}));
+    let health = Draft::new("req.state.health", serde_json::json!({}));
     let ask = operator.request(health, now + std::time::Duration::from_secs(60));
     let (answer, got) = tokio::join!(ask, async {
         let taken = waiting.await?.context("no request")??;
         let request = taken.message.as_ref().ok().context("malformed")?;
-        assert_eq!(request.env.kind, "req.builder.health");
-        builder
+        assert_eq!(request.env.kind, "req.state.health");
+        state
             .answer(
                 request,
                 serde_json::json!({"id": request.env.id, "state": "done"}),

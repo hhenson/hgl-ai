@@ -443,6 +443,17 @@ async fn install(args: &[&str]) -> Result<()> {
             let control = |args: &[&str]| linux::control(&host.home, args);
             return whole(start::run(&host, names, wait, control).await);
         }
+        ["install", "migrate-workers"] => {
+            return client::Host::open()?.migrate_workers(false).await;
+        }
+        [
+            "install",
+            "migrate-workers",
+            "--quiesced",
+            "--effects-settled",
+        ] => {
+            return client::Host::open()?.migrate_workers(true).await;
+        }
         ["install", "stage"] => {
             let mut host = client::Host::open()?;
             let stage = input()?;
@@ -476,7 +487,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

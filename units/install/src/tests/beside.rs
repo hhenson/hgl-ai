@@ -143,23 +143,23 @@ async fn v3_installs_restarts_and_stops_beside_v2() -> Result<()> {
         refused(v2.hub.url(), key).await?;
     }
     refused(&manager.url(), &v2.key).await?;
-    let builder = plan
+    let state = plan
         .keys
         .users
         .iter()
-        .find(|k| k.identity == "builder")
-        .context("builder key")?;
+        .find(|k| k.identity == "state")
+        .context("state key")?;
     let clock = std::sync::Arc::new(ScriptedClock::at_epoch());
     let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
     let saved = {
-        let hub = NatsHub::connect_with(&manager.url(), builder, clock.clone()).await?;
-        hub.doc_create("doc.builder.keep", serde_json::json!({"n": 1}))
+        let hub = NatsHub::connect_with(&manager.url(), state, clock.clone()).await?;
+        hub.doc_create("doc.state.keep", serde_json::json!({"n": 1}))
             .await?;
         let foreign = hub
             .publish(Draft::new("evt.lander.landed", serde_json::json!({})))
             .await;
         assert!(matches!(foreign, Err(HubError::Denied { .. })));
-        hub.doc_get("doc.builder.keep").await?.context("document")?
+        hub.doc_get("doc.state.keep").await?.context("document")?
     };
 
     // A repeated apply starts no second server. A change restarts the one.
@@ -176,8 +176,8 @@ async fn v3_installs_restarts_and_stops_beside_v2() -> Result<()> {
     manager.hub.take().unwrap().stop_graceful();
     v2.untouched().await?;
     run(&p, &manager, Mode::Apply).await?;
-    let hub = NatsHub::connect_with(&manager.url(), builder, clock).await?;
-    let kept = hub.doc_get("doc.builder.keep").await?.context("lost")?;
+    let hub = NatsHub::connect_with(&manager.url(), state, clock).await?;
+    let kept = hub.doc_get("doc.state.keep").await?.context("lost")?;
     assert_eq!((kept.value, kept.revision), (saved.value, saved.revision));
     let accounts = |conf: &str| conf.split_once("accounts").unwrap().1.to_owned();
     let now = fs::read_to_string(paths.root.join("nats.conf"))?;
@@ -309,8 +309,8 @@ async fn doctor_asks_no_service_that_it_cannot_see_running() -> Result<()> {
     let (dir, mut p, paths, server) = setup()?;
     p.other_hosts = vec!["second".into()];
     let manager = FixtureManager::new(&dir, server, &p);
-    run(&p, &manager, Mode::Apply).await?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
+    run_with(&p, &manager, Mode::Apply, layout.clone()).await?;
     let plan = Plan::build(&p, &paths, &manager.server, &layout)?;
     let (_, js) = plan.keys.admin(&manager.url()).await?;
     let mut s = Settings::default();

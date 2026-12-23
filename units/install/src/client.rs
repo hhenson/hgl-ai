@@ -2,6 +2,7 @@
 //! reviewed entry point is an input, never a command line from the profile.
 mod launch;
 pub(crate) mod mac;
+mod pins;
 use crate::{
     files,
     managed::Managed,
@@ -701,7 +702,14 @@ impl Host {
     // Compare the whole account block including imports, exports, placement,
     // identity marks and both directions of every user's permissions.
     pub fn audit(&self, s: &Settings) -> Result<(crate::hub::Keys, Vec<String>, String)> {
-        let layout = crate::hub::contracts()?;
+        self.audit_on(&crate::hub::contracts()?, s)
+    }
+
+    fn audit_on(
+        &self,
+        layout: &hgl_ai_kit::testing::layout::Layout,
+        s: &Settings,
+    ) -> Result<(crate::hub::Keys, Vec<String>, String)> {
         for &role in crate::hub::APPLICATIONS {
             if s.program.contains_key(role) {
                 crate::plan::check_app(&self.home, &self.managed, role, true)?;
@@ -731,7 +739,7 @@ impl Host {
             "wrong local bridge identity"
         );
         let (mut users, mut apart) = (vec![], vec![]);
-        for (role, id) in crate::hub::principals(&layout, &hosts)? {
+        for (role, id) in crate::hub::principals(layout, &hosts)? {
             match self.apart(&role)? {
                 Some(key) => apart.push((id, key)),
                 None => users.push(self.credential(&role, &id)?),
@@ -742,7 +750,7 @@ impl Host {
             users,
             apart,
         };
-        keys.audit(&layout, &conf)?;
+        keys.audit(layout, &conf)?;
         Ok((keys, hosts, name))
     }
 
@@ -877,7 +885,7 @@ impl Host {
                     == Some(&s.host),
                 "bootstrap host mismatch"
             );
-            self.audit(&settings)?;
+            self.audit_on(layout, &settings)?;
         }
         if let Some(policy) = s.landing.clone() {
             ensure!(

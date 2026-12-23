@@ -264,6 +264,16 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         )
     }
 
+    /// Other text for settings that are staged already.
+    pub(super) fn settings(files: impl Iterator<Item = (PathBuf, String)>) -> Result<Self> {
+        let mut bundle = Self::default();
+        bundle.replacing(true);
+        for (path, text) in files {
+            bundle.add(path, Input::Text(text))?;
+        }
+        Ok(bundle)
+    }
+
     pub(super) fn holds(&self, path: &Path) -> bool {
         self.0.contains_key(path)
     }
@@ -856,6 +866,29 @@ pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<Vec<PathBuf
             pin.sha = pin.current(&host.managed, &host.home.join(key))?;
             pin.next = None;
         }
+    }
+    Ok(open)
+}
+
+/// Whether one of the `known` changes, a file with its digest before and after, was cut
+/// off. Refuse any other: only its own stage may go on with it.
+pub(super) fn interrupted(
+    host: &Host,
+    settings: &Settings,
+    known: &[(&Path, [String; 2])],
+) -> Result<bool> {
+    let mut open = false;
+    for (key, pin) in &settings.files {
+        let Some(next) = &pin.next else { continue };
+        let path = host.home.join(key);
+        let sides = [&pin.sha, next];
+        ensure!(
+            known
+                .iter()
+                .any(|(file, both)| *file == path && both.iter().all(|sha| sides.contains(&sha))),
+            "a replacement was interrupted. Repeat its stage first"
+        );
+        open = true;
     }
     Ok(open)
 }

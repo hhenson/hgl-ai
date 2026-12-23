@@ -13,12 +13,12 @@ use std::{sync::Arc, time::Duration};
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
 
-struct Beside {
-    dir: OwnedDir,
-    p: Profile,
-    base: PathBuf,
+pub(super) struct Beside {
+    pub(super) dir: OwnedDir,
+    pub(super) p: Profile,
+    pub(super) base: PathBuf,
     // The hub ends with it.
-    _manager: FixtureManager,
+    pub(super) manager: FixtureManager,
 }
 
 fn said(program: &str, arg: &str) -> Result<String> {
@@ -34,28 +34,32 @@ fn port() -> Result<u16> {
 
 impl Beside {
     async fn new() -> Result<Self> {
+        Self::with(hub::contracts()?, &[]).await
+    }
+
+    pub(super) async fn with(layout: Layout, others: &[&str]) -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
+        p.other_hosts = others.iter().map(|h| h.to_string()).collect();
         p.client = port()?;
         p.monitor = port()?;
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
-        run(&p, &manager, Mode::Apply).await?;
+        run_with(&p, &manager, Mode::Apply, layout).await?;
         let base = p.home.join(".local/share/hgl-v3");
-        let _manager = manager;
         Ok(Self {
             dir,
             p,
             base,
-            _manager,
+            manager,
         })
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!("nats://127.0.0.1:{}", self.p.client)
     }
 
-    fn head(&self) -> String {
+    pub(super) fn head(&self) -> String {
         format!(
             "host='one'\nmachine='{}'\nuser='{}'\nendpoint='{}'\n",
             self.p.machine,
@@ -89,7 +93,7 @@ impl Beside {
         Host::open_at(self.p.home.clone(), false)?.stage_with(s, |_, _| stopped)
     }
 
-    fn staged(&self, file: &str) -> Result<String> {
+    pub(super) fn staged(&self, file: &str) -> Result<String> {
         Ok(fs::read_to_string(self.base.join("services").join(file))?)
     }
 }
