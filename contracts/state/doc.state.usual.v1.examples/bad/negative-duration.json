@@ -1,0 +1,41 @@
+{
+  "repo": "demo",
+  "folded": {
+    "place": 130412,
+    "id": "evt-0105-7c1e"
+  },
+  "rows": [
+    {
+      "state": "CODING",
+      "usual_s": 2400,
+      "count": 5,
+      "recent_s": [
+        -1,
+        2100,
+        2400,
+        3000,
+        5400
+      ]
+    },
+    {
+      "state": "CODING",
+      "unit": "console",
+      "usual_s": 2100,
+      "count": 3,
+      "recent_s": [
+        1800,
+        2100,
+        5400
+      ]
+    },
+    {
+      "state": "WAITING",
+      "for": "room",
+      "usual_s": 600,
+      "count": 1,
+      "recent_s": [
+        600
+      ]
+    }
+  ]
+}

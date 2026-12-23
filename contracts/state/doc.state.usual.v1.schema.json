@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.state.usual.<repo>: how long each step of a task usually takes in one repository (hgl-ai#3880), folded from the changes of `state` of its tasks. A duration is the time between two changes of `state`, by the hub's time, so a rebuild gives the same figures. A step has a row over all tasks, without `unit`, and one more for each unit that its issues' labels name. It says what was usual, not when a task ends. New: v2 has no such record.",
+  "properties": {
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+      "description": "A repository name: v2's check_repo."
+    },
+    "folded": {
+      "type": "object",
+      "description": "Added (the card: a document names the last event folded).",
+      "properties": {
+        "place": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The place in EVT (evt.>) of the last event folded, a number that only rises there; never a note's NOTE place."
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "A message id: v2's event id rule."
+        },
+        "seq": {
+          "enum": []
+        },
+        "stream": {
+          "const": "EVT"
+        }
+      },
+      "required": [
+        "place",
+        "id"
+      ]
+    },
+    "rows": {
+      "type": "array",
+      "description": "One row for each step, `for` and `unit` that has a duration. Reader check: no two rows have the same three.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "CODING",
+              "FIXING",
+              "REVIEWING",
+              "DEBUGGING",
+              "BUILDING",
+              "TESTING",
+              "LANDING",
+              "WAITING",
+              "DONE"
+            ],
+            "description": "The step: a word of `state.name` in doc.state.task."
+          },
+          "for": {
+            "type": "string",
+            "enum": [
+              "review",
+              "signoff",
+              "build",
+              "test",
+              "queue",
+              "owner",
+              "hold",
+              "room",
+              "allowance",
+              "family",
+              "push",
+              "change",
+              "turn"
+            ],
+            "description": "WAITING only: what for, a word of `state.for` in doc.state.task."
+          },
+          "unit": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "The unit, from the issue's label `unit:<unit>`. Absent: the row over all tasks of the repository."
+          },
+          "usual_s": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The usual time in whole seconds: the median of `recent_s`."
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many durations the median is of. A reader decides from how many on it trusts the row."
+          },
+          "recent_s": {
+            "type": "array",
+            "description": "The last durations in seconds, oldest first: at most 50 (reader check).",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "required": [
+          "state",
+          "usual_s",
+          "count",
+          "recent_s"
+        ],
+        "oneOf": [
+          {
+            "description": "WAITING says for what.",
+            "properties": {
+              "state": {
+                "const": "WAITING"
+              }
+            },
+            "required": [
+              "for"
+            ]
+          },
+          {
+            "description": "Outside WAITING there is nothing to wait for.",
+            "properties": {
+              "state": {
+                "enum": [
+                  "QUEUED",
+                  "CODING",
+                  "FIXING",
+                  "REVIEWING",
+                  "DEBUGGING",
+                  "BUILDING",
+                  "TESTING",
+                  "LANDING",
+                  "DONE"
+                ]
+              },
+              "for": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "repo",
+    "folded",
+    "rows"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "args": [
+    "--kind",
+    "ready",
+    "--headline",
+    "The owner's page says that a task waits for a free place, and no longer that it waits for the owner.",
+    "--body-file",
+    "ready.md",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "seq": 0,
+    "duplicate": false,
+    "note": {
+      "env": {
+        "id": "evt-3881-7c1e",
+        "kind": "evt.roles.ready",
+        "v": 1,
+        "time": "20261223T120000Z",
+        "sender": "bridge.host-a",
+        "about": {
+          "repo": "demo",
+          "issue": 12,
+          "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+        },
+        "seat": "seat-a",
+        "role": "implementor"
+      },
+      "body": {
+        "text": "Tests of the unit pass.\n",
+        "headline": "The owner's page says that a task waits for a free place, and no longer that it waits for the owner."
+      }
+    },
+    "repo": "demo",
+    "issue": 12,
+    "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f",
+    "family": "claude",
+    "runtime": "claude",
+    "comment_head": null
+  }
+}

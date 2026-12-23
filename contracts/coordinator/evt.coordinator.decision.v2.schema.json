@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping). Added (#2445, hgl-ai#2448): `binding`, for a step that binds a worker; an assign or sendback that binds one names no `to` and no note; one to a worker already bound names it in `worker`, with its note; override.over is a boolean for a v3 step. v2 (hgl-ai#2448; the designer's ruling on the version in use, PR #2478 comment 88713, applied to #2495): v1's arms gain constraints and two v3 arms, and override.over a boolean, so the contract takes the next major number; v1 goes, as no unit.toml, kit or unit code names it.",
+  "description": "evt.coordinator.decision: v2's RoutingEvent (crates/proto/src/routing.rs), which v2 publishes on its routing stream with a decision-routing sidecar. Nothing is taken from decision-controller and decision-owner: no code publishes them. v2's id, at and by are the envelope's id, time and sender, and its task is the envelope's about (repo, issue), with the head the decision is for in about.head (added: the card has one decision for each task, head and step); none is repeated in the body (#2382's mapping). Added (#2445, hgl-ai#2448): `binding`, for a step that binds a worker; an assign or sendback that binds one names no `to` and no note; one to a worker already bound names it in `worker`, with its note; override.over is a boolean for a v3 step. v2 (hgl-ai#2448; the designer's ruling on the version in use, PR #2478 comment 88713, applied to #2495): v1's arms gain constraints and two v3 arms, and override.over a boolean, so the contract takes the next major number; v1 goes, as no unit.toml, kit or unit code names it. Added (hgl-ai#3885): `for`, optional, on a park.",
   "properties": {
     "trigger": {
       "type": "integer",
@@ -51,6 +51,24 @@
     "reason": {
       "type": "string",
       "description": "v2's reason. v2 does not check it: no bound."
+    },
+    "for": {
+      "type": "string",
+      "enum": [
+        "review",
+        "signoff",
+        "build",
+        "test",
+        "queue",
+        "owner",
+        "hold",
+        "room",
+        "allowance",
+        "family",
+        "push",
+        "change"
+      ],
+      "description": "Added (hgl-ai#3885): on a `park` alone, what the task waits for, in the words of `state.for` in doc.state.task without `turn`. Of several causes, in the order `room`, `allowance`, `hold`, `family`, `owner`: where one of them is enough, such as one of the accounts that could take a worker, the first counts; where all are needed, such as the author and each review of the task, the last. Something wrong or missing, such as an unknown account, is `owner`. Absent where no word is true or the coordinator states none: `reason` alone says why, and a reader does as without the field."
     },
     "candidates": {
       "type": "array",
@@ -338,6 +356,10 @@
         "asked": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "for": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -370,6 +392,10 @@
         "asked": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "for": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -396,6 +422,10 @@
           "description": "Absent: no value passes an empty enum."
         },
         "asked": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "for": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
         }
@@ -438,6 +468,10 @@
         "asked": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "for": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       }
     },
@@ -451,6 +485,10 @@
           "enum": []
         },
         "asked": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "for": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
         }
@@ -470,6 +508,10 @@
         },
         "to": {
           "type": "null"
+        },
+        "for": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -491,6 +533,34 @@
           "description": "Refused: nothing is overridden.",
           "required": [
             "override"
+          ]
+        }
+      ]
+    },
+    {
+      "description": "Added (hgl-ai#3885): a park that states what the task waits for. It has neither `note` nor `asked`: the first of its branches always matches, so either of them is a second match.",
+      "properties": {
+        "action": {
+          "const": "park"
+        }
+      },
+      "required": [
+        "for"
+      ],
+      "oneOf": [
+        {
+          "description": "Neither."
+        },
+        {
+          "description": "Refused: a park issues no note.",
+          "required": [
+            "note"
+          ]
+        },
+        {
+          "description": "Refused: nobody asks for a park by req.coordinator.again.",
+          "required": [
+            "asked"
           ]
         }
       ]

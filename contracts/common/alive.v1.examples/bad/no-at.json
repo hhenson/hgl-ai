@@ -1,0 +1,8 @@
+{
+  "unit": "rules",
+  "host": "host-a",
+  "version": "3.0.0",
+  "id": "rules-1",
+  "started_at": "20261218T163350Z",
+  "every_s": 60
+}
