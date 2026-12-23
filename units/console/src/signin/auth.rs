@@ -10,7 +10,7 @@
 //! ever names a pending flow, never a session.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -28,6 +28,7 @@ use webauthn_rs::prelude::{
 use super::{
     jwt,
     settings::{AppleOAuth, GithubOAuth, Identity, Person, SignIn, Unresolved},
+    store::{Files, StoredPasskey, StoredUser, guarded, passkey_id, read_secret},
 };
 use crate::settings::{Live, Settings};
 
@@ -88,6 +89,9 @@ pub struct Session {
     pub user: String,
     /// `github:<login>`, `apple:<email>`, `google:<email>` or `passkey`.
     pub via: String,
+    /// The passkey that it began with, by its short name. The session ends with it.
+    #[serde(default)]
+    pub passkey: String,
     pub csrf: String,
     pub began_at: i64,
     pub expires_at: i64,
@@ -126,135 +130,15 @@ struct Enrolment {
     user: String,
     /// As [`Session::via`].
     via: String,
-    reg: Option<PasskeyRegistration>,
+    /// The session that asked for one more passkey, by [`session_key`].
+    session: Option<String>,
+    /// The passkey being made, and the id under which its authenticator has the user.
+    reg: Option<(Uuid, PasskeyRegistration)>,
     started: Time,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredPasskey {
-    passkey: Passkey,
-    added_at: String,
-    #[serde(default)]
-    last_used: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredUser {
-    /// The user's key (email).
-    user: String,
-    uuid: Uuid,
-    passkeys: Vec<StoredPasskey>,
-}
-
-/// `<dir>/passkeys.json` (mode 0600): each user's passkeys, in v2's format.
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Store {
-    users: Vec<StoredUser>,
-}
-
-/// Write `data` to `path` atomically with mode 0600.
-pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        use std::io::Write as _;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-        let mut f = o.open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
-}
-
-/// Refuse what group or others may open: who can write there lets himself in.
-fn private(path: &Path) -> Result<(), AuthError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let m = std::fs::metadata(path)
-            .map_err(|e| AuthError::Setup(format!("{}: {e}", path.display())))?
-            .permissions()
-            .mode();
-        if m & 0o077 != 0 {
-            return Err(AuthError::Setup(format!(
-                "{}: mode {:o} is open to group or others; a secret needs 0600, its directory 0700",
-                path.display(),
-                m & 0o777
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// A secret file: trimmed content, refused when group or others may read it.
-pub fn read_secret(path: &Path) -> Result<String, AuthError> {
-    private(path)?;
-    let s = std::fs::read_to_string(path)
-        .map_err(|e| AuthError::Setup(format!("{}: {e}", path.display())))?;
-    let s = s.trim().to_string();
-    if s.is_empty() {
-        return Err(AuthError::Setup(format!("{} is empty", path.display())));
-    }
-    Ok(s)
 }
 
 fn expand(p: &str) -> PathBuf {
     hgl_ai_kit::settings::expand(p).unwrap_or_else(|_| PathBuf::from(p))
-}
-
-/// What `dir` holds: the cookie key and the passkeys.
-struct Files {
-    dir: PathBuf,
-    key: Vec<u8>,
-    store: Mutex<Store>,
-}
-
-impl Files {
-    fn open(dir: &Path) -> Result<Files, AuthError> {
-        let setup = |path: &Path, e: &dyn std::fmt::Display| {
-            AuthError::Setup(format!("{}: {e}", path.display()))
-        };
-        let mut make = std::fs::DirBuilder::new();
-        make.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
-        make.create(dir).map_err(|e| setup(dir, &e))?;
-        private(dir)?;
-        let key_path = dir.join("cookie.key");
-        let key = match read_secret(&key_path) {
-            Ok(k) => hex::decode(k).map_err(|e| setup(&key_path, &e))?,
-            Err(_) if !key_path.exists() => {
-                let k = random_hex();
-                write_private(&key_path, format!("{k}\n").as_bytes())
-                    .map_err(|e| setup(&key_path, &e))?;
-                hex::decode(k).expect("hex")
-            }
-            Err(e) => return Err(e),
-        };
-        let store_path = dir.join("passkeys.json");
-        let store = if store_path.exists() {
-            let text = read_secret(&store_path)?;
-            serde_json::from_str(&text).map_err(|e| setup(&store_path, &e))?
-        } else {
-            Store::default()
-        };
-        Ok(Files {
-            dir: dir.to_owned(),
-            key,
-            store: Mutex::new(store),
-        })
-    }
-
-    fn save(&self, st: &Store) -> Result<(), AuthError> {
-        let path = self.dir.join("passkeys.json");
-        let text = serde_json::to_vec_pretty(st).map_err(|e| AuthError::Setup(e.to_string()))?;
-        write_private(&path, &text)
-            .map_err(|e| AuthError::Setup(format!("{}: {e}", path.display())))
-    }
 }
 
 /// `[console] url` as the origin that passkeys are bound to. v2's `public_origin`.
@@ -330,10 +214,14 @@ impl Auth {
         }
         let dir = set.dir.ok_or_else(|| missing("dir"))?;
         let mut files = self.files.lock().expect("files");
-        match &*files {
-            Some(open) if open.dir == dir => Ok(open.clone()),
-            _ => Ok(files.insert(Arc::new(Files::open(&dir)?)).clone()),
+        let open = match &*files {
+            Some(open) if open.dir == dir => open.clone(),
+            _ => files.insert(Arc::new(Files::open(&dir)?)).clone(),
+        };
+        if let Some(host_file) = self.live.path() {
+            guarded(host_file, &dir)?;
         }
+        Ok(open)
     }
 
     pub fn origin(&self) -> Result<String, AuthError> {
@@ -352,7 +240,7 @@ impl Auth {
 
     /// Whether somebody can sign in, or what is missing for it.
     pub fn ready(&self) -> Result<(), AuthError> {
-        self.files()?;
+        self.files()?.store()?;
         self.webauthn().map(drop)
     }
 
@@ -365,10 +253,8 @@ impl Auth {
         }
         match self.ready() {
             Ok(()) => {
-                let files = self.files().map(|f| {
-                    let st = f.store.lock().expect("store");
-                    st.users.iter().map(|u| u.passkeys.len()).sum::<usize>()
-                });
+                let files = (self.files().and_then(|f| f.store()))
+                    .map(|st| st.users.iter().map(|u| u.passkeys.len()).sum::<usize>());
                 let (keys, sessions) = (
                     files.unwrap_or_default(),
                     self.sessions.lock().expect("sessions").len(),
@@ -423,6 +309,21 @@ impl Auth {
 
     fn pending(&self, started: Time) -> bool {
         self.clock.now() - started < self.set().figures.pending()
+    }
+
+    /// Add what was started, in the place of the oldest where there are `pending_most`:
+    /// anyone who reaches the page can start one.
+    fn start<V>(&self, all: &Mutex<HashMap<String, V>>, id: String, v: V, at: fn(&V) -> Time) {
+        let most = self.set().figures.pending_most as usize;
+        let mut all = all.lock().expect("started");
+        while all.len() >= most {
+            let oldest = all
+                .iter()
+                .min_by_key(|(_, v)| at(v))
+                .map(|(k, _)| k.clone());
+            all.remove(&oldest.expect("at least one"));
+        }
+        all.insert(id, v);
     }
 
     // ---- cookies ----
@@ -493,12 +394,13 @@ impl Auth {
 
     // ---- sessions ----
 
-    fn new_session(&self, user: String, via: String) -> Session {
+    fn new_session(&self, user: String, via: String, passkey: String) -> Session {
         let now = self.clock.now();
         let s = Session {
             id: random_hex(),
             user,
             via,
+            passkey,
             csrf: random_hex(),
             began_at: now.timestamp(),
             expires_at: (now + self.set().figures.session()).timestamp(),
@@ -510,6 +412,16 @@ impl Auth {
             .insert(key.clone(), s.clone());
         self.persist(Persist::Put(key, s.clone()));
         s
+    }
+
+    /// Whether a session still lets its user in: neither over nor signed out, and both the
+    /// user and the passkey are still known. An error: the files do not say.
+    fn holds(&self, key: &str, s: &Session) -> Result<bool, AuthError> {
+        if s.expires_at <= self.clock.now().timestamp() || self.member(&s.user).is_none() {
+            return Ok(false);
+        }
+        let files = self.files()?;
+        Ok(!files.is_signed_out(key) && files.store()?.has(&s.user, &s.passkey))
     }
 
     /// Queue a write to the hub; nothing while the hub is not connected yet.
@@ -526,10 +438,9 @@ impl Auth {
         stored: Vec<(String, Session)>,
         tx: tokio::sync::mpsc::UnboundedSender<Persist>,
     ) {
-        let now = self.clock.now().timestamp();
         let mut all = self.sessions.lock().expect("sessions");
         for (key, s) in stored {
-            if s.expires_at > now && self.member(&s.user).is_some() {
+            if self.holds(&key, &s).unwrap_or(true) {
                 all.entry(key).or_insert(s);
             } else {
                 let _ = tx.send(Persist::Del(key));
@@ -547,13 +458,14 @@ impl Auth {
     }
 
     /// The live session a `Cookie` header names; an identity no longer on the allow-list
-    /// has none.
+    /// has none, nor has a passkey that was removed.
     pub fn session(&self, cookie_header: Option<&str>) -> Option<Session> {
         let id = self.cookie(cookie_header, SESSION_COOKIE)?;
         let key = session_key(&id);
         let mut all = self.sessions.lock().expect("sessions");
         let mut s = all.get(&key)?.clone();
-        if s.expires_at <= self.clock.now().timestamp() || self.member(&s.user).is_none() {
+        // Files that cannot be read now let nobody in, and end nothing.
+        if !self.holds(&key, &s).ok()? {
             all.remove(&key);
             drop(all);
             self.persist(Persist::Del(key));
@@ -563,10 +475,13 @@ impl Auth {
         Some(s)
     }
 
-    pub fn sign_out(&self, id: &str) {
-        let key = session_key(id);
+    /// End a session. It stays ended after a restart that comes before the hub hears of it.
+    pub fn sign_out(&self, s: &Session) -> Result<(), AuthError> {
+        let key = session_key(&s.id);
         self.sessions.lock().expect("sessions").remove(&key);
-        self.persist(Persist::Del(key));
+        self.persist(Persist::Del(key.clone()));
+        let now = self.clock.now().timestamp();
+        self.files()?.sign_out(&key, s.expires_at, now)
     }
 
     fn sweep(&self) {
@@ -582,10 +497,9 @@ impl Auth {
             .lock()
             .expect("logins")
             .retain(|_, (_, t)| self.pending(*t));
-        let now = self.clock.now().timestamp();
         let mut gone = Vec::new();
         self.sessions.lock().expect("sessions").retain(|k, s| {
-            let keep = s.expires_at > now;
+            let keep = self.holds(k, s).unwrap_or(true);
             if !keep {
                 gone.push(k.clone());
             }
@@ -675,16 +589,14 @@ impl Auth {
                 u.to_string()
             }
         };
-        self.flows.lock().expect("flows").insert(
-            state,
-            Flow {
-                provider: p,
-                binding: binding.clone(),
-                nonce,
-                verifier,
-                started: self.clock.now(),
-            },
-        );
+        let flow = Flow {
+            provider: p,
+            binding: binding.clone(),
+            nonce,
+            verifier,
+            started: self.clock.now(),
+        };
+        self.start(&self.flows, state, flow, |f| f.started);
         Ok((url, binding))
     }
 
@@ -756,7 +668,8 @@ impl Auth {
             .as_ref()
             .ok_or_else(|| bad("Sign in with Apple is not configured"))?;
         let key = read_secret(&expand(&a.key_file))?;
-        let secret = apple_client_secret(a, &key, self.clock.now().timestamp())?;
+        let valid = set.figures.apple_secret_seconds;
+        let secret = apple_client_secret(a, &key, self.clock.now().timestamp(), valid)?;
         let t = token_reply(
             self.http
                 .post(&a.token_url)
@@ -895,7 +808,7 @@ impl Auth {
 
     /// After a provider vouched for `user`: an enrolment ticket (the enrol cookie).
     pub fn enrol_ticket(&self, user: String, via: &Identity) -> String {
-        self.ticket(user, via.to_string())
+        self.ticket(user, via.to_string(), None)
     }
 
     /// Whether `s` may add a passkey: it was itself begun by one just now. An older
@@ -910,44 +823,46 @@ impl Auth {
         if !self.may_enrol(s) {
             return Err(bad("sign out and in again with a passkey first"));
         }
-        Ok(self.ticket(s.user.clone(), PASSKEY.into()))
+        let asked = Some(session_key(&s.id));
+        Ok(self.ticket(s.user.clone(), PASSKEY.into(), asked))
     }
 
-    fn ticket(&self, user: String, via: String) -> String {
+    fn ticket(&self, user: String, via: String, session: Option<String>) -> String {
         let t = random_hex();
-        self.enrolments.lock().expect("enrolments").insert(
-            t.clone(),
-            Enrolment {
-                user,
-                via,
-                reg: None,
-                started: self.clock.now(),
-            },
-        );
+        let e = Enrolment {
+            user,
+            via,
+            session,
+            reg: None,
+            started: self.clock.now(),
+        };
+        self.start(&self.enrolments, t.clone(), e, |e| e.started);
         t
     }
 
-    fn enrolment_user(&self, ticket: &str) -> Option<String> {
-        let e = self.enrolments.lock().expect("enrolments");
-        e.get(ticket)
-            .filter(|e| self.pending(e.started))
-            .map(|e| e.user.clone())
+    /// Whether a ticket is good: in time, and the session that asked for it is not over.
+    fn good(&self, e: &Enrolment) -> bool {
+        self.pending(e.started)
+            && e.session.as_ref().is_none_or(|key| {
+                let all = self.sessions.lock().expect("sessions");
+                all.get(key)
+                    .is_some_and(|s| self.holds(key, s).unwrap_or(false))
+            })
     }
 
     /// Whom an enrolment is for and by what they proved it, while its ticket is good.
     pub fn enrolling(&self, ticket: &str) -> Option<(String, String)> {
-        let user = self.enrolment_user(ticket)?;
-        let e = self.enrolments.lock().expect("enrolments");
-        Some((user, e.get(ticket)?.via.clone()))
+        let all = self.enrolments.lock().expect("enrolments");
+        let e = all.get(ticket).filter(|e| self.good(e))?;
+        Some((e.user.clone(), e.via.clone()))
     }
 
     pub fn register_start(&self, ticket: &str) -> Result<CreationChallengeResponse, AuthError> {
-        let user = self
-            .enrolment_user(ticket)
+        let (user, _) = self
+            .enrolling(ticket)
             .ok_or_else(|| bad("this enrolment expired; sign in with a provider again"))?;
-        let files = self.files()?;
         let (uuid, exclude) = {
-            let st = files.store.lock().expect("store");
+            let st = self.files()?.store()?;
             match st.users.iter().find(|u| u.user == user) {
                 Some(u) => (
                     u.uuid,
@@ -968,17 +883,7 @@ impl Auth {
         let e = all
             .get_mut(ticket)
             .ok_or_else(|| bad("this enrolment expired"))?;
-        e.reg = Some(reg);
-        // Keep the user's id for finish.
-        drop(all);
-        let mut st = files.store.lock().expect("store");
-        if !st.users.iter().any(|u| u.user == user) {
-            st.users.push(StoredUser {
-                user,
-                uuid,
-                passkeys: Vec::new(),
-            });
-        }
+        e.reg = Some((uuid, reg));
         Ok(ccr)
     }
 
@@ -989,17 +894,15 @@ impl Auth {
         cred: &RegisterPublicKeyCredential,
     ) -> Result<Session, AuthError> {
         let expired = || bad("this enrolment expired; sign in with a provider again");
-        let (user, via, reg) = {
+        let (user, via, (uuid, reg)) = {
             let mut all = self.enrolments.lock().expect("enrolments");
-            let e = all.get(ticket).ok_or_else(expired)?;
-            if !self.pending(e.started) {
+            let e = all.get_mut(ticket).ok_or_else(expired)?;
+            if !self.good(e) {
                 all.remove(ticket);
                 return Err(expired());
             }
-            let reg = e
-                .reg
-                .clone()
-                .ok_or_else(|| bad("the passkey was not started"))?;
+            // Taken, so that two answers to one start do not both register.
+            let reg = (e.reg.take()).ok_or_else(|| bad("the passkey was not started"))?;
             (e.user.clone(), e.via.clone(), reg)
         };
         // A failed ceremony keeps the ticket: the browser may start the passkey again.
@@ -1008,23 +911,26 @@ impl Auth {
             .finish_passkey_registration(cred, &reg)
             .map_err(|err| bad(format!("the passkey did not register: {err}")))?;
         self.enrolments.lock().expect("enrolments").remove(ticket);
-        {
-            let files = self.files()?;
-            let mut st = files.store.lock().expect("store");
-            let u = st
-                .users
-                .iter_mut()
-                .find(|u| u.user == user)
-                .ok_or_else(|| bad("no such user"))?;
-            u.passkeys.push(StoredPasskey {
+        let id = passkey_id(pk.cred_id());
+        self.files()?.change(|st| {
+            let at = st.users.iter().position(|u| u.user == user);
+            let at = at.unwrap_or_else(|| {
+                st.users.push(StoredUser {
+                    user: user.clone(),
+                    uuid,
+                    passkeys: Vec::new(),
+                });
+                st.users.len() - 1
+            });
+            st.users[at].passkeys.push(StoredPasskey {
                 passkey: pk,
                 added_at: utc_stamp(self.clock.now()),
                 last_used: None,
             });
-            files.save(&st)?;
-        }
+            Ok(())
+        })?;
         tracing::info!(%user, %via, "registered a passkey");
-        Ok(self.new_session(user, via))
+        Ok(self.new_session(user, via, id))
     }
 
     /// A passkey challenge over every allowed user's passkeys, and the login cookie value.
@@ -1032,8 +938,7 @@ impl Auth {
         self.sweep();
         let set = self.set();
         let keys: Vec<Passkey> = {
-            let files = self.files()?;
-            let st = files.store.lock().expect("store");
+            let st = self.files()?.store()?;
             st.users
                 .iter()
                 .filter(|u| set.member(&u.user).is_some())
@@ -1050,10 +955,8 @@ impl Auth {
             .start_passkey_authentication(&keys)
             .map_err(|e| bad(format!("starting the sign-in: {e}")))?;
         let id = random_hex();
-        self.logins
-            .lock()
-            .expect("logins")
-            .insert(id.clone(), (st, self.clock.now()));
+        let login = (st, self.clock.now());
+        self.start(&self.logins, id.clone(), login, |(_, at)| *at);
         Ok((rcr, id))
     }
 
@@ -1075,31 +978,21 @@ impl Auth {
             .webauthn()?
             .finish_passkey_authentication(cred, &st)
             .map_err(|e| bad(format!("the passkey was not accepted: {e}")))?;
-        let files = self.files()?;
-        let mut store = files.store.lock().expect("store");
-        let user = {
-            let (u, p) = store
-                .users
-                .iter_mut()
-                .find_map(|u| {
-                    let i = u
-                        .passkeys
-                        .iter()
-                        .position(|p| p.passkey.cred_id() == res.cred_id())?;
-                    Some((u, i))
-                })
-                .ok_or_else(|| bad("unknown passkey"))?;
-            let sp = &mut u.passkeys[p];
-            sp.passkey.update_credential(&res);
-            sp.last_used = Some(utc_stamp(self.clock.now()));
-            u.user.clone()
-        };
-        if self.member(&user).is_none() {
-            return Err(AuthError::NotAllowed(user));
-        }
-        files.save(&store)?;
-        drop(store);
-        Ok(self.new_session(user, PASSKEY.into()))
+        let user = self.files()?.change(|store| {
+            // As the file has it now: one that was removed since the start is unknown.
+            let is = |p: &StoredPasskey| p.passkey.cred_id() == res.cred_id();
+            let mut each = (store.users.iter_mut())
+                .flat_map(|u| u.passkeys.iter_mut().map(|p| (u.user.as_str(), p)));
+            let (user, own) = (each.find(|(_, p)| is(p))).ok_or_else(|| bad("unknown passkey"))?;
+            if self.member(user).is_none() {
+                return Err(AuthError::NotAllowed(user.to_owned()));
+            }
+            own.passkey.update_credential(&res);
+            own.last_used = Some(utc_stamp(self.clock.now()));
+            Ok(user.to_owned())
+        })?;
+        let id = passkey_id(res.cred_id());
+        Ok(self.new_session(user, PASSKEY.into(), id))
     }
 }
 
@@ -1231,8 +1124,13 @@ async fn github_emails(
 }
 
 /// The client secret Apple's token endpoint takes: an ES256 JWT signed with the
-/// Services ID's key, valid five minutes from `now`.
-pub fn apple_client_secret(a: &AppleOAuth, key_pem: &str, now: i64) -> Result<String, AuthError> {
+/// Services ID's key, valid for `valid` seconds from `now`.
+pub fn apple_client_secret(
+    a: &AppleOAuth,
+    key_pem: &str,
+    now: i64,
+    valid: u32,
+) -> Result<String, AuthError> {
     use p256::ecdsa::signature::Signer as _;
     use p256::pkcs8::DecodePrivateKey as _;
     let key = p256::ecdsa::SigningKey::from_pkcs8_pem(key_pem)
@@ -1241,7 +1139,7 @@ pub fn apple_client_secret(a: &AppleOAuth, key_pem: &str, now: i64) -> Result<St
     let claims = serde_json::json!({
         "iss": a.team_id,
         "iat": now,
-        "exp": now + 300,
+        "exp": now + i64::from(valid),
         "aud": a.issuer,
         "sub": a.client_id,
     });
@@ -1257,8 +1155,10 @@ pub fn apple_client_secret(a: &AppleOAuth, key_pem: &str, now: i64) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signin::settings::Person;
+    use crate::signin::{passkeys, remove_passkey, settings::Person};
     use hgl_ai_kit::ScriptedClock;
+    use std::path::Path;
+    use webauthn_authenticator_rs::{WebauthnAuthenticator as _, softpasskey::SoftPasskey};
 
     fn settings(dir: &Path) -> Settings {
         Settings {
@@ -1291,6 +1191,30 @@ mod tests {
     fn header(a: &Auth, s: &Session) -> String {
         let signed = a.sign(SESSION_COOKIE, &s.id).unwrap();
         format!("{SESSION_COOKIE}={signed}")
+    }
+
+    const OWNER: &str = "owner@example.com";
+
+    fn origin() -> Url {
+        Url::parse("https://console.example.com").unwrap()
+    }
+
+    /// A passkey for the ticket, in a device of its own.
+    fn enrol(a: &Auth, ticket: &str) -> (SoftPasskey, Session) {
+        let mut device = SoftPasskey::new(true);
+        let made = device.do_registration(origin(), a.register_start(ticket).unwrap());
+        let s = a.register_finish(ticket, &made.unwrap()).unwrap();
+        (device, s)
+    }
+
+    /// The owner on a new device, let in by GitHub.
+    fn device(a: &Auth) -> (SoftPasskey, Session) {
+        enrol(a, &a.enrol_ticket(OWNER.into(), &github()))
+    }
+
+    fn sign_in(a: &Auth, device: &mut SoftPasskey) -> Result<Session, AuthError> {
+        let (ask, login) = a.login_start()?;
+        a.login_finish(&login, &device.do_authentication(origin(), ask).unwrap())
     }
 
     fn github() -> Identity {
@@ -1340,13 +1264,13 @@ mod tests {
     fn sessions_follow_the_allow_list() {
         let d = tempfile::tempdir().unwrap();
         let (clock, a) = console(d.path());
-        let s = a.new_session("owner@example.com".into(), "passkey".into());
+        let (mut own, s) = device(&a);
         assert!(a.session(Some(&header(&a, &s))).is_some());
-        a.sign_out(&s.id);
+        a.sign_out(&s).unwrap();
         assert!(a.session(Some(&header(&a, &s))).is_none());
 
         // It ends after `session_days`.
-        let s = a.new_session("owner@example.com".into(), "passkey".into());
+        let s = sign_in(&a, &mut own).unwrap();
         clock.advance(Duration::days(30) - Duration::seconds(1));
         assert!(a.session(Some(&header(&a, &s))).is_some());
         clock.advance(Duration::seconds(1));
@@ -1355,7 +1279,7 @@ mod tests {
         let mut other = settings(d.path());
         other.sign_in.users[0].email = "other@example.com".into();
         let (_, b) = with(other);
-        let s = b.new_session("owner@example.com".into(), "passkey".into());
+        let s = b.new_session(OWNER.into(), PASSKEY.into(), s.passkey);
         assert!(
             b.session(Some(&header(&b, &s))).is_none(),
             "removed from users"
@@ -1366,7 +1290,10 @@ mod tests {
     fn a_restart_takes_back_the_sessions_that_still_hold() {
         let d = tempfile::tempdir().unwrap();
         let (_, a) = console(d.path());
-        let live = a.new_session("owner@example.com".into(), "passkey".into());
+        let (_, live) = device(&a);
+        let (_, out) = device(&a);
+        // The service ends before the hub hears of it.
+        a.sign_out(&out).unwrap();
         let mut old = live.clone();
         old.expires_at = 0;
         let mut gone = live.clone();
@@ -1383,9 +1310,11 @@ mod tests {
             (key.clone(), serde_json::from_value(doc).unwrap()),
             ("old".into(), old),
             ("gone".into(), gone),
+            (session_key(&out.id), out.clone()),
         ];
         b.attach(stored, tx);
         assert_eq!(b.session(Some(&header(&b, &live))), Some(live));
+        assert_eq!(b.session(Some(&header(&b, &out))), None, "signed out");
         let mut sent = Vec::new();
         while let Ok(p) = rx.try_recv() {
             sent.push(match p {
@@ -1395,7 +1324,12 @@ mod tests {
         }
         assert_eq!(
             sent,
-            ["del old".into(), "del gone".into(), format!("put {key}")]
+            [
+                "del old".into(),
+                "del gone".into(),
+                format!("del {}", session_key(&out.id)),
+                format!("put {key}")
+            ]
         );
     }
 
@@ -1425,17 +1359,133 @@ mod tests {
     fn only_a_fresh_sign_in_by_a_passkey_adds_another() {
         let d = tempfile::tempdir().unwrap();
         let (clock, a) = console(d.path());
-        let s = a.new_session("owner@example.com".into(), "passkey".into());
+        let (mut own, s) = device(&a);
+        assert!(a.enrol_known(&s).is_err(), "not by a passkey");
+        let s = sign_in(&a, &mut own).unwrap();
         let t = a.enrol_known(&s).unwrap();
-        assert_eq!(
-            a.enrolling(&t),
-            Some(("owner@example.com".into(), "passkey".into()))
-        );
+        assert_eq!(a.enrolling(&t), Some((OWNER.into(), PASSKEY.into())));
         clock.advance(Duration::minutes(10));
         assert_eq!(a.enrolling(&t), None);
         assert!(a.enrol_known(&s).is_err(), "no longer fresh");
-        let s = a.new_session("owner@example.com".into(), "github:hhenson".into());
-        assert!(a.enrol_known(&s).is_err(), "not by a passkey");
+
+        // The ticket ends with the session that asked for it.
+        let s = sign_in(&a, &mut own).unwrap();
+        let t = a.enrol_known(&s).unwrap();
+        a.register_start(&t).unwrap();
+        a.sign_out(&s).unwrap();
+        assert_eq!(a.enrolling(&t), None);
+        assert!(a.register_start(&t).is_err());
+    }
+
+    #[test]
+    fn one_start_registers_one_passkey() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let t = a.enrol_ticket(OWNER.into(), &github());
+        let ask = a.register_start(&t).unwrap();
+        let made = |ask| SoftPasskey::new(true).do_registration(origin(), ask);
+        let (one, two) = (made(ask.clone()).unwrap(), made(ask).unwrap());
+        // As the first answer has it while it is checked.
+        let reg = a.enrolments.lock().unwrap().get_mut(&t).unwrap().reg.take();
+        assert!(a.register_finish(&t, &two).is_err());
+        a.enrolments.lock().unwrap().get_mut(&t).unwrap().reg = reg;
+        a.register_finish(&t, &one).unwrap();
+        assert!(a.register_finish(&t, &two).is_err());
+        assert_eq!(passkeys(&d.path().join("own")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_lost_device_is_out_without_a_restart() {
+        let d = tempfile::tempdir().unwrap();
+        let own = d.path().join("own");
+        let (_, a) = console(d.path());
+        let (mut lost, by_github) = device(&a);
+        let (mut kept, here) = device(&a);
+        let again = sign_in(&a, &mut lost).unwrap();
+        let ticket = a.enrol_known(&again).unwrap();
+        // It has begun one more sign-in when its passkey is removed, beside the service.
+        let (ask, login) = a.login_start().unwrap();
+        let answer = lost.do_authentication(origin(), ask).unwrap();
+        let ids = |of: &[crate::signin::Known]| of.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&passkeys(&own).unwrap()),
+            [again.passkey.clone(), here.passkey.clone()]
+        );
+        assert_eq!(remove_passkey(&own, &again.passkey).unwrap().user, OWNER);
+        assert!(remove_passkey(&own, &again.passkey).is_err(), "gone");
+
+        assert!(a.login_finish(&login, &answer).is_err());
+        for s in [&by_github, &again] {
+            assert_eq!(a.session(Some(&header(&a, s))), None);
+        }
+        assert_eq!(a.enrolling(&ticket), None);
+        assert!(a.session(Some(&header(&a, &here))).is_some());
+        // The next write of the service does not bring it back.
+        sign_in(&a, &mut kept).unwrap();
+        assert_eq!(
+            ids(&passkeys(&own).unwrap()),
+            std::slice::from_ref(&here.passkey)
+        );
+
+        // A file that cannot be read lets nobody in, and ends no session.
+        let file = own.join("passkeys.json");
+        let text = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(a.session(Some(&header(&a, &here))), None);
+        assert!(
+            a.check().detail.contains("passkeys.json"),
+            "{:?}",
+            a.check()
+        );
+        assert!(sign_in(&a, &mut kept).is_err());
+        std::fs::write(&file, text).unwrap();
+        assert!(a.session(Some(&header(&a, &here))).is_some());
+    }
+
+    #[test]
+    fn the_oldest_started_sign_in_makes_room() {
+        let d = tempfile::tempdir().unwrap();
+        let mut few = settings(d.path());
+        few.sign_in.figures.pending_most = 2;
+        let (clock, a) = with(few);
+        let mut started = Vec::new();
+        for _ in 0..3 {
+            started.push(a.enrol_ticket(OWNER.into(), &github()));
+            clock.advance(Duration::seconds(1));
+        }
+        let good: Vec<bool> = started.iter().map(|t| a.enrolling(t).is_some()).collect();
+        assert_eq!(good, [false, true, true]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_file_that_others_can_write_turns_the_sign_in_off() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("host.toml");
+        let text = format!(
+            "[console]\nport = 0\nurl = 'https://console.example.com'\n[console.sign_in]\n\
+             dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\n",
+            d.path().join("own").display()
+        );
+        std::fs::write(&file, text).unwrap();
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let chmod = |mode| set(&file, mode);
+        set(d.path(), 0o755);
+        chmod(0o644);
+        let live = Arc::new(Live::at(file.clone()));
+        let a = Auth::new(live, Arc::new(ScriptedClock::at_epoch())).unwrap();
+        let (_, s) = device(&a);
+        let cookie = header(&a, &s);
+        assert!(a.session(Some(&cookie)).is_some());
+        chmod(0o664);
+        assert_eq!(a.session(Some(&cookie)), None);
+        assert!(a.oauth_start(Provider::Github).is_err());
+        assert!(a.check().detail.contains("host.toml"), "{:?}", a.check());
+        chmod(0o644);
+        assert!(a.session(Some(&cookie)).is_some());
     }
 
     #[test]
@@ -1478,18 +1528,5 @@ mod tests {
             let (_, a) = console(d.path());
             assert!(a.ready().unwrap_err().to_string().contains("0700"));
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn secrets_need_mode_600() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("s");
-        std::fs::write(&p, "x\n").unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(read_secret(&p).unwrap_err().to_string().contains("0600"));
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(read_secret(&p).unwrap(), "x");
     }
 }

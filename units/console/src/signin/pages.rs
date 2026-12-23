@@ -370,8 +370,8 @@ pub async fn register_finish(
     match app.auth.register_finish(&t, &cred) {
         Ok(s) => {
             // The session that asked for one more passkey ends with it.
-            if let Some(old) = session(&app, &h) {
-                app.auth.sign_out(&old.id);
+            if let Some(Err(e)) = session(&app, &h).map(|old| app.auth.sign_out(&old)) {
+                return json_auth_error(e);
             }
             signed_in(&app, &s, ENROL_COOKIE)
         }
@@ -414,7 +414,9 @@ pub async fn signout(State(app): AppState, h: HeaderMap, Form(f): Form<CsrfForm>
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
-    app.auth.sign_out(&s.id);
+    if let Err(e) = app.auth.sign_out(&s) {
+        return json_auth_error(e);
+    }
     with_cookies(
         Redirect::to("/").into_response(),
         [Ok(app.auth.clear_cookie(SESSION_COOKIE))],

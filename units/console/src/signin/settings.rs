@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ops::RangeInclusive, path::PathBuf};
 use chrono::Duration;
 use serde::{Deserialize, de::DeserializeOwned};
 use toml::{Table, Value};
+use url::{Host, Url};
 
 use crate::{redact::single_line, settings::unknown};
 
@@ -29,6 +30,8 @@ pub struct Figures {
     /// Minutes for which a started sign-in or enrolment stays valid, and after a sign-in
     /// by a passkey in which another one can be added.
     pub pending_minutes: u32,
+    /// How many started sign-ins of a kind are kept at most. One more ends the oldest.
+    pub pending_most: u32,
     /// Seconds in which a provider answers.
     pub provider_seconds: u32,
     /// Hours for which a provider's signing keys are kept at most, whatever it says.
@@ -39,6 +42,8 @@ pub struct Figures {
     pub keys_again_seconds: u32,
     /// Seconds by which a provider's clock may differ.
     pub clock_leeway_seconds: u32,
+    /// Seconds for which a client secret made for Apple is valid.
+    pub apple_secret_seconds: u32,
 }
 
 impl Default for Figures {
@@ -46,20 +51,23 @@ impl Default for Figures {
         Self {
             session_days: 30,
             pending_minutes: 10,
+            pending_most: 1000,
             provider_seconds: 15,
             keys_hours: 24,
             keys_unstated_minutes: 60,
             keys_again_seconds: 60,
             clock_leeway_seconds: 60,
+            apple_secret_seconds: 300,
         }
     }
 }
 
 type Slot = fn(&mut Figures) -> &mut u32;
 
-const FIGURES: [(&str, RangeInclusive<u32>, Slot); 7] = [
+const FIGURES: [(&str, RangeInclusive<u32>, Slot); 9] = [
     ("session_days", 1..=365, |f| &mut f.session_days),
     ("pending_minutes", 1..=60, |f| &mut f.pending_minutes),
+    ("pending_most", 10..=100_000, |f| &mut f.pending_most),
     ("provider_seconds", 1..=120, |f| &mut f.provider_seconds),
     ("keys_hours", 1..=168, |f| &mut f.keys_hours),
     ("keys_unstated_minutes", 1..=1440, |f| {
@@ -70,6 +78,9 @@ const FIGURES: [(&str, RangeInclusive<u32>, Slot); 7] = [
     }),
     ("clock_leeway_seconds", 0..=300, |f| {
         &mut f.clock_leeway_seconds
+    }),
+    ("apple_secret_seconds", 60..=3600, |f| {
+        &mut f.apple_secret_seconds
     }),
 ];
 
@@ -281,9 +292,18 @@ impl SignIn {
             whole.ok_or("not an absolute path".into())
         });
         take(table, "users", &mut self.users, bad, checked);
-        take(table, "github", &mut self.github, bad, |v| Ok(Some(v)));
-        take(table, "apple", &mut self.apple, bad, |v| Ok(Some(v)));
-        take(table, "google", &mut self.google, bad, |v| Ok(Some(v)));
+        take(table, "github", &mut self.github, bad, |v: GithubOAuth| {
+            private(&[&v.authorize_url, &v.token_url, &v.api_url])?;
+            Ok(Some(v))
+        });
+        take(table, "apple", &mut self.apple, bad, |v: AppleOAuth| {
+            private(&[&v.authorize_url, &v.token_url, &v.jwks_url])?;
+            Ok(Some(v))
+        });
+        take(table, "google", &mut self.google, bad, |v: GoogleOAuth| {
+            private(&[&v.authorize_url, &v.token_url, &v.jwks_url])?;
+            Ok(Some(v))
+        });
         let default = Figures::default();
         for (name, range, slot) in &FIGURES {
             let own = slot(&mut self.figures);
@@ -363,6 +383,24 @@ impl SignIn {
         let l = lower(login);
         !(self.users.iter()).any(|u| u.github.as_deref() == Some(l.as_str()))
     }
+}
+
+/// A provider's addresses carry secrets, and its answers say who signs in. So they are
+/// `https`, or on this host.
+fn private(addresses: &[&str]) -> Result<(), String> {
+    for address in addresses {
+        let url = Url::parse(address).map_err(|e| format!("{address}: {e}"))?;
+        let here = match url.host() {
+            Some(Host::Domain(name)) => name == "localhost",
+            Some(Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if url.scheme() != "https" && !(url.scheme() == "http" && here) {
+            return Err(format!("{address} is not an https address"));
+        }
+    }
+    Ok(())
 }
 
 /// Take a good value of `name`, or the default of one that is left out.
@@ -584,6 +622,26 @@ jwks_url = "https://google.example/keys"
         assert_eq!(c.figures.pending_minutes, 5);
         c.figures.pending_minutes = good.figures.pending_minutes;
         assert_eq!(c, good);
+
+        // A provider is asked over TLS, or on this host.
+        for (host, taken) in [
+            ("http://p.example", false),
+            ("http://127.0.0.1.p.example", false),
+            ("ftp://127.0.0.1", false),
+            ("http://127.0.0.1:1", true),
+            ("http://localhost", true),
+            ("https://p.example", true),
+        ] {
+            let (c, bad) = read(&format!(
+                "[github]\nclient_id = 'g'\nsecret_file = '/g'\ntoken_url = '{host}/t'\n\
+                 authorize_url = 'https://p.example'\napi_url = 'https://p.example'"
+            ));
+            assert_eq!(
+                (c.github.is_some(), bad.is_empty()),
+                (taken, taken),
+                "{host}"
+            );
+        }
 
         // One that is gone has its default again: nobody may sign in.
         c.apply(None, &mut Vec::new());

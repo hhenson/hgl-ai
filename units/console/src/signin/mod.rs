@@ -6,6 +6,7 @@ mod jwt;
 pub mod keep;
 mod pages;
 pub mod settings;
+mod store;
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use axum::{
 
 pub use auth::{Auth, Session};
 pub use pages::{Refused, poster, session};
+pub use store::{Known, passkeys, remove_passkey};
 
 use crate::web::App;
 
