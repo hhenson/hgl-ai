@@ -266,7 +266,33 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
         said.contains("from owner, relayed by the operator"),
         "{said}"
     );
+
+    // A decision by command, its correction, and a change of the rules from the thread.
+    let decide = [
+        "thread",
+        "decide",
+        &c,
+        "--line",
+        "Weekly.",
+        "--message",
+        "start-1",
+    ];
+    let done = text(&command(&decide).output().unwrap());
+    let decision = done.split("decision ").nth(1).unwrap();
+    let decision = decision.split(' ').next().unwrap();
+    let t = until(&mut record, |t| t["decisions"][0]["id"] == decision).await;
+    assert_eq!(t["messages"][0]["via"], "slack");
+    let correct = ["thread", "correct", &c, decision, "--issue", "demo#7"];
+    text(&command(&correct).output().unwrap());
+    until(&mut record, |t| t["decisions"][0]["issue"] == "demo#7").await;
+    let changed = json!({ "revision": 45, "keys": ["fleet.open_prs.demo"], "thread": c,
+        "stamp": "20261218T182000Z", "reason": "demo may have 6" });
+    let changed = Draft::new("evt.rules.changed", changed).id("rules-rev-45");
+    writer.publish(changed).await.unwrap();
+    until(&mut record, |t| t["changes"][0]["id"] == "rules-rev-45").await;
+
     let show = text(&command(&["thread", "show", &c]).output().unwrap());
+    assert!(show.contains(&format!("{decision}, ")) && show.contains("(demo#7): Weekly."));
     assert!(show.contains("The card's wording is on page 3.") && show.contains("Do so."));
     let close = ["thread", "override", "close", &c, "--reason", "a test"];
     text(&command(&close).output().unwrap());

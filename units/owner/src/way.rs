@@ -133,9 +133,12 @@ impl Order {
         };
         let thread = value["value"]["id"].as_str();
         let thread = thread.map(|t| format!("{t}: ")).unwrap_or_default();
+        let decision = value["value"]["decision"].as_str();
+        let decision = decision.map(|d| format!(", decision {d}"));
+        let decision = decision.unwrap_or_default();
         Ok(Done::new(
             value.clone(),
-            format!("{thread}{what} {state} ({id})\n"),
+            format!("{thread}{what} {state}{decision} ({id})\n"),
         ))
     }
 }

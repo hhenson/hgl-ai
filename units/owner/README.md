@@ -4,10 +4,11 @@ First slice of hgl-ai#2397: an agent's question becomes one thread, the owner's 
 recorded on it once, and its seat gets the answer as a note. Conversations too.
 
 - Provides `doc.owner.thread.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
-  `req.owner.answer.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`,
+  `evt.owner.decided.v1`, `req.owner.answer.v1` (all but its type `record`, hgl-ai#3977), the notes `note.answer.v1` and `note.said.v1`, the kit's `health`,
   and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
-  `doc.rules.v2` (the controller's and the architect's seat) and its own two events.
+  `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the controller's and the
+  architect's seat) and its own first two events.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -35,6 +36,24 @@ message, request, health check or start. The health check `inputs` names what is
 - The operator's request must say `relayed`, and a face's must not. The record, the event and
   the note say it too.
 
+## What a thread records for search
+
+- **`projects`:** the repositories of the thread's issue, of each change and of each link of a
+  message, where they are written `repo#n`. None goes again. At its start the unit gives them
+  to each thread that lacks them.
+- **`via`,** on the owner's messages, from the sender that the hub proved: console is `page`,
+  slack is `slack`, the operator is `terminal`.
+- **`decisions`:** an answer makes one by itself, `by: owner`: the question's title with the
+  option taken. `decide` makes one, `correct` changes its line or its issue, `strike` says that
+  it does not hold. Their line is `by: operator` where it is relayed. A decision with no issue
+  of its own has the thread's. One that is replaced says so in its own thread, and is not
+  replaced twice.
+- **`changes`:** each `evt.rules.changed` that names the thread, `by: command`.
+
+`decide`, `correct` and `strike` go as an answer does, with `evt.owner.decided` in step 4 and no
+note. What the event says is fixed in the pending document before the record is written. An
+answer has its own event and none of these.
+
 ## Documents of its own
 
 A record is bounded. What it shortens or drops is kept whole beside it, since the hub holds
@@ -45,7 +64,9 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
-| `doc.owner.pending.<request>` | An input that is not finished |
+| `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
+| `doc.owner.change.<thread>.<change>` | A change that the record dropped |
+| `doc.owner.pending.<request>` | An input that is not finished, and what a decision's event says |
 | `doc.owner.note.<note>` | The thread and the message that a note carries |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
@@ -61,13 +82,16 @@ hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-f
 hgl-ai thread say ID --body TEXT
 hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
 hgl-ai thread close ID
+hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE]
+hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
+hgl-ai thread strike ID DECISION
 hgl-ai thread override close THREAD --reason REASON
 hgl-ai thread override skip|unskip MESSAGE --reason REASON
 hgl-ai thread serve | health
 ```
 
-`answer`, `say`, `start` and `close` are the owner's words as the operator relays them, with
-`--user` (default `owner`), `--handle` and `--id`. They and `override` connect with `[hub]` of
+`answer`, `say`, `start`, `close`, `decide`, `correct` and `strike` are the owner's words as the
+operator relays them, with `--user` (default `owner`), `--handle` and `--id`. They and `override` connect with `[hub]` of
 the host file, and `serve` with `[owner.hub]`. With no answer in time the outcome is not known:
 ask again with the `--id` that the command prints.
 
@@ -86,6 +110,8 @@ shows the values in force.
 | Key | Default | Range | |
 | --- | --- | --- | --- |
 | `messages_kept` | 50 | 1 to 500 | The newest messages in a record |
+| `decisions_kept` | 50 | 1 to 500 | The decisions in a record, those written last |
+| `changes_kept` | 50 | 1 to 500 | The changes in a record, those recorded last |
 | `text_kib` | 16 | 1 to 64 | One text in a record |
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |

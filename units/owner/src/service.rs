@@ -24,6 +24,9 @@ use crate::{
 const QUESTION: &str = "evt.roles.question";
 /// What became of a note, the unit's own among them.
 const NOTE: &str = "evt.bridge.note";
+/// A change of the rules, which can name the thread that it comes from.
+const RULES_CHANGED: &str = "evt.rules.changed";
+const READ: [&str; 5] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED];
 const INPUT: &str = "req.owner.answer";
 
 struct Owner {
@@ -33,7 +36,11 @@ struct Owner {
 }
 
 pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
-    match store::resume(hub.as_ref(), &live.refresh().limits()).await {
+    let ready = async {
+        store::resume(hub.as_ref(), &live.refresh().limits()).await?;
+        store::find_projects(hub.as_ref()).await
+    };
+    match ready.await {
         Ok(()) => {}
         Err(Error::Hub(e)) => return Err(e),
         Err(Error::Refused(why)) => return Err(HubError::Invalid(why.0)),
@@ -44,7 +51,7 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
-        .consume(&[QUESTION, ANSWER, SAID, NOTE])
+        .consume(&READ)
         .ways(&[CLOSE])
         .start(unit)
         .await
@@ -94,7 +101,7 @@ impl Unit for Owner {
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
         let kind = msg.env.kind.as_str();
-        if ![QUESTION, ANSWER, SAID, NOTE].contains(&kind) {
+        if !READ.contains(&kind) {
             return Handled::Refused(format!("{kind} is not read here"));
         }
         if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
@@ -108,6 +115,7 @@ impl Unit for Owner {
         let done = match kind {
             QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
+            RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
             _ => store::deliver(hub, msg, &limits).await,
         };
         match done {
@@ -131,7 +139,11 @@ impl Unit for Owner {
         }
         match store::take(hub, msg, &self.live.refresh().limits()).await {
             Ok(Outcome::Taken(taken)) => {
-                let reply = Reply::value(json!({ "id": taken.thread }));
+                let mut value = json!({ "id": taken.thread });
+                if let Some(decision) = taken.decision {
+                    value["decision"] = json!(decision);
+                }
+                let reply = Reply::value(value);
                 if taken.repeated {
                     reply.repeated()
                 } else {
