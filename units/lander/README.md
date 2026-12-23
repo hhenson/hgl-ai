@@ -12,6 +12,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    under the repository's lease before the reply. A repeat changes nothing.
    An ask that names another task than Forge does is refused, or ended if
    Forge names the task later.
+   A refusal with `"value": {"again": true}` is a fault of the lander: a lost
+   lease, a hub fault, unusable landing settings, or an earlier push or refusal
+   that is not settled. It says nothing of the change. Ask again later under a new
+   ID, as the hub keeps the answer to the old one (#3407).
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
    on `main` ends the ask.

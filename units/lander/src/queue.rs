@@ -12,6 +12,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const OVERDUE_AFTER: u64 = 30 * 60;
 
+/// Why the lander cannot take an ask now. It says nothing of the ask, which can
+/// be taken later (#3407).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotNow(pub &'static str);
+
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotNow {}
+
+const PENDING: NotNow = NotNow("settle the pending push first");
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandAsk {
     pub repo: String,
@@ -375,13 +390,11 @@ impl Queue {
             return Ok(());
         }
         ensure!(m.place.seq > self.through, "invalid REQ position");
+        // Before the ask is judged: the push can end the entry it would meet.
+        ensure!(!self.asks.iter().any(|a| a.under_way), PENDING);
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
             ensure!(current.issue == issue, "task binding changed");
         }
-        ensure!(
-            !self.asks.iter().any(|a| a.under_way),
-            "settle the pending push first"
-        );
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
             current.bump()?;
         } else {
@@ -430,7 +443,7 @@ impl Queue {
 
     /// Whether this entry can be refused. A push must be settled first.
     pub fn refusable(&self, expected: &LandAsk) -> Result<()> {
-        ensure!(!expected.under_way, "settle the pending push first");
+        ensure!(!expected.under_way, PENDING);
         self.position(expected).map(drop)
     }
 

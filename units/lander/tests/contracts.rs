@@ -103,8 +103,14 @@ fn one_attempt_at_a_time_and_a_lost_response_freezes_the_queue() {
     let mut m = request();
     m.env.id = "another".into();
     let front = q.asks()[0].clone();
-    assert!(q.apply(&m, intake()).is_err());
+    let not_now = |e: anyhow::Error| e.is::<hgl_ai_lander::queue::NotNow>();
+    assert!(not_now(q.apply(&m, intake()).unwrap_err()));
+    // The push can end the entry of the other task, so this is not judged yet.
+    let mut rebound = m.clone();
+    rebound.env.about.as_mut().unwrap().issue = Some(9999);
+    assert!(not_now(q.apply(&rebound, intake()).unwrap_err()));
     q.settle(&front, false).unwrap();
+    assert!(!not_now(q.clone().apply(&rebound, intake()).unwrap_err()));
     q.apply(&m, intake()).unwrap();
     assert_eq!(q.asks()[0].revision, 5);
     assert_eq!(q.asks()[0].request, front.request);

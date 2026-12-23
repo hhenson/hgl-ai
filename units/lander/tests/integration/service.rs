@@ -1130,12 +1130,77 @@ async fn an_ask_that_names_no_task_or_an_unserved_repository_is_refused() -> Res
         let reply = fleet.ask("coordinator", request).await?;
         assert_eq!(reply.state, Said::Refused);
         assert!(reply.reason.as_ref().unwrap().contains(why), "{reply:?}");
+        assert_eq!(reply.value, None, "{reply:?}");
     }
     assert_eq!(fleet.asks().await?, json!([]));
     // The intake time of the ask, not a clock reading of the lander.
     fleet.ask("coordinator", fleet.landing()).await?;
     let asked = fleet.asks().await?[0]["asked_at"].clone();
     assert_eq!(asked, utc_stamp(fleet.clock.now()));
+    running.stop().await?;
+    Ok(())
+}
+
+/// The refusal says that the ask can be taken later.
+fn not_now(reply: &Reply, why: &str) {
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    assert_eq!(reply.value, Some(json!({"again":true})), "{reply:?}");
+    assert!(reply.reason.as_ref().unwrap().contains(why), "{reply:?}");
+}
+
+/// hgl-ai#3407: the coordinator would take a plain refusal as the end of the task.
+#[tokio::test]
+async fn a_fault_of_the_lander_is_no_refusal_of_the_change() -> Result<()> {
+    // The lease cannot be taken. Or the ask is not saved, that lease is let go
+    // and the next one cannot be taken.
+    for cuts in [&[0][..], &[1, 1]] {
+        let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (_, running) = fleet.start(fleet.site()).await?;
+        for after in cuts {
+            hub.cut(KEY, *after);
+        }
+        not_now(&fleet.ask("coordinator", fleet.landing()).await?, "hub");
+        assert_eq!(fleet.asks().await?, json!([]));
+        // The hub keeps the answer to an id, so the next ask has its own.
+        fleet.clock.advance(seconds(600));
+        let next = fleet.landing().id("land-34-2");
+        let taken = fleet.ask("coordinator", next).await?;
+        assert_eq!(taken.state, Said::Accepted, "{cuts:?} {taken:?}");
+        assert_eq!(fleet.asks().await?[0]["request"], "land-34-2");
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unusable_landing_settings_are_no_refusal_of_the_change() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Pass).await?;
+    let (_, running) = fleet.start(fleet.site()).await?;
+    let file = fleet.dir.path().join("landing.toml");
+    let good = std::fs::read_to_string(&file)?;
+    std::fs::write(&file, "[landing")?;
+    let reply = fleet.ask("coordinator", fleet.landing()).await?;
+    not_now(&reply, "invalid landing TOML");
+    std::fs::write(&file, good)?;
+    let next = fleet.landing().id("land-34-2");
+    let taken = fleet.ask("coordinator", next).await?;
+    assert_eq!(taken.state, Said::Accepted, "{taken:?}");
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_ask_during_a_push_is_to_be_asked_again() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, saved).await;
+    let mut other = fleet.landing_of("land-35", 35, &fleet.rig.staged.head);
+    other.about.as_mut().unwrap().issue = Some(13);
+    let reply = fleet.ask("coordinator", other).await?;
+    not_now(&reply, "settle the pending push first");
+    assert_eq!(fleet.asks().await?.as_array().unwrap().len(), 1);
     running.stop().await?;
     Ok(())
 }

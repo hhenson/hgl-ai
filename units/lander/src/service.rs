@@ -10,7 +10,7 @@ use crate::{
     journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
     plan::{self, State},
-    queue::{LandAsk, Withdrawal, public_key},
+    queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
@@ -165,6 +165,22 @@ fn landing_file(s: &Settings) -> Result<Value> {
 
 fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
+}
+
+/// A fault of this lander. It says nothing of the change, so the refusal is
+/// marked, and the asker asks again under a new id (#3407): the hub keeps the
+/// answer to this one.
+fn not_now(e: &anyhow::Error) -> bool {
+    lease_lost(e) || e.is::<NotNow>()
+}
+
+fn no(e: &anyhow::Error) -> Reply {
+    if !not_now(e) {
+        return Reply::refused(redact(&e.to_string()));
+    }
+    let mut reply = Reply::refused(redact(&format!("{e:#}")));
+    reply.value = Some(json!({"again": true}));
+    reply
 }
 
 /// Only the coordinator asks by itself. Everybody else who can ask brings the
@@ -331,8 +347,9 @@ impl Lander {
         );
         let intake = msg.accepted_at().context("the ask has no intake time")?;
         let s = self.settings.current();
+        let landing = landing_file(&s).context(NotNow("the lander has no usable settings"))?;
         ensure!(
-            landing_file(&s)?["github"]["gate"].get(repo).is_some(),
+            landing["github"]["gate"].get(repo).is_some(),
             "no landing settings for this repository"
         );
         let task = self.history.lock().await.task_of(repo, pr);
@@ -345,7 +362,8 @@ impl Lander {
         let mut slot = r.slot.lock().await;
         let mut tries = 0;
         loop {
-            let journal = self.journal(&mut slot, repo, &s.figures).await?;
+            let journal = self.journal(&mut slot, repo, &s.figures).await;
+            let journal = journal.context(NotNow("the lander cannot open its queue"))?;
             let result = async {
                 // Sent before its sender knew of the drop (#3384).
                 if msg.env.sender == "coordinator" && !journal.queue().accepted(msg) {
@@ -368,7 +386,8 @@ impl Lander {
                         kind: "BLOCKED",
                     };
                     let body = refused(&old, end, &wrong_task(task), None);
-                    journal.refuse(&old, body).await?;
+                    let ended = journal.refuse(&old, body).await;
+                    ended.context(NotNow("the earlier ask is not ended yet"))?;
                 }
                 journal.enqueue(msg, intake).await
             }
@@ -1362,7 +1381,7 @@ impl Unit for Front {
         }
         match self.0.take_ask(msg).await {
             Ok(reply) => reply,
-            Err(e) => Reply::refused(redact(&e.to_string())),
+            Err(e) => no(&e),
         }
     }
 
