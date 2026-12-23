@@ -114,18 +114,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
             }
             _ => {
                 // Another writer has the forge's database, longer than the check may take.
-                let mut db = Command::new("sqlite3")
-                    .args(["-batch", "-init", "/dev/null"])
-                    .arg(forge.path("forge.db"))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                let ask = db.stdin.as_mut().unwrap();
-                ask.write_all(b".timeout 30000\nBEGIN IMMEDIATE;\n.print held\n")
-                    .unwrap();
-                ask.flush().unwrap();
-                db.stdout.as_mut().unwrap().read_exact(&mut [0; 5]).unwrap();
+                let db = holds_database(&forge);
                 r.set("check_limit = \"1s\"\ndatabase_wait = \"60s\"");
                 other = Some(db);
             }
@@ -133,8 +122,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
         r.open("before");
         let done = push.wait_with_output();
         if let Some(mut db) = other {
-            drop(db.stdin.take());
-            db.wait().unwrap();
+            assert!(db.wait().unwrap().success());
         }
         assert!(!done.unwrap().status.success(), "{what}");
         r.assert_unmoved(what);
