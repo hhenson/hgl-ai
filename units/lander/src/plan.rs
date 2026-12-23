@@ -10,7 +10,7 @@ use crate::{
     standing::{self, Status, Unmet, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Draft, Hub, Message};
+use hgl_ai_kit::{Draft, Hub, HubError, Message};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,6 +103,20 @@ pub fn recipe_rev(text: &[u8]) -> u64 {
     u64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) >> 1
 }
 
+/// The builder's answer to a gate request. The hub keeps it for the request's
+/// id, so a request that was not taken is sent again under another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Told {
+    Accepted,
+    /// It was too late for the builder, which never saw it.
+    Late,
+    /// The builder can also say this for a short fault of its own.
+    Refused(String),
+}
+
+/// By the id of the gate request, with the ask that it is for.
+pub type Asked = BTreeMap<String, (String, Told)>;
+
 pub struct Gate<'a> {
     pub ask: &'a LandAsk,
     pub staged: &'a Staged,
@@ -114,12 +128,15 @@ pub struct Gate<'a> {
     pub originals: &'a [&'a Message],
     /// The EVT place that began the head's current visit.
     pub after: u64,
+    pub asked: &'a Asked,
 }
 
 pub enum State {
     Pass(Work),
-    /// No statement yet. Send this request unless it is accepted already.
+    /// Send this request.
     Open(Box<Draft>),
+    /// The builder took this build, and has not answered.
+    Building(String),
     /// Built, and the tests have not answered.
     Testing(String),
 }
@@ -193,7 +210,7 @@ impl Gate<'_> {
 
     /// A pass of this head on this main, whoever asked for it. The newest
     /// that still stands: the records behind both statements are read.
-    async fn pass(&self, hub: &dyn Hub, platform: &str) -> Option<Work> {
+    async fn pass(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
         for verdict in self.events("tester", "evt.tester.verdict").rev() {
             let Some(built) = self
                 .events("builder", "evt.builder.built")
@@ -217,17 +234,24 @@ impl Gate<'_> {
                 packed: &packed,
                 change: self.change,
             };
-            if want.verdict_state(hub, built, verdict).await.is_ok() {
-                return Some(Work {
-                    build: built.place.seq,
-                    verdict: verdict.place.seq,
-                    build_recipe,
-                    test_recipe: self.test_recipe,
-                    packed,
-                });
+            match want.verdict_state(hub, built, verdict).await {
+                Ok(_) => {
+                    return Ok(Some(Work {
+                        build: built.place.seq,
+                        verdict: verdict.place.seq,
+                        build_recipe,
+                        test_recipe: self.test_recipe,
+                        packed,
+                    }));
+                }
+                // Unread is not refuted: the next look reads it again.
+                Err(e) if e.is::<HubError>() => {
+                    return Err(e.context("a pass of this gate is unread"));
+                }
+                Err(_) => {}
             }
         }
-        None
+        Ok(None)
     }
 
     /// The newest build of this gate from before the branch's present visit, and
@@ -252,11 +276,12 @@ impl Gate<'_> {
 
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
-        if let Some(work) = self.pass(hub, platform).await {
+        if let Some(work) = self.pass(hub, platform).await? {
             return Ok(State::Pass(work));
         }
         let mut after = String::new();
         let mut seen = BTreeSet::new();
+        let mut refused = false;
         loop {
             let request = self.request(platform, &after)?;
             let id = request.body["id"].as_str().expect("build id").to_owned();
@@ -271,7 +296,19 @@ impl Gate<'_> {
                 .statements("builder", "evt.builder.built")
                 .find(|b| b["id"] == id)
             else {
-                return Ok(State::Open(Box::new(request)));
+                let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
+                match sent.map(|(_, told)| told) {
+                    None => return Ok(State::Open(Box::new(request))),
+                    Some(Told::Accepted) => return Ok(State::Building(id)),
+                    Some(Told::Late) => {}
+                    // Said twice, it is about the request.
+                    Some(Told::Refused(why)) if refused => {
+                        return Err(unasked(platform, "build", why));
+                    }
+                    Some(Told::Refused(_)) => refused = true,
+                }
+                after = id;
+                continue;
             };
             ensure!(stated(b) == platform, "a gate built on another platform");
             if any_replaced(&records(hub, BUILD, &id).await?) {
@@ -368,7 +405,7 @@ fn lacks(platform: &str, what: &str, reason: &str) -> Unmet {
 }
 
 /// The status shows it as missing. The ask ends: a new one asks again.
-pub fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
+fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
     lacks(platform, what, reason).into()
 }
 
@@ -545,6 +582,7 @@ mod tests {
                 change: None,
                 originals: &[],
                 after: visit,
+                asked: &Asked::new(),
             }
             .request(platform, after)
             .unwrap()
@@ -603,6 +641,7 @@ mod tests {
                 change: None,
                 originals: &originals,
                 after,
+                asked: &Asked::new(),
             };
             gate.earlier(&platform)
         };
@@ -612,6 +651,59 @@ mod tests {
         assert_eq!(named(&built, 6), None);
         built.body["base_sha"] = json!("e".repeat(40));
         assert_eq!(named(&built, 7), None);
+        Ok(())
+    }
+
+    /// hgl-ai#3325: the hub keeps the first answer to an id for a day.
+    #[tokio::test]
+    async fn a_request_that_the_builder_did_not_take_is_sent_under_another_id() -> Result<()> {
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let hub = hub.connect("lander");
+        let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
+            "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1}))?;
+        let staged = Staged {
+            pr: 34,
+            main: "b".repeat(40),
+            head: ask.head.clone(),
+            tree: "c".repeat(40),
+            merge: "d".repeat(40),
+        };
+        let state = async |asked: &Asked| {
+            let gate = Gate {
+                ask: &ask,
+                staged: &staged,
+                unit: "tree",
+                test_recipe: 1,
+                change: None,
+                originals: &[],
+                after: 0,
+                asked,
+            };
+            gate.state(&hub, "linux-x86_64").await
+        };
+        let mut asked = Asked::new();
+        let refused = || Told::Refused("hub unreachable".into());
+        // However often it is late. One refusal is not the last word.
+        for told in [Told::Late, refused(), Told::Late, refused()] {
+            let State::Open(request) = state(&asked).await? else {
+                panic!("no request after {asked:?}");
+            };
+            let id = request.id.clone().unwrap();
+            assert_eq!(asked.insert(id, ("land-1".into(), told)), None);
+        }
+        let e = state(&asked).await.err().unwrap();
+        assert!(e.to_string().contains("not run: hub unreachable"), "{e}");
+        assert!(ends_ask(&e));
+        let State::Open(request) = state(&Asked::new()).await? else {
+            panic!("no request");
+        };
+        let id = request.id.clone().unwrap();
+        let taken = Asked::from([(id, ("land-1".into(), Told::Accepted))]);
+        let State::Building(id) = state(&taken).await? else {
+            panic!("not under way");
+        };
+        assert_eq!(request.body["id"], json!(id));
         Ok(())
     }
 
@@ -631,6 +723,7 @@ mod tests {
                 tree: "c".repeat(40),
                 merge: "d".repeat(40),
             };
+            let asked = Asked::new();
             let mut gate = Gate {
                 ask: &ask,
                 staged: &staged,
@@ -639,6 +732,7 @@ mod tests {
                 change: None,
                 originals: &[],
                 after: 0,
+                asked: &asked,
             };
             let State::Open(first) = gate.state(&hub.connect("lander"), "linux-x86_64").await?
             else {

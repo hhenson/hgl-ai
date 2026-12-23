@@ -8,9 +8,10 @@ use crate::{
     evidence::{Target, complete_originals},
     git::{GitWorkspace, full_head},
     history::{History, View, is_fact},
+    hygiene,
     journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
     landing::{MAIN, Remotes, Staged, pull_ref},
-    plan::{self, State},
+    plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
     risk, schema,
@@ -39,8 +40,13 @@ const CLOSED: &str = "override merge stays closed until the forge verifies the p
 /// forge a landing needs the receiver's answer (#2962).
 #[async_trait]
 pub trait Site: Send + Sync {
-    /// `held` is what this gave before. Keep it while it still fits.
-    async fn remotes(&self, repo: &str, s: &Settings, held: Option<Remotes>) -> Result<Remotes>;
+    /// `held` is what this gave before. `None`: it still fits.
+    async fn remotes(
+        &self,
+        repo: &str,
+        s: &Settings,
+        held: Option<&Remotes>,
+    ) -> Result<Option<Remotes>>;
 }
 
 /// The hosts that the settings name.
@@ -48,11 +54,16 @@ pub struct Hosts;
 
 #[async_trait]
 impl Site for Hosts {
-    async fn remotes(&self, repo: &str, s: &Settings, held: Option<Remotes>) -> Result<Remotes> {
+    async fn remotes(
+        &self,
+        repo: &str,
+        s: &Settings,
+        held: Option<&Remotes>,
+    ) -> Result<Option<Remotes>> {
         let (forge, mirror) = (s.forge.endpoint(repo)?, s.mirror.endpoint(repo)?);
         match held {
-            Some(r) if r.forge == forge && r.mirror == mirror => Ok(r),
-            _ => Remotes::new(forge, mirror).await,
+            Some(r) if r.forge == forge && r.mirror == mirror => Ok(None),
+            _ => Remotes::new(forge, mirror).await.map(Some),
         }
     }
 }
@@ -79,8 +90,7 @@ struct Lane {
     repo: String,
     remotes: Option<Remotes>,
     mark: Option<String>,
-    /// Gate requests by their id, with the ask: accepted, or refused and why.
-    asked: BTreeMap<String, (String, Option<String>)>,
+    asked: plan::Asked,
     /// The last status of each ask.
     told: BTreeMap<String, Value>,
     /// Loaded again after an error.
@@ -89,6 +99,9 @@ struct Lane {
     unproven: BTreeMap<String, String>,
 }
 
+/// The kit's answer for a unit that a request reached after its `until`
+/// (kit/src/service.rs).
+const LATE: &str = "late: received after its until";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The health check has the reason.
@@ -577,16 +590,18 @@ impl Lander {
     async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
         let s = self.settings.current();
         let r = self.repo(&lane.repo);
-        let held = lane.remotes.take();
-        let before = held.as_ref().map(|r| r.ws.path().to_owned());
-        let mut remotes = self.site.remotes(&lane.repo, &s, held).await?;
+        // An error leaves the workspace, with the history that it has fetched.
+        let held = lane.remotes.as_ref();
+        let new = self.site.remotes(&lane.repo, &s, held).await?;
+        if let Some(new) = new {
+            lane.remotes = Some(new);
+            lane.mark = None;
+        }
+        let remotes = lane.remotes.as_mut().context("no Git remotes")?;
         remotes
             .ws
             .set_timeout(std::time::Duration::from_secs(s.figures.git_seconds.into()));
-        if before.as_deref() != Some(remotes.ws.path()) {
-            lane.mark = None;
-        }
-        let remotes = &*lane.remotes.insert(remotes);
+        let remotes = &*remotes;
         let mut trouble = None;
         let asks = {
             let mut slot = r.slot.lock().await;
@@ -641,6 +656,7 @@ impl Lander {
         let mut gating = false;
         for (i, ask) in asks.iter().enumerate() {
             let place = (i + 1, asks.len());
+            self.keep_lease(&lane.repo, &r, &s).await?;
             match self.consider(lane, &r, &s, ask, place, &mut gating).await {
                 Ok(Next::Waits) => {}
                 Ok(Next::Again) => return Ok((true, None)),
@@ -650,6 +666,25 @@ impl Lander {
             }
         }
         Ok((false, trouble.or(unseen.err().map(|e| format!("{e:#}")))))
+    }
+
+    /// Asks that only wait can take longer than the lease, one after another.
+    async fn keep_lease(&self, repo: &str, r: &Repo, s: &Settings) -> Result<()> {
+        let mut slot = r.slot.lock().await;
+        let slot = &mut *slot;
+        let Some(journal) = slot.journal.as_mut() else {
+            return Ok(());
+        };
+        let share = (slot.lease_seconds / s.figures.lease_refreshes).max(1);
+        let left = journal.until() - self.now();
+        if left > seconds(slot.lease_seconds.saturating_sub(share)) {
+            return Ok(());
+        }
+        if let Err(e) = journal.refresh().await {
+            self.let_go(repo, slot).await;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Ask the receiver for the visit of each head that Forge has told of
@@ -913,6 +948,11 @@ impl Lander {
             j.standing.take(1, closes);
             return Ok(j);
         }
+        let clean = hygiene::check(ws, &staged).await?;
+        if clean.is_err() {
+            j.standing.take(1, clean);
+            return Ok(j);
+        }
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -1018,6 +1058,11 @@ impl Lander {
             change: change.as_ref(),
             originals: &originals,
             after,
+            asked: &lane.asked,
+        };
+        let past = |platform: &str| {
+            let past = gate.earlier(platform);
+            past.map_or(String::new(), |why| format!(" ({why})"))
         };
         let mut waits = Vec::new();
         for platform in &unit.platforms {
@@ -1029,22 +1074,14 @@ impl Lander {
                     j.gating = true;
                     waits.push(format!("{platform}: tests of {id} not in"));
                 }
-                State::Open(request) => {
-                    let id = request.id.clone().context("missing gate id")?;
-                    let build = request.body["id"].as_str().unwrap_or_default();
-                    let past = gate.earlier(platform);
-                    let past = past.map_or(String::new(), |why| format!(" ({why})"));
-                    waits.push(match lane.asked.get(&id) {
-                        Some((_, Some(why))) => {
-                            return Err(plan::unasked(platform, "build", why));
-                        }
-                        Some((_, None)) => format!("{platform}: build {build} asked{past}"),
-                        None => {
-                            j.open.push(*request);
-                            format!("{platform}: no build yet{past}")
-                        }
-                    });
+                State::Building(id) => {
                     j.gating = true;
+                    waits.push(format!("{platform}: build {id} asked{}", past(platform)));
+                }
+                State::Open(request) => {
+                    j.gating = true;
+                    j.open.push(*request);
+                    waits.push(format!("{platform}: no build yet{}", past(platform)));
                 }
             }
         }
@@ -1053,7 +1090,8 @@ impl Lander {
     }
 
     /// An unanswered request is sent again under its own id. The builder
-    /// answers what it did.
+    /// answers what it did. One that it did not take is an error here, and goes
+    /// again under another id after the wait ([plan::Told]).
     async fn ask_gate(
         &self,
         lane: &mut Lane,
@@ -1072,16 +1110,28 @@ impl Lander {
             let (_, reply) = Reply::of(&m.body)
                 .filter(|(of, _)| *of == id && m.env.sender == "builder")
                 .context("invalid reply to a gate request")?;
-            let refused = (reply.state == Said::Refused)
-                .then(|| reply.reason.unwrap_or_else(|| "refused".into()));
-            Ok::<_, anyhow::Error>((id, refused))
+            let told = match (reply.state, reply.reason) {
+                (Said::Refused, Some(why)) if why == LATE => Told::Late,
+                (Said::Refused, why) => Told::Refused(why.unwrap_or_else(|| "refused".into())),
+                _ => Told::Accepted,
+            };
+            Ok::<_, anyhow::Error>((id, told))
         }))
         .await;
         let mut failed = None;
         for answer in answers {
             match answer {
-                Ok((id, refused)) => {
-                    lane.asked.insert(id, (ask.request.clone(), refused));
+                Ok((id, told)) => {
+                    let why = match &told {
+                        Told::Accepted => None,
+                        Told::Late => Some(LATE),
+                        Told::Refused(why) => Some(why.as_str()),
+                    };
+                    if let Some(why) = why {
+                        let why = format!("the builder did not take gate request {id}: {why}");
+                        failed = Some(anyhow::Error::msg(why));
+                    }
+                    lane.asked.insert(id, (ask.request.clone(), told));
                 }
                 Err(e) => failed = Some(e),
             }

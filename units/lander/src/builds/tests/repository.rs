@@ -365,6 +365,7 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
             change: g.change.as_ref(),
             originals: &[&g.built, &g.verdict],
             after: 0,
+            asked: &Default::default(),
         };
         let hub = g.hub().await.connect("lander");
         match gate.state(&hub, "linux-x86_64").await.unwrap() {
@@ -374,7 +375,7 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
                 assert_eq!(request.body["full"], false);
                 assert!(accepts("req.builder.run.v2", &request.body));
             }
-            State::Testing(id) => panic!("{id}"),
+            State::Building(id) | State::Testing(id) => panic!("{id}"),
         }
     }
 }

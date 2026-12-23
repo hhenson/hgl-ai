@@ -344,9 +344,45 @@ async fn dispatch_uses_req_order_even_with_equal_intake_or_skewed_clocks() {
     restarted
         .settle(&restarted.asks()[0].clone(), true)
         .unwrap();
+    // It names the entry of the newer ask for the same head.
     m.place.seq = 9;
     m.env.id = "older".into();
-    assert!(restarted.apply(&m, intake()).is_err());
+    restarted.apply(&m, intake()).unwrap();
+    assert_eq!(restarted.entry_of("older"), Some("ask-12"));
+}
+
+/// hgl-ai#3325: the hub gives an ask again only after its ack wait, so a newer
+/// one can be taken first.
+#[test]
+fn an_ask_delivered_after_a_newer_one_keeps_its_place() {
+    let ask = |seq: u64, pr: u64, head: &str| {
+        let mut m = request();
+        m.place.seq = seq;
+        m.env.id = format!("ask-{seq}");
+        let about = m.env.about.as_mut().unwrap();
+        (about.pr, about.head) = (Some(pr), Some(head.repeat(40)));
+        m
+    };
+    let order = |q: &Queue| -> Vec<_> { q.asks().iter().map(|a| a.request.clone()).collect() };
+    let mut q = Queue::new("hgl-ai").unwrap();
+    q.apply(&ask(11, 50, "a"), intake()).unwrap();
+    q.apply(&ask(10, 12, "b"), intake()).unwrap();
+    assert_eq!(order(&q), ["ask-10", "ask-11"]);
+    assert_eq!(Queue::restore("hgl-ai", &json!(q)).unwrap(), q);
+    // An older ask does not bring an older head back.
+    let before = q.clone();
+    let e = q.apply(&ask(9, 50, "c"), intake()).unwrap_err();
+    assert!(e.to_string().ends_with("was taken: ask-11"), "{e}");
+    assert!(q.apply(&ask(11, 7, "c"), intake()).is_err());
+    assert_eq!(q, before);
+    // Nor an entry that has left: it has the answer of that one.
+    q.refuse(&q.asks()[1].clone()).unwrap();
+    q.apply(&ask(8, 50, "a"), intake()).unwrap();
+    assert_eq!(order(&q), ["ask-10"]);
+    assert_eq!(q.entry_of("ask-8"), Some("ask-11"));
+    q.apply(&ask(12, 50, "a"), intake()).unwrap();
+    assert_eq!(order(&q), ["ask-10", "ask-12"]);
+    assert_eq!(Queue::restore("hgl-ai", &json!(q)).unwrap(), q);
 }
 
 #[test]

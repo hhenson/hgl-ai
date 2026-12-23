@@ -388,6 +388,7 @@ impl Gate<'_> {
         let seen = st.take(1, crate::tier::from_originals(target, &originals));
         let settings = st.take(5, self.read_settings());
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
+            st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
         };
         // Under other rows the paths can need another gate.
@@ -428,7 +429,14 @@ impl Gate<'_> {
             .await;
         let facts = match facts {
             Ok(facts) => Some(facts),
-            Err(e) => st.take(2, Err(e)),
+            Err(e) => {
+                let unread = (!e.is::<Broken>()).then(|| format!("the review is not judged: {e}"));
+                let none = st.take(2, Err(e));
+                if let Some(why) = unread {
+                    st.take::<()>(1, Err(anyhow::Error::msg(why)));
+                }
+                none
+            }
         };
         let mut review = None;
         if let Some(facts) = &facts {

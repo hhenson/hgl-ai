@@ -307,6 +307,10 @@ impl Journal {
     pub async fn release(self) -> Result<bool> {
         Ok(self.lease.release().await?)
     }
+    /// When the lease ends, unless it is refreshed.
+    pub fn until(&self) -> Time {
+        self.lease.record().until
+    }
     pub async fn refresh(&mut self) -> Result<()> {
         self.lease.refresh().await?;
         if !self.published {
@@ -684,6 +688,10 @@ impl Journal {
             .context("no landed record to finish")?
             .clone();
         state_once(self.hub.as_ref(), record.landed()?).await?;
+        // It only takes room there. The landing is over without it.
+        if let Err(e) = remote.unstage(&record.staged).await {
+            tracing::warn!(pr = record.staged.pr, why = %e, "staged ref not deleted");
+        }
         let mut kept = self.kept.clone();
         kept.queue.settle(&record.ask, true)?;
         kept.fences.retain(|f| f.pr != record.ask.pr);
