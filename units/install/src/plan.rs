@@ -733,13 +733,13 @@ impl Plan {
         }
         for role in services() {
             let unit = paths.unit(role);
-            let link = wants.join(unit.file_name().unwrap());
+            let file = unit.file_name().unwrap();
+            let link = wants.join(file);
             if present(&link)? {
+                // What systemd makes for an enabled service (#3864).
                 let target = fs::read_link(&link)?;
                 ensure!(
-                    role == HUB
-                        && existing.is_some()
-                        && (target == unit || target == Path::new("..").join(SERVICE)),
+                    existing.is_some() && (target == unit || target == Path::new("..").join(file)),
                     "enable link collision"
                 );
             }

@@ -1123,9 +1123,17 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
     assert!(profile(dir.path()).is_err());
 
     manager.busy.replace(vec!["rules".into()]);
+    let link = enabled(&paths, "rules")?;
     for mode in [Mode::Prepare, Mode::Apply, Mode::Verify] {
         run_with(&p, &manager, mode, before("receiver")?).await?;
     }
+    // Not a link to its own definition.
+    fs::remove_file(&link)?;
+    symlink(paths.unit("state"), &link)?;
+    let why = run_with(&p, &manager, Mode::Prepare, before("receiver")?).await;
+    assert_eq!(why.unwrap_err().to_string(), "enable link collision");
+    fs::remove_file(&link)?;
+    enabled(&paths, "rules")?;
     for mode in [Mode::Switch, Mode::RecoverRemoval] {
         let result = run_with(&p, &manager, mode, before("receiver")?).await;
         let why = result.unwrap_err().to_string();
@@ -1140,6 +1148,18 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
     assert_eq!(fs::read(paths.root.join("nats.conf"))?, conf);
     assert_eq!(manager.starts.get(), 1);
     Ok(())
+}
+
+/// The link that `systemctl --user enable` makes for a service.
+fn enabled(paths: &Paths, unit: &str) -> Result<PathBuf> {
+    let file = paths.unit(unit);
+    let wants = paths.units.join("default.target.wants");
+    if !wants.exists() {
+        paths.managed.mkdir(&wants)?;
+    }
+    let link = wants.join(file.file_name().unwrap());
+    symlink(&file, &link)?;
+    Ok(link)
 }
 
 /// The hub as an installer left it that knew no service `unit`: no key, no line
@@ -1170,6 +1190,8 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
     let name = hub::checked_name(&old)?;
     manager.busy.replace(vec!["builder".into(), "rules".into()]);
+    enabled(&paths, "builder")?;
+    enabled(&paths, "rules")?;
 
     // Services that wait on the hub all the while, as they do.
     let creds = paths.root.join("credentials");
