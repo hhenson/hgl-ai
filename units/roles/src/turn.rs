@@ -3,6 +3,7 @@ use crate::{
     Env, Git, TaskFile, Trees, check_head,
     job::{Job, turn_id},
     launch::{self, Run},
+    limits::{Limits, MERGE_MAIN},
     note_checks::check_pass,
     note_send::{self, TurnHandler},
     prepared::{self, Answer, Bridge},
@@ -11,7 +12,7 @@ use crate::{
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
-    work::{self, Checkpoint, Rules, Stamp, Successor, Until, WorkRecord},
+    work::{self, Checkpoint, Conflict, Merged, Rules, Stamp, Successor, Until, WorkRecord},
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
@@ -186,18 +187,26 @@ impl Checkout {
             && self.trees.head()? == head)
     }
 
-    /// Merge the main of a conflict sent back. From here a run can have seen the merge.
-    fn merge(&self, j: &Job) -> Result<Option<prompt::Merge>> {
-        let failed = match j.conflict() {
-            Some(base) => self
-                .trees
-                .merge_main(&self.dir, base)?
-                .map(|why| prompt::Merge::Failed(base.to_owned(), why)),
-            None => None,
+    /// Merge the main of a conflict sent back, or bring the branch up to date where the
+    /// turn begins or repairs the work. From here a run can have seen the merge.
+    async fn merge(&self, env: &Env, j: &Job) -> Result<Option<prompt::Merge>> {
+        let not = if let Some(base) = j.conflict() {
+            match self.trees.merge_main(&self.dir, base, false)? {
+                Merged::No(why) => Some(prompt::Merge::Failed(base.to_owned(), why)),
+                _ => None,
+            }
+        } else if j.takes_main() && self.trees.merging(&self.dir)?.is_none() {
+            let why = self.take_main(env).await?;
+            why.map(|(why, conflicts)| prompt::Merge::Without(why, conflicts))
+        } else {
+            None
         };
         let merge = match self.trees.merging(&self.dir)? {
-            Some((base, conflicts)) => Some(prompt::Merge::Waits(base, conflicts)),
-            None => failed,
+            Some((base, conflicts)) => {
+                let both = self.trees.both_changed(&base)?;
+                Some(prompt::Merge::Waits(base, conflicts, both))
+            }
+            None => not,
         };
         self.journal(|rec| {
             if let Some(merging) = &mut rec.merging {
@@ -205,6 +214,59 @@ impl Checkout {
             }
         })?;
         Ok(merge)
+    }
+
+    /// Merge the tip of origin's main where that is clean (hgl-ai#3793), else say why the
+    /// branch goes on without it, with the conflicts. Only a fault of the checkout is an
+    /// error.
+    async fn take_main(&self, env: &Env) -> Result<Option<(String, Vec<Conflict>)>> {
+        if let Some(off) = Limits::read(env).off(&MERGE_MAIN) {
+            return Ok(Some((off, vec![])));
+        }
+        let tip = match self.trees.main_tip().await {
+            Ok(tip) => tip,
+            Err(e) => {
+                let why = single_line(&e.to_string(), 300);
+                return Ok(Some((format!("it could not be fetched ({why})"), vec![])));
+            }
+        };
+        Ok(match self.trees.merge_main(&self.dir, &tip, true)? {
+            Merged::Yes => None,
+            Merged::No(why) => Some((format!("{tip} was not merged, because {why}"), vec![])),
+            Merged::Conflicts(conflicts) => Some((
+                format!("{tip} conflicts with it, and the merge was undone"),
+                conflicts,
+            )),
+        })
+    }
+
+    /// The round end of a turn that asks for a Ready build: the work's commit, then main
+    /// where it moved and merges cleanly, then one push. The build, the Ready and the
+    /// review are all at that head.
+    async fn ready_end(&self, env: &Env, start: &str) -> (Value, bool) {
+        let (end, committed) = self.round_end(start, Until::Commit).await;
+        if end.get("refusal").is_some() {
+            return (end, committed);
+        }
+        let why = match self.take_main(env).await {
+            Ok(None) => {
+                let (end, committed) = self.round_end(start, Until::Push).await;
+                if committed {
+                    return (end, committed);
+                }
+                end["refusal"].to_string()
+            }
+            Ok(Some((why, _))) => why,
+            Err(e) => e.to_string(),
+        };
+        tracing::warn!("the Ready build goes on without the newest main: {why}");
+        // A merge without its commit is nobody's work.
+        if let Err(e) = self.trees.drop_merge(&self.dir, false) {
+            let why = format!("the merge of main could not be undone: {e}");
+            let end = self.ended(start, end["head"].as_str(), Some(why), true);
+            return (end, committed);
+        }
+        self.round_end(start, Until::Push).await
     }
 
     async fn round_end(&self, start: &str, until: Until) -> (Value, bool) {
@@ -706,9 +768,11 @@ async fn run_held(
     // From here every way out is through the round end.
     if control.ended().is_none() {
         let launched = async {
-            let merge = ck.merge(j)?;
+            let merge = control.step(ck.merge(env, j)).await?;
+            ensure!(control.ended().is_none(), "ended before the run");
             record::reset_audit(&ck.dir);
-            let ready = Ask::of(&ck.trees)?;
+            let main = work::read_work(&ck.dir)?.main;
+            let ready = Ask::of(&ck.trees, main.as_deref())?;
             let prompt = prompt::build(prompt::Context {
                 job: j,
                 file: &ck.meta,
@@ -736,6 +800,15 @@ async fn run_held(
                 Ok(())
             };
             match undone {
+                // Without a build to come, a head that moved again serves nobody.
+                Ok(())
+                    if handler.out.borrow().ready.is_some()
+                        && run.error.is_none()
+                        && !run.quota
+                        && control.ended().is_none() =>
+                {
+                    control.step(ck.ready_end(env, &start)).await
+                }
                 Ok(()) => control.step(ck.round_end(&start, Until::Push)).await,
                 Err(e) => unpaid(&start, &format!("no commit: {e}")),
             }

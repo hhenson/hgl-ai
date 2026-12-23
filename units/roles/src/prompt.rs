@@ -17,10 +17,15 @@ pub struct Context<'a> {
     pub ready: &'a Ask,
 }
 
-/// The role's merge of main for a conflict sent back (hgl-ai#2991).
+/// The role's merge of main.
 pub enum Merge {
-    Waits(String, Vec<Conflict>),
+    /// It waits for its commit: the base, what is left to settle and, where that is
+    /// nothing, the files that both sides changed.
+    Waits(String, Vec<Conflict>, Vec<String>),
+    /// Not the one that a conflict sent back needs (hgl-ai#2991).
     Failed(String, String),
+    /// Not the one that brings the branch up to date (hgl-ai#3793): why, and the conflicts.
+    Without(String, Vec<Conflict>),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -116,8 +121,15 @@ fn skills(s: &mut String, ready: &Ask) {
 
 fn merging(s: &mut String, merge: &Merge) {
     const MAX: usize = 200;
-    let (base, conflicts) = match merge {
-        Merge::Waits(base, conflicts) => (base, conflicts),
+    let (base, conflicts, both) = match merge {
+        Merge::Waits(base, conflicts, both) => (base, conflicts, both),
+        Merge::Without(why, conflicts) => {
+            let _ = writeln!(s, "This branch goes on without the newest main: {why}.");
+            for c in conflicts {
+                let _ = writeln!(s, "- {}: {}", c.path, c.kind);
+            }
+            return;
+        }
         Merge::Failed(base, why) => {
             let _ = writeln!(
                 s,
@@ -128,10 +140,17 @@ fn merging(s: &mut String, merge: &Merge) {
     };
     let _ = writeln!(
         s,
-        "The role merged main at {base} into the checkout for the conflict that was sent back. It makes the merge commit at turn end, from the files as you leave them."
+        "The role merged main at {base} into the checkout. It makes the merge commit at turn end, from the files as you leave them."
     );
     if conflicts.is_empty() {
-        s.push_str("No conflict is left. Check that both sides still work together.\n");
+        if both.is_empty() {
+            s.push_str("No conflict is left, and no file was changed on both sides.\n");
+            return;
+        }
+        s.push_str("No conflict is left. Both sides changed these files. Check that the changes still work together:\n");
+        for path in both {
+            let _ = writeln!(s, "- {path}");
+        }
         return;
     }
     s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");

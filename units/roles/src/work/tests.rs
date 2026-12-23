@@ -2296,7 +2296,8 @@ fn a_merge_that_no_model_was_shown_is_undone() {
         .unwrap();
     e.trees.on_main(&base).now().unwrap();
     for stopped_inside in [false, true] {
-        assert_eq!(e.trees.merge_main(&e.dir, &base).unwrap(), None);
+        let merged = e.trees.merge_main(&e.dir, &base, false).unwrap();
+        assert_eq!(merged, Merged::Yes);
         let (at, conflicts) = e.trees.merging(&e.dir).unwrap().unwrap();
         assert_eq!((at, conflicts.len()), (base.clone(), 1));
         assert_eq!(conflicts[0].kind, "both sides added it");
@@ -2312,7 +2313,7 @@ fn a_merge_that_no_model_was_shown_is_undone() {
     }
 
     // Once shown, only an untouched one goes, and only after a failed run.
-    e.trees.merge_main(&e.dir, &base).unwrap();
+    e.trees.merge_main(&e.dir, &base, false).unwrap();
     let mut rec = e.record();
     rec.merging.as_mut().unwrap().shown = true;
     write_work(&e.dir, &rec).unwrap();

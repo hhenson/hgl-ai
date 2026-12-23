@@ -280,19 +280,35 @@ pub enum Ask {
 }
 
 impl Ask {
-    pub fn of(trees: &Trees) -> Result<Self> {
-        Self::on(trees, Platform::local())
+    /// `main` is the last one that the role merged: the clone's own can be older.
+    pub fn of(trees: &Trees, main: Option<&str>) -> Result<Self> {
+        Self::on(trees, main, Platform::local())
     }
 
-    fn on(trees: &Trees, local: Platform) -> Result<Self> {
+    fn on(trees: &Trees, main: Option<&str>, local: Platform) -> Result<Self> {
         let head = trees.head()?;
         let units = units_at(trees, &head)?;
         if units.is_empty() {
             return Ok(Self::Plain);
         }
         // Without main in the clone nothing is known of the branch's own changes.
-        let range = format!("origin/main...{head}");
-        let args = ["diff", "--name-only", "--no-renames", "-z", &range, "--"];
+        let mains = ["merge-base", &head, "origin/main"];
+        let base = trees
+            .git
+            .output(&trees.checkout, mains.into_iter().chain(main))?;
+        if !base.ok {
+            return Ok(Self::Units(local));
+        }
+        let base = base.stdout.trim();
+        let args = [
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            base,
+            &head,
+            "--",
+        ];
         let changed = trees.git.output(&trees.checkout, args)?;
         if !changed.ok {
             return Ok(Self::Units(local));

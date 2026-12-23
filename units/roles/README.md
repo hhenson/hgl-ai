@@ -17,9 +17,10 @@ a new turn answers `in-use` and a round end stays owed. If release fails, the ro
 the commit and push facts and restores the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
-The waits are durations in `[roles]` of the host file, read again
-whenever one acts. A bad table is refused whole, the last good one stays
-in force, and the message of what a wait ended names the value.
+The settings are `[roles]` of the host file, read again whenever one
+acts. A bad table is refused whole, the last good one stays in force, and
+the message of what a wait ended names the value. All but `merge_main`
+are durations.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -29,6 +30,7 @@ in force, and the message of what a wait ended names the value.
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
+| `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -96,6 +98,27 @@ conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
 no model was shown, or that a failed run left untouched, is undone. The role
 does not merge where a submodule conflicts, and the prompt says so.
+
+The role also brings the branch up to date with the tip of origin's `main`
+(#3793):
+
+- At the start of a turn with an assignment, a send-back without
+  `conflict.base`, or the matched failure of a Ready build or its test. The
+  prompt names the commit and the files that both sides changed.
+- At the round end of a turn that asks for a Ready build, between the
+  commit of the work and the push. The build, the Ready and the review are
+  then at one head.
+
+No other turn does it: a build or a review can be running at the head. Only
+a clean merge stays. Otherwise the branch goes on without it, and at a
+start the prompt gives the reason and the conflicted files. `merge_main =
+false` turns this off, and the prompt says so. A conflict that was sent back
+is merged all the same.
+
+No merge replaces an untracked local file. Git would overwrite an ignored
+one silently, so the role looks first and names what is in the way. Nor does
+a merge of its own stay where `main` stops ignoring a file that is there:
+the round end would commit it.
 
 ## Asking for a Ready build
 

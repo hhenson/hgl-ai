@@ -16,6 +16,7 @@ hgl_ai_kit::command_player_test!();
 mod close;
 mod conflict;
 mod ended;
+mod main_moved;
 mod platform;
 mod prepared;
 mod review;

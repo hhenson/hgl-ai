@@ -1,4 +1,4 @@
-//! The waits that roles acts on: `[roles]` of the host file (owner, 2026-12-22). They are
+//! The settings that roles acts on: `[roles]` of the host file (owner, 2026-12-22). They are
 //! read again whenever one is about to act, so a change needs no restart. A bad table is
 //! refused whole and the last good one stays in force. Every turn is a process of its own,
 //! so that one is kept beside the task locks.
@@ -40,8 +40,8 @@ pub const RUN_KILL_WAIT: Wait = Wait {
     least: 1,
     most: 60,
 };
-/// The longest that one git command may wait on the forge. A round end stops at the first
-/// that does.
+/// The longest that one git command may wait on the forge. A push stops at the first that
+/// does.
 pub const FORGE_ANSWER: Wait = Wait {
     name: "forge_answer",
     default: 600,
@@ -79,12 +79,21 @@ const ALL: [&Wait; 6] = [
     &BRIDGE_ANSWER,
 ];
 
-type Seconds = BTreeMap<String, u64>;
+/// Something that is done unless the host file says no.
+pub struct Switch {
+    name: &'static str,
+}
 
-/// The waits in force now.
+/// The role's own merge of main into the task's branch (hgl-ai#3793).
+pub const MERGE_MAIN: Switch = Switch { name: "merge_main" };
+
+/// Seconds of a wait, or a switch's boolean.
+type Set = BTreeMap<String, Value>;
+
+/// The settings in force now.
 #[derive(Debug, Default)]
 pub struct Limits {
-    set: Seconds,
+    set: Set,
     refused: Option<String>,
 }
 
@@ -115,12 +124,26 @@ impl Limits {
     }
 
     pub fn get(&self, wait: &Wait) -> Duration {
-        Duration::from_secs(self.set.get(wait.name).copied().unwrap_or(wait.default))
+        let set = self.set.get(wait.name).and_then(Value::as_u64);
+        Duration::from_secs(set.unwrap_or(wait.default))
+    }
+
+    /// Why the switch is off, if it is.
+    pub fn off(&self, switch: &Switch) -> Option<String> {
+        (self.set.get(switch.name)? == false)
+            .then(|| self.last_good(format!("[roles] {} is false", switch.name)))
     }
 
     /// The value in force, for the message of what it ended.
     pub fn shown(&self, wait: &Wait) -> String {
-        let mut text = format!("[roles] {} is {}s", wait.name, self.get(wait).as_secs());
+        self.last_good(format!(
+            "[roles] {} is {}s",
+            wait.name,
+            self.get(wait).as_secs()
+        ))
+    }
+
+    fn last_good(&self, mut text: String) -> String {
         if let Some(why) = &self.refused {
             text += &format!(", the last good value; the host file is refused: {why}");
         }
@@ -159,9 +182,16 @@ fn read_file(path: &Path) -> io::Result<String> {
 }
 
 /// Its refusals name a key that it knows and never a value.
-fn of(table: &BTreeMap<String, Value>) -> Result<Seconds, String> {
-    let mut set = Seconds::new();
+fn of(table: &BTreeMap<String, Value>) -> Result<Set, String> {
+    let mut set = Set::new();
     for (key, value) in table {
+        if key == MERGE_MAIN.name {
+            if !value.is_boolean() {
+                return Err(format!("{key} is not true or false"));
+            }
+            set.insert(key.clone(), value.clone());
+            continue;
+        }
         let wait = ALL
             .iter()
             .find(|w| w.name == key)
@@ -175,7 +205,7 @@ fn of(table: &BTreeMap<String, Value>) -> Result<Seconds, String> {
             let (least, most) = (wait.least, wait.most);
             return Err(format!("{key} is not from {least}s to {most}s"));
         }
-        set.insert(key.clone(), seconds);
+        set.insert(key.clone(), seconds.into());
     }
     Ok(set)
 }
@@ -193,15 +223,17 @@ impl Kept {
         lock.lock()?;
         Ok(Self { dir, _lock: lock })
     }
-    fn last(&self) -> Option<Seconds> {
-        let set: Seconds = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
-        let fits = |(key, seconds): (&String, &u64)| {
-            ALL.iter()
-                .any(|w| w.name == key && (w.least..=w.most).contains(seconds))
+    fn last(&self) -> Option<Set> {
+        let set: Set = serde_json::from_str(&read_file(&self.dir.join(KEPT)).ok()?).ok()?;
+        let fits = |(key, value): (&String, &Value)| match value.as_u64() {
+            Some(seconds) => ALL
+                .iter()
+                .any(|w| w.name == key && (w.least..=w.most).contains(&seconds)),
+            None => key == MERGE_MAIN.name && value.is_boolean(),
         };
         set.iter().all(fits).then_some(set)
     }
-    fn keep(&self, set: &Seconds) -> io::Result<()> {
+    fn keep(&self, set: &Set) -> io::Result<()> {
         // No kept file reads as the defaults.
         if self.last().unwrap_or_default() == *set {
             return Ok(());
@@ -256,5 +288,17 @@ mod tests {
         );
         std::fs::write(&file, "roles = 1\n").unwrap();
         assert_eq!(grace(&Limits::read(&env)), 15);
+
+        // The switch is on unless the file says no, and a bad value keeps the last answer.
+        let off = || Limits::read(&env).off(&MERGE_MAIN);
+        assert_eq!(off(), None);
+        std::fs::write(&file, "[roles]\nmerge_main = false\n").unwrap();
+        assert_eq!(off().unwrap(), "[roles] merge_main is false");
+        std::fs::write(&file, "[roles]\nmerge_main = \"s3cret\"\n").unwrap();
+        let why = off().unwrap();
+        assert!(why.starts_with("[roles] merge_main is false, the last good value; "));
+        assert!(why.ends_with("merge_main is not true or false"), "{why}");
+        std::fs::write(&file, "[roles]\nmerge_main = true\n").unwrap();
+        assert_eq!(off(), None);
     }
 }

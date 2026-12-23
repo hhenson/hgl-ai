@@ -1,0 +1,362 @@
+//! hgl-ai#3793: the role brings the task's branch up to date with main.
+use super::*;
+
+const READY: &str = "hgl-ai note send --kind ready --body done --json >../../../ack";
+const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
+
+impl Fixture {
+    /// Main and the branch with these files in common, and the branch pushed.
+    fn shared(&self, files: &[(&str, &str)]) {
+        self.commit_files(files);
+        self.at(&["push", "-q", "origin", "HEAD:main", "q12-fix"]);
+    }
+    fn commit_files(&self, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let path = self.src.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        self.at(&["add", "--all"]);
+        self.at(&["commit", "-qm", "change"]);
+    }
+    fn at(&self, args: &[&str]) -> String {
+        self.git.run(&self.src, args).unwrap()
+    }
+    /// Another author's change on origin's main, which the checkout's clone has not seen.
+    /// Returns main.
+    fn land(&self, files: &[(&str, &str)]) -> String {
+        let other = self.root.join("other");
+        if !other.exists() {
+            let clone = ["clone", "-q", "forge.git", "other"];
+            self.git.run(&self.root, clone).unwrap();
+        }
+        let git = |args: &[&str]| self.git.run(&other, args).unwrap();
+        for (name, text) in files {
+            let path = other.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        git(&["add", "--all", "--force"]);
+        git(&["commit", "-qm", "landed"]);
+        git(&["push", "-q", "origin", "HEAD:main"]);
+        git(&["rev-parse", "HEAD"]).trim().into()
+    }
+    fn merges(&self) -> usize {
+        self.at(&["rev-list", "--merges", "HEAD"]).lines().count()
+    }
+    fn told(&self) -> String {
+        fs::read_to_string(self.root.join("prompt")).unwrap()
+    }
+    fn settings(&self, text: &str) {
+        let dir = self.root.join("config/hgl-ai");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("host.toml"), text).unwrap();
+    }
+    /// The turn's result, with `settings` as the host file.
+    fn set_turn(&self, req: &Value) -> Value {
+        let file = self.root.join("config/hgl-ai/host.toml");
+        let mut cmd = self.command(req);
+        let output = cmd.env("HGL_AI_HOST_FILE", file).output().unwrap();
+        self.checked(req, &["--request", "request", "--json"], output)
+    }
+    /// `git` that kills its role at the `nth` command with the word `at`.
+    fn killing(&self, at: &str, nth: usize) {
+        let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .unwrap();
+        let real = real.display();
+        let root = self.root.display();
+        script(
+            &self.root.join("bin/git"),
+            &format!(
+                r#"hit=
+for a in "$@"; do if [ "$a" = {at} ]; then hit=1; fi; done
+[ -n "$hit" ] || exec {real} "$@"
+echo hit >>"{root}/hits"
+[ "$(wc -l <"{root}/hits")" -eq {nth} ] || exec {real} "$@"
+{real} "$@" >/dev/null 2>&1 || :
+kill -9 $PPID"#
+            ),
+        );
+    }
+}
+
+pub fn said() -> Value {
+    let mut j = assign();
+    let note = &mut j["notes"][0]["note"];
+    note["env"]["kind"] = json!("note.said");
+    note["body"] = json!({"text":"A word."});
+    j
+}
+
+#[test]
+fn a_turn_starts_with_the_main_that_moved_and_hears_what_both_sides_changed() {
+    let f = Fixture::new();
+    f.shared(&[("both", "1\n2\n3\n4\n5\n"), ("theirs", "old\n")]);
+    f.commit_files(&[("both", "one\n2\n3\n4\n5\n"), ("ours", "ours\n")]);
+    f.at(&["push", "-q", "origin", "q12-fix"]);
+    let before = f.head();
+    let main = f.land(&[("both", "1\n2\n3\n4\nfive\n"), ("theirs", "new\n")]);
+    f.model("cat both theirs >seen");
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!(
+        (f.rev("HEAD^1"), f.rev("HEAD^2")),
+        (Some(before), Some(main.clone()))
+    );
+    let seen = fs::read_to_string(f.src.join("seen")).unwrap();
+    assert_eq!(seen, "one\n2\n3\n4\nfive\nnew\n");
+    let told = f.told();
+    assert!(told.contains(&format!("merged main at {main}")), "{told}");
+    assert!(told.contains("still work together:\n- both\n"), "{told}");
+    assert!(
+        !told.contains("- theirs") && !told.contains("- ours"),
+        "{told}"
+    );
+
+    // Main has not moved since: no other merge, and no commit without a change.
+    let head = f.head();
+    f.model("");
+    let mut again = assign();
+    again["turn_id"] = LATER.into();
+    f.pushed(&f.turn(&again));
+    assert_eq!(f.head(), head);
+    assert!(!f.told().contains("newest main") && !f.told().contains("merged main"));
+}
+
+#[test]
+fn a_send_back_and_a_failed_ready_build_take_main_and_no_other_turn_does() {
+    let f = Fixture::new();
+    f.shared(&[("theirs", "0\n")]);
+    f.model("");
+    let mut back = assign();
+    back["notes"][0]["note"]["env"]["kind"] = json!("note.sendback");
+    let mut failed = f.ready_pass(
+        &json!({"role":{"turn":LATER,"head":f.head()}}),
+        &json!("20261219-100000-abc123"),
+    );
+    failed["notes"][0]["note"]["body"]["status"] = json!("fail");
+    let mut news = failed.clone();
+    news["notes"][0].as_object_mut().unwrap().remove("matched");
+    for (n, (req, takes)) in [(back, true), (failed, true), (said(), false), (news, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let main = f.land(&[("theirs", &format!("{}\n", n + 1))]);
+        let before = f.head();
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        assert_eq!(f.head() != before, takes, "{n}");
+        assert_eq!(f.rev("HEAD^2") == Some(main), takes, "{n}");
+    }
+    assert_eq!(f.merges(), 2);
+}
+
+#[test]
+fn a_conflict_with_main_is_undone_and_its_files_are_named() {
+    let f = Fixture::new();
+    let main = f.conflicting();
+    let before = f.head();
+    f.model(&format!("cp both seen; {READY}"));
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!((f.rev("HEAD^1"), f.merges()), (Some(before), 0));
+    assert_eq!(fs::read_to_string(f.src.join("seen")).unwrap(), "task\n");
+    assert!(!f.src.join("other").exists());
+    let told = f.told();
+    for part in [
+        &format!("goes on without the newest main: {main} conflicts with it"),
+        "- both: both sides changed it\n",
+        "- gone: deleted or renamed on this branch, changed on main\n",
+    ] {
+        assert!(told.contains(part), "{part}: {told}");
+    }
+    // The same conflict at the round end costs the Ready build nothing.
+    let build = find(&r, "req.builder.run").unwrap();
+    assert_eq!(build["body"]["head"], json!(f.head()));
+}
+
+#[test]
+fn a_ready_build_is_at_the_main_of_the_round_end() {
+    // The turn's note does not take main at the start. The Ready does at the end.
+    for (req, merges) in [(assign(), 2), (said(), 1)] {
+        let f = Fixture::new();
+        f.shared(&[("theirs", "0\n")]);
+        f.land(&[("theirs", "1\n")]);
+        // Main moves again while the model works.
+        f.model(&format!(
+            "echo work >ours; cd ../../../other; echo 2 >theirs; git commit -qam again; \
+             git push -q origin HEAD:main; cd \"$OLDPWD\"; {READY}"
+        ));
+        let r = f.turn(&req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        let tip = f.git.run(&f.forge, ["rev-parse", "main"]).unwrap();
+        assert_eq!(f.rev("HEAD^2").as_deref(), Some(tip.trim()));
+        assert_eq!(f.merges(), merges);
+        assert_eq!(f.at(&["show", "HEAD:theirs"]), "2\n");
+        assert_eq!(f.at(&["show", "HEAD^1:ours"]), "work\n");
+        let build = find(&r, "req.builder.run").unwrap();
+        assert_eq!(build["body"]["head"], json!(f.head()));
+
+        // The pass of that build leaves the head alone, though main moved once more.
+        f.land_after(&["pull", "-q", "origin", "main"], &[("theirs", "3\n")]);
+        let head = f.head();
+        let r = f.turn(&f.ready_pass(&r["handoff"], &build["body"]["id"]));
+        assert!(find(&r, "evt.roles.ready").is_some(), "{r}");
+        assert_eq!((f.head(), f.run.runs().len()), (head, 1));
+    }
+}
+
+impl Fixture {
+    fn land_after(&self, first: &[&str], files: &[(&str, &str)]) {
+        self.git.run(&self.root.join("other"), first).unwrap();
+        self.land(files);
+    }
+}
+
+#[test]
+fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
+    // At the start: in the merge, and at its commit after the run. At the round end: in the
+    // second merge, and at its commit.
+    for (at, nth, worked) in [
+        ("--no-commit", 1, false),
+        ("commit-tree", 1, true),
+        ("--no-commit", 2, true),
+        ("commit-tree", 2, true),
+    ] {
+        let f = Fixture::new();
+        f.shared(&[("theirs", "0\n")]);
+        let first = f.land(&[("theirs", "1\n")]);
+        f.model(&format!(
+            "echo work >>ours; cd ../../../other; echo 2 >theirs; git commit -qam again; \
+             git push -q origin HEAD:main; cd \"$OLDPWD\"; {READY}"
+        ));
+        f.killing(at, nth);
+        let output = f.command(&assign()).output().unwrap();
+        assert!(!output.status.success(), "{at} {nth}: {output:?}");
+        fs::remove_file(f.root.join("bin/git")).unwrap();
+        assert_eq!(f.run.runs().len(), usize::from(worked), "{at} {nth}");
+
+        f.model("");
+        let mut next = assign();
+        next["turn_id"] = LATER.into();
+        next["owed"] = json!({"turn":"evt-killed"});
+        let r = f.turn(&next);
+        assert_eq!(r["outcome"], "clean", "{at} {nth}: {r}");
+        f.pushed(&r);
+        // The dead writer's round end has its work, and no merge that lacked its commit.
+        let owed = r["owed_end"]["head"].as_str().unwrap();
+        let merges = f.at(&["rev-list", "--merges", owed]);
+        assert_eq!(merges.lines().count(), usize::from(worked), "{at} {nth}");
+        let tip = f.git.run(&f.forge, ["rev-parse", "main"]).unwrap();
+        assert_eq!(tip.trim() != first, worked);
+        f.at(&["merge-base", "--is-ancestor", tip.trim(), "HEAD"]);
+        assert_eq!(f.merges(), 1 + usize::from(worked), "{at} {nth}");
+        assert_eq!(f.src.join("ours").exists(), worked);
+        if worked {
+            assert_eq!(f.at(&["show", "HEAD:ours"]), "work\n");
+        }
+    }
+}
+
+#[test]
+fn the_setting_is_read_at_each_use() {
+    let f = Fixture::new();
+    f.shared(&[("theirs", "0\n")]);
+    f.land(&[("theirs", "1\n")]);
+    let before = f.head();
+    f.settings("[roles]\nmerge_main = false\n");
+    f.model(READY);
+    let r = f.set_turn(&assign());
+    f.pushed(&r);
+    assert_eq!(f.head(), before);
+    assert!(find(&r, "req.builder.run").is_some(), "{r}");
+    let told = f.told();
+    assert!(told.contains("[roles] merge_main is false"), "{told}");
+
+    // Turned on while the model works: the round end merges.
+    f.model(&format!(
+        "echo '[roles]' >../../../config/hgl-ai/host.toml; {READY}"
+    ));
+    let mut next = assign();
+    next["turn_id"] = LATER.into();
+    f.pushed(&f.set_turn(&next));
+    assert!(f.told().contains("[roles] merge_main is false"));
+    assert_eq!(f.merges(), 1);
+}
+
+/// hgl-ai#3442, item 5: Git replaces an ignored file in a merge without a word.
+#[test]
+fn a_merge_never_takes_an_ignored_local_file() {
+    for (ignored, landed, named) in [
+        ("local", "local", "local"),
+        ("local", "local/deep/file", "local"),
+        ("local/deep/file", "local", "local/deep/file"),
+    ] {
+        for sent_back in [false, true] {
+            let f = Fixture::new();
+            f.shared(&[(".gitignore", "/local\n")]);
+            let path = f.src.join(ignored);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "mine\n").unwrap();
+            let main = f.land(&[(landed, "main\n")]);
+            let req = if sent_back {
+                conflict::sent_back(&main)
+            } else {
+                assign()
+            };
+            f.model("");
+            // A run that fails is what would have reset the checkout.
+            f.run.answer("cannot-start.json").unwrap();
+            let r = f.turn(&req);
+            assert_eq!(r["outcome"], "failed", "{r}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+            assert_eq!(f.merges(), 0);
+            let told = f.told();
+            let why = format!("it would overwrite ignored local files: {named}");
+            assert!(told.contains(&why) && told.contains(&main), "{told}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_main_no_longer_ignores_is_not_committed() {
+    let f = Fixture::new();
+    f.shared(&[(".gitignore", "/local\n"), ("theirs", "0\n")]);
+    fs::write(f.src.join("local"), "mine\n").unwrap();
+    f.land(&[(".gitignore", "/other\n")]);
+    f.model("");
+    let before = f.head();
+    f.pushed(&f.turn(&assign()));
+    assert_eq!(f.head(), before);
+    assert_eq!(fs::read_to_string(f.src.join("local")).unwrap(), "mine\n");
+    let told = f.told();
+    assert!(
+        told.contains("no longer ignores local files: local"),
+        "{told}"
+    );
+}
+
+/// The clone's own main is older than what the role merged.
+#[test]
+fn the_units_that_main_changed_are_not_the_branchs() {
+    let f = Fixture::new();
+    let unit = "platforms = [\"linux-x86_64\"]\n";
+    f.shared(&[("units/a/unit.toml", unit), ("units/b/unit.toml", unit)]);
+    f.commit_files(&[("units/a/file", "work\n")]);
+    f.land(&[("units/b/file", "main\n")]);
+    f.model("");
+    f.pushed(&f.turn(&assign()));
+    assert_eq!(f.merges(), 1);
+    f.at(&["update-ref", "refs/remotes/origin/main", "HEAD^2^"]);
+    let mut next = assign();
+    next["turn_id"] = LATER.into();
+    f.pushed(&f.turn(&next));
+    let told = f.told();
+    assert!(told.contains("Your branch changes the unit `a`"), "{told}");
+}
