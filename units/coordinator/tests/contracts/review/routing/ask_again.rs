@@ -363,6 +363,64 @@ async fn a_cut_step_whose_request_is_answered_meanwhile_sends_nothing() {
     }
 }
 
+/// The receipt for the first note comes while a second repeat is cut.
+#[tokio::test]
+async fn a_cut_second_repeat_sends_nothing_once_the_first_note_is_answered() {
+    let once = HostFile::new("ask-again-chain");
+    once.set("step_tries = 1");
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    over(&p, &first).await;
+    set_aside(take(&lands(), &ctx, &step("ov-1", |_| ())).await);
+    over(&p, &asks(&p)[1]).await;
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(lands())
+    };
+    let why = refusal(take(&d, &ctx, &step("ov-2", |_| ())).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+    clean(&p, &ctx, &first).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    assert_eq!(decisions(&p, "review").len(), 2);
+    assert_eq!(not_asked(&p), 1);
+    assert!(answering.findings().is_empty());
+}
+
+/// How often a repeat did not go out, since the reviewer has answered.
+fn not_asked(p: &Player) -> usize {
+    let mut said = decisions(p, "park");
+    said.retain(|m| m.body["reason"].as_str().unwrap().contains("has answered"));
+    said.len()
+}
+
+/// An answer without credit from before the step does not hide a later one.
+#[tokio::test]
+async fn a_cut_repeat_sends_nothing_once_a_later_answer_comes() {
+    let once = HostFile::new("ask-again-later");
+    once.set("step_tries = 1");
+    let (p, _, ctx, first) = under_review().await;
+    over(&p, &first).await;
+    let answer = |id: &str| {
+        let mut m = receipt(&first, 0, NEON, "clean");
+        m.env.id = id.into();
+        inject(&p, &mut m);
+        m
+    };
+    let void = answer("void-1");
+    let revoked = || revoke("bridge.host-b", void.place.seq);
+    assert_eq!(revoked().handle(&ctx, &void).await, Handled::Done);
+    let d = Dispatch {
+        notes: Arc::new(CutNote(false)),
+        ..once.start(revoked())
+    };
+    let why = refusal(take(&d, &ctx, &step("ov-1", |_| ())).await);
+    assert!(why.contains("no outcome after 1 tries"), "{why}");
+    let later = answer("later-1");
+    assert_eq!(revoked().handle(&ctx, &later).await, Handled::Done);
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(not_asked(&p), 1);
+}
+
 /// Its sender is revoked, so the request stands and can be repeated.
 #[tokio::test]
 async fn a_request_whose_answer_earns_no_credit_can_be_repeated() {

@@ -792,8 +792,8 @@ saved first, then the note goes out, then the decision, which has the rule
 `override`, names the request, the worker and the note, and supersedes the
 order before it. A cut one is finished by the same request, the task's next
 event or the timer. If the note is not out by then, and the request it repeats
-is gone or has been answered since, nothing is sent, and one `park` decision
-says so.
+is gone, or a receipt for any of its notes has come since, nothing is sent, and
+one `park` decision says so.
 
 ## Why a task stands where it does
 

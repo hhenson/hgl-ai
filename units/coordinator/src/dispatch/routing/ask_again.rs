@@ -10,8 +10,11 @@ use crate::events::AskedBy;
 pub(super) struct Again {
     by: AskedBy,
     set_aside: Vec<String>,
-    /// The request had an answer without credit when the operator asked.
-    answered: bool,
+    /// The NOTE places of the request that it repeats, and of those that one
+    /// repeats in turn. A receipt for any of them answers it.
+    notes: Vec<u64>,
+    /// How many receipts these had when the operator asked. None earned credit.
+    answers: usize,
 }
 
 impl Again {
@@ -69,7 +72,7 @@ impl Row {
             return Ok(false);
         };
         let note = hub.fetch(&order.note_id()).await?;
-        Ok(note.is_some_and(|n| self.proofs.answers(n.place.seq, seat)))
+        Ok(note.is_some_and(|n| self.proofs.answers(&[n.place.seq], seat) > 0))
     }
 }
 
@@ -131,11 +134,14 @@ impl Dispatch {
         if let Some(id) = doc["turn"]["id"].as_str() {
             return refused(format!("a turn of {name} runs: {id}"));
         }
+        let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
+        notes.extend(hub.fetch(&note).await?.map(|n| n.place.seq));
         let held = crate::dispatch::step::held(hub, worker, binding).await?;
         Ok(Ok(order.again(Again {
             by,
             set_aside: held.into_iter().collect(),
-            answered: row.answered(hub, order).await?,
+            answers: row.proofs.answers(&notes, &worker.seat()),
+            notes,
         })))
     }
 
@@ -164,9 +170,8 @@ impl Dispatch {
                 return Ok(Handled::Refused(why.into()));
             }
             // The receipt is folded before the route that judges it.
-            if let Some(old) = old
-                && order.again.as_ref().is_some_and(|a| !a.answered)
-                && row.answered(hub, old).await?
+            if let (Some(a), Some(seat)) = (&order.again, &i.recipient)
+                && row.proofs.answers(&a.notes, seat) > a.answers
             {
                 let why = "the reviewer has answered the request that it repeats";
                 return Ok(Handled::Refused(why.into()));
