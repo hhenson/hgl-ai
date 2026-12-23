@@ -2,12 +2,14 @@
 //! none of the three (rule 1 of `units/README.md`). A batch (`batch.rs`) may touch more
 //! where each of its members alone keeps the rule.
 //!
-//! From v2: `crates/ci/src/select.rs` (`changed_from`, `usable`, `owner`,
-//! `CHANGED_ALL_ENV`), split: a changed path to its one owner is the core here, and the
-//! owners are a unit, the kit, the contracts and the rest in place of a package. The path
-//! comparison with the base is `diff.rs` (v2's `structure` step). `metadata`, `load`,
-//! `scan_reads` and `choose` are the test runner's and are not carried. The rule is
+//! From v2: `crates/ci/src/select.rs` (`usable`, `owner`), split: a changed path to its
+//! one owner is the core here, and the owners are a unit, the kit, the contracts and the
+//! rest in place of a package. The path comparison with the base is `diff.rs` (v2's
+//! `structure` step). `metadata`, `load`, `scan_reads` and `choose` are the test runner's
+//! and are not carried, nor is the changed-path list of a driver (`changed_from`): the
+//! change is what the trees say, and no environment replaces it. The rule is
 //! `ci/v3-gate.sh`'s own change rule, which the gate leaves to this unit once it exists.
+//! README.md, "The native selection", says how a caller reads the exit and the areas.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,33 +25,13 @@ use crate::{
     source::Input,
 };
 
-/// Every changed path, from the same comparison, that an iteration build gives a step
-/// (v2: outside the step's filter too). A gate build gives none, so `change` makes its own
-/// diff; the name stays for the runners that read it.
-pub const CHANGED_ALL_ENV: &str = "HGL_AI_CHANGED_ALL";
-
-/// The one change that is exempt from the rule is the one that introduces this unit: it
-/// adds `units/checks/Cargo.toml`, which the base lacks, and so cannot be one area (the
-/// contracts it judges, the unit, the gate that calls it), as the change that added the
-/// gate script was not (hgl-ai#2382). It is read from the diff of that change alone, no
-/// contract states it, and it is spent once the unit has landed: only a change that adds
-/// the manifest again, after it was deleted, can use it. A later change to this unit may
-/// remove it.
-const CHECKS_MANIFEST: &str = "units/checks/Cargo.toml";
+/// The targets that are no unit: a caller names one where it names a unit, so no
+/// directory under `units/` may have its name (hgl-ai#2656, #3535).
+const RESERVED: [&str; 3] = ["contracts", "kit", "repository"];
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, true)?;
     check(&Input::read(ctx, &options, true)?)?.finish()
-}
-
-/// Parse a changed-path list that a driver passes; `None` when it is absent or empty.
-pub fn changed_from(value: Option<&str>) -> Option<Vec<String>> {
-    let paths: Vec<_> = value?
-        .split(' ')
-        .filter(|p| !p.is_empty())
-        .map(String::from)
-        .collect();
-    (!paths.is_empty()).then_some(paths)
 }
 
 /// A plain repository path: relative, with no empty, `.` or `..` part.
@@ -127,10 +109,12 @@ fn crossing(diff: &Diff) -> Option<(String, String)> {
     let touched = diff.touched();
     let areas = areas(&touched);
     let (_, second) = areas.iter().nth(1)?;
-    let adds_checks = diff.added.contains(CHECKS_MANIFEST);
+    // Each file is there before and after: a lock that comes or goes is no refresh.
     let only_dependencies = touched.iter().any(|p| kit_dependency(p))
-        && touched.iter().all(|p| kit_dependency(p) || unit_lock(p));
-    if adds_checks || only_dependencies || allowed_together(&touched) {
+        && touched
+            .iter()
+            .all(|p| diff.modified.contains(*p) && (kit_dependency(p) || unit_lock(p)));
+    if only_dependencies || allowed_together(&touched) {
         return None;
     }
     let names: Vec<&str> = areas.keys().map(String::as_str).collect();
@@ -155,15 +139,21 @@ pub fn check(input: &Input) -> Result<Report> {
     let mut report = Report::new("change");
     report.set("areas", json!(areas.keys().collect::<Vec<_>>()));
     for (area, paths) in &areas {
-        if let Some(unit) = area.strip_prefix("units/")
-            && !unit_name(unit)
-        {
-            report.push(Finding::new(
-                "unit-name",
-                paths[0],
-                format!("units/{unit}: not a unit name ([a-z0-9][a-z0-9_-]*)"),
-            ));
-        }
+        let Some(unit) = area.strip_prefix("units/") else {
+            continue;
+        };
+        let why = if !unit_name(unit) {
+            "not a unit name ([a-z0-9][a-z0-9_-]*)"
+        } else if RESERVED.contains(&unit) {
+            "a reserved name, which a target that is no unit has"
+        } else {
+            continue;
+        };
+        report.push(Finding::new(
+            "unit-name",
+            paths[0],
+            format!("units/{unit}: {why}"),
+        ));
     }
     // A batch may cross areas where each member alone keeps the rule (hgl-ai#3075), and
     // each must keep it, also where the members' sum does. A request gives trees and no
@@ -239,16 +229,6 @@ mod tests {
             .iter()
             .map(|f| (f.rule, f.file.as_str()))
             .collect()
-    }
-
-    #[test]
-    fn the_changed_list_and_its_account() {
-        assert_eq!(changed_from(None), None);
-        assert_eq!(changed_from(Some("")), None);
-        assert_eq!(
-            changed_from(Some("a/b.rs c.rs")),
-            Some(vec!["a/b.rs".to_owned(), "c.rs".to_owned()])
-        );
     }
 
     #[test]
@@ -406,29 +386,55 @@ mod tests {
     }
 
     #[test]
-    fn the_change_that_adds_the_checks_unit_is_exempt() {
+    fn a_refresh_takes_only_locks_that_are_there_before_and_after() {
+        let base = [
+            ("kit/Cargo.toml", "a"),
+            ("units/tree/Cargo.lock", "a"),
+            ("units/cap/Cargo.lock", "a"),
+        ];
+        let refreshed = [
+            ("kit/Cargo.toml", "b"),
+            ("units/tree/Cargo.lock", "b"),
+            ("units/cap/Cargo.lock", "b"),
+        ];
+        assert_eq!(rules(&check(&input(&base, &refreshed)).unwrap()), []);
+        // A lock of a unit that is not there, a lock that goes, and the kit's manifest.
+        let mut ghost = refreshed.to_vec();
+        ghost.push(("units/ghost/Cargo.lock", "b"));
+        for (head, file) in [
+            (&ghost[..], "units/cap/Cargo.lock"),
+            (&refreshed[..2], "units/cap/Cargo.lock"),
+            (&refreshed[1..], "units/cap/Cargo.lock"),
+        ] {
+            let report = check(&input(&base, head)).unwrap();
+            assert_eq!(rules(&report), [("one-area", file)], "{head:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_that_adds_the_checks_manifest_again_is_not_exempt() {
         let report = check(&input(
             &[("README.md", "a")],
             &[
                 ("README.md", "b"),
                 ("units/checks/Cargo.toml", "[package]"),
                 ("contracts/checks/hub.toml", "x"),
-                ("ci/v3-gate.sh", "x"),
-            ],
-        ))
-        .unwrap();
-        assert!(report.findings().is_empty(), "{:?}", rules(&report));
-        // Once the base has it, the exception is gone.
-        let report = check(&input(
-            &[("units/checks/Cargo.toml", "[package]"), ("README.md", "a")],
-            &[
-                ("units/checks/Cargo.toml", "[package]"),
-                ("README.md", "b"),
-                ("kit/x", "b"),
             ],
         ))
         .unwrap();
         assert_eq!(rules(&report), [("one-area", "README.md")]);
+    }
+
+    #[test]
+    fn a_unit_does_not_take_the_name_of_another_target() {
+        for name in ["kit", "contracts", "repository"] {
+            let path = format!("units/{name}/src/lib.rs");
+            let report = check(&change(&[&path])).unwrap();
+            assert_eq!(rules(&report), [("unit-name", path.as_str())], "{name}");
+        }
+        for path in ["units/kits/src/lib.rs", "units/repository"] {
+            assert_eq!(rules(&check(&change(&[path])).unwrap()), [], "{path}");
+        }
     }
 
     #[test]
