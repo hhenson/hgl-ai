@@ -255,6 +255,29 @@ async fn a_timeline_is_read_with_all_its_parts() {
     assert_eq!(&read, rows);
 }
 
+#[tokio::test]
+async fn a_task_has_its_reviews_and_no_comment() {
+    let hub = MemoryHub::scripted().0;
+    let state = hub.connect("state");
+    let console = hub.connect("console");
+    let key = "demo.17";
+    assert!(feed::reviews(&console, key).await.unwrap().is_empty());
+
+    let thread = example("state/doc.state.thread.v2.examples/ok/edited-issue-and-reply.json");
+    let name = format!("doc.state.thread.{key}");
+    let at = state.doc_create(&name, thread.clone()).await.unwrap();
+    let read = feed::reviews(&console, key).await.unwrap();
+    let review = &thread["reviews"][0];
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["findings"], review["findings"]);
+    assert_eq!(read[0]["at"], review["at"]);
+    assert!(read[0].get("author").is_none(), "{read:?}");
+
+    let bad = json!({ "repo": "demo", "reviews": 7 });
+    state.doc_update(&name, bad, at).await.unwrap();
+    assert!(feed::reviews(&console, key).await.is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_build_is_held_until_it_has_ended() {
     let page = Page::new();

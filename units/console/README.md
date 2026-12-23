@@ -19,8 +19,12 @@ It only reads: no button, no route that writes, and no message sent for the page
     place, so none is marked.
   - The queue in its order, and what landed that day by project.
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
-- **A task's timeline**, by its link: `doc.state.timeline.<repo>.<n>`, newest first. It is
-  read again when the task's document changes.
+- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
+  first, each step with how long it took, what it waited for before, how it ended and what
+  the reviews found; and where the time went. The lengths are between the hub's own times.
+  The raw events are one click further. It is read again when the task's document changes.
+  Of the task's thread the page is given the title and, for this, the reviews of the pull
+  request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. No count of
   steps, since those left out are in it. Then each service on each host, as it was last
