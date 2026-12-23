@@ -244,8 +244,9 @@ impl From<Refusal> for Passed {
 #[derive(Default)]
 struct Landing {
     landed: BTreeSet<Task>,
-    // Rule 4 diagnostics only. The score is always the number landed.
-    wait: Option<Refusal>,
+    // Rule 4 diagnostics only: what holds each other task up. The score is
+    // always the number landed.
+    waits: Vec<(Task, Refusal)>,
 }
 
 struct Reviews {
@@ -525,7 +526,8 @@ impl Pool<'_> {
             };
             return Ok((vec![only], Vec::new()));
         }
-        let seats = self.seats();
+        // No end of another task frees what these hold.
+        let kept = self.kept(&w.task, w);
         let mut eligible = Vec::new();
         let mut passed = Vec::new();
         // A model that the operator names needs no offer for the class.
@@ -582,14 +584,14 @@ impl Pool<'_> {
                     if let Some(limit) = account.workers
                         && counts.account(login) >= limit
                     {
-                        let places = limit.saturating_sub(seats.account(login));
+                        let places = limit.saturating_sub(kept.account(login));
                         against.push(Refusal::limit(places, "account limit"));
                     }
                     if let Some(limit) = account.models.get(model).map(|l| l.workers)
                         && counts.model(login, model) >= limit
                     {
                         let why = format!("model limit for {model}");
-                        let places = limit.saturating_sub(seats.model(login, model));
+                        let places = limit.saturating_sub(kept.model(login, model));
                         against.push(Refusal::limit(places, why));
                     }
                     let used = match self
@@ -733,7 +735,7 @@ impl Pool<'_> {
         w: &Worker,
         class: Complexity,
         mut eligible: impl FnMut(&Binding) -> Result<(), String>,
-    ) -> Result<Binding, String> {
+    ) -> Result<Binding, Refusal> {
         let current = self
             .snapshot
             .workers
@@ -745,22 +747,29 @@ impl Pool<'_> {
         } else {
             Request::Bind
         };
-        self.recommend_filtered(w, class, request, None, |options| {
+        let kept = |b: Binding| match current {
+            Some(old) if old.model == b.model && old.account == b.account && old.host == b.host => {
+                old.clone()
+            }
+            _ => b,
+        };
+        self.recommend_filtered(w, class, request, None, |options, passed| {
             let mut skipped = BTreeSet::new();
             let mut fits = Vec::new();
-            for mut b in options {
-                if let Some(old) = current
-                    && old.model == b.model
-                    && old.account == b.account
-                    && old.host == b.host
-                {
-                    b = old.clone();
-                }
+            for b in options.into_iter().map(kept) {
                 match eligible(&b) {
                     Ok(()) => fits.push(b),
                     Err(why) => {
                         skipped.insert(why);
                     }
+                }
+            }
+            // What ends on an account that the stage does not take is no help.
+            for p in passed.iter_mut() {
+                if let Some(b) = p.binding.clone()
+                    && let Err(why) = eligible(&kept(b))
+                {
+                    p.why = Refusal::plain(format!("{}, {why}", p.why));
                 }
             }
             let time = self.now.format("%H:%M").to_string();
@@ -800,14 +809,15 @@ impl Pool<'_> {
                 )
             });
             if fits.is_empty() {
-                let skipped: Vec<_> = skipped.into_iter().collect();
-                Err(Refusal::plain(skipped.join(", ")))
-            } else {
-                Ok(fits)
+                passed.extend(
+                    skipped
+                        .into_iter()
+                        .map(|why| Passed::from(Refusal::plain(why))),
+                );
             }
+            fits
         })
         .map(|r| r.binding)
-        .map_err(String::from)
     }
 
     pub fn recommend(
@@ -817,7 +827,7 @@ impl Pool<'_> {
         request: Request,
         host: Option<&str>,
     ) -> Result<Recommendation, Refusal> {
-        self.recommend_filtered(w, class, request, host, Ok)
+        self.recommend_filtered(w, class, request, host, |options, _| options)
     }
 
     fn recommend_filtered(
@@ -826,7 +836,7 @@ impl Pool<'_> {
         class: Complexity,
         request: Request,
         host: Option<&str>,
-        filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, Refusal>,
+        filter: impl FnOnce(Vec<Binding>, &mut Vec<Passed>) -> Vec<Binding>,
     ) -> Result<Recommendation, Refusal> {
         let s = self.snapshot;
         if s.ended(&w.task) {
@@ -873,7 +883,7 @@ impl Pool<'_> {
         request: Request,
         host: Option<&str>,
         active: &BTreeSet<Task>,
-        filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, Refusal>,
+        filter: impl FnOnce(Vec<Binding>, &mut Vec<Passed>) -> Vec<Binding>,
     ) -> Result<Recommendation, Refusal> {
         let s = self.snapshot;
         let start = w.role == "impl" && request == Request::Bind;
@@ -884,13 +894,12 @@ impl Pool<'_> {
             BTreeSet::new()
         };
         // Rules 1 and 4. Waiting keeps the current binding, even if spent.
-        let floor = if start {
-            active.len()
+        let fit = if start {
+            active.clone()
         } else {
-            self.can_land_all(active, w, class, None, false)?
-                .landed
-                .len()
+            self.can_land_all(active, w, class, None, false)?.landed
         };
+        let floor = fit.len();
         let ordered = |why: Refusal| {
             if floor < active.len() {
                 why.told(|why| format!("no landing order: {why}"))
@@ -901,10 +910,8 @@ impl Pool<'_> {
         let (found, mut passed) = self
             .candidates(w, class, request, &counts, &writers, host, None)
             .map_err(ordered)?;
-        let mut eligible: Vec<_> = found.into_iter().map(|c| c.binding).collect();
-        if !eligible.is_empty() {
-            eligible = filter(eligible).map_err(ordered)?;
-        }
+        let found = found.into_iter().map(|c| c.binding).collect();
+        let eligible = filter(found, &mut passed);
         // A host whose bridge does not answer takes no new task, which would
         // hold a place for nothing. A task in hand has its place, so there such
         // a host only comes last. The binding in force needs no bind.
@@ -938,7 +945,13 @@ impl Pool<'_> {
             };
             let score = after.landed.len();
             if score < floor {
-                let why = after.wait.expect("unfinished review");
+                // Only what this pick would hold up is a cause.
+                let lost = after
+                    .waits
+                    .into_iter()
+                    .filter(|(task, _)| fit.contains(task));
+                let lost = cause::all(lost.map(|(_, why)| why));
+                let why = lost.expect("a task that no longer lands");
                 refused.push(why.told(|why| {
                     format!(
                         "no landing order: only {score} of {} tasks could land, down from {floor}: {why}",
@@ -1114,15 +1127,9 @@ impl Pool<'_> {
         cause::all(refused).map_or(Ok(()), Err)
     }
 
-    /// Whether the limits have a place for each stage of this task beside its
-    /// own workers and the control seats. If not, no other task's end helps.
-    fn fits_alone(
-        &self,
-        task: &Task,
-        reviews: &Reviews,
-        worker: &Worker,
-        charge: Option<&Binding>,
-    ) -> bool {
+    /// The places of the control seats and of this task's own workers but this
+    /// one. The task holds them until it ends itself.
+    fn kept(&self, task: &Task, worker: &Worker) -> Counts {
         let s = self.snapshot;
         let mut counts = self.seats();
         let own: BTreeSet<_> = s
@@ -1134,6 +1141,19 @@ impl Pool<'_> {
         for binding in own.into_iter().filter_map(|w| s.bindings(w).last()) {
             counts.bind(binding);
         }
+        counts
+    }
+
+    /// Whether the limits have a place for each stage of this task beside its
+    /// own workers and the control seats. If not, no other task's end helps.
+    fn fits_alone(
+        &self,
+        task: &Task,
+        reviews: &Reviews,
+        worker: &Worker,
+        charge: Option<&Binding>,
+    ) -> bool {
+        let mut counts = self.kept(task, worker);
         if let Some(binding) = charge.filter(|_| *task == worker.task) {
             counts.bind(binding);
         }
@@ -1232,7 +1252,7 @@ impl Pool<'_> {
                 break;
             }
             let previous = remaining.len();
-            plan.wait = None;
+            plan.waits.clear();
             remaining.retain(|task, reviews| {
                 match self.reserve_reviews(reviews, &counts, &mut crate::cap::Room::default()) {
                     Ok(()) => {
@@ -1240,7 +1260,7 @@ impl Pool<'_> {
                         false
                     }
                     Err(why) => {
-                        plan.wait.get_or_insert(why);
+                        plan.waits.push(((*task).clone(), why));
                         true
                     }
                 }

@@ -584,6 +584,16 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
+/// Whether a worker was bound anew, which frees its place on the account that
+/// it had. A first binding frees none.
+fn moved(m: &Message) -> bool {
+    let b = &m.body;
+    m.env.kind == "evt.bridge.seat"
+        && b["state"] == "bound"
+        && b["seat"]["kind"] == "worker"
+        && b["binding"]["number"].as_u64().is_some_and(|n| n > 1)
+}
+
 /// A concurrent rotation invalidates a read of all rows.
 async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
     let now = hub.doc_get(KEY).await?;
@@ -812,6 +822,25 @@ impl Dispatch {
                 continue;
             }
             Box::pin(self.route(hub, task, trigger)).await?;
+        }
+        Ok(())
+    }
+
+    /// Offer the place that a worker left on its old account to what waits for
+    /// one: first the reviews of work in hand, then new tasks.
+    async fn fill_moved(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
+        let Some((mut all, _)) = rows(hub).await? else {
+            return Ok(());
+        };
+        all.retain(|r| !r.work.ended);
+        let reviews = all.iter().any(|r| r.routing.waits_for_room());
+        let room = |r: &Row| r.wants_room && r.parked == Some(For::Room);
+        let starts = all.iter().any(room);
+        if reviews {
+            self.route_reviews(hub, trigger, None, None, None).await?;
+        }
+        if starts {
+            Box::pin(self.fill_room(hub, trigger, false)).await?;
         }
         Ok(())
     }
@@ -2214,7 +2243,13 @@ impl Unit for Dispatch {
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
             match Box::pin(self.handle_fact(hub, &m, fact)).await {
-                Ok(Handled::Done) => (),
+                Ok(Handled::Done) => {
+                    if moved(&m)
+                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq)).await
+                    {
+                        return Handled::Stuck(e.to_string());
+                    }
+                }
                 Ok(outcome) => return outcome,
                 Err(e) => return Handled::Stuck(e.to_string()),
             }

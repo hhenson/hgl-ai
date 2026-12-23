@@ -59,7 +59,7 @@ async fn take_over(
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
-) -> Result<Result<crate::Recommendation, String>> {
+) -> Result<Result<crate::Recommendation, crate::Refusal>> {
     let task = &row.task;
     let worker = task.worker("impl");
     let mut snapshot = pool.snapshot.clone();
@@ -79,8 +79,7 @@ async fn take_over(
         snapshot: &snapshot,
         ..*pool
     };
-    let pick = pool.recommend(&worker, c.class.complexity, Request::Bind, None);
-    Ok(pick.map_err(String::from))
+    Ok(pool.recommend(&worker, c.class.complexity, Request::Bind, None))
 }
 
 fn bound(order: Option<&Order>) -> Option<&(Worker, Binding)> {
@@ -289,12 +288,10 @@ pub(super) async fn correct(
             }
             Err(e) => {
                 let reason = format!("{what} on a pin update: no implementor yet: {e}");
-                Intent::new(
-                    c,
-                    "park",
-                    None,
-                    single_line(&reason, tuning.escalation_bytes),
-                )
+                let reason = single_line(&reason, tuning.escalation_bytes);
+                let mut intent = Intent::new(c, "park", None, reason);
+                intent.waits = e.wait();
+                intent
             }
         },
     };

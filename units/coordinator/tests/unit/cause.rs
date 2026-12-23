@@ -319,6 +319,22 @@ fn a_limit_that_no_end_of_a_task_can_free_is_the_owners() {
     says(&f, For::Room);
 }
 
+/// The task holds that place until it ends itself.
+#[test]
+fn a_place_that_the_tasks_own_reviewer_holds_is_the_owners() {
+    for (issue, word) in [(1, For::Owner), (9, For::Room)] {
+        let mut f = reviewed();
+        f.limit("b", 1);
+        f.bound(issue, "review", "b", "frontier");
+        let last = task(1).worker("review-final");
+        let refusal = f
+            .pool()
+            .recommend(&last, CLASS, Request::Bind, None)
+            .unwrap_err();
+        assert_eq!(refusal.word(), Some(word), "{refusal:?}");
+    }
+}
+
 #[test]
 fn an_author_that_waits_for_a_place_does_not_hide_a_review_that_has_none() {
     let mut f = reviewed();
