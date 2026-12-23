@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "evt-3964-0004",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-again",
+    "act": "again",
+    "request": {
+      "kind": "req.builder.again",
+      "body": {
+        "id": "20261223-150102-7f3a01"
+      }
+    },
+    "sentence": "Build demo#12 again: the first build was not run.",
+    "note": "note-3964-0001"
+  }
+}

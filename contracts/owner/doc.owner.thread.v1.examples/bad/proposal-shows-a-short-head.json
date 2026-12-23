@@ -1,0 +1,46 @@
+{
+  "id": "c-39640001",
+  "kind": "conversation",
+  "title": "What to do next",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261223T160000Z",
+  "updated_at": "20261223T160300Z",
+  "seq": 120,
+  "messages": [
+    {
+      "id": "req-3964-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261223T160000Z",
+      "body": "A release every two weeks. And ask whether a date has a time zone.",
+      "via": "page"
+    }
+  ],
+  "proposals": [
+    {
+      "id": "prop-3964-x",
+      "at": "20261223T160100Z",
+      "act": "land",
+      "request": {
+        "kind": "req.lander.land",
+        "body": {
+          "thread": "c-39640001"
+        },
+        "about": {
+          "repo": "demo",
+          "pr": 16,
+          "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
+        }
+      },
+      "sentence": "Land demo#16, the new release day.",
+      "note": "note-3964-0001",
+      "state": "waiting",
+      "shows": {
+        "repo": "demo",
+        "pr": 16,
+        "head": "1f0d3c4"
+      }
+    }
+  ]
+}

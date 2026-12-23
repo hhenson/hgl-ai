@@ -63,7 +63,8 @@ fn names_us(headers: &HeaderMap, address: SocketAddr, url: Option<&str>) -> bool
     ours || host == address.to_string() || host == format!("localhost:{port}")
 }
 
-async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+async fn guard(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
+    signin::only_own_cookies(request.headers_mut());
     let url = app.live.now().url;
     let mut response = if names_us(request.headers(), app.address, url.as_deref()) {
         next.run(request).await

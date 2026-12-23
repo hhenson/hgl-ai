@@ -16,6 +16,7 @@ use crate::hub::memory::MemoryHub;
 use crate::hub::{
     Hub, Message, Place, Seat, check_name, host_subject, is_host, key_token, matches, unit_of,
 };
+use crate::testing::built;
 use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
@@ -69,7 +70,8 @@ pub struct Example {
     pub value: Value,
 }
 
-/// Every contract under the `contracts/` directories given, by id.
+/// Every contract under the `contracts/` directories given, or that this program was built
+/// with, by id.
 pub struct Contracts {
     roots: Vec<PathBuf>,
     ids: BTreeMap<String, PathBuf>,
@@ -79,7 +81,7 @@ pub struct Contracts {
 impl Contracts {
     /// Every `<id>.schema.json` under `roots`. An id is in one place only.
     pub fn open(roots: &[PathBuf]) -> Result<Self, String> {
-        let mut ids = BTreeMap::new();
+        let mut found = Vec::new();
         let mut dirs = roots.to_vec();
         while let Some(dir) = dirs.pop() {
             let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -90,26 +92,54 @@ impl Contracts {
                     .and_then(|n| n.to_str())
                     .unwrap_or_default();
                 if path.is_dir() {
-                    dirs.push(path.clone());
-                } else if let Some(id) = name.strip_suffix(".schema.json")
-                    && let Some(first) = ids.insert(id.to_owned(), path.clone())
-                {
-                    return Err(format!(
-                        "{id} is in {} and {}",
-                        first.display(),
-                        path.display()
-                    ));
+                    dirs.push(path);
+                } else if let Some(id) = name.strip_suffix(".schema.json") {
+                    found.push((id.to_owned(), path));
                 }
+            }
+        }
+        Self::of(found, roots, Schemas::new(roots))
+    }
+
+    /// Those that this program was built with, from the program: no directory is read. They
+    /// have no roots and no examples, and [`Self::schema`] gives a path in the tree.
+    pub fn built() -> Result<Self, String> {
+        let files = built::files().filter_map(|(path, _)| {
+            let id = path.strip_suffix(".schema.json")?.rsplit('/').next()?;
+            Some((id.to_owned(), PathBuf::from(path)))
+        });
+        let built = Self::of(files, &[], Schemas::built())?;
+        if built.ids.is_empty() {
+            return Err("this program was built with no contracts".into());
+        }
+        Ok(built)
+    }
+
+    fn of(
+        files: impl IntoIterator<Item = (String, PathBuf)>,
+        roots: &[PathBuf],
+        schemas: Schemas,
+    ) -> Result<Self, String> {
+        let mut ids = BTreeMap::new();
+        for (id, path) in files {
+            if let Some(first) = ids.insert(id.clone(), path.clone()) {
+                return Err(format!(
+                    "{id} is in {} and {}",
+                    first.display(),
+                    path.display()
+                ));
             }
         }
         Ok(Self {
             roots: roots.to_vec(),
             ids,
-            schemas: Schemas::new(roots),
+            schemas,
         })
     }
 
-    /// Each `hub.toml` under the roots, in order.
+    /// Each `hub.toml` under the roots, in order. [`Layout::built`] has the program's own.
+    ///
+    /// [`Layout::built`]: crate::testing::layout::Layout::built
     pub fn hub_tomls(&self) -> Result<Vec<PathBuf>, String> {
         let mut found = Vec::new();
         let mut dirs = self.roots.clone();
@@ -143,6 +173,9 @@ impl Contracts {
     /// `<id>.examples/ok` and `<id>.examples/bad`, each in the order of its file names.
     pub fn examples(&self, id: &str) -> Result<(Vec<Example>, Vec<Example>), String> {
         let schema = self.schema(id).ok_or_else(|| format!("no contract {id}"))?;
+        if self.roots.is_empty() {
+            return Err(format!("this program has no examples of {id}"));
+        }
         let dir = schema.with_file_name(format!("{id}.examples"));
         let read = |kind: &str| -> Result<Vec<Example>, String> {
             let d = dir.join(kind);
@@ -1213,6 +1246,63 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The program carries every schema of the tree that built it, word for word, and judges
+    /// each example as the tree's own files do, with no file of this host (hgl-ai#4083).
+    #[test]
+    fn the_contracts_in_the_program_are_the_trees() {
+        let root = crate::testing::data::contracts();
+        let mut tree = Contracts::open(std::slice::from_ref(&root)).unwrap();
+        let mut own = Contracts::built().unwrap();
+        let ids: Vec<String> = tree.ids().map(str::to_owned).collect();
+        assert_eq!(own.ids().collect::<Vec<_>>(), ids);
+        for id in &ids {
+            let (file, path) = (tree.schema(id).unwrap(), own.schema(id).unwrap());
+            let path = path.to_owned();
+            assert_eq!(
+                Path::new("contracts").join(file.strip_prefix(&root).unwrap()),
+                path
+            );
+            assert_eq!(
+                built::text(&path).unwrap(),
+                std::fs::read_to_string(file).unwrap(),
+                "{id}"
+            );
+            assert!(!path.exists(), "it names no file of this host");
+            assert_eq!(own.schemas.check_words(&path), [""; 0], "{id}");
+            let (ok, bad) = tree.examples(id).unwrap();
+            for example in ok.iter().chain(&bad) {
+                assert_eq!(
+                    own.check(id, &example.value),
+                    tree.check(id, &example.value),
+                    "{}",
+                    example.file.display()
+                );
+            }
+        }
+        // No examples is an answer that a test must not take for an empty set.
+        assert!(own.examples("envelope.v1").is_err());
+    }
+
+    /// A path leads to a file of the program or to none, and never to this host's.
+    #[test]
+    fn a_path_leaves_the_programs_contracts_for_nothing() {
+        let envelope = "contracts/common/envelope.v1.schema.json";
+        let found = built::resolve(Path::new(
+            "contracts/bridge/../common/./envelope.v1.schema.json",
+        ));
+        assert_eq!(found, Ok(PathBuf::from(envelope)));
+        let here = crate::testing::data::contracts().join("common/envelope.v1.schema.json");
+        for path in [
+            Path::new("contracts/common/none.v1.schema.json"),
+            Path::new("../contracts/common/envelope.v1.schema.json"),
+            Path::new("contracts/README.md"),
+            &here,
+        ] {
+            let error = built::resolve(path).unwrap_err();
+            assert!(error.contains("not built into this program"), "{error}");
+        }
+    }
 
     /// A unit's ways out are whole messages of its own `req.<unit>.override`, given there.
     #[test]

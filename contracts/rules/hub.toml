@@ -7,6 +7,6 @@ identity = "rules"
 # Page 3, "Who may ask what".
 [[request]]
 name = "req.rules.set"
-senders = ["console", "slack", "operator", "bridge", "deploy"]
+senders = ["owner", "operator", "bridge", "deploy"]
 roles = ["controller"]
-note = "deploy for its own restart hold and its roll-back pin only, which rules checks by the key"
+note = "owner is the owner's channel: it has the owner's rights with `tapped`, else the controller's; deploy for its own restart hold and its roll-back pin only, which rules checks by the key"

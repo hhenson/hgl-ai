@@ -483,8 +483,11 @@ proxy are yours to check before the command, which cannot see them (#4030):
   `sign_in`. One that the hub's login holds only reads.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
-  HTTPS port of the same name, and an agent behind one of those gets it. #4030 makes the
-  cookie alone worth nothing.
+  HTTPS port of the same name, and an agent behind one of those gets it. The cookie alone is
+  worth nothing (#4030).
+- **On v2's host name the browser sends v2's session cookie to the console.** So the proxy
+  never gives that name to a console under the hub's login, where agents run. The console
+  takes other services' cookies off each request before it reads one.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.

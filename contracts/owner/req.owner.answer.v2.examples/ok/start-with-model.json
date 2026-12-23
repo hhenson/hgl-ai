@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "v2-01JFM394700000000000000010",
+    "kind": "req.owner.answer",
+    "v": 2,
+    "time": "20261223T160000Z",
+    "sender": "console",
+    "until": "20261223T160200Z"
+  },
+  "body": {
+    "type": "start",
+    "title": "The next release",
+    "body": "What is in it?",
+    "model": "quick",
+    "user": "github:owner-login"
+  }
+}

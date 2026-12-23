@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "evt-3964-0018",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-pass-without-message",
+    "act": "pass",
+    "sentence": "Ask the architect whether a date has a time zone.",
+    "to": "architect",
+    "note": "note-3964-0001"
+  }
+}
