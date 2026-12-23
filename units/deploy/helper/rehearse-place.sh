@@ -1,0 +1,81 @@
+#!/bin/sh
+# Inside a scratch, mapped-root tree only. The program of a pair is replaced
+# before one of its services starts, and never under one that runs or will.
+set -eu
+src=$(cd "$(dirname "$0")" && pwd)
+. "$src/rehearse-setup.sh"
+
+# Check a version, then give it to the helper by VERB.
+give() {
+    program "$2" > stage/program
+    image "$3" > stage/commit
+    echo >> stage/commit
+    chown 1 stage/program stage/commit
+    "$helper" check
+    "$helper" --reserved "$1" < program
+}
+has() {
+    grep -Fx "# $1" program
+    "$helper" status > out
+    grep -Fx "installed $(image "$2")" out
+}
+busy='so the program is in use'
+
+# A pair that never ran. An ordinary install still wants a running slot.
+boot
+refuse 'is not running alone' give install two 2
+give place two 2
+has two 2
+[ "$("$helper" selection)" = a ]
+ctl enable --now v3-a.service
+serves a two
+
+# It runs: no.
+refuse "$busy" give place three 3
+has two 2
+serves a two
+stage three 3
+"$helper" start-b
+"$helper" drain
+serves b three
+
+# Taken out of use, and into use again. The slot stays the selected one.
+ctl stop v3-b.service
+refuse "$busy" give place four 4
+ctl disable v3-b.service
+give place four 4
+[ "$("$helper" selection)" = b ]
+ctl enable --now v3-b.service
+serves b four
+"$helper" verify
+stage five 5
+"$helper" start-a
+"$helper" drain
+serves a five
+
+# A start that waits for another service.
+ctl disable --now v3-a.service
+mkfifo home/hold
+cat > "$units/hold.service" <<UNIT
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'read x < $base/home/hold'
+UNIT
+sed -i '1i [Unit]\nAfter=hold.service' "$units/v3-a.service"
+ctl daemon-reload
+ctl start --no-block hold.service
+ctl start --no-block v3-a.service
+refuse "$busy" give place six 6
+ctl stop v3-a.service hold.service
+
+# The services are not written yet, or no longer there.
+rm "$units/v3-a.service" "$units/v3-b.service"
+ctl daemon-reload
+give place six 6
+has six 6
+
+# A helper without a manager has no pair to fill.
+sed -i '/^manager/d' profile
+( . ./common.sh; read_profile; for d in private/*/new private/*/old; do
+    [ ! -e "$d/digests" ] || { manifest "$base/$d" > d; cp d "$d/digests"; }; done )
+refuse 'not a service' give place seven 7
