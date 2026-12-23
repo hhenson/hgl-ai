@@ -4,18 +4,19 @@ use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
-    queue::{self, LandAsk, NotNow, Queue, Withdrawal},
+    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     settings::Figures,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire, lock_get,
+    Draft, Hub, HubError, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire,
+    lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -356,8 +357,83 @@ impl Journal {
         Ok(())
     }
 
-    async fn save(&mut self, kept: Kept) -> Result<()> {
+    /// The entry that took this very request, even if it has left since.
+    pub async fn taken(&self, msg: &Message) -> Result<Option<String>> {
+        let id = &msg.env.id;
+        let queue = self.queue();
+        if queue.holds(id) {
+            let entry = queue.entry_of(id).filter(|_| queue.accepted(msg));
+            return Ok(entry.map(str::to_owned));
+        }
+        let spent = self.spent(id).await?;
+        Ok(spent.and_then(|s| s.entry_of(msg)))
+    }
+
+    async fn spent(&self, id: &str) -> Result<Option<Spent>> {
+        let key = queue::spent_key(&self.repo, id)?;
+        let doc = self.hub.doc_get(&key).await?;
+        let spent = doc.map(|d| serde_json::from_value(d.value));
+        spent.transpose().context("invalid spent Land request")
+    }
+
+    /// What is kept beside the queue of this ask and of its pull request.
+    async fn past(&self, msg: &Message) -> Result<Past> {
+        let mut past = Past::default();
+        // Without a pull request it is refused.
+        let Some(pr) = msg.env.about.as_ref().and_then(|a| a.pr) else {
+            return Ok(past);
+        };
+        if !self.queue().holds(&msg.env.id) {
+            past.spent = self.spent(&msg.env.id).await?;
+        }
+        let key = queue::newest_key(&self.repo, pr)?;
+        let doc = self.hub.doc_get(&key).await?;
+        let newest = doc.map(|d| serde_json::from_value(d.value));
+        past.newest = newest.transpose().context("invalid newest Land request")?;
+        Ok(past)
+    }
+
+    /// Give each spent request a document of its own before the queue lets it
+    /// go. Each was taken for good, so this also holds if the save after it
+    /// fails, and a delayed write of a former holder says the same.
+    async fn archive(&self, spent: &BTreeMap<String, Accepted>) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let mut newest = BTreeMap::<u64, Newest>::new();
+        for (id, a) in spent {
+            let key = queue::spent_key(&self.repo, id)?;
+            let value = json!(a.spent(id));
+            match hub.doc_create(&key, value.clone()).await {
+                Ok(_) => {}
+                Err(HubError::Conflict { .. }) => ensure!(
+                    hub.doc_get(&key).await?.is_some_and(|d| d.value == value),
+                    "conflicting spent Land request {id}"
+                ),
+                Err(e) => return Err(e.into()),
+            }
+            let pr = a.pr().context("missing PR")?;
+            if newest.get(&pr).is_none_or(|n| n.seq < a.seq()) {
+                newest.insert(pr, a.newest(id));
+            }
+        }
+        for (pr, new) in newest {
+            let key = queue::newest_key(&self.repo, pr)?;
+            let Some(old) = hub.doc_get(&key).await? else {
+                hub.doc_create(&key, json!(new)).await?;
+                continue;
+            };
+            let known: Newest =
+                serde_json::from_value(old.value).context("invalid newest Land request")?;
+            if known.seq < new.seq {
+                hub.doc_update(&key, json!(new), old.revision).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn save(&mut self, mut kept: Kept) -> Result<()> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
+        let spent = kept.queue.compact(&self.kept.queue);
+        self.archive(&spent).await?;
         let mut value = serde_json::to_value(&kept.queue)?;
         value["attempt"] = json!(kept.attempt);
         if let Some(dropped) = &kept.dropped {
@@ -380,8 +456,9 @@ impl Journal {
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
+        let past = self.past(msg).await?;
         let mut kept = self.kept.clone();
-        kept.queue.apply(msg, intake)?;
+        kept.queue.apply_after(msg, intake, past)?;
         if kept.queue == self.kept.queue {
             // A replay can owe the public write after the fenced save.
             // Never renew the entry or extend the lease here.

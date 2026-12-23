@@ -2,20 +2,34 @@
 //! places. EVT ages out (14 days in the kit's layout) and a landing needs
 //! every place from the first, so each delivery is saved here before it is
 //! acknowledged. A place never delivered stays missing and blocks a landing.
+//!
+//! No fact is ever dropped: a writer link or a label can count for a later
+//! pull request of the same task. A full page is only put away. Its [Page]
+//! says whose facts it holds, and it is read again when one of them is judged.
 use crate::{
     evidence::Target,
     risk::{Issues, short},
+    visits::{Name, Pull, Pulls},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 const HEAD: &str = "doc.lander.evidence";
 const PAGES: &str = "doc.lander.evidence.page.";
+const INDEX: &str = "doc.lander.evidence.index.";
+
+/// The head names this many pages itself. The next one moves them into index
+/// documents, so this bounds the head and what a start reads.
+const LISTED: usize = 64;
+/// Full pages kept in memory after a read, for the next look at the same asks.
+const KEPT: usize = 32;
+/// Room for what stands around the rows of an index document.
+const FRAME: usize = 64;
 
 /// The events a landing can rest on (`consumes` of unit.toml). Every other
 /// kind is only counted.
@@ -49,6 +63,17 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
     if !is_fact(m) {
         return false;
     }
+    let (home, named) = names(m);
+    if named.is_empty() {
+        return home.is_none_or(|r| r == repo);
+    }
+    named
+        .iter()
+        .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
+}
+
+/// The repository a fact is of, and each issue and pull request it names.
+fn names(m: &Message) -> (Option<&str>, Vec<(Option<String>, u64)>) {
     let b = &m.body;
     let mut named = Vec::new();
     let mut name = |repo: Option<&str>, n: Option<u64>| {
@@ -73,12 +98,63 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
     {
         name(Some(&repo), Some(issue));
     }
-    if named.is_empty() {
-        return home.is_none_or(|r| r == repo);
+    (home, named)
+}
+
+/// A subject in an index, `*` where a fact names no repository or no number.
+/// Names that fall together here only cost a read.
+fn subject(repo: Option<&str>, n: Option<u64>) -> String {
+    let repo = repo.map_or_else(|| "*".into(), short);
+    match n {
+        Some(n) => format!("{repo}#{n}"),
+        None => format!("{repo}#*"),
     }
+}
+
+/// Where a fact is found: under one of these for each change that it
+/// [concerns], and for an issue's event under that issue.
+fn subjects(m: &Message) -> Vec<String> {
+    let (home, named) = names(m);
+    if named.is_empty() {
+        return vec![subject(home, None)];
+    }
+    let named = named.iter();
     named
-        .iter()
-        .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
+        .map(|(r, n)| subject(r.as_deref(), Some(*n)))
+        .collect()
+}
+
+/// What is known of a page without reading it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Page {
+    id: String,
+    /// The places of its facts. Another row in it was written by a reader that
+    /// lost, and does not count.
+    places: BTreeSet<u64>,
+    subjects: BTreeSet<String>,
+    pulls: Vec<(Name, Pull)>,
+}
+
+impl Page {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            places: BTreeSet::new(),
+            subjects: BTreeSet::new(),
+            pulls: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, m: &Message) {
+        self.places.insert(m.place.seq);
+        self.subjects.extend(subjects(m));
+        if let Some((name, pull)) = Pull::of(m) {
+            match self.pulls.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, known)) => known.add(&pull),
+                None => self.pulls.push((name, pull)),
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,8 +166,11 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
-    /// Every page, by its own id. The last one takes the next fact. A page
-    /// that no head names was written by a reader that lost.
+    /// The index documents, each with the [Page] of many full pages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    index: Vec<String>,
+    /// Every page since, by its own id. The last one takes the next fact. A page
+    /// or an index that no head names was written by a reader that lost.
     pages: Vec<String>,
     /// How many facts the pages hold together. Fewer read back is a loss.
     facts: u64,
@@ -103,6 +182,7 @@ impl Head {
             made,
             through: 0,
             missing: Vec::new(),
+            index: Vec::new(),
             pages: Vec::new(),
             facts: 0,
         }
@@ -163,13 +243,61 @@ pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
     head_revision: Revision,
+    /// All pages in order. The head names the last ones itself.
+    pages: Vec<Page>,
+    pulls: Pulls,
+    /// The last page: its revision, its rows and those of its facts that count.
     page_revision: Option<Revision>,
     page: Vec<Value>,
-    facts: BTreeMap<u64, Message>,
+    open: Arc<Vec<Message>>,
+    /// Full pages read lately, the newest read last.
+    read: VecDeque<(String, Arc<Vec<Message>>)>,
 }
 
 fn row(m: &Message) -> Value {
     json!({"seq": m.place.seq, "message": m.to_json()})
+}
+
+fn place(row: &Value) -> Result<u64> {
+    row["seq"].as_u64().context("invalid evidence place")
+}
+
+fn fact(row: &Value) -> Result<Message> {
+    let seq = place(row)?;
+    let bytes = serde_json::to_vec(&row["message"])?;
+    Message::decode(&bytes, Place::new(hub::EVENTS, seq))
+        .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
+}
+
+async fn rows(hub: &dyn Hub, id: &str) -> Result<(Vec<Value>, Revision)> {
+    let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
+    let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
+    let rows = doc.value["facts"].as_array();
+    Ok((rows.context("invalid evidence page")?.clone(), doc.revision))
+}
+
+/// The pages of the index documents. That each page is still there is seen
+/// without reading it.
+async fn indexed(hub: &dyn Hub, head: &Head) -> Result<Vec<Page>> {
+    let mut pages = Vec::new();
+    if head.index.is_empty() {
+        return Ok(pages);
+    }
+    for id in &head.index {
+        let doc = hub.doc_get(&format!("{INDEX}{id}")).await?;
+        let doc = doc.with_context(|| format!("lost evidence index {id}"))?;
+        let part = Vec::<Page>::deserialize(&doc.value["pages"]);
+        pages.extend(part.context("invalid evidence index")?);
+    }
+    let there: BTreeSet<_> = hub.doc_keys(PAGES).await?.into_iter().collect();
+    for page in &pages {
+        let id = &page.id;
+        ensure!(
+            there.contains(&format!("{PAGES}{id}")),
+            "lost evidence page {id}"
+        );
+    }
+    Ok(pages)
 }
 
 impl History {
@@ -191,54 +319,121 @@ impl History {
         };
         let saved = saved.context("lost evidence head")?;
         let head: Head = serde_json::from_value(saved.value).context("invalid evidence head")?;
-        let head_revision = saved.revision;
-        let mut history = Self {
-            hub: hub.clone(),
-            head,
-            head_revision,
-            page_revision: None,
-            page: Vec::new(),
-            facts: BTreeMap::new(),
-        };
-        for id in &history.head.pages {
-            let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
-            let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
-            let rows = doc.value["facts"]
-                .as_array()
-                .context("invalid evidence page")?
-                .clone();
+        let mut pages = indexed(hub.as_ref(), &head).await?;
+        let first = pages.len();
+        pages.extend(head.pages.iter().map(|id| Page::new(id)));
+        // A row can be in two pages, where a reader that lost wrote it into the
+        // earlier one. It counts in the later.
+        let mut facts = BTreeMap::<u64, (usize, Message)>::new();
+        let (mut page_revision, mut page) = (None, Vec::new());
+        for (i, known) in pages.iter().enumerate().skip(first) {
+            let (rows, revision) = rows(hub.as_ref(), &known.id).await?;
             for row in &rows {
-                let seq = row["seq"].as_u64().context("invalid evidence place")?;
-                if history.head.lacks(seq) {
+                let seq = place(row)?;
+                if head.lacks(seq) {
                     continue;
                 }
-                let bytes = serde_json::to_vec(&row["message"])?;
-                let m = Message::decode(&bytes, Place::new(hub::EVENTS, seq))
-                    .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))?;
-                ensure!(
-                    history.facts.insert(seq, m.clone()).is_none_or(|o| o == m),
-                    "conflicting evidence at EVT {seq}"
-                );
+                let m = fact(row)?;
+                if let Some((_, old)) = facts.insert(seq, (i, m.clone())) {
+                    ensure!(old == m, "conflicting evidence at EVT {seq}");
+                }
             }
-            history.page_revision = Some(doc.revision);
-            history.page = rows;
+            (page_revision, page) = (Some(revision), rows);
         }
+        let last = pages.len().saturating_sub(1);
+        let mut open = Vec::new();
+        for (i, m) in facts.into_values() {
+            pages[i].add(&m);
+            if i == last {
+                open.push(m);
+            }
+        }
+        let count: usize = pages.iter().map(|p| p.places.len()).sum();
         ensure!(
-            history.facts.len() as u64 == history.head.facts,
-            "lost evidence: {} of {} facts",
-            history.facts.len(),
-            history.head.facts
+            count as u64 == head.facts,
+            "lost evidence: {count} of {} facts",
+            head.facts
         );
-        Ok(history)
+        let mut pulls = Pulls::default();
+        for (name, pull) in pages.iter().flat_map(|p| &p.pulls) {
+            pulls.add(name, pull);
+        }
+        Ok(Self {
+            hub,
+            head,
+            head_revision: saved.revision,
+            pages,
+            pulls,
+            page_revision,
+            page,
+            open: Arc::new(open),
+            read: VecDeque::new(),
+        })
+    }
+
+    /// The facts of one page.
+    async fn page(&mut self, i: usize) -> Result<Arc<Vec<Message>>> {
+        if i + 1 == self.pages.len() {
+            return Ok(self.open.clone());
+        }
+        let page = &self.pages[i];
+        let at = self.read.iter().position(|(id, _)| *id == page.id);
+        let read = match at.and_then(|at| self.read.remove(at)) {
+            Some(read) => read,
+            None => {
+                let (rows, _) = rows(self.hub.as_ref(), &page.id).await?;
+                let mut facts = Vec::new();
+                for row in &rows {
+                    if page.places.contains(&place(row)?) {
+                        facts.push(fact(row)?);
+                    }
+                }
+                ensure!(
+                    facts.len() == page.places.len(),
+                    "lost evidence: {} of {} facts of page {}",
+                    facts.len(),
+                    page.places.len(),
+                    page.id
+                );
+                (page.id.clone(), Arc::new(facts))
+            }
+        };
+        let facts = read.1.clone();
+        self.read.push_back(read);
+        if self.read.len() > KEPT {
+            self.read.pop_front();
+        }
+        Ok(facts)
+    }
+
+    /// The facts under any of these subjects, in the order of their places.
+    async fn find(&mut self, wanted: &BTreeSet<String>) -> Result<BTreeMap<u64, Message>> {
+        let mut found = BTreeMap::new();
+        for i in 0..self.pages.len() {
+            if self.pages[i].subjects.is_disjoint(wanted) {
+                continue;
+            }
+            let facts = self.page(i).await?;
+            let facts = facts.iter();
+            let of = facts.filter(|m| subjects(m).iter().any(|s| wanted.contains(s)));
+            found.extend(of.map(|m| (m.place.seq, m.clone())));
+        }
+        Ok(found)
     }
 
     pub fn through(&self) -> u64 {
         self.head.through
     }
 
-    /// Every fact, in the order of its place.
-    pub fn facts(&self) -> impl Iterator<Item = &Message> {
-        self.facts.values()
+    /// What Forge told of every pull request.
+    pub fn pulls(&self) -> &Pulls {
+        &self.pulls
+    }
+
+    /// The facts that name this pull request, in the order of their places.
+    pub async fn of_pull(&mut self, repo: &str, pr: u64) -> Result<Vec<Message>> {
+        let wanted = BTreeSet::from([subject(Some(repo), Some(pr))]);
+        Ok(self.find(&wanted).await?.into_values().collect())
     }
 
     pub fn missing(&self) -> &[(u64, u64)] {
@@ -275,7 +470,12 @@ impl History {
             let mut value = json!({"facts": rows});
             let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= page_bytes;
             let mut revision = self.page_revision;
-            if head.pages.is_empty() || !fits {
+            let opens = head.pages.is_empty() || !fits;
+            if opens {
+                if head.pages.len() >= LISTED {
+                    head.index.extend(self.put_away(page_bytes).await?);
+                    head.pages.clear();
+                }
                 // Under a new id, so that two readers never write one page
                 // from different heads. The head decides whose counts.
                 head.pages.push(hub::new_id());
@@ -284,17 +484,53 @@ impl History {
                 revision = None;
             }
             head.facts += 1;
-            let id = head.pages.last().expect("page");
+            let id = head.pages.last().expect("page").clone();
             let name = format!("{PAGES}{id}");
             let written = write(self.hub.as_ref(), &name, value, revision).await?;
             self.save_head(head).await?;
             self.page_revision = Some(written);
             self.page = rows;
-            self.facts.insert(seq, m.clone());
+            if opens {
+                self.pages.push(Page::new(&id));
+                self.open = Arc::default();
+            }
+            self.pages.last_mut().expect("page").add(m);
+            Arc::make_mut(&mut self.open).push(m.clone());
+            if let Some((name, pull)) = Pull::of(m) {
+                self.pulls.add(&name, &pull);
+            }
             return Ok(true);
         }
         self.save_head(head).await?;
         Ok(false)
+    }
+
+    /// Write what is known of the pages that the head names into index
+    /// documents, each up to the size of a page. The ids are for the next head.
+    async fn put_away(&self, page_bytes: usize) -> Result<Vec<String>> {
+        let most = page_bytes.saturating_sub(FRAME);
+        let first = self.pages.len() - self.head.pages.len();
+        let mut parts: Vec<Vec<&Page>> = Vec::new();
+        let mut size = 0;
+        for page in &self.pages[first..] {
+            let bytes = serde_json::to_vec(page)?.len() + 1;
+            size += bytes;
+            match parts.last_mut().filter(|_| size <= most) {
+                Some(part) => part.push(page),
+                None => {
+                    parts.push(vec![page]);
+                    size = bytes;
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        for part in parts {
+            let id = hub::new_id();
+            let value = json!({"pages": part});
+            self.hub.doc_create(&format!("{INDEX}{id}"), value).await?;
+            ids.push(id);
+        }
+        Ok(ids)
     }
 
     /// When the EVT that this is a copy of was made.
@@ -310,26 +546,21 @@ impl History {
         Ok(())
     }
 
-    /// The task that Forge last named for this pull request.
-    pub fn task_of(&self, repo: &str, pr: u64) -> Option<u64> {
-        self.facts.values().rev().find_map(|m| {
-            let a = m.env.about.as_ref()?;
-            (m.env.sender == "forge"
-                && m.env.kind == "evt.forge.pr"
-                && a.repo.as_deref() == Some(repo)
-                && a.pr == Some(pr))
-            .then_some(a.issue)?
-        })
-    }
-
     /// `issues`: what the forge's risk evidence names beside the task. Their
     /// own events count too, in any repository.
-    pub fn view(&self, t: Target<'_>, issues: Issues) -> View {
-        let events: Vec<_> = self
-            .facts
-            .values()
+    pub async fn view(&mut self, t: Target<'_>, issues: Issues) -> Result<View> {
+        let mut wanted: BTreeSet<_> = issues
+            .iter()
+            .map(|(repo, n)| subject(Some(repo), Some(*n)))
+            .collect();
+        for repo in [Some(t.repo), None] {
+            for n in [Some(t.issue), Some(t.pr), None] {
+                wanted.insert(subject(repo, n));
+            }
+        }
+        let found = self.find(&wanted).await?.into_values();
+        let events: Vec<_> = found
             .filter(|m| concerns(m, t.repo, t.issue, t.pr) || names_one(m, &issues))
-            .cloned()
             .collect();
         let mut passed = Vec::new();
         let mut next = 1;
@@ -345,7 +576,7 @@ impl History {
         if next <= self.head.through {
             passed.push(next..=self.head.through);
         }
-        View {
+        Ok(View {
             repo: t.repo.into(),
             issue: t.issue,
             pr: t.pr,
@@ -353,7 +584,7 @@ impl History {
             events,
             passed,
             through: self.head.through,
-        }
+        })
     }
 }
 

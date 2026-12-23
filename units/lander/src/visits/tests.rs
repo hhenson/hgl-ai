@@ -81,12 +81,19 @@ async fn an_open_pull_request_is_known_by_the_last_event_of_its_head() -> Result
     ] {
         facts.push(event(&hub, pr, kind).await?);
     }
-    let of = |repo| pulls(facts.iter(), repo);
-    assert_eq!(
-        of("demo"),
-        [(12, Some(4)), (13, Some(3)), (14, None)].into()
-    );
-    assert!(of("other").is_empty());
+    for _ in 0..2 {
+        let mut pulls = Pulls::default();
+        for (name, pull) in facts.iter().filter_map(Pull::of) {
+            pulls.add(&name, &pull);
+        }
+        assert_eq!(
+            pulls.told("demo"),
+            [(12, Some(4)), (13, Some(3)), (14, None)].into()
+        );
+        assert!(pulls.told("other").is_empty());
+        // The same from the last to the first.
+        facts.reverse();
+    }
     Ok(())
 }
 
