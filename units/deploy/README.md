@@ -308,9 +308,13 @@ If the new agent does not start, a service that systemd starts by `OnFailure`
 failed roll with its pin. It acts only while the helper has the version in the
 file. The file is removed as the order ends, or stops as `broken`, so a later
 crash puts nothing back. An agent that finds no such order at its start removes it
-too. systemd does not say which agent failed: if the old one crashes after the
-install, the version before also comes back. A version from before this file does
-not remove it: roll back to one only with an operator watching.
+too. An older version does not: roll back to one only with an operator watching.
+
+systemd does not say which agent failed. If the old one crashes after the install,
+or the hub is away as the new one starts, a good version also counts as failed.
+To clear its pin is not enough, as its build stays in `failed_builds`. That
+version comes back only by `hgl-ai deploy override roll`, and a later landing
+rolls once the pin is gone.
 
 The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
