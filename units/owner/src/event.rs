@@ -330,13 +330,17 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
                 return Err(refuse("an empty message"));
             }
             t.messages.push(Message {
-                outcome: *outcome,
+                outcome: *outcome && t.owner_spoke(),
                 ..message(text.clone())
             });
         }
         Body::Withdraw { reason } => {
             if t.kind != ThreadKind::Question || !t.is_open() {
                 return Err(refuse("only an open question is withdrawn"));
+            }
+            // The asker waits until its own withdrawal, so another's would leave it waiting.
+            if !matches!(&ev.sender, Sender::Seat(seat) if *seat == t.seat) {
+                return Err(refuse(format!("the question is {}'s to withdraw", t.seat)));
             }
             t.state = ThreadState::Withdrawn;
             t.messages.push(message(if reason.trim().is_empty() {
@@ -445,15 +449,17 @@ pub fn note_text(
     match body {
         Body::Answer { .. } => Some(format!(
             "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nPost the ruling once \
-             on the owning issue. {cite}",
+             on the owning issue. {cite}\n\nWhen you have acted on it, say what changed with \
+             `hgl-ai ask reply {} --outcome --body-file FILE`.",
             t.id,
             t.title,
             t.issue.as_deref().unwrap_or("no issue"),
             t.answer_text(t.answer.as_ref()?, quote),
             clipped(t.question.trim(), quote),
+            t.id,
         )),
         Body::OwnerMessage { body } => Some(format!(
-            "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai thread reply {}`. \
+            "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai ask reply {}`. \
              {cite}",
             t.id,
             t.title,
@@ -461,7 +467,7 @@ pub fn note_text(
             t.id,
         )),
         Body::Start { body, .. } => Some(format!(
-            "[owner] Conversation from {from}: {} {}\n\n{}\n\nReply with `hgl-ai thread reply \
+            "[owner] Conversation from {from}: {} {}\n\n{}\n\nReply with `hgl-ai ask reply \
              {}`. {cite}",
             t.id,
             t.title,

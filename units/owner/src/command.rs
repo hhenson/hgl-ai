@@ -144,7 +144,8 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
         }
         [verb @ ("answer" | "say" | "start" | "close"), rest @ ..] => relay(verb, rest),
         ["reply" | "withdraw", ..] => Err(usage(
-            "a reply or a withdrawal is the asking seat's, from its turn",
+            "a reply or a withdrawal is the asking seat's, from its turn: `hgl-ai ask reply ID` or \
+             `hgl-ai ask withdraw ID`",
         )),
         _ => Err(usage("no such command")),
     }

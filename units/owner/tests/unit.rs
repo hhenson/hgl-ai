@@ -524,6 +524,17 @@ async fn questions_are_checked() {
     ));
     assert_eq!(fleet.thread(Q).await, before);
 
+    let other = Seat::Control {
+        name: "seat-ctl".into(),
+    };
+    fleet
+        .seat_says(other, Q, "w-0", json!({ "type": "withdraw" }))
+        .await;
+    let Handled::Refused(why) = handled(&mut up, "w-0").await else {
+        panic!("another seat's withdrawal is taken")
+    };
+    assert!(why.contains("impl-demo#12's to withdraw"), "{why}");
+    assert_eq!(fleet.thread(Q).await, before);
     fleet
         .seat_says(worker(), Q, "w-1", json!({ "type": "withdraw" }))
         .await;
@@ -656,6 +667,12 @@ async fn a_card_has_its_words_and_what_became_of_the_answer() {
     assert_eq!(fleet.thread(Q).await, t);
 
     let done = json!({ "type": "message", "text": "The wording is changed.", "outcome": true });
+    let early = "q-00000002";
+    fleet.seat_says(worker(), early, "ask-2", ask()).await;
+    fleet.seat_says(worker(), early, "m-0", done.clone()).await;
+    assert_eq!(handled(&mut up, "m-0").await, Handled::Done);
+    let said = &fleet.thread(early).await["messages"][0];
+    assert!(said["outcome"].is_null() && said["body"] == "The wording is changed.");
     fleet.seat_says(worker(), Q, "m-1", done).await;
     assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
     let t = fleet.thread(Q).await;

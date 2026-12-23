@@ -354,6 +354,15 @@ impl Thread {
         self.older > 0 || self.cut
     }
 
+    /// Whether the owner has said anything here. A record that has dropped its oldest
+    /// messages no longer shows that none was the owner's.
+    pub fn owner_spoke(&self) -> bool {
+        self.kind == ThreadKind::Conversation
+            || self.answer.is_some()
+            || self.older > 0
+            || self.messages.iter().any(|m| m.sender == OWNER)
+    }
+
     pub fn is_open(&self) -> bool {
         self.state == ThreadState::Open
     }

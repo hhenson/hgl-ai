@@ -49,7 +49,8 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.note.<note>` | The thread and the message that a note carries |
 
 A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
-seat gave them (hgl-ai#3859). None is required.
+seat gave them (hgl-ai#3859). None is required. An `outcome` from before the owner has spoken
+in the thread is kept as a plain message. Only the seat that asked withdraws a question.
 
 ## Commands
 
@@ -110,7 +111,8 @@ from usage.
 - The rules for a question's text (package B23): one example, 2 to 4 options and a
   recommendation, the word limit, full forge links in place of bare numbers.
 - An answer posted on its issue by the unit. The note still asks the seat to post it.
-- `thread reply` and `thread withdraw` are the asking seat's (`evt.roles.question`).
+- The asking seat's own commands, `hgl-ai ask`, `ask reply` and `ask withdraw`, are the roles
+  unit's (hgl-ai#3860).
 
 Run `sh ci/v3-gate.sh --hub owner` on Linux, and with `--integration` for the real program on a
 live hub.
