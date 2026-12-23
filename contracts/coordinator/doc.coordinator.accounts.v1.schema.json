@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.coordinator.accounts, one document whose name is its key: for each account of doc.rules `accounts`, whether the coordinator may bind a worker to it now, and if not why and until when (hgl-ai#3904). Not from v2. The coordinator writes it by the code that chooses a worker's account, so a reader works out nothing. What is used of each window is in doc.usage.account and not here. Not here, since they are of no account: a hold on a task or a seat, one on a role while another role may still use the account, and a full count of the fleet (`tasks_in_hand`). It says nothing of a turn that runs: a worker that is bound stays bound. Whether the coordinator itself runs is in doc.coordinator.alive.",
+  "properties": {
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the coordinator wrote it. It writes only when something here has changed, so an old time is no fault."
+    },
+    "accounts": {
+      "type": "object",
+      "description": "By the account's name in doc.rules `accounts`: every row there, and no other.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "host": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+            "description": "The account's host, from its row."
+          },
+          "runtime": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex",
+              "agy",
+              "kimi"
+            ],
+            "description": "The account's runtime, from its row."
+          },
+          "usage": {
+            "type": "string",
+            "pattern": "^(claude|codex|agy|kimi)\\.[0-9a-f]{12}$",
+            "description": "The key of the doc.usage.account that this was decided by. Absent: the account has none."
+          },
+          "open": {
+            "type": "boolean",
+            "description": "Whether the coordinator may bind a worker to the account now. True where it may for at least one of `models`."
+          },
+          "cause": {
+            "type": "string",
+            "enum": [
+              "full",
+              "stop",
+              "spent",
+              "reserved",
+              "unread",
+              "signed-out",
+              "hold",
+              "off"
+            ],
+            "description": "Only where `open` is false: the cause of the model that can work again first, the first in the order of the words, and of two with one cause the one with the earliest `until`. `until`, `detail`, `scope`, `window` and `stop_at_pct` are that model's. `off` where `models` is empty. The words are those of a model."
+          },
+          "until": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "The earliest time at which the cause can end by itself: the window's reset, the end of the reservation or of the hold; the latest of them where the cause stands more than once. Absent where nothing states one, or where it has passed: then the next reading, or a person, ends it. After a reset the coordinator can still need a new reading."
+          },
+          "detail": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "One line for a person: a hold's reason, or the coordinator's own text for the refusal. No reader takes it apart."
+          },
+          "scope": {
+            "type": "string",
+            "minLength": 1,
+            "description": "stop and spent: the scope of the window that is the cause, as in `buckets` of doc.usage.account. Absent where the vendor names a limit and no window."
+          },
+          "window": {
+            "type": "string",
+            "minLength": 1,
+            "description": "stop and spent: that window's name, as in `buckets` of doc.usage.account."
+          },
+          "stop_at_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "stop: the percent used at which the rules stop the window."
+          },
+          "workers": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The workers that count in the limit of the account now, as doc.rules `accounts` counts them: control seats too, and no debugger or test writer without an open ask."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The limit of the account in doc.rules `accounts`, in workers. Absent: none of its own."
+          },
+          "models": {
+            "type": "object",
+            "description": "By the model's name in doc.rules `models`: each model that a row of the mix offers on this account, for any role and class. Empty where none does, as for an account of control seats alone.",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "open": {
+                  "type": "boolean",
+                  "description": "Whether the coordinator may bind a worker to this model on the account now. By the same code that chooses a worker's account."
+                },
+                "cause": {
+                  "type": "string",
+                  "enum": [
+                    "full",
+                    "stop",
+                    "spent",
+                    "reserved",
+                    "unread",
+                    "signed-out",
+                    "hold",
+                    "off"
+                  ],
+                  "description": "Only where `open` is false. full: every place of a limit in `accounts` is taken, so it works and takes no more. stop: a window is at the rules' own figure (usage_dispatch.guards, `stop_at_pct`). spent: the vendor's limit is reached. reserved: a reservation of the rules has begun and not ended. unread: no reading says what is left: none at all, one too old, one of another vendor account than the guard names, or none with a figure for the model. signed-out: the login is not signed in (from hgl-ai#3917 on). hold: a dispatch hold on the fleet, the host, the account or every role that the mix offers it for. off: the rules give it no worker: a limit of 0, or no row of the mix. The words are in the order from what ends by itself to what needs a person (hgl-ai#3885). Where several stand against one model, the last of them in this order is stated, since all must end."
+                },
+                "until": {
+                  "type": "string",
+                  "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+                  "description": "The earliest time at which the cause can end by itself: the window's reset, the end of the reservation or of the hold; the latest of them where the cause stands more than once. Absent where nothing states one, or where it has passed: then the next reading, or a person, ends it. After a reset the coordinator can still need a new reading."
+                },
+                "detail": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200,
+                  "description": "One line for a person: a hold's reason, or the coordinator's own text for the refusal. No reader takes it apart."
+                },
+                "scope": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "stop and spent: the scope of the window that is the cause, as in `buckets` of doc.usage.account. Absent where the vendor names a limit and no window."
+                },
+                "window": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "stop and spent: that window's name, as in `buckets` of doc.usage.account."
+                },
+                "stop_at_pct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100,
+                  "description": "stop: the percent used at which the rules stop the window."
+                },
+                "workers": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The workers that count in the limit of this model on the account now, as doc.rules `accounts` counts them: control seats too, and no debugger or test writer without an open ask."
+                },
+                "limit": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The limit of this model on the account in doc.rules `accounts`, in workers. Absent: none of its own."
+                }
+              },
+              "required": [
+                "open",
+                "workers"
+              ],
+              "oneOf": [
+                {
+                  "description": "It may get work, and nothing stands against it.",
+                  "properties": {
+                    "open": {
+                      "const": true
+                    },
+                    "cause": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "until": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "detail": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "scope": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "window": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    },
+                    "stop_at_pct": {
+                      "enum": [],
+                      "description": "Absent: no value passes an empty enum."
+                    }
+                  }
+                },
+                {
+                  "description": "It gets no work, for a cause.",
+                  "properties": {
+                    "open": {
+                      "const": false
+                    }
+                  },
+                  "required": [
+                    "cause"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "required": [
+          "host",
+          "runtime",
+          "open",
+          "workers",
+          "models"
+        ],
+        "oneOf": [
+          {
+            "description": "It may get work, and nothing stands against it.",
+            "properties": {
+              "open": {
+                "const": true
+              },
+              "cause": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "until": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "detail": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "scope": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "window": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              },
+              "stop_at_pct": {
+                "enum": [],
+                "description": "Absent: no value passes an empty enum."
+              }
+            }
+          },
+          {
+            "description": "It gets no work, for a cause.",
+            "properties": {
+              "open": {
+                "const": false
+              }
+            },
+            "required": [
+              "cause"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "required": [
+    "at",
+    "accounts"
+  ]
+}
