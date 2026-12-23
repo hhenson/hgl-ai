@@ -252,3 +252,41 @@ async fn a_timeline_is_read_with_all_its_parts() {
     let read = feed::timeline(&console, key).await.unwrap().unwrap();
     assert_eq!(&read, rows);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_build_is_held_until_it_has_ended() {
+    let page = Page::new();
+    let builder = page.hub.connect("builder");
+    let running = example("builder/doc.builder.build.v2.examples/ok/running-handed-off.json");
+    let ended = example("builder/doc.builder.build.v2.examples/ok/ready-test-plan.json");
+    let live = "doc.builder.build.live";
+    let at = builder.doc_create(live, running.clone()).await.unwrap();
+    for n in 0..3 {
+        let name = format!("doc.builder.build.old-{n}");
+        builder.doc_create(&name, ended.clone()).await.unwrap();
+    }
+    // What is over is not read, so it is not named as bad.
+    let bad = json!({ "status": "pass" });
+    let old = "doc.builder.build.old-bad";
+    builder.doc_create(old, bad).await.unwrap();
+    let bad = json!({ "status": "running" });
+    let odd = "doc.builder.build.odd";
+    builder.doc_create(odd, bad).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let mut new = reader.reader();
+        let all = new.until(followed).await;
+        assert_eq!(all["status"]["refused"], json!([odd]));
+        let docs = all["docs"].as_object().unwrap();
+        assert_eq!(docs.keys().collect::<Vec<_>>(), [live]);
+        assert_eq!(docs[live]["steps"], running["steps"]);
+        assert!(docs[live].get("handoff").is_none());
+
+        builder.doc_update(live, ended, at).await.unwrap();
+        let update = new.until(|u| u["docs"].is_object()).await;
+        assert_eq!(update["docs"], json!({ live: null }));
+    })
+    .await;
+}

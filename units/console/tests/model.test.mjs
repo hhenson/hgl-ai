@@ -96,3 +96,75 @@ test("a timeline is newest first, and says each change in words", () => {
   assert.equal(note.says, "assign from coordinator to impl-demo#7: taken");
   assert.deepEqual(seat.change, { from: "In the queue", to: "Waits for its next turn to start" });
 });
+
+const at = "20261223T110000Z";
+const build = (id, more = {}) => ({
+  id, repo: "demo", unit: "kit", purpose: "gate", host: "build-a", platform: "linux", arch: "x86_64",
+  status: "running", started_at: at, steps: [], ...more,
+});
+
+test("a build says what runs and what the change does not need, and no count", () => {
+  const fields = [{ name: "steps", value: 2, total: 75 }, { name: "step", value: "lint" }, { name: "usual_s", value: 840 }];
+  const all = {
+    ...docs(task(7, { name: "BUILDING", since: at }, { progress: [{ unit: "builder", place: 9, work: { kind: "build", id: "b-1" }, fields }] })),
+    "doc.builder.build.b-1": build("b-1", { test_plan: [{ name: "unit" }, { name: "docs", selection: "unrelated" }, { name: "night", trigger_skip: "trigger-mismatch" }] }),
+    "doc.builder.build.b-2": build("b-2", {
+      unit: "repository", started_at: "20261223T100000Z",
+      steps: [{ name: "fmt", status: "pass" }, { name: "test", status: "running" }, { name: "web", status: "skipped", selection: "unrelated" }, { name: "pack", status: "skipped", reason: "a step before it failed" }],
+    }),
+    "doc.builder.build.b-3": build("b-3", { status: "queued", started_at: "20261223T090000Z" }),
+    "doc.tester.run.r-1": build("r-1", { purpose: undefined, kind: "rehearsal" }),
+  };
+  const rows = model.runs(all, STATUS);
+  // The longest first, and what only waits after what runs.
+  assert.deepEqual(rows.map((r) => r.id), ["b-2", "b-1", "r-1", "b-3"]);
+  const [whole, one, run, queued] = rows;
+  assert.deepEqual([one.now, one.usual, one.issue.name, one.of, one.why], [["lint"], "14 min", "demo#7", "demo, kit", "to land"]);
+  assert.deepEqual([one.unneeded, one.untested], [[], ["docs", "night"]]);
+  assert.deepEqual([whole.now, whole.unneeded, whole.of, whole.issue], [["test"], ["web"], "demo", null]);
+  assert.deepEqual([run.kind, run.why, run.now], ["Tests", "rehearsal", []]);
+  assert.equal(queued.status, "In the queue");
+  assert.ok(!JSON.stringify(rows).includes("75"));
+});
+
+test("a service is shown as it was last stated, those that need a look first", () => {
+  const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
+  const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });
+  const rows = model.services({
+    "doc.deploy.host.host-a": { units: {
+      bridge: unit(daemon(true)), builder: unit(daemon(false)), cap: unit(), lander: unit({ state: "verifying" }),
+      rules: unit({ state: "broken", reason: "no version of it runs" }), usage: unit({ installed: null }),
+    } },
+    "doc.state.host.host-a": { host: "host-a", units: [{ unit: "bridge", version: "c".repeat(40) }] },
+    "doc.state.host.host-b": { host: "host-b", units: [{ unit: "bridge", version: "d".repeat(40) }] },
+    "doc.state.host.host-c": { host: "host-c" },
+  });
+  assert.deepEqual(rows.map((r) => `${r.unit} ${r.host}: ${r.says}`), [
+    "builder host-a: Started, and was not ready", "rules host-a: Broken",
+    "lander host-a: Its new version is tried",
+    "bridge host-a: Started, and was ready", "bridge host-b: Has started",
+    "cap host-a: Installed", "usage host-a: Not installed",
+  ]);
+  // Its own last start is newer than what deploy saw.
+  assert.equal(rows[3].version, "ccccccccc");
+});
+
+test("an account has its windows, each with its reset and its forecast", () => {
+  const account = { runtime: "codex", account: "0a1b2c3d4e5f", host: "host-b", observed_at: at, login: "codex-b" };
+  const rows = model.accounts({
+    "doc.usage.account.codex.1": { ...account, label: "Second", buckets: [
+      { scope: "all", window: "5h", used_pct: 41.5, resets_at: "20261223T140000Z" },
+      { scope: "spark", window: "week", used_pct: 72 },
+    ], forecast: [{ scope: "spark", window: "week", spent_at: "20261224T140000Z" }] },
+    "doc.usage.account.codex.2": { ...account, replaced_by: "f".repeat(12), buckets: [] },
+    "doc.usage.account.claude.3": { ...account, runtime: "claude", login: undefined, buckets: [], limit_reached: "weekly" },
+  });
+  assert.deepEqual(rows.map((r) => [r.name, r.login, r.limit]), [["0a1b2c3d4e5f", "", "weekly"], ["Second", "codex-b", ""]]);
+  assert.deepEqual(rows[1].windows, [
+    { name: "5 hours", used: 41.5, resets: "20261223T140000Z", spent: null },
+    { name: "Week, spark", used: 72, resets: null, spent: "20261224T140000Z" },
+  ]);
+  assert.equal(model.when("20261223T140000Z", NOW), "in 2 h");
+  assert.equal(model.when(at, NOW), "1 h ago");
+  assert.equal(model.when(null, NOW), "");
+});
