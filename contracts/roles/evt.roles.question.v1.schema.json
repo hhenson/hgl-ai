@@ -78,17 +78,17 @@
     },
     "outcome": {
       "type": "boolean",
-      "description": "message, added (#3859): true where `text` says what came of the owner's answer: what was changed, or that nothing was. A later one replaces it for a reader who shows one."
+      "description": "message, added (#3859): true where `text` says what changed because of the owner's words, or that nothing did. It counts only once the owner has spoken in the thread. There can be several: a card shows the newest."
     },
     "reason": {
       "type": "string",
-      "description": "ask (added, #3859): why `suggested` is recommended, in plain words. withdraw: v2 Body::Withdraw.reason; may be empty."
+      "description": "ask (added, #3859): why `suggested` is recommended, in plain words; only beside `suggested` (reader check). withdraw: v2 Body::Withdraw.reason; may be empty."
     }
   },
   "required": [
     "type"
   ],
-  "description": "evt.roles.question: a role's words to the owner in one thread: a question (`ask`), a message in its thread, or the question withdrawn. From v2 Body (crates/owner/src/event.rs, OWN-2), the agent's variants Ask, Message and Withdraw, which `hgl-ai ask`, `hgl-ai thread reply` and `hgl-ai thread withdraw` publish (crates/owner/src/lib.rs). The thread's id (v2 Event.id, `q-` and 8 hex) is env.about.ask; v2 Event's sender and at are env.sender and env.time, and its user and handle are the owner's, so left out. The owner unit makes it one thread. Added (#3859), each optional: an option's `consequence`, `example`, `reason` of an ask, and `outcome` of a message.",
+  "description": "evt.roles.question: a role's words to the owner in one thread: a question (`ask`), a message in its thread, or the question withdrawn. From v2 Body (crates/owner/src/event.rs, OWN-2), the agent's variants Ask, Message and Withdraw, which v2's `hgl-ai ask`, `thread reply` and `thread withdraw` publish (crates/owner/src/lib.rs); here `hgl-ai ask`, `ask reply` and `ask withdraw` (cmd.roles.ask, cmd.roles.ask-reply, cmd.roles.ask-withdraw). The thread's id (v2 Event.id, `q-` and 8 hex) is env.about.ask; v2 Event's sender and at are env.sender and env.time, and its user and handle are the owner's, so left out. The owner unit makes it one thread. Added (#3859), each optional: an option's `consequence`, `example`, `reason` of an ask, and `outcome` of a message.",
   "oneOf": [
     {
       "properties": {

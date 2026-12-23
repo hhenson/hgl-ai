@@ -1,0 +1,13 @@
+{
+  "args": [
+    "q-4567cdef",
+    "--outcome",
+    "--body",
+    "The drain line now has the card's wording, from the next release.",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "q-4567cdef"
+  }
+}

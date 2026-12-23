@@ -1,0 +1,10 @@
+{
+  "args": [
+    "q-feedf00d",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "q-feedf00d is no open question of this seat"
+  }
+}
