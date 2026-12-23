@@ -156,6 +156,31 @@ async fn permanent_rejection_releases_the_task_for_a_corrected_ready() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_rejection_keeps_its_reason_if_the_refusal_is_not_saved_at_first() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        rejected: Some(Ok(Reply::new(422, ""))),
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    bus.cut(&format!("doc.forge.refused.{}", msg.env.id), 0);
+    let first = ready::handle(&service, service.hub.as_ref(), &msg).await;
+    assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    let restarted = start(&bus, &state);
+    let again = ready::handle(&restarted, restarted.hub.as_ref(), &msg).await;
+    assert!(matches!(&again, Handled::Refused(why) if why.contains("HTTP 422")));
+    let events = super::refused::events(&bus);
+    assert!(
+        events[0].body["line"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 422")
+    );
+    assert_eq!((events.len(), state.lock().unwrap().posts), (1, 1));
+}
+
+#[tokio::test(start_paused = true)]
 async fn uncertain_reply_after_creation_never_reposts_despite_a_stale_list() {
     for status in [201, 202, 408, 499, 500, 502, 503, 504] {
         let (bus, _) = MemoryHub::scripted();
@@ -198,6 +223,8 @@ async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
         assert_eq!(claim.value["unsent"], false);
         claim.value["unsent"] = json!(true);
         claim.value["refused"] = json!([msg.env.id]);
+        claim.value["reasons"] = json!({(msg.env.id.as_str()): {"cause":"forge","to":"operator",
+            "line":"forge rejected PR creation (HTTP 422)"}});
         // Model the server committing the interrupted write before the retry.
         let written = if committed {
             Some(

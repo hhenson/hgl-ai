@@ -206,3 +206,72 @@ async fn a_ready_whose_worker_was_cleared_while_it_waited_is_refused_and_shown()
     assert_eq!(events[0]["ready"], "blocked");
     assert_eq!(events[0]["cause"], "unbound");
 }
+
+#[tokio::test(start_paused = true)]
+async fn health_says_what_a_pending_ready_waits_for() {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge {
+        unseen: true,
+        late_branch: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let running = deferred(&bus, &ingress, &["blocked"]).await;
+    let mut held = ingress
+        .hub
+        .doc_watch("doc.forge.stuck.blocked")
+        .await
+        .unwrap();
+    let workers = ready::workers(&ingress);
+    let why = loop {
+        let doc = held.next().await.unwrap().unwrap();
+        let why = doc.value["why"].as_str().unwrap().to_owned();
+        if why.contains("has no push of branch") {
+            break why;
+        }
+    };
+    let checks = ready_checks(&ask(&bus, "health").await);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(
+        checks[0]["detail"],
+        format!("Ready blocked is pending: {why}")
+    );
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    running.stop().await.unwrap();
+    drop(workers);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_passes_a_refusal_that_the_hub_did_not_take() {
+    for taken in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = unavailable(&bus);
+        let ingress = start(&bus, &state);
+        let hub = ingress.hub.clone();
+        let running = deferred(&bus, &ingress, &["blocked"]).await;
+        {
+            let mut f = state.lock().unwrap();
+            f.unavailable = false;
+            f.issue["labels"] = json!([]);
+        }
+        let saved = "doc.forge.refused.blocked";
+        // With its event taken, only the last step of the refusal is missing.
+        let (name, after) = if taken {
+            ("doc.forge.stuck.blocked", 1)
+        } else {
+            ("evt.forge.refused", 0)
+        };
+        bus.cut(name, after);
+        let mut refusal = hub.doc_watch(saved).await.unwrap();
+        let workers = ready::workers(&ingress);
+        while refusal.next().await.unwrap().unwrap().value["sent"] != taken {}
+        assert_eq!(ask(&bus, "skip").await["state"], "done");
+        state.lock().unwrap().issue["labels"] = json!([{"name":"unit:demo"}]);
+        let state_of = ask(&bus, "unskip").await["state"].clone();
+        assert_eq!(state_of, if taken { "refused" } else { "done" });
+        assert_eq!(bound(&bus), usize::from(!taken));
+        running.stop().await.unwrap();
+        drop(workers);
+    }
+}

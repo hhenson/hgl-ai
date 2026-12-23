@@ -123,3 +123,43 @@ async fn a_ready_stops_reading_at_the_last_verified_position() {
     assert_eq!(events.len(), 3);
     assert_eq!(events[2].body["push"], 83);
 }
+
+// Forgejo leaves the rows out and gives no error (#3657).
+#[tokio::test(start_paused = true)]
+async fn a_feed_with_no_push_of_the_branch_says_so_and_goes_on_once_they_are_seen() {
+    let why = |outcome| match outcome {
+        Handled::Stuck(why) => why,
+        other => panic!("not stuck: {other:?}"),
+    };
+    for lose_reply in [false, true] {
+        let (_bus, state, ingress) = late(|f| {
+            f.unseen = true;
+            f.lose_reply = lose_reply;
+        });
+        let ready = ready_note(&ingress);
+        let first = why(apply(&ingress, &ready).await);
+        assert_eq!(first.contains("was lost"), lose_reply, "{first}");
+        if lose_reply {
+            opening_row(&state, HEAD, DATE);
+        }
+        let again = why(apply(&ingress, &ready).await);
+        for part in [
+            "activity feed was read to its end and has no push of branch tasks/demo-12",
+            "may not be allowed to see the pusher's activity",
+        ] {
+            assert!(again.contains(part), "{again}");
+        }
+        // A read that failed is another case, and is named too.
+        state.lock().unwrap().activity_unavailable = true;
+        let failed = why(apply(&ingress, &ready).await);
+        assert!(!failed.contains("may not be allowed"), "{failed}");
+        assert!(failed.contains("no usable answer on the "), "{failed}");
+        {
+            let mut f = state.lock().unwrap();
+            f.activity_unavailable = false;
+            f.unseen = false;
+        }
+        assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+}

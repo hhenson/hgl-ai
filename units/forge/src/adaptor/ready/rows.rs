@@ -126,7 +126,7 @@ pub(in crate::adaptor) fn valid(cfg: &Settings) -> crate::Result<Table> {
     let wrong = |repo: &str, why: &str| {
         Err(invalid(format!(
             "[[forge.ready]] of {}: {why}",
-            super::shown(repo)
+            repo.escape_debug()
         )))
     };
     if !cfg.ready.is_empty() && !branch_ok(&cfg.main_branch) {

@@ -355,6 +355,41 @@ async fn a_repeat_of_a_published_ready_is_done_also_after_its_task_ended() {
     assert_eq!(bus.stored().len(), events);
 }
 
+// The adaptor stops between the publication and the settlement, and the settings
+// change before the Ready comes again (#3652).
+#[tokio::test(start_paused = true)]
+async fn a_published_ready_is_not_refused_after_the_settings_changed() {
+    for case in ["no row", "no repository", "writer", "main"] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge::default()));
+        let ingress = start(&bus, &state);
+        let msg = ready(&ingress, "first", 12, BRANCH, "host-a");
+        assert_eq!(apply(&ingress, &msg).await, Handled::Done);
+        let events = bus.stored().len();
+        let mut ingress = start(&bus, &state);
+        let changed = Arc::get_mut(&mut ingress).unwrap();
+        match case {
+            "no row" => changed.rows = rows(&[]),
+            "no repository" => changed.repos.clear(),
+            "writer" => changed.rows = table(vec![json!({"repo":"demo","writer_id":8})]),
+            _ => changed.main_branch = "trunk".into(),
+        }
+        let hub = ingress.hub.as_ref();
+        assert_eq!(
+            ready::handle(&ingress, hub, &msg).await,
+            Handled::Done,
+            "{case}"
+        );
+        assert_eq!(bus.stored().len(), events, "{case}");
+        assert!(hub.doc_keys("doc.forge.refused.").await.unwrap().is_empty());
+        assert_eq!(health(&ingress).level, Level::Ok, "{case}");
+        // One that is not published has no such right.
+        let new = ready(&ingress, "new", 12, BRANCH, "host-a");
+        refused(ready::handle(&ingress, hub, &new).await);
+        assert_eq!(refused::events(&bus)[0].body["cause"], "not-served");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_scope_added_to_the_file_is_used_with_no_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -394,9 +429,14 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
         let why = refused(ready::handle(&ingress, hub, &msg).await);
         assert!(why.contains("(unit:demo) has a scope"), "{why}");
         let shown = health(&ingress);
-        let good = "1 repositories, shown 5, as last read: ";
+        let good = "1 repositories, shown 5, quoted 300, as last read: ";
         assert!(shown.detail.starts_with(good), "{}", shown.detail);
     }
+
+    write(&format!("{kit}[forge.refused]\nquoted=4\n"));
+    let msg = ready(&ingress, "cut", 12, BRANCH, "host-a");
+    let why = refused(ready::handle(&ingress, hub, &msg).await);
+    assert!(why.contains("(unit…) has a scope"), "{why}");
 
     write(&format!("{kit}{demo}[forge.refused]\nshown=1\n"));
     let msg = ready(&ingress, "fourth", 12, BRANCH, "host-a");
@@ -405,7 +445,7 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
     // The refusal went with the Ready that was taken.
     let shown = health(&ingress);
     assert_eq!(shown.level, Level::Ok);
-    assert_eq!(shown.detail, "1 repositories, shown 1");
+    assert_eq!(shown.detail, "1 repositories, shown 1, quoted 300");
     for issue in [21, 22] {
         let other = ready(&ingress, &format!("other-{issue}"), issue, BRANCH, "host-a");
         refused(ready::handle(&ingress, hub, &other).await);

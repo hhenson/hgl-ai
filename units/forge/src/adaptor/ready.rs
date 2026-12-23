@@ -3,6 +3,7 @@
 //! owns the branch. The forge assigns the PR number. A SHA proves neither.
 use super::{Delivery, ForgejoForge, Ingress, Settings, record, sync};
 use crate::fact::{Binding, ForgeFact, digest, exact_commit};
+use axum::http::StatusCode;
 use hgl_ai_kit::{
     About, Doc, Handled, Hub, Message, Revision,
     hub::{Seat, is_host, is_id, is_repo, new_id},
@@ -86,6 +87,9 @@ struct Intent {
     // FIFO advance can replay a delivery after a different Ready ran.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused: BTreeSet<String>,
+    /// Why, for each of them since this is saved.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reasons: BTreeMap<String, Refusal>,
     // A 201 supplies a constraint, not yet a verified binding.
     #[serde(default)]
     created: Option<u64>,
@@ -116,15 +120,19 @@ impl Intent {
                 Err(hgl_ai_kit::HubError::Conflict { .. }) => {
                     // A lost acknowledgement can hide a committed reset.
                     // Verify the entire binding without taking a newer revision.
-                    let current = lookup(hub, key).await?.ok_or_else(retry)?;
+                    let current = lookup(hub, key).await?.ok_or_else(hub_away)?;
                     if current.revision > claim && current.value == reset {
                         return Ok(());
                     }
-                    return Err(retry());
+                    return Err(hub_away());
                 }
-                Err(_) => return Err(retry()),
+                Err(_) => return Err(hub_away()),
             }
         }
+    }
+
+    fn is_lost(&self) -> bool {
+        !self.unsent && self.pr.or(self.created).is_none()
     }
 
     fn body(&self) -> String {
@@ -140,7 +148,7 @@ impl Intent {
         repo: &ForgejoForge,
         pr: u64,
         pull: &serde_json::Value,
-    ) -> std::result::Result<(), axum::http::StatusCode> {
+    ) -> std::result::Result<(), StatusCode> {
         record::begin_claim(
             hub,
             repo,
@@ -163,6 +171,8 @@ struct Ready<'a> {
     row: &'a Row,
     repo: &'a ForgejoForge,
     base: &'a str,
+    /// Of [`Figures`].
+    quoted: usize,
 }
 
 struct Tracking<'a> {
@@ -204,9 +214,34 @@ impl From<Stop> for Handled {
     }
 }
 
-fn retry() -> Stop {
-    Stop::Stuck("could not confirm Ready on the forge".into())
+/// The Ready waits and is tried again. `why` says for what.
+fn retry(why: impl std::fmt::Display) -> Stop {
+    Stop::Stuck(format!("could not confirm the Ready: {why}"))
 }
+
+fn hub_away() -> Stop {
+    retry("a record on the hub could not be read or written")
+}
+
+/// `what` names the read of the forge.
+fn unread(what: &str) -> Stop {
+    retry(format_args!("the forge gave no usable answer on {what}"))
+}
+
+/// As [`unread`], where the read also saves what it saw, or follows `branch` in
+/// the activity feed.
+fn failed(status: StatusCode, what: &str, branch: &str) -> Stop {
+    match status {
+        sync::NO_PUSH => retry(format_args!(
+            "the repository's activity feed was read to its end and has no push of branch {branch}. \
+             The adaptor's user may not be allowed to see the pusher's activity: an account that is \
+             `private` or hides its activity is left out. Set it to `limited`, or let it show its activity"
+        )),
+        StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR => hub_away(),
+        _ => unread(what),
+    }
+}
+
 /// `why` says what is wrong and what to do. Text from the forge or a note is
 /// [`shown`] in it.
 fn refuse(cause: Cause, why: impl Into<String>) -> Stop {
@@ -216,11 +251,11 @@ fn reject(why: &str) -> Stop {
     Stop::Unpublished(why.into())
 }
 
-/// Text of another in a log line or a health check: short, and with no control
-/// character.
-fn shown(text: &str) -> String {
-    const MOST: usize = 120;
-    let mut line = text.chars().take(MOST).collect::<String>();
+/// Text of another in a log line or a health check: at most `quoted` characters
+/// of it ([`Figures`]), and no control character. A checked branch or repository
+/// needs neither.
+fn shown(text: &str, quoted: usize) -> String {
+    let mut line = text.chars().take(quoted).collect::<String>();
     if line.len() < text.len() {
         line.push('…');
     }
@@ -228,7 +263,7 @@ fn shown(text: &str) -> String {
 }
 
 /// Its host.
-fn check(msg: &Message) -> Result<&str> {
+fn check(msg: &Message, quoted: usize) -> Result<&str> {
     let host = msg.env.sender.strip_prefix("bridge.");
     let Some(host) = host.filter(|host| is_host(host)) else {
         return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
@@ -256,7 +291,7 @@ fn check(msg: &Message) -> Result<&str> {
             Cause::Branch,
             format!(
                 "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
-                shown(&branch.to_string())
+                shown(&branch.to_string(), quoted)
             ),
         ));
     }
@@ -326,13 +361,13 @@ fn assignment_id(ingress: &Ingress, work: &Work, writer_id: u64) -> String {
 }
 
 /// The task that a message names, for the health check.
-fn task_of(msg: &Message) -> String {
+fn task_of(msg: &Message, quoted: usize) -> String {
     let about = msg.env.about.as_ref();
     let repo = about.and_then(|about| about.repo.as_deref());
     let issue = about.and_then(|about| about.issue);
     match (repo, issue) {
-        (Some(repo), Some(issue)) => format!("{}#{issue}", shown(repo)),
-        _ => format!("Ready {} without a task", shown(&msg.env.id)),
+        (Some(repo), Some(issue)) => format!("{}#{issue}", shown(repo, quoted)),
+        _ => format!("Ready {} without a task", shown(&msg.env.id, quoted)),
     }
 }
 
@@ -355,7 +390,8 @@ async fn checked(
     msg: &Message,
     attempt: Attempt,
 ) -> Result<Work> {
-    let host = check(msg)?.to_owned();
+    let quoted = ingress.refusals.quoted();
+    let host = check(msg, quoted)?.to_owned();
     let nameless = || reject("the Ready does not name its repository, issue and full head");
     let about = msg.env.about.as_ref().ok_or_else(nameless)?;
     let repo = about.repo.as_ref().ok_or_else(nameless)?;
@@ -367,7 +403,7 @@ async fn checked(
             Cause::NotServed,
             format!(
                 "{} has no [[forge.ready]] row in the forge adaptor's settings: add one",
-                shown(repo)
+                shown(repo, quoted)
             ),
         ));
     };
@@ -376,7 +412,7 @@ async fn checked(
             Cause::NotServed,
             format!(
                 "the forge adaptor was started without {}: start it again",
-                shown(repo)
+                shown(repo, quoted)
             ),
         ));
     }
@@ -388,7 +424,7 @@ async fn checked(
             Cause::Unbound,
             format!(
                 "the Ready's seat_parts do not name impl-{}#{issue}, the task's worker",
-                shown(repo)
+                shown(repo, quoted)
             ),
         ));
     }
@@ -404,7 +440,7 @@ async fn checked(
         None => {
             let saved = read_doc(hub, &binding_key(repo, issue), attempt).await?;
             let claim = saved.map(|doc| serde_json::from_value::<Intent>(doc.value));
-            let claim = claim.transpose().map_err(|_| retry())?;
+            let claim = claim.transpose().map_err(|_| hub_away())?;
             let none = || {
                 refuse(
                     Cause::Branch,
@@ -419,7 +455,7 @@ async fn checked(
             Cause::Branch,
             format!(
                 "branch {} is the main branch: push the work to a branch of the task",
-                shown(&branch)
+                branch
             ),
         ));
     }
@@ -453,14 +489,14 @@ fn own_number(issue: u64) -> Stop {
     )
 }
 
-fn publication_error(status: axum::http::StatusCode) -> Stop {
-    if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+fn publication_error(status: StatusCode, branch: &str) -> Stop {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
         refuse(
             Cause::Comparison,
             "whole Ready comparison exceeds the event limit: split the change",
         )
     } else {
-        retry()
+        failed(status, "the pull request's present state", branch)
     }
 }
 
@@ -487,7 +523,7 @@ async fn lookup(hub: &dyn Hub, key: &str) -> Result<Option<Doc>> {
         match hub.doc_get(key).await {
             Ok(doc) => return Ok(doc),
             Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
-            Err(_) => return Err(retry()),
+            Err(_) => return Err(hub_away()),
         }
     }
 }
@@ -551,7 +587,7 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
     let Some(saved) = lookup(hub, &binding_key(repo, issue)).await? else {
         return Ok(false);
     };
-    let intent: Intent = serde_json::from_value(saved.value).map_err(|_| retry())?;
+    let intent: Intent = serde_json::from_value(saved.value).map_err(|_| hub_away())?;
     let Some(pr) = intent.pr else {
         return Ok(false);
     };
@@ -562,7 +598,7 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
         if ingress
             .finish_request(hub, &pending, &attempt.request(&msg.env.id))
             .await
-            .map_err(publication_error)?
+            .map_err(|e| publication_error(e, &intent.branch))?
         {
             return Ok(true);
         }
@@ -577,20 +613,69 @@ async fn apply(
     attempt: Attempt,
     held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
-    refused::earlier(hub, &work.id, attempt).await?;
-    publish(ingress, hub, work, attempt, held).await?;
+    let outcome = match refused::earlier(hub, &work.id, attempt).await {
+        Ok(()) => publish(ingress, hub, work, attempt, held).await,
+        refused => refused,
+    };
+    if let Err(stop) = outcome {
+        let task = Some((work.repo.as_str(), work.issue));
+        unless_published(ingress, hub, task, &work.id, stop).await?;
+    }
     ingress.refusals.taken(&work.task());
     Ok(())
 }
 
-/// Whether an earlier delivery of this Ready has published it.
-async fn is_published(ingress: &Ingress, hub: &dyn Hub, work: &Work, pr: u64) -> Result<bool> {
-    let pending = record::key(&work.repo, pr);
-    let request = Attempt::Delivery.request(&work.id);
+/// A Ready that is published asks for nothing more, so a repeat of it is done and
+/// not refused, whatever has changed since: the settings, or its task has ended.
+async fn unless_published(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    task: Option<(&str, u64)>,
+    id: &str,
+    stop: Stop,
+) -> Result<()> {
+    if let Stop::Refused(_) = &stop
+        && let Some((repo, issue)) = task
+        && is_published(ingress, hub, repo, issue, id).await?
+    {
+        return Ok(());
+    }
+    Err(stop)
+}
+
+/// The task that a message names.
+fn named(msg: &Message) -> Option<(&str, u64)> {
+    let about = msg.env.about.as_ref()?;
+    Some((about.repo.as_deref()?, about.issue?))
+}
+
+async fn is_published(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    repo: &str,
+    issue: u64,
+    id: &str,
+) -> Result<bool> {
+    let saved = hub.doc_get(&binding_key(repo, issue)).await;
+    let Some(doc) = saved.map_err(|_| hub_away())? else {
+        return Ok(false);
+    };
+    let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+    let Some(pr) = intent.pr else {
+        return Ok(false);
+    };
+    let pending = record::key(repo, pr);
     let _guard = ingress.lock(&pending).await;
-    record::completed(hub, &ingress.risk, &pending, &request)
-        .await
-        .map_err(|_| retry())
+    for attempt in [Attempt::Delivery, Attempt::Unskip] {
+        let request = attempt.request(id);
+        if record::completed(hub, &ingress.risk, &pending, &request)
+            .await
+            .map_err(|e| failed(e, "the last publication", &intent.branch))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn publish(
@@ -621,44 +706,48 @@ async fn publish(
         row: &row,
         repo,
         base: &ingress.main_branch,
+        quoted: ingress.refusals.quoted(),
     };
     let full = repo.full(name);
     let saved = match read_doc(hub, &key, attempt).await? {
         Some(doc) => {
-            let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
+            let intent: Intent = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
             // The reply to its creation can have been lost.
             ingress.claims.add(&key, &intent);
             Some((intent, doc.revision))
         }
         None => None,
     };
-    if let Err(why) = worker::check(hub, work, attempt).await {
-        // One that is published already asks for nothing. Its task can have
-        // ended before this repeat of it.
-        let bound = saved.as_ref().and_then(|(intent, _)| intent.pr);
-        if attempt == Attempt::Delivery
-            && let Some(pr) = bound
-            && is_published(ingress, hub, work, pr).await?
-        {
-            return Ok(());
-        }
-        return Err(why);
-    }
+    worker::check(hub, work, attempt).await?;
     let (mut intent, mut revision) = match saved {
         Some((intent, revision)) => {
             if intent.refused.contains(&work.id) {
-                return Err(refuse(
-                    Cause::Forge,
-                    "Ready was previously refused by the forge: send a new Ready",
-                ));
+                let unknown = || {
+                    let why = "Ready was previously refused by the forge: send a new Ready";
+                    Refusal::new(Cause::Forge, why.into())
+                };
+                let why = intent.reasons.get(&work.id).cloned();
+                return Err(Stop::Refused(why.unwrap_or_else(unknown)));
             }
             if intent.branch != work.branch {
+                if let Some(pr) = intent.pr.or(intent.created)
+                    && record::closed(hub, name, pr)
+                        .await
+                        .map_err(|_| hub_away())?
+                {
+                    return Err(refuse(
+                        Cause::Branch,
+                        format!(
+                            "the task's pull request #{pr} of branch {} is closed, and a task has one: the operator has to act, another branch does not help",
+                            intent.branch
+                        ),
+                    ));
+                }
                 return Err(refuse(
                     Cause::Branch,
                     format!(
                         "the task's branch is {}, not {}: push the work there",
-                        shown(&intent.branch),
-                        shown(&work.branch)
+                        intent.branch, work.branch
                     ),
                 ));
             }
@@ -689,6 +778,7 @@ async fn publish(
                 marker: new_id(),
                 unsent: true,
                 refused: BTreeSet::new(),
+                reasons: BTreeMap::new(),
                 created: None,
                 pr: None,
                 confirmed_head: None,
@@ -707,14 +797,17 @@ async fn publish(
         let tip = provider::tip(repo, &work.branch, Cause::Moved).await?;
         if intent.tips.last() != Some(&tip) {
             intent.tips.push(tip);
-            let prior = revision.ok_or_else(retry)?;
+            let prior = revision.ok_or_else(hub_away)?;
             revision = Some(
                 hub.doc_update(&key, json!(intent), prior)
                     .await
-                    .map_err(|_| retry())?,
+                    .map_err(|_| hub_away())?,
             );
         }
-        let pr = ready.branch_pr().await?.ok_or_else(retry)?;
+        let pr = ready
+            .branch_pr()
+            .await?
+            .ok_or_else(|| retry("the pull request is not in the forge's list yet"))?;
         if pr == issue {
             return Err(own_number(pr));
         }
@@ -731,25 +824,26 @@ async fn publish(
         if attempt == Attempt::Delivery
             && record::completed(hub, &ingress.risk, &pending, &request)
                 .await
-                .map_err(|_| retry())?
+                .map_err(|e| failed(e, "the last publication", &work.branch))?
         {
             return Ok(());
         }
         record::resume(hub, &ingress.risk, &pending)
             .await
-            .map_err(|_| retry())?;
+            .map_err(|e| failed(e, "the last publication", &work.branch))?;
         let verifying_claim = intent.pr.is_none();
         if verifying_claim {
             let pull = ready.current(&intent, pr).await?;
             intent
                 .replay_tips(hub, repo, pr, &pull)
                 .await
-                .map_err(|_| retry())?;
-            let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
+                .map_err(|e| failed(e, "the opening of the pull request", &work.branch))?;
+            let indexed = crate::sha_at(&pull, "/head/sha")
+                .ok_or_else(|| unread("the pull request's head"))?;
             if intent.tips.last().map(String::as_str) != Some(indexed) {
                 record::observe_cursor(hub, repo, pr, record::Observation::Index(&pull))
                     .await
-                    .map_err(|_| retry())?;
+                    .map_err(|e| failed(e, "the pull request's head", &work.branch))?;
             }
         }
         let tracking = Tracking {
@@ -776,28 +870,32 @@ async fn publish(
                 Cause::Comparison,
                 "cannot prove a whole Ready comparison: put the change on main without merges",
             ),
-            _ => retry(),
+            _ => unread("the comparison with main"),
         })?;
     if files.is_empty() {
         let why = format!("nothing differs between {head} and main: push the change first");
         let empty = Refusal::new(Cause::Comparison, why);
         return Err(Stop::Refused(empty.to(To::Worker)));
     }
-    provider::inside(&allowed, &files)?;
+    provider::inside(&allowed, &files, ready.quoted)?;
 
-    record::check_binding(hub, name, issue, head, &files).map_err(publication_error)?;
+    record::check_binding(hub, name, issue, head, &files)
+        .map_err(|e| publication_error(e, &work.branch))?;
 
     let existing = ready.branch_pr().await?;
     let (number, revision) = match revision {
         // An empty all-states listing cannot prove non-creation.
-        Some(r) if !intent.unsent => (existing.ok_or_else(retry)?, r),
+        Some(r) if !intent.unsent => (
+            existing.ok_or_else(|| retry("the pull request is not in the forge's list yet"))?,
+            r,
+        ),
         prior => {
             if let Some(pr) = existing {
                 return Err(refuse(
                     Cause::Branch,
                     format!(
                         "branch {} has pull request #{pr}, which the adaptor did not make: close it and use a new branch",
-                        shown(&work.branch)
+                        work.branch
                     ),
                 ));
             }
@@ -806,7 +904,7 @@ async fn publish(
                     Cause::Branch,
                     format!(
                         "pull request #{pr} is not one of branch {}: send a Ready without it",
-                        shown(&work.branch)
+                        work.branch
                     ),
                 ));
             }
@@ -821,20 +919,25 @@ async fn publish(
                 None => {
                     ingress.claims.reserve(&key, &intent)?;
                     let created = hub.doc_create(&key, json!(intent)).await;
-                    created.map_err(|_| retry())?
+                    created.map_err(|_| hub_away())?
                 }
             };
             intent.unsent = false;
             let claim = hub
                 .doc_update(&key, json!(intent), available)
                 .await
-                .map_err(|_| retry())?;
+                .map_err(|_| hub_away())?;
             match ready.open(&mut intent, &base, &files).await {
                 Ok(()) => (),
-                Err(provider::OpenFailure::Uncertain) => return Err(retry()),
+                Err(provider::OpenFailure::Uncertain) => {
+                    return Err(retry(
+                        "the answer to the creation of the pull request was lost",
+                    ));
+                }
                 Err(provider::OpenFailure::NotCreated(reason)) => {
-                    if matches!(reason, Stop::Refused(_)) {
+                    if let Stop::Refused(why) = &reason {
                         intent.refused.insert(work.id.clone());
+                        intent.reasons.insert(work.id.clone(), why.clone());
                     }
                     intent.restore(hub, &key, claim).await?;
                     return Err(reason);
@@ -843,14 +946,22 @@ async fn publish(
             let saved = hub
                 .doc_update(&key, json!(intent), claim)
                 .await
-                .map_err(|_| retry())?;
+                .map_err(|_| hub_away())?;
             if let Some(held) = held.as_deref_mut() {
                 held.written().await?;
             }
             if intent.confirmed_head.is_none() {
-                return Err(retry());
+                return Err(retry(
+                    "the forge did not confirm the new pull request at the Ready's head",
+                ));
             }
-            (ready.branch_pr().await?.ok_or_else(retry)?, saved)
+            (
+                ready
+                    .branch_pr()
+                    .await?
+                    .ok_or_else(|| retry("the pull request is not in the forge's list yet"))?,
+                saved,
+            )
         }
     };
     if number == issue {
@@ -868,21 +979,22 @@ async fn publish(
     ingress.pulls.due(name, number, hub.clock().now());
     record::resume(hub, &ingress.risk, &pending)
         .await
-        .map_err(|_| retry())?;
+        .map_err(|e| failed(e, "the last publication", &work.branch))?;
     let pull = ready.current(&intent, number).await?;
     if tracking.is_none() {
         intent
             .replay_tips(hub, repo, number, &pull)
             .await
-            .map_err(|_| retry())?;
+            .map_err(|e| failed(e, "the opening of the pull request", &work.branch))?;
     }
     // A different SHA may be an intervening update, even when both
     // exact reads agree. Preserve it before the second read can fail.
-    let indexed = crate::sha_at(&pull, "/head/sha").ok_or_else(retry)?;
+    let indexed =
+        crate::sha_at(&pull, "/head/sha").ok_or_else(|| unread("the pull request's head"))?;
     if indexed != head {
         record::observe_cursor(hub, repo, number, record::Observation::Index(&pull))
             .await
-            .map_err(|_| retry())?;
+            .map_err(|e| failed(e, "the pull request's head", &work.branch))?;
     }
     let tracking = Tracking {
         hub,
@@ -893,7 +1005,9 @@ async fn publish(
         || pull["base"]["sha"] != base
         || indexed != head
     {
-        return Err(retry());
+        return Err(retry(
+            "main, the branch and the pull request are not at one state yet",
+        ));
     }
     let observation = record::Observation::Snapshot {
         pull: &pull,
@@ -901,20 +1015,20 @@ async fn publish(
     };
     let (moved, progress) = record::observe_cursor(hub, repo, number, observation)
         .await
-        .map_err(|_| retry())?;
+        .map_err(|e| failed(e, "the pull request's head", &work.branch))?;
     // No attempt with another task ends well from here. A binding that is saved
     // already can be one whose answer was lost.
     let binding = ingress
         .risk
         .bind(hub, name, number, issue)
         .await
-        .map_err(|_| retry())?;
+        .map_err(|_| hub_away())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
         intent.tips.clear();
         hub.doc_update(&key, json!(intent), revision)
             .await
-            .map_err(|_| retry())?;
+            .map_err(|_| hub_away())?;
     }
     drop(binding);
     let sync::Position {
@@ -923,17 +1037,23 @@ async fn publish(
         anchor,
     } = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
-        .map_err(|_| retry())?;
+        .map_err(|e| {
+            failed(
+                e,
+                "the branch's history in the timeline and the activity feed",
+                &work.branch,
+            )
+        })?;
     let fact = if moved {
         ForgeFact::PullRequestSynchronized {
-            push: position.ok_or_else(retry)?,
+            push: position.ok_or_else(|| retry("the timeline has no push to the new head yet"))?,
         }
     } else {
         ForgeFact::PullRequestOpened
     };
     let mut snapshot = fact
         .into_event(name, Some(number), Some(head))
-        .map_err(|_| retry())?;
+        .map_err(|_| unread("the pull request"))?;
     snapshot.binding = Some(Binding {
         issue,
         files,
@@ -946,29 +1066,34 @@ async fn publish(
     let events = ingress
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
-        .map_err(|_| retry())?;
+        .map_err(|e| failed(e, "the labels and review threads", &work.branch))?;
     if let Some(held) = held {
         held.writing().await?;
     }
     let result = record::publish(hub, &ingress.risk, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip
-        && result == Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+        && result == Err(StatusCode::SERVICE_UNAVAILABLE)
         && ingress
             .finish_request(hub, &pending, &request)
             .await
-            .map_err(publication_error)?
+            .map_err(|e| publication_error(e, &work.branch))?
     {
         return Ok(());
     }
-    result.map_err(publication_error)
+    result.map_err(|e| publication_error(e, &work.branch))
 }
 
 #[cfg(test)]
 pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
     let hub = ingress.hub.as_ref();
     let outcome = async {
-        let work = checked(ingress, hub, msg, Attempt::Delivery).await?;
+        let work = match checked(ingress, hub, msg, Attempt::Delivery).await {
+            Ok(work) => work,
+            Err(stop) => {
+                return unless_published(ingress, hub, named(msg), &msg.env.id, stop).await;
+            }
+        };
         apply(ingress, hub, &work, Attempt::Delivery, None).await
     };
     outcome.await.err().map_or(Handled::Done, Handled::from)

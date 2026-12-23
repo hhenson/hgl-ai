@@ -1,5 +1,5 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, record, risk, sync::Origin, tiers};
+use super::{Delivery, ForgejoForge, Ingress, record, risk, sync, sync::Origin, tiers};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
@@ -248,7 +248,7 @@ impl Ingress {
                     // A provider read (including ref activity for a moved
                     // PR) can fail independently of the open list. Retry
                     // that item from scratch after the workers start.
-                    Err(StatusCode::BAD_GATEWAY) => {
+                    Err(StatusCode::BAD_GATEWAY | sync::NO_PUSH) => {
                         tracing::warn!(repo=%repo.repo, number, "deferring forge snapshot");
                         deferred.push((repo, number));
                     }
@@ -263,12 +263,28 @@ impl Ingress {
     }
 
     // The create claim can name a PR that closed before any of its facts
-    // were published. Nothing else on the hub then knows its number.
+    // were published. Nothing else on the hub then knows its number. If the
+    // answer to the create was lost too, only the forge has it.
     async fn unpublished_bindings(&self, hub: &dyn Hub, repo: &ForgejoForge) -> Result<Vec<u64>> {
         let mut found = Vec::new();
+        let mut pulls = None;
         for claim in self.claims.of(repo) {
             let unreadable = || invalid("could not read a forge binding");
-            if let Some(pr) = claim.bound(hub).await.map_err(|_| unreadable())?
+            let mut pr = claim.bound(hub).await.map_err(|_| unreadable())?;
+            if claim.is_lost(hub).await.map_err(|_| unreadable())? {
+                if pulls.is_none() {
+                    let path = format!("{}/pulls?state=all", repo.repo_api(&repo.repo)?);
+                    let all = repo.list("pull requests by claim", &path).await;
+                    // Its Ready looks for an open one again. Do not hold up the rest.
+                    pulls = Some(all.unwrap_or_else(|_| {
+                        tracing::warn!(repo=%repo.repo, "could not look for a lost pull request");
+                        Vec::new()
+                    }));
+                }
+                let pulls = pulls.as_deref().unwrap_or_default();
+                pr = claim.lost(hub, pulls).await.map_err(|_| unreadable())?;
+            }
+            if let Some(pr) = pr
                 && !record::closed(hub, &repo.repo, pr)
                     .await
                     .map_err(|_| unreadable())?
