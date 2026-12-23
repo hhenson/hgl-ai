@@ -41,6 +41,7 @@ pub const APPLICATIONS: &[&str] = &[
     "bridge",
     "deploy",
     "deploy-agent",
+    "notifier",
 ];
 
 /// Identities with a key and no service here. Forgejo runs the receiver as a
@@ -188,7 +189,27 @@ jetstream {{
         );
         Ok(())
     }
+
+    /// Waits until the running hub knows each key. A reload has no answer.
+    pub async fn known(&self, url: &str) -> Result<()> {
+        let end = tokio::time::Instant::now() + RELOAD;
+        for c in &self.users {
+            while let Err(e) = NatsHub::connect_with(url, c, Arc::new(UtcClock)).await {
+                ensure!(
+                    tokio::time::Instant::now() < end,
+                    "the hub did not take the key of {} by a reload ({e}). It runs on as \
+                     before. Its log says why, .local/state/hgl-v3/logs/nats.log",
+                    c.identity
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+        Ok(())
+    }
 }
+
+/// How long the hub may take to reload its configuration.
+const RELOAD: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) async fn check_access(hub: &dyn Hub, layout: &Layout) -> Result<()> {
     let identity = hub.identity();
@@ -218,14 +239,49 @@ fn generation(body: &str) -> String {
     format!("hgl-v3-{:x}", Sha256::digest(body))
 }
 
+/// The name of the server that runs `conf`. It is the generation of the body, or
+/// that of an earlier one to which keys were added (`joined`).
 pub fn checked_name(conf: &str) -> Result<String> {
     let (header, body) = conf.split_once('\n').context("unknown config")?;
-    let name = generation(body);
-    ensure!(
-        header == format!("server_name: {name}"),
-        "unmanaged or edited config"
-    );
-    Ok(name)
+    let own = generation(body);
+    let name = header
+        .strip_prefix("server_name: ")
+        .and_then(|names| match names.split_once(MARK) {
+            Some((name, of)) => (of == own && is_generation(name)).then_some(name),
+            None => (names == own).then_some(names),
+        })
+        .context("unmanaged or edited config")?;
+    Ok(name.into())
+}
+
+fn is_generation(name: &str) -> bool {
+    name.strip_prefix("hgl-v3-").is_some_and(|sha| {
+        sha.len() == 64 && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Before the identity at the end of a key's line.
+const MARK: &str = "  # ";
+
+/// `conf` for a server that runs `old`, where it is `old` with the keys of new
+/// identities and nothing else. A server takes those by a reload, but no reload
+/// changes its name. So the name stays, with the generation of the new body
+/// beside it. `old` itself if nothing changed.
+pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
+    let name = checked_name(old)?;
+    let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
+    let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
+    if was == body {
+        return Ok(Some(old.into()));
+    }
+    let identity = |line: &str| line.split_once(MARK).map(|(_, id)| id.to_owned());
+    let known: BTreeSet<_> = was.lines().filter_map(identity).collect();
+    let rest = body
+        .lines()
+        .filter(|line| identity(line).is_none_or(|id| known.contains(&id)));
+    Ok(rest
+        .eq(was.lines())
+        .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
 }
 
 fn stream_limits(cfg: &Config) -> bool {

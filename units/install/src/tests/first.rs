@@ -405,7 +405,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 9] = [
+const SERVICES: [&str; 10] = [
     "rules",
     "state",
     "usage",
@@ -414,6 +414,7 @@ const SERVICES: [&str; 9] = [
     "builder",
     "tester",
     "deploy",
+    "notifier",
     "forge",
 ];
 
@@ -453,8 +454,17 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         private("forge.token", word)?,
         example("**The first task.**", "toml")?
     );
+    let notices = example("**The owner's notices.**", "toml")?;
+    let (_, notices) = notices
+        .split_once("[program.notifier.settings]\n")
+        .context("notices")?;
+    let notices = notices.replace(
+        "~/slack.url",
+        &private("slack.url", "http://127.0.0.1:1/x")?,
+    );
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
+            "notifier" => notices.clone(),
             "forge" => forge.clone(),
             "coordinator" => "bind_seconds=60\n".into(),
             "builder" => "toolchain='fixture'\n".into(),
@@ -568,6 +578,33 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     ] {
         front(words)?;
     }
+    // The runbook's list is the one of a new hub, and `set` takes it.
+    let given = example("**The owner's notices.**", "sh")?;
+    let (_, rows) = given.split_once("rules set urgent '").context("urgent")?;
+    let (rows, _) = rows.split_once('\'').context("urgent")?;
+    let rows: serde_json::Value = serde_json::from_str(rows)?;
+    let new = operator
+        .doc_get("doc.rules.rules")
+        .await?
+        .context("rules")?;
+    assert_eq!(new.value["urgent"], rows);
+    front(&[
+        "rules",
+        "set",
+        "urgent",
+        &rows.to_string(),
+        "--reason",
+        "all rows",
+    ])?;
+    let checks = crate::doctor::service_within(&operator, "notifier", None, guard).await?;
+    let row = |name: &str| checks.iter().find(|c| c.name == format!("notifier {name}"));
+    for name in ["settings", "delivery"] {
+        let check = row(name).context(name)?;
+        assert_eq!(check.level, Level::Ok, "{}", check.line());
+    }
+    assert!(row("channels").is_none());
+    let urgent = row("urgent").context("urgent")?.line();
+    assert!(urgent.contains("evt.coordinator.decision"), "{urgent}");
     // Not through the front, which passes its group word on.
     let lander =
         f.p.home
