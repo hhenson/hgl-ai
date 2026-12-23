@@ -153,9 +153,8 @@ it. The card then shows the record.
   own, so one that got no reply within `answer_seconds` is safe to send again.
 - **A failure stays on the card** with its reason, and what was written stays in the tab, also
   over a sign-in.
-- **The right to send it** is in the contracts, but `units/install` leaves it out of the
-  console's key (`ASK_NOTHING`) until the console has a login of its own. Until then each
-  answer fails as "not sent".
+- **The right to send it** is in the contracts. The console's key has it once the console
+  has a login of its own (hgl-ai#3931). Until then each answer fails as "not sent".
 
 ## Settings
 
