@@ -58,12 +58,15 @@ impl<T: Copy> CpuWindow<T> {
         // that average starts at launch. Require a recent observation
         // before releasing any grants. Allow one burst of coalesced reads:
         // tiny tick deltas are ignored when several builds dispatch together.
+        // A reading lasts until the next one (hgl-ai#3319): where a burst is longer than
+        // the poll, that is the first poll after it.
+        let spans = if recent > poll { recent + poll } else { poll };
         self.recent.observe(now, ticks, recent, idle);
         self.since = self
             .recent
             .idle
             .map(|(_, since)| since)
-            .filter(|&since| now.saturating_sub(since) <= poll + recent);
+            .filter(|&since| now.saturating_sub(since) <= spans + recent);
         let average = self.average.idle.map_or(cores, |(n, _)| n);
         self.recent.idle.map_or(average, |(n, _)| n.min(average))
     }
@@ -353,6 +356,42 @@ mod tests {
             read(4000, "cpu 32 0 0 96"),
             (16, Some(Duration::from_secs(3)))
         );
+    }
+
+    /// hgl-ai#3319: otherwise the running steps count as not yet started at most checks.
+    #[test]
+    fn a_reading_lasts_until_the_next_one_whatever_the_poll_and_the_burst() {
+        for (poll, burst) in [
+            (100, 1000),
+            (100, 250),
+            (300, 1000),
+            (1000, 1000),
+            (1000, 250),
+        ] {
+            let ms = Duration::from_millis;
+            let mut cpu = CpuWindow {
+                times: Times {
+                    average: ms(2000),
+                    recent: ms(burst),
+                    poll: ms(poll),
+                },
+                ..Default::default()
+            };
+            let mut first = None;
+            for now in (0..=20 * burst).step_by(poll as usize) {
+                let stat = format!("cpu {now} 0 0 {now}");
+                cpu.update(32, ms(now), &stat).unwrap();
+                if cpu.since.is_some() {
+                    first.get_or_insert(now);
+                }
+                assert_eq!(
+                    cpu.since.is_some(),
+                    first.is_some(),
+                    "{poll} {burst}: {now}"
+                );
+            }
+            assert!(first.is_some_and(|at| at < burst + poll), "{poll} {burst}");
+        }
     }
 
     #[test]

@@ -31,7 +31,8 @@ the command line.
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
    apply retains the running process, store, keys and application settings.
-   Use this sequence with application units stopped and disabled. The
+   The first installation needs the application units stopped and disabled. What
+   may change while they run is in "A change of a running hub". The
    operator key stays in the private hub credential directory. Shared reads
    remain broad pending #2479. Only a new installation with its private
    initialization record can create streams. Missing established
@@ -43,9 +44,7 @@ the command line.
    checks every older stream and bucket, makes the new empty bucket, and
    then records it. An interrupted apply goes on at the next run. A
    recorded bucket that is missing still refuses, and nothing is made.
-   `receiver` has a key and a bucket but is no service. While v3 services run
-   or are enabled, prepare, apply and verify pass only if the hub need not
-   change.
+   `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
    the seat home supply only that host's private 0600 bridge credential. The
    Mac has no operator key. Remote deploy agents are deferred until each
@@ -172,7 +171,7 @@ the command line.
    Stage and doctor check the host generation, file digests and Linux
    application definitions after setup. Keep the original bootstrap stub
    unchanged before staging. A changed managed file stops adoption.
-   Quiesce and disable applications before reconciling hub grants.
+   Hub grants change as "A change of a running hub" says.
 5. Stage selected seat adaptors and cap. Keep vendor programs private on
    the staged path. Run
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
@@ -450,6 +449,8 @@ install -m 0600 $own "$v2_data/console/passkeys.json" "$dir/sign-in/"
 tailscale serve --bg --https=HTTPS PORT
 hgl-ai-install install console FILE
 ```
+
+FILE is a plain file of root's, no link, that no other user can change.
 
 The proxy goes first: the command stops an earlier console of the hub's login for good, and
 its port, which any program can then take, must no longer be served. Two conditions of the
@@ -745,7 +746,8 @@ first, and a refusal there has changed nothing.
 
 The hub stops for a snapshot, so the v3 services must be stopped and disabled
 before the first run, and before a run that changes the hub. It is one of the
-checks. The command starts those that its file names. Start the others again
+checks. A snapshot is named for what the hub has then, `# now` of `install profile`.
+A run that does not change the hub also takes the one of the hub's last start. The command starts those that its file names. Start the others again
 yourself.
 
 **First condition: v2's landings are stopped until the command has ended.** It
@@ -762,7 +764,8 @@ Then, in this order:
 3. If the forge sends no webhook to its own host: `loopback` joins
    `[webhook] ALLOWED_HOST_LIST` in its settings, beside what is there, after a
    copy to `/etc/hgl-v3/app.ini.before`. Then one restart, once the forge runs
-   no push or merge. The forge must answer, take a push, and still let everyone
+   no push or merge, and no `forgejo serv` of the host's own sshd. The forge must
+   answer, take a push, and still let everyone
    write who may push `main`. If not, the earlier settings come back.
 4. On the forge: a user for the lander, one for the adaptor and one for the
    workers, what each may do in the named repositories, their tokens, the webhook
@@ -781,8 +784,9 @@ service user or as the forge's user, and secrets pass between them on pipes.
 
 `install landing FILE --undo` first takes the lander's right to push `main`
 away, then the hooks. Then it puts the copy of the forge's settings back, with one
-restart, unless they have changed since: then they stay, and it says so. Users,
-tokens, webhook and services stay. If the forge
+restart, unless they have changed since: then they stay, and it says so. Without
+`loopback` the forge sends v3's adaptor nothing any more, so stop
+`hgl-v3-forge.service` then. Users, tokens, webhook and services stay. If the forge
 does not answer, the hooks stay too. To take them off by hand, stop the v3
 lander, remove `hooks/reference-transaction` in the repository's directory and
 then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
@@ -791,11 +795,19 @@ then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
 account = "v3"                      # the v3 service login
 policy = "/etc/hgl-v3/landing.toml" # the default
 health_wait = "60s"                 # the default, for each service and the forge
-step_wait = "10m"                   # the default, for each step
+step_wait = "10m"                   # the default, for each step; one that starts services
+                                    # has health_wait for each of them besides
 
 [landing]                           # the reviewed landing rules
 path = "/reviewed/landing.toml"
 sha256 = "..."
+
+[limits]                            # the defaults, shown at the start of each run
+command_seconds = 60                # each command that has no wait of its own
+call_seconds = 30                   # each call to the forge
+retry_seconds = 1                   # between two looks at the forge
+lock_seconds = 30                   # how long the snapshot waits for the forge's database
+answer_mib = 4                      # the largest answer of the forge or its database
 
 [snapshot]                          # made if missing, better on another disk
 dir = "/var/backups/hgl-v3"         # the default
@@ -869,9 +881,16 @@ service = "forgejo.service"         # the default
   pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
-- **Needed first.** The v3 user can read `landing.path` and each program,
-  manifest and credential that the file names. `main` protected with named users who may push it and a merge whitelist, and any other credential that
-  the settings name, such as the mirror's. What is missing is named.
+- **The webhook's secret.** Forgejo 15.0.12 answers 200 to a new secret for a webhook
+  and keeps the old one. So a webhook with another secret than the adaptor's file gives
+  way to a new one.
+- **Approvals.** An approval by a user who may write counts, unless the rule of `main`
+  names those who may approve. If one by the adaptor's or the workers' user would count, a
+  `WARNING` line says so.
+- **Needed first.** FILE is a plain file of root's, no link, that no other user can
+  change. The v3 user can read each program, manifest and credential that it names, and
+  root `landing.path`. `main` protected with named users who may push it and a merge
+  whitelist, and any other credential that the settings name, such as the mirror's. What is missing is named.
 - **v2.** The list of users who may push `main` gets one more name. v2's own checks
   of that list expect its lander alone and report the difference, and its
   `forge provision` takes the name away again. v2 needs a setting for it first.
@@ -899,7 +918,17 @@ tester.
 - **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the
   forge, once the new login is in place and the forge has taken its token. The forge
   removes another user's token only for a password. So in a run that finds such a
-  token, the file of the temporary administrator also holds its password until the end.
+  token, the file of the temporary administrator also holds its password until the
+  tokens are gone. A run with `--undo` removes none.
+  **This is for the whole forge:** every token of that name goes, whichever home uses it.
+  Confirm first that no other home does. It would get 401.
+- **Further tokens of its own.** The forge takes each until it is removed there. If it
+  takes more than one, a `WARNING` line names them.
+- **Another login for the forge** is looked for as an `extraHeader` in the Git files of the
+  system and of the account alone. One in a repository's own settings, the environment,
+  `.netrc` or a credential helper is not seen.
+- **Restricted.** If somebody ends that for one of the three users, the command refuses.
+  `--undo` still works.
 - **A new repository** gets the right at the next run with it in the file. One that
   leaves the file keeps its right: doctor names it, take the user off there.
 - **Doctor** has a `worker login` row, one `worker OWNER/NAME` row for each repository,
@@ -930,31 +959,42 @@ the names of the readers: correct the cause and run the same command again. Unti
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
 
-## A new service on a running hub
+## A change of a running hub
 
-A service that is new in this installer, such as the notifier (#3787) or the console
-(#3825), needs a key
-on a hub from before it. Until the hub has it, `doctor` and `stage` of the new
-installer refuse. No v3 service has to stop for it:
+A newer installer can bring other rights, a new unit or a new service (#4080). Until the
+hub has them, its `doctor` and `stage` refuse. No v3 service has to stop for what is only
+added:
 
 1. `install profile` prints the profile of the hub that runs here. Feed it to
-   `install prepare`. It must say `the hub takes new keys by a reload`.
+   `install prepare`. It must say `the hub takes this change by a reload`.
 2. Feed it to `install apply`, then to `install verify`.
-3. Stage and start the service as in "First start beside v2". For the console run
+3. Stage and start a new service as in "First start beside v2". For the console run
    `install console FILE` in place of all three, see "The owner's page".
 
-Apply writes the key, the definition of the service and the hub's configuration,
+| Change | While v3 services run |
+| --- | --- |
+| A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
+| `memory_mib` or `file_mib` larger | By a reload |
+| `reply_age_seconds` | At once |
+| A right, a key, a unit or a host goes | Refused, and named. Which versions still use it is not known here |
+| `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
+| Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
+| Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
+
+A refusal has written nothing. With the services stopped and disabled, apply takes rights
+away and makes the store smaller by a restart of the hub.
+
+Apply writes the keys, the definitions of services and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
-waits on them stay. No reload changes the server's name, so the file keeps it, with
-the generation of the new text beside it. Apply ends once the hub knows every key.
+waits on them stay. It does so twice: NATS 2.15.3 serves the account of a new unit only
+from the next reload on. No reload changes the server's name, so the
+file keeps it, with the generation of the new text beside it. A change by a restart gives
+a new name. Apply ends once the hub knows every key.
 It waits `reload_seconds` of the profile for that, 30 if not set, asks every
 `reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
 The console's key may also change, or go to a login of its own, this way.
-This holds only where keys are all that is new. For any other change of the
-configuration, such as a new unit in the contracts or another limit, `prepare`
-names the services that must stop first, and apply restarts the hub.
 
 ## Host changes
 

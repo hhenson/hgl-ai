@@ -12,6 +12,7 @@ use hgl_ai_kit::{
 };
 use hgl_ai_owner::{
     command::{self, Cmd},
+    import::mark_id,
     model::Thread,
     schema, service,
     settings::Live,
@@ -30,12 +31,21 @@ const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
 /// tests go on with a search.
 const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 
+/// A good example of a form that the unit does not take yet: the owner's tap and a plain
+/// button (hgl-ai#3969, hgl-ai#3974). The bad ones are played.
+fn is_later(name: &str, text: &str) -> bool {
+    name.starts_with("owner/req.owner.answer.v1.examples/ok/") && {
+        let value: Value = serde_json::from_str(text).unwrap();
+        ["accept", "decline", "act"].contains(&value["body"]["type"].as_str().unwrap())
+    }
+}
+
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged(without: &[&str], unit: &str) -> OwnedDir {
     let dir = OwnedDir::new("owner-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let owner = name.split('/').next().unwrap();
-        if !UNITS.contains(&owner) || without.contains(&name.as_str()) {
+        if !UNITS.contains(&owner) || without.contains(&name.as_str()) || is_later(name, text) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -59,6 +69,9 @@ async fn seed(hub: &dyn Hub) {
         // An example of `evt.rules.changed` names it.
         ("q-48e3329e", "question"),
         ("c-39470001", "conversation"),
+        // An example puts an old decision into it, and then another brings it in: so it is
+        // an open one of v2 until then.
+        ("q-39480001", "question"),
     ];
     for (id, kind) in threads {
         let mut record = json!({
@@ -76,16 +89,26 @@ async fn seed(hub: &dyn Hub) {
                 record["messages"] = json!([{ "id": "req-3947-0003", "sender": "owner",
                     "at": "20261127T100000Z", "body": "Every two weeks, please." }]);
             }
+            "q-39480001" => {
+                record["title"] = json!("Keep the old log format?");
+                record["created_at"] = json!("20261130T080000Z");
+                record["messages"] = json!([{ "id": mark_id(id), "sender": "operator",
+                    "at": "20261127T100000Z", "body": "This is v2's." }]);
+            }
             "q-0badc0de" => record["decisions"] = json!([decision("dec-3947-0001")]),
             _ => {}
         }
         let opened = Opened {
-            by: format!("opened-{id}"),
+            by: match id {
+                "q-39480001" => format!("import:{id}"),
+                _ => format!("opened-{id}"),
+            },
             seat: Seat::Control {
                 name: "seat-a".into(),
             },
             about: None,
             ask: None,
+            import: None,
         };
         let opened = serde_json::to_value(opened).unwrap();
         for (name, value) in [("opened", opened), ("thread", record)] {
@@ -123,6 +146,7 @@ async fn the_owners_words() {
 async fn the_agents_words() {
     let requests = "\"req.owner.answer.v1\", \"req.owner.find.v1\",";
     let unit = include_str!("../unit.toml").replace(requests, "");
+    let unit = unit.replace("\"req.owner.import.v1\",", "");
     assert_ne!(unit, include_str!("../unit.toml"));
     play(&staged(&[], &unit)).await;
 }
@@ -142,6 +166,8 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
             // A field that it does not know is not written again.
             let fields = value.as_object_mut().unwrap();
             fields.remove("a_field_a_later_version_adds");
+            // hgl-ai#3969 records them.
+            fields.remove("proposals");
             assert_eq!(
                 serde_json::to_value(read.unwrap()).unwrap(),
                 value,
@@ -249,6 +275,10 @@ fn the_search_commands_match_their_contract() {
         &["find", "--project", "a/b"],
         &["find", ""],
         &["find", "--open"],
+        &["import"],
+        &["import", "--dry-run"],
+        &["import", "/dev/null", "/dev/null"],
+        &["import", "/dev/null", "--force"],
         &["show", c, "r-1"],
         &["show", c, "--before", "3"],
         &["show", c, "--at", "r 1"],

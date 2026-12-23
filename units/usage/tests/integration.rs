@@ -196,3 +196,102 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     let again = command().args(["forget", "5e1f0c2a9b77"]).output().unwrap();
     assert_eq!(again.status.code(), Some(1));
 }
+
+/// hgl-ai#2979: three bindings with the first login returning, a final reviewer and a
+/// control topic, with the service killed on the way. The last event has it all.
+#[tokio::test]
+async fn live_task_cost_over_a_restart() {
+    let layout = layout();
+    let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "state"]).await;
+    let dir = OwnedDir::new("usage-cost").unwrap();
+    let credential = dir.path().join("key");
+    fs::write(&credential, live.credential("usage").render()).unwrap();
+    let settings = dir.path().join("settings.toml");
+    fs::write(
+        &settings,
+        format!(
+            "[usage.hub]\nurl = {:?}\ncredential = {credential:?}\n",
+            live.url()
+        ),
+    )
+    .unwrap();
+    let serve = || {
+        let mut c = Command::new(program());
+        c.env("HGL_AI_HOST_FILE", &settings).arg("serve");
+        Daemon(c.spawn().unwrap())
+    };
+    let bridge = live
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let state = live.connect("state", Arc::new(UtcClock)).await.unwrap();
+    let mut costs = state
+        .consume("costs", &["evt.usage.cost".to_owned()])
+        .await
+        .unwrap();
+
+    let run = |name: &str| example(&format!("roles/evt.roles.run.v2.examples/ok/{name}.json"));
+    let run = |name: &str| run(name)["body"].clone();
+    let bound = |role: &str, number: u64, account: &str| {
+        let mut body = example("bridge/evt.bridge.seat.v1.examples/ok/bound.json")["body"].clone();
+        body["host"] = json!("host-a");
+        body["seat"]["role"] = json!(role);
+        body["account"] = json!(account);
+        body["binding"] = json!({"number": number, "host": "host-a", "account": account,
+            "model": "claude-opus-5-5", "level": "full"});
+        body
+    };
+    let mut review = run("v3-binding-1");
+    review["seat"]["role"] = json!("review-final");
+    let send = async |id: &str, body: Value| {
+        let (kind, v) = match body.get("state") {
+            Some(_) => ("evt.bridge.seat", 1),
+            None => ("evt.roles.run", 2),
+        };
+        let draft = Draft::new(kind, body).v(v).id(id);
+        bridge.publish(draft).await.unwrap();
+    };
+    // Read until the event with `input` tokens in all, which is given back.
+    let mut until = async |input: u64| loop {
+        let delivery = costs.next().await.unwrap().unwrap();
+        delivery.ack().await.unwrap();
+        let body = delivery.message.clone().unwrap().body;
+        if body["cost"]["input_tokens"] == input {
+            break body;
+        }
+    };
+
+    let daemon = serve();
+    // The run comes before its binding.
+    send("run-1", run("v3-binding-1")).await;
+    send("bound-1", bound("impl", 1, "claude-a")).await;
+    send("bound-2", bound("impl", 2, "claude-b")).await;
+    send("run-2", run("v3-binding-2-other-account")).await;
+    until(240_000).await;
+    drop(daemon);
+    send("bound-3", bound("impl", 3, "claude-a")).await;
+    send("run-3", run("v3-binding-3-back-on-the-first-account")).await;
+    let _restarted = serve();
+    send("bound-r", bound("review-final", 1, "claude-c")).await;
+    send("run-r", review).await;
+    send("run-t", run("v3-topic")).await;
+
+    let last = until(600_000).await;
+    let each = json!({"input_tokens": 120_000, "output_tokens": 6_400});
+    assert_eq!(last["cost"]["output_tokens"], 32_000);
+    let bindings = last["workers"][0]["bindings"].as_array().unwrap();
+    let logins: Vec<_> = bindings
+        .iter()
+        .map(|b| {
+            (
+                b["number"].as_u64().unwrap(),
+                b["account"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(logins, [(1, "claude-a"), (2, "claude-b"), (3, "claude-a")]);
+    assert!(bindings.iter().all(|b| b["cost"] == each));
+    assert_eq!(last["workers"][1]["worker"]["role"], "review-final");
+    assert_eq!(last["workers"][1]["cost"], each);
+    assert_eq!(last["control"][0]["cost"], each);
+}

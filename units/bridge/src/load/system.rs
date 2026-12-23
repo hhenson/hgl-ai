@@ -53,9 +53,22 @@ pub struct Device {
     pub bytes: u64,
 }
 
+/// One look at a volume.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Volume {
+    /// The same for each path on it.
+    pub id: String,
+    /// When, on the clock of `Reading::taken`.
+    pub taken: Duration,
+    pub room: Room,
+    pub devices: BTreeMap<String, Device>,
+}
+
 pub trait Machine: Send + Sync {
     /// `work` is the work root, whose volume is the disk.
     fn read(&self, work: Option<&Path>) -> Reading;
+    /// The volume of `path`. None where nothing is there.
+    fn volume(&self, path: &Path) -> Option<Volume>;
 }
 
 /// The machine that this process runs on.
@@ -80,6 +93,15 @@ impl Machine for Here {
             // Beside the counters that a rate divides by it.
             taken: self.0.elapsed(),
         }
+    }
+
+    fn volume(&self, path: &Path) -> Option<Volume> {
+        Some(Volume {
+            id: host::id(path)?,
+            room: host::whole(path)?,
+            devices: host::devices(path).unwrap_or_default(),
+            taken: self.0.elapsed(),
+        })
     }
 }
 
@@ -140,6 +162,21 @@ mod tests {
         // Linux names none for a volume that is not on a device of its own.
         #[cfg(target_os = "macos")]
         assert!(read.devices.values().any(|d| d.bytes > 0), "{read:?}");
+    }
+
+    #[test]
+    fn two_paths_on_one_volume_are_the_same_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let below = dir.path().join("below");
+        std::fs::create_dir(&below).unwrap();
+        let here = Here::new();
+        let [one, two] = [dir.path(), &below].map(|p| here.volume(p).unwrap());
+        assert_eq!(one.id, two.id);
+        assert!(
+            one.room.total > 0 && one.room.used <= one.room.total,
+            "{one:?}"
+        );
+        assert_eq!(here.volume(&below.join("none")), None);
     }
 
     #[test]

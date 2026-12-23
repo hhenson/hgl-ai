@@ -78,6 +78,27 @@ settled() {
     esac
 }
 
+# Nothing runs the program, and nothing will by itself: both slots are idle,
+# with no job, and disabled. `is-enabled` also fails on an error, so the property
+# is read.
+unused() {
+    run /bin/sh -c '
+        for unit in "$2" "$3"; do
+            state=$(/usr/bin/systemctl "$1" show --property=ActiveState --value "$unit") || exit 20
+            case $state in inactive|failed) ;; *) exit 21 ;; esac
+            job=$(/usr/bin/systemctl "$1" show --property=Job --value "$unit") || exit 20
+            case $job in ""|0) ;; *) exit 21 ;; esac
+            file=$(/usr/bin/systemctl "$1" show --property=UnitFileState --value "$unit") || exit 20
+            [ "$file" = disabled ] || exit 21
+        done' unused "$scope" "$1" "$2" && return
+    case $? in
+        20) die "$where does not answer" ;;
+        21) die "$1 or $2 runs, has a job or is not disabled, so the pair is in use" ;;
+        124) die "$where: no answer within $limit" ;;
+        *) die "cannot ask $where" ;;
+    esac
+}
+
 # Does the unit's process date from between two uptimes, in hundredths of a
 # second? A unit without a process has none that does.
 started_between() {
@@ -114,6 +135,7 @@ case $1 in
         printf 'manager %s\nlimit %s\nrunning %s\nidle %s\n' "$where" "$limit" "$unit" "$other"
         [ -z "$hands_over" ] || echo 'hands_over yes' ;;
     settled) settled "$unit" "$other" ;;
+    unused) unused "$unit" "$other" ;;
     # A job that somebody else queued meanwhile is not replaced.
     start)
         clear_failed "$unit"

@@ -78,6 +78,46 @@
           "type": "integer",
           "minimum": 0,
           "description": "Bytes read and written each second on that device."
+        },
+        "volumes": {
+          "type": "array",
+          "description": "The volumes that the host file names (hgl-ai#4118), in its order, each once by `name`: at most 8 (reader check). Two paths on one volume, one ZFS pool or one APFS container are one, under the first name. One that is not there, or that does not answer in time, is left out. Without a list in the host file, and from a bridge from before it, there is none: a reader then shows the `disk_*` figures, which stay those of the work root.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                "description": "The name that the host file gives the volume. A reader shows it."
+              },
+              "used_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "In use on the volume: of a ZFS pool, by all its mounted file systems, of an APFS container, by all its volumes."
+              },
+              "total_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "That and what is free."
+              },
+              "busy_pct": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "The share of time in which its device had work, in percent: of several devices, the busiest one's. Left out where the system does not state it."
+              },
+              "bytes_per_s": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Bytes read and written each second on all its devices. Left out where the system does not state it."
+              }
+            },
+            "required": [
+              "name",
+              "used_bytes",
+              "total_bytes"
+            ]
+          }
         }
       }
     },
@@ -159,6 +199,39 @@
             "type": "integer",
             "minimum": 0,
             "description": "The mean of `now.disk_bytes_per_s`."
+          },
+          "volumes": {
+            "type": "array",
+            "description": "The means of `now.volumes`, each found by `name`.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+                  "description": "The name that the host file gives the volume. A reader shows it."
+                },
+                "used_bytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The mean of its `used_bytes`."
+                },
+                "busy_pct": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 100,
+                  "description": "The mean of its `busy_pct`."
+                },
+                "bytes_per_s": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "The mean of its `bytes_per_s`."
+                }
+              },
+              "required": [
+                "name"
+              ]
+            }
           }
         },
         "required": [

@@ -1,0 +1,30 @@
+{
+  "args": [
+    "contracts"
+  ],
+  "request": {
+    "tree": {
+      "contracts/demo/evt.demo.done.v1.schema.json": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"},\"kind\":{\"type\":\"string\",\"enum\":[\"a\",\"b\"]}}}",
+      "contracts/demo/evt.demo.done.v1.examples/ok/one.json": "{\"id\":\"abc\"}",
+      "contracts/demo/evt.demo.done.v1.examples/bad/one.json": "{\"kind\":\"a\"}",
+      "contracts/demo/evt.demo.done.v1.examples/ok/kind-1.json": "{\"id\":\"abc\",\"kind\":\"a\"}",
+      "contracts/demo/evt.demo.done.v1.examples/ok/kind-2.json": "{\"id\":\"abc\",\"kind\":\"b\"}"
+    },
+    "base": {
+      "contracts/demo/evt.demo.done.v1.schema.json": "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\",\"pattern\":\"^[a-z]+$\"},\"kind\":{\"type\":\"string\",\"enum\":[\"a\"]}}}",
+      "contracts/demo/evt.demo.done.v1.examples/ok/one.json": "{\"id\":\"abc\"}",
+      "contracts/demo/evt.demo.done.v1.examples/bad/one.json": "{\"kind\":\"a\"}",
+      "contracts/demo/evt.demo.done.v1.examples/ok/kind-1.json": "{\"id\":\"abc\",\"kind\":\"a\"}"
+    }
+  },
+  "exit": 3,
+  "result": {
+    "rules": [
+      "closed-list"
+    ],
+    "files": [
+      "contracts/demo/evt.demo.done.v1.schema.json"
+    ],
+    "compared": true
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "accounts": {
+    "claude-a": {
+      "host": "host-a",
+      "user": "hgl",
+      "runtime": "claude"
+    },
+    "claude-b": {
+      "host": "host-a",
+      "user": "hgl2",
+      "runtime": "claude"
+    }
+  },
+  "models": {
+    "model-a": {
+      "family": "claude"
+    },
+    "model-b": {
+      "family": "claude"
+    }
+  },
+  "deputy": {
+    "name": "deputy",
+    "host": "host-a",
+    "default": "quick",
+    "limits": {
+      "task": 20
+    },
+    "decisions_issue": {
+      "repo": "demo",
+      "issue": 12
+    }
+  }
+}

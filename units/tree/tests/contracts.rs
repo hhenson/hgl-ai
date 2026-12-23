@@ -72,7 +72,8 @@ fn command_examples() {
 fn release_tests_run_each_tier_with_its_tools() {
     let recipe: serde_json::Value = toml::from_str(include_str!("../tests.toml")).unwrap();
     // Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
-    // The three filters of the library select every case once.
+    // The two filters of the library select every case once, but for those that need
+    // rootless Podman: they run from a checkout alone (hgl-ai#3921).
     let expected = [
         ("unit", "tests/hgl_ai_tree --skip integration::", &[][..]),
         ("contracts", "tests/contracts", &["step:unit"]),
@@ -86,11 +87,6 @@ fn release_tests_run_each_tier_with_its_tools() {
             "tests/integration",
             &["tool:git", "step:contracts"],
         ),
-        (
-            "integration-podman",
-            "tests/hgl_ai_tree integration::podman::",
-            &["tool:git", "tool:podman", "step:contracts"],
-        ),
     ];
     let steps = recipe["step"].as_array().unwrap();
     assert_eq!(steps.len(), expected.len());
@@ -99,7 +95,6 @@ fn release_tests_run_each_tier_with_its_tools() {
         assert_eq!(step["run"], run, "{name}");
         let found = step["needs"].as_array().cloned().unwrap_or_default();
         assert_eq!(found, needs, "{name}");
-        let linux = (name == "integration-podman").then(|| serde_json::json!(["linux"]));
-        assert_eq!(step.get("platforms"), linux.as_ref(), "{name}");
+        assert_eq!(step.get("platforms"), None, "{name}");
     }
 }

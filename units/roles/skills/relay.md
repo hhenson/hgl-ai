@@ -1,0 +1,1 @@
+- Nothing else reaches the hub from here. One of these commands can fail because its unit does not serve it in a turn yet: say so and go on. If one says that its request may have been sent, look whether it was done before you send it again.

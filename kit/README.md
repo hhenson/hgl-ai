@@ -15,7 +15,7 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
 | `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
@@ -143,6 +143,24 @@ The marks are read on connecting. After a change of the layout a unit connects a
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
 notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
 
+## The contracts in the program
+
+A program carries the contracts that it was built with (hgl-ai#4083): each schema and each
+`hub.toml` of the tree's `contracts/`, as text, 1.6 MB. So an old and a new version of a unit
+on one host each read their own. Only a program that uses `Contracts`, `Schemas` or
+`Layout::built` holds them, whichever way it opens them.
+
+| From the program | In place of |
+| --- | --- |
+| `Contracts::built()` | `Contracts::open(&[dir])` |
+| `Layout::built()` | `Layout::read(dir)` |
+| `Schemas::built()` | `Schemas::new(&[dir])` |
+
+- No directory is read, and there is nothing to stage or clean up. `Contracts::schema(id)`
+  gives the path in the tree, `contracts/<unit>/<id>.schema.json`, which names the schema and
+  is no file of the host.
+- The examples are not in it: `examples` is an error there. Tests read the tree's or a pack's.
+
 ## The sign that a service runs
 
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
@@ -165,6 +183,29 @@ alive_every = "60s"   # the default; from 1s to 600s
   identity per host has one, and so no sign of the kit's.
 - A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
   no other. The harness gives it the examples under the names that their values have.
+
+## Ready, for systemd
+
+Under `Type=notify` a service sends `READY=1` to `NOTIFY_SOCKET` once: when it takes its
+requests and no check of its health fails. A warning does not hold it up. Until then health
+is asked again every `ready_every`, and health has the warning `ready` with what fails and
+the wait in force. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS, nothing
+changes.
+
+```toml
+[kit]
+ready_every = "5s"   # the default; from 1s to 60s
+```
+
+- The table is read again at each try, so a change needs no restart. A bad value keeps the
+  last good one.
+- systemd ends a start that is not ready in `TimeoutStartSec`. So a unit whose check fails
+  until someone mends it does not stay up under `Type=notify`, and its own way out is not
+  served for longer than that.
+- `command::main` takes `NOTIFY_SOCKET` out of the environment, so no program that the
+  service starts has it. A program with a `main` of its own passes it on; systemd drops what
+  such a child sends (`NotifyAccess=main`, the default of `Type=notify`).
+- `Service::notify_socket` gives a test its own socket.
 
 ## Tests from a pack
 

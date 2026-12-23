@@ -246,7 +246,8 @@ fn comments(j: &Job, s: &mut String) {
     }
 }
 
-pub fn signoff(j: &Job, r: &Review, scope: &Scope) -> String {
+/// `relay`: whether the run reaches the hub through its bridge.
+pub fn signoff(j: &Job, r: &Review, scope: &Scope, relay: bool) -> String {
     let b = &j.binding;
     let mut s = format!(
         "You are seat `{}` (architect) on host `{}`, running {} with {} model `{}`.\nYour sign-off is asked for {}#{} for task {}#{} at head {} on main {}. The task checkout is read-only. Do not edit, build, test, push or write to the forge.\n",
@@ -269,6 +270,9 @@ pub fn signoff(j: &Job, r: &Review, scope: &Scope) -> String {
         s,
         "Send exactly one answer. To sign off, send this JSON with `hgl-ai note send --kind signoff --body-file -` on stdin, with what you checked as evidence and any limitations. To withhold it, send `hgl-ai note send --kind blocked --body-file -` with each objection, its file and line. The bridge publishes the answer.\n{receipt}"
     );
+    if relay {
+        s.push_str(&crate::relay::commands(&j.role));
+    }
     context(j, &mut s);
     s
 }

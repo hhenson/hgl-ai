@@ -1,6 +1,7 @@
 //! Comparing two versions of a schema: inside a major version nothing is removed or made
-//! stricter, and what is added has an example (design/v3/3-contracts.md, contracts,
-//! "Guarantees"). v2 has no code that reads a schema, so this is new and small. It
+//! stricter, a closed list gains no value, and what is added has an example
+//! (design/v3/3-contracts.md, contracts, "Guarantees"; contracts/README.md, "Lists of
+//! values"). v2 has no code that reads a schema, so this is new and small. It
 //! compares in the words that `contracts/README.md` allows, and nothing else.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +17,9 @@ pub enum Kind {
     RequiredAdded,
     /// A word that makes the schema accept less.
     Stricter,
+    /// A closed list (`enum`, `const`, the branches of `oneOf`) takes what it did not: a
+    /// reader with the old schema refuses it (hgl-ai#4095).
+    ClosedList,
 }
 
 impl Kind {
@@ -24,6 +28,7 @@ impl Kind {
             Self::FieldRemoved => "field-removed",
             Self::RequiredAdded => "required-added",
             Self::Stricter => "stricter",
+            Self::ClosedList => "closed-list",
         }
     }
 }
@@ -187,6 +192,16 @@ fn stricter(out: &mut Comparison, at: &str, word: &str, message: String) {
     });
 }
 
+fn closed_list(out: &mut Comparison, at: &str, word: &str, what: &str) {
+    out.refused.push(Change {
+        kind: Kind::ClosedList,
+        at: join(at, word),
+        message: format!(
+            "{what}: a reader with the old schema refuses it, so it needs the next major version"
+        ),
+    });
+}
+
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
 }
@@ -235,6 +250,24 @@ fn node(
             Some(old_enum) => {
                 for value in old_enum.iter().filter(|v| !new_enum.contains(v)) {
                     stricter(out, at, "enum", format!("enum no longer has {value}"));
+                }
+            }
+        }
+    }
+    // Two different `const` are told above.
+    if let Some(was) = literals(old)
+        && !(old.contains_key("const") && new.contains_key("const"))
+    {
+        let word = if old.contains_key("const") {
+            "const"
+        } else {
+            "enum"
+        };
+        match literals(new) {
+            None => closed_list(out, at, word, &format!("{word} is gone")),
+            Some(now) => {
+                for value in now.iter().filter(|n| !was.iter().any(|w| same(w, n))) {
+                    closed_list(out, at, word, &format!("{value} is new in {word}"));
                 }
             }
         }
@@ -363,8 +396,13 @@ fn node(
                 let here = join(at, &format!("oneOf[{i}]"));
                 node(o, n, &here, true, all.as_deref(), out);
             }
-            // A branch that is appended is an addition: what it declares needs an example.
-            added_branches(n, o.len(), at, out);
+            // Beside a branch that matches everything, one more match only rules out: the
+            // old schema takes all that the new one takes.
+            if !o.iter().any(unconditional) {
+                for i in o.len()..n.len() {
+                    closed_list(out, at, "oneOf", &format!("oneOf[{i}] is new"));
+                }
+            }
             second_matches([parent, now], [o, n], all.as_deref(), at, out);
         }
         (None, Some(branches)) => {
@@ -453,7 +491,9 @@ fn second_matches(
 fn accepts_more(old: &Value, new: &Value) -> bool {
     let mut back = Comparison::default();
     node(new, old, "", true, None, &mut back);
-    back.refused.iter().any(|c| c.kind != Kind::FieldRemoved)
+    back.refused
+        .iter()
+        .any(|c| matches!(c.kind, Kind::Stricter | Kind::RequiredAdded))
 }
 
 /// Whether some schema of `old`, all of which describe one instance, names the property,
@@ -618,20 +658,17 @@ fn apart(a: &Value, b: &Value, parent: Option<&Value>) -> bool {
         })
 }
 
+/// A branch that says nothing matches every value.
+fn unconditional(branch: &Value) -> bool {
+    branch
+        .as_object()
+        .is_some_and(|map| map.keys().all(|key| key == "description"))
+}
+
 /// With the new fields absent, exactly one branch must match every old object.
 fn preserves_old_objects(branches: &[Value], is_new: &impl Fn(&str) -> bool) -> bool {
-    let mut unconditional = 0;
-    for branch in branches {
-        let Some(map) = branch.as_object() else {
-            return false;
-        };
-        if map.keys().all(|key| key == "description") {
-            unconditional += 1;
-        } else if !requires_new_field(branch, is_new) {
-            return false;
-        }
-    }
-    unconditional == 1
+    let (all, rest): (Vec<_>, Vec<_>) = branches.iter().partition(|b| unconditional(b));
+    all.len() == 1 && rest.iter().all(|b| requires_new_field(b, is_new))
 }
 
 fn requires_new_field(branch: &Value, is_new: &impl Fn(&str) -> bool) -> bool {
@@ -657,25 +694,75 @@ fn requires_new_field(branch: &Value, is_new: &impl Fn(&str) -> bool) -> bool {
         .is_some_and(|names| names.iter().any(|name| name.as_str().is_some_and(is_new)))
 }
 
-fn added_branches(branches: &[Value], skip: usize, at: &str, out: &mut Comparison) {
-    for (i, branch) in branches.iter().enumerate().skip(skip) {
-        added(branch, &join(at, &format!("oneOf[{i}]")), out);
-    }
+/// How a description says that a string is an open list (contracts/README.md): these words
+/// around the known values, each in backticks.
+const OPEN: &str = "Open list:";
+const OTHER: &str = "; a reader takes any other as \"other\".";
+
+/// A string that takes values its description does not name.
+#[derive(Debug, PartialEq)]
+pub struct OpenList {
+    /// Its path, as in `Comparison::added`; empty for the schema itself.
+    pub at: String,
+    /// The values that its description names.
+    pub known: Vec<String>,
+    /// Why it is not written as an open list is.
+    pub wrong: Option<&'static str>,
 }
 
-/// The properties that a new `oneOf` branch declares, by their paths, as `out.added`
-/// (as for a property that is new: its own name, not what it holds).
-fn added(schema: &Value, at: &str, out: &mut Comparison) {
+/// Every schema in `schema` whose description says that it is an open list.
+pub fn open_lists(schema: &Value) -> Vec<OpenList> {
+    let mut found = Vec::new();
+    find_open_lists(schema, "", &mut found);
+    found
+}
+
+fn find_open_lists(schema: &Value, at: &str, found: &mut Vec<OpenList>) {
     let Some(map) = schema.as_object() else {
         return;
     };
+    let text = map.get("description").and_then(Value::as_str);
+    if let Some((_, rest)) = text.and_then(|t| t.split_once(OPEN)) {
+        let named = rest.split_once(OTHER).map(|(named, _)| named);
+        let known: Vec<String> = named
+            .unwrap_or_default()
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect();
+        let wrong = if literals(map).is_some() {
+            Some("it has an enum or a const, which close it")
+        } else if map.get("type").and_then(Value::as_str) != Some("string")
+            || !map.contains_key("pattern")
+        {
+            Some("it is no string with a pattern")
+        } else if known.is_empty() {
+            Some(
+                "its description does not read: Open list: `a`, `b`; a reader takes any other as \"other\".",
+            )
+        } else {
+            None
+        };
+        found.push(OpenList {
+            at: at.to_owned(),
+            known,
+            wrong,
+        });
+    }
     if let Some(props) = map.get("properties").and_then(Value::as_object) {
-        for name in props.keys() {
-            out.added.push(join(&join(at, "properties"), name));
+        for (name, child) in props {
+            find_open_lists(child, &join(&join(at, "properties"), name), found);
         }
     }
-    if let Some(branches) = map.get("oneOf").and_then(Value::as_array) {
-        added_branches(branches, 0, at, out);
+    for word in ["items", "additionalProperties"] {
+        if let Some(child) = map.get(word) {
+            find_open_lists(child, &join(at, word), found);
+        }
+    }
+    let branches = map.get("oneOf").and_then(Value::as_array);
+    for (i, branch) in branches.into_iter().flatten().enumerate() {
+        find_open_lists(branch, &join(at, &format!("oneOf[{i}]")), found);
     }
 }
 
@@ -685,29 +772,42 @@ fn added(schema: &Value, at: &str, out: &mut Comparison) {
 /// message (exactly `env` and `body`) is read by its `body`, as the schema describes it.
 /// A property name with a `.` in it cannot be told from a path: it is not found.
 pub fn carries_at(value: &Value, path: &str) -> bool {
+    !values_at(value, path).is_empty()
+}
+
+/// What `value`, an example, holds at a path, as `carries_at` reads both.
+pub fn values_at<'a>(value: &'a Value, path: &str) -> Vec<&'a Value> {
     let value = match value {
         Value::Object(map) if map.len() == 2 && map.contains_key("env") => {
             map.get("body").unwrap_or(value)
         }
         _ => value,
     };
-    let tokens: Vec<&str> = path.split('.').collect();
-    reach(value, &tokens)
+    let tokens: Vec<&str> = path.split('.').filter(|t| !t.is_empty()).collect();
+    let mut found = Vec::new();
+    reach(value, &tokens, &mut found);
+    found
 }
 
-fn reach(value: &Value, tokens: &[&str]) -> bool {
+fn reach<'a>(value: &'a Value, tokens: &[&str], found: &mut Vec<&'a Value>) {
     let Some((&token, rest)) = tokens.split_first() else {
-        return true;
+        found.push(value);
+        return;
     };
     match (token, value) {
-        ("properties", Value::Object(map)) => match rest.split_first() {
-            Some((name, rest)) => map.get(*name).is_some_and(|v| reach(v, rest)),
-            None => false,
-        },
-        ("items", Value::Array(items)) => items.iter().any(|v| reach(v, rest)),
-        ("additionalProperties", Value::Object(map)) => map.values().any(|v| reach(v, rest)),
-        (branch, _) if branch.starts_with("oneOf[") => reach(value, rest),
-        _ => false,
+        ("properties", Value::Object(map)) => {
+            if let Some((name, rest)) = rest.split_first()
+                && let Some(value) = map.get(*name)
+            {
+                reach(value, rest, found);
+            }
+        }
+        ("items", Value::Array(items)) => items.iter().for_each(|v| reach(v, rest, found)),
+        ("additionalProperties", Value::Object(map)) => {
+            map.values().for_each(|v| reach(v, rest, found));
+        }
+        (branch, _) if branch.starts_with("oneOf[") => reach(value, rest, found),
+        _ => {}
     }
 }
 
@@ -721,6 +821,15 @@ mod tests {
             .refused
             .into_iter()
             .map(|c| (c.kind, c.at))
+            .collect()
+    }
+
+    /// The places where a closed list takes more.
+    fn grown(old: &Value, new: &Value) -> Vec<String> {
+        let refused = compare(old, new).refused.into_iter();
+        refused
+            .filter(|c| c.kind == Kind::ClosedList)
+            .map(|c| c.at)
             .collect()
     }
 
@@ -968,20 +1077,105 @@ mod tests {
     }
 
     #[test]
-    fn a_property_of_an_appended_branch_is_added() {
-        let old = json!({"oneOf": [props(json!({"a": {}}))]});
-        let mut new = json!({"oneOf": [props(json!({"a": {}})), props(json!({"b": {}}))]});
-        // An object without `b` matches both.
-        assert_eq!(
-            kinds(old.clone(), new.clone()),
-            [(Kind::Stricter, "oneOf".to_owned())]
-        );
-        new["oneOf"][1]["required"] = json!(["b"]);
+    fn a_closed_list_takes_no_new_value() {
+        for (old, new, at) in [
+            (json!({"enum": ["a"]}), json!({"enum": ["b", "a"]}), "enum"),
+            (json!({"enum": ["a"]}), json!({"type": "string"}), "enum"),
+            (
+                json!({"enum": ["a"]}),
+                json!({"type": "string", "pattern": "^[a-z]+$"}),
+                "enum",
+            ),
+            (json!({"const": "a"}), json!({}), "const"),
+            (json!({"const": "a"}), json!({"enum": ["a", "b"]}), "const"),
+            (
+                json!({"oneOf": [{"const": 1}]}),
+                json!({"oneOf": [{"const": 1}, {"const": 2}]}),
+                "oneOf",
+            ),
+            (
+                json!({"items": {"enum": ["a"]}}),
+                json!({"items": {"enum": ["a", "b"]}}),
+                "items.enum",
+            ),
+            // A name that a map took with a value of its list.
+            (
+                json!({"additionalProperties": {"enum": ["a"]}}),
+                json!({"additionalProperties": {"enum": ["a"]},
+                    "properties": {"n": {"enum": ["a", "b"]}}}),
+                "properties.n.enum",
+            ),
+        ] {
+            assert_eq!(grown(&old, &new), [at], "{old} -> {new}");
+        }
+        for (old, new) in [
+            // One value, however it is written, and the same values in another order.
+            (json!({"enum": [1, 2]}), json!({"enum": [2.0, 1]})),
+            (json!({"enum": ["a", "b"]}), json!({"enum": ["a"]})),
+            (json!({"enum": ["a", "b"]}), json!({"const": "a"})),
+            // Told as stricter.
+            (json!({"const": "a"}), json!({"const": "b"})),
+            // A new property may have a list.
+            (props(json!({})), props(json!({"n": {"enum": ["a"]}}))),
+        ] {
+            assert!(grown(&old, &new).is_empty(), "{old} -> {new}");
+        }
+    }
+
+    /// `envelope.v1` grew so with `host`: its first branch matches every envelope.
+    #[test]
+    fn a_branch_that_only_rules_out_may_be_appended() {
+        let mut old = props(json!({"kind": {}, "a": {}}));
+        old["oneOf"] = json!([{"description": "Every one."}, {"required": ["a"]}]);
+        let mut new = old.clone();
+        new["properties"]["host"] = json!({});
+        let rule = json!({"required": ["host"], "properties": {"kind": {"pattern": "^evt"}}});
+        new["oneOf"].as_array_mut().unwrap().push(rule);
         let found = compare(&old, &new);
         assert!(found.refused.is_empty(), "{found:?}");
-        assert_eq!(found.added, ["oneOf[1].properties.b"]);
-        assert!(carries_at(&json!({"b": 1}), &found.added[0]));
-        assert!(!carries_at(&json!({"a": 1}), &found.added[0]));
+        assert_eq!(found.added, ["properties.host"]);
+        // One that rules out what the old schema took is stricter.
+        new["oneOf"][2] = json!({"required": ["kind"]});
+        assert_eq!(kinds(old, new), [(Kind::Stricter, "oneOf".to_owned())]);
+    }
+
+    #[test]
+    fn an_open_list_is_found_with_its_known_values() {
+        let text = "Why. Open list: `a`, `b-c`; a reader takes any other as \"other\". `d` too.";
+        let open = json!({"type": "string", "pattern": "^[a-z-]+$", "description": text});
+        let list = |at: &str| OpenList {
+            at: at.into(),
+            known: vec!["a".into(), "b-c".into()],
+            wrong: None,
+        };
+        assert_eq!(open_lists(&open), [list("")]);
+        let mut all = props(json!({"n": open}));
+        all["additionalProperties"] = json!({"items": open});
+        all["oneOf"] = json!([{}, props(json!({"m": open}))]);
+        assert_eq!(
+            open_lists(&all),
+            [
+                list("properties.n"),
+                list("additionalProperties.items"),
+                list("oneOf[1].properties.m")
+            ]
+        );
+        assert!(open_lists(&props(json!({"n": {"description": "No list."}}))).is_empty());
+        for (word, value) in [
+            ("enum", json!(["a"])),
+            ("const", json!("a")),
+            ("type", json!("integer")),
+            ("pattern", Value::Null),
+            ("description", json!("Open list: `a`, `b`.")),
+            (
+                "description",
+                json!("Open list: a; a reader takes any other as \"other\"."),
+            ),
+        ] {
+            let mut bad = with(open.clone(), word, value);
+            bad.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            assert!(open_lists(&bad)[0].wrong.is_some(), "{bad}");
+        }
     }
 
     fn with(mut schema: Value, word: &str, value: Value) -> Value {
@@ -989,12 +1183,14 @@ mod tests {
         schema
     }
 
-    /// `old` with `oneOf` as `before` and then as `after`: whether the change is refused.
+    /// `old` with `oneOf` as `before` and then as `after`: whether an old value can match
+    /// twice. That a list grew is told apart from it.
     fn second_match(old: &Value, before: Value, after: Value) -> bool {
-        let found = kinds(
+        let mut found = kinds(
             with(old.clone(), "oneOf", before),
             with(old.clone(), "oneOf", after),
         );
+        found.retain(|(kind, _)| *kind != Kind::ClosedList);
         assert!(
             found.iter().all(|f| *f == (Kind::Stricter, "oneOf".into())),
             "{found:?}"
@@ -1003,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn an_appended_branch_that_an_old_value_can_match_is_refused() {
+    fn an_appended_branch_that_an_old_value_can_match_is_a_second_match() {
         let ab = props(json!({"a": {}, "b": {}}));
         let k = |values: Value| json!({"required": ["k"], "properties": {"k": {"enum": values}}});
         for (old, before, after) in [
@@ -1080,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn an_appended_branch_that_no_old_value_matches_passes() {
+    fn an_appended_branch_that_no_old_value_matches_is_no_second_match() {
         let k = |value: &str| json!({"required": ["k"], "properties": {"k": {"const": value}}});
         let body = |kind: &str| json!({"properties": {"body": k(kind)}});
         let mut nested = props(json!({"body": props(json!({"k": {}}))}));
@@ -1105,9 +1301,10 @@ mod tests {
         }
     }
 
-    /// `doc.state.task.v1` grew so: a value that joins an `enum` gets a branch of its own.
+    /// `doc.state.task.v1` grew so before hgl-ai#4095: a value that joins an `enum` gets a
+    /// branch of its own. No old value matches twice, and an old reader refuses the new one.
     #[test]
-    fn a_branch_for_a_value_that_joins_an_enum_passes() {
+    fn a_branch_for_a_value_that_joins_an_enum_is_no_second_match() {
         let state = |values: Value, branches: Value| {
             let mut state = props(json!({"name": {}, "for": {"enum": values}}));
             state["required"] = json!(["name"]);
@@ -1122,14 +1319,28 @@ mod tests {
         );
         let old = state(json!(["room"]), json!([waits]));
         let new = state(json!(["room", "turn"]), json!([waits, turn]));
-        assert!(kinds(old, new.clone()).is_empty());
+        let closed = |at: &str| (Kind::ClosedList, at.to_owned());
+        assert_eq!(
+            kinds(old, new.clone()),
+            [closed("oneOf"), closed("properties.for.enum")]
+        );
         let old = state(json!(["room", "turn"]), json!([waits]));
-        assert_eq!(kinds(old, new), [(Kind::Stricter, "oneOf".to_owned())]);
+        assert_eq!(
+            kinds(old, new),
+            [(Kind::Stricter, "oneOf".to_owned()), closed("oneOf")]
+        );
     }
 
     /// `cmd.bridge.relay.v2` tells its requests apart by the property that each one has.
     #[test]
-    fn an_appended_branch_may_require_a_property_that_the_old_schema_did_not_know() {
+    fn a_branch_that_requires_an_unknown_property_is_no_second_match() {
+        let twice = |found: Comparison| -> Vec<String> {
+            let refused = found.refused.into_iter();
+            refused
+                .filter(|c| c.kind != Kind::ClosedList)
+                .map(|c| c.at)
+                .collect()
+        };
         let old = json!({
             "type": "object",
             "required": ["request"],
@@ -1148,14 +1359,14 @@ mod tests {
             {"properties": {"request": {"required": ["draft"]}}},
             {"properties": {"request": {"required": ["send"]}}}
         ]);
-        let found = compare(&old, &new);
-        assert!(found.refused.is_empty(), "{found:?}");
+        assert!(twice(compare(&old, &new)).is_empty());
+        assert_eq!(grown(&old, &new), ["oneOf", "properties.request.oneOf"]);
         // A branch of the message's choice speaks of `request` too.
         let mut pair = [old.clone(), new.clone()];
         for schema in &mut pair {
             schema["oneOf"][0]["properties"]["request"]["properties"] = json!({"send": {}});
         }
-        assert_eq!(compare(&pair[0], &pair[1]).refused.len(), 2);
+        assert_eq!(twice(compare(&pair[0], &pair[1])).len(), 2);
         // Where the old schema can know `send`, both of its choices are refused.
         for known in [
             json!({"required": ["send"]}),
@@ -1179,17 +1390,10 @@ mod tests {
         }
         // A caller of a shared target can know it too.
         let request = |schema: &Value| schema["properties"]["request"].clone();
-        assert!(
-            compare_in_context(&request(&old), &request(&new), false)
-                .refused
-                .is_empty()
-        );
-        assert_eq!(
-            compare_in_context(&request(&old), &request(&new), true)
-                .refused
-                .len(),
-            1
-        );
+        for (shared, n) in [(false, 0), (true, 1)] {
+            let found = compare_in_context(&request(&old), &request(&new), shared);
+            assert_eq!(twice(found).len(), n, "{shared}");
+        }
     }
 
     #[test]

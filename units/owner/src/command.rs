@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     event::check_handle,
     model::{ThreadKind, check_id, day_title},
-    schema, store,
+    old, schema, store,
     terminal::Words,
     way::{self, Order},
 };
@@ -34,10 +34,12 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N] [RELAY]
        hgl-ai thread strike ID DECISION [RELAY]
        hgl-ai thread record --of owner|operator --body-file FILE [--day YYYY-MM-DD] [--left-out] [RELAY]
+       hgl-ai thread import FILE [--dry-run]
        hgl-ai thread override [WAY ITEM --reason REASON ...]
        hgl-ai thread serve | health
 The operator relays the owner's words with answer, say, start, close, decide,
 correct and strike. `show` has the ids of decisions, and with --json those of messages.
+`import` brings in v2's threads, as its `thread list --json` prints them, and old decisions.
 `record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 `find` finds each word also inside a longer one; words in quotes are one phrase. D is a day
 of this machine, YYYY-MM-DD, or a time, YYYYMMDDTHHMMSSZ. --to a day has that day too.
@@ -57,6 +59,11 @@ pub enum Cmd {
     Order(Order),
     /// A search, or the messages around a place: asked of the unit, which has the texts.
     Find(Order),
+    /// What is old, a request for each row; or, dry, only what would come in.
+    Import {
+        rows: Vec<old::Row>,
+        dry: bool,
+    },
     /// Words of the terminal, asked too, and kept on this machine until they are recorded.
     Record(Words),
     List {
@@ -192,6 +199,20 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
                 .filter(|a| *a != "--left-out")
                 .collect();
             record(&rest, left_out)
+        }
+        ["import", rest @ ..] => {
+            let dry = rest.contains(&"--dry-run");
+            let rest: Vec<_> = rest.iter().filter(|a| **a != "--dry-run").collect();
+            let file = match rest[..] {
+                [file] if *file == "-" || !file.starts_with("--") => *file,
+                _ => return Err(usage("import needs one FILE, or - for standard input")),
+            };
+            let text = match file {
+                "-" => std::io::read_to_string(std::io::stdin()),
+                path => std::fs::read_to_string(path),
+            };
+            let rows = old::rows(&text.with_context(|| file.to_owned())?);
+            Ok(Cmd::Import { rows, dry })
         }
         ["reply" | "withdraw", ..] => Err(usage(
             "a reply or a withdrawal is the asking seat's, from its turn: `hgl-ai ask reply ID` or \

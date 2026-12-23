@@ -25,7 +25,13 @@ pub(crate) async fn ntfy(
     if let Some(f) = token_file {
         req = req.bearer_auth(secret::read(f).await?);
     }
-    accept(req.send().await.map_err(|e| chain(&e.without_url()))?).await
+    let resp = req.send().await.map_err(|e| chain(&e.without_url()))?;
+    // A server or a proxy can quote the path, which is the topic, so only the status
+    // of its reply is kept.
+    match resp.status() {
+        status if status.is_success() => Ok(()),
+        status => Err(format!("HTTP {status}")),
+    }
 }
 
 fn ntfy_priority(p: Priority) -> &'static str {
@@ -94,6 +100,15 @@ pub(crate) fn shown_url(url: &str) -> String {
             u.set_fragment(None);
             u.to_string()
         }
+        Err(_) => "<invalid url>".into(),
+    }
+}
+
+/// The server of an ntfy `url`, without its topic: whoever knows the topic of an
+/// unprotected server can read and send its messages.
+pub(crate) fn shown_server(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(u) => format!("{}/[topic]", u.origin().ascii_serialization()),
         Err(_) => "<invalid url>".into(),
     }
 }

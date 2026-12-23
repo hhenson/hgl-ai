@@ -50,6 +50,23 @@ maps, and a map stays a map. `$schema` is at the top. Never `additionalPropertie
 false`: a reader ignores what it does not know. Require only what a reader cannot act
 without, so that a later fix is an addition.
 
+### Lists of values
+
+A list of values is closed unless it is written as open; nothing marks a closed one.
+
+- **Closed:** an `enum`, a `const` or the branches of a `oneOf`. A new value or branch needs
+  the next major version, since a reader with the old schema refuses it. A closed list
+  becomes open only with the next major version, for the same reason. A branch beside one
+  that matches everything only rules out, so it is no new value.
+- **Open:** a `string` with a `pattern`, never an `enum`. Its `description` names the known
+  values in these words: ``Open list: `a`, `b`; a reader takes any other as "other".`` An `ok`
+  example has a value that is not among them.
+- An unknown value never counts as a pass, a permission or an end. A list that a gate, a
+  right or a landing decides by stays closed.
+
+`checks contracts` holds the first two (`closed-list`, `open-list`); the third is the
+author's and the reviewer's.
+
 A contract that holds state of a task or of a worker says which of the two levels it is
 of, in its top `description`: `Level: the task's.` or `Level: the model's.` (page 3,
 "What holds for every contract", point 6). A seat, a repository or a host that stands in

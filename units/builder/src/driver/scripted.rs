@@ -88,12 +88,22 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         patterns: &[String],
         _: &[(String, String)],
         target: crate::exec::ArtifactTarget<'_>,
-        _: &Cancel,
+        cancel: &Cancel,
     ) -> crate::exec::Collected {
         let mut got = crate::exec::Collected::default();
         // Files of these names are never kept.
         for name in patterns.iter().filter(|p| p.ends_with(".large")) {
             got.leave(name, format!("is over {}", target.limit));
+        }
+        // The host fails each copy of the first, and one copy of the second.
+        for name in patterns.iter().filter(|p| p.ends_with(".lost")) {
+            while target.again.again(cancel) {}
+            got.lose(name, "disk fault");
+        }
+        for name in patterns.iter().filter(|p| p.ends_with(".late")) {
+            if !target.again.again(cancel) {
+                got.lose(name, "disk fault");
+            }
         }
         got
     }
@@ -730,6 +740,72 @@ fn a_step_whose_artifact_is_left_out_fails_without_a_retry() {
         assert_eq!((step.status, step.reason.as_deref()), (status, reason));
         assert_eq!((ran.into_inner(), step.exit), (runs, Some(exit)));
         assert!(!step.flaky);
+    }
+}
+
+/// hgl-ai#4038: a copy that the host fails is tried again, and is no verdict on the change.
+#[test]
+fn a_fault_of_the_host_in_a_copy_does_not_fail_the_change() {
+    use std::{sync::atomic::*, time::Duration};
+    let tried = Duration::from_secs(3600);
+    let lost = "the builder could not copy an artifact (waits.artifact_copy): a.lost: disk fault";
+    let both = format!("artifact left out: b.large is over 7; {lost}");
+    for (exit, artifacts, tries, runs, status, reason) in [
+        (0, vec!["a.late"], tried, 1, StepStatus::Pass, None),
+        (
+            0,
+            vec!["a.lost"],
+            Duration::ZERO,
+            1,
+            StepStatus::NotRun,
+            Some(lost),
+        ),
+        // What the change left out fails it all the same.
+        (
+            0,
+            vec!["a.lost", "b.large"],
+            Duration::ZERO,
+            1,
+            StepStatus::Fail,
+            Some(both.as_str()),
+        ),
+        // So does its own failure, which has its retry.
+        (
+            1,
+            vec!["a.lost"],
+            Duration::ZERO,
+            2,
+            StepStatus::Fail,
+            Some(lost),
+        ),
+    ] {
+        let mut build = Build::new(&[("test", &[])]);
+        build.recipe.steps[0].artifacts = artifacts.into_iter().map(String::from).collect();
+        build.opts.gate = true;
+        build.opts.artifact_limit.set(7);
+        build.opts.waits.set(crate::waits::Waits {
+            artifact_copy: tries,
+            artifact_retry: Duration::ZERO,
+            ..Default::default()
+        });
+        let ran = AtomicU32::new(0);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            StepRun {
+                exit: Some(exit),
+                ..pass()
+            }
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        let step = &done.steps[0];
+        assert_eq!((step.status, step.reason.as_deref()), (status, reason));
+        assert_eq!((ran.into_inner(), step.exit), (runs, Some(exit)));
+        let build = match status {
+            StepStatus::Pass => BuildStatus::Pass,
+            StepStatus::NotRun => BuildStatus::NotRun,
+            _ => BuildStatus::Fail,
+        };
+        assert_eq!(done.status, build);
     }
 }
 
