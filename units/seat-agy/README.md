@@ -63,6 +63,12 @@ account’s existing sessions after the native login is removed.
 Cargo’s executable path and the Rust toolchain stay available. Cargo state,
 Git configuration and GitHub CLI configuration follow the binding home.
 
+## Known limit: a checkout's MCP servers
+
+A run starts the MCP servers that its checkout names in `.agents/mcp_config.json` and
+`.agents/plugins/*/mcp_config.json`. The operator accepted this (hgl-ai#3661): the
+checkouts are our own repositories, and no account app is involved.
+
 ## Source and proof
 
 Copied from v2 at `3ad794f3b9aeb4e8bd601d1fae9444c0cd456b8e` with Agy’s tests
