@@ -205,10 +205,18 @@ fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
 }
 
-/// Settle an earlier push against git, and state it if it landed.
-async fn settle(journal: &mut Journal, remotes: &Remotes) -> Result<()> {
+/// Settle an earlier push against git, and state it if it landed. `show` is
+/// called before the second host can keep it waiting.
+async fn settle(
+    journal: &mut Journal,
+    remotes: &Remotes,
+    show: impl FnOnce(&Journal),
+) -> Result<()> {
     if journal.recover(remotes).await?.is_some() {
-        journal.finish(remotes).await?;
+        let finished = journal.finish(remotes).await;
+        show(journal);
+        journal.unstage(remotes).await;
+        finished?;
     }
     Ok(())
 }
@@ -609,7 +617,8 @@ impl Lander {
                 self.let_go(&lane.repo, &mut slot).await;
             }
             let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
-            let settled = match settle(journal, remotes).await {
+            let show = |j: &Journal| self.show_count(&lane.repo, j);
+            let settled = match settle(journal, remotes, show).await {
                 Ok(()) => journal.state_refusal().await,
                 e => e,
             };
@@ -1236,7 +1245,8 @@ impl Lander {
             lane.told.insert(ask.request.clone(), ready.clone());
         }
         // A lost answer is settled now, and never sent again.
-        if let Err(e) = settle(journal, remotes).await {
+        let show = |j: &Journal| self.show_count(&ask.repo, j);
+        if let Err(e) = settle(journal, remotes, show).await {
             self.let_go(&ask.repo, &mut slot).await;
             return Err(match sent {
                 Err(sent) => sent.context(format!("{e:#}")),

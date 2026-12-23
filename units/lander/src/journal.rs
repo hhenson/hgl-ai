@@ -692,16 +692,17 @@ impl Journal {
         kept.queue.settle(&record.ask, true)?;
         kept.fences.retain(|f| f.pr != record.ask.pr);
         record.state = State::Finished;
-        let staged = record.staged.clone();
         kept.attempt = Some(record);
-        let saved = self.save(kept).await;
-        // The ref only takes room there. A second host that hangs can outlast the
-        // lease, so the landing is saved first, though its public view may be owed.
-        if self.record().is_some_and(|r| r.state == State::Finished)
-            && let Err(e) = remote.unstage(&staged).await
+        self.save(kept).await
+    }
+
+    /// After [Self::finish], also where only the public view is still owed. The ref
+    /// just takes room on the second host, and a host that hangs can outlast the lease.
+    pub async fn unstage(&self, remote: &Remotes) {
+        if let Some(Record { staged, .. }) = self.record().filter(|r| r.state == State::Finished)
+            && let Err(e) = remote.unstage(staged).await
         {
             tracing::warn!(pr = staged.pr, why = %e, "staged ref not deleted");
         }
-        saved
     }
 }
