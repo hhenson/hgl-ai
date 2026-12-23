@@ -140,6 +140,11 @@ impl History {
         }
     }
 
+    /// The issue's newest labels.
+    pub fn labels(&self) -> &[String] {
+        self.issue_labels.as_deref().unwrap_or_default()
+    }
+
     pub fn ready_after(&self) -> u64 {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }

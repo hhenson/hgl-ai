@@ -5,7 +5,12 @@ use super::*;
 const FIRST: u64 = 2385;
 
 /// Label another task. State has its row before the event is given.
-async fn label(p: &Player, m: &Message, seq: u64, (repo, issue): (&str, u64)) -> Message {
+pub(super) async fn label(
+    p: &Player,
+    m: &Message,
+    seq: u64,
+    (repo, issue): (&str, u64),
+) -> Message {
     let mut m = m.clone();
     m.place.seq = seq;
     m.env.id = format!("labelled-{issue}");
@@ -22,7 +27,7 @@ async fn label(p: &Player, m: &Message, seq: u64, (repo, issue): (&str, u64)) ->
     m
 }
 
-fn end(m: &Message, seq: u64, landed: bool) -> Message {
+pub(super) fn end(m: &Message, seq: u64, landed: bool) -> Message {
     let mut end = m.clone();
     end.place.seq = seq;
     end.env.id = format!("end-of-first-{seq}");
@@ -42,7 +47,7 @@ fn end(m: &Message, seq: u64, landed: bool) -> Message {
 }
 
 /// The tasks that were given to a worker, in order.
-fn assigned(p: &Player) -> Vec<u64> {
+pub(super) fn assigned(p: &Player) -> Vec<u64> {
     let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
     sent.filter(|m| m.env.kind == "note.assign")
         .map(|m| m.env.about.unwrap().issue.unwrap())
@@ -54,12 +59,12 @@ fn parked(p: &Player) -> usize {
 }
 
 /// N is 1: the first task has its worker, and two more were refused.
-async fn full() -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn full() -> (Player, UnitToml, Ctx, Message) {
     full_with("hgl-ai").await
 }
 
 /// The last one, 66, is of this repository.
-async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
+pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, m) = setup().await;
     assert_eq!(m.body["number"], FIRST);
     revise(&p, "rules", "doc.rules.rules", |r| {

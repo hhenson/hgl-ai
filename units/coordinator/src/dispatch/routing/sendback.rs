@@ -306,6 +306,15 @@ impl Row {
         })
     }
 
+    /// The implementor has this send-back's note.
+    pub(super) fn sent_back(&mut self, order: &Order) {
+        if order.intent.action == "sendback"
+            && order.intent.recipient == Some(self.task.worker("impl").seat())
+        {
+            self.last_note = Some(order.note_id());
+        }
+    }
+
     /// A decision applies to one visit of one head.
     fn visits(&self, order: &Order) -> bool {
         !self.work.ended
@@ -368,8 +377,7 @@ impl Order {
 
     fn told(&self, t: &Task, note: &Message) -> Draft {
         let mut decision = self.decision(t);
-        decision.body["note"] = json!({"stream":note.place.stream,"seq":note.place.seq,
-            "id":note.env.id,"time":hgl_ai_kit::clock::utc_stamp(note.env.time)});
+        decision.body["note"] = crate::dispatch::step::noted(note);
         if let Some(seat @ Seat::Worker { .. }) = &self.intent.recipient {
             decision.body["worker"] = json!(seat);
         }
@@ -470,6 +478,9 @@ impl Dispatch {
             }
         }
         order.sent = true;
+        if order.told_first() {
+            j.row.sent_back(&order);
+        }
         j.row.routing.sendback = current.then_some(order);
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(())

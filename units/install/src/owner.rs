@@ -16,6 +16,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
+    num::NonZeroU32,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -53,6 +54,9 @@ fn step_wait() -> String {
 }
 fn adaptor_user() -> String {
     "v3-forge".into()
+}
+fn feed_rows() -> NonZeroU32 {
+    const { NonZeroU32::new(500).unwrap() }
 }
 fn snapshots() -> PathBuf {
     "/var/backups/hgl-v3".into()
@@ -132,11 +136,16 @@ struct Forges {
     /// The adaptor's own user. The lander's is `receiver.lander`.
     #[serde(default = "adaptor_user")]
     adaptor: String,
+    /// So many of the newest rows of a repository's activity feed are compared,
+    /// to find accounts whose pushes the adaptor cannot see.
+    #[serde(default = "feed_rows")]
+    feed_rows: NonZeroU32,
 }
 impl Default for Forges {
     fn default() -> Self {
         Self {
             adaptor: adaptor_user(),
+            feed_rows: feed_rows(),
         }
     }
 }
@@ -757,6 +766,7 @@ impl Owner<'_> {
                 writes,
                 has_token: adaptor_token,
             },
+            feed_rows: plan.forge.feed_rows.get(),
             hook: access::Hook {
                 url: plan.word("forge", &["url"])?.into(),
                 events: events
@@ -1429,7 +1439,7 @@ impl Owner<'_> {
 
         report!("Every check passed. Now the changes.");
         made.keep();
-        let change = || -> Result<()> {
+        let change = || -> Result<Vec<String>> {
             self.put(&plan.policy, &policy, 0o644)?;
             self.put(&installed, &receiver, 0o755)?;
             self.dirs(dir, 0o700)?;
@@ -1464,6 +1474,18 @@ impl Owner<'_> {
                 self.change_settings(&forge, &new, limit, &|| ask_forge(Step::Pushes))?;
             }
             access(&forge.access, Step::Users)?;
+            // Not every account that may write pushes a task's branch, so what
+            // this finds, or cannot find out, stops nothing.
+            let mut unseen = ask_forge(Step::Feed).unwrap_or_else(|e| {
+                let warning = access::WARNING;
+                vec![format!(
+                    "{warning}whether the adaptor sees every push is not known: {e:#}"
+                )]
+            });
+            for line in &unseen {
+                report!("  {line}");
+            }
+            unseen.retain(|line| line.starts_with(access::WARNING));
             let keep = |path: &Path, secret: String, what: &str, replace: bool| -> Result<()> {
                 let words = ["secret", text(path)?, "--replace"];
                 let words = &words[..if replace { 3 } else { 2 }];
@@ -1561,15 +1583,19 @@ impl Owner<'_> {
             );
             let mut words = vec!["start", plan.health_wait.as_str()];
             words.extend(plan.order());
-            self.install(v3(), &words, String::new(), limit)
+            self.install(v3(), &words, String::new(), limit)?;
+            Ok(unseen)
         };
-        change().map_err(|e| {
+        let unseen = change().map_err(|e| {
             anyhow::anyhow!(
                 "{e:#}. Stopped. What was changed is named above and can stay. \
                  Correct this, then run the same command again"
             )
         })?;
         report!("Done. v3 can judge landings. This command can run again, or with --undo.");
+        for line in unseen {
+            report!("{line}");
+        }
         Ok(())
     }
 
@@ -1698,6 +1724,8 @@ mod tests {
         /// The secret files of the v3 user, and whether the hub is upgraded.
         kept: RefCell<BTreeMap<String, String>>,
         applied: Cell<bool>,
+        /// What the forge says of the pushes that the adaptor cannot see.
+        unseen: Cell<&'static str>,
         /// What the forge says that the adaptor's stored token lacks.
         lacks: Cell<&'static [&'static str]>,
         /// How often the forge started, and starts that fail.
@@ -1778,6 +1806,11 @@ mod tests {
                     };
                     self.ran.borrow_mut().push((words.clone(), input));
                     let said = serde_json::json!({"ok": true, "messages": [said]});
+                    return Ok(Output::success(said.to_string()));
+                }
+                if !refused && asks("feed") {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    let said = serde_json::json!({"ok": true, "messages": [self.unseen.get()]});
                     return Ok(Output::success(said.to_string()));
                 }
                 if !refused && first == "token-lacks" {
@@ -1875,6 +1908,7 @@ mod tests {
                 refuse: Default::default(),
                 kept: Default::default(),
                 applied: Default::default(),
+                unseen: Cell::new("all seen"),
                 lacks: Default::default(),
                 starts: Default::default(),
                 failing: Default::default(),
@@ -2163,6 +2197,7 @@ mod tests {
             .chain(COPY)
             .chain([
                 "access Users",
+                "access Feed",
                 "token v3-lander",
                 "secret lander.auth",
                 "token v3-forge",
@@ -2208,7 +2243,7 @@ mod tests {
             let mut all = ran.iter().filter(|(l, _)| l == word);
             all.nth(n).unwrap().1.clone()
         };
-        let hook: access::Request = serde_json::from_str(&input("access", 4)).unwrap();
+        let hook: access::Request = serde_json::from_str(&input("access", 5)).unwrap();
         let secret = kept["/home/svc/s/hook.secret"].trim_end();
         assert_eq!(hook.hook.secret.as_deref(), Some(secret));
         // Each token has its own user, and only the rights that it needs.
@@ -2229,6 +2264,7 @@ mod tests {
             .chain([
                 "profile",
                 "access Users",
+                "access Feed",
                 "token-lacks",
                 "read secret",
                 "access Hook",
@@ -2360,6 +2396,39 @@ mod tests {
             ready(rows);
             assert!(host.run().unwrap_err().contains(reason), "{reason}");
         }
+    }
+
+    #[test]
+    fn pushes_that_the_adaptor_cannot_see_are_named_again_at_the_end_and_stop_nothing() {
+        let host = Host::new();
+        host.plan(|t| {
+            let forge = toml::from_str("feed_rows = 7").unwrap();
+            t.insert("forge".into(), toml::Value::Table(forge));
+        });
+        let go = || {
+            crate::MESSAGES.set(Some(vec![]));
+            host.run().unwrap();
+            let said = crate::MESSAGES.take().unwrap();
+            let done = said.iter().position(|l| l.starts_with("Done.")).unwrap();
+            (said[..done].join("\n"), said[done + 1..].join("\n"))
+        };
+        let (before, after) = go();
+        assert!(before.contains("all seen") && !after.contains("all seen"));
+        let ran = host.ran.borrow();
+        let asked = ran
+            .iter()
+            .find(|(_, input)| input.contains(r#""step":"feed""#));
+        let asked: access::Request = serde_json::from_str(&asked.unwrap().1).unwrap();
+        assert_eq!(asked.feed_rows, 7);
+        drop(ran);
+        host.unseen.set("WARNING: v3-forge cannot see bob");
+        let (before, after) = go();
+        assert!(before.contains("cannot see bob") && after.contains("cannot see bob"));
+        host.plan(|t| {
+            let forge = toml::from_str("feed_rows = 0").unwrap();
+            t.insert("forge".into(), toml::Value::Table(forge));
+        });
+        assert!(host.run().is_err());
     }
 
     #[test]

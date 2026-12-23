@@ -33,7 +33,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Task>> {
     }
 }
 
-fn named(text: &str) -> Result<Task> {
+pub(crate) fn named(text: &str) -> Result<Task> {
     text.split_once('#')
         .filter(|(repo, n)| {
             is_repo(repo)

@@ -43,7 +43,19 @@ later event of its own. So the end of any task, and a change of the rules,
 offers the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
-cap. Bridge bindings and live reservations supply the pool counts.
+cap.
+
+`start_labels` in `doc.rules` lists, by repository, the labels that a task
+starts by (#3612). A task starts by rule only if its issue has a listed label
+and no unlisted one of that label's scope, which is its text through the first
+`:`. Labels compare whole and by case. A repository without a list starts every
+task of its queue. A task that is held takes no place and has no decision. It
+is offered again when its labels change, and with the waiting tasks when the
+rules do. A task in hand keeps its worker, and a pin update whose failure
+starts an implementor is in hand already. The health check `start-labels` shows
+the lists in force. An operator's step is not held to them (see below).
+
+Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
 reservations and the latest task row. Before changing tasks the coordinator
@@ -97,6 +109,8 @@ service one level above the test program, never from a build-time path.
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
+| `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
+| `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -497,6 +511,43 @@ An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.
 Events of the earlier one, and its PRs, then change nothing. Reopening a
 closed PR is not followed: the task needs a new PR.
+
+## An operator's step
+
+`hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
+ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
+(#3644). It sends `override.coordinator.v2` as the operator, the one identity
+whose step is taken. `--id` names the request: the same one twice is one step.
+`--wait` is how long the command waits for the answer (300 seconds).
+
+`assign` is the one step served. Every other step, the way `unblock`, and an
+`assign` with `to`, `over`, `carried` or `wrote` are refused as not served yet.
+So `unit.toml` does not list the contract in `provides`.
+
+| The task | The step |
+| --- | --- |
+| has no worker | binds one and assigns now, ahead of the tasks that wait |
+| has a worker | sends one more `note.assign` with the operator's reason. Binding, session and branch stay |
+| has a worker, and `--account` is given | binds that worker again, on this account |
+
+Against a step that binds, these do not stand: N, the repository cap, account
+limits and usage, a hold, `start_labels` and a missing place in the queue. The
+answer and the decision's reason name what was set aside; where N is full, the
+repository cap is not looked at. The candidate with the fewest against it is taken, then the order of the mix. The task counts
+toward N from then on. A step that binds needs a class, and an account and
+model that the mix offers for it.
+
+A step is refused, with what stands in the way, while a turn of the worker
+runs, while its last note is not over (`doc.bridge.note.*` has no end), and
+once the task is over. A bind that the bridge refuses refuses the step too, and
+the task waits on as before.
+
+The step is saved in the task's row before anything goes out, and its IDs come
+from the request. A restart finishes it once. Its decision has the rule
+`override` and names the request. If a bind has no answer after `step_tries`,
+the command says that the outcome is not known. The bind stays open. It is
+finished when the bridge states it, or by the next step for the task, which
+is then refused and says so.
 
 ## Why a task stands where it does
 

@@ -315,6 +315,7 @@ pub(super) fn displaced(turn: &Value, now: Time) -> Result<Value> {
         model_ran: false,
         diagnostics: Default::default(),
         result: Value::Null,
+        said: Default::default(),
     };
     let mut body = out.end_event(turn, now)?;
     // A writing start ends writing, at the same head and binding. What the

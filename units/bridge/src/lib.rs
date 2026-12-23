@@ -17,6 +17,7 @@ mod outage;
 mod prepared;
 mod program;
 mod recovery;
+mod redact;
 mod replies;
 mod requests;
 mod role_service;
