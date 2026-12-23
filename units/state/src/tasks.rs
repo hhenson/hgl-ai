@@ -119,6 +119,8 @@ struct ActiveTurn {
     legacy: Option<String>,
     state: &'static str,
     reported: Option<ReportedBlock>,
+    // The role said that this turn's commit was refused (hgl-ai#4243).
+    refused: bool,
 }
 
 struct ReportedBlock {
@@ -198,6 +200,12 @@ enum Wait {
         place: u64,
         ask: Option<String>,
     },
+    // A refused commit, by its turn. A block for another cause stands beside
+    // it and is shown first. What unblocks the task ends both.
+    Refused {
+        place: u64,
+        turn: String,
+    },
     Landing,
 }
 
@@ -221,6 +229,10 @@ pub(super) struct Work {
     not_run: BTreeMap<u64, Wait>,
     // The question of each evt.roles.blocked that named one, by its place.
     blocked_asks: BTreeMap<u64, String>,
+    // The places of the events that told of a refused commit.
+    refused_commits: BTreeSet<u64>,
+    // The ends of turns that a restart cut short before any commit.
+    cut_ends: BTreeSet<String>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -482,12 +494,41 @@ impl Work {
         if ask.as_ref().is_some_and(closed) {
             return;
         }
-        self.unblock(place);
+        self.waiting
+            .retain(|key, _| !matches!(key, Wait::Owner { place: at, .. } if *at < place));
         self.wait(Wait::Owner { place, ask }, on, detail);
     }
+    // The same tree is refused again, so only a change of the files helps.
+    fn refuse(&mut self, place: u64, turn: &str, detail: &str) {
+        // It says more than an earlier wait for the same work.
+        self.waiting.retain(|key, (on, _)| match key {
+            Wait::Push { turn: id, .. } => id != turn && on != "change",
+            Wait::Refused { .. } => false,
+            _ => true,
+        });
+        let turn = turn.into();
+        self.wait(Wait::Refused { place, turn }, "change", detail);
+    }
+    // The turn was refused over an earlier round end that it took up. The wait
+    // is for that debt, which its end names.
+    fn owe_refused(&mut self, id: &str, debt: &str) {
+        let place = self.waiting.keys().find_map(|key| match key {
+            Wait::Refused { place, turn } if turn == id => Some(*place),
+            _ => None,
+        });
+        if let Some(place) = place {
+            let turn = id.into();
+            if let Some(wait) = self.waiting.remove(&Wait::Refused { place, turn }) {
+                let turn = debt.into();
+                self.waiting.insert(Wait::Refused { place, turn }, wait);
+            }
+        }
+    }
     fn unblock(&mut self, origin: u64) {
-        self.waiting
-            .retain(|key, _| !matches!(key, Wait::Owner { place, .. } if *place < origin));
+        self.waiting.retain(|key, _| match key {
+            Wait::Owner { place, .. } | Wait::Refused { place, .. } => *place >= origin,
+            _ => true,
+        });
     }
     fn resolve_ask(&mut self, ask: &str, origin: u64) {
         self.waiting.retain(|key, _| {
@@ -554,6 +595,12 @@ impl Work {
                 self.unblock(place);
                 self.landing = true;
             }
+            // The controller is told of a refused commit. The task still
+            // waits for the change, with the rule and the file as the reason.
+            "escalate"
+                if b["trigger"]
+                    .as_u64()
+                    .is_some_and(|at| self.refused_commits.contains(&at)) => {}
             "block" | "park" | "escalate" => {
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
@@ -702,25 +749,80 @@ impl Work {
                         legacy: e.msg.env.seat.clone(),
                         state: name,
                         reported: None,
+                        refused: false,
                     },
                 );
             }
             "ended" | "failed" => {
-                let reported = self.turns.remove(&id).and_then(|turn| turn.reported);
-                if b["forge_has"] == false {
+                let turn = self.turns.remove(&id);
+                let told = turn.as_ref().is_some_and(|turn| turn.refused);
+                let reported = turn.and_then(|turn| turn.reported);
+                // A turn that got no further than an earlier owed round end,
+                // or a round end that ran alone, states no `forge_has`.
+                let stopped = b["forge_has"].is_null() && b["from_turn"].is_string();
+                let refused =
+                    told || (b["outcome"] == "blocked" && (b["forge_has"] == false || stopped));
+                let owed = b["forge_has"] == false && !refused;
+                // An owed end names the head that was committed for it. After a
+                // restart no commit was tried yet: the bridge runs the round end.
+                let push = owed && (b["end_head"].is_string() || b["ending"]["kind"] == "restart");
+                // An end without an `ending` has its reason in `error`.
+                let why = [&b["ending"]["why"], &b["error"]]
+                    .into_iter()
+                    .find_map(|why| why.as_str().filter(|why| !why.is_empty()));
+                if refused {
+                    // No push of the earlier round end comes before the change.
+                    let earlier = text(&b["from_turn"]);
+                    self.waiting
+                        .retain(|key, _| !matches!(key, Wait::Push { end, .. } if end == earlier));
+                    let known = self
+                        .waiting
+                        .keys()
+                        .any(|key| matches!(key, Wait::Refused { .. }));
+                    if told && stopped {
+                        self.owe_refused(&id, earlier);
+                    } else if !told && !known {
+                        // The debt can be an earlier turn's, known by its end.
+                        let debt = if stopped { earlier } else { id.as_str() };
+                        self.refuse(e.msg.place.seq, debt, why.unwrap_or("commit refused"));
+                    }
+                } else if owed {
+                    if push && !b["end_head"].is_string() {
+                        self.cut_ends.insert(e.msg.env.id.clone());
+                    }
+                    let (on, detail) = if push {
+                        ("push", "round end")
+                    } else {
+                        ("change", why.unwrap_or("work not committed"))
+                    };
                     self.wait(
                         Wait::Push {
                             turn: id,
                             end: e.msg.env.id.clone(),
-                            seat,
+                            seat: seat.clone(),
                             binding: b["binding"].as_u64(),
                         },
-                        "push",
-                        "round end",
+                        on,
+                        detail,
                     );
-                } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
+                } else if stopped
+                    && b["phase"] == "failed"
+                    && b["ending"]["kind"] != "restart"
+                    && self.cut_ends.remove(text(&b["from_turn"]))
+                {
+                    // The round end after the restart was tried and made no
+                    // push. The bridge does not run it alone again.
+                    let detail = single_line(why.unwrap_or("work not committed"), 200);
+                    for (key, wait) in &mut self.waiting {
+                        if matches!(key, Wait::Push { end, .. } if end == text(&b["from_turn"])) {
+                            *wait = ("change".into(), detail.clone());
+                        }
+                    }
+                }
+                let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
+                if limited && !push {
                     self.wait(Wait::Allowance(seat), "allowance", "");
-                } else if b["outcome"] == "blocked" {
+                } else if b["outcome"] == "blocked" && !refused {
                     // The end confirms a block already projected during this
                     // turn, even if an answer or unblock has since cleared it.
                     let ask = e.about["ask"].as_str();
@@ -846,6 +948,15 @@ impl Work {
             }
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
                 self.ready(e.msg.place.seq)
+            }
+            "evt.roles.blocked" if b["commit_refused"].is_object() => {
+                let refused = &b["commit_refused"];
+                let (place, turn) = (e.msg.place.seq, text(&refused["turn"]));
+                if let Some(active) = self.turns.get_mut(turn) {
+                    active.refused = true;
+                }
+                self.refused_commits.insert(place);
+                self.refuse(place, turn, &refused_commit(refused))
             }
             "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
@@ -1029,17 +1140,17 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "");
         }
-        if let Some((key, (on, detail))) =
-            self.waiting
-                .iter()
-                .min_by_key(|(_, (on, _))| match on.as_str() {
-                    "hold" => 0,
-                    "allowance" | "push" => 1,
-                    "review" | "signoff" => 2,
-                    "turn" => 4,
-                    _ => 3,
-                })
+        if let Some((key, (on, detail))) = self.waiting.iter().min_by_key(|(key, (on, _))| match on
+            .as_str()
         {
+            "hold" => 0,
+            "allowance" | "push" => 1,
+            "review" | "signoff" => 2,
+            "turn" => 5,
+            // Work that was not committed. A block says more.
+            _ if matches!(key, Wait::Push { .. }) => 4,
+            _ => 3,
+        }) {
             // The gate's wait has a platform's reason alone. The landing that
             // it stopped says that the gate was not run.
             if *key == Wait::Gate
@@ -1163,6 +1274,11 @@ impl Work {
                 seat: fleet::address(&e.b["seat"]),
                 binding: e.b["binding"].as_u64(),
             });
+            // The files that were refused are committed and pushed.
+            let (id, end) = (text(&e.b["id"]), text(&e.b["from_turn"]));
+            self.waiting.retain(
+                |key, _| !matches!(key, Wait::Refused { turn, .. } if turn == id || turn == end),
+            );
         } else if running
             || completion
             || (fleet.current(e) && (current || assignment || e.kind == "evt.bridge.turn"))
@@ -1326,6 +1442,24 @@ pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
         return None;
     }
     b["item"]["id"].as_str()
+}
+
+// What was refused, by rule, file and line (evt.roles.blocked.v1). The count
+// comes first, since a long list is cut.
+fn refused_commit(refused: &Value) -> String {
+    let at = rows(&refused["at"]).iter().map(|hit| {
+        let line = hit["line"].as_u64().map(|n| format!(":{n}"));
+        let (rule, path) = (text(&hit["rule"]), text(&hit["path"]));
+        format!("{rule} at {path}{}", line.unwrap_or_default())
+    });
+    let at: Vec<_> = at.collect();
+    let count = at.len() as u64 + refused["omitted"].as_u64().unwrap_or_default();
+    let places = if count > 1 {
+        format!(" at {count} places")
+    } else {
+        String::new()
+    };
+    format!("commit refused{places}: {}", at.join(", "))
 }
 
 // A binding can arrive before the decision that names its note. The role
