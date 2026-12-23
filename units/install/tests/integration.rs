@@ -6,6 +6,9 @@ mod forge;
 #[cfg(target_os = "linux")]
 #[path = "integration/kept.rs"]
 mod kept;
+#[cfg(target_os = "linux")]
+#[path = "integration/pairs.rs"]
+mod pairs;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -301,7 +304,8 @@ impl Fixture {
         } else {
             include_str!("../../../contracts/seat/cmd.seat.describe.v1.examples/ok/available.json")
         };
-        let desc: Value = serde_json::from_str(json).unwrap();
+        let mut desc: Value = serde_json::from_str(json).unwrap();
+        desc["result"]["runtime"] = runtime.into();
         let login: Value = serde_json::from_str(include_str!(
             "../../../contracts/seat/cmd.seat.login.v1.examples/ok/pasted.json"
         ))
@@ -538,12 +542,13 @@ fn archived_manifests_are_reviewed_versioned_and_never_replaced() {
 fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let shown = || {
+    let row = |name: &str| {
         let out = run(&f.home, &["doctor", "--json"], "");
         let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-        let row = checks.iter().find(|c| c["name"] == "adaptor limit");
+        let row = checks.iter().find(|c| c["name"] == name);
         row.unwrap()["detail"].as_str().unwrap().to_owned()
     };
+    let shown = || row("adaptor limit");
     let stage = |limits: &str| {
         let text = format!(
             "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{limits}",
@@ -588,6 +593,30 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     // Another stage leaves it.
     f.adaptor("codex");
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+    // The others the same way. A refused one leaves the last in force.
+    ok(&stage(
+        "[limits]\ncommand_seconds=50\nusage_age_seconds=900\nprogram_mib=1\n",
+    ));
+    for bad in ["command_seconds=9", "usage_age_seconds=0", "program_mib=0"] {
+        assert!(
+            !stage(&format!("[limits]\n{bad}\n")).status.success(),
+            "{bad}"
+        );
+    }
+    assert_eq!(row("command limit"), "50 s (limits.command_seconds)");
+    assert_eq!(row("usage age limit"), "900 s (limits.usage_age_seconds)");
+    assert_eq!(row("program limit"), "1 MiB (limits.program_mib)");
+    // A program over the limit is refused. The stage that raises it takes the program too.
+    let large = f.stage(
+        "seat-claude",
+        &format!("#!/bin/sh\n#{}\n", "x".repeat(1 << 20)),
+    );
+    let out = run(&f.home, &["install", "stage"], &large);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("1 MiB (limits.program_mib)"), "{said}");
+    let raised = large + "[limits]\nprogram_mib=512\ncommand_seconds=60\nusage_age_seconds=300\n";
+    ok(&run(&f.home, &["install", "stage"], &raised));
+
     ok(&stage("[limits]\nadaptor_seconds=300\n"));
     assert!(
         !fs::read_to_string(&f.file)
@@ -725,7 +754,7 @@ cat "$root/$VERSION/tree/unit.toml"
 "#;
 
     // A complete program table of either role, and its service definition.
-    fn profile(f: &Fixture, app: &str) -> String {
+    pub fn profile(f: &Fixture, app: &str) -> String {
         write(
             &f.home
                 .join(format!(".config/systemd/user/hgl-v3-{app}.service")),
@@ -1058,6 +1087,92 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
         table["logins"]["claude-b"]["login_dir"].as_bool(),
         Some(false)
     );
+}
+
+// The built adaptor with the stand-in for its vendor's CLI (hgl-ai#3863).
+#[test]
+#[ignore = "needs the program of seat-agy: sh real.sh"]
+fn the_real_agy_adaptor_signs_in_the_selected_account_alone() {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").expect("use real.sh"));
+    let f = Fixture::new();
+    let private = |from: &str, to: &Path| {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(to.parent().unwrap())
+            .unwrap();
+        fs::copy(bin.join(from), to).unwrap();
+        fs::set_permissions(to, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let program = f.home.join("reviewed-agy");
+    private("seat-agy", &program);
+    private("agy", &f.home.join(".local/bin/agy"));
+    private("usage.json", &f.home.join("usage.json"));
+    let stage = |settings: &str| {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n\
+             [program.seat-agy]\nmanifest='{}'\npath='{}'\nsha256='{:x}'\n{settings}",
+            f.user,
+            identity("uname", "-n"),
+            fs::canonicalize("../seat-agy/unit.toml").unwrap().display(),
+            program.display(),
+            Sha256::digest(fs::read(&program).unwrap())
+        );
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let login = |account: &str, code: &str| {
+        let words = ["install", "login", account, "--runtime", "agy", "--user"];
+        let args = [&words[..], &[&f.user, "--pasted"]].concat();
+        run(&f.home, &args, code)
+    };
+    let file = || fs::read_to_string(&f.file).unwrap();
+    let table = || toml::from_str::<toml::Table>(&file()).unwrap();
+    let refused = |out: Output| {
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("pasted-code"));
+    };
+    let good = "pasted-code-0f3a\n";
+
+    // With no selection the adaptor refuses, and nothing is registered.
+    ok(&stage(""));
+    let before = file();
+    refused(login("agy-a", good));
+    assert_eq!(file(), before);
+
+    let select = "[program.seat-agy.settings]\naccount='agy-a'\n";
+    ok(&stage(select));
+    let selected = file();
+    assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
+    let registered = || {
+        let own = table();
+        let logins = |unit: &str| {
+            own[unit]
+                .get("logins")
+                .and_then(|v| v.get("agy-a"))
+                .is_some()
+        };
+        [logins("install"), logins("bridge")]
+    };
+    assert_eq!(registered(), [false, false]);
+    refused(login("agy-b", good));
+    refused(login("agy-a", "another-code\n"));
+    assert_eq!(file(), selected);
+    ok(&login("agy-a", good));
+    assert_eq!(registered(), [true, true]);
+
+    // Again, with the selection and without it. Another account changes nothing.
+    let signed_in = file();
+    ok(&stage(select));
+    ok(&stage(""));
+    refused(stage(&select.replace("agy-a", "agy-b")));
+    refused(stage("[program.seat-agy.settings]\nprogram='/bin/sh'\n"));
+    assert_eq!(file(), signed_in);
+
+    // Another runtime signs in beside it, by a device code.
+    f.adaptor("codex");
+    ok(&f.login("codex", "claude-b", ""));
+    assert_eq!(registered(), [true, true]);
+    assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
 }
 
 #[test]

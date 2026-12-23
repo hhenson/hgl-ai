@@ -64,8 +64,9 @@ and files.
    "Open" list holds what its reader could not settle from the card: the designer
    answers it on the issue before the unit starts.
 
-The rules of `AGENTS.md` on real time, sleeps, polling and time-outs in tests hold for
-v3 by review until `checks` counts them. v2's counts read `crates/` only, and
+`checks change` counts sleeps, polling loops and time-outs in the test code of the units
+and the kit (`test-sleeps`, `units/checks/README.md`); the rules of `AGENTS.md` on real
+time and real processes in tests hold for v3 by review. v2's counts read `crates/` only, and
 `structure`'s count of `FakeGh` and `deployment-literals` leave the three v3
 directories out: `checks` takes the second over (`literals`) and the first stays open.
 

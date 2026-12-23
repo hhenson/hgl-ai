@@ -1,6 +1,11 @@
 //! Linux: `/proc`, and udev's records for the devices of a ZFS pool.
 use super::{Device, Room, Ticks};
-use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
 /// The unit of `/proc/diskstats`, whatever the device's own.
 const SECTOR: u64 = 512;
@@ -34,18 +39,60 @@ pub fn block(fs: &libc::statfs) -> u64 {
 /// The volume's own device, or those of its ZFS pool. Another file system that
 /// has no device of its own (btrfs, overlay, a network's) has none here.
 pub fn devices(work: &Path) -> Option<BTreeMap<String, Device>> {
-    let dev = work.metadata().ok()?.dev();
-    let own = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let own = own(work)?;
     let stats = fs::read_to_string("/proc/diskstats").ok()?;
     let found = counters(&stats, std::slice::from_ref(&own));
     if !found.is_empty() {
         return Some(found);
     }
-    let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mounts = mounts()?;
     let pool = pool(&mounts, &own)?;
     let guid = fs::read_to_string(format!("/proc/spl/kstat/zfs/{pool}/guid")).ok()?;
     let members = members(Path::new("/run/udev/data"), guid.trim());
     Some(counters(&stats, &members))
+}
+
+/// The device that the file system of `path` is mounted as.
+fn own(path: &Path) -> Option<String> {
+    let dev = path.metadata().ok()?.dev();
+    Some(format!("{}:{}", libc::major(dev), libc::minor(dev)))
+}
+
+fn mounts() -> Option<String> {
+    fs::read_to_string("/proc/self/mountinfo").ok()
+}
+
+/// The ZFS pool of `path`, or else its device.
+pub fn id(path: &Path) -> Option<String> {
+    let own = own(path)?;
+    let mounts = mounts()?;
+    let pool = pool(&mounts, &own).map(|pool| format!("zfs {pool}"));
+    Some(pool.unwrap_or(own))
+}
+
+/// The room of the volume of `path`. A file system of a ZFS pool states what it
+/// has in use itself, so that of a pool is the sum of all that are mounted.
+pub fn whole(path: &Path) -> Option<Room> {
+    let mounts = mounts()?;
+    let Some(pool) = pool(&mounts, &own(path)?) else {
+        return super::volume(path);
+    };
+    let rooms = datasets(&mounts, pool).into_iter().filter_map(|(dev, at)| {
+        // Another file system may be mounted over it.
+        (own(&at)? == dev).then(|| super::volume(&at))?
+    });
+    together(rooms)
+}
+
+/// The free room is the pool's, but for a file system with a quota.
+fn together(rooms: impl Iterator<Item = Room>) -> Option<Room> {
+    let (used, free) = rooms
+        .map(|room| (room.used, room.total - room.used))
+        .reduce(|(used, free), (more, its)| (used + more, free.max(its)))?;
+    Some(Room {
+        used,
+        total: used + free,
+    })
 }
 
 /// Time in a guest is in `user` and `nice` too, so the two columns after
@@ -99,16 +146,42 @@ fn counters(diskstats: &str, wanted: &[String]) -> BTreeMap<String, Device> {
     diskstats.lines().filter_map(row).collect()
 }
 
+/// The ZFS file systems that are mounted: the device, the place and the pool of each.
+fn zfs(mountinfo: &str) -> impl Iterator<Item = (&str, &str, &str)> {
+    mountinfo.lines().filter_map(|line| {
+        let (mount, source) = line.split_once(" - ")?;
+        let dataset = source.strip_prefix("zfs ")?.split(' ').next()?;
+        let mut mount = mount.split(' ').skip(2);
+        let (dev, at) = (mount.next()?, mount.nth(1)?);
+        Some((dev, at, dataset.split('/').next()?))
+    })
+}
+
 /// The ZFS pool of the file system that is mounted as the device `dev`.
 fn pool<'a>(mountinfo: &'a str, dev: &str) -> Option<&'a str> {
-    mountinfo.lines().find_map(|line| {
-        let (mount, source) = line.split_once(" - ")?;
-        if mount.split(' ').nth(2) != Some(dev) {
-            return None;
-        }
-        let dataset = source.strip_prefix("zfs ")?.split(' ').next()?;
-        dataset.split('/').next()
-    })
+    zfs(mountinfo).find_map(|(its, _, pool)| (its == dev).then_some(pool))
+}
+
+/// Each mounted file system of `pool` once, by its device, with a place of it.
+fn datasets(mountinfo: &str, pool: &str) -> BTreeMap<String, PathBuf> {
+    zfs(mountinfo)
+        .filter(|(_, _, its)| *its == pool)
+        .map(|(dev, at, _)| (dev.to_owned(), unescaped(at)))
+        .collect()
+}
+
+/// The kernel writes a blank in a path as its octal number.
+fn unescaped(at: &str) -> PathBuf {
+    let blanks = [
+        ("\\040", " "),
+        ("\\011", "\t"),
+        ("\\012", "\n"),
+        ("\\134", "\\"),
+    ];
+    let path = blanks
+        .iter()
+        .fold(at.to_owned(), |at, (number, is)| at.replace(number, is));
+    path.into()
 }
 
 /// The block devices that udev found to be of the pool `guid`: a record is
@@ -171,6 +244,15 @@ mod tests {
     }
 
     #[test]
+    fn a_pools_room_is_that_of_all_its_file_systems() {
+        let room = |used: u64, total: u64| Room { used, total };
+        // Of one free room of 100, one of them may take 10.
+        let all = [room(5, 105), room(60, 160), room(1, 11)];
+        assert_eq!(together(all.into_iter()), Some(room(66, 166)));
+        assert_eq!(together(std::iter::empty()), None);
+    }
+
+    #[test]
     fn a_zfs_volume_has_the_devices_of_its_pool() {
         let mounts = "64 1 0:28 / / rw - zfs rpool/ROOT rw\n\
             139 64 0:55 / /work rw,noatime shared:151 - zfs fast/work/a rw,xattr\n\
@@ -178,6 +260,12 @@ mod tests {
         assert_eq!(pool(mounts, "0:55"), Some("fast"));
         assert_eq!(pool(mounts, "0:56"), None);
         assert_eq!(pool(mounts, "0:5"), None);
+        let more = "65 64 0:29 / /my\\040home rw - zfs rpool/home rw\n\
+            66 64 0:29 /a /again rw - zfs rpool/home rw\n";
+        let found = datasets(&format!("{mounts}{more}"), "rpool");
+        let wanted = [("0:28", "/"), ("0:29", "/again")];
+        assert_eq!(found, wanted.map(|(d, p)| (d.into(), p.into())).into());
+        assert_eq!(unescaped("/my\\040home"), Path::new("/my home"));
 
         let dir = tempfile::tempdir().unwrap();
         let record = |name: &str, kind: &str, id: &str| {

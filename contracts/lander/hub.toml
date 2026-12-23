@@ -7,5 +7,5 @@ identity = "lander"
 # Page 3, "Who may ask what".
 [[request]]
 name = "req.lander.land"
-senders = ["coordinator", "console", "slack", "operator"]
-note = "console, slack and the operator at the owner's word; every one goes through the same gate"
+senders = ["coordinator", "owner", "operator"]
+note = "owner and the operator at the owner's word; every one goes through the same gate"

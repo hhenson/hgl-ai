@@ -1,6 +1,7 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
+mod end;
 pub mod limits;
 pub mod local;
 mod proof;
@@ -18,6 +19,7 @@ use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
+pub use restart::Boot;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -83,12 +85,12 @@ fn passing(e: &anyhow::Error) -> bool {
     })
 }
 
+/// How long an ask waits for its answer.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
-    let Answer::Reply(msg) = h
-        .request(draft, h.clock().now() + chrono::Duration::seconds(30))
-        .await?
-    else {
+    let Answer::Reply(msg) = h.request(draft, h.clock().now() + ASK_WAIT).await? else {
         return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
@@ -161,6 +163,8 @@ pub struct Host {
     pub platform: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub units: Map<String, Record>,
     #[serde(default)]
     pub services: Set<String>,
@@ -172,6 +176,22 @@ pub struct Host {
     /// Hold to how often rules refused to clear it.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub refused_clears: Map<u64, u32>,
+    /// Of the document that it was read from.
+    #[serde(skip)]
+    pub revision: u64,
+    /// Units that the agent's settings no longer hold, as the service reads the report.
+    /// Only their journals count: an order's sequence is above each of them.
+    #[serde(skip)]
+    pub left: Map<String, Record>,
+}
+
+impl Host {
+    pub(crate) fn boot(&self) -> restart::Boot {
+        restart::Boot {
+            at: self.boot.clone(),
+            id: self.boot_id.clone(),
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -202,6 +222,23 @@ pub struct Record {
     /// How often rules refused the pin of the roll-back that is pending.
     #[serde(default, skip_serializing_if = "proof::is_zero")]
     pub refused_pins: u32,
+    /// The last look at this unit while it was broken. The next order clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<end::Repair>,
+    /// The roll-back under way takes back an order that was ended. Its build did
+    /// not fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+}
+impl Record {
+    /// No order of the unit is under way, and nothing of one is still to be sent.
+    fn at_rest(&self) -> bool {
+        self.state == State::Idle && self.pending.is_none()
+    }
+    /// The agent forgot what is installed, as its settings no longer hold the unit.
+    fn left(&self) -> bool {
+        self.at_rest() && self.installed.is_none() && self.build.is_empty()
+    }
 }
 impl std::ops::Deref for Record {
     type Target = DeployRecord;

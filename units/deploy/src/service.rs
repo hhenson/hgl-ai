@@ -1,8 +1,11 @@
 use super::*;
+use end::EndState;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
 use limits::Limits;
 use nkeys::KeyPair;
 use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
+
+pub(crate) type Hosts = Map<String, Host>;
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -91,6 +94,7 @@ impl Deploy {
         self,
         h: Arc<dyn Hub>,
         boot: hgl_ai_kit::Time,
+        boot_id: Option<&str>,
     ) -> hgl_ai_kit::hub::Result<Running> {
         if h.identity() != "deploy" {
             return Err(hgl_ai_kit::HubError::Invalid(
@@ -102,8 +106,12 @@ impl Deploy {
         if let Err(e) = self.reduce(h.as_ref()).await {
             tracing::warn!(error = %e, "cannot prune the deploy set");
         }
-        Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
-            .boot(boot, Some(&self.options.host))
+        let mut service = Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
+            .boot(boot, Some(&self.options.host));
+        if let Some(id) = boot_id {
+            service = service.boot_id(id);
+        }
+        service
             .started(h.clock().now())
             .consume(&[
                 "evt.lander.landed",
@@ -115,7 +123,7 @@ impl Deploy {
                 "evt.bridge.drain",
                 "evt.*.up",
             ])
-            .ways(&["roll"])
+            .ways(&["roll", "end"])
             .start(self)
             .await
     }
@@ -272,18 +280,62 @@ impl Deploy {
         Ok(())
     }
 
+    /// `end FLIGHT`: taken into the set, which also wakes the agent, and decided by the
+    /// rounds. `None`: not yet.
+    async fn end(&self, h: &dyn Hub, m: &Message) -> Result<Option<WayOutcome>> {
+        let id = &m.env.id;
+        let (mut p, rev) = self.load(h).await?;
+        if let Some(end) = p.ends.get(id) {
+            return Ok(match end.state {
+                EndState::Pending => None,
+                EndState::Done => Some(WayOutcome::Done(Changed {
+                    before: end.before.clone(),
+                    after: Some(Value::Null),
+                    ..Changed::default()
+                })),
+                EndState::Refused => {
+                    let why = end.reason.clone().unwrap_or_default();
+                    Some(WayOutcome::Refused(why))
+                }
+            });
+        }
+        ensure!(m.env.sender == "operator", "unknown way");
+        self.schemas.check("override.deploy.v1", &m.body)?;
+        let report = match &p.flight {
+            Some(f) => h.doc_get(&host_key(&f.op().host)).await?,
+            None => None,
+        };
+        let report = report.map_or(0, |doc| doc.revision.0);
+        p.take_end(id, string(&m.body["item"]["id"]), report, &stamp(h))?;
+        p.save(h, rev).await?;
+        Ok(None)
+    }
+
+    // The kit has the record of a decided request, and answers by that.
+    async fn drop_ends(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
+        for (id, end) in std::mem::take(&mut p.ends) {
+            let record = format!("doc.deploy.override.{id}");
+            if end.state == EndState::Pending || h.doc_get(&record).await?.is_none() {
+                p.ends.insert(id, end);
+            }
+        }
+        Ok(())
+    }
+
     async fn round(&self, h: &dyn Hub, p: &mut Plan) -> Result<()> {
         if let Some(path) = &self.options.file {
             p.take_settings(path);
         }
         let proof = self.proof(h);
         p.last_round = stamp(h);
-        let mut hosts = Map::new();
+        let mut hosts = Hosts::new();
         let mut unreadable = Vec::new();
+        let limits = p.limits.values;
         for (host, record) in proof.hosts().await? {
             let record = record.ok();
+            let now = h.clock().now();
             p.health
-                .observe(&host, record.as_ref(), &p.main, &p.wanted, h.clock().now());
+                .observe(&host, record.as_ref(), &p.main, &p.wanted, now, &limits);
             match record {
                 Some(host_doc) => {
                     hosts.insert(host, host_doc);
@@ -293,6 +345,10 @@ impl Deploy {
         }
         p.health
             .retain(|name| hosts.contains_key(name) || unreadable.iter().any(|u| u == name));
+        // First of all: what stops the round below can be the flight's own host.
+        p.decide_end(&hosts, &unreadable, h.clock().now());
+        p.settle_ended(&hosts, &unreadable);
+        self.drop_ends(h, p).await?;
         ensure!(
             unreadable.is_empty(),
             "unreadable host reports for {}",
@@ -506,13 +562,10 @@ impl Deploy {
             // The candidate already pins signed orders to the requested build.
             // Overrides carry their own selection outside the release set.
             let builds = match req {
-                Some((_, r)) if forced => &r.builds,
+                Some((_, r)) if forced => r.builds.clone(),
                 _ => {
-                    &p.release
-                        .units
-                        .get(&unit)
-                        .context("missing rollout target")?
-                        .builds
+                    let entry = p.release.units.get(&unit);
+                    entry.context("missing rollout target")?.builds.clone()
                 }
             };
             let done: Vec<_> = hosts
@@ -539,6 +592,7 @@ impl Deploy {
         for (_, started, unit, version, req, builds) in jobs {
             let roll = req.map(|(_, r)| r);
             let mut pending = false;
+            let (mut runs, mut away) = (false, None);
             for (name, host) in &hosts {
                 let Some(r) = host.units.get(&unit) else {
                     continue;
@@ -547,12 +601,18 @@ impl Deploy {
                 if signed.is_some_and(|s| s.order.operation.host != *name) {
                     continue;
                 }
+                runs = true;
                 let target = builds
                     .get(&host.platform)
                     .with_context(|| format!("no build named for {}", host.platform))?;
                 let (build, a) = p.artifact(&unit, &version, &host.platform, Some(target))?;
                 let (build, without) = (build.to_owned(), a.without.clone());
                 if r.build == build && r.installed.as_ref() == Some(&version) {
+                    continue;
+                }
+                if let Some(why) = p.away(name) {
+                    p.stalled.entry(unit.clone()).or_insert_with(|| why.clone());
+                    away = Some(why);
                     continue;
                 }
                 pending = true;
@@ -589,7 +649,7 @@ impl Deploy {
                 );
                 proof.build(p, &op, &host.platform, &without).await?;
                 if forced && unit == "release" {
-                    proof.check_together(builds).await?;
+                    proof.check_together(&builds).await?;
                 }
                 let fingerprint = if forced {
                     None
@@ -627,7 +687,17 @@ impl Deploy {
                 return Ok(());
             }
             if !pending && let Some((id, _)) = req {
-                p.asks.remove(id);
+                // An override does not change what is wanted before it moves a host.
+                if forced && !runs {
+                    away = Some(format!("no host runs {unit}"));
+                }
+                // It would hold the other rolls until that host is back.
+                match away {
+                    Some(why) => p.close(id, &why, &stamp(h)),
+                    None => {
+                        p.asks.remove(id);
+                    }
+                }
             }
         }
         if let Some(e) = stalled {
@@ -664,7 +734,13 @@ impl Proof<'_> {
             .schemas
             .doc(self.hub, key, "doc.deploy.host.v1")
             .await?;
-        Ok(serde_json::from_value(doc.value)?)
+        let mut host: Host = serde_json::from_value(doc.value)?;
+        host.revision = doc.revision.0;
+        // Deploy rolls such a unit on this host no more than one it never had, and the
+        // others do not wait for it.
+        let units = std::mem::take(&mut host.units).into_iter();
+        (host.left, host.units) = units.partition(|(_, r)| r.left());
+        Ok(host)
     }
 
     // Select retries without requiring a complete candidate: a missing
@@ -1075,6 +1151,17 @@ impl Unit for Deploy {
             Err(e) => Reply::refused(e.to_string()),
         }
     }
+    async fn way_or_later(&self, ctx: &Ctx, m: &Message, ov: &Override) -> Option<WayOutcome> {
+        if ov.way != "end" {
+            return Some(self.way(ctx, m, ov).await);
+        }
+        match admitted(|| self.end(ctx.hub.as_ref(), m)).await {
+            Ok(outcome) => outcome,
+            // It says nothing of the flight, and the request comes again.
+            Err(e) if passing(&e) => None,
+            Err(e) => Some(WayOutcome::Refused(e.to_string())),
+        }
+    }
     async fn way(&self, ctx: &Ctx, m: &Message, ov: &Override) -> WayOutcome {
         let result: Result<_> = admitted(|| async {
             ensure!(
@@ -1235,7 +1322,27 @@ pub async fn command(h: &dyn Hub, args: &[String]) -> Result<Value> {
             if !builds.is_empty(){draft.body["builds"]=json!(builds);}
             ask(h,draft).await
         }
+        ["deploy","override","end",flight,flags @ ..]=>{
+            ensure!(flags.len()%2==0,"missing option value");
+            let mut body=json!({"way":"end","item":{"id":flight}});
+            let mut id=hgl_ai_kit::hub::new_id();
+            for pair in flags.as_chunks::<2>().0{
+                match pair[0]{
+                    "--reason"=>body["reason"]=json!(pair[1]),
+                    "--thread"=>body["thread"]=json!(pair[1]),
+                    "--id"=>id=pair[1].into(),
+                    _=>bail!("unknown override option"),
+                }
+            }
+            ensure!(!string(&body["reason"]).trim().is_empty(),"--reason required");
+            match ask(h,Draft::new("req.deploy.override",body).id(&id)).await{
+                // It is taken, or will be. Asked again under this ID, it is not another.
+                Err(e) if e.is::<NoAnswer>()=>Ok(json!({"id":id,"state":"pending"})),
+                Ok(done)=>Ok(json!({"id":id,"state":"done","result":done})),
+                Err(e)=>Err(e),
+            }
+        }
         ["restart",host]=>restart::request(h,host).await,
-        _=>Err(hgl_ai_kit::command::Usage("expected deploy status, deploy rollback UNIT, deploy override roll UNIT@VERSION, or restart HOST".into()).into())
+        _=>Err(hgl_ai_kit::command::Usage("expected deploy status, deploy rollback UNIT, deploy override roll UNIT@VERSION, deploy override end FLIGHT, or restart HOST".into()).into())
     }
 }

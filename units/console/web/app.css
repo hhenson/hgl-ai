@@ -20,8 +20,10 @@
   }
 }
 * { box-sizing: border-box; }
+/* The page keeps the reader's place itself (smooth.js), in every browser. */
+html { overflow-anchor: none; }
 body {
-  margin: 0; background: var(--surface-0); color: var(--ink-1);
+  margin: 0; font-variant-numeric: tabular-nums; background: var(--surface-0); color: var(--ink-1);
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 a { color: var(--accent); text-underline-offset: 2px; }
@@ -68,6 +70,17 @@ small { font-size: .8125rem; }
 h2 small, h3 small { color: var(--ink-2); font-weight: 400; }
 h3 { margin: 0 0 .25rem; font-size: .9375rem; }
 code { padding: .05em .25em; border-radius: .25rem; background: var(--surface-2); font: .92em ui-monospace, "SF Mono", Menlo, monospace; }
+
+/* What changes. smooth.js moves the blocks. A time that counts has room for its longest text. */
+.count { display: inline-block; min-width: 10ch; text-align: right; white-space: nowrap; }
+.way i { transition: background-color var(--glide, 0s); }
+.bar .used { transition: width var(--glide, 0s); }
+.bar .pace { transition: x var(--glide, 0s); }
+main :is(ul, ol, dd, section, .landed, .landed > div) { position: relative; }
+td .count { text-align: left; }
+.moves .card { overflow: hidden; }
+.goes { position: absolute; margin: 0; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .way i, .bar rect { transition: none; } }
 
 /* The status */
 #status h2 { margin-bottom: .75rem; font-size: 1.6rem; line-height: 1.25; }
@@ -161,8 +174,8 @@ pre { white-space: pre-wrap; font: .875rem/1.5 ui-monospace, "SF Mono", Menlo, m
 .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; margin: 0; padding: 0; list-style: none; }
 .strip li { padding: .65rem .85rem; }
 .strip small { display: block; color: var(--ink-2); line-height: 1.45; }
-.strip .bad { color: var(--critical-text); }
-.strip .warn { color: var(--warning-text); }
+.strip .bad, td .bad { color: var(--critical-text); }
+.strip .warn, td .warn { color: var(--warning-text); }
 .strip .ends strong { font-size: 1.15rem; line-height: 1.3; }
 .bar { display: block; width: 100%; height: .75rem; margin: .3rem 0; }
 .bar .all { fill: var(--line); }
@@ -170,6 +183,8 @@ pre { white-space: pre-wrap; font: .875rem/1.5 ui-monospace, "SF Mono", Menlo, m
 .bar.full .used { fill: var(--critical-text); }
 .bar .pace { fill: var(--ink-1); }
 .strip .ends small { line-height: 1.6; }
+.volume + .volume { margin-top: .5rem; }
+.volume b { display: block; }
 .pasts { margin-top: 1rem; }
 .pasts .strip { grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .75rem 1.5rem; }
 .line { display: block; width: 100%; height: 4rem; margin: .25rem 0; }
@@ -186,6 +201,8 @@ progress.full { accent-color: var(--critical-text); }
 
 @media (min-width: 45.01rem) {
   .windows, .services, .machines { table-layout: fixed; }
+  /* With and without a bar as high, so that a volume is in one line across its cells. */
+  .volume { min-height: 5.25rem; }
 }
 
 @media (max-width: 45rem) {

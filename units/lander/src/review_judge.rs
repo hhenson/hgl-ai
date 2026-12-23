@@ -90,6 +90,9 @@ pub enum Outcome {
         path: String,
         stages: Vec<Taken>,
     },
+    /// The landing settings ask for no review at this tier. The judge never gives it:
+    /// the gate puts it in place of what was judged.
+    Waived { tier: u8 },
     /// No policy in force.
     Unreadable(String),
     /// No rule's `when` matches; each rule with the condition it missed on.
@@ -128,6 +131,15 @@ impl Judgement {
         Shown {
             judgement: self,
             limits,
+        }
+    }
+
+    /// This judgement where the landing settings ask for no review at `tier`. It keeps
+    /// the revision: a freeze is read from the same document.
+    pub(crate) fn waived(self, tier: u8) -> Self {
+        Self {
+            outcome: Outcome::Waived { tier },
+            ..self
         }
     }
 
@@ -261,6 +273,10 @@ impl fmt::Display for Shown<'_> {
                 }
                 f.write_str(")")
             }
+            Outcome::Waived { tier } => write!(
+                f,
+                "waived: the landing settings ask for no review at tier {tier} (policy r{rev})"
+            ),
             Outcome::Unknown { rule, fact, why } => write!(
                 f,
                 "missing: {fact} not known ({}) (policy r{rev}, rule {rule})",

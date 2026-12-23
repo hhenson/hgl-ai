@@ -30,6 +30,7 @@ are durations.
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
+| `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a control seat's run (the bridge waits 60 s for a unit) |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
 
 A journal beside the checkout records the writer and starting head before
@@ -64,6 +65,7 @@ the bridge's endpoint or token. Without the flag nothing is asked.
 | --- | --- | --- | --- |
 | implementor | true | the locked HEAD after any recovery | `new` or `resume` |
 | review, sign-off | false | the head reviewed | `new` in a first round, else as saved |
+| pin updater | true | the locked HEAD after any recovery | `none` |
 | Ready pass | false | the head checked | `none` |
 | close | false | null | `none` |
 
@@ -85,6 +87,33 @@ one with no checkpoint, asks nothing.
 The journal names the writer before the request goes out. After an unknown
 answer the next request decides: a debt with another ID than the recovered
 one is that writer's, and otherwise the bridge kept nothing of it.
+
+## Pins
+
+A `note.pin` for worker `pin-<repo>#N` starts the pin updater's turn
+(#3100). Its binding names the host alone: one with an account, a model or
+a session is refused. No model and no seat adaptor runs. One round end
+commits the `want` paths alone and pushes. The commit names each pin and
+its source, and no model.
+
+What a path holds is read from the head commit. The pin commit is that
+commit's tree with the pins set, so a submodule's directory may be empty,
+missing or checked out anywhere. Its recovery commits nothing else either.
+
+| The head has | The turn |
+| --- | --- |
+| every `want` | `clean` with no commit; the round end is pushed at the head as it is |
+| some of them | commits the others |
+| a path at neither its `have` nor its `want` | `failed`: it moved since the note |
+| a submodule where `have` is null, not at its `want` | `failed`: it was added since the note |
+| a `want` path that is no submodule | `failed` |
+
+A tree with another change, or with a merge that waits, is `failed` too. A
+refusal comes before `prepared`, sets no pin, has no round end and leaves
+no debt. A path without a `have`, or whose `have` has no `sha`, is not
+compared. Several notes count in the order sent, each against what those
+before it leave, and one refusal refuses them all. The turn asks for no
+Ready build and sends no message yet (#3081).
 
 ## Checkout and merges
 
@@ -188,6 +217,34 @@ in every text.
 A reviewer and an architect at a sign-off are refused. Their turns never get
 the answer.
 
+## Reaching the hub from a control seat's turn
+
+With `--prepared-v1` the run of a control seat gets `HGL_AI_RELAY`, the
+address of the turn's endpoint (#3671). There the endpoint also takes
+`read`, `list` and `send` of `cmd.bridge.relay.v2`, with the turn's own
+token, and passes them to the bridge with the bridge's. The answer comes
+back unchanged. The bridge checks the role again.
+
+| Role | `read`, `list` | `send` |
+| --- | --- | --- |
+| controller | yes | `req.rules.set`, `req.builder.again`, `req.tester.again`, `req.coordinator.again`, `req.builder.log`, `req.tester.log` |
+| any other control seat | yes | `req.builder.log`, `req.tester.log` |
+| a worker | no | nothing |
+
+Anything else is refused here with its reason. Events go out with
+`hgl-ai note send`. The prompt names the commands of the row. Only an
+architect's sign-off is such a turn so far (#3642).
+
+Where the bridge gives no line within `relay_answer`:
+
+| What roles knows | `send` | `read`, `list` |
+| --- | --- | --- |
+| The bridge took no whole request line | `error`: nothing was sent | the same |
+| The line was written | no line, and the connection closes | `error`: the bridge did not answer |
+
+A `send` without a line may have been sent. `unknown` names a request's ID,
+which only the bridge knows.
+
 ## Instructions
 
 The implementor's prompt says how to ask for a Ready build, for tests and
@@ -259,7 +316,8 @@ patch or a prompt over 16 MiB fails preparation.
 `note send --kind receipt --body-file -` takes one JSON review on stdin.
 The role checks the receipt against the request, binding and clean checkout.
 It returns the event only after a successful run and a final checkout check.
-The bridge publishes it and the forge posts it. No task round end runs.
+The bridge publishes it. The forge does not post it yet (#3767). No task
+round end runs.
 
 ## Sign-off
 
@@ -278,7 +336,8 @@ The turn sends one answer. `note send --kind signoff --body-file -` takes the
 JSON of the prompt, clean and with evidence, and returns one
 `evt.roles.signoff.v2` in the name of the control seat. To withhold it the
 architect sends `note send --kind blocked` with its objections, and no
-sign-off leaves. No answer fails the turn. As for a receipt, the answer
+sign-off leaves. The role states the place of the `note.signoff` in
+`request` (#3786), whatever the JSON says. No answer fails the turn. As for a receipt, the answer
 leaves only after a successful run and a final checkout check.
 
 ## End of a task

@@ -23,8 +23,15 @@ impl fmt::Debug for Input {
     }
 }
 
-/// How long a command may run, unless its caller sets another limit.
-const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// How long a command may run, unless its caller or [`Within`] sets another limit.
+pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    /// That of the system which runs it.
+    Usual,
+    Own(Option<Duration>),
+}
 
 /// A command line with optional environment, directory and input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +41,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     output_limit: u64,
-    time_limit: Option<Duration>,
+    time_limit: Limit,
     pub input: Input,
 }
 
@@ -46,7 +53,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             output_limit: u64::MAX,
-            time_limit: Some(TIME_LIMIT),
+            time_limit: Limit::Usual,
             input: Input::Null,
         }
     }
@@ -75,10 +82,19 @@ impl Cmd {
         self.output_limit = limit;
         self
     }
-    /// How long the command may run in place of a minute; `None` sets no limit.
+    /// How long the command may run in place of the usual limit; `None` sets no limit.
     pub fn time_limit(mut self, limit: Option<Duration>) -> Self {
-        self.time_limit = limit;
+        self.time_limit = Limit::Own(limit);
         self
+    }
+    /// Its own time limit, if it has one, and the bytes that it may answer.
+    #[cfg(test)]
+    pub fn limits(&self) -> (Option<Duration>, u64) {
+        let own = match self.time_limit {
+            Limit::Usual => None,
+            Limit::Own(own) => own,
+        };
+        (own, self.output_limit)
     }
     /// Read this process's terminal (see [`Input::Terminal`]).
     pub fn terminal(mut self) -> Self {
@@ -162,6 +178,7 @@ impl Output {
         self.code == Some(0)
     }
 }
+use std::cell::RefCell;
 use std::io;
 use std::process::{Command, Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -189,6 +206,11 @@ impl Cmd {
 pub trait System {
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
 }
+impl<S: System + ?Sized> System for &S {
+    fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+        (**self).run(cmd)
+    }
+}
 pub struct DryRun;
 impl System for DryRun {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
@@ -212,6 +234,36 @@ impl System for RealSystem {
                 .join()
                 .map_err(|_| io::Error::other("command supervisor failed"))?
         })
+    }
+}
+
+/// Runs commands with a set limit in place of the usual one. One that ends there is an
+/// error, which names the setting. `expired` keeps it for a caller that drops errors.
+pub struct Within<'a, S: System = RealSystem> {
+    pub system: S,
+    pub limit: Duration,
+    pub setting: &'static str,
+    pub expired: Option<&'a RefCell<Vec<String>>>,
+}
+impl<S: System> System for Within<'_, S> {
+    fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+        if cmd.time_limit != Limit::Usual {
+            return self.system.run(cmd);
+        }
+        let out = self.system.run(&cmd.clone().time_limit(Some(self.limit)))?;
+        if out.timed_out {
+            let program = cmd.program.rsplit('/').next().unwrap_or_default();
+            let seconds = self.limit.as_secs();
+            let why = format!(
+                "{program} ran out of time after {seconds} s ({})",
+                self.setting
+            );
+            if let Some(expired) = self.expired {
+                expired.borrow_mut().push(why.clone());
+            }
+            return Err(io::Error::new(io::ErrorKind::TimedOut, why));
+        }
+        Ok(out)
     }
 }
 
@@ -243,7 +295,11 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
         let (status, ()) = tokio::try_join!(collect, write)?;
         Ok::<_, io::Error>(status)
     };
-    let result = match cmd.time_limit {
+    let limit = match cmd.time_limit {
+        Limit::Usual => Some(TIME_LIMIT),
+        Limit::Own(limit) => limit,
+    };
+    let result = match limit {
         Some(limit) => tokio::time::timeout(limit, run).await,
         None => Ok(run.await),
     };
@@ -255,8 +311,15 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
             ..Output::default()
         }),
         other => {
-            let _ = child.start_kill();
-            child.wait().await?;
+            // `runuser` passes this on to what it started. A kill would leave that running.
+            if let Some(pid) = child.id() {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            let grace = hgl_ai_kit::adaptor::proc::Limits::default().kill_grace;
+            if tokio::time::timeout(grace, child.wait()).await.is_err() {
+                let _ = child.start_kill();
+                child.wait().await?;
+            }
             match other {
                 Ok(Err(e)) => Err(e),
                 _ => Ok(Output::expired()),
@@ -285,8 +348,36 @@ mod tests {
     #[test]
     fn a_command_has_a_minute_unless_its_caller_sets_the_limit() {
         let cmd = Cmd::new("x");
-        assert_eq!(cmd.time_limit, Some(Duration::from_secs(60)));
-        assert_eq!(cmd.time_limit(None).time_limit, None);
+        assert_eq!(cmd.time_limit, Limit::Usual);
+        assert_eq!(TIME_LIMIT, Duration::from_secs(60));
+        assert_eq!(cmd.time_limit(None).time_limit, Limit::Own(None));
+    }
+    #[test]
+    fn a_set_limit_takes_the_place_of_the_usual_one_and_an_expiry_names_it() {
+        struct Slow;
+        impl System for Slow {
+            fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+                match cmd.time_limit {
+                    Limit::Own(Some(limit)) => assert_eq!(limit, Duration::from_secs(7)),
+                    other => assert_eq!(other, Limit::Own(None)),
+                }
+                Ok(Output::expired())
+            }
+        }
+        let expired = RefCell::default();
+        let system = Within {
+            system: Slow,
+            limit: Duration::from_secs(7),
+            setting: "limits.command_seconds",
+            expired: Some(&expired),
+        };
+        let why = "slow ran out of time after 7 s (limits.command_seconds)";
+        let error = system.run(&Cmd::new("/bin/slow")).unwrap_err();
+        assert_eq!(error.to_string(), why);
+        // A caller's own limit stays, and the caller judges its expiry.
+        let own = Cmd::new("own").time_limit(None);
+        assert!(system.run(&own).unwrap().timed_out);
+        assert_eq!(expired.into_inner(), [why]);
     }
     #[cfg(feature = "integration")]
     #[test]
@@ -329,5 +420,24 @@ mod tests {
             .unwrap();
         let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
         assert_eq!(o.stdout, if tty { "" } else { "no\n" });
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod fixtures {
+    use super::*;
+
+    #[test]
+    fn a_command_at_its_limit_can_end_what_it_started() {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("limit").unwrap();
+        let told = dir.path().join("told");
+        // As `runuser` does: it passes the signal on, and ends after its child.
+        let script = r#"trap 'kill $!; wait $!; echo "$?" >"$1"; exit' TERM; sleep 600 & wait"#;
+        let cmd = Cmd::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(told.to_str().unwrap())
+            .time_limit(Some(Duration::from_secs(2)));
+        assert!(RealSystem.run(&cmd).unwrap().timed_out);
+        assert_eq!(std::fs::read_to_string(told).unwrap(), "143\n");
     }
 }

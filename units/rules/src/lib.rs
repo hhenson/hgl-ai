@@ -6,6 +6,7 @@ mod fleet;
 mod hold;
 mod redact;
 mod review_policy;
+mod ruling;
 pub mod runbook;
 mod schedule;
 pub mod schema;

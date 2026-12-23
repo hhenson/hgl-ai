@@ -23,6 +23,7 @@ consumes = [
   "req.builder.run.v2", "req.tester.run.v1", "req.builder.log.v1",
   "req.tester.log.v1", "req.forge.write.v1", "req.rules.set.v1",
   "req.scheduler.trigger.v1", "req.builder.again.v2", "req.tester.again.v1",
+  "req.coordinator.again.v1",
   "doc.builder.build.v2", "doc.tester.run.v1", "doc.tester.run.v2", "doc.owner.thread.v1",
   "doc.state.host.v1", "doc.state.pr.v1", "doc.state.seat.v2", "doc.state.task.v1",
   "doc.state.thread.v2", "doc.state.timeline.v1", "doc.state.unit.v1"

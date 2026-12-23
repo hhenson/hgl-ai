@@ -1,7 +1,8 @@
 //! Apply a key to a copy. Validate the resulting document, including a revert,
 //! before the store can claim a revision.
 use crate::{
-    dispatch_hold::{Hold, Holds, KEY, MAX_HOLDS},
+    dispatch_hold::{Hold, Holds, KEY, MAX_BY, MAX_HOLDS},
+    redact::single_line,
     schema,
     screen::ScreenRule,
 };
@@ -68,6 +69,13 @@ fn asker(m: &Message) -> Option<Asker> {
         }
         _ => None,
     }
+}
+
+/// The name a controller's change is recorded under: its seat's, whatever its body says.
+/// Any other sender's `by` is its body's.
+fn controller_name(m: &Message) -> Option<String> {
+    let seat = m.env.from_seat().filter(|_| asker(m) == Some(Controller))?;
+    Some(single_line(&seat.written(), MAX_BY))
 }
 
 /// The owner's channels and the operator's command line.
@@ -140,7 +148,13 @@ pub fn holds(doc: &Value) -> Result<Holds> {
         .map(Option::unwrap_or_default)
 }
 
-fn one_hold(doc: &mut Value, id: &str, value: &Value, deploy: bool) -> Result<()> {
+fn one_hold(
+    doc: &mut Value,
+    id: &str,
+    value: &Value,
+    deploy: bool,
+    name: Option<&str>,
+) -> Result<()> {
     let mut hs = holds(doc)?;
     let n = id.parse::<u64>().context("invalid hold id")?;
     ensure!(id == n.to_string(), "invalid hold id");
@@ -158,7 +172,10 @@ fn one_hold(doc: &mut Value, id: &str, value: &Value, deploy: bool) -> Result<()
             schema::section(KEY, &json!({"holds":[value]})),
             "invalid hold"
         );
-        let h: Hold = serde_json::from_value(value.clone()).context("invalid hold")?;
+        let mut h: Hold = serde_json::from_value(value.clone()).context("invalid hold")?;
+        if let Some(name) = name {
+            h.by = name.into();
+        }
         ensure!(
             h.id == n && hs.add(h).map_err(anyhow::Error::msg)? == n,
             "hold id must be next"
@@ -168,15 +185,17 @@ fn one_hold(doc: &mut Value, id: &str, value: &Value, deploy: bool) -> Result<()
     Ok(())
 }
 
-// Whole-section writes and reverts must never make a stale clear effective.
-fn restore(old: &Value, doc: &mut Value) -> Result<Vec<Value>> {
-    if old.get(KEY).is_none() && doc.get(KEY).is_none() {
+// Whole-section writes and reverts must never make a stale clear effective. With `name`,
+// no incoming `by` counts: a hold in force keeps its own and an added one gets the name.
+fn restore(old: &Value, doc: &mut Value, name: Option<&str>) -> Result<Vec<Value>> {
+    if old.get(KEY) == doc.get(KEY) {
         return Ok(vec![]);
     }
     if let Some(v) = doc.get(KEY) {
         ensure!(schema::section(KEY, v), "invalid dispatch_hold")
     }
-    let current = holds(old)?;
+    let mut current = holds(old)?;
+    current.holds.sort_by_key(|h| h.id);
     let mut incoming = holds(doc)?;
     ensure!(incoming.holds.len() <= MAX_HOLDS, "too many holds");
     incoming.holds.sort_by_key(|h| h.id);
@@ -189,7 +208,15 @@ fn restore(old: &Value, doc: &mut Value) -> Result<Vec<Value>> {
         ..Default::default()
     };
     let mut renumbered = Vec::new();
-    for h in incoming.holds {
+    for mut h in incoming.holds {
+        if let Some(name) = name {
+            if let Some(held) = current.holds.iter().find(|c| c.id == h.id) {
+                h.by = held.by.clone();
+            }
+            if !current.holds.contains(&h) {
+                h.by = name.into();
+            }
+        }
         if current.holds.contains(&h) {
             out.holds.push(h);
         } else {
@@ -198,7 +225,13 @@ fn restore(old: &Value, doc: &mut Value) -> Result<Vec<Value>> {
             renumbered.push(json!({"was":was,"id":id}));
         }
     }
-    doc[KEY] = json!(out);
+    out.holds.sort_by_key(|h| h.id);
+    // Order means nothing. Earlier versions stored holds out of id order: the same
+    // holds keep the stored form, so they are no change.
+    doc[KEY] = match old.get(KEY) {
+        Some(stored) if out == current => stored.clone(),
+        _ => json!(out),
+    };
     Ok(renumbered)
 }
 
@@ -212,7 +245,13 @@ fn replace(map: &mut Value, key: &str, v: &Value) {
     }
 }
 
-fn write(doc: &mut Value, key: &str, value: &Value, deploy: bool) -> Result<()> {
+fn write(
+    doc: &mut Value,
+    key: &str,
+    value: &Value,
+    deploy: bool,
+    name: Option<&str>,
+) -> Result<()> {
     let (section, sub) = key
         .split_once('.')
         .map_or((key, None), |(s, k)| (s, Some(k)));
@@ -224,11 +263,15 @@ fn write(doc: &mut Value, key: &str, value: &Value, deploy: bool) -> Result<()> 
         "use mix for worker assignments"
     );
     let Some(sub) = sub else {
+        // With no hold to clear, the section stays as it is, also in form.
+        if section == KEY && value.is_null() && holds(doc)?.holds.is_empty() {
+            return Ok(());
+        }
         replace(doc, section, value);
         return Ok(());
     };
     if section == KEY {
-        return one_hold(doc, sub, value, deploy);
+        return one_hold(doc, sub, value, deploy, name);
     }
     let (field, k) = if shape.get("additionalProperties").is_some() {
         (None, sub)
@@ -349,16 +392,21 @@ pub fn authorize_change(m: &Message, old: &Value, doc: &Value) -> Result<()> {
 pub fn plan(old: &Value, m: &Message, reverted: Option<Value>) -> Result<(Value, Value)> {
     let b = &m.body;
     let key = b["key"].as_str();
+    let name = controller_name(m);
+    let name = name.as_deref();
     let mut doc = reverted.unwrap_or_else(|| old.clone());
     if let Some(k) = key {
-        write(&mut doc, k, &b["value"], m.env.sender == "deploy")?;
+        write(&mut doc, k, &b["value"], m.env.sender == "deploy", name)?;
     }
     let mut event = json!({"request":m.env.id,"by":b["by"],"reason":b["reason"]});
+    if let Some(name) = name {
+        event["by"] = json!(name);
+    }
     if let Some(t) = b.get("thread") {
         event["thread"] = t.clone();
     }
     if key.is_none() || key == Some(KEY) {
-        let changes = restore(old, &mut doc)?;
+        let changes = restore(old, &mut doc, name)?;
         if !changes.is_empty() {
             event["renumbered"] = json!(changes);
         }

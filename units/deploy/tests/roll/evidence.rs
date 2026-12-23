@@ -130,6 +130,38 @@ async fn a_pass_without_the_whole_recipe_behind_it_is_no_proof() {
     }
 }
 
+// Each record is whole by its own count, but they do not state the same work.
+#[tokio::test(start_paused = true)]
+async fn a_restatement_names_the_steps_that_its_maker_ran() {
+    for builder in [true, false] {
+        for how in ["fewer", "twice"] {
+            let (f, running) = memory().await;
+            f.seed_builder().await;
+            let (build, run) = reused(&f, builder, |maker| {
+                let rows = maker["steps"].as_array_mut().unwrap();
+                let first = rows[0].clone();
+                if how == "fewer" && rows.len() > 1 {
+                    rows.pop();
+                } else if how == "fewer" {
+                    // The statement has the one that is left out here.
+                    rows[0]["name"] = json!("another");
+                } else {
+                    rows.push(first);
+                }
+                maker["total_steps"] = json!(rows.len());
+            })
+            .await;
+            f.result(build).await;
+            f.result(run).await;
+            let p = f.tick().await;
+            assert!(p.flight.is_none(), "builder={builder} {how}");
+            let why = p.blocked.unwrap();
+            assert!(why.contains("states other steps"), "{builder} {how}: {why}");
+            running.stop().await.unwrap();
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_recipe_with_its_own_skips_rolls_to_the_end() {
     for how in ["release-only", "trigger-mismatch", "landed-recipe", "full"] {

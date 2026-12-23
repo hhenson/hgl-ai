@@ -1,0 +1,1 @@
+{ "description": "The owner's words in the terminal", "modules": ["./register.js"] }

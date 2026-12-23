@@ -16,6 +16,19 @@ pub fn address(seat: &Value) -> String {
     }
 }
 
+// A test or debug worker's turn runs in a tree of its own (bridge seat.rs,
+// `tree`). The event's target names only the task.
+fn own_tree(e: &Event) -> Option<String> {
+    let seat = &e.b["seat"];
+    let role = text(&seat["role"]);
+    if e.kind != "evt.bridge.turn" || seat["kind"] != "worker" || !matches!(role, "test" | "debug")
+    {
+        return None;
+    }
+    let Task { repo, issue } = Task::read(seat)?;
+    Some(format!("{}={repo}={issue}={role}", text(&e.b["host"])))
+}
+
 type TreeKey = (String, Task, String, bool);
 
 pub(super) struct Binding {
@@ -33,8 +46,12 @@ pub struct Fleet {
     active_turns: BTreeMap<String, String>,
     trees: BTreeMap<TreeKey, Value>,
     handoffs: BTreeMap<TreeKey, Value>,
+    // By tree key, from a turn in that tree. It can precede the inventory.
+    tree_seats: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
+    // Questions that the operator closed. A thread never opens again.
+    pub(super) closed_asks: BTreeSet<String>,
     pub(super) requests: requests::Requests,
 }
 impl Fleet {
@@ -124,8 +141,14 @@ impl Fleet {
                         });
                         let mut trees = Vec::new();
                         let mut inventory = Vec::new();
+                        // A tree that was listed and is gone takes its seat along.
+                        for row in rows(&h["tree_inventory"]) {
+                            if !rows(&b["trees"]).iter().any(|t| t["key"] == row["key"]) {
+                                self.tree_seats.remove(text(&row["key"]));
+                            }
+                        }
                         for tree in rows(&b["trees"]) {
-                            inventory.push(pick(
+                            let mut row = pick(
                                 tree,
                                 &[
                                     "key",
@@ -138,7 +161,11 @@ impl Fleet {
                                     "size_bytes",
                                     "build_bytes",
                                 ],
-                            ));
+                            );
+                            if let Some(seat) = self.tree_seats.get(text(&tree["key"])) {
+                                row["seat"] = seat.clone();
+                            }
+                            inventory.push(row);
                             if let Some(t) = Task::read(&tree["task"]) {
                                 tasks.insert(t.clone());
                                 if let Some(s) = tree["seat"].as_str() {
@@ -208,7 +235,30 @@ impl Fleet {
                         if current || (e.kind == "evt.bridge.seat" && b["state"] == "released") {
                             self.seat(e, out);
                         }
+                        let own = own_tree(e);
+                        // A close removes the tree. Its end, or its run again,
+                        // can follow the heartbeat that no longer lists it.
                         if current
+                            && !e.admitted.is_empty()
+                            && !admits_close(e)
+                            && let Some(key) = &own
+                        {
+                            let seat = pick(&b["seat"], &["kind", "role", "repo", "issue"]);
+                            let inventory = self
+                                .hosts
+                                .get_mut(host)
+                                .and_then(|h| h.get_mut("tree_inventory"))
+                                .and_then(Value::as_array_mut);
+                            for row in inventory.into_iter().flatten() {
+                                if row["key"] == *key {
+                                    row["seat"] = seat.clone();
+                                }
+                            }
+                            self.tree_seats.insert(key.clone(), seat);
+                        }
+                        // A handoff is of the task's tree, not of a tree beside it.
+                        if current
+                            && own.is_none()
                             && e.kind == "evt.bridge.turn"
                             && b["target"]["review"] != true
                             && let Some(t) = e.task()
@@ -288,7 +338,12 @@ impl Fleet {
                 }
                 self.unit(e, out);
             }
-            _ if e.kind.ends_with(".override") => self.unit(e, out),
+            _ if e.kind.ends_with(".override") => {
+                if let Some(ask) = tasks::closed_ask(e) {
+                    self.closed_asks.insert(ask.into());
+                }
+                self.unit(e, out);
+            }
             _ => {}
         }
         tasks

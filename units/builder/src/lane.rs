@@ -1099,6 +1099,7 @@ impl Lane {
             keep_going: b["keep_going"] == true,
             admission: self.admission.as_ref().map(|a| a.build()),
             artifact_limit: self.artifact_limit.clone(),
+            waits: self.cfg.waits.clone(),
             sdk_authority: self.sdk_authority(repo, unit, purpose),
             ..planning
         };
@@ -1226,8 +1227,14 @@ impl Lane {
                 progress(&start);
             }
             if let Err(error) = crate::pack::pack(self, job, &mut summary, cancel) {
-                let mut row =
-                    crate::build::StepSummary::new("pack", crate::build::StepStatus::Fail);
+                // Its own files and copies are the builder's, not the change's.
+                let host = error.is::<crate::exec::HostFault>() || error.is::<std::io::Error>();
+                let (step, build) = if host {
+                    (crate::build::StepStatus::NotRun, BuildStatus::NotRun)
+                } else {
+                    (crate::build::StepStatus::Fail, BuildStatus::Fail)
+                };
+                let mut row = crate::build::StepSummary::new("pack", step);
                 row.reason = Some(crate::redact::single_line(&error.to_string(), 240));
                 if let Some(pack) = summary.steps.iter_mut().find(|s| s.name == "pack") {
                     pack.status = row.status;
@@ -1235,7 +1242,7 @@ impl Lane {
                 } else {
                     summary.steps.push(row);
                 }
-                summary.status = BuildStatus::Fail;
+                summary.status = build;
                 summary.total_steps = Some(summary.steps.len() as u32);
             }
             if adds {

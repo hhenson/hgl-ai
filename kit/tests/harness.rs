@@ -279,6 +279,38 @@ async fn the_examples_of_a_units_ways_out_are_asked() {
     assert_eq!(report.findings.len(), 2, "{all}");
 }
 
+/// Puts off each override of its way.
+struct Later;
+
+#[async_trait]
+impl Unit for Later {
+    async fn way_or_later(&self, _: &Ctx, _: &Message, _: &Override) -> Option<WayOutcome> {
+        None
+    }
+}
+
+/// A way that answers not yet does not hold the contract test: its `ok` example is taken,
+/// and each `bad` one that it puts off, in place of refusing it, is found.
+#[tokio::test]
+async fn a_way_that_is_put_off_is_taken_only_for_an_ok_example() {
+    let toml = unit_toml(MARKER);
+    let report = contract::service(&contracts(), &toml, |hub| {
+        Service::new("marker", "v1", hub)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .ways(&["mark"])
+            .start(Later)
+    })
+    .await;
+    let all = report.findings.join("\n");
+    assert!(report.played.iter().any(|p| p.ends_with("ok/mark.json")));
+    for bad in ["bad/mark-item-y.json", "bad/mark-item-z.json"] {
+        let found = format!("{bad}: not refused, but put off");
+        assert!(all.contains(&found), "{bad}: {all}");
+    }
+    assert_eq!(report.findings.len(), 2, "{all}");
+}
+
 /// A service that refuses every valid example of its ways out is found.
 #[tokio::test]
 async fn a_service_that_refuses_its_ways_out_is_found() {

@@ -600,7 +600,7 @@ impl Proofs {
         }
         let rules = pool.rules;
         let contributors = history.writers.contributors()?;
-        let after = history.ready_after();
+        let after = history.evidence_after();
         let visit = history.visit();
         let mut past = Vec::new();
         let mut receipts = Vec::new();

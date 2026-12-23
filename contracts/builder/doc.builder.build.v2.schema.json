@@ -101,6 +101,11 @@
       "type": "string",
       "pattern": "^[0-9a-f]{40}$"
     },
+    "files": {
+      "description": "Added (hgl-ai#4082), only on an artifact build of a landed commit: files of that commit (`head`) that deploy and the hub's rights need, by path from the root of the repository, each with its whole text unchanged. They are the unit's `units/<unit>/unit.toml`, every `contracts/*/hub.toml` and, for the unit `release`, `units/release/release.toml`. The map is complete: a path of these that is not in it is not in the commit. The reader refuses what no schema word can say: a path that is none of these. Absent: the record does not say, as from an older builder.",
+      "type": "object",
+      "additionalProperties": {"type": "string"}
+    },
     "packed": {
       "description": "Added (card): the release unit's packages, each unit's artifact by the build that made it.",
       "type": "array",

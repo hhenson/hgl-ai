@@ -47,6 +47,7 @@ use crate::hub::nats::{
     READ_MARK, REPLIES, REPLY_PREFIX, REQUESTS, USER_INFO, bucket, host_consumer, request_consumer,
 };
 use crate::hub::{HOST_PREFIX, HubError, covers, host_subject, is_host, is_sender};
+use crate::testing::built;
 use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
 use crate::testing::player::{UnitToml, reads_of, split_version};
 
@@ -378,6 +379,16 @@ impl Layout {
                 std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             files.push((path.display().to_string(), text));
         }
+        Self::from_files(&files)
+    }
+
+    /// [`Self::read`] of the tree that this program was built from, out of the program: no
+    /// directory is read.
+    pub fn built() -> Result<Self, String> {
+        let files: Vec<_> = built::files()
+            .filter(|(path, _)| path.ends_with("/hub.toml"))
+            .map(|(path, text)| (path.to_owned(), text.to_owned()))
+            .collect();
         Self::from_files(&files)
     }
 
@@ -1020,6 +1031,12 @@ mod tests {
         assert_eq!(hosts.account_of("bridge.host-a").as_deref(), Some("bridge"));
         assert_eq!(hosts.account_of("bridge"), None);
         assert_eq!(hosts.account_of("bridge.a.b"), None);
+    }
+
+    /// The program has the layout of the tree that built it.
+    #[test]
+    fn the_layout_in_the_program_is_the_trees() {
+        assert_eq!(Layout::built(), Layout::read(&contracts()));
     }
 
     /// A key that `file.hub.v1` does not name, at any level, is refused with its file and

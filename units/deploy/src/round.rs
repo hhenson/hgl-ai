@@ -2,8 +2,8 @@
 use super::*;
 use agent::{Daemon, Status};
 use futures::StreamExt;
-use hgl_ai_kit::service::{BUILD_COMMIT, started_at};
-use local::{Helper, Image, Inspection};
+use hgl_ai_kit::service::{BUILD_COMMIT, started_at, tell_ready};
+use local::{Helper, Image, Inspection, Report};
 use proof::{Flight, Proof};
 
 use std::time::Duration;
@@ -27,9 +27,9 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// From the hand-over to a healthy answer, and from the start of a roll-back
-/// to a restored service.
-pub(crate) const VERIFY: Duration = Duration::from_secs(300);
+/// For an inspection, with its retries.
+pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
+const ENDED: &str = "the order was ended";
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -37,6 +37,11 @@ pub struct Store<'a> {
     name: String,
     revision: Revision,
     host: Host,
+    /// No wait ran since the last save, which was then.
+    saved: bool,
+    saved_at: hgl_ai_kit::Time,
+    /// The last save failed, which ends the pass.
+    lost: bool,
 }
 impl<'h> Store<'h> {
     pub async fn load(hub: &'h dyn Hub, label: &str) -> Result<Self> {
@@ -47,6 +52,9 @@ impl<'h> Store<'h> {
             name,
             revision: doc.revision,
             host: serde_json::from_value(doc.value)?,
+            saved: false,
+            saved_at: hub.clock().now(),
+            lost: false,
         })
     }
     /// Work on this host's order, or else on its restarts. A broken unit
@@ -60,9 +68,15 @@ impl<'h> Store<'h> {
         schemas: &Schemas,
         units: impl FnOnce(&str) -> Option<&'l dyn Helper>,
     ) -> Result<Option<PathBuf>> {
-        if let Some(f) = p.flight.as_ref().filter(|f| f.op().host == options.host) {
+        if let Some((f, _)) = p.order_of(&options.host) {
             let unit = &f.op().unit;
-            let local = units(unit).context("unknown unit")?;
+            let Some(local) = units(unit) else {
+                // Its order can have ended before the settings lost the unit.
+                let record = self.host.units.get(unit);
+                let over = record.is_some_and(|r| r.completed.as_deref() == Some(f.id()));
+                ensure!(over, "unknown unit");
+                return Ok(None);
+            };
             self.apply(p, options, schemas, local).await?;
             if self.host.units[unit].state != State::Broken {
                 return Ok(None);
@@ -81,11 +95,15 @@ impl<'h> Store<'h> {
         schemas: &Schemas,
         local: &dyn Helper,
     ) -> Result<()> {
-        let f = p.flight.as_ref().context("missing order")?;
+        let mine = p.order_of(&options.host);
+        let other = || p.flight.as_ref().map(|f| (f, false));
+        let (f, ended) = mine.or_else(other).context("missing order")?;
         ensure!(
             options.host == f.op().host && self.name == host_key(&options.host),
             "wrong order subject"
         );
+        // The report can be as old as the wait for this pass.
+        self.saved = false;
         self.refresh(options).await?;
         let unit = &f.op().unit;
         let record = self.host.units.remove(unit).context("missing unit")?;
@@ -95,6 +113,7 @@ impl<'h> Store<'h> {
             record,
             local,
             flight: f,
+            ended,
             plan: p,
             proof: Proof {
                 hub,
@@ -136,19 +155,25 @@ impl<'h> Store<'h> {
                     .map(|id| (id.to_owned(), r.journal.report(id).state.clone()))
             })
             .collect();
+        self.lost = true;
         self.revision = put(self.hub, &self.name, json!(self.host), self.revision).await?;
+        self.lost = false;
+        self.saved = true;
+        self.saved_at = self.hub.clock().now();
         Ok(())
     }
 }
 
-fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &str) {
+fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &restart::Boot) {
     host.running_version = env!("CARGO_PKG_VERSION").into();
     host.running_commit = commit
         .filter(|s| hgl_ai_kit::hub::is_head(&s.to_ascii_lowercase()))
         .map(str::to_ascii_lowercase);
     host.started_at = started.into();
     host.pid = std::process::id();
-    host.boot = boot.into();
+    // Together: the ID of an earlier boot must not stay.
+    host.boot.clone_from(&boot.at);
+    host.boot_id.clone_from(&boot.id);
 }
 
 // A v2 report may already contain history but no artifact identity. Recover
@@ -175,7 +200,52 @@ fn bootstrap(record: &mut Record, inspection: Inspection) -> Result<()> {
     Ok(())
 }
 
-pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()> {
+impl Host {
+    /// At the agent's start: the units of its settings, each with whether it is a
+    /// service. One without a version gets it from its helper.
+    pub async fn take_units(
+        &mut self,
+        units: &Map<&str, (bool, &dyn Helper)>,
+        label: &str,
+        p: &Plan,
+    ) -> Result<()> {
+        self.forget_left(|unit| units.contains_key(unit), label, p);
+        self.services.clear();
+        for (unit, (service, local)) in units {
+            if *service {
+                self.services.insert((*unit).into());
+            }
+            let r = self.units.entry((*unit).into()).or_default();
+            if r.build.is_empty() && r.at_rest() {
+                bootstrap(r, local.inspect().await?)
+                    .with_context(|| format!("cannot bootstrap {unit}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A unit that the settings no longer hold loses its version, as another can be
+    /// installed before it comes back. Its journal and what failed stay. So does all of
+    /// it while the service still has to read how its last order ended.
+    fn forget_left(&mut self, held: impl Fn(&str) -> bool, label: &str, p: &Plan) {
+        let order = p.order_of(label).map(|(f, _)| f.id());
+        for (unit, r) in &mut self.units {
+            let unread = order.is_some() && r.completed.as_deref() == order;
+            if held(unit) || !r.at_rest() || r.left() || unread {
+                continue;
+            }
+            tracing::info!(%unit, "not in the settings: its installed version is forgotten");
+            r.installed = None;
+            r.build.clear();
+            r.prior = None;
+            r.prior_build = None;
+            r.without.clear();
+            r.prior_without.clear();
+        }
+    }
+}
+
+pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> Result<()> {
     ensure!(h.identity() == "deploy", "requires deploy identity");
     let cfg = options
         .agent
@@ -190,18 +260,11 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
     };
     report_body(&mut host, BUILD_COMMIT, started_at(), boot);
     host.platform = cfg.platform.clone();
-    host.services.clear();
-    for (unit, local) in &cfg.units {
-        if local.service {
-            host.services.insert(unit.clone());
-        }
-        let r = host.units.entry(unit.clone()).or_default();
-        if r.build.is_empty() && r.state == State::Idle && r.pending.is_none() {
-            bootstrap(r, local.inspect().await?)
-                .with_context(|| format!("cannot bootstrap {unit}"))?;
-        }
-    }
     let (plan, _) = Plan::load(h.as_ref()).await?;
+    let units = cfg.units.iter();
+    let units = units.map(|(unit, l)| (unit.as_str(), (l.service, l as &dyn Helper)));
+    host.take_units(&units.collect(), &options.host, &plan)
+        .await?;
     // The save below stores the limits.
     let _ = host.limits.refresh(options.file.as_deref());
     host.prune(&plan)?;
@@ -210,18 +273,31 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
         name,
         revision,
         host,
+        saved: false,
+        saved_at: h.clock().now(),
+        lost: false,
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
     let mut rules = h.doc_watch(RULES).await?;
     let mut watch = upgrade::watch_binary();
+    // The report is saved: only now is this agent ready for the service manager.
+    let clock = h.clock();
+    let mut ready = std::pin::pin!(tell_ready(clock.as_ref()));
+    let mut told = false;
     loop {
         tokio::select! {
+            // In this order: a turn can take longer than a start may.
+            biased;
+            ()=&mut ready,if !told=>{told=true;continue;}
             _=upgrade::fired(&mut watch)=>return Ok(()),
             next=feed.next()=>{next.context("set watch ended")??;}
             next=rules.next()=>{next.context("rules watch ended")??;}
         }
         let (p, _) = Plan::load(h.as_ref()).await?;
+        // Each turn without an order for this host saves the report.
+        let held = |unit: &str| cfg.units.contains_key(unit);
+        store.host.forget_left(held, &options.host, &p);
         let turn = store.turn(&p, options, &schemas, |unit| {
             cfg.units.get(unit).map(|local| local as &dyn Helper)
         });
@@ -246,13 +322,43 @@ struct Deployer<'a, 'h> {
     record: Record,
     local: &'a dyn Helper,
     flight: &'a Flight,
+    /// The service ended it while this host was gone: give it up.
+    ended: bool,
     plan: &'a Plan,
     proof: Proof<'a>,
+}
+
+// A save changes neither the stage nor its start. It can fail as any other, so the
+// pass can end at each one: `reconcile` then goes on from what the helper reports.
+#[async_trait::async_trait]
+impl Report for Deployer<'_, '_> {
+    async fn before_wait(&mut self) -> Result<()> {
+        if !self.store.saved {
+            self.save().await?;
+        }
+        self.store.saved = false;
+        Ok(())
+    }
+    async fn while_waiting(&mut self) -> Result<()> {
+        let every = Duration::from_secs(self.store.host.limits.fetch_save_seconds);
+        if self.proof.hub.clock().now() - self.store.saved_at < chrono::Duration::from_std(every)? {
+            return Ok(());
+        }
+        self.store.saved = false;
+        self.before_wait().await
+    }
 }
 
 impl Deployer<'_, '_> {
     fn now(&self) -> i64 {
         self.proof.hub.clock().now().timestamp_micros()
+    }
+    fn in_stage(&self) -> Duration {
+        let spent = self.now().saturating_sub(self.record.since_us).max(0);
+        Duration::from_micros(spent as u64)
+    }
+    fn health_budget(&self) -> Duration {
+        Duration::from_secs(self.store.host.limits.health_seconds)
     }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
@@ -407,8 +513,11 @@ impl Deployer<'_, '_> {
             .verify(&op.host, keys)
             .map_err(anyhow::Error::msg)?;
         ensure!(self.store.name == host_key(&op.host), "wrong host");
-        if self.record.completed.as_deref() == Some(id) || self.record.state == State::Broken {
+        if self.record.completed.as_deref() == Some(id) {
             return Ok(());
+        }
+        if self.record.state == State::Broken {
+            return self.mend().await;
         }
         if self.record.pending.is_some() {
             return self.notify().await;
@@ -425,6 +534,9 @@ impl Deployer<'_, '_> {
             );
             return self.reconcile(false).await;
         }
+        if self.ended {
+            return self.cancel(ENDED, false).await;
+        }
         if self.record.journal.taken(id) {
             bail!("repeated completed order");
         }
@@ -438,6 +550,7 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         let known = self.record.build == base.build
             && self.record.installed.as_ref() == Some(&base.version);
+        self.before_wait().await?;
         let interrupted = match self.local.inspect().await? {
             Inspection::Complete { installed, .. } if known && installed == base => false,
             Inspection::Incomplete { candidate, prior }
@@ -459,6 +572,7 @@ impl Deployer<'_, '_> {
         let mut body = json!(op);
         body["signer"] = json!(f.signed.signer);
         body["signature"] = json!(f.signed.signature);
+        self.before_wait().await?;
         ask(self.proof.hub, Draft::new("req.deploy.roll", body).id(id)).await?;
         let status = Status {
             installed: base.version.clone(),
@@ -474,6 +588,8 @@ impl Deployer<'_, '_> {
         );
         self.record.status = Some(status);
         self.record.seconds.clear();
+        self.record.repair = None;
+        self.record.withdrawn = false;
         self.record.work = Some(main.version.clone());
         self.record.reason = None;
         self.enter(State::Checking).await?;
@@ -486,7 +602,12 @@ impl Deployer<'_, '_> {
             Ok(v) => v,
             Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
         };
-        if let Err(e) = self.local.check(self.proof.hub, &build, &main, &base).await {
+        let (local, hub) = (self.local, self.proof.hub);
+        self.before_wait().await?;
+        if let Err(e) = local.check(hub, &build, &main, &base, self).await {
+            if self.store.lost {
+                return Err(e);
+            }
             return self.cancel("check refused", passing(&e)).await;
         }
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
@@ -501,6 +622,7 @@ impl Deployer<'_, '_> {
             Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
             Ok(_) => {}
         }
+        self.before_wait().await?;
         let _ = self.local.install().await;
         self.reconcile(true).await
     }
@@ -521,15 +643,115 @@ impl Deployer<'_, '_> {
         self.enter(State::Broken).await
     }
 
+    // The unit is broken, so an operator repairs it. Look at it for a request to end the
+    // order, once, or at each round for an order that has ended. Nothing changes here
+    // but the record.
+    async fn mend(&mut self) -> Result<()> {
+        let request = self.plan.end_of(self.flight.id()).map(String::from);
+        let last = self.record.repair.as_ref();
+        let answered = last.is_some_and(|r| r.request == request);
+        if !self.ended && (request.is_none() || answered) {
+            return Ok(());
+        }
+        let found = self.repaired().await?;
+        let refused = found.as_ref().err().cloned();
+        self.record.repair = Some(end::Repair { request, refused });
+        let Ok((installed, previous)) = found else {
+            return self.save().await;
+        };
+        let (main, _) = self.change();
+        let main_in = installed == main;
+        let fell_back = self.fell_back();
+        if self.record.build != installed.build {
+            let without = match main_in {
+                true => self.flight.without.clone(),
+                false => std::mem::take(&mut self.record.prior_without),
+            };
+            self.record.prior_without = std::mem::replace(&mut self.record.without, without);
+        }
+        self.record.installed = Some(installed.version);
+        self.record.build = installed.build;
+        self.record.prior = previous.as_ref().map(|image| image.version.clone());
+        self.record.prior_build = previous.map(|image| image.build);
+        // Why the build failed, and not what broke the roll-back.
+        if main_in {
+            self.record.reason = None;
+        } else if let Some(why) = self.record.failed.get(&main.version).filter(|_| fell_back) {
+            self.record.reason = Some(why.clone());
+        }
+        if main_in || fell_back {
+            return self.finish(!main_in).await;
+        }
+        let why = self.record.reason.clone();
+        self.cancel(why.as_deref().unwrap_or(ENDED), false).await
+    }
+
+    /// This order was rolled back as its build failed. The stages are those of the last
+    /// order that the journal took.
+    fn fell_back(&self) -> bool {
+        let taken = &self.record.journal.results;
+        let stage = |s: State| {
+            self.record
+                .seconds
+                .contains_key(s.stage().unwrap_or_default())
+        };
+        !self.record.withdrawn
+            && taken.contains_key(self.flight.id())
+            && (stage(State::RollingBack) || stage(State::Restoring))
+    }
+
+    /// The image that a repair left, healthy, and the one before it. Or what is wrong.
+    async fn repaired(&mut self) -> Result<Result<(Image, Option<Image>), String>> {
+        let (main, base) = self.change();
+        let (installed, previous) = match self.inspect().await? {
+            None => return Ok(Err("the helper gives no install status".into())),
+            Some(Inspection::Incomplete { .. }) => {
+                return Ok(Err("the install is not complete".into()));
+            }
+            Some(Inspection::Complete {
+                installed,
+                previous,
+            }) => (installed, previous),
+        };
+        let stamp = installed.stamp();
+        if installed != main && installed != base {
+            return Ok(Err(format!(
+                "{stamp} is installed, neither {} of the order nor {} before it",
+                main.stamp(),
+                base.stamp()
+            )));
+        }
+        let service = self.store.host.services.contains(&self.flight.op().unit);
+        if service && self.started(self.plan, &installed).is_none() {
+            return Ok(Err(format!(
+                "{stamp} is installed, but did not start since the switch"
+            )));
+        }
+        self.before_wait().await?;
+        Ok(match self.healthy(&installed).await {
+            Some(true) => Ok((installed, previous)),
+            _ => Err(format!("{stamp} is installed, but not healthy")),
+        })
+    }
+
+    /// The process to ask runs a version that was put back.
+    fn put_back(&self, image: &Image) -> bool {
+        match self.record.state {
+            State::Restoring => true,
+            State::Broken => *image == self.change().1,
+            _ => false,
+        }
+    }
+
     // A dying probe can retain the lock. Retry observations only, sharing
     // one deadline across them, never the mutating command on a read error.
-    async fn inspect(&self) -> Option<Inspection> {
-        let budget = Duration::from_secs(150);
-        let deadline = tokio::time::Instant::now() + budget;
-        wait_for_evidence(budget, Duration::from_secs(5), || async {
+    async fn inspect(&mut self) -> Result<Option<Inspection>> {
+        self.before_wait().await?;
+        let deadline = tokio::time::Instant::now() + INSPECT_WAIT;
+        let found = wait_for_evidence(INSPECT_WAIT, Duration::from_secs(5), || async {
             self.local.inspect_before(deadline).await.ok()
-        })
-        .await
+        });
+        Ok(found.await)
     }
 
     async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
@@ -538,7 +760,7 @@ impl Deployer<'_, '_> {
             return Ok(());
         }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
-        let Some(status) = self.inspect().await else {
+        let Some(status) = self.inspect().await? else {
             self.record.installed = None;
             return self.halt("install status unavailable").await;
         };
@@ -559,16 +781,26 @@ impl Deployer<'_, '_> {
                         std::mem::replace(&mut self.record.without, self.flight.without.clone());
                     self.record.build = main.build.clone();
                 }
-                if !reverting {
+                if self.ended && !reverting && self.record.state != State::Verifying {
+                    self.record.withdrawn = true;
+                    self.record.reason = Some(ENDED.into());
+                } else if !reverting {
                     if self.record.state != State::Verifying {
-                        if self.local.hand_over().await.is_err() {
+                        let local = self.local;
+                        self.before_wait().await?;
+                        if let Err(e) = local.hand_over(self).await {
+                            if self.store.lost {
+                                return Err(e);
+                            }
                             self.record.reason = Some("incoming service failed".into());
                             return self.restore(false).await;
                         }
                         self.enter(State::Verifying).await?;
                     }
+                    self.before_wait().await?;
                     match self.healthy(&main).await {
                         Some(true) => {
+                            self.before_wait().await?;
                             self.local.settle(true).await?;
                             return self.finish(false).await;
                         }
@@ -613,14 +845,19 @@ impl Deployer<'_, '_> {
         if !already_restored {
             if self.record.state != State::RollingBack {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
+                // It stays failed where the roll-back breaks, too.
+                if !self.record.withdrawn {
+                    self.mark_failed();
+                }
                 self.enter(State::RollingBack).await?;
             }
+            self.before_wait().await?;
             let _ = self.local.rollback().await;
         }
         let Some(Inspection::Complete {
             installed,
             previous,
-        }) = self.inspect().await
+        }) = self.inspect().await?
         else {
             self.record.installed = None;
             return self.halt("rollback status failed").await;
@@ -637,11 +874,11 @@ impl Deployer<'_, '_> {
             self.record.prior = Some(main.version);
             self.record.prior_build = Some(main.build);
             self.record.prior_without = self.flight.without.clone();
+            self.before_wait().await?;
             // The helper can repeat this, so ask again in the next rounds.
             if let Err(e) = self.local.settle(false).await {
                 tracing::warn!(error = %e, "cannot restore the service");
-                let since = self.now().saturating_sub(self.record.since_us);
-                if since < VERIFY.as_micros() as i64 {
+                if self.in_stage() < self.health_budget() {
                     return self.save().await;
                 }
                 return self
@@ -651,7 +888,9 @@ impl Deployer<'_, '_> {
             self.enter(State::Restoring).await?;
         }
         let (_, base) = self.change();
+        self.before_wait().await?;
         match self.healthy(&base).await {
+            Some(true) if self.record.withdrawn => self.cancel(ENDED, false).await,
             Some(true) => self.finish(true).await,
             None => self.save().await,
             Some(false) => {
@@ -665,13 +904,13 @@ impl Deployer<'_, '_> {
     fn started<'p>(&self, p: &'p Plan, image: &Image) -> Option<&'p Value> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
-            u["boot"] == self.store.host.boot
+            self.store.host.boot().has(u)
                 && (u["running_commit"] == image.version
                     // A stamp names the commit that was built, or the version.
                     || u["running_commit"] == p.head(&op.unit, &image.version)
                     // The version put back can be from before the stamp. It runs
                     // alone, and the one that failed was proved to have a stamp.
-                    || (self.record.state == State::Restoring && u["running_commit"].is_null()))
+                    || (self.put_back(image) && u["running_commit"].is_null()))
                 && u["seq"]
                     .as_u64()
                     .is_some_and(|seq| seq > self.record.switch_seq)
@@ -685,11 +924,11 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
-        let spent = self.now().saturating_sub(self.record.since_us).max(0) as u64;
-        let mut budget = VERIFY.saturating_sub(Duration::from_micros(spent));
+        let mut budget = self.health_budget().saturating_sub(self.in_stage());
         // A roll never passes after its deadline. A version already put back
         // has no other to give way to, so an agent that was away still asks.
-        if self.record.state == State::Restoring {
+        // Nor has a repaired one.
+        if matches!(self.record.state, State::Restoring | State::Broken) {
             budget = budget.max(Duration::from_secs(limits.health_restored_seconds));
         }
         if budget.is_zero() {
@@ -704,7 +943,7 @@ impl Deployer<'_, '_> {
             // The helper stopped the other process before a restored one
             // is asked. So that one can be built on a kit without IDs.
             let own = if v["id"].is_null() {
-                self.record.state == State::Restoring
+                self.put_back(image)
             } else {
                 v["id"] == up["id"]
             };
@@ -733,7 +972,7 @@ impl Deployer<'_, '_> {
             daemon: None,
         };
         if service && up.is_none() {
-            let now = self.now();
+            let (now, late) = (self.now(), self.in_stage() >= self.health_budget());
             self.record.status = Some(status.clone());
             if self.record.state == State::Verifying
                 && self
@@ -744,7 +983,7 @@ impl Deployer<'_, '_> {
             {
                 return Some(false);
             }
-            if now.saturating_sub(self.record.since_us) >= VERIFY.as_micros() as i64 {
+            if late {
                 return Some(false);
             }
             return None;
@@ -778,18 +1017,21 @@ impl Deployer<'_, '_> {
         Some(healthy)
     }
 
+    fn mark_failed(&mut self) -> String {
+        let op = self.flight.op();
+        let why = self.record.reason.clone();
+        let why = why.unwrap_or_else(|| "interrupted deploy".into());
+        self.record.failed.insert(op.version.clone(), why.clone());
+        self.record.failed_builds.insert(op.build.clone());
+        why
+    }
+
     // Commit an outbox entry before either publication. Reuse the same id
     // after a crash, including a lost reply from the rules unit.
     async fn finish(&mut self, restored: bool) -> Result<()> {
         let op = self.flight.op();
         if restored {
-            let why = self
-                .record
-                .reason
-                .clone()
-                .unwrap_or_else(|| "interrupted deploy".into());
-            self.record.failed.insert(op.version.clone(), why.clone());
-            self.record.failed_builds.insert(op.build.clone());
+            let why = self.mark_failed();
             self.record.rollback =
                 Some(json!({"version":op.version,"build":op.build,"reason":why}));
             self.record.journal.finish("rolled back");
@@ -856,7 +1098,9 @@ impl Deployer<'_, '_> {
             body["reason"] = json!(why);
             body["prior_build"] = json!(f.prior_build);
             let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
-            if let Err(e) = self.pin(pin, why).await {
+            let why = why.to_owned();
+            self.before_wait().await?;
+            if let Err(e) = self.pin(pin, &why).await {
                 if !e.is::<Refusal>() {
                     return Err(e);
                 }
@@ -911,9 +1155,17 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let started_at = "19700101T000000Z";
         for commit in [None, Some(sha)] {
-            let mut host = Host::default();
-            report_body(&mut host, commit, started_at, started_at);
+            let mut host = Host {
+                boot_id: Some("earlier".into()),
+                ..Host::default()
+            };
+            let boot = restart::Boot::from(started_at.to_owned());
+            report_body(&mut host, commit, started_at, &boot);
             let body = json!(host);
+            assert_eq!(
+                (&body["boot"], &body["boot_id"]),
+                (&json!(started_at), &Value::Null)
+            );
             assert_eq!(body["started_at"], started_at);
             assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(body.get("running_commit"), commit.map(Value::from).as_ref());

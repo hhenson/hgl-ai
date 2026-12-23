@@ -35,6 +35,10 @@ pub struct Tuning {
     pub beat_seconds: u32,
     /// Seconds for which unit owner's reply to an answer is awaited.
     pub answer_seconds: u32,
+    /// Milliseconds for which the page gathers changes before it draws again.
+    pub draw_ms: u32,
+    /// Milliseconds that a movement on the page takes. 0: nothing moves.
+    pub glide_ms: u32,
 }
 
 impl Default for Tuning {
@@ -45,6 +49,8 @@ impl Default for Tuning {
             hub_answer_seconds: 5,
             beat_seconds: 10,
             answer_seconds: 15,
+            draw_ms: 1000,
+            glide_ms: 300,
         }
     }
 }
@@ -55,7 +61,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 5] = [
+const KEYS: [Key; 7] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -80,6 +86,16 @@ const KEYS: [Key; 5] = [
         name: "answer_seconds",
         range: 1..=120,
         slot: |t| &mut t.answer_seconds,
+    },
+    Key {
+        name: "draw_ms",
+        range: 0..=60_000,
+        slot: |t| &mut t.draw_ms,
+    },
+    Key {
+        name: "glide_ms",
+        range: 0..=2000,
+        slot: |t| &mut t.glide_ms,
     },
 ];
 

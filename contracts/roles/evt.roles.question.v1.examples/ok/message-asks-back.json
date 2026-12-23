@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "evt-3953-0012",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39470001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "type": "message",
+    "text": "For demo only, or for example-repo too?",
+    "asks_back": true,
+    "note": "note-3953-0001"
+  }
+}

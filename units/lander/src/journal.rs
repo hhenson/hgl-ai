@@ -4,18 +4,19 @@ use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
-    queue::{self, LandAsk, NotNow, Queue, Withdrawal},
+    queue::{self, Accepted, LandAsk, Newest, NotNow, Past, Queue, Spent, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, is_id},
     settings::Figures,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire, lock_get,
+    Draft, Hub, HubError, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire,
+    lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -49,13 +50,17 @@ enum State {
 impl Record {
     /// Check the persisted evidence without rerunning a newer policy.
     fn valid_success(&self) -> bool {
-        let Outcome::Holds { rule, path, stages } = &self.review.outcome else {
+        if self.review.revision.is_none_or(|n| n == 0) {
             return false;
+        }
+        let (rule, path, stages) = match &self.review.outcome {
+            Outcome::Holds { rule, path, stages } => (rule, path, stages),
+            Outcome::Waived { tier } => return (1..=3).contains(tier),
+            _ => return false,
         };
         let mut names = BTreeSet::new();
         let mut receipts = BTreeSet::new();
-        self.review.revision.is_some_and(|n| n > 0)
-            && is_id(rule)
+        is_id(rule)
             && is_id(path)
             && (1..=MAX_STAGES).contains(&stages.len())
             && stages.iter().all(|s| {
@@ -124,6 +129,36 @@ struct Fence {
     task: u64,
     head: String,
     after: u64,
+}
+
+/// How many spent requests, and how many fences, one write moves out of the
+/// dispatch document. It ends well inside a lease, and each write that holds
+/// makes the document of an earlier lander smaller.
+const MOVED: usize = 32;
+
+/// The documents of a pull request's fences.
+fn fences_key(repo: &str, pr: u64) -> Result<String> {
+    Ok(format!("doc.lander.fence.{}.{pr}.", queue::token(repo)?))
+}
+
+impl Fence {
+    fn key(&self, repo: &str) -> Result<String> {
+        let under = fences_key(repo, self.pr)?;
+        Ok(format!("{under}{}.{}", self.task, self.head))
+    }
+}
+
+/// Write a document that never changes.
+async fn write_once(hub: &dyn Hub, key: &str, value: Value) -> Result<()> {
+    match hub.doc_create(key, value.clone()).await {
+        Ok(_) => Ok(()),
+        Err(HubError::Conflict { .. }) => {
+            let same = hub.doc_get(key).await?.is_some_and(|d| d.value == value);
+            ensure!(same, "conflicting document {key}");
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A refusal decided and not yet known to be stated. It is saved before its
@@ -356,8 +391,120 @@ impl Journal {
         Ok(())
     }
 
-    async fn save(&mut self, kept: Kept) -> Result<()> {
+    /// The entry that took this very request, even if it has left since.
+    pub async fn taken(&self, msg: &Message) -> Result<Option<String>> {
+        let id = &msg.env.id;
+        let queue = self.queue();
+        if queue.holds(id) {
+            let entry = queue.entry_of(id).filter(|_| queue.accepted(msg));
+            return Ok(entry.map(str::to_owned));
+        }
+        let spent = self.spent(id).await?;
+        Ok(spent.and_then(|s| s.entry_of(msg)))
+    }
+
+    async fn spent(&self, id: &str) -> Result<Option<Spent>> {
+        let key = queue::spent_key(&self.repo, id)?;
+        let doc = self.hub.doc_get(&key).await?;
+        let spent = doc.map(|d| serde_json::from_value(d.value));
+        spent.transpose().context("invalid spent Land request")
+    }
+
+    /// What is kept beside the queue of this ask and of its pull request.
+    async fn past(&self, msg: &Message) -> Result<Past> {
+        let mut past = Past::default();
+        // Without a pull request it is refused.
+        let Some(pr) = msg.env.about.as_ref().and_then(|a| a.pr) else {
+            return Ok(past);
+        };
+        if !self.queue().holds(&msg.env.id) {
+            past.spent = self.spent(&msg.env.id).await?;
+        }
+        let key = queue::newest_key(&self.repo, pr)?;
+        let doc = self.hub.doc_get(&key).await?;
+        let newest = doc.map(|d| serde_json::from_value(d.value));
+        let place = queue::place_key(&self.repo, msg.place.seq)?;
+        if let Some(doc) = self.hub.doc_get(&place).await? {
+            let id = doc.value["request"].as_str();
+            past.place = Some(id.context("invalid spent REQ place")?.into());
+        }
+        past.newest = newest.transpose().context("invalid newest Land request")?;
+        Ok(past)
+    }
+
+    /// Give each spent request a document of its own before the queue lets it
+    /// go. Each was taken for good, so this also holds if the save after it
+    /// fails, and a delayed write of a former holder says the same.
+    async fn archive(&self, spent: &BTreeMap<String, Accepted>) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let mut newest = BTreeMap::<u64, Newest>::new();
+        for (id, a) in spent {
+            let key = queue::spent_key(&self.repo, id)?;
+            write_once(hub, &key, json!(a.spent(id))).await?;
+            let key = queue::place_key(&self.repo, a.seq())?;
+            write_once(hub, &key, json!({"request": id})).await?;
+            let pr = a.pr().context("missing PR")?;
+            if newest.get(&pr).is_none_or(|n| n.seq < a.seq()) {
+                newest.insert(pr, a.newest(id));
+            }
+        }
+        for (pr, new) in newest {
+            let key = queue::newest_key(&self.repo, pr)?;
+            let Some(old) = hub.doc_get(&key).await? else {
+                hub.doc_create(&key, json!(new)).await?;
+                continue;
+            };
+            let known: Newest =
+                serde_json::from_value(old.value).context("invalid newest Land request")?;
+            if known.seq < new.seq {
+                hub.doc_update(&key, json!(new), old.revision).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for a fence. A later drop of the head can have replaced it.
+    async fn archive_fence(&self, fence: &Fence) -> Result<()> {
+        let hub = self.hub.as_ref();
+        let key = fence.key(&self.repo)?;
+        let Some(old) = hub.doc_get(&key).await? else {
+            hub.doc_create(&key, json!(fence)).await?;
+            return Ok(());
+        };
+        let known: Fence = serde_json::from_value(old.value).context("invalid fence")?;
+        if known.after < fence.after {
+            hub.doc_update(&key, json!(fence), old.revision).await?;
+        }
+        Ok(())
+    }
+
+    /// A landing ends the fences of its pull request.
+    async fn end_fences(&self, pr: u64) -> Result<()> {
+        for key in self.hub.doc_keys(&fences_key(&self.repo, pr)?).await? {
+            if let Some(doc) = self.hub.doc_get(&key).await? {
+                self.hub.doc_delete(&key, doc.revision).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn save(&mut self, mut kept: Kept) -> Result<()> {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
+        let spent = kept.queue.compact(&self.kept.queue, MOVED);
+        self.archive(&spent).await?;
+        // Only those that a save has made hold already.
+        let saved = |f: &&Fence| self.kept.fences.contains(f);
+        let old: Vec<_> = kept
+            .fences
+            .iter()
+            .filter(saved)
+            .take(MOVED)
+            .cloned()
+            .collect();
+        for fence in &old {
+            self.archive_fence(fence).await?;
+        }
+        kept.fences.retain(|f| !old.contains(f));
         let mut value = serde_json::to_value(&kept.queue)?;
         value["attempt"] = json!(kept.attempt);
         if let Some(dropped) = &kept.dropped {
@@ -380,8 +527,9 @@ impl Journal {
     }
 
     pub async fn enqueue(&mut self, msg: &Message, intake: Time) -> Result<()> {
+        let past = self.past(msg).await?;
         let mut kept = self.kept.clone();
-        kept.queue.apply(msg, intake)?;
+        kept.queue.apply_after(msg, intake, past)?;
         if kept.queue == self.kept.queue {
             // A replay can owe the public write after the fenced save.
             // Never renew the entry or extend the lease here.
@@ -448,10 +596,18 @@ impl Journal {
     }
 
     /// The EVT place of the newest drop for this task at this head.
-    pub fn dropped_at(&self, pr: u64, task: u64, head: &str) -> Option<u64> {
+    pub async fn dropped_at(&self, pr: u64, task: u64, head: &str) -> Result<Option<u64>> {
         let mut fences = self.kept.fences.iter();
         let fence = fences.find(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
-        fence.map(|f| f.after)
+        if let Some(fence) = fence {
+            return Ok(Some(fence.after));
+        }
+        let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
+        let Some(doc) = self.hub.doc_get(&key).await? else {
+            return Ok(None);
+        };
+        let fence: Fence = serde_json::from_value(doc.value).context("invalid fence")?;
+        Ok(Some(fence.after))
     }
 
     /// End an ask. The decision is saved first, so after an interruption the
@@ -688,6 +844,7 @@ impl Journal {
             .context("no landed record to finish")?
             .clone();
         state_once(self.hub.as_ref(), record.landed()?).await?;
+        self.end_fences(record.ask.pr).await?;
         let mut kept = self.kept.clone();
         kept.queue.settle(&record.ask, true)?;
         kept.fences.retain(|f| f.pr != record.ask.pr);

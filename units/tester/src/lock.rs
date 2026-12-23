@@ -6,7 +6,7 @@
 //! release it then.
 
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct FileLock(std::fs::File);
 
@@ -104,6 +104,17 @@ impl FileLock {
         }
     }
 
+    /// [`FileLock::lock`] for async code. The wait has a thread of its own, which
+    /// does not hold up the end of the program, as a blocking task of the runtime
+    /// would. If nobody waits any longer, the thread lets the lock go.
+    pub async fn wait(path: PathBuf) -> std::io::Result<FileLock> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("lock".into())
+            .spawn(move || drop(tx.send(FileLock::lock(&path))))?;
+        rx.await.map_err(std::io::Error::other)?
+    }
+
     /// Wait for it.
     pub fn lock(path: &Path) -> std::io::Result<FileLock> {
         let f = open(path)?;
@@ -133,6 +144,22 @@ mod tests {
         drop(a);
         assert!(FileLock::try_lock(&p).unwrap().is_some());
         let _b = FileLock::lock(&p).unwrap();
+    }
+
+    /// A wait that is given up does not keep the lock that it then gets.
+    #[tokio::test]
+    async fn waited_for_from_async_code() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("a.lock");
+        let a = FileLock::try_lock(&p).unwrap().unwrap();
+        let mut given_up = Box::pin(FileLock::wait(p.clone()));
+        assert!(futures::poll!(&mut given_up).is_pending());
+        drop(given_up);
+        let mut b = Box::pin(FileLock::wait(p.clone()));
+        assert!(futures::poll!(&mut b).is_pending());
+        drop(a);
+        let _b = b.await.unwrap();
+        assert!(FileLock::try_lock(&p).unwrap().is_none());
     }
 
     /// A copy of the descriptor (what a child forked by another thread holds until

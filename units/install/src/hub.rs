@@ -16,7 +16,10 @@ use hgl_ai_kit::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::Profile;
+use crate::{
+    Profile,
+    change::{self, Change},
+};
 
 pub fn contracts() -> Result<Layout> {
     let files: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/contracts.rs"));
@@ -402,7 +405,7 @@ fn generation(body: &str) -> String {
 }
 
 /// The name of the server that runs `conf`. It is the generation of the body, or
-/// that of an earlier one to which keys were added (`joined`).
+/// another one with that of the body beside it ([`next`]).
 pub fn checked_name(conf: &str) -> Result<String> {
     let (header, body) = conf.split_once('\n').context("unknown config")?;
     let own = generation(body);
@@ -425,27 +428,50 @@ fn is_generation(name: &str) -> bool {
 /// Before the identity at the end of a key's line.
 const MARK: &str = "  # ";
 
-/// `conf` for a server that runs `old`, where it is `old` with the keys of new
-/// identities, or another key or other rights of one in `APART`, and nothing else. A
-/// server takes those by a reload, but no reload
-/// changes its name. So the name stays, with the generation of the new body
-/// beside it. `old` itself if nothing changed.
-pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
+/// The configuration that follows the one in force.
+pub struct Next {
+    pub conf: String,
+    pub change: Change,
+}
+
+/// `conf` after `old`. A running server takes what only adds to `old` by a reload, but no
+/// reload changes its name. So the name stays, with the generation of the new body beside
+/// it. Any other change gets a name that no server from before can have: `earlier` are those
+/// that may run now, and one that has taken more by a reload still has the name of what it
+/// was started with.
+pub fn next(old: &str, conf: &str, earlier: &[&str]) -> Result<Next> {
     let name = checked_name(old)?;
     let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
     let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
     if was == body {
-        return Ok(Some(old.into()));
+        let (conf, change) = (old.into(), Change::default());
+        return Ok(Next { conf, change });
     }
-    let identity = |line: &str| line.split_once(MARK).map(|(_, id)| id.to_owned());
-    let known: BTreeSet<_> = was.lines().filter_map(identity).collect();
-    let stays = |line: &&str| {
-        identity(line).is_none_or(|id| known.contains(&id) && !APART.contains(&id.as_str()))
+    let change = change::between(old, conf).unwrap_or_else(|e| Change {
+        settings: vec![format!("the file in force cannot be compared: {e}")],
+        ..Default::default()
+    });
+    let own = generation(&body);
+    let name = if change.only_adds() {
+        name
+    } else if own == name || earlier.contains(&&*own) {
+        generation(&format!("{old}{body}"))
+    } else {
+        own.clone()
     };
-    let rest = body.lines().filter(stays);
-    Ok(rest
-        .eq(was.lines().filter(stays))
-        .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
+    let beside = if name == own {
+        String::new()
+    } else {
+        format!("{MARK}{own}")
+    };
+    let conf = format!("server_name: {name}{beside}\n{body}");
+    Ok(Next { conf, change })
+}
+
+/// The generation of what `conf` says, whatever the server that runs it is called.
+pub fn text_generation(conf: &str) -> Result<String> {
+    let (_, body) = conf.split_once('\n').context("unknown config")?;
+    Ok(generation(body))
 }
 
 /// The seconds that a hub may keep a reply. The most is what the kit's layout gives it,

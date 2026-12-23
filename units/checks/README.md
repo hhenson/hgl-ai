@@ -10,10 +10,17 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 
 | Command | Rules |
 | --- | --- |
-| `change` | `one-area`, `unit-name` |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `example-changed`, `version-in-use` |
+| `change` | `one-area`, `unit-name`, `test-sleeps` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+
+`closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
+`oneOf`, and an `enum` or a `const` that goes: a reader with the old schema refuses the new
+value. A branch beside one that matches everything only rules out, so it may come. An open
+list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b`; a reader
+takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
+`ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
@@ -22,6 +29,19 @@ command still checks example compatibility. A change to `kit/Cargo.toml` or
 else changes. No other change crosses areas, also not one that adds this unit's manifest.
 `unit-name` refuses the directories `units/kit`, `units/contracts` and
 `units/repository`: those names are targets that are no unit.
+
+## Waits in tests
+
+`test-sleeps` (hgl-ai#3250, hgl-ai#1941): the test code of a unit or of the kit, in every
+tier, gains no sleep, polling loop or time-out. v2 counts `crates/` and keeps a baseline
+file; here the base of the change is the baseline, so there is no file to keep. The counts
+are of one target, so a test may move between its files; a new file or unit starts at
+none, also where its tests are copied from v2. A rise is a finding on each file that rose.
+
+A time-out that only guards a hang around an event wait may stay (`docs/roles.md`). A new
+one is marked for the reviewer, `// test-sleeps: exception: <why>` on its line or above
+it, and is not counted. Real time, real processes and timer loops are still held by
+review.
 
 ## The native selection
 
@@ -72,7 +92,7 @@ of `crates/`.
 
 Not carried: `crates/ci/src/workspace.rs` and its census, the role image tooling, the
 crate group counts and every baseline with its count check, and the rules of `AGENTS.md`
-on real time, sleeps and timer loops in tests (a later task of this unit). The platform
+on real time and timer loops in tests (a later task of this unit). The platform
 and release list checks of page 5 come with the release unit; `layers` and the level rule
 of `contracts` (hgl-ai#2445) come as a later change.
 

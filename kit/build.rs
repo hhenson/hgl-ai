@@ -1,5 +1,6 @@
 //! Lists the files that the kit's tests read, for the test programs alone: from a pack they
-//! refuse any others (`src/testing/data.rs`).
+//! refuse any others (`src/testing/data.rs`). And puts the contracts that a program reads
+//! as it runs, the schemas and each `hub.toml`, into it (`src/testing/built.rs`).
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -8,13 +9,22 @@ use std::path::Path;
 mod data_list;
 
 fn main() -> std::io::Result<()> {
-    let mut text = String::new();
-    for (path, hash) in data_list::list(Path::new(".."))? {
+    let kit = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it");
+    let root = Path::new(&kit).parent().expect("a directory above it");
+    let (mut text, mut built) = (String::new(), String::from("&[\n"));
+    // In the order of the paths, as `built::resolve` searches them.
+    for (path, hash) in data_list::list(root)? {
         writeln!(text, "{hash} {path}").expect("a string takes it");
+        if data_list::is_built_in(&path) {
+            let file = root.join(&path);
+            writeln!(built, "({path:?}, include_str!({file:?})),").expect("a string takes it");
+        }
     }
+    built.push_str("]\n");
     for path in data_list::DATA {
         println!("cargo:rerun-if-changed=../{path}");
     }
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
+    std::fs::write(Path::new(&out).join("contracts.rs"), built)?;
     std::fs::write(Path::new(&out).join("test-data"), text)
 }

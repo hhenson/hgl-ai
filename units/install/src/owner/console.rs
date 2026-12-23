@@ -53,15 +53,15 @@ struct Program {
     manifest: PathBuf,
 }
 
-struct User {
-    uid: u32,
-    gid: u32,
-    home: PathBuf,
+pub(super) struct User {
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) home: PathBuf,
 }
 
 impl Plan {
-    fn read(path: &Path) -> Result<Self> {
-        let plan: Self = owners_file(path)?;
+    fn read(path: &Path, uid: u32) -> Result<Self> {
+        let plan: Self = owners_file(path, uid)?;
         ensure!(
             account_ok(&plan.account) && account_ok(&plan.login) && plan.account != plan.login,
             "account and login must be two users of this host, neither of them root"
@@ -118,7 +118,7 @@ fn unit(login: &str, home: &str, program: &str, restart: Duration) -> String {
 }
 
 impl Owner<'_> {
-    fn user(&self, name: &str) -> Result<User> {
+    pub(super) fn user(&self, name: &str) -> Result<User> {
         let out = self.sys.run(&Cmd::new("getent").args(["passwd", name]))?;
         ensure!(
             out.ok(),
@@ -212,11 +212,8 @@ impl Owner<'_> {
     }
 
     pub fn console(&self, file: &Path) -> Result<()> {
-        ensure!(
-            unsafe { libc::geteuid() } == self.uid,
-            "run this command as root: it works for two users of this host"
-        );
-        let plan = Plan::read(file)?;
+        self.as_root()?;
+        let plan = Plan::read(file, self.uid)?;
         let limit = wait(&plan.step_wait)?;
         let (account, login) = (plan.account.as_str(), plan.login.as_str());
         report!("Checking first. A refusal here has changed nothing.");

@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "id": "20261218-171922-4e8a21",
+  "repo": "hgl-ai",
+  "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+  "base_sha": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+  "host": "lab1",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "status": "pass",
+  "started_at": "20261218T171920Z",
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "compile",
+      "status": "pass",
+      "wall_ms": 142000
+    }
+  ],
+  "purpose": "artifact",
+  "unit": "release",
+  "asked": {
+    "event": {
+      "kind": "evt.lander.landed",
+      "id": "01JFH000000000000000000482",
+      "body": {
+        "id": "20261218-171922-4e8a21",
+        "repo": "hgl-ai",
+        "head": "5ac91cea6c8d36fde72f2f24a5641edb26dd49a1",
+        "cold": true,
+        "measurement": false,
+        "purpose": "artifact",
+        "unit": "release",
+        "platform": "linux",
+        "arch": "x86_64"
+      }
+    }
+  },
+  "version": "3f0c1d2e4b5a69788796a5b4c3d2e1f001234567",
+  "ended_at": "20261218T172420Z",
+  "stamp": "3f0c1d2e4b5a69788796a5b4c3d2e1f001234567",
+  "files": {
+    "contracts/common/hub.toml": "# The hub's common layout (contracts/README.md, \"The hub\"), read as file.hub.v1.\n# Each unit's rights are in contracts/<unit>/hub.toml. How requests are kept on\n# NATS is hgl-ai#2384's to add here.\noperator = \"operator\"\n\n[[stream]]\nname = \"EVT\"\nsubjects = [\"evt.>\"]\n\n[[stream]]\nname = \"NOTE\"\nsubjects = [\"note.>\"]\n\n# Every service answers these two (design/v3/3-contracts.md, \"Who may ask what\"),\n# so no unit's hub.toml repeats them.\n[[request]]\nname = \"req.*.health\"\nsenders = [\"deploy\", \"operator\"]\n\n[[request]]\nname = \"req.*.override\"\nsenders = [\"operator\"]\nnote = \"The lander also obeys it only from a sender that the root-owned landing settings name.\"\n",
+    "contracts/release/hub.toml": "# The release on the hub, read as file.hub.v1. Its rights follow its names; the senders of\n# req.release.health and req.release.override are in contracts/common/hub.toml.\nunit = \"release\"\nidentity = \"release\"\n",
+    "contracts/tester/hub.toml": "# The tester's rights on the hub, read as file.hub.v1 (contracts/README.md, \"Rights\n# follow the names\"). It publishes evt.tester.> and writes doc.tester.>.\nunit = \"tester\"\nidentity = \"tester\"\n\n# The exception: the `test` note to the seat that asked.\n[[access]]\ntarget = { kind = \"subjects\", subject = \"note.>\" }\naccess = \"w\"\n\n# Who may send each req.tester.<name> (page 3, \"Who may ask what\"). `bridge` is each\n# work host's bridge, for the roles of its seats.\n[[request]]\nname = \"req.tester.run\"\nsenders = [\"bridge\", \"deploy\", \"operator\"]\nnote = \"deploy for a rehearsal\"\n\n[[request]]\nname = \"req.tester.again\"\nsenders = [\"coordinator\", \"deploy\", \"bridge\", \"operator\"]\nroles = [\"controller\"]\nnote = \"the coordinator by rule; deploy for a run it waits for\"\n\n[[request]]\nname = \"req.tester.log\"\nsenders = [\"bridge\", \"operator\"]\n",
+    "units/release/release.toml": "# What the release publishes, read as file.release.release.v1.\n[[release]]\nversion = { source = \"cargo-workspace\", scheme = \"year.month.count\", tag = \"{version}\", sources = [{ kind = \"cargo-workspace\", path = \"Cargo.toml\" }] }\ntrigger = { kind = \"tag\", workflows = [\"Release\"], timeout = \"110m\" }\n\n[[release.target]]\nname = \"assets\"\nkind = \"github-release\"\nassets = [\"hgl-ai-{version}-{target}.tar.gz\"]\ntargets = [\"x86_64-unknown-linux-musl\"]\nchecksums = \"sha256\"\n\n[[release.platform]]\nname = \"linux-x86_64\"\ntarget = \"x86_64-unknown-linux-musl\"\noptions = [\"--release\", \"--locked\"]\nunits = [\"builder\", \"tester\"]\n\n[[release.package]]\nname = \"assets\"\nmade_on = \"linux-x86_64\"\n",
+    "units/release/unit.toml": "name = \"release\"\njob = \"Publishes a version.\"\nplatforms = [\"linux-x86_64\"]\nprovides = [\"evt.release.published.v1\", \"override.release.v1\", \"file.release.release.v1\"]\nconsumes = [\"evt.builder.built.v2\"]\n"
+  }
+}

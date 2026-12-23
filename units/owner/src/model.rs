@@ -55,6 +55,10 @@ word_enum!(
     Via, "channel", { Page => "page", Slack => "slack", Terminal => "terminal" });
 
 word_enum!(
+    /// Whose words of the terminal a record has.
+    Speaker, "speaker", { Owner => "owner", Operator => "operator" });
+
+word_enum!(
     /// What let a change through: the owner's tap, the table of powers, or a command of the
     /// operator.
     Leave, "leave", { Tap => "tap", Table => "table", Command => "command" });
@@ -182,7 +186,8 @@ pub struct Message {
     /// The id of the event or request that it came by, so that it is recorded once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    /// A seat, `owner`, or `operator` for the way out `close`.
+    /// A seat, `owner`, or `operator` for the way out `close` and for its own words in the
+    /// terminal.
     pub sender: String,
     /// For the owner's messages, the signed-in user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,11 +206,11 @@ pub struct Message {
     /// The owner's: whether a seat has them.
     #[serde(flatten)]
     pub fate: Fate,
-    /// The owner's: where they were said.
+    /// The owner's, and all of the terminal: where they were said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
-    /// This one and the four below are kept as they are: nothing here writes them yet
-    /// (hgl-ai#3958, #3977).
+    /// This one and the three below are kept as they are: nothing here writes them yet
+    /// (hgl-ai#3958).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -214,6 +219,7 @@ pub struct Message {
     pub asks_back: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Pasted text was left out of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_out: bool,
 }
@@ -254,7 +260,7 @@ pub struct Decision {
 
 impl Decision {
     /// `d-0123456789ab, 27 Nov 14:05, by owner (demo#12): <line> [struck]`
-    fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         let mut s = format!("{}, {}, by {}", self.id, short(&self.at), self.by);
         if let Some(issue) = &self.issue {
             s.push_str(&format!(" ({issue})"));
@@ -316,6 +322,27 @@ impl Message {
     /// `HPH, 27 Nov 14:05` for the owner's words; the seat and time for an agent's.
     pub fn signature(&self) -> String {
         signed(self.author(), &self.at)
+    }
+
+    /// `HPH, 27 Nov 14:05 (owner):`, the text, and what became of it.
+    pub fn shown(&self) -> String {
+        let who = if self.sender == OWNER {
+            let relayed = if self.relayed {
+                ", relayed by the operator"
+            } else {
+                ""
+            };
+            format!("{} (owner{relayed})", self.signature())
+        } else if self.outcome {
+            format!("{} (outcome)", self.signature())
+        } else {
+            self.signature()
+        };
+        let mut s = format!("{who}:\n{}\n", self.body.trim_end());
+        if let Some(fate) = self.fate.line() {
+            s.push_str(&format!("({fate})\n"));
+        }
+        s
     }
 
     pub fn author(&self) -> &str {
@@ -381,10 +408,10 @@ pub struct Thread {
     /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub projects: BTreeSet<String>,
-    /// The owner's choice of a model, and the day whose words a thread of the terminal
-    /// holds: kept as they are (hgl-ai#3958, #3977).
+    /// The owner's choice of a model, kept as it is (hgl-ai#3958).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The day whose words of the terminal this conversation holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day: Option<String>,
     /// The decisions written last, the newest write last; more can be in documents of
@@ -549,6 +576,11 @@ impl Thread {
             || self.messages.iter().any(|m| m.sender == OWNER)
     }
 
+    /// Whether it is an open thread of v2, which takes the words for it ([`crate::import`]).
+    pub fn is_v2s(&self) -> bool {
+        self.has(&crate::import::mark_id(&self.id))
+    }
+
     pub fn is_open(&self) -> bool {
         self.state == ThreadState::Open
     }
@@ -653,22 +685,7 @@ impl Thread {
             s.push_str(&format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
         }
         for m in &self.messages {
-            let who = if m.sender == OWNER {
-                let relayed = if m.relayed {
-                    ", relayed by the operator"
-                } else {
-                    ""
-                };
-                format!("{} (owner{relayed})", m.signature())
-            } else if m.outcome {
-                format!("{} (outcome)", m.signature())
-            } else {
-                m.signature()
-            };
-            s.push_str(&format!("\n{who}:\n{}\n", m.body.trim_end()));
-            if let Some(fate) = m.fate.line() {
-                s.push_str(&format!("({fate})\n"));
-            }
+            s.push_str(&format!("\n{}", m.shown()));
         }
         if !self.decisions.is_empty() {
             s.push_str("\nDecisions:\n");
@@ -787,6 +804,17 @@ pub fn conversation_id(request: &str, salt: u32) -> String {
         "c-{}",
         &derived(&format!("conversation-{salt}"), request)[..8]
     )
+}
+
+/// `The terminal, 23 December 2026` for `2026-12-23`; `None` where that is no day.
+pub fn day_title(day: &str) -> Option<String> {
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    Some(format!("The terminal, {}", date.format("%-d %B %Y")))
+}
+
+/// The id of the message `n` of a thread, where it came with none: the same one always.
+pub fn message_id(thread: &str, n: u64) -> String {
+    derived("message", &format!("{thread}.{n}"))
 }
 
 /// An id that follows from the message `of`, so that what is made of it is made once.

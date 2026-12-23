@@ -6,8 +6,8 @@ Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748
 
 `hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
 other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
-and of it `[bridge]`, which install writes (#2412), `[tree] work_root` and, on the
-hub's host, `[hub_store]` (see the load of the machine):
+and of it `[bridge]`, which install writes (#2412), `[tree] work_root`, `[load]` and, on
+the hub's host, `[hub_store]` (see the load of the machine):
 
 - `host`, `roles`, `data_dir` and `contracts`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
@@ -128,6 +128,22 @@ drained seats do not stop it.
   those in force. The figures are of `/varz` on the monitor port, as `doctor` reads
   them, and so is the level. Where the port gives none within `hub_store_wait_s`,
   `hub_store` is left out, the rest is written and health's `load` warns.
+- `now.volumes` (#4118) has the volumes that a top-level `[load]` in the host file names,
+  each also in the rows of `history`. The `disk_*` figures stay those of the work root.
+  Without the list there are no `volumes`.
+
+  ```toml
+  [load]
+  volumes = [{ name = "system", path = "/" }, { name = "builds", path = "/srv/builds" }]
+  ```
+
+  A name is 1 to 32 of `a-z`, `0-9` and `-`, a path is absolute or starts with `~/`, and
+  there are at most 8. The list is read again at each sample; a bad one keeps the last good
+  one. Health's `load` says why, and shows the list in force. Two paths on one volume, one
+  ZFS pool or one APFS container are one, under the first name; two subvolumes of btrfs
+  are two. One that is not there, or gives no answer within `volume_wait_s`, is left out
+  alone: the log says so once and health's `load` warns. While its look hangs it is not
+  asked again.
 
 | Figure | Linux | macOS |
 | --- | --- | --- |
@@ -136,6 +152,9 @@ drained seats do not stop it.
 | disk used | the volume of the work root, by `statfs` | the same, which for APFS is its container |
 | bytes each second | `/proc/diskstats`, of the volume's device | the drivers of its disks, in the I/O registry |
 | disk busy | the same | not stated, left out |
+
+A named volume has the same sources. Of a ZFS pool the room in use is the sum of its
+mounted file systems, since each states only its own; snapshots are not in it.
 
 A ZFS volume has the devices of its pool, by the pool's id in udev's records:
 their bytes are added, and busy is that of the busiest. Another file system with
@@ -179,7 +198,8 @@ of that program.
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
-force at most `load_every_s`) and `hub_store_answer_bytes` (1048576). The file is
+force at most `load_every_s`), `hub_store_answer_bytes` (1048576) and `volume_wait_s`
+(5, in force at most `load_every_s`). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -288,7 +308,8 @@ A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
 thread and the notes before beside a saved session too: roles decides whether
-its round starts anew. A turn's
+its round starts anew. An author (`impl`) is given the thread beside a saved
+session, for the comments made since, and not the notes (#3795). A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither
@@ -359,6 +380,15 @@ time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
 run nothing, or has stated held.
 
+A bind with `again` for a cleared worker starts its next life, after its issue was
+opened again (#3785). A clearing not yet stated is stated first, and the notes
+here that came for the old life are dropped. The write takes away `cleared`,
+`cleared_by`, `ended`, `closing` and the old asks, and marks the new binding
+`again`; `bindings`, `voided` and `turns` stay. From that binding on is the life now
+(`bindings::life`): the first session is given no note, handoff or debt from
+before it, and a push pays none. Old copies of a session are still released, each
+by its host. Each life has a clearing event of its own.
+
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
 event but `run` and `limit`, the document lists no ask, no note waits here, and
@@ -426,6 +456,25 @@ via `doc.bridge.replay.<host>`. Each attempt has a separate entry.
 The sender replays the saved drafts concurrently under their original
 IDs and identity. Only the current holder updates the seat. An
 uncertain outcome leaves the draft for recovery.
+
+### What a turn's relay serves
+
+`note_send.rs` takes `read`, `list` and `send` of `cmd.bridge.relay` (#3669).
+
+- `read` and `list` have one limit: `doc.rules.rules`, and what lies under
+  `doc.state.`, `doc.owner.thread.`, `doc.builder.build.`, `doc.tester.run.` and
+  `doc.rules.archive.`, the kept revisions of the rules. A prefix above one of
+  these is refused. A document that is not there is answered `missing`.
+- `version()` says which role may send which kind. `req.coordinator.again` is the
+  controller's alone.
+- A refusal gives the bridge's own reason in one line, masked and cut. An error of
+  the hub or of a library gives no detail.
+- A request with no answer gives `unknown` with its id. So does a build or test
+  request whose draft may be saved, since a replay may send it. An event that is
+  not confirmed gives its id in `error` alone.
+- `evt.roles.question` names its thread in `about.ask`. A `message` may go to a
+  question (`q-`) or to a conversation that the owner started (`c-`, #3867); `ask`
+  and `withdraw` name a question. A message leaves no ask open.
 
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one

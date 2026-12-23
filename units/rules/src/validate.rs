@@ -3,11 +3,11 @@ use crate::{
     Seat,
     edit::{self, line},
     fleet::{Fleet, MAX_ROWS, MAX_TEXT},
-    parse_duration,
-    runbook::Runbook,
+    parse_duration, ruling,
+    runbook::{Runbook, revision_key},
     schedule::ScheduleDef,
     schema,
-    screen::ScreenRule,
+    screen::{ScreenMode, ScreenRule},
     store,
     usage_dispatch::Policy,
 };
@@ -60,8 +60,14 @@ fn text(v: &Value) -> &str {
 }
 
 async fn accounts(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
-    let key = text(&event["keys"][0]);
-    let all = event.get("reverted_to").is_some() || key == "accounts";
+    // Only a set names accounts to reassert. A revert's keys are what it changed,
+    // so its unchanged groups need no live login.
+    let key = if event.get("reverted_to").is_some() {
+        ""
+    } else {
+        text(&event["keys"][0])
+    };
+    let all = key == "accounts";
     let target = key.strip_prefix("accounts.");
     let mut groups = BTreeMap::new();
     for (name, row) in map(&doc["accounts"]) {
@@ -166,6 +172,91 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A builder reads its figures by its host's name, so no builder uses another key.
+/// A stored one stays until its removal and never blocks another edit. A figure that
+/// this version does not know is left alone.
+fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
+    for (figure, _) in map(&schema::sections()["builder"]["properties"]) {
+        for (host, v) in map(&doc["builder"][figure]) {
+            ensure!(
+                hub::is_host(host) || old["builder"][figure].get(host) == Some(v),
+                "builder.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`.
+fn is_unit(s: &str) -> bool {
+    hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+/// A role of a `seat` row, or a worker's role in `seat-parts.v1`.
+fn is_role(s: &str) -> bool {
+    let seat = &schema::sections()["seat"]["items"]["properties"]["role"]["enum"];
+    rows(seat).any(|role| role == s)
+        || hub::Seat::Worker {
+            role: s.into(),
+            repo: "any".into(),
+            issue: 1,
+        }
+        .check()
+        .is_ok()
+}
+
+/// Whether every field of `v` is one that its reader kept, at every depth.
+fn known(v: &Value, kept: &Value) -> bool {
+    match (v, kept) {
+        (Value::Object(v), Value::Object(kept)) => v
+            .iter()
+            .all(|(k, v)| kept.get(k).is_some_and(|kept| known(v, kept))),
+        (Value::Array(v), Value::Array(kept)) => v.iter().zip(kept).all(|(v, kept)| known(v, kept)),
+        _ => true,
+    }
+}
+
+/// The checks that earlier versions did not make (hgl-ai#2911). As with
+/// [`builder_hosts`], a stored row that breaks one stays until it is corrected or
+/// removed and blocks no other change.
+fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
+    fn changed<'a>(
+        new: &'a Value,
+        old: &'a Value,
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> {
+        map(new).filter(move |(name, row)| old.get(name.as_str()) != Some(*row))
+    }
+    for (role, _) in changed(&doc["context"]["layers"], &old["context"]["layers"]) {
+        ensure!(is_role(role), "undefined role: context.layers.{role}");
+    }
+    for (name, _) in changed(&doc["pins"], &old["pins"]) {
+        ensure!(is_unit(name), "a pin needs a unit name: pins.{name}");
+    }
+    for section in ["pins", "freezes"] {
+        for (name, row) in changed(&doc[section], &old[section]) {
+            for (field, max) in [("reason", 200), ("by", 64)] {
+                ensure!(
+                    line(text(&row[field]), max),
+                    "{field} must be one line of 1 to {max} bytes: {section}.{name}"
+                );
+            }
+        }
+    }
+    for (name, row) in changed(&doc["schedules"], &old["schedules"]) {
+        ensure!(
+            line(text(&row["by"]), 64),
+            "by must be one line of 1 to 64 bytes: schedules.{name}"
+        );
+        let entry: ScheduleDef = serde_json::from_value(row.clone())?;
+        ensure!(
+            known(row, &serde_json::to_value(entry)?),
+            "unknown field: schedules.{name}"
+        );
+    }
+    Ok(())
+}
+
+/// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
     ensure!(
         schema::accepts("doc.rules.v2", doc),
@@ -196,9 +287,15 @@ pub fn typed(doc: &Value) -> Result<()> {
         rule.validate().map_err(anyhow::Error::msg)?;
     }
     for (name, v) in map(&doc["schedules"]) {
-        let entry: ScheduleDef = serde_json::from_value(v.clone()).context("invalid schedule")?;
-        ensure!(name == &entry.name, "schedule name mismatch");
-        entry.check().map_err(anyhow::Error::msg)?;
+        let entry: ScheduleDef = serde_json::from_value(v.clone())
+            .with_context(|| format!("invalid schedule: schedules.{name}"))?;
+        ensure!(
+            name == &entry.name,
+            "schedule name mismatch: schedules.{name}"
+        );
+        entry
+            .check()
+            .map_err(|e| anyhow::anyhow!("{e}: schedules.{name}"))?;
     }
     let mut seen = BTreeSet::new();
     for repo in rows(&doc["queue_priority"]).map(text) {
@@ -207,19 +304,21 @@ pub fn typed(doc: &Value) -> Result<()> {
             "invalid queue priority"
         );
     }
-    for (name, row) in map(&doc["pins"]).chain(map(&doc["freezes"])) {
-        ensure!(
-            hub::is_repo(name)
-                && line(text(&row["reason"]), usize::MAX)
-                && line(text(&row["by"]), usize::MAX),
-            "invalid pin or freeze"
-        );
-        for stamp in ["at", "until"] {
+    for section in ["pins", "freezes"] {
+        for (name, row) in map(&doc[section]) {
             ensure!(
-                row.get(stamp)
-                    .is_none_or(|s| parse_stamp(text(s)).is_some()),
-                "invalid pin or freeze stamp"
+                hub::is_repo(name)
+                    && line(text(&row["reason"]), usize::MAX)
+                    && line(text(&row["by"]), usize::MAX),
+                "invalid name, reason or author: {section}.{name}"
             );
+            for stamp in ["at", "until"] {
+                ensure!(
+                    row.get(stamp)
+                        .is_none_or(|s| parse_stamp(text(s)).is_some()),
+                    "invalid {stamp}: {section}.{name}"
+                );
+            }
         }
     }
     for (name, v) in map(&doc["stall_limits"]) {
@@ -264,24 +363,80 @@ pub fn typed(doc: &Value) -> Result<()> {
     }
     bindings(doc)
 }
+
+/// How long a rule has its definition before it may act: v2's `SHADOW_DAYS`.
+const SHADOW_DAYS: i64 = 7;
+
+// When the live rule got the definition it has now, by the archive. A journal entry is
+// finished before the next change is checked, so the newest archive is the current rule.
+async fn defined_at(h: &dyn Hub, rule: &ScreenRule) -> Result<String> {
+    let mut since = None;
+    for n in store::revisions(h).await?.into_iter().rev() {
+        let kept = h
+            .doc_get(&revision_key(n))
+            .await?
+            .context("missing archive")?
+            .value;
+        let row = kept["document"]["screen_rules"][&rule.id].clone();
+        if !serde_json::from_value::<ScreenRule>(row)
+            .is_ok_and(|r| r.retired_at.is_none() && r.definition() == rule.definition())
+        {
+            break;
+        }
+        since = Some(text(&kept["event"]["stamp"]).to_owned());
+    }
+    since.context("screen rule has no shadow history")
+}
+
+// A rule acts only out of its own live shadow row, on an owner's answer about that
+// definition. While it acts it can only be retired, moved to shadow or removed.
+async fn acting(
+    h: &dyn Hub,
+    rule: &ScreenRule,
+    before: Option<&ScreenRule>,
+    event: &Value,
+) -> Result<()> {
+    // A revert may bring back a row that was retired: it cannot act.
+    if rule.retired_at.is_some() && event.get("reverted_to").is_some() {
+        return Ok(());
+    }
+    let before = before.context("a screen rule must start in shadow")?;
+    ensure!(before.retired_at.is_none(), "screen rule is retired");
+    ensure!(
+        before.definition() == rule.definition(),
+        "change the definition in shadow first"
+    );
+    if before.mode == ScreenMode::Act {
+        ensure!(before.act_thread == rule.act_thread, "move to shadow first");
+        return Ok(());
+    }
+    ensure!(
+        rule.retired_at.is_none(),
+        "a rule in shadow is retired in shadow"
+    );
+    ensure!(rule.is_active(h.clock().now()), "screen rule has expired");
+    let id = rule.act_thread.as_deref().unwrap_or_default();
+    ensure!(event["thread"] == id, "activation needs its owner thread");
+    let since = defined_at(h, rule).await?;
+    let start = parse_stamp(&since).context("invalid archive stamp")?;
+    ensure!(
+        h.clock().now() - start >= chrono::Duration::days(SHADOW_DAYS),
+        "a screen rule needs {SHADOW_DAYS} days with its definition before it acts"
+    );
+    let thread = h.doc_get(&format!("{}{id}", ruling::THREAD)).await?;
+    ruling::check(rule, id, thread.as_ref().map(|d| &d.value), &since)
+}
+
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     typed(doc)?;
+    builder_hosts(doc, old)?;
+    changed_rows(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
-        let before = &old["screen_rules"][id];
-        if v["mode"] == "act" && before != v && v.get("retired_at").is_none() {
-            let rule: ScreenRule = serde_json::from_value(v.clone())?;
-            ensure!(rule.is_active(h.clock().now()), "screen rule has expired");
-            if event.get("reverted_to").is_none() {
-                ensure!(before.get("retired_at").is_none(), "screen rule is retired");
-                ensure!(
-                    event["thread"] == v["act_thread"],
-                    "activation needs its owner thread"
-                );
-                ensure!(
-                    before["mode"] != "act" || before["act_thread"] == v["act_thread"],
-                    "move to shadow first"
-                );
-            }
+        let rule: ScreenRule = serde_json::from_value(v.clone())?;
+        let before: Option<ScreenRule> =
+            serde_json::from_value(old["screen_rules"][id].clone()).ok();
+        if rule.mode == ScreenMode::Act && before.as_ref() != Some(&rule) {
+            acting(h, &rule, before.as_ref(), event).await?;
         }
     }
     accounts(h, doc, old, event).await

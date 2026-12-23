@@ -1,0 +1,13 @@
+{
+  "env": {
+    "id": "note-3983-0006",
+    "kind": "note.wake",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "notifier",
+    "to": "deputy"
+  },
+  "body": {
+    "stage": "beside"
+  }
+}

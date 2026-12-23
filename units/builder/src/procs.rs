@@ -134,12 +134,18 @@ impl Process {
     /// there this is `false` for every process but this one. `ESRCH`
     /// when it exited or its pid moved to another process while it was read.
     pub fn carries(&self, key: &str, value: &str) -> io::Result<bool> {
-        let want = format!("{key}={value}");
-        let found = imp::environ(self.pid)?
-            .iter()
-            .any(|e| e.as_encoded_bytes() == want.as_bytes());
+        Ok(self.carried(key, &[value])?.is_some())
+    }
+
+    /// Which of `values` the environment has for `key`, as [`Self::carries`] reads it.
+    pub fn carried(&self, key: &str, values: &[&str]) -> io::Result<Option<usize>> {
+        let environ = imp::environ(self.pid)?;
         self.handle.still(self.pid)?;
-        Ok(found)
+        Ok(environ.iter().find_map(|e| {
+            let value = e.as_encoded_bytes().strip_prefix(key.as_bytes())?;
+            let value = value.strip_prefix(b"=")?;
+            values.iter().position(|v| v.as_bytes() == value)
+        }))
     }
 }
 

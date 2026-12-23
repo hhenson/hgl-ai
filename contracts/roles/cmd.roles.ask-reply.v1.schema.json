@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.ask-reply: `hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome] [--json]` (v2's `hgl-ai thread reply`, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question of type `message` in the thread ID, also after the owner's answer. `--outcome` marks it as what came of the owner's words. ID is a question's or a conversation's. Left out: v2's `--from`, the seat the bridge stamps.",
+  "description": "cmd.roles.ask-reply: `hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome] [--link TO[=TEXT]]... [--unknown] [--asks-back] [--thread-only] [--json]` (v2's `hgl-ai thread reply`, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question of type `message` in the thread ID, also after the owner's answer. `--outcome` marks it as what came of the owner's words. Added (hgl-ai#3953): `--link` names a record that the message rests on, once for each: TO is `repo#n`, a commit, a document's name or an address, and what follows the first `=` is the text to show; an address that holds a `=` itself is written with `%3D`. `--unknown` marks an \"I don't know\", `--asks-back` a question back, and `--thread-only` a message of which the owner gets no word beyond the thread. They are the event's `links`, `unknown`, `asks_back` and `thread_only`. ID is a question's or a conversation's. Left out: v2's `--from`, the seat the bridge stamps.",
   "oneOf": [
     {
       "properties": {

@@ -1,0 +1,25 @@
+{
+  "running_version": "2026.12.5",
+  "pid": 4242,
+  "started_at": "20261218T020000Z",
+  "updated_at": "20261218T020001Z",
+  "active": {},
+  "blocked": "host requires one account per role",
+  "units": {
+    "program": {
+      "installed": null,
+      "last_round": "",
+      "state": "idle",
+      "work": null,
+      "prior": null,
+      "failed": {},
+      "seconds": {},
+      "since_us": 0,
+      "pending": null,
+      "reason": null,
+      "status": null
+    }
+  },
+  "boot": "20261218T015500Z",
+  "boot_id": "7d3c1b9e-52a4-4f0d-9c68-1e8f7a2b3c4d"
+}
