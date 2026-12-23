@@ -145,6 +145,17 @@ impl History {
         self.issue_labels.as_deref().unwrap_or_default()
     }
 
+    /// The EVT place and the head of the task's newest Ready.
+    pub fn newest_ready(&self) -> Option<(u64, &str)> {
+        let heads = self.ready.iter();
+        heads
+            .filter_map(|(head, claims)| {
+                let at = claims.iter().map(|r| r.at).max()?;
+                Some((at, head.as_str()))
+            })
+            .max()
+    }
+
     pub fn ready_after(&self) -> u64 {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }

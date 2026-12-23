@@ -18,6 +18,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod sendback;
+mod unserved;
+pub(super) use unserved::HandBack;
 
 enum Delivery {
     Sent,
@@ -541,6 +543,7 @@ impl Dispatch {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
+        self.hand_back(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
         // later Ready, so that none vanishes.
         if !j.row.routing.repeated.is_empty() {

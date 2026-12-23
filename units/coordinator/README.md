@@ -105,7 +105,7 @@ service one level above the test program, never from a build-time path.
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
-| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
+| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, and a line or a path of the forge's refusal of a Ready |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
@@ -300,6 +300,26 @@ The note quotes the receipt from its EVT place, or the line saved in the
 task row once EVT has dropped it. Text is redacted and bounded, first each
 part and then the whole note. What is cut keeps its EVT place. `branch`
 and `class` are left out, since no event here names them.
+
+### A Ready that the forge refused
+
+The forge adaptor states each Ready that it does not act on, with the reason
+(`evt.forge.refused.v1`, #3613). The coordinator acts on it once, if it names
+the task's newest Ready and the task is not over:
+
+- `to` is `worker` and the implementor is bound: one `note.sendback` with the
+  line and the paths, then its decision.
+- Otherwise: one `escalate` for the controller with the line. Its note waits,
+  as every escalation's does, for a live service that sends `note.escalate`.
+
+Both have the rule `ready-refused` and go by the task, since there is often no
+pull request yet. What to say is saved in the task's row before anything goes
+out. Until it is out, a newer Ready or the task's end takes it back. A note
+that is out still gets its decision. If EVT no longer holds the Ready, the
+refusal counts if its head is that of the newest Ready in the row. A refusal
+does not stop the review of a pull request that is open at the same head.
+
+### Not ported
 
 These v2 tests are not ported:
 
