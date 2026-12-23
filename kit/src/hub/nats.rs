@@ -955,6 +955,35 @@ fn pulled<P: Pull>(p: P) -> BoxStream<'static, Result<P::Item>> {
     .boxed()
 }
 
+/// The documents of `unit` that a watch reads in `bucket`, as they are written and deleted.
+fn revisions(reader: Reader, unit: &str, bucket: &str) -> Revisions {
+    let (of, stem) = (format!("doc.{unit}."), format!("$KV.{bucket}."));
+    pulled(reader)
+        // doc_delete publishes PURGE. Keep skipping raw DEL and server
+        // markers so a watch waiting for a lost row sees its restoration.
+        .try_filter(|m| {
+            let headers = m.headers.as_ref();
+            std::future::ready(
+                is_put(headers)
+                    || headers
+                        .and_then(|h| h.get("KV-Operation"))
+                        .is_some_and(|op| op.as_str() == "PURGE"),
+            )
+        })
+        .map(move |m| {
+            let m = m?;
+            let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
+            let key = m.subject.as_str().strip_prefix(&stem).unwrap_or_default();
+            let name = format!("{of}{key}");
+            if is_put(m.headers.as_ref()) {
+                doc_of(&name, &m.payload, info.stream_sequence, info.published)
+            } else {
+                doc_of(&name, b"null", 0, info.published)
+            }
+        })
+        .boxed()
+}
+
 fn stored_place(stream: &str, seq: u64, published: time::OffsetDateTime) -> Result<Place> {
     let accepted_at = hub_time(published)
         .ok_or_else(|| HubError::Invalid(format!("invalid publish time at {stream}/{seq}")))?;
@@ -1350,6 +1379,16 @@ fn check_prefix(prefix: &str) -> Result<(&str, &str)> {
         true => Ok((unit, keys)),
         false => Err(invalid()),
     }
+}
+
+/// [`check_prefix`] of whole tokens: `doc.<unit>.` or `doc.<unit>.<key>.`.
+pub(super) fn check_under(prefix: &str) -> Result<(&str, &str)> {
+    if !prefix.ends_with('.') {
+        let why = format!("{prefix:?} does not end after a whole token");
+        return Err(HubError::Invalid(why));
+    }
+    check_doc(&format!("{prefix}x"))?;
+    check_prefix(prefix)
 }
 
 /// A subscription filter of `evt.` or `note.`: tokens, or `*`, and `>` last.
@@ -1758,29 +1797,25 @@ impl Hub for NatsHub {
         reader.watched = Some((name.to_owned(), info.created));
         reader.last = Some(start_sequence - 1);
         reader.check_bucket().await?;
-        let name = name.to_owned();
-        Ok(pulled(reader)
-            // doc_delete publishes PURGE. Keep skipping raw DEL and server
-            // markers so a watch waiting for a lost row sees its restoration.
-            .try_filter(|m| {
-                let headers = m.headers.as_ref();
-                std::future::ready(
-                    is_put(headers)
-                        || headers
-                            .and_then(|h| h.get("KV-Operation"))
-                            .is_some_and(|op| op.as_str() == "PURGE"),
-                )
-            })
-            .map(move |m| {
-                let m = m?;
-                let info = m.info().map_err(|e| HubError::Invalid(e.to_string()))?;
-                if is_put(m.headers.as_ref()) {
-                    doc_of(&name, &m.payload, info.stream_sequence, info.published)
-                } else {
-                    doc_of(&name, b"null", 0, info.published)
-                }
-            })
-            .boxed())
+        Ok(revisions(reader, unit, &bucket))
+    }
+
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        let (unit, under) = check_under(prefix)?;
+        let bucket = bucket(unit);
+        let stream = format!("KV_{bucket}");
+        let info = self.conn.stream_info(&stream).await?;
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            filter_subject: format!("$KV.{bucket}.{under}>"),
+            ..Default::default()
+        };
+        // The hub gives the last of each key in the order of the bucket, so a reader made
+        // again goes on after the last that it gave, as with one document.
+        let mut reader = self.reader(&stream, config).await?;
+        reader.watched = Some((prefix.to_owned(), info.created));
+        reader.check_bucket().await?;
+        Ok(revisions(reader, unit, &bucket))
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
