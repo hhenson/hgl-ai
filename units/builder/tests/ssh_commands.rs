@@ -521,7 +521,7 @@ async fn a_recipe_activation_that_does_not_end_gives_its_checkout_back_later() {
     lane.exec.set_owner(1, 1).unwrap();
     lane.exec.take_over(&Cancel::default()).unwrap();
     remote.set("kill-fails", "all\n");
-    let activate = || lane.refresh_recipe("demo");
+    let activate = || lane.refresh_recipe("hgl-ai", "demo");
     let (nonce, done) = remote.during(activate, |_, pid| {
         let made = fs::read_to_string(remote.root.join("make.json")).unwrap();
         let made: Value = serde_json::from_str(&made).unwrap();

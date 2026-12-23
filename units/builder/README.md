@@ -3,6 +3,12 @@
 Builds a pushed unit head or a gate merge. A passing build includes the
 programs and release test files. The tester runs them.
 
+A unit is `units/<unit>` of its repository. The unit `repository` is the
+root: a repository without `units/` is that one unit, with `recipe.toml`,
+`tests.toml`, `tests/` and `scripts/` there. Its version is the last commit
+of main that changed a file. The checks of `units/checks` run for `hgl-ai`
+alone.
+
 Ported from v2 at `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`.
 The matching source map and the reasons for adapting the service, CLI
 and launch boundaries are on #2406.
@@ -221,9 +227,11 @@ gets no answer: ask again under a new envelope id. Update all builders
 together, as one from before this rule gives no sign of life.
 
 Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
-install each unit's landed recipe as `<root>/placement/<unit>`.
-Run `recipe activate UNIT --host HOST` on behalf of each instance to
-refresh that copy and keep a snapshot under `<root>/placement/<sha>/`.
+install each unit's landed recipe as `<root>/placement/<unit>` for `hgl-ai`
+and as `<root>/placement/repo=<repo>/<unit>` for any other repository.
+Run `recipe activate UNIT --host HOST` on behalf of each instance, with
+`--repo REPO` for a repository other than `hgl-ai`, to refresh that copy
+and keep a snapshot under `<root>/placement/<sha>/`.
 Activation and startup share commit-specific snapshots on the hub.
 Ready uses the installed main recipe. A request that names a recipe
 commit uses only data for that commit. The lane verifies the checkout.
@@ -304,7 +312,7 @@ the wrapper.
 ## Commands
 
 The build group accepts `run --request FILE`, `again ID`, `status ID`,
-`list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--host HOST]`
+`list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
 Build and tree overrides follow the saved owner. Use `--host HOST` for

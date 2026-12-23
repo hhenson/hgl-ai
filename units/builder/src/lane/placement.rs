@@ -20,7 +20,7 @@ impl Lane {
             for arch in ["x86_64", "aarch64"] {
                 let mut inputs = json!({});
                 for unit in crate::service::release_units(&list, os, arch)? {
-                    let dir = format!("units/{unit}");
+                    let dir = crate::unit::dir(unit);
                     let version = match known.get(unit) {
                         Some(v) => v,
                         None => {
@@ -72,7 +72,8 @@ impl Lane {
         crate::check_head(head)?;
         let read = |dir: &str, tree: &str, first: &str| -> Result<_> {
             crate::check_head(tree)?;
-            let text = self.git(dir, &["show", &format!("{tree}:units/{unit}/recipe.toml")])?;
+            let file = crate::unit::path(unit, "recipe.toml");
+            let text = self.git(dir, &["show", &format!("{tree}:{file}")])?;
             let packages = if unit == "release" {
                 self.packages_at(dir, tree, first)?
             } else {

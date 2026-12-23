@@ -270,6 +270,7 @@ fn override_body(args: &[String]) -> Result<Value> {
     while let [flag, value, rest @ ..] = tail {
         match flag.as_str() {
             "--host" if way == "recipe" => b["item"]["host"] = value.clone().into(),
+            "--repo" if way == "recipe" => b["item"]["repo"] = value.clone().into(),
             "--reason" => b["reason"] = value.clone().into(),
             "--value" => b["value"] = value.clone().into(),
             _ => bail!("unexpected option {flag}"),
@@ -304,16 +305,19 @@ async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
 }
 async fn client(h: &dyn Hub, cmd: &str, args: &[String], request: Option<Value>) -> Result<Done> {
     let (cmd, request) = if cmd == "recipe" {
+        const USAGE: &str = "recipe activate UNIT [--repo REPO] [--host HOST]";
         let [activate, unit, rest @ ..] = args else {
-            bail!("recipe activate UNIT [--host HOST]")
+            bail!(USAGE)
         };
-        ensure!(activate == "activate", "recipe activate UNIT [--host HOST]");
+        ensure!(activate == "activate", USAGE);
         let mut body = json!({"way":"recipe","item":{"id":unit},
             "reason":"operator requested activation of the landed recipe"});
-        match rest {
-            [] => {}
-            [flag, host] if flag == "--host" => body["item"]["host"] = host.clone().into(),
-            _ => bail!("recipe activate UNIT [--host HOST]"),
+        for option in rest.chunks(2) {
+            match option {
+                [flag, repo] if flag == "--repo" => body["item"]["repo"] = repo.clone().into(),
+                [flag, host] if flag == "--host" => body["item"]["host"] = host.clone().into(),
+                _ => bail!(USAGE),
+            }
         }
         ("override", Some(body))
     } else if cmd == "override" && !args.is_empty() {
@@ -668,11 +672,26 @@ mod tests {
                 vec!["recipe", "demo", "--host", "host-a", "--reason", "update"],
                 "host-a",
             ),
+            (
+                "recipe",
+                vec![
+                    "activate",
+                    "repository",
+                    "--repo",
+                    "hgl_std",
+                    "--host",
+                    "host-b",
+                ],
+                "host-b",
+            ),
         ] {
             let args: Vec<_> = args.into_iter().map(String::from).collect();
             assert!(client(&op, cmd, &args, None).now_or_never().is_none());
             let request = hub.stored().last().unwrap().decode().unwrap();
             assert_eq!(request.env.host.as_deref(), Some(host));
+            if let Some(at) = args.iter().position(|a| a == "--repo") {
+                assert_eq!(request.body["item"]["repo"], args[at + 1].as_str());
+            }
         }
     }
 
@@ -716,6 +735,17 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(b["value"], "lint");
+        let b = parse(&[
+            "recipe",
+            "repository",
+            "--repo",
+            "hgl_std",
+            "--reason",
+            "new",
+        ])
+        .unwrap();
+        assert_eq!(b["item"], json!({"id":"repository","repo":"hgl_std"}));
+        assert!(parse(&["fresh", "20261218-160000-7a6b5c", "--repo", "hgl_std"]).is_err());
         assert!(parse(&["fresh", "20261218-160000-7a6b5c"]).is_err());
     }
 }

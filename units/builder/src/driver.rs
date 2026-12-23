@@ -905,8 +905,10 @@ fn drive_at_width<const WIDTH: usize>(
     }
     // A stop must reach the scheduler, which records the unfinished steps for requeue.
     let mut workspace = ws.clone();
-    if let Some(unit) = recipe.unit.as_deref() {
-        workspace.src = format!("{}/units/{unit}", ws.src);
+    if let Some(unit) = recipe.unit.as_deref()
+        && unit != crate::unit::REPOSITORY
+    {
+        workspace.src = format!("{}/{}", ws.src, crate::unit::dir(unit));
     }
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(&workspace, opts.cargo.as_ref(), &sources, log_dir, cancel) {
