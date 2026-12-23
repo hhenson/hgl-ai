@@ -470,8 +470,11 @@ proxy are yours to check before the command, which cannot see them (#4030):
   of sudo that is not clear. It prints each command that one of them may run as root: judge
   those yourself. A refusal has changed nothing.
 - **The key** is made by the console's login and never leaves it. Root keeps the public half
-  in `/etc/hgl-v3/console.pub`, and the installer takes the console's key from there alone,
-  so no file of the hub's login says whose it is. The hub's login gives up its earlier key.
+  in `/etc/hgl-v3/console-key.toml`, with the hub's login and its home. The installer takes
+  the console's key from there alone, so no file of the hub's login says whose it is, and
+  only for that home: another v3 home of this host keeps its own console. The host has one
+  `hgl-v3-console.service`, so the command refuses to take it over for another hub: to
+  move it, remove that file first. The hub's login gives up its earlier key.
   The hub takes the change by a reload, so no v3 service stops.
 - **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
   `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only

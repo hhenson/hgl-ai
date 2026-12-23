@@ -71,6 +71,7 @@ async fn findings_go_to_the_bound_implementor_and_stop_further_reviews() {
     assert!(decision.body.get("binding").is_none());
     assert!(text(&note).contains("\n> P1 `src/a.rs:3` wrong\n> "));
     assert!(!text(&note).contains("sekrit"));
+    assert!(note.body.get("conflict").is_none());
     // The bound author keeps its slot and no final review is asked for.
     assert_eq!(all(&p, "req.bridge.bind").len(), 1);
     assert_eq!(asks(&p).len(), 1);
@@ -102,6 +103,8 @@ async fn a_failed_gate_or_a_conflict_goes_back_after_a_clean_review() {
         assert_eq!(note.env.recipient(), Some(author()));
         assert!(text(&note).contains("> demo#40: linux-x86_64 step test failed"));
         assert!(text(&note).contains(MAIN));
+        let base = (kind == "CONFLICT").then(|| json!({"base":MAIN}));
+        assert_eq!(note.body.get("conflict"), base.as_ref(), "{kind}");
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
@@ -142,6 +145,53 @@ async fn the_operator_gives_the_author_one_more_turn_when_the_send_back_is_over(
     assert_eq!(all(&p, "note.sendback").len(), 1);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Its worker is idle after the send-back, and `main` may have moved on.
+#[tokio::test]
+async fn the_operators_assign_names_the_main_that_the_head_conflicts_with() {
+    use crate::step::{assign, over, request, set_aside, take};
+    for (account, moved) in [(false, false), (false, true), (true, false)] {
+        let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+        play(&ctx, &refused(11, "CONFLICT", "blocked")).await;
+        let (_, back) = sent_back(&p, ["note", "decision"]);
+        over(&p, &back).await;
+        if moved {
+            play(&ctx, &status(12, NEXT)).await;
+        }
+        let mut value = assign();
+        if account {
+            // The worker is bound again, and its first note is this one.
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                r["mix"].as_array_mut().unwrap().push(json!({"role":"impl",
+                    "class":"complex","models":[{"model":OPUS,"accounts":["claude-b"]}]}));
+            })
+            .await;
+            value["account"] = json!("claude-b");
+        }
+        let mut ask = request("ov-1", 12, value);
+        ask.body["item"]["repo"] = json!("demo");
+        set_aside(take(&ctx, &ask).await);
+        set_aside(take(&ctx, &ask).await);
+
+        assert!(all(&p, "note.assign").is_empty());
+        let notes = all(&p, "note.sendback");
+        assert_eq!(notes.len(), 2, "{account} {moved}");
+        let note = &notes[1];
+        assert_eq!(note.env.recipient(), Some(author()));
+        assert_eq!(note.body["conflict"], json!({"base":MAIN}));
+        assert!(text(note).contains("by the operator's word"));
+        let about = note.env.about.as_ref().unwrap();
+        assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
+        let decision = decisions(&p, "assign").pop().unwrap();
+        assert_eq!(about.step.as_ref(), Some(&decision.env.id));
+        assert_eq!(decision.body["rule"], "override");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
 }
 
 #[tokio::test]
