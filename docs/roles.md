@@ -84,7 +84,8 @@ In practice:
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
   (simple, standard or complex, §3), which picks the seat, and so the model, that does it. Writes no
-  code. Workers claim issues with the repository’s ready or priority label.
+  code. Workers claim issues with the repository’s ready or priority label. Collects
+  related issues into bundles (ROLE-28).
 - **ROLE-4 — Architect** (seat `architect`). Works with the owner, through the owner
   channel (`docs/owner.md`), to expand features and to engineer refactoring and design
   cleanup: makes the code more efficient and the design simpler.
@@ -427,7 +428,8 @@ In practice:
 - **ROLE-12 — Pins follow merges.** A merge in `hgl_spec`, `hgl_core` or
   `hgl-compiler` is followed by the wrapper pin update and a new `main` state.
 - **ROLE-13 — No scope creep.** A defect found on the way that the change does
-  not need is filed or linked, not fixed in the same pull request.
+  not need is filed or linked, not fixed in the same pull request. A small review
+  finding goes into the open bundle of its area while that has no author (ROLE-28).
 - **Review rounds (every repository).** The first review of a pull request by a
   reviewer is exhaustive: it reports every finding at once, each with file, line and
   P1, P2 or P3, and a finding it could have made then and makes later is a review
@@ -705,6 +707,33 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   and same-task retries retain their slot. Report held work and justified exceptions.
   Code, configuration and deployment enforcement are tracked in #2268; policy text
   alone does not establish that the live dispatcher enforces this rule.
+- **ROLE-28 — Bundles (owner 2026-12-23, hgl-ai#4060).** "The triage agent should
+  regularly review the issues and try and collect related issue into a bigger change
+  request so we don't waste time on lots of small tasks". The figures here are starting
+  values to tune.
+  1. **When.** Triage reviews every repository's open issues once each morning, and in
+     between when a repository has 10 new open issues.
+  2. **What.** A bundle is one issue for one author and one pull request (or one stack,
+     gated once). The same cause belongs together first, then the same function or file,
+     then the same rules. The same label alone is not enough.
+  3. **Size.** What one author does well in one task: start with 4 to 8 issues, fewer
+     where one is complex. After a week triage reports which size landed fastest.
+  4. **Check first.** Before an issue goes in, check on `main` that it still happens.
+     Close what no longer does, and link duplicates.
+  5. **Content.** For each member the bundle gives its number, the failing example in one
+     line and the wanted result. Its pull request closes every member it corrects
+     (`Closes #a. Closes #b.`). A member that proves harder is left out and stays open,
+     without the `bundled` label; it does not hold the rest.
+  6. **Labels.** A member gets the label `bundled` and is not assigned alone. The bundle
+     takes the highest priority and risk of its members.
+  7. **Not bundled.** P1, wrong results a user meets today, design questions, anything
+     waiting for the owner, and work of a stage that is running. In hgl-ai and the HGL
+     standard library a bundle stays inside one unit.
+  8. **Review findings.** A new small finding goes into the open bundle of its area while
+     that has no author yet, not into an issue of its own.
+  9. **Order.** First the bundle whose cause removes the most members. The controller
+     gives out bundles before single P2 and P3 issues, and single small ones only for
+     what item 7 names. A compiler place is one bundle.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a
