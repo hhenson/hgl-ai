@@ -13,6 +13,7 @@ macro_rules! report {
 }
 
 mod access;
+mod change;
 mod client;
 mod components;
 mod conf;
@@ -368,7 +369,13 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "profile"] => {
             let home = home()?;
             let (generation, profile) = plan::profile(&home)?;
-            print!("# {generation}\n{}", toml::to_string(&profile)?);
+            println!("# {generation}");
+            // A reload changes what the hub has, and not its name.
+            let now = plan::text_generation(&home)?;
+            if now != generation {
+                println!("# now {now}");
+            }
+            print!("{}", toml::to_string(&profile)?);
             return Ok(());
         }
         ["install", "buckets"] => {
