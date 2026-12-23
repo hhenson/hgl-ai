@@ -330,11 +330,16 @@ document.addEventListener("pointermove", (e) => {
 
 const silence = (m) => h("small", { class: "warn" }, `▲ Silent since ${clock(m.at)}`);
 
+/** Below the figure of the hub's store: its level, and its time where it is old. */
+const storeSays = (s) => [h("small", { class: s.mark || null }, s.level), s.old ? h("small", { class: "warn" }, `▲ Old, read ${clock(s.old)}`) : null];
+
 const machine = (m) => {
   const figure = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), h("span", null, share(x.share))), bar(x.share, null, false)) : null;
   const figures = [figure("CPU", m.cpu), figure("Memory", m.memory), figure("Disk", m.disk)].filter(Boolean);
   return h("li", { class: "card" }, h("b", null, m.host),
-    m.silent ? silence(m) : figures.length ? figures : h("small", null, "It states no figure."));
+    m.silent ? silence(m) : figures.length || m.store ? figures : h("small", null, "It states no figure."),
+    m.store ? [h("div", { class: "ends" }, h("small", null, `Hub's store ${m.store.says}`), h("span", null, share(m.store.share))),
+      bar(m.store.share, null, m.store.mark === "bad"), storeSays(m.store)] : null);
 };
 
 function machinesView() {
@@ -343,20 +348,23 @@ function machinesView() {
     all.length ? h("ul", { class: "strip" }, all.map(machine)) : h("p", { class: "empty card" }, "No machine has stated its load."));
 }
 
-const machineRow = (m) => {
+const machineRow = (m, stores) => {
   const figure = (label, x) => cell(label, null, x ? [share(x.share), x.says ? h("small", null, x.says) : null] : m.silent ? "" : h("span", { class: "quiet" }, "not stated"));
   return h("tr", null,
     cell("", null, m.host, m.silent ? silence(m) : null),
     figure("CPU", m.cpu), figure("memory", m.memory), figure("disk", m.disk),
     cell("disk busy", null, m.busy ? share(m.busy.share) : "", m.rate ? h("small", null, m.rate) : null),
+    stores ? cell("hub's store", null, m.store ? [share(m.store.share), h("small", null, m.store.says), storeSays(m.store)] : "") : null,
     cell("load of 1, 5, 15 min", null, m.loads),
     cell("read", { class: "nowrap" }, clock(m.at)));
 };
 
 function loadView() {
   const all = model.machines(state.docs, now());
+  // Only the hub's machine has it: no column where none states it.
+  const stores = all.some((m) => m.store);
   return h("section", null, h("h2", null, "Machines"),
-    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", "Load of 1, 5, 15 min", "Read"], all.map(machineRow), "machines")
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
       : h("p", { class: "empty card" }, "No machine has stated its load."),
     all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts" }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
       h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
