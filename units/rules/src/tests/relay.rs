@@ -48,7 +48,9 @@ async fn each_command_works_in_a_turn_under_the_seats_name() {
     assert_eq!(current(&ctx).await["tasks_in_hand"], 7);
     assert_eq!(last(&ctx).await["by"], "control");
 
-    let stale = [&cap[..], &["--if-revision", &revision]].concat();
+    // Another value: one that is already in force is unchanged, not stale.
+    let mut stale = [&cap[..], &["--if-revision", &revision]].concat();
+    stale[3] = "8";
     let stale = run(&turn, &stale).await.unwrap_err();
     assert!(stale.is::<hgl_ai_kit::command::NotReady>(), "{stale:#}");
 

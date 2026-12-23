@@ -1,8 +1,8 @@
 //! Scripted hub, no processes. Drive the same handler as the service.
 use hgl_ai_kit::{Ctx, Handled, Message, Place, Unit, hub::memory::MemoryHub};
-use hgl_ai_state::{Projector, command};
+use hgl_ai_state::{Projector, command, program::Program};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsString, sync::Arc};
 
 #[path = "support/inputs.rs"]
 mod inputs;
@@ -8093,4 +8093,89 @@ async fn a_backlog_keeps_the_times_at_which_the_hub_took_its_events() {
     assert_eq!(owner["recent_s"], json!([7200]));
     let room = usual_row(&doc, "room", None).unwrap();
     assert_eq!(room["recent_s"], json!([3600]));
+}
+
+/// The program as a caller with this environment runs it: exit code, output and error. Its
+/// host file does not exist, so a run that reads it fails.
+async fn program(env: &BTreeMap<OsString, OsString>, line: &[&str]) -> (i32, String, String) {
+    use hgl_ai_kit::command::{parse, run_parsed};
+    let mut line = args(line);
+    line.extend(args(&["--host-file", "no-such-host-file.toml"]));
+    let env = env.clone();
+    // It has a runtime of its own, and the played relay answers on this one.
+    let run = move || {
+        let mut ctx = parse(&line, &mut std::io::empty()).unwrap();
+        ctx.env = env;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let stdin = &mut std::io::empty();
+        let code = run_parsed(&Program, &line, Ok(ctx), stdin, &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err))
+    };
+    tokio::task::spawn_blocking(run).await.unwrap()
+}
+
+// hgl-ai#3672: a control seat's turn has its bridge's relay and no host file.
+#[tokio::test]
+async fn a_command_in_a_turn_reads_by_its_relay_and_sends_no_override() {
+    use hgl_ai_kit::{Hub, command::EXIT_FAIL, testing::relay::PlayedRelay};
+    let (bus, c) = context();
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({"queue_priority":["hgl-ai"]}))
+        .await
+        .unwrap();
+    let p = Projector::default();
+    for (seq, (id, name)) in (1..).zip([
+        ("evt.forge.issue.v1", "labelled"),
+        ("evt.bridge.host.v1", "host"),
+        ("evt.bridge.seat.v1", "idle"),
+        ("override-record.v1", "merge-done"),
+    ]) {
+        apply(&p, &c, example(id, name), seq).await;
+    }
+    let bridge = Arc::new(bus.connect("bridge.host-a"));
+    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &[])
+        .await
+        .unwrap();
+    let turn = relay.env();
+
+    let lines: [&[&str]; 3] = [
+        &["status"],
+        &["status", "hgl-ai#2385"],
+        &["state", "get", "task.hgl-ai.2385"],
+    ];
+    for line in lines {
+        let hub = command::run(c.hub.as_ref(), &args(line)).await.unwrap();
+        let asked = relay.exchanges().len();
+        let (code, out, err) = program(&turn, line).await;
+        assert_eq!((code, &*err), (0, ""), "{line:?}");
+        assert_eq!(out, format!("{}\n", hub.text.trim_end()), "{line:?}");
+        assert!(relay.exchanges().len() > asked, "{line:?}");
+        let (code, out, err) = program(&turn, &[line, &["--json"]].concat()).await;
+        assert_eq!((code, &*err), (0, ""), "{line:?}");
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out, hub.value, "{line:?}");
+    }
+
+    let rebuild = [
+        "state",
+        "override",
+        "rebuild",
+        "task.hgl-ai.2385",
+        "--reason",
+        "a bad row",
+    ];
+    let (code, out, err) = program(&turn, &rebuild).await;
+    assert_eq!((code, &*out), (EXIT_FAIL, ""));
+    assert!(err.contains("may not send req.state.override"), "{err}");
+    assert!(bus.stored().is_empty());
+
+    // Without a relay the host file names the hub, and for the service always.
+    let asked = relay.exchanges().len();
+    for (env, line) in [(&BTreeMap::new(), "status"), (&turn, "serve")] {
+        let (code, _, err) = program(env, &[line]).await;
+        assert_eq!(code, EXIT_FAIL, "{line}");
+        assert!(err.contains("no-such-host-file.toml"), "{line}: {err}");
+    }
+    assert_eq!(relay.exchanges().len(), asked);
 }
