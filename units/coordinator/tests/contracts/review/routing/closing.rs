@@ -367,7 +367,7 @@ async fn unanswered(p: &Player, ctx: &Ctx, m: &Message) -> Message {
         p.clock.set(request.env.until.unwrap());
         request
     });
-    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert_eq!(outcome, Handled::Done);
     request
 }
 
@@ -592,7 +592,7 @@ async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
         let request = all(&p, "req.bridge.bind").pop().unwrap();
         p.clock.set(request.env.until.unwrap());
     });
-    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    assert_eq!(outcome, Handled::Done);
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &again).await;
     let binds = all(&p, "req.bridge.bind");
@@ -602,6 +602,38 @@ async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
     assert_eq!(binds[2].body["number"], 2);
     assert_eq!(all(&p, "note.assign").len(), 2);
     assert!(answering.findings().is_empty());
+}
+
+/// The next lifetime waits for the void, and no other event does (#4239).
+#[tokio::test]
+async fn an_issue_opened_again_waits_for_a_silent_bridge_in_the_list() {
+    let (p, _, ctx, m) = setup_route(19, true, false).await;
+    let request = unanswered(&p, &ctx, &m).await;
+    let landed = landed(20, Some(12), Some(40));
+    let opened = issue(30, "issue-opened");
+    for (n, event) in [(2, &landed), (3, &opened)] {
+        let d = service();
+        let (outcome, ()) = tokio::join!(d.handle(&ctx, event), async {
+            asked(&p, n).await;
+            let fence = all(&p, "req.bridge.bind").pop().unwrap();
+            assert_eq!(fence.body["void"], true);
+            p.clock.set(fence.env.until.unwrap());
+        });
+        assert_eq!(outcome, Handled::Done);
+        assert!(ended(&ctx).await);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Warn);
+
+    seat(&p, request.body["worker"].clone(), |d| {
+        d["bindings"] = json!([]);
+        d["voided"] = json!([request.body["number"]]);
+    })
+    .await;
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.pop().unwrap();
+    play(&ctx, &due).await;
+    assert!(!ended(&ctx).await);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
 }
 
 /// Nothing else starts the task here, since N is 0.

@@ -21,6 +21,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
         find,
         later: Default::default(),
+        writes: write::Writes::new(WriteFigures::default(), None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -90,6 +91,35 @@ fn contracts() -> tempfile::TempDir {
     dir
 }
 
+/// A timeline as Forgejo 15 answers it: all of it for page zero or no page, a count of
+/// the rows in the answer alone, no link, and `null` for none.
+fn timeline_page(rows: &[Value], query: &str) -> crate::http::Reply {
+    let field = |name: &str| {
+        let value = query.split('&').find_map(|part| part.strip_prefix(name));
+        value.map(|n| n.parse::<usize>().unwrap())
+    };
+    let rows = match field("page=").unwrap_or(0) {
+        0 => rows,
+        page => {
+            let size = field("limit=").unwrap_or(30).min(50);
+            rows.chunks(size).nth(page - 1).unwrap_or_default()
+        }
+    };
+    let body = if rows.is_empty() {
+        Value::Null
+    } else {
+        json!(rows)
+    };
+    crate::http::Reply::new(200, body.to_string())
+        .with_header("x-total-count", rows.len().to_string())
+}
+
+/// Records of an issue that say nothing of a label, a reference or its state.
+fn remarks(ids: std::ops::Range<u64>) -> Vec<Value> {
+    ids.map(|id| json!({"id":id,"type":"comment","created_at":DATE}))
+        .collect()
+}
+
 /// The pull requests that the examples of the two refresh requests ask for.
 fn demo() -> Scripted {
     const API: &str = "https://forge.example/api/v1";
@@ -138,18 +168,16 @@ async fn contracts_for_signed_facts_and_read() {
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
     let report = contract::service_with(&roots, &path, prepare, |hub| async move {
-        let mut repo = provider(Arc::new(
-            Scripted::new("https://forge.example/api/v1")
-                .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
-        ));
-        repo.repo = "hgl-ai".into();
+        // The `read` is of 2410, and the writes are on the other two.
+        let board = writes::Board::shared(&[2385, 2392, 2410]);
+        let repo = writes::repository("hgl-ai", &board);
         let mut ingress = fixture(hub.clone(), repo);
         let mut demo = provider(Arc::new(demo()));
         demo.repo = "demo".into();
         let service = Arc::get_mut(&mut ingress).unwrap();
         service.repos.insert("owner/demo".into(), demo);
         service.docs = risk::Documents::new(&service.repos, Figures::default(), None);
-        service.rows = binding::rows(&["demo"]);
+        service.rows = binding::rows(&["demo", "hgl-ai"]);
         let copied = service.repos.values().cloned().collect();
         service.find = find::Texts::new(copied, Some(copy), FindFigures::default(), None).public();
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
@@ -362,3 +390,4 @@ mod binding;
 mod issues;
 mod recovery;
 mod risk_document;
+mod writes;

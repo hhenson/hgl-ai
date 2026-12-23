@@ -366,3 +366,165 @@ async fn a_cut_before_a_refusal_is_on_record_asks_for_no_second_bind() {
     assert_eq!(dispatch().handle(&ctx, &next).await, Handled::Done);
     assert_eq!(assigned(&p), [FIRST, 77]);
 }
+
+/// The first of two tasks gets a worker whose bridge is silent (#4239).
+#[tokio::test]
+async fn a_silent_bridge_holds_back_only_the_task_that_it_was_asked_for() {
+    use hgl_ai_kit::Level;
+    let (mut p, unit, ctx, m) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+    })
+    .await;
+    let binds = || {
+        let mut all = bind_requests(&p);
+        all.retain(|b| b.body["worker"]["issue"] == 77);
+        all
+    };
+    let first = end(&m, 9, true);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &first, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [FIRST, 66]);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    let why = "hgl-ai#77: the bridge of host-a did not answer the bind of impl";
+    assert!(detail.contains(why), "{detail}");
+
+    // Later room asks no second time before the bind is due.
+    let next = end(&m, 10, true);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &next, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds().len(), 1);
+
+    // Still silent when it is due, and then back.
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    assert_eq!(
+        with_silence(dispatch(), &p, &ctx, &due, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!((binds().len(), assigned(&p).len()), (2, 2));
+    assert_eq!(open_binds(&ctx).await.0, Level::Warn);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST, 66, 77]);
+    }
+    let asked = binds();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|b| b.body == asked[0].body));
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// A new label's own bind has no answer. The next label is served.
+#[tokio::test]
+async fn a_label_whose_bind_has_no_answer_is_done_and_the_next_task_starts() {
+    let (p, _, ctx, m) = setup().await;
+    roomy(&p, 2).await;
+    let other = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    for m in [&m, &other] {
+        assert_eq!(
+            with_silence(dispatch(), &p, &ctx, m, "host-a").await,
+            Handled::Done
+        );
+    }
+    assert_eq!(assigned(&p), [77]);
+}
+
+/// The event is delivered again after the wake for its bind went out.
+#[tokio::test]
+async fn an_event_that_comes_again_leaves_its_bind_a_wake_for_the_next_try() {
+    let (p, unit, ctx, m) = setup().await;
+    let outcome = with_silence(dispatch(), &p, &ctx, &m, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let early = binds_due(&p, &ctx, 1).await.remove(0);
+    // The second delivery asks before that wake is read, which then asks nothing.
+    for m in [&m, &early] {
+        let outcome = with_silence(dispatch(), &p, &ctx, m, "host-a").await;
+        assert_eq!(outcome, Handled::Done);
+        assert_eq!(bind_requests(&p).len(), 2);
+    }
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 2).await.remove(1);
+    assert_eq!(due.body["trigger"], early.body["trigger"]);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+}
+
+/// Every account that can take the two tasks is on the silent host.
+#[tokio::test]
+async fn a_silent_host_takes_one_place_and_the_rest_wait_until_it_answers() {
+    let (mut p, unit, ctx, m) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        for row in r["mix"].as_array_mut().unwrap() {
+            if row["role"] == "impl" {
+                row["models"].as_array_mut().unwrap().truncate(1);
+            }
+        }
+    })
+    .await;
+    let before = bind_requests(&p).len();
+    let first = end(&m, 9, true);
+    let outcome = with_silence(dispatch(), &p, &ctx, &first, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    let asked = bind_requests(&p);
+    assert_eq!(asked.len(), before + 1);
+    assert_eq!(asked[before].body["worker"]["issue"], 77);
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    let mut parks = sent.filter(|m| m.body["action"] == "park");
+    let park = parks.next_back().unwrap();
+    assert_eq!(park.env.about.unwrap().issue, Some(66));
+    assert_eq!(park.body["for"], "hold");
+    let why = park.body["reason"].as_str().unwrap();
+    assert!(
+        why.contains("the bridge of host-a does not answer"),
+        "{why}"
+    );
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(dispatch().handle(&ctx, &due).await, Handled::Done);
+    assert_eq!(assigned(&p), [FIRST, 77, 66]);
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Only the reply was lost: the bridge wrote the bind and says so.
+#[tokio::test]
+async fn a_bind_that_the_bridge_states_late_is_finished_by_its_event() {
+    let (p, unit, ctx, m) = setup().await;
+    let outcome = with_silence(dispatch(), &p, &ctx, &m, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    let mut binding = bind_requests(&p)[0].body.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let doc = json!({"seat":worker,"repo":"hgl-ai","issue":FIRST,"bindings":[binding]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+    let mut bound = example("bridge/evt.bridge.seat.v1.examples/ok/bound.json");
+    bound["body"]["seat"] = worker;
+    bound["body"]["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    let bound = Message::decode(&serde_json::to_vec(&bound).unwrap(), Place::new("EVT", 9));
+    let bound = bound.unwrap();
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &bound).await, Handled::Done);
+        assert_eq!(assigned(&p), [FIRST]);
+    }
+    assert_eq!(open_binds(&ctx).await.0, hgl_ai_kit::Level::Ok);
+    assert!(answering.findings().is_empty());
+}

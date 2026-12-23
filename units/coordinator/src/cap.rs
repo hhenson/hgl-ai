@@ -90,6 +90,8 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
+    /// Hosts whose bridge gave no answer to a bind of another task.
+    pub(crate) silent: BTreeSet<String>,
 }
 
 pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {

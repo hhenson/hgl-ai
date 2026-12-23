@@ -305,6 +305,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             }
             ready::risk(&lander, first).await;
             ready::owner_review(&lander, &forge, first).await;
+            ready::write(&bridge, first).await;
             // The consumer gives the first decision. It has passed the second one, which
             // the start finds, and the first label is not written again.
             if first {

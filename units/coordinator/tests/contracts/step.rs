@@ -115,6 +115,26 @@ async fn a_named_task_starts_ahead_of_the_others_over_a_full_count() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// Another task's bind found the bridge of the first choice silent (#4239).
+#[tokio::test]
+async fn a_step_that_names_no_account_takes_a_host_that_answers() {
+    let (p, unit, ctx, m) = full().await;
+    let first = end(&m, 9, true);
+    let outcome = with_silence(dispatch(), &p, &ctx, &first, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    let waits = sent(&p, "req.bridge.bind").pop().unwrap();
+    assert_eq!(waits.body["worker"]["issue"], 77);
+    assert_eq!(waits.body["host"], "host-a");
+
+    let answering = p.answer_requests(&unit).await;
+    set_aside(take(&ctx, &request("ov-1", 66, assign())).await);
+    let bind = sent(&p, "req.bridge.bind").pop().unwrap();
+    assert_eq!(bind.body["worker"]["issue"], 66);
+    assert_eq!(bind.body["host"], "host-b");
+    assert_eq!(assigned(&p), [2385, 66]);
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn labels_holds_limits_and_the_queue_do_not_stand_against_a_step() {
     let (p, unit, ctx, _) = full_with("hgl-ai").await;

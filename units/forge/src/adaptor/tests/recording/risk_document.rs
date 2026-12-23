@@ -55,6 +55,8 @@ struct World {
     draft: Option<usize>,
     /// Drafts of others: in the count of the reviews, and not in the rows.
     hidden: usize,
+    /// The most rows of a timeline that the forge gives for page zero.
+    cut: Option<usize>,
     calls: Vec<String>,
     /// The last path that was read.
     reads: tokio::sync::watch::Sender<String>,
@@ -128,6 +130,7 @@ impl World {
             listed: None,
             draft: None,
             hidden: 0,
+            cut: None,
             calls: vec![],
             reads: Default::default(),
         }
@@ -272,17 +275,14 @@ impl World {
                 Reply::new(200, row.to_string())
             }
             "labels" => Reply::new(200, self.row(&repo, number, item)["labels"].to_string()),
-            "timeline?page=0" => Reply::new(200, json!(item.timeline).to_string()),
             _ => {
-                // Two rows on a page, whatever was asked.
-                let page = part
-                    .strip_prefix("timeline?limit=50")
-                    .unwrap_or_else(|| panic!("{path}"))
-                    .strip_prefix("&page=")
-                    .map_or(1, |n| n.parse::<usize>().unwrap());
-                let rows = item.timeline.chunks(2).nth(page - 1).unwrap_or_default();
-                Reply::new(200, json!(rows).to_string())
-                    .with_header("x-total-count", item.timeline.len().to_string())
+                let query = part.strip_prefix("timeline?");
+                let query = query.unwrap_or_else(|| panic!("{path}"));
+                let mut rows = item.timeline.as_slice();
+                if let Some(most) = self.cut.filter(|_| query == "page=0") {
+                    rows = &rows[..most.min(rows.len())];
+                }
+                timeline_page(rows, query)
             }
         }
     }

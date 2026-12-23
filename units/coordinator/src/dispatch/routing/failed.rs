@@ -5,6 +5,9 @@
 //!
 //! An implementor's request is kept in the row and sent as one that ran out of
 //! allowance is (quota.rs). A reviewer's is planned again by the route.
+//!
+//! A turn that a person or the controller ended is settled (#4254), as one that
+//! a bind displaced is: it is told at once and never run again.
 use super::report;
 use super::*;
 
@@ -15,6 +18,12 @@ pub(in crate::dispatch) struct Failures {
     at: u64,
     /// How often its request went out again.
     pub(super) tries: usize,
+}
+
+/// Whether a person or the controller ended this turn on purpose. The bridge
+/// gives it the outcome of any failed turn, so only its ending says so.
+pub(super) fn ended_on_purpose(b: &Value) -> bool {
+    b["ending"]["kind"] == "controller-ended"
 }
 
 impl Row {
@@ -67,7 +76,8 @@ impl Dispatch {
             self.finish_repeat(hub, row).await?;
         }
         let limit = self.tuning.get().failed_turn_tries;
-        if m.body["outcome"] == "displaced" || tries > limit {
+        let settled = m.body["outcome"] == "displaced" || ended_on_purpose(&m.body);
+        if settled || tries > limit {
             return Ok(false);
         }
         // A row that was made anew does not know that the controller was told.

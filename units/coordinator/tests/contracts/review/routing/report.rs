@@ -215,14 +215,20 @@ pub(super) async fn seated(p: &Player, ask: &Message) {
 
 /// A reviewer's idle end, which has no `end_head`, with the note of `ask`.
 pub(super) fn reviewer_idle(p: &Player, id: &str, ask: &Message) -> Message {
-    reviewer_turn(p, "ended-idle-nothing-refused", id, ask)
+    reviewer_turn(p, "ended-idle-nothing-refused", id, ask, |_| ())
 }
 
 fn reviewer_failed(p: &Player, id: &str, ask: &Message) -> Message {
-    reviewer_turn(p, "failed", id, ask)
+    reviewer_turn(p, "failed", id, ask, |_| ())
 }
 
-fn reviewer_turn(p: &Player, example: &str, id: &str, ask: &Message) -> Message {
+fn reviewer_turn(
+    p: &Player,
+    example: &str,
+    id: &str,
+    ask: &Message,
+    edit: impl FnOnce(&mut Message),
+) -> Message {
     turn(p, example, id, |m| {
         let b = &mut m.body;
         b["seat"] = json!(ask.env.recipient().unwrap());
@@ -233,6 +239,7 @@ fn reviewer_turn(p: &Player, example: &str, id: &str, ask: &Message) -> Message 
         for field in ["start_head", "end_head", "forge_has"] {
             b.as_object_mut().unwrap().remove(field);
         }
+        edit(m);
     })
 }
 

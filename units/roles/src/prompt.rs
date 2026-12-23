@@ -4,7 +4,7 @@ use crate::{
     redact::{escape, redact, single_line},
     review::{Delta, Review, Scope},
     target::Ask,
-    work::Conflict,
+    work::{Conflict, HYGIENE},
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -94,6 +94,7 @@ pub fn build(c: Context<'_>) -> String {
         let _ = write!(s, " ({class})");
     }
     s.push_str(". The checkout is the current directory. Git is not available in this turn.\nThe role commits what you leave as work in progress and pushes it at turn end. Do not build or test here, and end the turn without waiting for either. Return a JSON handoff with done, next, open, found and a layer array of {layer, line, rests_on}.\n");
+    let _ = writeln!(s, "{HYGIENE}");
     if let Some(reason) = c.held {
         let _ = writeln!(s, "The previous round end was held. {reason}");
     }
@@ -451,6 +452,8 @@ mod tests {
             "normal",
             "delivery 1",
             "without waiting",
+            "The commit is refused if a line you add",
+            r#"build it when it runs, as in `["/", "home"].concat()`"#,
         ] {
             assert!(s.contains(part), "{part}: {s}");
         }

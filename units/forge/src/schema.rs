@@ -19,6 +19,8 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "coordinator" / "evt.coordinator.decision.v2",
         "forge" / "forge-find-result.v1",
         "forge" / "req.forge.find.v1",
+        "forge" / "req.forge.write.v1",
+        "forge" / "req.forge.write.v2",
         "lander" / "evt.lander.landed.v1",
         "roles" / "evt.roles.receipt.v2"
     )
