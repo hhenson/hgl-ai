@@ -154,7 +154,7 @@ pub struct Checked<'a> {
 
 // Keep one bounded diagnostic per kind outside the facts used for judging.
 // Neither a revoked finding nor its checkout can establish a review stage.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Excluded {
     receipt: Option<Refusal>,
     signoff: Option<Refusal>,
@@ -176,7 +176,7 @@ pub(crate) fn earlier(after: u64) -> String {
     format!("from before the branch's present visit, which counts after EVT {after}")
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Reviews<'a> {
     pub eligible: Vec<Review<'a>>,
     excluded: Excluded,
@@ -264,6 +264,7 @@ fn identity(m: &Message, t: Target<'_>, signoff: bool) -> Result<Seat, &'static 
 
 /// Filter once at the original EVT place, before reading review bases. Keep an
 /// invalid identity for refusal diagnostics but never trust its delta base.
+#[derive(Clone)]
 pub(crate) struct Review<'a> {
     event: &'a Message,
     signoff: bool,
@@ -271,6 +272,10 @@ pub(crate) struct Review<'a> {
 }
 
 impl<'a> Review<'a> {
+    pub(crate) fn seq(&self) -> u64 {
+        self.event.place.seq
+    }
+
     /// Whether a family that wrote the change gave this review.
     pub(crate) fn by_writer_family(&self, writers: &Writers) -> bool {
         let family = self.event.body["family"].as_str();
@@ -420,6 +425,36 @@ impl<'a> Checked<'a> {
     fn by_writer_family(&self, r: &Receipt) -> bool {
         let authors = self.change.authors.known();
         authors.is_ok_and(|a| a.contains(&r.family))
+    }
+
+    /// The places of the writer families' receipts that could fill a stage of the rule in
+    /// `judged` if Git proved all that they name. `any_main`: also those that lack only
+    /// the `main` that the stage needs.
+    pub(crate) fn usable_by_writer_family(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        judged: &Judgement,
+        any_main: bool,
+    ) -> BTreeSet<u64> {
+        let own = self.receipts.iter();
+        let own = own.filter(|r| r.authenticated() && self.by_writer_family(r));
+        own.filter(|r| {
+            let proved = Receipt {
+                proof: ProofFact::Proven {
+                    kind: Proof::Bridge,
+                    note: None,
+                },
+                main: if any_main || r.main == MainFact::Current {
+                    MainFact::Current
+                } else {
+                    MainFact::Disjoint
+                },
+                ..(*r).clone()
+            };
+            judged.can_fill(policy, &self.change, &proved)
+        })
+        .map(|r| r.seq)
+        .collect()
     }
 
     /// The last finding at this head that no later clean review answers. A receipt that

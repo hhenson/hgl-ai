@@ -4,7 +4,7 @@ use crate::git::full_head;
 use hgl_ai_kit::{Message, hub::Seat};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Writers {
     pub families: BTreeSet<String>,
     pub seats: BTreeSet<String>,

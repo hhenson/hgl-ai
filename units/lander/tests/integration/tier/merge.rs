@@ -401,7 +401,7 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
     // Dec 14 asks for current main even when the changes are disjoint.
     let err = dispatch(&mut journal, &peers).await.unwrap_err();
     assert!(err.to_string().contains("needs current"), "{err}");
-    rules
+    let revision = rules
         .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, revision)
         .await?;
     let mut carbon = peers.events[5].clone();
@@ -446,7 +446,25 @@ async fn dispatch_checks_each_original_against_the_main_it_reviewed() -> Result<
     assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
     assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
 
-    // Neither a writer-family receipt nor a mismatched stamp earns a
+    // #3512: another rule counts any review by the writer's family. A stage of the
+    // matched rule counts one too, but only of a model that gave none here.
+    let mut doc: Value = serde_json::from_str(DEC19)?;
+    let open = json!({"id":"own","proof":["bridge"],"main":"any","carry":["delta"],
+        "writer_family_counts":true});
+    let mut narrow = open.clone();
+    narrow["reviewer"] = json!({"model":["another-model"]});
+    let list = doc["review"]["rule"].as_array_mut().unwrap();
+    for rule in list.iter_mut() {
+        let paths = rule["path"].as_array_mut().unwrap();
+        paths.push(json!({"id":"own","stage":[narrow]}));
+    }
+    list.insert(
+        0,
+        json!({"id":"other","when":{"repo":["other"]},"path":[{"id":"own","stage":[open]}]}),
+    );
+    rules.doc_update("doc.rules.rules", doc, revision).await?;
+
+    // Neither an unused writer-family receipt nor a mismatched stamp earns a
     // Git comparison. Attempting to read this tree as a commit would fail.
     for i in [11, 12, 13] {
         let mut invalid = peers.events[5].clone();

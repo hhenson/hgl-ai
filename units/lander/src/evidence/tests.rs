@@ -950,6 +950,48 @@ fn a_receipt_that_the_stage_refuses_answers_no_finding() {
     }
 }
 
+/// #3512: only a receipt that a stage of the matched rule could use is worth a Git read.
+#[test]
+fn a_writer_family_receipt_is_usable_only_by_a_stage_of_the_matched_rule() {
+    let counts = "writer_family_counts = true\n";
+    let text = |main: &str, more: &str| {
+        let stage = "[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"s\"\n\
+                     proof = [\"bridge\"]\n";
+        format!(
+            "[[rule]]\nid = \"other\"\nwhen = {{ repo = [\"other\"] }}\n{stage}main = \"any\"\n\
+             carry = [\"delta\"]\n{counts}[[rule]]\nid = \"r\"\n{stage}main = \"{main}\"\n{more}"
+        )
+    };
+    let delta = format!("{counts}carry = [\"delta\"]\n");
+    let model = format!("{delta}reviewer = {{ model = [\"another\"] }}\n");
+    let authors = format!("{delta}family_not_in = [\"authors\"]\n");
+    // Its base and its main are not proved. The role `review-final` is no stage's.
+    let mut own = sol_or_astra(53, true, "gpt");
+    own.body["main"] = json!(BASE);
+    own.body["receipt_checkout"]["main"] = json!(BASE);
+    own.body["review_base"] = json!(HEAD);
+    let events = [writer(), sol_or_astra(41, false, "test-first"), own];
+    let facts = check(&events, false);
+    for (main, more, usable, on_any_main) in [
+        ("disjoint", "", false, false),
+        ("disjoint", counts, false, false),
+        ("disjoint", &delta, true, true),
+        ("any", &delta, true, true),
+        ("current", &delta, false, true),
+        ("disjoint", &model, false, false),
+        ("disjoint", &authors, false, false),
+    ] {
+        let doc = policy(1, &text(main, more));
+        let rule = judge(Ok(&doc), &facts.change, &[]);
+        assert_eq!(rule.rule(), Some("r"), "{rule}");
+        for (any_main, want) in [(false, usable), (true, on_any_main)] {
+            let got = facts.usable_by_writer_family(Ok(&doc), &rule, any_main);
+            let want: BTreeSet<u64> = want.then_some(53).into_iter().collect();
+            assert_eq!(got, want, "{main} {more} {any_main}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_case_labels() {
     use hgl_ai_kit::{Hub, hub::memory::MemoryHub};
