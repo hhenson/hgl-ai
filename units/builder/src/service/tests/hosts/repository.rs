@@ -60,6 +60,7 @@ async fn each_repository_has_its_own_installed_recipe() {
 mod execution {
     use super::*;
     use crate::integration::git;
+    mod planned;
 
     fn write(root: &Path, path: &str, text: &str) {
         let path = root.join(path);
@@ -112,6 +113,21 @@ mod execution {
         );
         let head = commit(&origin, "first");
         (origin, head)
+    }
+
+    /// The lander's request for the gate of a whole repository.
+    fn gate(repo: &str, id: &str, head: &str, base: &str) -> Message {
+        let mut gate = placement::gate();
+        let about = gate.env.about.as_mut().unwrap();
+        (about.repo, about.issue) = (Some(repo.into()), Some(12));
+        about.head = Some(head.into());
+        gate.body["repo"] = repo.into();
+        gate.body["unit"] = "repository".into();
+        gate.body["id"] = id.into();
+        gate.body["head"] = head.into();
+        gate.body["base"] = base.into();
+        gate.body["full"] = false.into();
+        gate
     }
 
     impl Site {
@@ -235,15 +251,7 @@ mod execution {
         let merged = git(&std, &["rev-parse", "HEAD"]);
         let dir = site.give(&std, STD, &format!("{LINUX}={STD}=12"), &merged);
         fs::remove_file(dir.join("build/read")).unwrap();
-        let mut gate = placement::gate();
-        let about = gate.env.about.as_mut().unwrap();
-        (about.repo, about.issue) = (Some(STD.into()), Some(12));
-        about.head = Some(head.clone());
-        gate.body["repo"] = STD.into();
-        gate.body["unit"] = "repository".into();
-        gate.body["id"] = THIRD.into();
-        gate.body["head"] = head.into();
-        gate.body["base"] = base.into();
+        let gate = gate(STD, THIRD, &head, &base);
         let row = site.build(json!({"request":gate.to_json()})).await;
         assert_eq!(row["status"], "pass", "{row}");
         assert_eq!(row["checkout_sha"], merged);

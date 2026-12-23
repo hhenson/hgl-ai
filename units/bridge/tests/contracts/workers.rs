@@ -4,6 +4,8 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[path = "idle.rs"]
+mod idle;
 #[cfg(feature = "integration")]
 #[path = "logins.rs"]
 mod logins;

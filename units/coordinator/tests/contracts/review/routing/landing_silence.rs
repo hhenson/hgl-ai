@@ -155,7 +155,7 @@ async fn a_cut_before_the_wait_is_saved_asks_again_and_saves_it() {
 
 #[tokio::test]
 async fn the_time_to_the_next_try_follows_the_host_file() {
-    let file = tuning::HostFile::new("landing-retry");
+    let file = HostFile::new("landing-retry");
     file.set("land_ask_seconds = 7\nland_retry_seconds = 60");
     let (p, _, ctx, m) = issue_12().await;
     let d = file.start(lands());

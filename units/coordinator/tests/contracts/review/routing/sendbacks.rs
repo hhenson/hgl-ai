@@ -107,6 +107,43 @@ async fn a_failed_gate_or_a_conflict_goes_back_after_a_clean_review() {
     }
 }
 
+/// The builder refused the build of the Ready, and the worker is idle.
+#[tokio::test]
+async fn the_operator_gives_the_author_one_more_turn_when_the_send_back_is_over() {
+    use crate::step::{assign, over, refusal, request, set_aside, take};
+    let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+    play(&ctx, &refused(11, "BLOCKED", "build_failed")).await;
+    let (_, back) = sent_back(&p, ["note", "decision"]);
+    let binds = all(&p, "req.bridge.bind").len();
+    let key = format!("doc.bridge.seat.{}", author().key().unwrap());
+    let bound = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+
+    let mut ask = request("ov-1", 12, assign());
+    ask.body["item"]["repo"] = json!("demo");
+    let why = refusal(take(&ctx, &ask).await);
+    assert!(why.contains(&back.env.id), "{why}");
+    assert!(all(&p, "note.assign").is_empty());
+    over(&p, &back).await;
+    ask.env.id = "ov-2".into();
+    set_aside(take(&ctx, &ask).await);
+
+    let notes = all(&p, "note.assign");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].env.recipient(), Some(author()));
+    let decision = decisions(&p, "assign").pop().unwrap();
+    assert_eq!(decision.body["worker"], json!(author()));
+    assert_eq!(all(&p, "req.bridge.bind").len(), binds);
+    let now = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+    assert_eq!((now.revision, now.value), (bound.revision, bound.value));
+    // The PR keeps its place at this head: nothing is asked for again.
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_wait_a_hold_a_moved_main_or_another_visit_is_no_send_back() {
     let (p, unit, ctx, m) = setup_route(19, true, false).await;

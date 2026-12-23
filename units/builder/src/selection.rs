@@ -300,8 +300,61 @@ pub(crate) fn plan_release<'a>(
     })
 }
 
+/// The two files that say which steps of a whole repository run, as pathspecs.
+const RECIPE_FILES: [&str; 2] = [":(top,glob)recipe.toml", ":(top,glob)tests.toml"];
+
+/// The plan of a change to a whole repository (hgl-ai#3548), and whether it was compared
+/// with `base`. No path leaves out a step where the change touches a recipe file, or where
+/// any part of the comparison gives no answer. With `release` paths such a change may be a
+/// release cut, so it is planned as one.
+pub(crate) fn plan_whole<'a>(
+    exec: &dyn Executor,
+    ws: &Workspace,
+    steps: Vec<&'a Step>,
+    base: Option<&str>,
+    full: bool,
+    named: Option<&[String]>,
+    release: Option<&[String]>,
+) -> (Vec<(&'a Step, StepPlan)>, bool) {
+    let plan = |trigger: &Trigger| plan_release(exec, ws, steps.clone(), trigger, named, None);
+    if let Some(base) = base
+        && let Some(head) = comparison_head(exec, ws, base)
+        && let Some(recipes) = diff_status(
+            exec,
+            ws,
+            Some((base, &head)),
+            &RECIPE_FILES.map(String::from),
+        )
+        && let cut = release.map_or(Selection::Unrelated, |paths| {
+            compare(exec, ws, Some((base, &head)), paths)
+        })
+        && cut != Selection::Unavailable
+    {
+        let planned = plan(&if cut == Selection::Matched {
+            Trigger::Nightly
+        } else {
+            Trigger::PullRequest {
+                base: Some(base.to_owned()),
+                full: full || recipes,
+            }
+        });
+        if planned
+            .iter()
+            .all(|(_, p)| p.selection != Some(Selection::Unavailable))
+        {
+            return (planned, true);
+        }
+    }
+    let trigger = if release.is_some() {
+        Trigger::Nightly
+    } else {
+        Trigger::PullRequest { base: None, full }
+    };
+    (plan(&trigger), false)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::build::TriggerSkip;
     use std::collections::BTreeSet;
     use std::path::Path;
@@ -314,13 +367,14 @@ mod tests {
     };
     use crate::recipe::Recipe;
 
-    struct FakeExec {
-        diff_changed: bool,
+    #[derive(Default)]
+    pub(crate) struct FakeExec {
+        pub(crate) diff_changed: bool,
         /// A scripted tree: the paths the change touches. Diffs answer by matching their
         /// pathspecs against it, as git does; without it `diff_changed` answers every diff.
-        tree: Option<Vec<&'static str>>,
-        /// Every diff fails with a usage error.
-        fail: bool,
+        pub(crate) tree: Option<Vec<&'static str>>,
+        /// Each command with this in an argument fails with a usage error.
+        pub(crate) fail: Option<&'static str>,
     }
 
     impl Executor for FakeExec {
@@ -367,6 +421,17 @@ mod tests {
             Vec::new()
         }
         fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+            if self
+                .fail
+                .is_some_and(|f| args.iter().any(|a| a.contains(f)))
+            {
+                return Ok(Out {
+                    ok: false,
+                    code: Some(129),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
             if args.contains(&"rev-parse") {
                 return Ok(Out {
                     ok: true,
@@ -395,14 +460,6 @@ mod tests {
                         "crates/a/src/lib.rs\0crates/a/Cargo.toml\0"
                     }
                     .into(),
-                    stderr: String::new(),
-                });
-            }
-            if args.contains(&"diff") && self.fail {
-                return Ok(Out {
-                    ok: false,
-                    code: Some(129),
-                    stdout: String::new(),
                     stderr: String::new(),
                 });
             }
@@ -456,7 +513,7 @@ mod tests {
 
     use super::pathspec::pathspecs_match;
 
-    fn ws() -> Workspace {
+    pub(crate) fn ws() -> Workspace {
         Workspace {
             src: ".".into(),
             build: ".".into(),
@@ -503,7 +560,7 @@ paths = ["crates/**"]
         let exec = FakeExec {
             diff_changed: true,
             tree: None,
-            fail: false,
+            fail: None,
         };
 
         let skip = |reason| StepPlan {
@@ -593,7 +650,7 @@ needs = ["step:musl"]
             &FakeExec {
                 diff_changed: false,
                 tree: None,
-                fail: false,
+                fail: None,
             },
             &ws(),
             steps,
@@ -658,7 +715,7 @@ env = { HGL_AI_TEST_SELECT = "changed-paths" }
         let exec = FakeExec {
             diff_changed: true,
             tree: None,
-            fail: false,
+            fail: None,
         };
         let base = "a".repeat(40);
         let pr = |full| Trigger::PullRequest {
@@ -700,7 +757,7 @@ env = { HGL_AI_TEST_SELECT = "changed-paths" }
         let same = FakeExec {
             diff_changed: false,
             tree: None,
-            fail: false,
+            fail: None,
         };
         let planned = plan(&same, &ws(), steps, &pr(false), None);
         assert!(changed_paths(&same, &ws(), &planned, &pr(false)).is_empty());
@@ -751,7 +808,7 @@ paths = ["docs/**"]
         let exec = FakeExec {
             diff_changed: false,
             tree: Some(changed.to_vec()),
-            fail: false,
+            fail: None,
         };
         let named = recipe.named_patterns();
         plan(&exec, &ws(), steps, trigger, named.as_deref())
@@ -810,7 +867,7 @@ paths = ["docs/**"]
                 let exec = FakeExec {
                     diff_changed: false,
                     tree: Some(vec![path]),
-                    fail: false,
+                    fail: None,
                 };
                 plan(
                     &exec,
@@ -963,7 +1020,7 @@ run = "true"
                 let exec = FakeExec {
                     diff_changed: false,
                     tree: Some(vec![path]),
-                    fail: false,
+                    fail: None,
                 };
                 plan_release(
                     &exec,
@@ -1159,7 +1216,7 @@ run = "true"
         let exec = FakeExec {
             diff_changed: false,
             tree: None,
-            fail: true,
+            fail: Some("diff"),
         };
         let out = plan(
             &exec,

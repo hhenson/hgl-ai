@@ -61,6 +61,8 @@ pub struct Rules {
     pub seat: Vec<Control>,
     pub dispatch_hold: Holds,
     pub usage_dispatch: Policy,
+    /// By repository, the labels that its tasks start by.
+    pub start_labels: BTreeMap<String, Vec<String>>,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
@@ -188,9 +190,24 @@ pub enum Request {
     Rebind,
 }
 
+/// What an operator's step names of the binding that it asks for.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Named<'a> {
+    pub account: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
+impl Named<'_> {
+    fn takes(&self, login: &str, model: &str) -> bool {
+        self.account.is_none_or(|a| a == login) && self.model.is_none_or(|m| m == model)
+    }
+}
+
 #[derive(Debug)]
 struct Candidate {
     binding: Binding,
+    // What stands against it, and an operator's step sets aside.
+    aside: Vec<String>,
     continuity: u8,
     order: usize,
     used: f64,
@@ -230,10 +247,36 @@ impl Rules {
         order.position(|r| r == repo).unwrap_or(usize::MAX)
     }
 
+    /// Whether a task with these labels starts by rule. It needs a listed
+    /// label, and no unlisted one of that label's scope. Without a list for
+    /// the repository every task does.
+    pub(crate) fn starts(&self, repo: &str, labels: &[String]) -> bool {
+        let Some(listed) = self.start_labels.get(repo) else {
+            return true;
+        };
+        let scope = |l: &str| l.split_once(':').map(|(scope, _)| scope.to_owned());
+        let (own, other): (Vec<_>, Vec<_>) = labels.iter().partition(|l| listed.contains(l));
+        let scopes: BTreeSet<_> = own.iter().filter_map(|l| scope(l)).collect();
+        !own.is_empty()
+            && !other
+                .iter()
+                .filter_map(|l| scope(l))
+                .any(|s| scopes.contains(&s))
+    }
+
     fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
+        self.offered(w, Some(class))
+    }
+
+    /// The role's offers in the mix, for one class or for all.
+    fn offered<'a>(
+        &'a self,
+        w: &'a Worker,
+        class: Option<Complexity>,
+    ) -> impl Iterator<Item = &'a Offer> {
         self.mix
             .iter()
-            .filter(move |row| row.role == w.role && row.class == class)
+            .filter(move |row| row.role == w.role && class.is_none_or(|c| row.class == c))
             .flat_map(|row| &row.models)
     }
 
@@ -330,6 +373,23 @@ impl Pool<'_> {
         writers: &BTreeSet<String>,
         required_host: Option<&str>,
     ) -> Result<Vec<Binding>, String> {
+        let found = self.candidates(w, class, request, counts, writers, required_host, None)?;
+        Ok(found.into_iter().map(|c| c.binding).collect())
+    }
+
+    /// The candidates in order. For an operator's step a hold, a limit and
+    /// the usage are no refusal: the ones with the fewest of them go first.
+    #[allow(clippy::too_many_arguments)]
+    fn candidates(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        request: Request,
+        counts: &Counts,
+        writers: &BTreeSet<String>,
+        required_host: Option<&str>,
+        named: Option<Named<'_>>,
+    ) -> Result<Vec<Candidate>, String> {
         let history = self.snapshot.workers.get(w);
         if history.is_some_and(|h| h.cleared) {
             return Err("worker cleared".into());
@@ -355,21 +415,41 @@ impl Pool<'_> {
                 .filter(|h| permitted(h) && !self.rules.dispatch_hold.covers(w, h, None))
                 .min_by_key(|h| (load(h), *h))
                 .ok_or("no host for pin")?;
-            return Ok(vec![Binding {
-                number,
-                host: host.clone(),
-                account: None,
-                model: None,
+            return Ok(vec![Candidate {
+                binding: Binding {
+                    number,
+                    host: host.clone(),
+                    account: None,
+                    model: None,
+                },
+                aside: Vec::new(),
+                continuity: 0,
+                order: 0,
+                used: 0.0,
+                host_rank: Default::default(),
             }]);
         }
         let mut eligible = Vec::new();
         let mut skipped = BTreeSet::new();
-        for (order, offer) in self.rules.offers(w, class).enumerate() {
+        // A model that the operator names needs no offer for the class.
+        let class_alone = named.is_none_or(|n| n.model.is_none()).then_some(class);
+        for (order, offer) in self.rules.offered(w, class_alone).enumerate() {
             let model = &offer.model;
             for login in &offer.accounts {
+                if named.is_some_and(|n| !n.takes(login, model)) {
+                    continue;
+                }
                 let candidate = || -> Result<Candidate, String> {
                     let account = self.rules.accounts.get(login).ok_or("unknown account")?;
                     let host = &account.host;
+                    let mut aside = Vec::new();
+                    let mut stands = |why: String| match named {
+                        Some(_) => {
+                            aside.push(format!("{login}: {why}"));
+                            Ok(())
+                        }
+                        None => Err(why),
+                    };
                     if let Some(family) = self.barred(w, class, writers, model)? {
                         return Err(format!("family {family} wrote the change"));
                     }
@@ -380,7 +460,7 @@ impl Pool<'_> {
                         ));
                     }
                     if self.rules.dispatch_hold.covers(w, host, Some(login)) {
-                        return Err("dispatch hold".into());
+                        stands("dispatch hold".into())?;
                     }
                     let mut continuity = 0;
                     if let Some(old) = last {
@@ -407,19 +487,26 @@ impl Pool<'_> {
                         }
                     }
                     if account.workers.is_some_and(|n| counts.account(login) >= n) {
-                        return Err("account limit".into());
+                        stands("account limit".into())?;
                     }
                     if account
                         .models
                         .get(model)
                         .is_some_and(|l| counts.model(login, model) >= l.workers)
                     {
-                        return Err(format!("model limit for {model}"));
+                        stands(format!("model limit for {model}"))?;
                     }
-                    let used = self
+                    let used = match self
                         .rules
                         .usage_dispatch
-                        .profile_usage(login, account, model, self.usage, self.now)?;
+                        .profile_usage(login, account, model, self.usage, self.now)
+                    {
+                        Ok(used) => used,
+                        Err(why) => {
+                            stands(why)?;
+                            f64::INFINITY
+                        }
+                    };
                     let familiar = self
                         .snapshot
                         .workers
@@ -442,6 +529,7 @@ impl Pool<'_> {
                     };
                     Ok(Candidate {
                         binding,
+                        aside,
                         continuity,
                         order,
                         used,
@@ -458,15 +546,24 @@ impl Pool<'_> {
         }
         if eligible.is_empty() {
             let why = if skipped.is_empty() {
-                "no mix".to_owned()
+                match named {
+                    Some(Named {
+                        account: Some(account),
+                        model,
+                    }) => {
+                        let model = model.unwrap_or("model for this class");
+                        format!("the mix gives no {model} on {account}")
+                    }
+                    _ => "no mix".to_owned(),
+                }
             } else {
                 skipped.into_iter().collect::<Vec<_>>().join(", ")
             };
             return Err(format!("{} {class:?}: {why}", w.role));
         }
         eligible.sort_by(|a, b| {
-            (a.continuity, a.order)
-                .cmp(&(b.continuity, b.order))
+            (a.aside.len(), a.continuity, a.order)
+                .cmp(&(b.aside.len(), b.continuity, b.order))
                 .then_with(|| a.used.total_cmp(&b.used))
                 .then_with(|| {
                     (a.host_rank, &a.binding.host, &a.binding.account).cmp(&(
@@ -476,7 +573,59 @@ impl Pool<'_> {
                     ))
                 })
         });
-        Ok(eligible.into_iter().map(|c| c.binding).collect())
+        Ok(eligible)
+    }
+
+    /// The binding that an operator's step asks for, and what it sets aside.
+    /// Of several, take the one with the least against it.
+    pub(crate) fn step(
+        &self,
+        w: &Worker,
+        class: Complexity,
+        named: Named<'_>,
+    ) -> Result<(Recommendation, Vec<String>), String> {
+        let s = self.snapshot;
+        if s.ended(&w.task) {
+            return Err("task ended".into());
+        }
+        if s.pending.contains_key(w) {
+            return Err("binding pending".into());
+        }
+        let current = s.workers.get(w).and_then(|h| h.current.as_ref());
+        let request = if current.is_some() {
+            Request::Rebind
+        } else {
+            Request::Bind
+        };
+        let mut active = s.in_hand();
+        let mut aside = Vec::new();
+        if current.is_none() {
+            aside.extend(self.check_admission(&w.task, &active).err());
+            active.insert(w.task.clone());
+        }
+        let counts = self.counts(w, &BTreeSet::new());
+        let none = BTreeSet::new();
+        let mut options = self.candidates(w, class, request, &counts, &none, None, Some(named))?;
+        for option in &mut options {
+            let binding = Some(&option.binding);
+            let plan = self.can_land_all(&active, w, class, binding, current.is_none());
+            option.aside.extend(plan.err());
+        }
+        options.sort_by_key(|c| c.aside.len());
+        let Candidate {
+            binding,
+            aside: own,
+            ..
+        } = options.swap_remove(0);
+        aside.extend(own);
+        let reason = format!(
+            "{} {class:?}: {} on {} at {}",
+            w.role,
+            binding.model.as_deref().unwrap_or_default(),
+            binding.account.as_deref().unwrap_or_default(),
+            binding.host
+        );
+        Ok((Recommendation { binding, reason }, aside))
     }
 
     /// A stage constrains the existing pool, never expands it. A worker
