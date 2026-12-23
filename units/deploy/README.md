@@ -327,6 +327,12 @@ idle. A user pair also needs a login that lingers. The program must report
 `READY=1` once it serves, and drain when it is stopped. A service that does not
 is not supported: each start and install refuses it and says why.
 
+`--reserved install-idle` is `install` for a pair of which nothing runs: it wants
+both services idle, disabled and without a job. So the login can bring the program
+up to date before it moves a single service to the pair, without root (hgl-ai#4069).
+It takes the same `check` first and keeps the selected slot. The agent never uses it:
+a roll of a pair that is down stays refused.
+
 `sudo DIR/hgl-ai-deploy verify` checks all of this, changes no service, and ends
 with `ready to roll` or the reason. It shows the manager, the limit in force and
 which service runs. It takes the helper's lock, so not during a roll.

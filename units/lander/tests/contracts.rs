@@ -976,3 +976,210 @@ fn a_joined_ask_keeps_the_entry_it_joined() {
         assert!(Queue::restore("hgl-ai", &state).is_err(), "{bad}");
     }
 }
+
+const DISPATCH: &str = "doc.lander.dispatch.hgl-ai";
+
+fn ask(seq: u64, id: &str, pr: u64, head: &str) -> Message {
+    let mut m = request();
+    m.place.seq = seq;
+    m.env.id = id.into();
+    let about = m.env.about.as_mut().unwrap();
+    (about.pr, about.head) = (Some(pr), Some(head.repeat(40)));
+    m
+}
+
+fn front(journal: &Journal) -> Value {
+    let a = &journal.queue().asks()[0];
+    json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision})
+}
+
+/// hgl-ai#3776
+#[tokio::test]
+async fn settled_asks_leave_the_dispatch_document_and_stay_spent() -> anyhow::Result<()> {
+    const ASKS: u64 = 200;
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    for n in 1..=ASKS {
+        // Two asks for one head. The second joins the entry of the first.
+        let own = ask(2 * n, &format!("own-{n}"), n, "a");
+        let joined = ask(2 * n + 1, &format!("joined-{n}"), n, "a");
+        first.enqueue(&own, intake()).await?;
+        first.enqueue(&joined, intake()).await?;
+        first.withdraw(&front(&first)).await?;
+    }
+    let most = |hub: &MemoryHub| {
+        let writes = hub.writes().into_iter().filter(|w| w.name == DISPATCH);
+        let held = writes.filter_map(|w| Some(w.value["accepted"].as_object()?.len()));
+        held.max().unwrap()
+    };
+    // The open one, the one that joined it, and the last pair before them.
+    assert!(most(&hub) <= 4, "{}", most(&hub));
+    assert!(first.release().await?);
+
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    let before = next.queue().clone();
+    let writes = hub.writes().len();
+    for n in [1, ASKS / 2, ASKS] {
+        for (seq, id) in [
+            (2 * n, format!("own-{n}")),
+            (2 * n + 1, format!("joined-{n}")),
+        ] {
+            // The hub gives it again, at its place or at a new one.
+            let mut again = ask(seq, &id, n, "a");
+            next.enqueue(&again, intake()).await?;
+            again.place.seq = 10 * ASKS;
+            next.enqueue(&again, intake()).await?;
+            assert_eq!(next.taken(&again).await?, Some(format!("own-{n}")));
+            // The id is spent: no other request can have it.
+            let other = ask(10 * ASKS, &id, n, "b");
+            let e = next.enqueue(&other, intake()).await.unwrap_err();
+            assert_eq!(e.to_string(), "Land ID names another request");
+            assert_eq!(next.taken(&other).await?, None);
+        }
+    }
+    // Its place is spent too: only the original can come from there.
+    for seq in [2, ASKS, 2 * ASKS] {
+        let e = next.enqueue(&ask(seq, "new", 900, "a"), intake()).await;
+        assert_eq!(e.unwrap_err().to_string(), "conflicting REQ delivery");
+        let again = ask(seq, "joined-1", 1, "a");
+        assert!(next.enqueue(&again, intake()).await.is_err());
+    }
+    assert_eq!(next.queue(), &before);
+    assert_eq!(hub.writes().len(), writes);
+    Ok(())
+}
+
+/// The newest ask of a pull request says which head is wanted, also when it is
+/// spent and an older one comes after it.
+#[tokio::test]
+async fn an_older_ask_finds_a_newer_one_that_is_spent() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    for (seq, id, pr) in [(10, "newer", 50), (11, "other", 51), (12, "last", 52)] {
+        journal.enqueue(&ask(seq, id, pr, "a"), intake()).await?;
+        journal.withdraw(&front(&journal)).await?;
+    }
+    let held = |j: &Journal, id: &str| json!(j.queue())["accepted"].get(id).is_some();
+    assert!(!held(&journal, "newer"));
+    let stale = ask(8, "stale", 50, "b");
+    let e = journal.enqueue(&stale, intake()).await.unwrap_err();
+    assert!(e.to_string().ends_with("was taken: newer"), "{e}");
+    let older = ask(9, "older", 50, "a");
+    journal.enqueue(&older, intake()).await?;
+    assert!(journal.queue().asks().is_empty());
+    // It joined an entry that is not in the document any more.
+    assert!(held(&journal, "older"));
+    assert!(journal.release().await?);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert_eq!(journal.taken(&older).await?.as_deref(), Some("newer"));
+    // Once it is spent too, the newest is still the newest.
+    journal.enqueue(&ask(13, "more", 53, "a"), intake()).await?;
+    assert!(!held(&journal, "older"));
+    assert_eq!(journal.taken(&older).await?.as_deref(), Some("newer"));
+    let e = journal.enqueue(&stale, intake()).await.unwrap_err();
+    assert!(e.to_string().ends_with("was taken: newer"), "{e}");
+    Ok(())
+}
+
+/// A document from before hgl-ai#3776 has every ask. A stop between the two
+/// kinds of write loses none.
+#[tokio::test]
+async fn an_old_dispatch_document_gets_smaller_with_each_write() -> anyhow::Result<()> {
+    let mut old = Queue::new("hgl-ai")?;
+    for n in 1..=100 {
+        old.apply(&ask(n, &format!("ask-{n}"), n, "a"), intake())?;
+        old.refuse(&old.asks()[0].clone())?;
+    }
+    let mut value = json!(old);
+    value["attempt"] = Value::Null;
+    let (hub, clock) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    h.doc_create(DISPATCH, value).await?;
+    let mut first = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    assert_eq!(first.queue(), &old);
+    let new = ask(101, "ask-101", 101, "a");
+    // The spent ones are written, the queue without them is not.
+    hub.cut(DISPATCH, 0);
+    assert!(first.enqueue(&new, intake()).await.is_err());
+    clock.advance(ttl);
+    let mut next = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    assert_eq!(next.queue(), &old);
+    // It was not saved, so it is not spent.
+    assert_eq!(next.taken(&new).await?, None);
+    next.enqueue(&new, intake()).await?;
+    let held = |j: &Journal| json!(j.queue())["accepted"].as_object().unwrap().len();
+    assert_eq!(held(&next), 100 - 32 + 1);
+    // What is left there and what has moved are both known.
+    for (n, left) in [(102, 38), (103, 7), (104, 4)] {
+        let more = ask(n, &format!("ask-{n}"), n, "a");
+        next.enqueue(&more, intake()).await?;
+        assert_eq!(held(&next), left);
+        for n in [1, 32, 33, 100] {
+            let id = format!("ask-{n}");
+            assert_eq!(next.taken(&ask(n, &id, n, "a")).await?, Some(id));
+        }
+        assert!(next.release().await?);
+        next = Journal::acquire(h.clone(), "hgl-ai", "again", ttl).await?;
+    }
+    for n in 1..=100 {
+        let id = format!("ask-{n}");
+        let spent = ask(n, &id, n, "a");
+        assert_eq!(next.taken(&spent).await?, Some(id));
+        next.enqueue(&spent, intake()).await?;
+    }
+    assert_eq!(next.queue().asks().len(), 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_fences_of_dropped_heads_leave_the_dispatch_document() -> anyhow::Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let h = std::sync::Arc::new(hub.connect("lander"));
+    let ttl = chrono::Duration::seconds(60);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "first", ttl).await?;
+    let head = |n: u64| format!("{n:040x}");
+    let mut drops = Vec::new();
+    // The last drop is of the first head again.
+    for (seq, n) in (1..=60).chain([1]).enumerate() {
+        let seq = seq as u64 + 1;
+        let mut m = ask(seq, &format!("ask-{seq}"), 50, "a");
+        m.env.about.as_mut().unwrap().head = Some(head(n));
+        journal.enqueue(&m, intake()).await?;
+        let item = front(&journal);
+        let by = format!("drop-{seq}");
+        assert!(journal.drop_ask(&by, &item, 1000 + seq).await?.is_some());
+        drops.push((n, 1000 + seq));
+    }
+    let writes = hub.writes().into_iter().filter(|w| w.name == DISPATCH);
+    let held = writes.filter_map(|w| Some(w.value["fences"].as_array()?.len()));
+    assert!(held.max().unwrap() <= 2);
+    let writes = hub.writes().into_iter().filter(|w| w.name == DISPATCH);
+    let held = writes.filter_map(|w| Some(w.value["drops"].as_array()?.len()));
+    assert!(held.max().unwrap() <= 2);
+    // One more write moves the last of them.
+    journal.enqueue(&ask(90, "more", 51, "a"), intake()).await?;
+    assert!(journal.release().await?);
+    let mut journal = Journal::acquire(h.clone(), "hgl-ai", "next", ttl).await?;
+    // Each drop still has its own answer.
+    for seq in 1..=drops.len() {
+        let by = format!("drop-{seq}");
+        let (ask, action) = journal.drop_ask(&by, &json!({}), 0).await?.unwrap();
+        assert_eq!(ask.request, format!("ask-{seq}"));
+        assert_eq!(action, Withdrawal::Removed);
+        let read = Journal::dropped(h.as_ref(), "hgl-ai", &by).await?;
+        assert_eq!(read, Some((ask, action)));
+    }
+    assert_eq!(journal.drop_ask("drop-0", &json!({}), 0).await?, None);
+    for (n, after) in drops.into_iter().skip(1) {
+        assert_eq!(journal.dropped_at(50, 50, &head(n)).await?, Some(after));
+        assert_eq!(journal.dropped_at(51, 50, &head(n)).await?, None);
+        assert_eq!(journal.dropped_at(50, 51, &head(n)).await?, None);
+    }
+    assert_eq!(journal.dropped_at(50, 50, &head(61)).await?, None);
+    Ok(())
+}

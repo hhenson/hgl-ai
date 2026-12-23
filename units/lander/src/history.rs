@@ -2,20 +2,41 @@
 //! places. EVT ages out (14 days in the kit's layout) and a landing needs
 //! every place from the first, so each delivery is saved here before it is
 //! acknowledged. A place never delivered stays missing and blocks a landing.
+//!
+//! No fact is ever dropped: a writer link or a label can count for a later
+//! pull request of the same task. A full page is only put away: the [Index]
+//! says where the facts of a subject are, and only those pages are read again.
 use crate::{
     evidence::Target,
     risk::{Issues, short},
+    visits::{Name, Pull},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, HubError, Message, Place, Revision, Time, hub};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+mod index;
+use index::{Changes, Index, Lately, Old, Ref, WIDE};
+
 const HEAD: &str = "doc.lander.evidence";
 const PAGES: &str = "doc.lander.evidence.page.";
+
+/// The head names this many pages itself, and their facts are in memory. The
+/// next page moves them into the index.
+const LISTED: usize = 16;
+/// Pages kept in memory after a read, for the next look at the same asks.
+const KEPT: usize = 32;
+
+/// The kinds of keys in the index: a fact under a subject, what Forge told of
+/// a pull request, and each pull request that is open by that.
+const FACT: &str = "fact!";
+const PULL: &str = "pull!";
+const OPEN: &str = "open!";
 
 /// The events a landing can rest on (`consumes` of unit.toml). Every other
 /// kind is only counted.
@@ -49,6 +70,17 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
     if !is_fact(m) {
         return false;
     }
+    let (home, named) = names(m);
+    if named.is_empty() {
+        return home.is_none_or(|r| r == repo);
+    }
+    named
+        .iter()
+        .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
+}
+
+/// The repository a fact is of, and each issue and pull request it names.
+fn names(m: &Message) -> (Option<&str>, Vec<(Option<String>, u64)>) {
     let b = &m.body;
     let mut named = Vec::new();
     let mut name = |repo: Option<&str>, n: Option<u64>| {
@@ -73,12 +105,50 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
     {
         name(Some(&repo), Some(issue));
     }
-    if named.is_empty() {
-        return home.is_none_or(|r| r == repo);
+    (home, named)
+}
+
+/// A repository in a key. An event can carry a name of any size.
+fn plain(repo: &str) -> String {
+    let fits = |c: u8| c.is_ascii_alphanumeric() || b"._-/".contains(&c);
+    if (1..=64).contains(&repo.len()) && repo.bytes().all(fits) {
+        return repo.into();
     }
+    format!("~{:x}", Sha256::digest(repo))
+}
+
+/// A subject in the index, `*` where a fact names no repository or no number.
+/// Names that fall together here only cost a read.
+fn subject(repo: Option<&str>, n: Option<u64>) -> String {
+    let repo = repo.map_or_else(|| "*".into(), |repo| plain(&short(repo)));
+    match n {
+        Some(n) => format!("{repo}#{n:020}"),
+        None => format!("{repo}#*"),
+    }
+}
+
+/// A pull request in the index, or all of a repository.
+fn pull_key(kind: &str, repo: &str, pr: Option<u64>) -> String {
+    let pr = pr.map_or_else(String::new, |pr| format!("{pr:020}"));
+    format!("{kind}{}#{pr}", plain(repo))
+}
+
+fn number(key: &str, before: char) -> Result<u64> {
+    let last = key.rsplit(before).next().and_then(|n| n.parse().ok());
+    last.context("invalid evidence index")
+}
+
+/// Where a fact is found: under one of these for each change that it
+/// [concerns], and for an issue's event under that issue.
+fn subjects(m: &Message) -> Vec<String> {
+    let (home, named) = names(m);
+    if named.is_empty() {
+        return vec![subject(home, None)];
+    }
+    let named = named.iter();
     named
-        .iter()
-        .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
+        .map(|(r, n)| subject(r.as_deref(), Some(*n)))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,11 +160,18 @@ struct Head {
     through: u64,
     /// Places passed without a delivery, as inclusive ranges.
     missing: Vec<(u64, u64)>,
-    /// Every page, by its own id. The last one takes the next fact. A page
-    /// that no head names was written by a reader that lost.
+    /// The index of the facts in all earlier pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root: Option<Ref>,
+    /// The pages since, by their own ids. The last one takes the next fact. A
+    /// page that neither this nor the index names was written by a reader that
+    /// lost.
     pages: Vec<String>,
-    /// How many facts the pages hold together. Fewer read back is a loss.
+    /// How many facts there are, and how many of them are in the index. Fewer
+    /// read back from the pages since is a loss.
     facts: u64,
+    #[serde(default)]
+    indexed: u64,
 }
 
 impl Head {
@@ -103,8 +180,10 @@ impl Head {
             made,
             through: 0,
             missing: Vec::new(),
+            root: None,
             pages: Vec::new(),
             facts: 0,
+            indexed: 0,
         }
     }
 
@@ -163,13 +242,44 @@ pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
     head_revision: Revision,
+    index: Index,
+    /// The facts of the pages that the head names, each with its page.
+    recent: BTreeMap<u64, (String, Message)>,
+    /// The last page: its revision and its rows.
     page_revision: Option<Revision>,
     page: Vec<Value>,
-    facts: BTreeMap<u64, Message>,
+    /// Earlier pages read lately.
+    read: Lately<Arc<BTreeMap<u64, Message>>>,
 }
 
 fn row(m: &Message) -> Value {
     json!({"seq": m.place.seq, "message": m.to_json()})
+}
+
+fn place(row: &Value) -> Result<u64> {
+    row["seq"].as_u64().context("invalid evidence place")
+}
+
+fn fact(row: &Value) -> Result<Message> {
+    let seq = place(row)?;
+    let bytes = serde_json::to_vec(&row["message"])?;
+    Message::decode(&bytes, Place::new(hub::EVENTS, seq))
+        .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))
+}
+
+async fn rows(hub: &dyn Hub, id: &str) -> Result<(Vec<Value>, Revision)> {
+    let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
+    let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
+    let rows = doc.value["facts"].as_array();
+    Ok((rows.context("invalid evidence page")?.clone(), doc.revision))
+}
+
+fn pulls<'a>(facts: impl Iterator<Item = &'a Message>) -> BTreeMap<Name, Pull> {
+    let mut pulls = BTreeMap::<Name, Pull>::new();
+    for (name, pull) in facts.filter_map(Pull::of) {
+        pulls.entry(name).or_default().add(&pull);
+    }
+    pulls
 }
 
 impl History {
@@ -191,54 +301,144 @@ impl History {
         };
         let saved = saved.context("lost evidence head")?;
         let head: Head = serde_json::from_value(saved.value).context("invalid evidence head")?;
-        let head_revision = saved.revision;
-        let mut history = Self {
-            hub: hub.clone(),
-            head,
-            head_revision,
-            page_revision: None,
-            page: Vec::new(),
-            facts: BTreeMap::new(),
-        };
-        for id in &history.head.pages {
-            let doc = hub.doc_get(&format!("{PAGES}{id}")).await?;
-            let doc = doc.with_context(|| format!("lost evidence page {id}"))?;
-            let rows = doc.value["facts"]
-                .as_array()
-                .context("invalid evidence page")?
-                .clone();
+        // A row can be in two pages, where a reader that lost wrote it into the
+        // earlier one. It counts in the later.
+        let mut recent = BTreeMap::<u64, (String, Message)>::new();
+        let (mut page_revision, mut page) = (None, Vec::new());
+        for id in &head.pages {
+            let (rows, revision) = rows(hub.as_ref(), id).await?;
             for row in &rows {
-                let seq = row["seq"].as_u64().context("invalid evidence place")?;
-                if history.head.lacks(seq) {
+                let seq = place(row)?;
+                if head.lacks(seq) {
                     continue;
                 }
-                let bytes = serde_json::to_vec(&row["message"])?;
-                let m = Message::decode(&bytes, Place::new(hub::EVENTS, seq))
-                    .map_err(|_| anyhow::anyhow!("invalid evidence at EVT {seq}"))?;
-                ensure!(
-                    history.facts.insert(seq, m.clone()).is_none_or(|o| o == m),
-                    "conflicting evidence at EVT {seq}"
-                );
+                let m = fact(row)?;
+                if let Some((_, old)) = recent.insert(seq, (id.clone(), m.clone())) {
+                    ensure!(old == m, "conflicting evidence at EVT {seq}");
+                }
             }
-            history.page_revision = Some(doc.revision);
-            history.page = rows;
+            (page_revision, page) = (Some(revision), rows);
         }
         ensure!(
-            history.facts.len() as u64 == history.head.facts,
-            "lost evidence: {} of {} facts",
-            history.facts.len(),
-            history.head.facts
+            head.indexed + recent.len() as u64 == head.facts,
+            "lost evidence: {} and {} in the index of {} facts",
+            recent.len(),
+            head.indexed,
+            head.facts
         );
-        Ok(history)
+        Ok(Self {
+            index: Index::new(hub.clone(), WIDE),
+            hub,
+            head,
+            head_revision: saved.revision,
+            recent,
+            page_revision,
+            page,
+            read: Lately::new(KEPT),
+        })
+    }
+
+    /// The rows of an earlier page. One that the index does not name can be
+    /// among them, but no place has two different ones.
+    async fn page(&mut self, id: &str) -> Result<Arc<BTreeMap<u64, Message>>> {
+        if let Some(known) = self.read.get(id) {
+            return Ok(known);
+        }
+        let (rows, _) = rows(self.hub.as_ref(), id).await?;
+        let mut facts = BTreeMap::new();
+        for row in &rows {
+            let m = fact(row)?;
+            let seq = m.place.seq;
+            if let Some(old) = facts.insert(seq, m) {
+                ensure!(old == facts[&seq], "conflicting evidence at EVT {seq}");
+            }
+        }
+        let facts = Arc::new(facts);
+        self.read.put(id, facts.clone());
+        Ok(facts)
+    }
+
+    /// The facts under any of these subjects, in the order of their places.
+    /// Each place that the index names is there, or this is an error.
+    async fn find(&mut self, wanted: &BTreeSet<String>) -> Result<BTreeMap<u64, Message>> {
+        let mut pages = BTreeMap::<String, BTreeSet<u64>>::new();
+        for subject in wanted {
+            let start = format!("{FACT}{subject}!");
+            for (key, page) in self.index.under(self.head.root.as_ref(), &start).await? {
+                let page = page.as_str().context("invalid evidence index")?;
+                let places = pages.entry(page.into()).or_default();
+                places.insert(number(&key, '!')?);
+            }
+        }
+        let mut found = BTreeMap::new();
+        for (id, places) in pages {
+            let facts = self.page(&id).await?;
+            for seq in places {
+                let m = facts.get(&seq);
+                let m = m.with_context(|| format!("lost evidence at EVT {seq}"))?;
+                found.insert(seq, m.clone());
+            }
+        }
+        for (seq, (_, m)) in &self.recent {
+            if subjects(m).iter().any(|s| wanted.contains(s)) {
+                found.insert(*seq, m.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    async fn indexed_pull(&mut self, repo: &str, pr: u64) -> Result<Pull> {
+        let key = pull_key(PULL, repo, Some(pr));
+        let known = self.index.get(self.head.root.as_ref(), &key).await?;
+        let known = known.map(serde_json::from_value).transpose();
+        Ok(known.context("invalid evidence index")?.unwrap_or_default())
+    }
+
+    fn recent_pulls(&self) -> BTreeMap<Name, Pull> {
+        pulls(self.recent.values().map(|(_, m)| m))
+    }
+
+    /// The pull requests of a repository that Forge has told of, each with the
+    /// newest place that told of its head. `None`: it is over. That is said of
+    /// `known` ones and of those told of lately.
+    pub async fn told(&mut self, repo: &str, known: &[u64]) -> Result<BTreeMap<u64, Option<u64>>> {
+        let recent = self.recent_pulls();
+        let mut prs: BTreeSet<u64> = known.iter().copied().collect();
+        prs.extend(recent.keys().filter(|(r, _)| r == repo).map(|(_, pr)| *pr));
+        let open = pull_key(OPEN, repo, None);
+        for (key, _) in self.index.under(self.head.root.as_ref(), &open).await? {
+            prs.insert(number(&key, '#')?);
+        }
+        let mut told = BTreeMap::new();
+        for pr in prs {
+            let mut pull = self.indexed_pull(repo, pr).await?;
+            if let Some(new) = recent.get(&(repo.to_owned(), pr)) {
+                pull.add(new);
+            }
+            if let Some(at) = pull.told() {
+                told.insert(pr, at);
+            }
+        }
+        Ok(told)
+    }
+
+    /// The task that Forge last named for this pull request.
+    pub async fn task_of(&mut self, repo: &str, pr: u64) -> Result<Option<u64>> {
+        let mut pull = self.indexed_pull(repo, pr).await?;
+        if let Some(new) = self.recent_pulls().get(&(repo.to_owned(), pr)) {
+            pull.add(new);
+        }
+        Ok(pull.task())
     }
 
     pub fn through(&self) -> u64 {
         self.head.through
     }
 
-    /// Every fact, in the order of its place.
-    pub fn facts(&self) -> impl Iterator<Item = &Message> {
-        self.facts.values()
+    /// The facts that name this pull request, in the order of their places.
+    pub async fn of_pull(&mut self, repo: &str, pr: u64) -> Result<Vec<Message>> {
+        let wanted = BTreeSet::from([subject(Some(repo), Some(pr))]);
+        Ok(self.find(&wanted).await?.into_values().collect())
     }
 
     pub fn missing(&self) -> &[(u64, u64)] {
@@ -275,7 +475,12 @@ impl History {
             let mut value = json!({"facts": rows});
             let fits = rows.len() == 1 || serde_json::to_vec(&value)?.len() <= page_bytes;
             let mut revision = self.page_revision;
+            let mut away = BTreeSet::new();
+            let mut old = Old::new();
             if head.pages.is_empty() || !fits {
+                if head.pages.len() >= LISTED {
+                    (away, old) = self.put_away(&mut head).await?;
+                }
                 // Under a new id, so that two readers never write one page
                 // from different heads. The head decides whose counts.
                 head.pages.push(hub::new_id());
@@ -284,17 +489,46 @@ impl History {
                 revision = None;
             }
             head.facts += 1;
-            let id = head.pages.last().expect("page");
+            let id = head.pages.last().expect("page").clone();
             let name = format!("{PAGES}{id}");
             let written = write(self.hub.as_ref(), &name, value, revision).await?;
             self.save_head(head).await?;
             self.page_revision = Some(written);
             self.page = rows;
-            self.facts.insert(seq, m.clone());
+            self.recent.retain(|_, (page, _)| !away.contains(page));
+            self.recent.insert(seq, (id, m.clone()));
+            self.index.forget(old).await;
             return Ok(true);
         }
         self.save_head(head).await?;
         Ok(false)
+    }
+
+    /// Move the first pages that this next head names into its index. A head
+    /// from before there was one can name many: some go each time.
+    async fn put_away(&mut self, head: &mut Head) -> Result<(BTreeSet<String>, Old)> {
+        let away: BTreeSet<String> = head.pages.drain(..LISTED).collect();
+        let mut changes = Changes::new();
+        let of = |(page, _): &&(String, Message)| away.contains(page);
+        for (page, m) in self.recent.values().filter(of) {
+            for subject in subjects(m) {
+                let key = format!("{FACT}{subject}!{:020}", m.place.seq);
+                changes.insert(key, Some(json!(page)));
+            }
+            head.indexed += 1;
+        }
+        let new = pulls(self.recent.values().filter(of).map(|(_, m)| m));
+        for ((repo, pr), new) in new {
+            let mut pull = self.indexed_pull(&repo, pr).await?;
+            pull.add(&new);
+            let open = matches!(pull.told(), Some(Some(_)));
+            let key = pull_key(OPEN, &repo, Some(pr));
+            changes.insert(key, open.then_some(Value::Bool(true)));
+            changes.insert(pull_key(PULL, &repo, Some(pr)), Some(json!(pull)));
+        }
+        let (root, old) = self.index.update(head.root.as_ref(), changes).await?;
+        head.root = root;
+        Ok((away, old))
     }
 
     /// When the EVT that this is a copy of was made.
@@ -310,19 +544,21 @@ impl History {
         Ok(())
     }
 
-    /// The task that Forge last named for this pull request.
-    pub fn task_of(&self, repo: &str, pr: u64) -> Option<u64> {
-        task_of(self.facts.values(), repo, pr)
-    }
-
     /// `issues`: what the forge's risk evidence names beside the task. Their
     /// own events count too, in any repository.
-    pub fn view(&self, t: Target<'_>, issues: Issues) -> View {
-        let events: Vec<_> = self
-            .facts
-            .values()
+    pub async fn view(&mut self, t: Target<'_>, issues: Issues) -> Result<View> {
+        let mut wanted: BTreeSet<_> = issues
+            .iter()
+            .map(|(repo, n)| subject(Some(repo), Some(*n)))
+            .collect();
+        for repo in [Some(t.repo), None] {
+            for n in [Some(t.issue), Some(t.pr), None] {
+                wanted.insert(subject(repo, n));
+            }
+        }
+        let found = self.find(&wanted).await?.into_values();
+        let events: Vec<_> = found
             .filter(|m| concerns(m, t.repo, t.issue, t.pr) || names_one(m, &issues))
-            .cloned()
             .collect();
         let mut passed = Vec::new();
         let mut next = 1;
@@ -338,7 +574,7 @@ impl History {
         if next <= self.head.through {
             passed.push(next..=self.head.through);
         }
-        View {
+        Ok(View {
             repo: t.repo.into(),
             issue: t.issue,
             pr: t.pr,
@@ -346,24 +582,8 @@ impl History {
             events,
             passed,
             through: self.head.through,
-        }
+        })
     }
-}
-
-/// [History::task_of] in these facts, which come in the order of their places.
-pub fn task_of<'a>(
-    facts: impl DoubleEndedIterator<Item = &'a Message>,
-    repo: &str,
-    pr: u64,
-) -> Option<u64> {
-    facts.rev().find_map(|m| {
-        let a = m.env.about.as_ref()?;
-        (m.env.sender == "forge"
-            && m.env.kind == "evt.forge.pr"
-            && a.repo.as_deref() == Some(repo)
-            && a.pr == Some(pr))
-        .then_some(a.issue)?
-    })
 }
 
 async fn write(

@@ -81,12 +81,17 @@ async fn an_open_pull_request_is_known_by_the_last_event_of_its_head() -> Result
     ] {
         facts.push(event(&hub, pr, kind).await?);
     }
-    let of = |repo| pulls(facts.iter(), repo);
-    assert_eq!(
-        of("demo"),
-        [(12, Some(4)), (13, Some(3)), (14, None)].into()
-    );
-    assert!(of("other").is_empty());
+    for _ in 0..2 {
+        let mut pulls = BTreeMap::<Name, Pull>::new();
+        for (name, pull) in facts.iter().filter_map(Pull::of) {
+            pulls.entry(name).or_default().add(&pull);
+        }
+        let told: Vec<_> = pulls.iter().map(|(n, p)| (n.1, p.told())).collect();
+        let want = [(12, Some(Some(4))), (13, Some(Some(3))), (14, Some(None))];
+        assert_eq!(told, want);
+        // The same from the last to the first.
+        facts.reverse();
+    }
     Ok(())
 }
 

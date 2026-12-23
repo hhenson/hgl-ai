@@ -811,10 +811,28 @@ async fn a_save_is_read_without_the_lease() -> Result<()> {
     let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
     let sent = journal.revision();
     // The save can still arrive.
-    assert!(Journal::saved(h.as_ref(), "demo", sent).await?.is_none());
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &msg).await?;
+    assert!(matches!(saved, Saved::Unknown));
+    let mut later = msg.clone();
+    later.env.id = "land-later".into();
+    later.place.seq += 1;
+    let mut last = later.clone();
+    last.env.id = "land-last".into();
+    last.place.seq += 1;
     journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
-    let queue = Journal::saved(h.as_ref(), "demo", sent).await?.unwrap();
-    assert!(queue.accepted(&msg));
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &msg).await?;
+    assert!(matches!(saved, Saved::Taken(q, by) if by == msg.env.id && q.accepted(&msg)));
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &later).await?;
+    assert!(matches!(saved, Saved::No));
+    // It is also known once it has left the dispatch document.
+    for next in [&later, &last] {
+        let a = journal.queue().asks()[0].clone();
+        let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+        journal.withdraw(&item).await?;
+        journal.enqueue(next, Time::UNIX_EPOCH).await?;
+    }
+    let saved = Journal::saved(h.as_ref(), "demo", sent, &msg).await?;
+    assert!(matches!(saved, Saved::Taken(q, by) if by == msg.env.id && !q.accepted(&msg)));
     Ok(())
 }
 

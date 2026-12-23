@@ -300,7 +300,7 @@ use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_lander::{
     attempt::{Attempt, Bound, By, Evidence, Land},
     evidence::{Checked, Target},
-    journal::{Asked, Gate, Journal, Work},
+    journal::{Asked, Gate, Journal, Saved, Work},
     queue::Withdrawal,
     review_facts::MainFact,
     review_judge::{Limits, judge},
