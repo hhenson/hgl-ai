@@ -488,7 +488,8 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Record a send-back or a contract read whose note is out. False if it is not.
+    /// Record a send-back, a contract read or a repeated review request whose
+    /// note is out. False if it is not.
     pub(in crate::dispatch) async fn record_told(
         &self,
         hub: &dyn Hub,
@@ -505,7 +506,8 @@ impl Dispatch {
         Ok(true)
     }
 
-    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {
+    /// Send an order's note, then its decision. Gives the note's place.
+    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<u64> {
         let to = order
             .intent
             .recipient
@@ -518,7 +520,8 @@ impl Dispatch {
             Some(seq) => seq,
             None => self.notes.send(hub, to, note).await?,
         };
-        self.decide(hub, task, order, seq).await
+        self.decide(hub, task, order, seq).await?;
+        Ok(seq)
     }
 
     async fn decide(&self, hub: &dyn Hub, task: &Task, order: &Order, seq: u64) -> Result<()> {

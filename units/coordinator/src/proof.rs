@@ -459,11 +459,14 @@ impl Proofs {
             .map(|(seq, _)| *seq)
     }
 
-    /// Whether this reviewer's receipt answers the request NOTE at this place,
-    /// even one that earns no credit.
-    pub fn answers(&self, request: u64, reviewer: &Seat) -> bool {
-        let mut seen = self.seen.values();
-        seen.any(|s| s.request == Some(request) && s.reviewer.as_ref() == Some(reviewer))
+    /// How many receipts of this reviewer answer the request NOTEs at these
+    /// places, with those that earn no credit.
+    pub fn answers(&self, requests: &[u64], reviewer: &Seat) -> usize {
+        let ours = |s: &&Seen| {
+            s.reviewer.as_ref() == Some(reviewer)
+                && s.request.is_some_and(|q| requests.contains(&q))
+        };
+        self.seen.values().filter(ours).count()
     }
 
     // The decision proved this reservation was accepted. Keep treating it

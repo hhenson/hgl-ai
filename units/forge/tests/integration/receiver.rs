@@ -932,23 +932,19 @@ async fn a_source_change_that_wins_refuses_both_refs() {
 }
 
 /// `git gc` writes the source branch's history into another file, with the same
-/// text. That is no move. In the protected repository the hook refuses its first
-/// step, `pack-refs`, and `gc` then leaves out the step that writes the history.
+/// text. That is no move.
 #[tokio::test]
 async fn a_gc_between_the_question_and_the_landing_changes_no_visit() {
     use std::os::unix::fs::MetadataExt;
     let forge = Forge::start().await;
-    for (name, fork, gc) in [
-        ("own", false, &["reflog", "expire", "--all"][..]),
-        ("forked", true, &["gc", "--quiet"]),
-    ] {
+    for (name, fork) in [("own", false), ("forked", true)] {
         let r = Repo::new(&forge, name, fork).await;
         let land = r.land().await;
         let file = || std::fs::metadata(r.history()).unwrap().ino();
         // Open, so that no other file can take its number.
         let _old = std::fs::File::open(r.history()).unwrap();
         let before = file();
-        let gc = r.local(&r.source, gc);
+        let gc = r.local(&r.source, &["gc", "--quiet"]);
         assert!(gc.status.success(), "{}", text(&gc));
         assert_ne!(file(), before, "{name}: the history is not written again");
         assert_eq!(r.probe(Some("")).source.unwrap().visit, land.visit);
@@ -956,6 +952,128 @@ async fn a_gc_between_the_question_and_the_landing_changes_no_visit() {
         ok(&mut r.landing(&mark));
         r.assert_landed(&mark);
     }
+}
+
+/// `gc` after a push packs the refs with that push's environment. It moves none,
+/// so it passes, is no landing and leaves the record as it is.
+#[tokio::test]
+async fn a_pack_passes_and_a_deletion_of_a_packed_mark_does_not() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "packed", false).await;
+    let bare = r.bare("owner");
+    let run = |pusher: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.arg("--git-dir").arg(&bare).args(args);
+        if let Some(pusher) = pusher {
+            cmd.env("GITEA_REPO_ID", r.id.to_string());
+            cmd.env("GITEA_PUSHER_ID", pusher);
+        }
+        cmd.output().unwrap()
+    };
+    let record = || std::fs::read_to_string(r.state().join(format!("{}.refs", r.id))).unwrap();
+    let (before, reports) = (record(), r.reports());
+    // The writer's push, the lander's, and the host's own shell.
+    for pusher in [Some("3"), Some("2"), None] {
+        // In files of their own, as after a landing.
+        for (name, oid) in [(MAIN, &r.base), (MARK, &r.mark)] {
+            std::fs::create_dir_all(bare.join(name).parent().unwrap()).unwrap();
+            std::fs::write(bare.join(name), format!("{oid}\n")).unwrap();
+        }
+        let out = run(pusher, &["pack-refs", "--all", "--prune"]);
+        assert!(out.status.success(), "{pusher:?}: {}", text(&out));
+        let packed = std::fs::read_to_string(bare.join("packed-refs")).unwrap();
+        for (name, oid) in [(MAIN, &r.base), (MARK, &r.mark)] {
+            assert!(packed.contains(&format!("{oid} {name}\n")), "{packed}");
+            assert!(!bare.join(name).exists(), "{pusher:?}: {name}");
+        }
+        r.assert_unmoved("packed");
+        assert_eq!(record(), before, "{pusher:?}");
+        assert_eq!(r.reports(), reports, "{pusher:?}");
+        let out = run(pusher, &["update-ref", "-d", MARK]);
+        assert!(!out.status.success(), "{pusher:?}: the mark is deleted");
+        r.assert_unmoved("a packed mark");
+        // The log tells of the one from the shell.
+        assert_eq!(r.reports() == reports, pusher.is_some());
+    }
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
+}
+
+/// Forgejo lets a writer push refs outside branches and tags. One below the mark
+/// would keep Git from making it.
+#[tokio::test]
+async fn a_writer_cannot_block_the_first_mark() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "first", false).await;
+    // As before the first mark.
+    let args = ["-c", "core.hooksPath=/dev/null", "update-ref", "-d", MARK];
+    assert!(r.local("owner", &args).status.success());
+    std::fs::remove_file(r.state().join(format!("{}.refs", r.id))).unwrap();
+    for name in ["refs/lander", "refs/lander/mark/x", "refs/lander/other"] {
+        let spec = format!("{}:{name}", r.head);
+        let out = r.push("writer", "owner", &spec).output().unwrap();
+        assert!(!out.status.success(), "{name}");
+        assert!(text(&out).contains("only the lander"), "{}", text(&out));
+        assert_eq!(r.at(name), "");
+    }
+    let mark = r.mark_after("", None);
+    ok(&mut r.fence(&mark));
+    assert_eq!(r.at(MARK), mark);
+}
+
+/// The question and the attempt name the same issues, each in its own order.
+#[tokio::test]
+async fn the_order_of_the_issues_changes_no_facts() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "order", false).await;
+    let mut issues = Vec::new();
+    for title in ["one", "two"] {
+        let path = "repos/owner/order/issues";
+        let made = forge
+            .api("writer", "POST", path, json!({"title": title}))
+            .await;
+        issues.push(made["number"].as_u64().unwrap());
+    }
+    let (a, b) = (issues[0], issues[1]);
+    let facts = |issues: String| r.probe(Some(&issues)).source.unwrap().facts;
+    let mut land = r.land_for(&format!("{a},{b}")).await;
+    let evidence = land.evidence.as_mut().unwrap();
+    assert_eq!(facts(format!("{b},{a},{b}")), evidence.facts);
+    assert_ne!(facts(a.to_string()), evidence.facts);
+    evidence.issues = vec![b, a];
+    let mark = r.mark_after(&r.mark, Some(land));
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
+}
+
+/// The record refuses after the holder has made its socket.
+#[tokio::test]
+async fn a_refused_holder_leaves_no_file() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "left", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("before");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    r.reached("before", &mut push);
+    let file = r.state().join(format!("{}.refs", r.id));
+    let kept = std::fs::read_to_string(&file).unwrap();
+    assert!(kept.contains(&r.base), "{kept}");
+    std::fs::write(&file, kept.replace(&r.base, &r.head)).unwrap();
+    r.open("before");
+    assert!(!push.wait_with_output().unwrap().status.success());
+    r.assert_unmoved("another record");
+    let said = r.refusals();
+    assert!(said.contains("not where this receiver left it"), "{said}");
+    let left: Vec<_> = std::fs::read_dir(r.state())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "sock" || e == "wait"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::write(&file, kept).unwrap();
+    ok(&mut r.landing(&mark));
+    r.assert_landed(&mark);
 }
 
 /// A branch made again within the second of its newest move would have the same

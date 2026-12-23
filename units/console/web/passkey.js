@@ -99,7 +99,10 @@ function wireRemovals() {
   const list = document.querySelector(".passkeys");
   for (const b of list?.querySelectorAll("[data-remove]") ?? []) {
     b.addEventListener("click", () => {
-      if (!window.confirm("Remove this passkey? The device is signed out at once.")) return;
+      const ask = "inUse" in b.dataset
+        ? "Remove the passkey that you are signed in with? This device is signed out too. To get in again you need another passkey, or GitHub, Apple or Google where it is set up."
+        : "Remove this passkey? Every device that signed in with it is signed out at once.";
+      if (!window.confirm(ask)) return;
       b.disabled = true;
       post("/auth/passkey/remove", { csrf: list.dataset.csrf, id: b.dataset.remove })
         .then(() => window.location.reload())

@@ -96,35 +96,80 @@ pub struct Prepared {
     pub meta: driver::Meta,
 }
 
-/// The size and mode of an artifact, and its bytes from `offset`, one chunk.
-async fn range(
-    h: &dyn Hub,
-    b: &Value,
-    path: &str,
-    offset: u64,
-    wait: chrono::Duration,
-) -> Result<(u64, u64, Vec<u8>)> {
-    let until = h.clock().now() + wait;
-    let bytes = format!("{offset}-{}", offset + CHUNK);
-    let body = json!({"id":b["id"],"step":path,"bytes":bytes});
-    let reply = match h
-        .request(Draft::new("req.builder.artifact", body), until)
-        .await?
-    {
-        Answer::Reply(m) => Reply::of(&m.body).context("invalid artifact reply")?.1,
-        Answer::NoAnswer { .. } => bail!("builder did not answer"),
-    };
-    ensure!(reply.state == State::Done, "artifact unavailable");
-    let v = reply.value.context("missing artifact bytes")?;
-    let size = v["size"].as_u64().context("invalid size")?;
-    let mode = v["mode"].as_u64().context("invalid mode")?;
-    let data = STANDARD.decode(field(&v, "data")?)?;
-    ensure!(
-        size.checked_sub(offset)
-            .is_some_and(|left| data.len() as u64 == left.min(CHUNK)),
-        "incomplete artifact"
-    );
-    Ok((size, mode, data))
+/// Reads the artifacts of one build, one piece after the other.
+struct Pieces<'a> {
+    hub: &'a dyn Hub,
+    lane: &'a Lane,
+    build: &'a Value,
+    /// The request whose piece is here. The next one names it, and the builder then takes
+    /// the piece off the hub (hgl-ai#3940).
+    taken: Option<String>,
+    /// Ask once only, and wait for no hub: for who goes on without the artifact.
+    once: bool,
+}
+
+impl<'a> Pieces<'a> {
+    fn of(hub: &'a dyn Hub, lane: &'a Lane, build: &'a Value) -> Self {
+        Self {
+            hub,
+            lane,
+            build,
+            taken: None,
+            once: false,
+        }
+    }
+
+    /// The size and mode of an artifact, and its bytes from `offset`, one chunk. While the
+    /// hub is full or away this waits for it.
+    async fn range(&mut self, path: &str, offset: u64) -> Result<(u64, u64, Vec<u8>)> {
+        let (h, b) = (self.hub, self.build);
+        let mut body =
+            json!({"id":b["id"],"step":path,"bytes":format!("{offset}-{}", offset + CHUNK)});
+        if let Some(taken) = &self.taken {
+            body["taken"] = taken.as_str().into();
+        }
+        let id = field(b, "id")?;
+        let mut tries = 0;
+        let m = loop {
+            let ask = || async {
+                let until = h.clock().now() + self.lane.artifact_wait();
+                let ask = Draft::new("req.builder.artifact", body.clone());
+                Ok(h.request(ask, until).await?)
+            };
+            let answer = match self.once {
+                true => ask().await?,
+                false => crate::service::retry_unreachable(h, id, ask).await?,
+            };
+            match answer {
+                Answer::Reply(m) => break m,
+                Answer::NoAnswer { .. } => {
+                    tries += 1;
+                    let most = match self.once {
+                        true => 1,
+                        false => self.lane.figures().artifact_tries,
+                    };
+                    ensure!(
+                        tries < most,
+                        "builder did not answer (asked {tries} times, tester.artifact_tries)"
+                    );
+                    tracing::warn!(%id, %path, tries, most, "builder did not answer");
+                }
+            }
+        };
+        let (asked, reply) = Reply::of(&m.body).context("invalid artifact reply")?;
+        ensure!(reply.state == State::Done, "artifact unavailable");
+        let v = reply.value.context("missing artifact bytes")?;
+        let size = v["size"].as_u64().context("invalid size")?;
+        let mode = v["mode"].as_u64().context("invalid mode")?;
+        let data = STANDARD.decode(field(&v, "data")?)?;
+        ensure!(
+            size.checked_sub(offset)
+                .is_some_and(|left| data.len() as u64 == left.min(CHUNK)),
+            "incomplete artifact"
+        );
+        self.taken = Some(asked);
+        Ok((size, mode, data))
+    }
 }
 
 /// A recipe decides nothing for a unit that it does not name. `v` is a build or a run.
@@ -168,6 +213,7 @@ async fn fetch(
     let stop = Arc::new(tokio::sync::Notify::new());
     let wake = stop.clone();
     let _hook = cancel.hook(move || wake.notify_one());
+    let mut pieces = Pieces::of(h, lane, b);
     for row in b["steps"]
         .as_array()
         .context("missing inventory")?
@@ -191,7 +237,7 @@ async fn fetch(
             loop {
                 ensure!(!cancel.is_cancelled(), "ended");
                 let (size, mode, data) = tokio::select! {
-                    part = range(h, b, path, offset, lane.artifact_wait()) => part?,
+                    part = pieces.range(path, offset) => part?,
                     _ = stop.notified() => bail!("ended")
                 };
                 ensure!(
@@ -379,9 +425,13 @@ impl Lane {
     pub async fn recipe(&self, h: &dyn Hub, b: &Value) -> Result<Recipe> {
         let mut text = Vec::new();
         let mut expected = None;
+        let mut pieces = Pieces {
+            once: true,
+            ..Pieces::of(h, self, b)
+        };
         loop {
             let at = text.len() as u64;
-            let (size, _, data) = range(h, b, TESTS, at, self.artifact_wait()).await?;
+            let (size, _, data) = pieces.range(TESTS, at).await?;
             ensure!(
                 size <= crate::recipe::MAX_BYTES && *expected.get_or_insert(size) == size,
                 "inconsistent or oversized tests.toml"
@@ -939,4 +989,80 @@ fn prune_leaves_no_file_of_a_pruned_run_and_every_file_of_a_locked_one() {
     assert_eq!(ids(&logs), kept[1..]);
     assert_eq!(ids(&index), kept[1..]);
     assert!(ids(live.dir()).is_empty());
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::*;
+    use futures::StreamExt;
+    use hgl_ai_kit::hub::memory::MemoryHub;
+
+    const BUILD: &str = "20261219-110000-abcdef";
+    const PATH: &str = "artifacts/build/tests.tar";
+
+    /// hgl-ai#3940
+    #[tokio::test(start_paused = true)]
+    async fn a_read_names_the_piece_before_it_and_waits_for_a_full_hub_and_its_builder() {
+        let (memory, clock) = MemoryHub::scripted();
+        let layout = include_str!("../../../contracts/builder/hub.toml");
+        memory.rights(&toml::from_str(layout).unwrap());
+        let builder = memory.connect(&memory.identity_of("builder", "test-a"));
+        let h = memory.connect(&memory.identity_of("tester", "test-a"));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = json!({"host":"test-a","root":dir.path(),"contracts":"unused",
+            "artifact_wait_seconds":60,"artifact_tries":2});
+        let lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
+        let build = json!({"id":BUILD});
+        let mut pieces = Pieces::of(&h, &lane, &build);
+        let mut asks = builder.requests("builder").await.unwrap();
+        let mut ids = Vec::new();
+
+        for (piece, silent) in [(0u64, 0), (1, 1)] {
+            // The hub takes the request only at the second try.
+            memory.cut("req.builder.artifact", 0);
+            let played = async {
+                let time = async {
+                    loop {
+                        tokio::task::yield_now().await;
+                        clock.advance(chrono::Duration::seconds(1));
+                    }
+                };
+                let answered = async {
+                    for n in 0..=silent {
+                        let d = asks.next().await.unwrap().unwrap();
+                        let m = d.message.clone().unwrap();
+                        assert_eq!(m.body["taken"].as_str(), ids.last().map(String::as_str));
+                        if n == silent {
+                            let data = STANDARD.encode(vec![b'x'; CHUNK as usize]);
+                            let value = json!({"size":2 * CHUNK,"mode":0o644,"data":data});
+                            let reply = Reply::value(value).body(&m.env.id);
+                            builder.answer(&m, reply).await.unwrap();
+                            ids.push(m.env.id.clone());
+                        }
+                        d.ack().await.unwrap();
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = answered => {}
+                    () = time => {}
+                }
+            };
+            let (read, ()) = tokio::join!(pieces.range(PATH, piece * CHUNK), played);
+            assert_eq!(read.unwrap().2.len() as u64, CHUNK);
+        }
+
+        // One that never answers ends the read, after the tries of the setting.
+        let silent = async {
+            loop {
+                tokio::task::yield_now().await;
+                clock.advance(chrono::Duration::seconds(1));
+            }
+        };
+        let ended = tokio::select! {
+            read = pieces.range(PATH, 0) => read.unwrap_err().to_string(),
+            () = silent => unreachable!(),
+        };
+        assert!(ended.contains("asked 2 times"), "{ended}");
+    }
 }

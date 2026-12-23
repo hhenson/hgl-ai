@@ -420,26 +420,29 @@ pub async fn passkeys(State(app): AppState, h: HeaderMap) -> Response {
     };
     let rows: String = (own.iter())
         .map(|p| {
-            let act = if p.id == s.passkey {
-                "<strong>You are signed in with this one.</strong>".into()
-            } else {
-                format!(
-                    "<button type=\"button\" data-remove=\"{}\">Remove</button>",
-                    esc(&p.id)
+            let (here, in_use) = if p.id == s.passkey {
+                (
+                    "<strong>You are signed in with this one.</strong> ",
+                    "data-in-use ",
                 )
+            } else {
+                ("", "")
             };
             format!(
-                "<li>Added {}, last used {} {act}</li>",
+                "<li>Added {}, last used {} {here}\
+                 <button type=\"button\" {in_use}data-remove=\"{}\">Remove</button></li>",
                 esc(&p.added_at),
-                esc(p.last_used.as_deref().unwrap_or("never"))
+                esc(p.last_used.as_deref().unwrap_or("never")),
+                esc(&p.id)
             )
         })
         .collect();
     let body = format!(
-        "<p>Each device that can sign in as you. Remove a lost one: it is signed out at once.</p>\
+        "<p>The passkeys that can sign in as you. Remove a lost device's: every device that signed in with it is signed out at once.</p>\
+         <p>One passkey can be on several devices, or have signed in another one. If the lost device has the one that you are signed in with, remove that one too.</p>\
          <ul class=\"passkeys\" data-csrf=\"{}\">{rows}</ul>\
          <p id=\"auth-status\" role=\"status\" aria-live=\"polite\"></p>\
-         <p>Then sign the device out at GitHub, Apple and Google too, or it can register a new passkey through them.</p>",
+         <p>Then sign the device out at GitHub, Apple and Google too, before you add a passkey again. Else it can register one through them, or be given your new one.</p>",
         esc(&s.csrf)
     );
     Html(page("Your passkeys", &body)).into_response()

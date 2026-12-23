@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000394",
+    "kind": "req.builder.artifact",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "tester",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.tester.31"
+  },
+  "body": {
+    "id": "20261127-083000-3fa9c1",
+    "step": "artifacts/pack/bin/hgl-ai-builder",
+    "bytes": "131072-196608",
+    "taken": "01JFH000000000000000000031"
+  }
+}

@@ -109,11 +109,16 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   mistake in it is not taken, and the list before stays: look at the health check `settings`.
 - **A lost device:**
   1. "Passkeys" in the page's header lists the user's own, each with when it was added and
-     last used. Remove the lost one, and any that was added since the loss. The one in use can
-     be removed only from another device.
+     last used. Remove the lost one, and any that was added since the loss.
+     **A session knows its passkey, not its device.** If the lost device has the one that is in
+     use here, since the platform syncs it or since the phone's signed that device in, remove
+     that one too. It signs this device out as well.
   2. The passkey and every sign-in that began with it are over at once, without a restart. So
      they are when it is taken out of `passkeys.json` by hand.
-  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them.
+  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them, or
+     be given a new one that is synced.
+  4. Then sign in with another passkey, or by a provider and add a new one. While no provider
+     is set up, the page does not remove the user's last passkey.
 
   Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
   the console's login or root, with its host file in `HGL_AI_HOST_FILE`.

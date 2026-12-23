@@ -1106,6 +1106,9 @@ mod unserved;
 #[path = "routing/report.rs"]
 mod report;
 
+#[path = "routing/ask_again.rs"]
+mod ask_again;
+
 #[path = "routing/closing.rs"]
 mod closing;
 
