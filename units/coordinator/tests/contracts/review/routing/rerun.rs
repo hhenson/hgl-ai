@@ -76,7 +76,8 @@ impl Work {
             .unwrap();
         doc["asked"]["request"]["env"]["id"] = json!("ask-1");
         let key = format!("{prefix}.{}", self.id(n));
-        p.connect(unit).doc_create(&key, doc).await.unwrap();
+        let hub = p.connect(&p.identity(unit));
+        hub.doc_create(&key, doc).await.unwrap();
     }
 }
 
