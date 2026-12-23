@@ -393,16 +393,18 @@ pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
 users = [{ email = "owner@example.com", handle = "Owner" }]
 ```
 
-Before the first run, as root. The directory holds v2's passkeys, if they are to stay:
+Before the first run, as root. `$dir` is the login's home, such as `hgl-v3-console` in
+`/var/lib`, and only root may write its parents. The two lines with `sign-in` keep v2's
+passkeys:
 
 ```sh
-useradd --system --user-group --no-create-home --home-dir /var/lib/hgl-v3-console \
+useradd --system --user-group --no-create-home --home-dir "$dir" \
   --shell /usr/sbin/nologin hgl-v3-console
 own="-o hgl-v3-console -g hgl-v3-console"
-install -d -m 0700 $own /var/lib/hgl-v3-console /var/lib/hgl-v3-console/sign-in
-install -m 0600 $own V2_DATA/console/passkeys.json /var/lib/hgl-v3-console/sign-in/
+install -d -m 0700 $own "$dir" "$dir/sign-in"
+install -m 0600 $own "$v2_data/console/passkeys.json" "$dir/sign-in/"
 hgl-ai-install install console FILE
-tailscale serve --bg --https=HTTPS http://127.0.0.1:PORT
+tailscale serve --bg --https=HTTPS PORT
 ```
 
 - **It checks first.** The login has no further group, no sudo rule lets the hub's login
