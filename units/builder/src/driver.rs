@@ -101,6 +101,8 @@ pub struct Options {
     pub cargo: Option<CargoPaths>,
     /// Clone URLs resolved by the caller using the same configuration as checkout.
     pub git_urls: BTreeMap<String, String>,
+    /// What the artifacts of each step may take.
+    pub artifact_limit: crate::exec::ArtifactLimit,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
 }

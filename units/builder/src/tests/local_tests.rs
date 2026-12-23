@@ -368,7 +368,7 @@ impl Executor for OfflineFetch {
         env: &[(String, String)],
         dest: crate::exec::ArtifactTarget<'_>,
         cancel: &crate::exec::Cancel,
-    ) -> Vec<std::path::PathBuf> {
+    ) -> crate::exec::Collected {
         self.inner.collect(ws, cwd, patterns, env, dest, cancel)
     }
     fn cleanup(&self, ws: &crate::exec::Workspace) -> Result<(), crate::exec::HostError> {
@@ -1224,8 +1224,11 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
             kept: &[],
             spent: &mut Default::default(),
             seen: &mut Default::default(),
+            limit: u64::MAX,
         };
-        let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
+        let got = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
+        assert_eq!(got.left_out, ["leaf.xml is not a regular file"]);
+        let saved = got.files;
         assert_eq!(saved, [dest.join("inside.xml")]);
         assert_eq!(fs::read(&saved[0]).unwrap(), b"inside");
         // hgl-ai#3009: where `dest` takes two spellings for one name, both are one file,
@@ -1243,9 +1246,97 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
                 kept,
                 spent: &mut Default::default(),
                 seen: &mut Default::default(),
+                limit: u64::MAX,
             };
-            let saved = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
-            assert_eq!(!saved.is_empty(), new, "{kept:?}");
+            let got = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
+            assert_eq!(!got.files.is_empty(), new, "{kept:?}");
+            assert_eq!(got.left_out.len(), 1, "{got:?}");
         }
+    }
+}
+
+/// hgl-ai#3897: a file that is not kept is named, with its size and the limit.
+#[test]
+fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
+    use crate::exec::{Cancel, Workspace};
+    use std::{fs, os::unix::ffi::OsStrExt as _};
+    let root = tempfile::tempdir().unwrap();
+    let job = root.path().canonicalize().unwrap().join("work");
+    let src = job.join("src");
+    fs::create_dir_all(src.join("out/dir.tar")).unwrap();
+    for (name, size) in [("a.tar", 3 << 20), ("b.tar", 1 << 20), ("c.tar", 2 << 20)] {
+        let file = fs::File::create(src.join("out").join(name)).unwrap();
+        file.set_len(size).unwrap();
+    }
+    // Not every file system takes such a name.
+    let odd = src
+        .join("out")
+        .join(std::ffi::OsStr::from_bytes(b"\xff.tar"));
+    let odd = fs::write(odd, b"").is_ok();
+    let ex = Local::new(
+        root.path().join("builder"),
+        Default::default(),
+        Git::default(),
+    );
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: job.join("build").display().to_string(),
+        tmp: job.join("tmp").display().to_string(),
+        job: Some(job.display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let collect = |dest: &str, limit: u64, files: usize| {
+        let mut spent = crate::exec::Spent { files, bytes: 0 };
+        let target = crate::exec::ArtifactTarget {
+            dir: &root.path().join(dest),
+            kept: &[],
+            spent: &mut spent,
+            seen: &mut Default::default(),
+            limit,
+        };
+        let patterns = ["out/*.tar".to_owned()];
+        let mut got = ex.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
+        got.left_out.retain(|left| !left.contains("UTF-8"));
+        got
+    };
+    let names = |got: &crate::exec::Collected| {
+        let name = |p: &std::path::PathBuf| p.file_name().unwrap().to_str().unwrap().to_owned();
+        got.files.iter().map(name).collect::<Vec<_>>()
+    };
+    let got = collect("small", 2 << 20, 0);
+    assert_eq!(names(&got), ["b.tar"]);
+    assert_eq!(
+        got.left_out,
+        [
+            "a.tar (3M): a step keeps 2M of artifacts (step_artifacts_mib)",
+            "c.tar (2M): a step keeps 2M of artifacts (step_artifacts_mib), 1M used",
+            "dir.tar is not a regular file",
+        ]
+    );
+    let why = got.why().unwrap();
+    assert!(why.starts_with("artifact left out: a.tar (3M): "), "{why}");
+    let got = collect("full", u64::MAX, crate::exec::ARTIFACT_FILES - 1);
+    assert_eq!(names(&got), ["a.tar"]);
+    assert_eq!(
+        got.left_out[0],
+        "b.tar (1M): a step keeps at most 100 files"
+    );
+    // Without a limit only the directory and the odd name are left.
+    let got = collect("all", u64::MAX, 0);
+    assert_eq!(names(&got), ["a.tar", "b.tar", "c.tar"]);
+    assert_eq!(got.left_out, ["dir.tar is not a regular file"]);
+    if odd {
+        let patterns = ["out/*.tar".to_owned()];
+        let target = crate::exec::ArtifactTarget {
+            dir: &root.path().join("odd"),
+            kept: &[],
+            spent: &mut Default::default(),
+            seen: &mut Default::default(),
+            limit: u64::MAX,
+        };
+        let got = ex.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
+        assert!(got.left_out.iter().any(|left| left.contains("not UTF-8")));
     }
 }
