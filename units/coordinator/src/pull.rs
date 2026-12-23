@@ -278,11 +278,13 @@ impl From<Stage> for Staged {
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(crate) struct Pull {
     pub number: u64,
+    // Merged, or closed with no opening on record after its last close.
     pub closed: bool,
     // The head that merged. Only the lander's record then ends the task.
     #[serde(default)]
     pub merged: Option<String>,
-    // Once it has closed: whether each EVT place that says so shows it open.
+    // From its first close on: whether each EVT place that says so shows it
+    // open.
     #[serde(default)]
     states: BTreeMap<u64, bool>,
     seen: BTreeSet<String>,
@@ -307,10 +309,20 @@ struct Stamp {
     source: Option<String>,
 }
 
+impl Stamp {
+    /// An opening, or a supplement to one. A push is neither.
+    fn opens(&self) -> bool {
+        matches!(self.change, Change::Open { push: None, .. })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Current<'a> {
     pub head: Option<&'a String>,
     pub ready_after: u64,
+    /// The EVT place after which receipts and refusals can count. An opening
+    /// after a close needs a new Ready, but keeps what was said of its head.
+    pub evidence_after: u64,
     /// The EVT place of the push that returned to this head, or 0 on the
     /// head's first visit. History that comes late can set it, too.
     pub returned: u64,
@@ -371,24 +383,24 @@ impl Current<'_> {
 
 impl Pull {
     pub async fn apply(&mut self, hub: &dyn Hub, o: &Observation) -> Result<bool> {
-        if self.closed {
-            return Ok(self.after_close(o));
-        }
         if !self.seen.insert(o.id.clone()) {
             return Ok(false);
         }
+        if self.merged.is_some() {
+            return Ok(self.after_close(o));
+        }
         self.number = o.number;
         if matches!(o.change, Change::Close { .. }) {
-            self.closed = true;
             // A reopening can come before the close that it follows.
-            let opened = self.timeline.iter();
-            self.states = opened
-                .filter(|(_, s)| matches!(s.change, Change::Open { push: None, .. }))
-                .map(|(&at, _)| (at, true))
-                .collect();
+            for (&at, _) in self.timeline.iter().filter(|(_, s)| s.opens()) {
+                self.states.insert(at, true);
+            }
             self.after_close(o);
-            self.files.clear();
+            self.settle(hub, &o.repo).await?;
             return Ok(true);
+        }
+        if self.closed || !self.states.is_empty() {
+            self.after_close(o);
         }
         if let Change::Labels(names) = &o.change {
             self.risk_high |= crate::tier::has_label(names, "risk-high");
@@ -406,12 +418,51 @@ impl Pull {
         if let Some(paths) = &o.files {
             self.files.insert(o.seq, paths.clone());
         }
-        self.reconcile_files(hub, &o.repo).await?;
+        self.settle(hub, &o.repo).await?;
         Ok(true)
     }
 
-    // A closed PR is reviewed no more, even if it opens again (#2970). What
-    // becomes of it still decides how its task ends.
+    /// Whether it is closed now, and the paths that it needs. An opening
+    /// placed after the last close starts it again (#2970). A merge is final.
+    async fn settle(&mut self, hub: &dyn Hub, repo: &str) -> Result<()> {
+        self.closed = self.merged.is_some()
+            || match self.last_close() {
+                Some(at) => !self.timeline.range(at..).any(|(_, s)| s.opens()),
+                None => self.closed,
+            };
+        if self.closed {
+            self.files.clear();
+            return Ok(());
+        }
+        self.reconcile_files(hub, repo).await
+    }
+
+    fn last_close(&self) -> Option<u64> {
+        let mut states = self.states.iter().rev();
+        states.find(|(_, open)| !**open).map(|(&at, _)| at)
+    }
+
+    /// A PR of an earlier lifetime, as closed at the place where this one
+    /// began. Nothing from before counts.
+    pub fn former(number: u64, began: u64) -> Self {
+        Self {
+            number,
+            closed: true,
+            states: [(began, false)].into(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a former PR was opened in this lifetime. An opening stated
+    /// after its merge is none.
+    pub fn returned(&self) -> bool {
+        let last = self.states.values().next_back();
+        self.states.values().any(|open| *open)
+            && (self.merged.is_none() || last.is_some_and(|open| !open))
+    }
+
+    /// Record whether this shows the PR open, and the head that merged. That
+    /// also decides how its task ends, and can correct an end.
     pub fn after_close(&mut self, o: &Observation) -> bool {
         let open = match o.change {
             Change::Close { merged } => {
@@ -443,6 +494,17 @@ impl Pull {
                 let mut later = self.states.range(from..);
                 later.find(|(_, open)| !**open).map(|(&at, _)| at)
             }
+        }
+    }
+
+    /// Where its present opening began: the first one after its last close,
+    /// or else the first place that names it.
+    pub fn began(&self) -> u64 {
+        let after = self.last_close().unwrap_or_default();
+        let mut opened = self.timeline.range(after..).filter(|(_, s)| s.opens());
+        match opened.next() {
+            Some((&at, _)) if after > 0 => at,
+            _ => self.first(),
         }
     }
 
@@ -494,7 +556,44 @@ impl Pull {
         let mut last_push = 0;
         let mut last_head_at = 0;
         let mut established = false;
+        let mut closes = self.states.iter().filter(|(_, open)| !**open).peekable();
+        let mut shut = false;
         for (&at, stamp) in &self.timeline {
+            while closes.next_if(|(close, _)| **close < at).is_some() {
+                shut = true;
+            }
+            if shut {
+                // Only an opening starts a closed PR again. What is placed
+                // between the two belongs to neither visit.
+                if !stamp.opens() {
+                    continue;
+                }
+                shut = false;
+                let head = stamp.head.as_ref();
+                let same = head == c.head && !c.awaiting_push;
+                let known = head == c.head || head.is_some_and(|h| retired.contains(h));
+                if !same && let Some(old) = c.head {
+                    retired.insert(old);
+                }
+                if let Some(head) = head {
+                    retired.remove(head);
+                }
+                let (returned, evidence_after) = match (same, known) {
+                    (true, _) => (c.returned, c.evidence_after),
+                    (_, true) => (at, at),
+                    _ => (0, last_head_at),
+                };
+                c = Current {
+                    head,
+                    ready_after: at,
+                    evidence_after,
+                    returned,
+                    ..Current::default()
+                };
+                pending_head = None;
+                pending_read = None;
+                established = false;
+            }
             let binding_or_read = stamp.issue.is_some() || matches!(stamp.change, Change::Read(_));
             if stamp.head.is_some() && stamp.head.as_ref() != pending_head {
                 pending_head = None;
@@ -541,6 +640,7 @@ impl Pull {
                     // a different observed head. It can precede its own.
                     c = Current {
                         ready_after: last_head_at,
+                        evidence_after: last_head_at,
                         ..Current::default()
                     };
                 }
@@ -548,6 +648,7 @@ impl Pull {
                 if returning {
                     retired.remove(head);
                     c.ready_after = at;
+                    c.evidence_after = at;
                     c.returned = at;
                     if let Some(read) = pending_read
                         && !matches!((read.issue, stamp.issue), (Some(a), Some(b)) if a != b)

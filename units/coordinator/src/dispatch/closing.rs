@@ -14,9 +14,13 @@ const SEATS: &str = "doc.bridge.seat.";
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Closing {
     // Where this lifetime began, after an earlier one ended.
-    started: u64,
-    // Pull requests of earlier lifetimes.
-    retired: BTreeSet<u64>,
+    pub(super) started: u64,
+    // Pull requests of earlier lifetimes. One that is opened again after the
+    // issue was leaves this set.
+    pub(super) retired: BTreeSet<u64>,
+    // Those of them that merged or landed, which is final.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    merged: BTreeSet<u64>,
     // This lifetime's events through here are folded, while those that came
     // before it began here are still being read again.
     #[serde(default)]
@@ -220,10 +224,10 @@ impl Closing {
     pub(super) fn stale(&self, trigger: u64, fact: &Fact) -> bool {
         trigger < self.started
             || matches!(fact, Fact::Closed(_, Some(l)) if self.retires(l.pr))
-            || matches!(fact, Fact::Pull(o) if self.retires(Some(o.number)))
+            || matches!(fact, Fact::Pull(o) if self.merged.contains(&o.number))
     }
 
-    fn retires(&self, pr: Option<u64>) -> bool {
+    pub(super) fn retires(&self, pr: Option<u64>) -> bool {
         pr.is_some_and(|n| self.retired.contains(&n))
     }
 
@@ -301,6 +305,12 @@ impl Row {
         }
         next.review.issue_state = self.review.issue_state;
         next.closing.retired = std::mem::take(&mut self.closing.retired);
+        next.closing.merged = std::mem::take(&mut self.closing.merged);
+        let landing = self.closing.end.as_ref().and_then(|e| e.landing.as_ref());
+        let merged = self.review.merged().chain(landing.and_then(|l| l.pr));
+        // One from after the landing is of the next lifetime.
+        let merged = merged.filter(|n| next.closing.retired.contains(n));
+        next.closing.merged.extend(merged);
         next.closing.gone = std::mem::take(&mut self.closing.gone);
         next.closing.started = next.review.issue_state.opened;
         next.closing.replay = Some(next.closing.started);

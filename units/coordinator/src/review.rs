@@ -19,6 +19,10 @@ pub(crate) struct History {
     pull: Option<Pull>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     others: BTreeMap<u64, Pull>,
+    // PRs of earlier lifetimes that were not opened again in this one, as far
+    // as is known. They count for nothing yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    former: BTreeMap<u64, Pull>,
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
@@ -180,8 +184,8 @@ impl History {
         !self.landings.is_empty() || self.pulls().any(|p| p.merged.is_some())
     }
 
-    pub fn ready_after(&self) -> u64 {
-        self.pull.as_ref().map_or(0, |p| p.current().ready_after)
+    pub fn evidence_after(&self) -> u64 {
+        self.pull.as_ref().map_or(0, |p| p.current().evidence_after)
     }
 
     /// The open PR's current visit. Evidence and decisions for another one
@@ -193,7 +197,7 @@ impl History {
             pr: pull.number,
             head: current.head?.clone(),
             from: current.returned,
-            after: current.ready_after,
+            after: current.evidence_after,
         })
     }
 
@@ -230,6 +234,12 @@ impl History {
     pub fn first_before(&self, at: u64) -> impl Iterator<Item = u64> {
         let old = self.pulls().filter(move |p| p.first() < at);
         old.map(|p| p.number)
+    }
+
+    /// The PRs that merged.
+    pub fn merged(&self) -> impl Iterator<Item = u64> {
+        let merged = self.pulls().filter(|p| p.merged.is_some());
+        merged.map(|p| p.number)
     }
 
     pub fn knows(&self, pr: u64) -> bool {
@@ -295,6 +305,24 @@ impl History {
         pull.is_some_and(|p| p.after_close(o))
     }
 
+    /// Take in an event of a PR of an earlier lifetime. Once an opening from
+    /// after `began` is known, the PR is the task's again, with all that this
+    /// lifetime has on it.
+    pub async fn returns(
+        &mut self,
+        hub: &dyn Hub,
+        o: &Observation,
+        began: u64,
+    ) -> anyhow::Result<Option<Pull>> {
+        let new = || Pull::former(o.number, began);
+        let pull = self.former.entry(o.number).or_insert_with(new);
+        pull.apply(hub, o).await?;
+        if !pull.returned() {
+            return Ok(None);
+        }
+        Ok(self.former.remove(&o.number))
+    }
+
     // A closed PR that did not merge gives way to the task's next one.
     fn follow(&mut self) -> bool {
         if let Some(p) = &self.pull
@@ -324,7 +352,7 @@ impl History {
     fn unnamed_after(&self, pull: &Pull) -> u64 {
         self.others
             .range(..pull.number)
-            .filter_map(|(_, p)| p.gave_way(pull.first()))
+            .filter_map(|(_, p)| p.gave_way(pull.began()))
             .fold(self.followed_from, u64::max)
     }
 

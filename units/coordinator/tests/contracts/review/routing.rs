@@ -363,6 +363,30 @@ async fn empty_history_takes_a_change_through_both_reviews() {
 }
 
 #[tokio::test]
+async fn receipts_from_before_a_close_count_once_the_pr_opens_again() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    play(&ctx, &receipt(&asks(&p)[1], 42, CARBON, "clean")).await;
+    let mut close = pr(50, "opened", HEAD, None);
+    close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    for m in [
+        close,
+        pr(51, "opened-with-files", HEAD, Some(12)),
+        pr(52, "read", HEAD, Some(12)),
+        pr(53, "unlabelled", HEAD, None),
+        ready(54, HEAD, Some(40)),
+    ] {
+        play(&ctx, &m).await;
+    }
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 54);
+    assert_eq!(asks(&p).len(), 2);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
 async fn a_writer_cannot_take_sol_even_if_the_model_matches_the_dated_selector() {
     for (day, issued) in [(14, false), (14, true), (19, false), (19, true)] {
         let (p, unit, ctx, m) = setup_route(day, false, false).await;
