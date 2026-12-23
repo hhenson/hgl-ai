@@ -42,10 +42,24 @@ prompts, and the account's connectors can send mail.
   start of the CLI. The CLI connects them late, so its start event does not list them.
 - `--strict-mcp-config` keeps out the servers of the user, the project and plugins too.
   Servers in an `--mcp-config` would stay, but no role's profile can name one yet.
-- The CLI's own tools that reach the account's cloud sessions (`RemoteTrigger`,
-  `SendMessage`, `ListAgents`) are not MCP servers and stay.
+  `claude -p /usage` has the flag too.
 
-The stand-in refuses a start without the first, and a run without the second.
+The stand-in refuses a start without the first, and a run or `/usage` without the second.
+
+## The CLI's tools that reach other sessions
+
+They are not MCP servers, so the switches above leave them (hgl-ai#3684).
+
+- `RemoteTrigger` and `ListAgents` are denied (`--disallowedTools`), for subagents too. A
+  cloud task that `RemoteTrigger` creates can get the account's connectors, mail among
+  them, even with the connectors off here.
+- `SendMessage` stays, for a run's own subagents. Without `ListAgents` it still reaches a
+  session whose name it is given, and the CLI has no rule for that part. A `PreToolUse`
+  hook in `--settings` refuses every address but `main` (the run itself) and an agentId,
+  so a run continues a subagent by agentId, not by name. The settings also hold
+  `disableAllHooks: false`, or a checkout's own could turn the hook off.
+
+The stand-in refuses a run without the denied tools. `tests/seat.rs` runs the hook.
 
 ## Frame for the next adaptors
 

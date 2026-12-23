@@ -296,7 +296,8 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
     }
     let account =
         claude_login(&run_claude(src, &["auth", "status"]).await?).map_err(|e| Skipped::new(&e))?;
-    let text = run_claude(src, &["-p", "/usage"]).await?;
+    // Nor does this start load the MCP servers of the login's directory (hgl-ai#3686).
+    let text = run_claude(src, &["-p", "/usage", "--strict-mcp-config"]).await?;
     let now = Utc::now();
     let parsed = claude_usage(&text, now);
     Ok(UsageRecord {
