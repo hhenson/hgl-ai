@@ -1,6 +1,6 @@
 //! The search in the copy of the issues' text (hgl-ai#3982).
 use super::*;
-use crate::http::{Reply as Page, Transport as _};
+use crate::http::Reply as Page;
 use hgl_ai_kit::{Clock, Draft, Message, Place, Reply, State, Time, clock::utc_stamp};
 use std::sync::Mutex as Lock;
 
