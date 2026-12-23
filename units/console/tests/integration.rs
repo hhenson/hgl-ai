@@ -66,7 +66,11 @@ fn layout() -> Layout {
 
 /// The good examples of a contract, by their file's name.
 fn examples(contract: &str) -> impl Iterator<Item = (String, Value)> {
-    let unit = contract.split('.').nth(1).unwrap();
+    // `alive.v1` is of no unit.
+    let unit = match contract.split('.').collect::<Vec<_>>()[..] {
+        [_, _] => "common",
+        ref id => id[1],
+    };
     let dir = format!("{unit}/{contract}.examples/ok/");
     CONTRACTS.iter().filter_map(move |(name, text)| {
         let file = name.strip_prefix(&dir)?.strip_suffix(".json")?;
@@ -185,13 +189,13 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.state.host", "doc.state.host.v1"),
         ("doc.state.thread", "doc.state.thread.v2"),
         ("doc.deploy.host", "doc.deploy.host.v1"),
+        ("doc.rules.alive", "alive.v1"),
+        ("doc.bridge.alive", "alive.v1"),
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
-        ("doc.rules.alive", "alive.v1"),
-        ("doc.bridge.alive", "alive.v1"),
     ] {
         // The bridge has an identity for each host.
         let unit = match of.split('.').nth(1).unwrap() {
@@ -258,12 +262,18 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         .expect(&said)
         .to_owned();
 
-    // The page's data are the documents.
+    // The page's data are the documents, and that the console itself runs.
     let mut page = Page::open(&address);
+    let sign = |p: &Page| {
+        let mut names = p.docs.keys();
+        names.find(|n| n.starts_with("doc.console.alive.")).cloned()
+    };
     page.until(|p| {
         let sources = p.status["sources"].as_object();
-        sources.is_some_and(|s| s.values().all(Value::is_null))
+        sign(p).is_some() && sources.is_some_and(|s| s.values().all(Value::is_null))
     });
+    let runs = page.docs.remove(&sign(&page).unwrap()).unwrap();
+    assert_eq!(runs["unit"], "console");
     let order = json!({ "queue_priority": fleet["queue_priority"] });
     assert_eq!(page.docs.remove("doc.rules.rules"), Some(order));
     let (shown, rest): (Map<_, _>, Map<_, _>) =
