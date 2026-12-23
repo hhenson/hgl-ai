@@ -437,11 +437,12 @@ mod tests {
             }
             fs::write(host.file("installer"), "installer").unwrap();
             fs::write(host.file("console"), "console 1").unwrap();
-            fs::write(
-                host.file("unit.toml"),
-                include_str!("../../../console/unit.toml"),
-            )
-            .unwrap();
+            // The console is for Linux alone, and these tests run on every host.
+            let manifest = include_str!("../../../console/unit.toml");
+            let mut manifest: toml::Table = toml::from_str(manifest).unwrap();
+            let here = crate::client::platform();
+            manifest.insert("platforms".into(), vec![here].into());
+            fs::write(host.file("unit.toml"), manifest.to_string()).unwrap();
             host.plan("port = 900\n[settings.sign_in]\nusers = []\n");
             host
         }

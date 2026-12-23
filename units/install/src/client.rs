@@ -349,7 +349,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     Ok(())
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos-arm64"
     } else if cfg!(target_arch = "aarch64") {
