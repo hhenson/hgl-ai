@@ -179,8 +179,8 @@ const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
 /** The round, behind the step in words. A correction belongs to no review yet. */
 function rounds({ round, state }) {
   if (!round) return "";
-  if (state?.name === "FIXING") return `, after review ${round}`;
-  return round > 1 ? `, round ${round}` : "";
+  if (state?.name === "FIXING") return `, after review\u00a0${round}`;
+  return round > 1 ? `, round\u00a0${round}` : "";
 }
 
 /** `title` is the issue's, from the task's thread. */
@@ -476,11 +476,16 @@ export function runs(docs, status) {
     const steps = r.steps ?? [];
     const issue = p?.task.issue ?? r.issue;
     const running = steps.filter((s) => s.status === "running").map((s) => s.name);
+    const key = `${p?.task.repo ?? r.repo}.${issue}`;
+    const { says, area } = sentence(titled(docs, key));
     return {
       id,
+      key: docs[TASK + key] ? key : null,
+      title: says,
+      area,
       kind,
       // The first unit of hgl-ai has the name of the whole repository.
-      of: r.unit && r.unit !== "repository" ? `${r.repo}, ${r.unit}` : r.repo,
+      of: r.unit && r.unit !== "repository" && r.unit !== r.repo ? `${r.repo}, ${r.unit}` : r.repo,
       why: PURPOSES[r.purpose] ?? r.purpose ?? r.kind ?? "",
       issue: issue ? { name: `${r.repo}#${issue}`, url: link(status.issue_url, r.repo, issue) } : null,
       status: STATUS[r.status] ?? r.status,
@@ -489,6 +494,7 @@ export function runs(docs, status) {
       // No count of the steps: those that the change does not need are in it.
       now: running.length ? running : p?.step ? [p.step] : [],
       usual: p?.usual ? length(p.usual * 1000) : "",
+      usualMs: p?.usual ? p.usual * 1000 : null,
       unneeded: steps.filter((s) => s.status === "skipped" && leftOut(s)).map((s) => s.name),
       untested: (r.test_plan ?? []).filter(leftOut).map((s) => s.name),
       host: r.host,
