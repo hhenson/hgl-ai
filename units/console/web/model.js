@@ -675,6 +675,45 @@ export function accounts(docs) {
     .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
 }
 
+/** How long a window is, by its name; `null` for one whose name does not say it. */
+function span(window) {
+  const minutes = /^(\d+)m$/.exec(window)?.[1];
+  return { "5h": 5 * 3_600_000, week: 7 * 86_400_000 }[window] ?? (minutes ? minutes * 60_000 : null);
+}
+
+/**
+ * Each account in short: its longest window with the use that would last until the reset
+ * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ */
+export function allowances(docs, now) {
+  const bound = new Map();
+  for (const [, t] of under(docs, TASK)) {
+    if (t.closed_at || t.state?.name === "DONE") continue;
+    for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
+  }
+  return accounts(docs).map((x) => {
+    const a = docs[ACCOUNT + x.id];
+    const windows = a.buckets.map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
+    const all = windows.filter((w) => w.scope === "all");
+    const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
+    const left = main?.long && main.resets ? time(main.resets) - now : null;
+    const pace = left === null || left < 0 || left > main.long ? null : 100 * (1 - left / main.long);
+    // Spent for all its models. Of several windows the last reset counts.
+    const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
+      ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
+      .filter((r) => r === null || time(r) > now).sort().at(-1);
+    const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
+    return {
+      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      others: windows.filter((w) => w !== main),
+      workers: bound.get(a.login) ?? 0,
+      spent: Boolean(x.limit) || spent !== undefined,
+      until: spent ?? null,
+      soon: soon ?? null,
+    };
+  });
+}
+
 /** When a time is, seen from now. */
 export function when(stamp, now) {
   const at = time(stamp);
@@ -688,5 +727,7 @@ export function clock(ms, now, locale = []) {
   const [at, today] = [new Date(ms), new Date(now)];
   const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (at.toDateString() === today.toDateString()) return time;
+  // Of the days around today the weekday says enough.
+  if (Math.abs(ms - now) < 6 * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
 }

@@ -283,8 +283,9 @@ test("a time of today is the time alone, 24 hours, in the reader's zone", () => 
     assert.equal(at("20261223T133000Z"), "17:30");
     // Midnight is the zone's own, and it is 00, not 24.
     assert.equal(at("20261222T201500Z"), "00:15");
-    assert.equal(at("20261222T195900Z"), "Dec 22, 2026, 23:59");
-    assert.equal(at("20261223T201500Z"), "Dec 24, 2026, 00:15");
+    assert.equal(at("20261222T195900Z"), "Tue 23:59");
+    assert.equal(at("20261223T201500Z"), "Thu 00:15");
+    assert.equal(at("20261212T081500Z"), "Dec 12, 2026, 12:15");
     assert.equal(at(null), "");
   } finally {
     if (zone === undefined) delete process.env.TZ;
@@ -384,4 +385,33 @@ test("a question has its options, what it holds up and what came of its answer",
   ]);
   assert.deepEqual(model.found(over, " GONE  drop ").map((q) => q.id), ["q-3"]);
   assert.equal(model.found(over, "").length, 4);
+});
+
+test("an account in short has its even pace, its workers and whether it is spent", () => {
+  const bucket = (window, used_pct, resets_at, scope = "all") => ({ scope, window, used_pct, ...(resets_at && { resets_at }) });
+  const account = (login, buckets, more) => [`doc.usage.account.${login}`, { runtime: "claude", account: login, login, host: "host-a", observed_at: "20261223T115900Z", buckets, ...more }];
+  const works = (n, account, state = "CODING") => task(n, { name: state, since: "20261223T100000Z" }, { workers: [{ worker: { role: "impl" }, account, model: "m" }] });
+  const all = {
+    ...docs(works(1, "a"), works(2, "a"), works(3, "a", "DONE"), works(4, "b")),
+    ...Object.fromEntries([
+      // The week ends in 42 of its 168 hours.
+      account("a", [bucket("5h", 20, "20261223T140000Z"), bucket("week", 50, "20261225T060000Z")], { forecast: [{ scope: "all", window: "week", spent_at: "20261226T000000Z" }] }),
+      account("b", [bucket("5h", 100, "20261223T140000Z"), bucket("week", 60, "20261225T060000Z"), bucket("week", 100, "20261225T060000Z", "opus")]),
+      account("c", [bucket("month", 90)], { forecast: [{ scope: "all", window: "month", spent_at: "20261224T000000Z" }] }),
+      account("d", [], { limit_reached: "primary" }),
+      account("e", [bucket("week", 100, "20261223T110000Z")]),
+    ]),
+  };
+  const rows = model.allowances(all, NOW);
+  assert.deepEqual(rows.map((x) => [x.name, x.main?.name, x.pace, x.workers, x.spent, x.until, x.soon]), [
+    // It lasts beyond its reset, so nothing is said of the forecast.
+    ["a", "Week", 75, 2, false, null, null],
+    // One model's window does not spend the account.
+    ["b", "Week", 75, 1, true, "20261223T140000Z", null],
+    ["c", "Month", null, 0, false, null, "20261224T000000Z"],
+    ["d", undefined, null, 0, true, null, null],
+    // Read before its reset, which has passed.
+    ["e", "Week", null, 0, false, null, null],
+  ]);
+  assert.deepEqual(rows[1].others.map((w) => w.name), ["5 hours", "Week, opus"]);
 });

@@ -10,6 +10,19 @@ function h(tag, attributes, ...children) {
   return e;
 }
 
+const BAR = document.createElement("template");
+BAR.innerHTML = `<svg class="bar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="all" y="2" width="100" height="6"/><rect class="used" y="2" height="6"/><rect class="pace" width="1" height="10"/></svg>`;
+
+/** A bar of `used` percent, with a mark at `pace`. The page's policy allows no inline style. */
+function bar(used, pace, full) {
+  const e = BAR.content.firstElementChild.cloneNode(true);
+  if (full) e.classList.add("full");
+  e.querySelector(".used").setAttribute("width", Math.min(100, used));
+  if (pace === null) e.querySelector(".pace").remove();
+  else e.querySelector(".pace").setAttribute("x", Math.min(99, pace));
+  return e;
+}
+
 const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
 const now = () => Date.now() + state.offset;
 const clock = (stamp) => model.clock(typeof stamp === "number" ? stamp : model.time(stamp), now());
@@ -197,6 +210,25 @@ function questionsView() {
   ];
 }
 
+const allowance = (x) =>
+  h("li", { class: "card" },
+    h("div", { class: "ends" }, h("b", null, x.name), h("strong", null, x.main ? `${Math.round(x.main.used)}%` : "")),
+    x.main ? [
+      bar(x.main.used, x.pace, x.spent),
+      h("small", null, [x.main.name, x.pace !== null && `${Math.round(x.pace)}% would last`].filter(Boolean).join(", ")),
+      h("small", null, x.main.resets ? `resets ${clock(x.main.resets)}` : "reset not stated"),
+    ] : h("small", null, "No window is stated."),
+    x.others.length ? h("small", null, x.others.map((w) => `${w.name} ${Math.round(w.used)}%`).join(", ")) : null,
+    x.spent ? h("small", { class: "bad" }, x.until ? `✕ Spent until ${clock(x.until)}` : "✕ Its limit is reached")
+      : x.soon ? h("small", { class: "warn" }, `▲ Spent by ${clock(x.soon)} at this pace`) : null,
+    h("small", null, x.workers ? some(x.workers, "worker") : "no worker"));
+
+function allowancesView() {
+  const all = model.allowances(state.docs, now());
+  return h("section", { class: "late" }, h("h2", null, "AI accounts ", h("small", null, "the line marks the use that lasts until the reset ", h("a", { href: "#accounts" }, "all windows"))),
+    all.length ? h("ul", { class: "strip" }, all.map(allowance)) : h("p", { class: "empty card" }, "No account has been read."));
+}
+
 const MOST = 5;
 
 /** A build or test run that is going: what it is for, its time against the usual one, its step. */
@@ -243,6 +275,7 @@ function tasksView() {
           queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
+    allowancesView(),
     h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
       day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];
