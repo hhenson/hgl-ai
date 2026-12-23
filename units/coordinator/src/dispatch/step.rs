@@ -159,7 +159,7 @@ pub(super) async fn held(hub: &dyn Hub, w: &Worker, b: &Binding) -> Result<Optio
 }
 
 /// The decision of the binding in force.
-fn bound_by(doc: &Value) -> Option<&str> {
+pub(super) fn bound_by(doc: &Value) -> Option<&str> {
     let mut bindings = doc["bindings"].as_array()?.iter().rev();
     bindings.find(|b| b["void"] != true)?["step"].as_str()
 }
@@ -508,6 +508,7 @@ impl Dispatch {
                 replay: None,
                 scope: None,
                 asked: Some(asked.clone()),
+                resent: None,
                 worker,
                 class,
                 choice: Ok(pick),

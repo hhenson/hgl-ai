@@ -61,7 +61,8 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
                 owed: None,
             }
         }
-        // The account's limit is not the worker's fault, nor the task's.
+        // The account's limit is not the worker's fault, nor the task's. Its
+        // request goes out again by itself (quota.rs).
         "failed" if b["outcome"] != "quota" => Halt::Failed,
         _ => return None,
     };
@@ -101,7 +102,7 @@ fn turn_at(doc: &Value, m: &Message) -> Option<String> {
 impl Row {
     /// Whether the implementor's Ready at this head waits for review, signoff
     /// or landing. One that was sent back does not.
-    fn in_hand(&self, head: Option<&str>) -> bool {
+    pub(super) fn in_hand(&self, head: Option<&str>) -> bool {
         if self.review.awaits_record() {
             return true;
         }
@@ -118,15 +119,15 @@ impl Row {
         !back && !refused
     }
 
-    /// The head that this reviewer was asked to review, if that request stands,
-    /// its turn took it in and no receipt answers it. The turn can name a note
-    /// that the row does not have as sent yet, after a cut.
-    async fn owed_review(
+    /// The review request that this reviewer was given, if it stands, its turn
+    /// took it in and no receipt answers it. The turn can name a note that the
+    /// row does not have as sent yet, after a cut.
+    pub(super) async fn owed_review(
         &self,
         hub: &dyn Hub,
         worker: &Worker,
         notes: &Value,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<&Order>> {
         // A repeat of the request can be out before it takes its place.
         let repeat = self.stepped.as_ref().and_then(|s| s.open_review());
         let mut orders = repeat.into_iter().chain(&self.routing.review);
@@ -139,7 +140,7 @@ impl Row {
             return Ok(None);
         };
         let answered = self.answered(hub, order).await?;
-        Ok((!answered).then(|| order.intent.head.clone()))
+        Ok((!answered).then_some(order))
     }
 }
 
@@ -316,7 +317,8 @@ impl Dispatch {
         if let Halt::Idle { owed, .. } = &mut halt
             && crate::worker::review(&worker.role)
         {
-            *owed = row.owed_review(hub, &worker, &m.body["notes"]).await?;
+            let order = row.owed_review(hub, &worker, &m.body["notes"]).await?;
+            *owed = order.map(|o| o.intent.head.clone());
             if owed.is_none() {
                 return Ok(());
             }
