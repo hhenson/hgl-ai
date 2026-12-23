@@ -10,6 +10,7 @@ const STATUS = {
   landed_hours: 24,
 };
 const task = (issue, state, more = {}) => ({ repo: "demo", issue, ...(state && { state }), ...more });
+const WORKERS = [{ worker: { role: "impl" }, model: "claude-opus-5-5", account: "claude-a", host: "host-a" }];
 const docs = (...tasks) =>
   Object.fromEntries(tasks.map((t) => [`doc.state.task.${t.repo}.${t.issue}`, t]));
 const shown = ({ active, queue, landed }) =>
@@ -21,7 +22,7 @@ test("each task is in one group, by its state", () => {
   const all = docs(
     task(1, { name: "CODING", since: at }),
     task(2, { name: "LANDING", since: "20261223T090000Z" }),
-    task(3, waiting("owner")),
+    task(3, waiting("owner"), { workers: WORKERS }),
     task(4, waiting("review")),
     task(5, waiting("room")),
     task(6, { name: "QUEUED", since: at }, { queue: { priority: false, created_at: "2026-12-20T00:00:00Z" } }),
@@ -29,15 +30,51 @@ test("each task is in one group, by its state", () => {
     task(8, { name: "DONE", since: at }, { landed: { place: 9 } }),
     task(9, { name: "DONE", since: "20261222T100000Z" }, { landed: { place: 8 } }),
     task(10, { name: "DONE", since: at }, { closed_at: "2026-12-23T10:00:00Z" }),
+    task(11, waiting("owner"), { queue: { priority: false, created_at: "2026-12-21T00:00:00Z" } }),
+    task(12, waiting("owner"), { workers: [] }),
   );
   assert.deepEqual(shown(model.tasks(all, STATUS, NOW)), {
     // First what waits for a person, then the nearest to landing.
     active: ["demo#3", "demo#2", "demo#4", "demo#1"],
     // A task that only waits for a free place is no question to a person.
-    queue: ["demo#6", "demo#5"],
+    queue: ["demo#6", "demo#11", "demo#5", "demo#12"],
     landed: ["demo#8"],
   });
   assert.equal(model.tasks(all, STATUS, NOW).unready, 1);
+});
+
+test("a task that is parked without a worker waits for a place, and one with a worker for a person", () => {
+  const parked = { name: "WAITING", for: "owner", since: "20261223T100000Z", detail: "claude-a: account limit" };
+  const all = docs(task(1, parked), task(2, parked, { workers: WORKERS }));
+  const { active, queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(queue.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#1", "Waits for a free place", "claude-a: account limit", false]]);
+  assert.deepEqual(active.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#2", "Waits for a person", "claude-a: account limit", true]]);
+  // Its own page says the same.
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Waits for a free place");
+  // So does its story, for the time before it had a worker.
+  const at = (time, kind, from, to, reason) => ({ kind, at: `20261223T${time}Z`, change: { from, to, for: reason } });
+  const rows = [
+    at("080000", "evt.coordinator.decision", "QUEUED", "WAITING", "owner"),
+    at("090000", "evt.bridge.seat", "WAITING", "WAITING", "turn"),
+    at("091000", "evt.bridge.turn", "WAITING", "CODING"),
+    at("100000", "evt.roles.blocked", "CODING", "WAITING", "owner"),
+    at("110000", "evt.bridge.turn", "WAITING", "CODING"),
+  ];
+  const waits = (rows) => model.story(rows, [], NOW).rounds[0].steps.map((s) => s.waits.map((w) => w.for));
+  assert.deepEqual(waits(rows), [["for a free place", "for its next turn to start"], ["for a person"]]);
+  // A timeline whose beginning is gone still tells that there was a worker.
+  assert.deepEqual(waits(rows.slice(3)), [["for a person"]]);
+});
+
+test("a fault that is mended says so, by the priority in its title", () => {
+  const titles = ["[P2] v3 builder: a retry loses its error (#7)", "P1 — A set loses a member", "P0: the release fails", "[P2/P3] v3 lander — late answers", "v3 kit: a clock", "P4x is a name"];
+  const row = (title, t) => model.row("demo.7", task(7, t.state, t), STATUS, title).title;
+  const landed = { state: { name: "DONE", since: "20261223T100000Z" }, landed: { place: 9 } };
+  assert.deepEqual(titles.map((t) => row(t, landed)),
+    ["Fixed: A retry loses its error", "Fixed: A set loses a member", "Fixed: The release fails", "Fixed: Late answers", "A clock", "P4x is a name"]);
+  // Until it has landed, nothing is fixed.
+  assert.equal(row(titles[0], { state: { name: "CODING" } }), "A retry loses its error");
+  assert.equal(row("", landed), "demo#7");
 });
 
 test("the queue is in the order of hgl-ai status", () => {
@@ -320,7 +357,7 @@ test("a question has its options, what it holds up and what came of its answer",
   const options = [{ label: "a", line: "Keep it", consequence: "Nothing changes." }, { label: "b", line: "Drop it" }];
   const answer = { choice: "accept", at: "20261223T110000Z", note: "but slowly" };
   const all = {
-    ...docs(task(7, { name: "WAITING", for: "owner", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    ...docs(task(7, { name: "WAITING", for: "owner", since: "20261223T100000Z" }, { workers: WORKERS }), task(8, { name: "CODING", since: "20261223T100000Z" })),
     "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
     ...Object.fromEntries([
       ask("q-1", { created_at: "20261223T080000Z", issue: "demo#8" }),
