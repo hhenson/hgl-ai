@@ -21,6 +21,17 @@ pub struct TurnInput<'a> {
     pub capture: bool,
 }
 
+/// No MCP server but the CLI's own (hgl-ai#3661): not the account's apps, mail among
+/// them, nor a plugin's, nor those of the binding's `config.toml`. That file also holds
+/// the trust without which a project's servers do not start.
+const NO_MCP: &[&str] = &[
+    "--disable",
+    "apps",
+    "--disable",
+    "plugins",
+    "--ignore-user-config",
+];
+
 /// The command line; the caller adds the login's directory.
 pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]) -> CmdSpec {
     let mut a: Vec<OsString> = Vec::new();
@@ -32,6 +43,7 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     // `--strict-config`: a CLI that does not know a setting below fails the turn
     // instead of ignoring it.
     s(&mut a, &["--json", "--strict-config"]);
+    s(&mut a, NO_MCP);
     s(&mut a, &["-m", t.model]);
     s(&mut a, &["-c", super::FILE_STORE]);
     if let Some(e) = t.effort {
@@ -129,6 +141,11 @@ mod tests {
             "exec",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--ignore-user-config",
             "-m",
             "gpt-6.1-sol",
             "-c",
@@ -154,6 +171,11 @@ mod tests {
             "resume",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
+            "--disable",
+            "plugins",
+            "--ignore-user-config",
             "-m",
             "gpt-6.1-sol",
             "-c",

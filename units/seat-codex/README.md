@@ -31,6 +31,12 @@ profiles cannot nest. Every command would then fail while the turn still ends we
 `--writable`, as the contract has it, but it grants nothing. **Without cap,
 `seat-codex run` is unconfined**, as `seat-claude run` is.
 
+A run has no MCP server but the CLI's own (#3661): `--disable apps` turns off the
+account's apps, mail among them, `--disable plugins` those of plugins, and
+`--ignore-user-config` those of the binding's `config.toml`. That file also holds the
+trust without which a checkout's `.codex/config.toml` is not read. No role's profile can
+name a server yet. The stand-in refuses a run without the three.
+
 Each binding keeps its own dated rollouts, session tag and captures.
 
 `usage` asks `codex app-server` for the login's current limits
