@@ -30,6 +30,41 @@ fn own_tree(e: &Event) -> Option<String> {
 }
 
 type TreeKey = (String, Task, String, bool);
+type Login = (String, String);
+
+/// What a limited seat waits for. The contract has no `on` for an account,
+/// so the detail names it, with the time its spent windows are over.
+fn account_wait(login: &Login, reading: Option<&Value>, model: &str, now: &str) -> String {
+    let name = match login.1.as_str() {
+        "" => "its account".to_owned(),
+        name => format!("account {name}"),
+    };
+    match reading.and_then(|v| spent_until(v, model, now)) {
+        Some(at) => format!("{name}, spent until {at}"),
+        None => format!("{name}, which is spent"),
+    }
+}
+
+// Stamps of one form order as text. The latest reset counts, since each spent
+// window bars the model. One with no known reset leaves the time unknown.
+fn spent_until(reading: &Value, model: &str, now: &str) -> Option<String> {
+    let ours = |w: &&Value| w["scope"] == "all" || w["scope"] == model;
+    let ended = rows(&reading["exhaustion"]);
+    let mut until: Option<&str> = None;
+    for w in ended.iter().filter(ours) {
+        until = until.max(w["resets_at"].as_str().filter(|&at| at > now));
+    }
+    let full = |w: &&Value| w["used_pct"].as_f64() >= Some(100.0);
+    for w in rows(&reading["buckets"]).iter().filter(ours).filter(full) {
+        let same = |e: &Value| e["scope"] == w["scope"] && e["window"] == w["window"];
+        match w["resets_at"].as_str() {
+            Some(at) => until = until.max(Some(at).filter(|&at| at > now)),
+            None if ended.iter().any(same) => {}
+            None => return None,
+        }
+    }
+    until.map(str::to_owned)
+}
 
 pub(super) struct Binding {
     pub row: Value,
@@ -50,6 +85,10 @@ pub struct Fleet {
     tree_seats: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
+    // The last reading of each login, by host and login name.
+    logins: BTreeMap<Login, Value>,
+    // The seats that the bridge last called limited, with their login.
+    limited: BTreeMap<String, Login>,
     // Questions that the operator closed. A thread never opens again.
     pub(super) closed_asks: BTreeSet<String>,
     pub(super) requests: requests::Requests,
@@ -309,6 +348,7 @@ impl Fleet {
                     }
                 }
             }
+            "evt.bridge.account" => self.login(e, out),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
@@ -419,6 +459,7 @@ impl Fleet {
             if b["phase"] == "started" {
                 remove(s, &["held"]);
                 self.bridge_waits.remove(&key);
+                self.limited.remove(&key);
                 self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
@@ -444,8 +485,27 @@ impl Fleet {
             let wait = match state {
                 "held" => Some(json!({"on":"hold","since":e.at,"detail":b["held"]["reason"]})),
                 "waiting" => Some(json!({"on":"seat","since":e.at})),
+                "limited" => {
+                    let account = b["account"].as_str().or(b["binding"]["account"].as_str());
+                    let login = (
+                        text(&b["host"]).to_owned(),
+                        account.unwrap_or_default().to_owned(),
+                    );
+                    let reading = self.logins.get(&login);
+                    let detail = account_wait(&login, reading, text(&s["model"]), &e.stamp);
+                    // Each beat repeats the state. The wait began at the first.
+                    let since = self
+                        .limited
+                        .insert(key.clone(), login)
+                        .and_then(|_| self.bridge_waits.get(&key))
+                        .map_or_else(|| json!(e.at), |wait| wait["since"].clone());
+                    Some(json!({"on":"seat","since":since,"detail":detail}))
+                }
                 _ => None,
             };
+            if state != "limited" {
+                self.limited.remove(&key);
+            }
             if let Some(wait) = wait {
                 self.bridge_waits.insert(key.clone(), wait);
             } else {
@@ -481,6 +541,30 @@ impl Fleet {
                 emit(c, e, out);
             }
         }
+    }
+    // A reading can follow the seat's notice. It moves the time of the wait,
+    // never its start, and ends no wait: the bridge says when the seat may run.
+    fn login(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
+        // A login that is not signed in is stated without its host.
+        let host = e.b["host"]
+            .as_str()
+            .or_else(|| e.msg.env.sender.split_once('.').map(|(_, host)| host));
+        let Some(host) = host else { return };
+        let login = (host.to_owned(), text(&e.b["login"]).to_owned());
+        let reading = pick(e.b, &["buckets", "exhaustion"]);
+        for (key, _) in self.limited.iter().filter(|(_, l)| **l == login) {
+            let (Some(s), Some(wait)) = (self.seats.get_mut(key), self.bridge_waits.get_mut(key))
+            else {
+                continue;
+            };
+            let detail = account_wait(&login, Some(&reading), text(&s["model"]), &e.stamp);
+            if wait["detail"] != detail {
+                wait["detail"] = json!(detail);
+                project_wait(s, self.requests.visible(key), Some(&*wait));
+                emit(s, e, out);
+            }
+        }
+        self.logins.insert(login, reading);
     }
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
         let Ok(Some(request)) = &e.request else {

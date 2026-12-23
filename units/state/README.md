@@ -60,6 +60,9 @@ correlates a result with its ask, within that seat and task.
 
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
+The wait of a `limited` seat is on `seat`, the nearest value the contract has.
+Its `detail` names the account and, where a reading gives it, when the
+account's spent windows are over. A later `evt.bridge.account` corrects that time.
 Replay retains the other asks. A release verdict ends its test wait.
 Recovery can publish an older start late. State compares distinct stored
 start stamps from one tester first, then matching run starts in EVT order.
