@@ -66,6 +66,8 @@ pub struct Stage {
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
     limits: Option<Limits>,
+    /// The workers' forge user, from `install landing` alone.
+    worker: Option<crate::worker::Worker>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -154,6 +156,8 @@ pub struct Settings {
     pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<crate::worker::Worker>,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -773,6 +777,13 @@ impl Host {
         if let Some(limits) = s.limits {
             limits.validate()?;
             settings.limits = limits;
+        }
+        if let Some(worker) = s.worker.clone() {
+            ensure!(
+                worker.file.starts_with(&self.home),
+                "the workers' login file belongs under this home"
+            );
+            settings.worker = Some(worker);
         }
         self.managed.destination(&self.base.join("bin"))?;
         let layout = crate::hub::contracts()?;

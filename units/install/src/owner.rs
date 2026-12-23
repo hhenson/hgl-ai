@@ -7,13 +7,14 @@ use crate::{
     client::{Policy, Repin, digest},
     receiver,
     sys::{Cmd, System},
+    worker::{Login, Worker, basic},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     num::NonZeroU32,
@@ -55,6 +56,13 @@ fn step_wait() -> String {
 fn adaptor_user() -> String {
     "v3-forge".into()
 }
+fn worker_user() -> String {
+    "v3-worker".into()
+}
+/// Where the go-live kit put the login that this one replaces (#2426).
+fn worker_file() -> String {
+    "~/.config/hgl-v3/worker.git".into()
+}
 fn feed_rows() -> NonZeroU32 {
     const { NonZeroU32::new(500).unwrap() }
 }
@@ -89,8 +97,8 @@ const READS: [&str; 14] = [
 const LIBEXEC: &str = "/usr/local/libexec/hgl-v3";
 /// Work directories of a run, removed at its end or by the next one.
 const WORK: &str = ".run-";
-/// The rights of each token (FORGE-4). The lander only pushes with Git.
-const LANDER_SCOPES: &str = "write:repository";
+/// The rights of each token (FORGE-4). The lander and the workers only push with Git.
+const PUSH_SCOPES: &str = "write:repository";
 const ADAPTOR_READS: &str = "read:user,read:issue,read:repository";
 /// It makes pull requests, and sets their tier label, only where a Ready may write.
 const ADAPTOR_WRITES: &str = "read:user,write:issue,write:repository";
@@ -136,6 +144,15 @@ struct Forges {
     /// The adaptor's own user. The lander's is `receiver.lander`.
     #[serde(default = "adaptor_user")]
     adaptor: String,
+    /// The workers' own user. It pushes the task branches.
+    #[serde(default = "worker_user")]
+    worker: String,
+    /// The login of that user, which Git of the v3 user reads.
+    #[serde(default = "worker_file")]
+    worker_file: String,
+    /// `owner/name` of each further repository that a build reads.
+    #[serde(default)]
+    worker_reads: Vec<String>,
     /// So many of the newest rows of a repository's activity feed are compared,
     /// to find accounts whose pushes the adaptor cannot see.
     #[serde(default = "feed_rows")]
@@ -145,6 +162,9 @@ impl Default for Forges {
     fn default() -> Self {
         Self {
             adaptor: adaptor_user(),
+            worker: worker_user(),
+            worker_file: worker_file(),
+            worker_reads: Vec::new(),
             feed_rows: feed_rows(),
         }
     }
@@ -187,6 +207,7 @@ struct Stage<'a> {
     user: &'a str,
     endpoint: &'a str,
     landing: Policy,
+    worker: Worker,
     program: &'a BTreeMap<String, toml::Table>,
 }
 
@@ -210,11 +231,12 @@ struct Forge {
     access: access::Request,
 }
 
-/// The three files that hold what this command makes for v3's services.
+/// The files that hold what this command makes for v3's services.
 struct Secrets {
     lander: PathBuf,
     adaptor: PathBuf,
     hook: PathBuf,
+    worker: PathBuf,
 }
 
 /// What a later run needs to end a replacement of the landing rules.
@@ -428,8 +450,7 @@ impl Plan {
     }
 
     fn secrets(&self, home: &str) -> Result<Secrets> {
-        let path = |unit: &str, keys: &[&str]| -> Result<PathBuf> {
-            let text = self.word(unit, keys)?;
+        let under = |text: &str, what: String| -> Result<PathBuf> {
             let path = match text.strip_prefix("~/") {
                 Some(rest) => Path::new(home).join(rest),
                 None => text.into(),
@@ -439,18 +460,23 @@ impl Plan {
                 .all(|c| matches!(c, Component::Normal(_) | Component::RootDir));
             ensure!(
                 plain && path.starts_with(home) && path != Path::new(home),
-                "program.{unit}.settings.{} must be under {home}",
-                keys.join(".")
+                "{what} must be under {home}"
             );
             Ok(path)
+        };
+        let path = |unit: &str, keys: &[&str]| {
+            let what = format!("program.{unit}.settings.{}", keys.join("."));
+            under(self.word(unit, keys)?, what)
         };
         let made = Secrets {
             lander: path("lander", &["forge", "credential"])?,
             adaptor: path("forge", &["token_file"])?,
             hook: path("forge", &["secret_file"])?,
+            worker: under(&self.forge.worker_file, "forge.worker_file".into())?,
         };
+        let all = [&made.lander, &made.adaptor, &made.hook, &made.worker];
         ensure!(
-            made.lander != made.adaptor && made.adaptor != made.hook && made.hook != made.lander,
+            all.into_iter().collect::<BTreeSet<_>>().len() == all.len(),
             "two of the services' secret files are the same"
         );
         Ok(made)
@@ -496,6 +522,36 @@ impl Plan {
             }
         }
         Ok(all)
+    }
+
+    /// The workers push where a Ready opens a pull request and where v3 lands.
+    /// Further repositories of the builds they only read.
+    fn worker(&self, writes: &[String], has_token: bool) -> Result<access::User> {
+        let mut own = self.receiver.repositories.clone();
+        own.extend(
+            writes
+                .iter()
+                .filter(|r| !own.contains(r))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let mut all = own.clone();
+        for repo in &self.forge.worker_reads {
+            ensure!(
+                receiver::valid_repository(repo),
+                "forge.worker_reads: {repo:?} is no owner/name"
+            );
+            if !all.contains(repo) {
+                all.push(repo.clone());
+            }
+        }
+        Ok(access::User {
+            name: self.forge.worker.clone(),
+            repositories: all,
+            writes: own,
+            scopes: PUSH_SCOPES.into(),
+            has_token,
+        })
     }
 }
 
@@ -680,7 +736,7 @@ impl Owner<'_> {
         plan: &Plan,
         url: String,
         program: PathBuf,
-        [lander_token, adaptor_token]: [bool; 2],
+        [lander_token, adaptor_token, worker_token]: [bool; 3],
     ) -> Result<Forge> {
         let r = &plan.receiver;
         self.go_on()?;
@@ -734,6 +790,7 @@ impl Owner<'_> {
         let watched = plan.watched()?;
         let writes = plan.writes(&watched)?;
         let events = plan.setting("forge", &["events"])?.as_array();
+        let worker = plan.worker(&writes, worker_token)?;
         let access = access::Request {
             step: Step::Check,
             forge: binary.into(),
@@ -751,7 +808,7 @@ impl Owner<'_> {
                 name: r.lander.clone(),
                 repositories: r.repositories.clone(),
                 writes: r.repositories.clone(),
-                scopes: LANDER_SCOPES.into(),
+                scopes: PUSH_SCOPES.into(),
                 has_token: lander_token,
             },
             adaptor: access::User {
@@ -766,6 +823,8 @@ impl Owner<'_> {
                 writes,
                 has_token: adaptor_token,
             },
+            worker,
+            database: places.1.clone(),
             feed_rows: plan.forge.feed_rows.get(),
             hook: access::Hook {
                 url: plan.word("forge", &["url"])?.into(),
@@ -777,7 +836,8 @@ impl Owner<'_> {
                 secret: None,
             },
         };
-        for name in [&access.lander.name, &access.adaptor.name] {
+        let users = [&access.lander, &access.adaptor, &access.worker];
+        for name in users.map(|u| &u.name) {
             ensure!(account_ok(name), "invalid forge user name {name:?}");
         }
         Ok(Forge {
@@ -792,6 +852,7 @@ impl Owner<'_> {
                 state,
                 repositories: r.repositories.clone(),
                 lander: r.lander.clone(),
+                worker: plan.forge.worker.clone(),
                 url,
                 landing: plan.policy.clone(),
                 settings: r.settings.clone(),
@@ -1352,7 +1413,23 @@ impl Owner<'_> {
         let there = |path: &Path| -> Result<bool> {
             Ok(unread(&plain, &[(String::new(), path.into())])?.is_empty())
         };
-        let has = [there(&secrets.lander)?, there(&secrets.adaptor)?];
+        let git_login = |token: Option<String>, words: &[&str]| -> Result<Vec<String>> {
+            let mut all = vec!["git-login", text(&secrets.worker)?];
+            all.extend(words);
+            let login = Login {
+                api: plan.word("forge", &["api_base"])?.into(),
+                user: plan.forge.worker.clone(),
+                token,
+            };
+            self.go_on()?;
+            self.ask(v3(), &all, serde_json::to_string(&login)?, limit)
+        };
+        let holds = git_login(None, &[])?;
+        let has = [
+            there(&secrets.lander)?,
+            there(&secrets.adaptor)?,
+            holds == [plan.forge.worker.as_str()],
+        ];
         let has_secret = there(&secrets.hook)?;
         for (unit, table) in &plan.program {
             let get = |key: &str| table.get(key).and_then(|v| v.as_str()).unwrap_or_default();
@@ -1493,24 +1570,23 @@ impl Owner<'_> {
                 report!("  made {what}, kept in {}", path.display());
                 Ok(())
             };
-            let fresh = |user: &access::User, path: &Path, git_login: bool| -> Result<()> {
+            let token = |user: &access::User| -> Result<(String, String)> {
                 let label = format!("hgl-v3-{}", &hgl_ai_kit::hub::new_id()[..8]);
                 let cmd = git()
                     .args(["install", "token", &user.name, &label])
                     .secret(serde_json::to_string(&forge.access)?);
                 let token = self.run(cmd, "making a token on the forge")?;
-                let token = access::token(&token)?;
-                // Git takes a token only as a password.
-                let text = if git_login {
-                    use base64::Engine;
-                    let login = format!("{}:{token}", user.name);
-                    let login = base64::engine::general_purpose::STANDARD.encode(login);
-                    format!("Basic {login}\n")
-                } else {
-                    format!("{token}\n")
-                };
                 let what = format!("token {label} of {} ({})", user.name, user.scopes);
-                keep(path, text, &what, user.has_token)
+                Ok((access::token(&token)?.to_owned(), what))
+            };
+            let fresh = |user: &access::User, path: &Path, git: bool| -> Result<()> {
+                let (token, what) = token(user)?;
+                let text = if git {
+                    basic(&user.name, &token)
+                } else {
+                    token
+                };
+                keep(path, format!("{text}\n"), &what, user.has_token)
             };
             let (lander, adaptor) = (&forge.access.lander, &forge.access.adaptor);
             if !lander.has_token {
@@ -1529,6 +1605,29 @@ impl Owner<'_> {
                 let secret = format!("{}{}\n", id(), id());
                 keep(&secrets.hook, secret, "the webhook secret", false)?;
             }
+            let worker = &forge.access.worker;
+            let lacking = || {
+                let words = ["token-lacks", text(&secrets.worker)?, "--git"];
+                let said = self.ask(v3(), &words, serde_json::to_string(&forge.access)?, limit)?;
+                Ok::<_, anyhow::Error>(!said.is_empty())
+            };
+            let mut new = None;
+            if !worker.has_token || lacking()? {
+                let (token, what) = token(worker)?;
+                report!("  made {what}");
+                new = Some(token);
+            }
+            let made = new.is_some();
+            for line in git_login(new, &["--keep"])? {
+                report!("  {line}");
+            }
+            ensure!(
+                !made || !lacking()?,
+                "the forge does not let {} push with its new token",
+                worker.name
+            );
+            // Only now can the workers do without the token of the go-live.
+            access(&forge.access, Step::Retire)?;
             let secret = self.run(
                 plain().arg("/usr/bin/cat").arg(text(&secrets.hook)?),
                 "reading the webhook secret",
@@ -1546,6 +1645,19 @@ impl Owner<'_> {
                 landing: Policy {
                     path: plan.policy.clone(),
                     sha256: plan.landing.sha256.clone(),
+                },
+                worker: Worker {
+                    user: worker.name.clone(),
+                    file: secrets.worker.clone(),
+                    api: forge.access.api.clone(),
+                    main: forge.access.main.clone(),
+                    writes: worker.writes.clone(),
+                    reads: worker
+                        .repositories
+                        .iter()
+                        .filter(|r| !worker.writes.contains(r))
+                        .cloned()
+                        .collect(),
                 },
                 program: &plan.program,
             })?;
@@ -1608,7 +1720,7 @@ impl Owner<'_> {
         limit: Duration,
         left: &RefCell<Option<String>>,
     ) -> Result<()> {
-        let forge = self.forge(plan, String::new(), program, [false; 2])?;
+        let forge = self.forge(plan, String::new(), program, [false; 3])?;
         let git = || {
             let pid = forge.pid.borrow();
             self.as_user(&forge.user, Some(&pid), "/").arg(this)

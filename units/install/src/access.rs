@@ -1,10 +1,11 @@
-//! What v3 needs on the forge itself (#3266): the lander's and the adaptor's
-//! own users with their tokens, a webhook, and the lander's right to push
+//! What v3 needs on the forge itself (#3266): the lander's, the adaptor's and the
+//! workers' (#3560) own users with their tokens, a webhook, and the lander's right to push
 //! main. It runs as the forge's user, which owns the forge's admin command.
 //! Secrets go through pipes alone: never a command line, a message or a log.
 use crate::{
     forge::rights::PROBES,
     sys::{Cmd, System},
+    worker::{May, Visible},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,8 @@ pub enum Step {
     Feed,
     /// The webhook that feeds the adaptor.
     Hook,
+    /// Remove the workers' earlier tokens, once Git has their own user's login.
+    Retire,
     /// Let the lander push main. Only once the receiver guards it.
     Allow,
     /// Take the lander's right to write away again.
@@ -62,6 +65,10 @@ pub struct Request {
     pub main: String,
     pub lander: User,
     pub adaptor: User,
+    /// The v3 workers', whose turns push the task branches.
+    pub worker: User,
+    /// The forge's own, which alone lists the tokens of every user.
+    pub database: PathBuf,
     /// So many of the newest rows of an activity feed are compared.
     pub feed_rows: u32,
     pub hook: Hook,
@@ -117,19 +124,85 @@ pub const WARNING: &str = "WARNING: ";
 /// Marks the temporary administrators, the only users that this command deletes.
 pub const TEMPORARY: &str = "hgl-v3-tmp-";
 
-/// The token file: the temporary administrator, then its token.
+/// The first go-live gave the workers a token of v2's user, with this name and a
+/// date (#2426). Those are the only tokens that this command removes.
+const EARLIER: &str = "hgl-v3-worker-";
+
+/// One of them.
+struct Old {
+    id: u64,
+    user: String,
+    name: String,
+}
+
+/// The token file: the temporary administrator, then its token. The forge takes
+/// another user's token away only for a password, so a run that has some to
+/// remove keeps that too.
 struct Admin {
     name: String,
     token: String,
+    password: String,
 }
 
-struct Api<'a> {
+pub struct Api<'a> {
     sys: &'a dyn System,
     base: &'a str,
     admin: Admin,
 }
 
-impl Api<'_> {
+impl<'a> Api<'a> {
+    /// As the user of `token`.
+    pub fn of(sys: &'a dyn System, base: &'a str, token: &str) -> Self {
+        let admin = Admin {
+            name: String::new(),
+            token: token.to_owned(),
+            password: String::new(),
+        };
+        Self { sys, base, admin }
+    }
+
+    /// Every repository that this user sees and what it may do there, or `None`
+    /// if the forge does not take the token.
+    pub fn visible(&self) -> Result<Option<Visible>> {
+        let mut all = Visible::new();
+        for page in 1.. {
+            let path = format!("/repos/search?limit=50&page={page}");
+            let (status, found) = self.call("GET", &path, None)?;
+            if status == 401 {
+                return Ok(None);
+            }
+            ensure!(status == 200, "the forge answered {status} to GET {path}");
+            let found = found["data"]
+                .as_array()
+                .context("no list of repositories")?;
+            for repo in found {
+                let name = repo["full_name"].as_str().context("no repository name")?;
+                let may = |what: &str| repo["permissions"][what] == true;
+                let may = May {
+                    push: may("push"),
+                    admin: may("admin"),
+                };
+                all.insert(name.to_lowercase(), may);
+            }
+            if found.is_empty() {
+                break;
+            }
+        }
+        Ok(Some(all))
+    }
+
+    /// Whether this user may push `main` of `repo` or merge into it.
+    pub fn may_move(&self, repo: &str, main: &str) -> Result<bool> {
+        let branch = self.get(&format!("/repos/{repo}/branches/{main}"))?;
+        let branch = branch.with_context(|| format!("the forge shows no {main} of {repo}"))?;
+        match (&branch["user_can_push"], &branch["user_can_merge"]) {
+            (Value::Bool(push), Value::Bool(merge)) => {
+                Ok(*push || *merge || branch["protected"] != true)
+            }
+            _ => bail!("the forge does not say who may push {main} of {repo}"),
+        }
+    }
+
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
         self.call_as(None, method, path, body)
     }
@@ -157,6 +230,25 @@ impl Api<'_> {
             text += &line("header", "Content-Type: application/json")?;
             text += &line("data-raw", &body.to_string())?;
         }
+        self.ask(text)
+    }
+
+    /// Take a token of another user away.
+    fn revoke(&self, old: &Old) -> Result<()> {
+        let path = format!("/users/{}/tokens/{}", old.user, old.id);
+        let login = format!("{}:{}", self.admin.name, self.admin.password);
+        let text = line("url", &format!("{}{path}", self.base.trim_end_matches('/')))?
+            + &line("request", "DELETE")?
+            + &line("user", &login)?;
+        let (status, _) = self.ask(text)?;
+        ensure!(
+            status == 204,
+            "the forge answered {status} to DELETE {path}"
+        );
+        Ok(())
+    }
+
+    fn ask(&self, text: String) -> Result<(u16, Value)> {
         let cmd = Cmd::new("curl")
             .args(["-q", "-sS", "--noproxy", "*", "--max-time", "30"])
             .args(["--write-out", "\\n%{http_code}", "--config", "-"])
@@ -202,6 +294,12 @@ fn listed(rule: &Value, key: &str) -> Vec<String> {
     all.map(str::to_owned).collect()
 }
 
+/// The forge's own address, from that of its API.
+pub fn site(api: &str) -> Result<&str> {
+    let api = api.trim_end_matches('/');
+    api.strip_suffix("/api/v1").context("unknown api_base")
+}
+
 fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
@@ -220,11 +318,7 @@ pub fn may_merge(
     repo: &str,
     main: &str,
 ) -> Result<Option<bool>> {
-    let admin = Admin {
-        name: String::new(),
-        token: token(text)?.to_owned(),
-    };
-    let api = Api { sys, base, admin };
+    let api = Api::of(sys, base, token(text)?);
     let branch = api
         .get(&format!("/repos/{repo}/branches/{main}"))?
         .with_context(|| format!("the forge shows no {main} of {repo}"))?;
@@ -264,6 +358,7 @@ impl Request {
         Ok(Some(Admin {
             name: next(),
             token: next(),
+            password: next(),
         }))
     }
 
@@ -311,7 +406,7 @@ impl Request {
             .with_context(|| format!("cannot make {}", self.admin_token.display()))?;
         writeln!(file, "{name}")?;
         file.sync_all()?;
-        // Nobody learns the password, which this output holds.
+        // This output holds the password. It is kept only for `Retire`.
         let out = sys.run(&self.admin(&[
             "create",
             "--admin",
@@ -323,8 +418,17 @@ impl Request {
             "--must-change-password=false",
         ])?)?;
         ensure!(out.ok(), "the forge did not make the administrator {name}");
+        let old = self.earlier(sys)?;
         let token = self.generate(sys, name, "run", ADMIN_SCOPES)?;
         writeln!(file, "{token}")?;
+        if !old.is_empty() {
+            let mut lines = out.stdout.lines();
+            let password = lines
+                .find_map(|l| l.strip_prefix("generated random password is '"))
+                .and_then(|l| l.strip_suffix('\''))
+                .context("the forge gave its administrator no password")?;
+            writeln!(file, "{password}")?;
+        }
         file.sync_all()?;
         report!("made the temporary administrator {name} for this run ({ADMIN_SCOPES})");
         Ok(())
@@ -370,6 +474,53 @@ impl Request {
         Ok(())
     }
 
+    fn all_users(&self) -> [&User; 3] {
+        [&self.lander, &self.adaptor, &self.worker]
+    }
+
+    /// The workers' tokens of another user than their own.
+    fn earlier(&self, sys: &dyn System) -> Result<Vec<Old>> {
+        let query = format!(
+            "select t.id, u.name, t.name from access_token t join user u on u.id = t.uid \
+             where t.name glob '{EARLIER}*' and u.lower_name <> '{}' order by t.id",
+            self.worker.name.to_lowercase()
+        );
+        let rows = crate::receiver::sql(sys, &self.database, &query)?;
+        rows.into_iter()
+            .map(|row| match &row[..] {
+                [id, user, name] => Ok(Old {
+                    id: id.parse()?,
+                    user: user.clone(),
+                    name: name.clone(),
+                }),
+                _ => bail!("the forge lists its tokens in an unknown form"),
+            })
+            .collect()
+    }
+
+    fn retire(&self, api: &Api) -> Result<()> {
+        for old in self.earlier(api.sys)? {
+            ensure!(
+                !api.admin.password.is_empty(),
+                "the token {} of {} came during this run",
+                old.name,
+                old.user
+            );
+            api.revoke(&old)?;
+            report!(
+                "removed the token {} of {} from the forge. The workers push as {}",
+                old.name,
+                old.user,
+                self.worker.name
+            );
+        }
+        ensure!(
+            self.earlier(api.sys)?.is_empty(),
+            "the forge still has an earlier token of the workers"
+        );
+        Ok(())
+    }
+
     /// One line for each repository, for a comparison.
     fn mains(&self, api: &Api) -> Result<()> {
         for repo in &self.adaptor.repositories {
@@ -400,15 +551,10 @@ impl Request {
         Ok(api)
     }
 
-    fn base(&self) -> Result<&str> {
-        let api = self.api.trim_end_matches('/');
-        api.strip_suffix("/api/v1").context("unknown api_base")
-    }
-
     fn answers(&self, sys: &dyn System) -> Result<()> {
         let wait = self.wait.to_string();
         // Without a login, also where the forge asks for one to read.
-        let url = format!("{}/api/healthz", self.base()?);
+        let url = format!("{}/api/healthz", site(&self.api)?);
         let cmd = Cmd::new("curl")
             .args(["-q", "-sS", "--fail", "--noproxy", "*"])
             .args(["--retry", &wait, "--retry-delay", "1"])
@@ -443,7 +589,7 @@ impl Request {
                     self.main
                 );
             }
-            let base = self.base()?;
+            let base = site(&self.api)?;
             let url = format!("{base}/{repo}.git/info/refs?service=git-receive-pack");
             let login = format!("{}:{}", api.admin.name, api.admin.token);
             let login = base64::engine::general_purpose::STANDARD.encode(login);
@@ -497,21 +643,28 @@ impl Request {
     }
 
     /// The forge lets everyone who may write merge a pull request, unless the
-    /// rule names those who may (#3689). The adaptor's user may write.
+    /// rule names those who may (#3689). The adaptor's user and the workers' may
+    /// write, and neither may move main.
     fn merges(&self, repo: &str, rule: &Value) -> Result<()> {
-        let (main, adaptor) = (&self.main, &self.adaptor.name);
+        let main = &self.main;
         ensure!(
             rule["enable_merge_whitelist"] == true,
-            "the protection of {main} in {repo} has no merge whitelist, so {adaptor} could merge \
-             there. Switch it on, with those who may merge"
+            "the protection of {main} in {repo} has no merge whitelist, so {} could merge \
+             there. Switch it on, with those who may merge",
+            self.adaptor.name
         );
-        ensure!(
-            !listed(rule, "merge_whitelist_usernames")
-                .iter()
-                .any(|n| same(n, adaptor)),
-            "the merge whitelist of {main} in {repo} names {adaptor}, which must not merge. Take \
-             it off"
-        );
+        for (key, list, may) in [
+            ("merge_whitelist_usernames", "merge whitelist", "merge"),
+            ("push_whitelist_usernames", "push whitelist", "push it"),
+        ] {
+            let listed = listed(rule, key);
+            for user in [&self.adaptor.name, &self.worker.name] {
+                ensure!(
+                    !listed.iter().any(|n| same(n, user)),
+                    "the {list} of {main} in {repo} names {user}, which must not {may}. Take it off"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -576,11 +729,12 @@ impl Request {
     }
 
     fn check(&self, api: &Api) -> Result<()> {
+        let [a, b, c] = self.all_users().map(|u| &u.name);
         ensure!(
-            !same(&self.lander.name, &self.adaptor.name),
-            "the lander and the adaptor need two users"
+            !same(a, b) && !same(b, c) && !same(c, a),
+            "the lander, the adaptor and the workers need three users"
         );
-        for user in [&self.lander, &self.adaptor] {
+        for user in self.all_users() {
             let there = self.user(api, user)?;
             report!(
                 "forge user {}: {}",
@@ -611,11 +765,25 @@ impl Request {
                 );
             }
         }
-        // The adaptor may write where v3 does not land yet.
-        for repo in &self.adaptor.writes {
+        // The adaptor and the workers may write where v3 does not land yet.
+        for repo in &self.worker.writes {
             if !self.lander.repositories.contains(repo) {
                 self.merges(repo, &self.rule(api, repo)?.1)?;
             }
+        }
+        for repo in &self.worker.repositories {
+            if !self.worker.writes.contains(repo) {
+                let there = api.get(&format!("/repos/{repo}"))?;
+                there.with_context(|| format!("the forge has no {repo}, which builds read"))?;
+            }
+        }
+        for old in self.earlier(api.sys)? {
+            report!(
+                "the token {} of {} will be removed, once Git signs in as {}",
+                old.name,
+                old.user,
+                self.worker.name
+            );
         }
         for repo in &self.adaptor.repositories {
             let there = self.hooks(api, repo)?.is_some();
@@ -626,7 +794,7 @@ impl Request {
     }
 
     fn users(&self, sys: &dyn System, api: &Api) -> Result<()> {
-        for user in [&self.lander, &self.adaptor] {
+        for user in self.all_users() {
             let name = &user.name;
             if !self.user(api, user)? {
                 // Restricted: it sees no repository that it is not given. Nobody
@@ -807,6 +975,7 @@ impl Request {
             Step::Users => self.users(sys, &api),
             Step::Feed => self.unseen(&api),
             Step::Hook => self.hook(&api),
+            Step::Retire => self.retire(&api),
             Step::Allow => {
                 for repo in &self.lander.repositories {
                     self.allow(&api, repo, true)?;
@@ -825,23 +994,15 @@ impl Request {
         }
     }
 
-    /// The scopes that the adaptor's stored token `text` lacks. Only the forge
+    /// The scopes that the stored token `text` of `user` lacks. Only the forge
     /// knows them. It is asked once the user has its rights in the repositories,
     /// so that a refusal is the token's. A request for a write has an empty
     /// body, which no route takes, so nothing changes.
-    pub fn lacks(&self, sys: &dyn System, text: &str) -> Result<Vec<&str>> {
-        let user = &self.adaptor;
+    pub fn lacks<'a>(&self, sys: &dyn System, user: &'a User, text: &str) -> Result<Vec<&'a str>> {
         let again = "Remove the file, then run the same command again";
         let token = token(text)
             .map_err(|_| anyhow!("the file of {} holds no token. {again}", user.name))?;
-        let api = Api {
-            sys,
-            base: &self.api,
-            admin: Admin {
-                name: user.name.clone(),
-                token: token.to_owned(),
-            },
-        };
+        let api = Api::of(sys, &self.api, token);
         let scopes: Vec<_> = user.scopes.split(',').collect();
         let (own, found) = api.call("GET", "/user", None)?;
         match own {
@@ -888,7 +1049,8 @@ impl Request {
 
     /// A new token of `name`, for the caller's pipe alone.
     pub fn issue(&self, sys: &dyn System, name: &str, label: &str) -> Result<String> {
-        let user = [&self.lander, &self.adaptor]
+        let user = self
+            .all_users()
             .into_iter()
             .find(|u| u.name == name)
             .context("unknown user")?;
