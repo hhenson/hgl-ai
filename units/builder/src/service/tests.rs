@@ -21,7 +21,7 @@ fn hub() -> (MemoryHub, Bus) {
     on(MemoryHub::scripted().0)
 }
 fn on(hub: MemoryHub) -> (MemoryHub, Bus) {
-    hub.rights(&toml::from_str(include_str!("../../../../contracts/builder/hub.toml")).unwrap());
+    hub.rights(&crate::rights(false));
     let client = Arc::new(hub.connect("builder"));
     (hub, client)
 }
@@ -1266,7 +1266,7 @@ async fn a_ready_pass_from_before_the_base_policy_answers_no_gate() {
 #[tokio::test(start_paused = true)]
 async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (memory, clock) = MemoryHub::scripted();
-    memory.rights(&toml::from_str(include_str!("../../../../contracts/builder/hub.toml")).unwrap());
+    memory.rights(&crate::rights(false));
     let h: Bus = Arc::new(memory.connect("builder"));
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("host.toml");

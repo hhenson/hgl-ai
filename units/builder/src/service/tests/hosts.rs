@@ -21,10 +21,7 @@ const MAC: &str = "host-b";
 
 fn fleet() -> (MemoryHub, ScriptedClock) {
     let (hub, clock) = MemoryHub::scripted();
-    let mut layout: Value =
-        toml::from_str(include_str!("../../../../../contracts/builder/hub.toml")).unwrap();
-    layout["per_host"] = true.into();
-    hub.rights(&layout);
+    hub.rights(&crate::rights(true));
     hub.unit("bridge", "bridge", true);
     (hub, clock)
 }
