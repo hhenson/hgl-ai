@@ -1084,7 +1084,9 @@ at `hgl-ai deploy override end`.
 their program is replaced, and systemd starts the new one. If the agent does not get ready
 within `agent_start_seconds`, `hgl-v3-deploy-agent-back.service` puts the version before back,
 only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
-before it installed it. Its first program here must say `READY=1` (#4088).
+before it installed it. Its first program here must say `READY=1` and note that version (#4088,
+PR #4194): an older one notes nothing, so nothing is put back if the next version does not
+start. Nor does an older one remove the file, so do not roll to one later without watching it.
 
 `[limits.pair]` of a stage has the figures. They go into the services with the next `install
 pair`, and doctor shows them:
