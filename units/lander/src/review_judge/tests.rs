@@ -74,6 +74,13 @@ fn astra(seq: u64, seat: &str, effort: &str) -> Receipt {
     }
 }
 
+fn searches(search: usize) -> Limits {
+    Limits {
+        search,
+        ..Limits::default()
+    }
+}
+
 fn line(text: &str, revision: u64, change: &Change, receipts: &[Receipt]) -> String {
     judge(Ok(&doc(text, revision)), change, receipts).to_string()
 }
@@ -740,7 +747,7 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     receipts.push(neon(11, "newest"));
     // Seven unrestricted stages and the newest receipt kept for the eighth: each stage
     // tries the newest, is pruned at once, and takes the next (15 tries, not 151,200).
-    let j = judge_with(Ok(&doc(&text, 1)), &gpt_change(), &receipts, 15);
+    let j = judge_with(Ok(&doc(&text, 1)), &gpt_change(), &receipts, &searches(15));
     let Outcome::Holds { stages, .. } = &j.outcome else {
         panic!("{j}");
     };
@@ -756,7 +763,7 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     let order = [neon(10, "r1"), neon(30, "r2"), carbon(20, "r9")];
     let full = judge(Ok(&doc(DEC19, 1)), &gpt_change(), &order);
     assert!(full.holds(), "{full}");
-    let cut = judge_with(Ok(&doc(DEC19, 1)), &gpt_change(), &order, 1);
+    let cut = judge_with(Ok(&doc(DEC19, 1)), &gpt_change(), &order, &searches(1));
     assert_eq!(
         cut.to_string(),
         "missing (policy r1, rule gpt-only, path first-then-carbon: search limit of 1 \
@@ -809,7 +816,7 @@ fn glob_diagnostics_are_bounded_redacted_and_one_line() {
         refusal.contains(r"first\u{2028}second") && refusal.contains("[redacted]"),
         "{refusal}"
     );
-    assert!(alternatives(&vec!["a".repeat(100); 32]).len() <= SHOWN);
+    assert!(alternatives(&vec!["a".repeat(100); 32], &Limits::default()).len() <= 128);
     let mut exact = neon(1, "r7");
     exact.model = glob.into();
     assert!(line(&text, 1, &gpt_change(), &[exact, carbon(2, "r8")]).starts_with("holds"));
@@ -972,4 +979,63 @@ fn a_stage_of_the_rule_judged_takes_a_receipt_by_its_whole_selector() {
             assert_eq!(j.takes(Ok(&doc), &change, &r), takes, "{stage} {r:?}");
         }
     }
+}
+
+/// The text bounds change what is shown and nothing else.
+#[test]
+fn the_text_limits_bound_values_and_reasons_and_not_the_judgement() {
+    let short = Limits {
+        value_bytes: 16,
+        reason_bytes: 20,
+        ..Limits::default()
+    };
+    let long = Limits {
+        value_bytes: 1000,
+        reason_bytes: 2000,
+        ..Limits::default()
+    };
+    let policy = doc(DEC19, 1);
+    let say = |r: &Receipt, limits: &Limits| {
+        let j = judge_with(Ok(&policy), &gpt_change(), std::slice::from_ref(r), limits);
+        assert!(matches!(j.outcome, Outcome::Stage { .. }), "{j}");
+        j.shown(limits).to_string()
+    };
+
+    let mut verdict = neon(1, "r7");
+    verdict.verdict = "v".repeat(300);
+    let v = |n: usize| format!("verdict {}…, needs clean", "v".repeat(n));
+    assert!(say(&verdict, &short).contains(&v(13)));
+    assert!(say(&verdict, &Limits::default()).contains(&v(125)));
+    assert!(say(&verdict, &long).contains(&"v".repeat(300)));
+
+    let mut proof = neon(1, "r7");
+    proof.proof = ProofFact::Refused("w".repeat(600));
+    let w = |n: usize| format!("proof refused ({}…)", "w".repeat(n));
+    assert!(say(&proof, &short).contains(&w(17)));
+    assert!(say(&proof, &Limits::default()).contains(&w(253)));
+    assert!(say(&proof, &long).contains(&"w".repeat(600)));
+
+    // What is cut only when it is shown stays whole in the judgement.
+    let taken = neon(1, &"s".repeat(200));
+    let policy = doc(crate::review_policy::DEC14, 1);
+    let change = gpt_change();
+    let judged = |limits| judge_with(Ok(&policy), &change, std::slice::from_ref(&taken), limits);
+    let (a, b) = (judged(&short), judged(&long));
+    assert!(a.holds(), "{a}");
+    assert_eq!(a, b);
+    assert!(
+        a.shown(&short)
+            .to_string()
+            .contains(&format!("{}… seq 1", "s".repeat(13)))
+    );
+    assert!(a.shown(&long).to_string().contains(&"s".repeat(200)));
+
+    let unread = judge_with(Err(&"u".repeat(600)), &change, &[], &short);
+    assert!(
+        unread
+            .shown(&short)
+            .to_string()
+            .contains(&format!("({}…)", "u".repeat(17)))
+    );
+    assert!(unread.shown(&long).to_string().contains(&"u".repeat(600)));
 }

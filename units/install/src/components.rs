@@ -4,7 +4,7 @@
 use crate::{
     client::{Host, Settings},
     hub::{APART, APPLICATIONS},
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, System},
 };
 use anyhow::{Context as _, Result, ensure};
 use async_nats::jetstream::{Context, stream::State as Stream};
@@ -125,6 +125,7 @@ enum File {
 pub struct Unit {
     active: bool,
     stopped: bool,
+    failed: bool,
     file: File,
 }
 
@@ -133,6 +134,8 @@ pub struct Unit {
 pub enum Local {
     Running,
     Stopped,
+    /// It ended with an error, and nothing starts it again.
+    Failed,
     /// Unknown, between two states, or changed since it was first read.
     Unsure,
 }
@@ -150,6 +153,7 @@ pub fn units(text: &str) -> Units {
                 Unit {
                     active: *state == "active",
                     stopped: *state == "inactive",
+                    failed: *state == "failed",
                     file: match *fields.get("UnitFileState")? {
                         "enabled" => File::Enabled,
                         "" | "disabled" => File::Disabled,
@@ -180,7 +184,7 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
         read_user(host, &user)
     };
     if !system.is_empty() {
-        all.extend(show(Cmd::new("/usr/bin/systemctl"), &system));
+        all.extend(show(host, Cmd::new("/usr/bin/systemctl"), &system));
     }
     all
 }
@@ -195,16 +199,16 @@ fn read_user(host: &Host, apps: &[&str]) -> Units {
             format!("unix:path={runtime}/bus"),
         )
         .arg("--user");
-    show(cmd, apps)
+    show(host, cmd, apps)
 }
 
-fn show(cmd: Cmd, apps: &[&str]) -> Units {
+fn show(host: &Host, cmd: Cmd, apps: &[&str]) -> Units {
     let cmd = cmd
         .args(["--no-pager", "--no-ask-password"])
         .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
         .args(apps.iter().map(|app| service(app)))
         .bounded_output(1 << 16);
-    RealSystem
+    host.system()
         .run(&cmd)
         .ok()
         .filter(|o| o.ok() && !o.stdout_invalid)
@@ -249,6 +253,7 @@ fn local(app: &str, before: &Units, now: &Units) -> Local {
         (Some(a), Some(b)) if a.file != b.file => Local::Unsure,
         (Some(a), Some(b)) if a.active && b.active => Local::Running,
         (Some(a), Some(b)) if a.stopped && b.stopped => Local::Stopped,
+        (Some(a), Some(b)) if a.failed && b.failed => Local::Failed,
         _ => Local::Unsure,
     }
 }
@@ -440,11 +445,13 @@ mod tests {
     const ON: Unit = Unit {
         active: true,
         stopped: false,
+        failed: false,
         file: File::Enabled,
     };
     const OFF: Unit = Unit {
         active: false,
         stopped: true,
+        failed: false,
         file: File::Disabled,
     };
 
@@ -552,6 +559,7 @@ mod tests {
         let local = |a, b| super::local("rules", a, b);
         assert_eq!(local(&on, &on), Local::Running);
         assert_eq!(local(&off, &off), Local::Stopped);
+        assert_eq!(local(&failed, &failed), Local::Failed);
         let none = Units::new();
         // Enabled or disabled since, with the same ActiveState.
         let disabled = |units: &Units| {
@@ -568,7 +576,7 @@ mod tests {
             (&on, &off),
             (&off, &on),
             (&on, &failed),
-            (&failed, &failed),
+            (&failed, &off),
             (&on, &none),
             (&none, &none),
         ] {
