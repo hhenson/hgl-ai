@@ -58,7 +58,7 @@ pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
     let svc = UsageService::default();
     let ready = async {
         svc.settle_all_pending(hub.as_ref()).await?;
-        task::count_history(hub.as_ref()).await
+        task::count_history(hub.as_ref()).await.map(drop)
     };
     if let Err(err) = ready.await {
         return Err(match err.downcast::<HubError>() {

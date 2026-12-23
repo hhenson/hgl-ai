@@ -51,6 +51,9 @@ pub struct Bound {
     pub account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Absent: none was stated, and nothing is inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl Bound {
@@ -212,15 +215,28 @@ fn read_bound(msg: &Message, host: &str) -> Result<Option<(Task, Change)>, Strin
     }
     let number = binding["number"].as_u64().ok_or("no binding number")?;
     let text = |field: &str| binding[field].as_str().map(str::to_owned);
-    let bound = Bound {
+    let mut bound = Bound {
         host: host.to_owned(),
         account: text("account"),
         model: text("model"),
+        effort: None,
     };
     if !schema::accepts("binding.v1", &bound.value(number))
         || (role == "pin") != bound.account.is_none()
     {
         return Err("a binding without the login and model of its role".into());
+    }
+    // The event states the effort beside the binding, and in a wider form than `binding.v1`
+    // takes: one that does not fit is left out, and the binding still counts.
+    if let Some(effort) = body["effort"].as_str().filter(|_| role != "pin") {
+        bound.effort = Some(effort.to_owned());
+        if !schema::accepts("binding.v1", &bound.value(number)) {
+            tracing::warn!(
+                id = msg.env.id,
+                "a binding's effort does not fit binding.v1"
+            );
+            bound.effort = None;
+        }
     }
     let change = Change::Bound {
         role,
@@ -416,14 +432,49 @@ pub async fn count(hub: &dyn Hub, task: &Task, change: &Change) -> Result<Result
     }
 }
 
+/// What a count of the history could not see, or could not place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Missed {
+    /// Places that the hub no longer holds, of any kind of event.
+    pub gone: u64,
+    /// Events of the kinds read here that the kit cannot read.
+    pub unread: u64,
+    /// The task, worker's role and number of each binding that has runs and no statement.
+    /// Its runs are in no figure, later ones too, until a statement comes.
+    pub unbound: BTreeSet<(Task, String, u64)>,
+}
+
+impl Missed {
+    fn warn(&self) {
+        if self.gone > 0 || self.unread > 0 {
+            tracing::warn!(
+                gone = self.gone,
+                unread = self.unread,
+                "earlier events could not be counted: the hub no longer holds them, or they cannot be read"
+            );
+        }
+        for (task, role, number) in &self.unbound {
+            tracing::warn!(
+                "the runs of {role} on {}#{} under binding {number} are in no figure: no \
+                 statement of the binding was found",
+                task.repo,
+                task.issue
+            );
+        }
+    }
+}
+
 /// Once: count the events that the hub still has from before usage read these kinds. The
 /// unit's durable reader had passed them by, and a worker that stays bound over the
 /// upgrade states its binding no second time. The marker is written last, so a stop on
-/// the way starts it over, which counts nothing twice.
-pub async fn count_history(hub: &dyn Hub) -> Result<()> {
+/// the way starts it over, which counts nothing twice. What it missed is logged and
+/// returned; `None`: it was done before.
+pub async fn count_history(hub: &dyn Hub) -> Result<Option<Missed>> {
     if hub.doc_get(HISTORY).await?.is_some() {
-        return Ok(());
+        return Ok(None);
     }
+    let mut missed = Missed::default();
+    let mut stated = BTreeSet::new();
     let kinds = [RUN.to_owned(), SEAT.to_owned()];
     let tail = hub.events_tail().await?;
     let mut at = Place::new(EVENTS, 0);
@@ -435,17 +486,45 @@ pub async fn count_history(hub: &dyn Hub) -> Result<()> {
             break;
         };
         at = place.clone();
-        let EventStep::Event(msg) = step else {
-            continue;
+        let msg = match step {
+            EventStep::Event(msg) => msg,
+            EventStep::Gap { first, last } => {
+                missed.gone += last.seq - first.seq + 1;
+                continue;
+            }
+            EventStep::Unread(_) => {
+                missed.unread += 1;
+                continue;
+            }
+            EventStep::Passed(_) | EventStep::End => continue,
         };
-        let Ok(Some((task, change))) = read(&msg) else {
-            continue;
+        let (task, change) = match read(&msg) {
+            Ok(Some(read)) => read,
+            Ok(None) => continue,
+            Err(why) => {
+                tracing::warn!(id = msg.env.id, why, "an earlier event is refused");
+                continue;
+            }
         };
         match record(hub, &task, &change).await {
-            Ok(Ok(Some(body))) => {
-                last.insert(task, body);
+            Ok(Ok(body)) => {
+                match change {
+                    Change::Run {
+                        seat: Seat::Worker { role, .. },
+                        binding,
+                        ..
+                    } => {
+                        missed.unbound.insert((task.clone(), role, binding));
+                    }
+                    Change::Bound { role, number, .. } => {
+                        stated.insert((task.clone(), role, number));
+                    }
+                    Change::Run { .. } => {}
+                }
+                if let Some(body) = body {
+                    last.insert(task, body);
+                }
             }
-            Ok(Ok(None)) => {}
             Ok(Err(why)) => tracing::warn!(id = msg.env.id, why, "an earlier event is refused"),
             Err(e) if e.is::<HubError>() => return Err(e),
             // One bad record does not keep the unit from its other work.
@@ -459,11 +538,13 @@ pub async fn count_history(hub: &dyn Hub) -> Result<()> {
     for (task, body) in last {
         state(hub, &task, body).await?;
     }
+    missed.unbound.retain(|binding| !stated.contains(binding));
+    missed.warn();
     match hub
         .doc_create(HISTORY, json!({ "through": tail.seq }))
         .await
     {
-        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(Some(missed)),
         Err(e) => Err(e.into()),
     }
 }

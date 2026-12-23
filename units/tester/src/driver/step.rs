@@ -149,6 +149,22 @@ impl Completion {
         self.summary.reason =
             Some("retry refused: tracked inputs changed or could not be verified".into());
     }
+
+    /// Add `why` there is no result of a retry to this result of the first attempt.
+    fn no_retry(&mut self, why: &str) {
+        let reason = &mut self.summary.reason;
+        let failed = reason.take().map(|r| format!("{r}; ")).unwrap_or_default();
+        *reason = Some(format!("{failed}{why}"));
+    }
+
+    /// The first attempt's failure stands when a stop cuts off its retry. Only a stop of
+    /// the whole run leaves the step without a verdict.
+    fn retry_stopped(&mut self, run: bool) {
+        if run {
+            self.summary.status = StepStatus::Stopped;
+        }
+        self.no_retry("the retry was stopped");
+    }
 }
 
 impl StepContext<'_> {
@@ -503,11 +519,16 @@ impl StepContext<'_> {
         // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(spec, cancel, started) {
-            first.verification_failed(*check);
+            if check.stopped && !check.unreachable {
+                first.retry_stopped(self.build_stop.is_cancelled());
+            } else {
+                first.verification_failed(*check);
+            }
             return first;
         }
         // The first attempt has its result and reports. Its workspace goes.
@@ -519,6 +540,7 @@ impl StepContext<'_> {
             Ok((at, seen))
         });
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         let mut at = match clean {
@@ -554,8 +576,11 @@ impl StepContext<'_> {
             self.exec
                 .run_step(&at.ws, &at.spec, &self.log(step), cancel)
         };
-        if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
-            // A launch refused after rotation is not a second execution.
+        // A stopped retry has no result, even where cap reports its exit. Nor has a launch
+        // refused after rotation.
+        let stopped = run.stopped && !run.unreachable;
+        if stopped || run.exit.is_none() && run.limit.is_some() {
+            // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 return first.rotation_failed(
                     st,
@@ -564,10 +589,14 @@ impl StepContext<'_> {
                     format!("could not restore the first log: {e}"),
                 );
             }
-            first.summary.limit = run.limit.map(String::from);
-            if run.stopped {
-                first.summary.status = StepStatus::Stopped;
-                first.summary.reason = Some("stopped before retry".into());
+            if !saved {
+                let _ = std::fs::remove_file(self.log(step));
+            }
+            let result = &mut first.summary;
+            result.limit = run.limit.map(String::from);
+            if stopped {
+                result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+                first.retry_stopped(self.build_stop.is_cancelled());
             }
             return first;
         }

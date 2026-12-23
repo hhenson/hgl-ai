@@ -6,6 +6,7 @@ use futures::StreamExt;
 use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_kit::{Ctx, Draft, Handled, Hub, Message, Unit};
 use hgl_ai_usage::run::ProviderTurnUsage;
+use hgl_ai_usage::task::{Missed, Task, count_history};
 use hgl_ai_usage::{UsageService, schema};
 use serde_json::{Value, json};
 
@@ -392,4 +393,63 @@ async fn runs_from_before_the_upgrade_are_counted_at_the_first_start() {
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].body["cost"], tokens(120_000, 6_400));
     }
+}
+
+/// The effort is the binding's own, where its statement gives one.
+#[tokio::test]
+async fn a_binding_keeps_the_effort_that_was_stated() {
+    let (bus, _, svc, ctx) = fixture();
+    let stated = example("bridge/evt.bridge.seat.v1.examples/ok/bound-with-effort.json");
+    give(&bus, &svc, &ctx, "b2", stated).await;
+    let mut too_long = bound("review-final", 3, "codex-b", "gpt-6.2-sol");
+    too_long["effort"] = json!("x".repeat(129));
+    give(&bus, &svc, &ctx, "b3", too_long).await;
+    let silent = bound("review-final", 4, "codex-b", "gpt-6.2-sol");
+    give(&bus, &svc, &ctx, "b4", silent).await;
+    for number in 2..=4 {
+        let body = run_of("review-final", number, json!(1), json!(1));
+        let (_, handled) = give(&bus, &svc, &ctx, &format!("r{number}"), body).await;
+        assert_eq!(handled, Handled::Done);
+    }
+    let said = costs(&bus);
+    let bindings = &said.last().unwrap().body["workers"][0]["bindings"];
+    assert_eq!(bindings[0]["effort"], "xhigh");
+    assert_eq!(bindings[0]["host"], "host-b");
+    for silent in [&bindings[1], &bindings[2]] {
+        assert_eq!(silent["cost"], tokens(1, 1));
+        assert!(silent.get("effort").is_none());
+    }
+}
+
+/// A binding's statement that has aged out, or cannot be read, leaves its runs in no
+/// figure. The count says so.
+#[tokio::test]
+async fn the_history_names_what_it_missed() {
+    let (bus, hub, _, _) = fixture();
+    let model = "claude-opus-5-5";
+    let aged = publish(&bus, "b1", bound("impl", 1, "claude-a", model)).await;
+    publish(&bus, "r1", run("v3-binding-1")).await;
+    bus.remove(&aged.place);
+    bus.inject("evt.bridge.seat", b"{}".to_vec());
+    publish(&bus, "r2", run("v3-binding-2-other-account")).await;
+    // Its statement comes after the run, which is no miss; nor is a topic's.
+    publish(&bus, "r3", run("v3-binding-3-back-on-the-first-account")).await;
+    publish(&bus, "b3", bound("impl", 3, "claude-a", model)).await;
+    publish(&bus, "t1", run("v3-topic")).await;
+
+    let task = Task {
+        repo: "demo".into(),
+        issue: 12,
+    };
+    let unbound = [1, 2].map(|number| (task.clone(), "impl".to_owned(), number));
+    let missed = Missed {
+        gone: 1,
+        unread: 1,
+        unbound: unbound.into(),
+    };
+    assert_eq!(count_history(&hub).await.unwrap(), Some(missed));
+    assert_eq!(count_history(&hub).await.unwrap(), None);
+    let said = costs(&bus);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].body["cost"], tokens(240_000, 12_800));
 }

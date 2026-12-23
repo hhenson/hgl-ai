@@ -55,18 +55,28 @@ impl Worker {
     }
 
     /// Finish a saved plan beside the service. Like a run it is active until
-    /// then, so a shutdown stops it and the next start takes it up.
+    /// then. A stop ends its waits, and the next start takes it up.
     fn queue_night(&self, name: String) {
         self.activate(name, |worker, h, name, cancel| async move {
-            let finish = || worker.finish_night(h.as_ref(), &name, &cancel);
-            let Err(e) = finish().await else { return };
-            tracing::warn!(%name, %e, "nightly plan needs recovery");
-            let clock = h.clock();
-            let start = clock.now();
-            retry_on_clock(clock, start, &name, cancelled(&cancel), || async {
-                finish().await.map(Some)
-            })
-            .await
+            let work = async {
+                let finish = || worker.finish_night(h.as_ref(), &name, &cancel);
+                let Err(e) = finish().await else { return };
+                tracing::warn!(%name, %e, "nightly plan needs recovery");
+                let clock = h.clock();
+                let start = clock.now();
+                retry_on_clock(clock, start, &name, cancelled(&cancel), || async {
+                    finish().await.map(Some)
+                })
+                .await
+            };
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _ = worker.quieted() => {}
+                () = &mut work => return,
+            }
+            cancel.cancel();
+            work.await
         });
     }
 
@@ -236,4 +246,32 @@ fn a_refused_recipe_is_logged_without_its_text() {
     }
     let other = why(&anyhow::anyhow!("token=abc\n{long}"));
     assert!(other.starts_with("[redacted]\\n") && other.len() <= HUB_MESSAGE);
+}
+
+/// hgl-ai#4091: the builder that the night waits for can be away for hours.
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn a_stop_does_not_wait_for_a_night_that_has_no_answer_yet() {
+    use crate::examples::Examples;
+    use hgl_ai_kit::testing::player::Player;
+    let examples = Examples::new();
+    let p = Player::new(&examples.roots()).unwrap();
+    let hub = p.connect("tester");
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"host":"test-a","root":root.path(),"contracts":"unused"});
+    let w = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
+    let name = format!("{PLANS}tick");
+    let run = json!({"id":"20261219-090500-00000a","build":"20261219-090500-ab12cd",
+        "repo":"demo","unit":"builder"});
+    let plan = json!({"tick":{},"host":"test-a","runs":[run],"state":CHOOSING});
+    hub.doc_create(&name, plan.clone()).await.unwrap();
+    let mut asked = p.connect("builder").requests("builder").await.unwrap();
+    w.start(hub.clone()).await.unwrap();
+    asked.next().await.unwrap().unwrap();
+    assert_eq!(w.at_work(), [name.as_str()]);
+    w.quiesce();
+    w.drained().await;
+    let left = hub.doc_get(&name).await.unwrap().unwrap().value;
+    assert_eq!(left, plan);
+    w.shutdown().await;
 }

@@ -94,14 +94,14 @@ const PACK: [(&str, &str); 2] = [
     ),
 ];
 
-/// Answer each read of an artifact from [`PACK`].
-async fn serve_artifacts(hub: Arc<NatsHub>) {
+/// Answer each read of an artifact from `pack`, which has the names of [`PACK`].
+async fn serve_artifacts(hub: Arc<NatsHub>, pack: [(&str, String); 2]) {
     let mut taken = hub.requests("builder").await.unwrap();
     while let Some(delivery) = taken.next().await {
         let d = delivery.unwrap();
         let m = d.message.as_ref().unwrap();
         let path = m.body["step"].as_str().unwrap();
-        let (_, text) = PACK.iter().find(|(name, _)| *name == path).unwrap();
+        let (_, text) = pack.iter().find(|(name, _)| *name == path).unwrap();
         let mode = if path.ends_with(".toml") {
             0o644
         } else {
@@ -112,6 +112,10 @@ async fn serve_artifacts(hub: Arc<NatsHub>) {
         hub.answer(m, reply.body(&m.env.id)).await.unwrap();
         d.ack().await.unwrap();
     }
+}
+
+fn packed() -> [(&'static str, String); 2] {
+    PACK.map(|(name, text)| (name, text.to_owned()))
 }
 
 /// A passing gate build `id`: its record, then its event.
@@ -162,7 +166,7 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
 
         let dir = tempfile::tempdir().unwrap();
         let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
-        let serving = tokio::spawn(serve_artifacts(builder.clone()));
+        let serving = tokio::spawn(serve_artifacts(builder.clone(), packed()));
         let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
         let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
         let mut results = operator.consume("results", &kinds).await.unwrap();
@@ -210,7 +214,7 @@ async fn two_testers_test_each_build_once_and_answer_each_request_once() {
         let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
 
         let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
-        let serving = tokio::spawn(serve_artifacts(builder.clone()));
+        let serving = tokio::spawn(serve_artifacts(builder.clone(), packed()));
         let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
         let kinds = ["evt.tester.verdict", "evt.tester.not_run", "evt.tester.up"];
         let mut results = operator.consume("results", &kinds.map(String::from)).await;
@@ -251,6 +255,77 @@ async fn two_testers_test_each_build_once_and_answer_each_request_once() {
             assert_eq!(m.env.sender, format!("tester.{}", host.as_str().unwrap()));
         }
         assert_eq!(operator.doc_keys("doc.tester.run.").await.unwrap().len(), 4);
+        serving.abort();
+    })
+    .await;
+}
+
+/// hgl-ai#4091: the service manager stops the program while a test runs.
+#[tokio::test]
+async fn a_sigterm_lets_the_running_test_finish_and_then_ends_the_program() {
+    guarded(async {
+        let contracts = examples::Examples::new();
+        let [root] = contracts.roots();
+        let layout = Layout::read(&root).unwrap();
+        let live = LaidOut::start(&layout, &["tester", "builder", "operator"]).await;
+        let example = |path: &str| -> Value {
+            serde_json::from_slice(&fs::read(root.join("builder").join(path)).unwrap()).unwrap()
+        };
+        let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
+        let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
+
+        let dir = tempfile::tempdir().unwrap();
+        // The packed test ends once this has a line. Open at both ends, so that
+        // neither side waits for the other to open.
+        let gate = dir.path().join("gate");
+        let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let mut both = fs::OpenOptions::new();
+        let mut line = both.read(true).write(true).open(&gate).unwrap();
+        let mut pack = packed();
+        pack[1].1 = format!(
+            "#!/bin/sh\nread line <'{}'\necho 'test packed ... ok'\n",
+            gate.display()
+        );
+
+        let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
+        let serving = tokio::spawn(serve_artifacts(builder.clone(), pack));
+        let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+        let mut results = operator
+            .consume(
+                "results",
+                &["evt.tester.verdict", "evt.tester.not_run"].map(String::from),
+            )
+            .await
+            .unwrap();
+        let mut starts = operator
+            .consume("starts", &["evt.tester.run".into()])
+            .await
+            .unwrap();
+        let mut daemon = daemon(&live, "tester", "test-a", dir.path(), &root, "");
+
+        let id = "20261219-090500-ab12cd";
+        build(&builder, &event, &record, id).await;
+        let started = starts.next().await.unwrap().unwrap();
+        started.ack().await.unwrap();
+        let run = started.message.as_ref().unwrap().body["run"].clone();
+        let run = run.as_str().unwrap();
+        let mut rows = operator
+            .doc_watch(&format!("doc.tester.run.{run}"))
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().unwrap().value["steps"][0]["status"] != "running" {}
+
+        let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
+        // SAFETY: the test has not waited for this child, so the pid is its own.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        std::io::Write::write_all(&mut line, b"go\n").unwrap();
+        let ended = tokio::task::spawn_blocking(move || daemon.0.wait().unwrap());
+        let ended = ended.await.unwrap();
+        let log = fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(ended.success(), "{ended}: {log}");
+        assert_eq!(passed(&mut results, id).await, run);
         serving.abort();
     })
     .await;

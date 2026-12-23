@@ -78,7 +78,8 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - The event's id is a digest of its body: the figures stated again after a restart are
   the same event.
 - The host, login and model are the `bound` statement's. The run's fingerprint and model
-  are not used. The first statement of a binding stands; another one is refused.
+  are not used. The first statement of a binding stands; another one is refused. The
+  binding has the effort where the statement gives one.
 - A run whose binding is not stated yet is kept and is in no figure, the totals included,
   until the statement comes.
 - An unknown reading is kept as `null` and adds nothing. `figure.v1` cannot mark a sum as
@@ -88,7 +89,8 @@ For the tokens of a task, copied and adapted from v2 at `69318a31`:
 - A control seat's run without a topic, and a legacy run, charge no task.
 - The first start counts the events that the hub still has from before usage read these
   kinds, one read for each event, before the unit is up. `doc.usage.task-history` marks
-  it done.
+  it done. It logs a warning with the number of events that are gone or cannot be read,
+  and one for each binding that has runs and no statement: those runs stay in no figure.
 
 ## Behaviour and limits of account availability
 

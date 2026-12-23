@@ -16,6 +16,7 @@ integration = []
 anyhow = "1"
 async-trait = "0.1"
 chrono = "0.4"
+futures = "0.3"
 hgl-ai-kit = { path = "../../kit" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -25,9 +26,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
 toml = "0.8"
 tracing = "0.1"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
-futures = "0.3"
 tempfile = "3"
 
 [build-dependencies]
