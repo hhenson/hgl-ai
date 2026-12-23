@@ -1,25 +1,23 @@
 {
   "env": {
-    "id": "req-3964-0206",
+    "id": "req-3964-0212",
     "kind": "req.owner.answer",
-    "v": 1,
+    "v": 2,
     "time": "20261223T160100Z",
     "sender": "console",
     "until": "20261223T160600Z"
   },
   "body": {
     "type": "act",
-    "id": "c-39640001",
-    "act": "land",
+    "act": "decision",
     "request": {
-      "kind": "req.lander.land",
+      "kind": "req.rules.set",
       "body": {
+        "key": "tasks_in_hand",
+        "value": 8,
+        "reason": "More tasks at once.",
+        "by": "deputy",
         "thread": "c-39640001"
-      },
-      "about": {
-        "repo": "demo",
-        "pr": 16,
-        "head": "1f0d3c4b5a69788796a5b4c3d2e1f00112233445"
       }
     },
     "user": "github:owner-login",

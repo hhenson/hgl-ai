@@ -1,15 +1,14 @@
 {
   "env": {
-    "id": "req-3964-0213",
+    "id": "req-3964-0211",
     "kind": "req.owner.answer",
-    "v": 1,
+    "v": 2,
     "time": "20261223T160100Z",
     "sender": "console",
     "until": "20261223T160600Z"
   },
   "body": {
     "type": "act",
-    "act": "task",
     "request": {
       "kind": "req.rules.set",
       "body": {
