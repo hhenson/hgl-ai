@@ -570,6 +570,7 @@ dir = "/var/backups/hgl-v3"         # the default
 
 [forge]
 adaptor = "v3-forge"                # the default: the adaptor's user
+feed_rows = 500                     # the default, see "Pushes that the adaptor cannot see"
 
 [program.lander]                    # as for `install stage`
 includes = ["hgl-ai#2410/evt-made"] # once verified, see "First start beside v2"
@@ -619,6 +620,17 @@ service = "forgejo.service"         # the default
   token still works: remove it on the forge. A token that may do too much is not
   noticed, and the lander's is not asked about. For those remove the file and run
   the command again.
+- **Pushes that the adaptor cannot see.** The adaptor proves the opening of a pull
+  request from the branch's pushes in the repository's activity feed. Forgejo leaves
+  out, without an error, those of an account that is `private` or hides its activity,
+  and the Ready then stays pending (#3657). So each run compares the newest `feed_rows`
+  rows of the feed as the administrator and as the adaptor's user see it, in each
+  repository that a ready row names. For an account that may write and has no push
+  there, it asks for these two settings. Each account that it finds is named in a
+  `WARNING` line, there and again at the end. The run goes on, since not every account
+  pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
+  the user to `public` answers 200 and changes nothing. Only the account itself can
+  show its activity again. A pending Ready then goes on by itself.
 - **Needed first.** The v3 user can read `landing.path` and each program,
   manifest and credential that the file names. `main` protected with named users, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
