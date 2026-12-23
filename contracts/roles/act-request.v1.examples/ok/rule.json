@@ -1,0 +1,10 @@
+{
+  "kind": "req.rules.set",
+  "body": {
+    "key": "tasks_in_hand",
+    "value": 8,
+    "reason": "More tasks at once.",
+    "by": "deputy",
+    "thread": "c-39640001"
+  }
+}

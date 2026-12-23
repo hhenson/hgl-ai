@@ -736,6 +736,10 @@ impl Proof<'_> {
             .await?;
         let mut host: Host = serde_json::from_value(doc.value)?;
         host.revision = doc.revision.0;
+        // Deploy rolls such a unit on this host no more than one it never had, and the
+        // others do not wait for it.
+        let units = std::mem::take(&mut host.units).into_iter();
+        (host.left, host.units) = units.partition(|(_, r)| r.left());
         Ok(host)
     }
 

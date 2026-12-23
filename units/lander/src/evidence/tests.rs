@@ -953,6 +953,46 @@ fn a_receipt_that_the_stage_refuses_answers_no_finding() {
     }
 }
 
+/// #3267: a waiver can let a change land for which no rule is judged.
+#[test]
+fn without_a_rule_only_a_review_of_a_carried_main_answers_a_finding() {
+    let text = |when: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\nwhen = {{ {when} }}\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"s\"\nproof = [\"bridge\"]\nmain = \"any\"\n"
+        )
+    };
+    let mut finding = sol_or_astra(41, false, "test-first");
+    finding.body["verdict"] = json!("findings");
+    finding.body["findings"] = json!([{"rule":"PC-10"}]);
+    let stale = |mut m: Message| {
+        m.body["main"] = json!(BASE);
+        m.body["receipt_checkout"]["main"] = json!(BASE);
+        m
+    };
+    let open = |old_main| Some(Open { at: 41, old_main });
+    let (own, other) = ("gpt", "test-first");
+    for when in ["authors_within = [\"nobody\"]", "class = [\"complex\"]"] {
+        let doc = policy(1, &text(when));
+        for (later, disjoint, want) in [
+            (sol_or_astra(53, false, other), false, None),
+            (stale(sol_or_astra(53, false, other)), true, None),
+            (stale(sol_or_astra(53, false, other)), false, open(true)),
+            (sol_or_astra(53, false, own), false, open(false)),
+            (stale(sol_or_astra(53, false, own)), false, open(false)),
+        ] {
+            let facts = check(&[writer(), finding.clone(), later], disjoint);
+            let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+            assert!(
+                matches!(judged.outcome, Outcome::NoRule(_) | Outcome::Unknown { .. }),
+                "{judged}"
+            );
+            let at = facts.unanswered_finding(Ok(&doc), Some(&judged));
+            assert_eq!(at, want, "{when} {:?}", facts.receipts[1]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_case_labels() {
     use hgl_ai_kit::{Hub, hub::memory::MemoryHub};

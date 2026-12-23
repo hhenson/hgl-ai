@@ -21,6 +21,8 @@ pub mod recipe;
 pub mod rust_source;
 pub mod schema;
 pub mod source;
+mod test_code;
+pub mod test_sleeps;
 pub mod units;
 
 use anyhow::bail;

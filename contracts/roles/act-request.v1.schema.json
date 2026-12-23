@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "act-request.v1: the request that an act of the deputy, or a plain button of the owner, would be. New in v3 (hgl-ai#3964). A part, not a message: an example is the value. Unit owner sends it, under an id made from the proposal's, once the table of powers or the owner's tap lets it.",
+  "type": "object",
+  "required": [
+    "kind",
+    "body"
+  ],
+  "properties": {
+    "kind": {
+      "description": "The request's kind, without its major version: unit owner sends the version that its unit.toml names.",
+      "type": "string",
+      "enum": [
+        "req.forge.write",
+        "req.rules.set",
+        "req.builder.again",
+        "req.tester.again",
+        "req.bridge.run",
+        "req.lander.land",
+        "req.deploy.roll"
+      ]
+    },
+    "body": {
+      "description": "The request's body, as that request's contract has it.",
+      "type": "object"
+    },
+    "about": {
+      "description": "What the request's envelope names, where its contract has the target there and not in the body: for req.lander.land the pull request and its head.",
+      "type": "object",
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+        },
+        "issue": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      }
+    }
+  }
+}

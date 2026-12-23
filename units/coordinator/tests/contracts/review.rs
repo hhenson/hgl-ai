@@ -278,18 +278,24 @@ async fn a_push_supersedes_the_step_and_old_evidence_cannot_reopen_it() {
     close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
     play(&ctx, &close).await;
     let count = p.hub.stored().len();
-    for m in [
-        &sync,
-        &moved,
-        &ready(18, NEXT, None),
-        &pr(19, "opened-with-files", NEXT, Some(12)),
-        &old,
-        &first,
-    ] {
+    for m in [&sync, &moved, &ready(18, NEXT, None), &old, &first] {
         play(&ctx, m).await;
         assert_eq!(one(&ctx).await.choice.unwrap_err(), "PR closed");
     }
     assert_eq!(p.hub.stored().len(), count);
+    // The opening starts a new visit, which the Ready at 18 came before.
+    for m in [
+        &pr(19, "opened-with-files", NEXT, Some(12)),
+        &pr(20, "read", NEXT, None),
+        &pr(21, "unlabelled", NEXT, None),
+        &old,
+        &first,
+    ] {
+        play(&ctx, m).await;
+        assert!(one(&ctx).await.choice.unwrap_err().contains("Ready"));
+    }
+    play(&ctx, &ready(22, NEXT, None)).await;
+    assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 22);
 }
 
 #[tokio::test]
@@ -578,6 +584,9 @@ mod ready_branch;
 
 #[path = "review/reconciliation.rs"]
 mod reconciliation;
+
+#[path = "review/reopened.rs"]
+mod reopened;
 
 #[path = "review/visits.rs"]
 mod visits;

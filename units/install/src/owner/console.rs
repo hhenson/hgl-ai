@@ -53,10 +53,10 @@ struct Program {
     manifest: PathBuf,
 }
 
-struct User {
-    uid: u32,
-    gid: u32,
-    home: PathBuf,
+pub(super) struct User {
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    pub(super) home: PathBuf,
 }
 
 impl Plan {
@@ -118,7 +118,7 @@ fn unit(login: &str, home: &str, program: &str, restart: Duration) -> String {
 }
 
 impl Owner<'_> {
-    fn user(&self, name: &str) -> Result<User> {
+    pub(super) fn user(&self, name: &str) -> Result<User> {
         let out = self.sys.run(&Cmd::new("getent").args(["passwd", name]))?;
         ensure!(
             out.ok(),

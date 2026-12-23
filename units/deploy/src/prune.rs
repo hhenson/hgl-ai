@@ -151,7 +151,10 @@ pub(crate) fn size(v: impl Serialize) -> Result<usize> {
 pub(crate) fn next_order(p: &Plan, hosts: &Map<String, Host>) -> Result<u64> {
     let (newest, source) = hosts
         .iter()
-        .flat_map(|(host, h)| h.units.iter().map(move |(unit, r)| (host, unit, r)))
+        .flat_map(|(host, h)| {
+            let units = h.units.iter().chain(&h.left);
+            units.map(move |(unit, r)| (host, unit, r))
+        })
         .map(|(host, unit, r)| (r.journal.newest(), Some((host, unit))))
         .chain([(p.orders, None)])
         .max()
