@@ -315,6 +315,8 @@ fn plan_item(
     main: Option<&str>,
     tuning: Tuning,
     read: Option<&contract_read::Gate>,
+    // Set to whether the review asked for is the last of its path.
+    last: &mut bool,
 ) -> Result<Option<Intent>, Why> {
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
@@ -404,9 +406,8 @@ fn plan_item(
             ask.answered = checked.latest(&seat, &c.head, &b);
             // An answer to a last review from before the designer's read can
             // come after the new request. It asks for no third one.
-            if index + 1 == path.stage.len()
-                && let Some(through) = read.and_then(|r| r.through())
-            {
+            *last = index + 1 == path.stage.len();
+            if *last && let Some(through) = read.and_then(|r| r.through()) {
                 ask.answered = ask.answered.filter(|request| *request > through);
             }
             ask.reviewer = Some((w, b));
@@ -618,6 +619,9 @@ impl Dispatch {
         let mut sendback = self.standing(hub, &j.row).await?;
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
+        // The review that was asked for went out before the designer's read,
+        // and cannot stand for the last one that is due now.
+        let mut early = false;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
@@ -762,6 +766,7 @@ impl Dispatch {
                     landing::reviewed(doc.as_ref(), facts, &tuning, &held)
                 });
             let holds = reviewed.is_some();
+            let mut last = false;
             evidence = reviewed
                 .filter(|_| signed && read.is_none_or(|r| r.open()))
                 .map(|facts| facts.evidence.max(c.ready_at));
@@ -779,7 +784,9 @@ impl Dispatch {
                     }
                     let open = facts.open_finding.then(|| facts.last_finding()).flatten();
                     let next = match &doc {
-                        Some(doc) => plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read)?,
+                        Some(doc) => {
+                            plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
+                        }
                         // No review is due, but contradictions stop the ask.
                         None if facts.conflict => {
                             return Err("conflicting evidence for landing".into());
@@ -798,6 +805,10 @@ impl Dispatch {
                     Ok(want) => want,
                     Err(e) => Some(Intent::escalate(c, &rules, e, tuning.escalation_bytes)),
                 };
+                early = last
+                    && read
+                        .and_then(|r| r.through())
+                        .is_some_and(|through| j.row.asked_by(through));
             } else if let Some(read) = read.filter(|r| !r.open()) {
                 // No review is due, and the landing waits for the read.
                 review = read.reason(c, &rules, &tuning);
@@ -852,7 +863,8 @@ impl Dispatch {
             }
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                    !(reviewing && early)
+                        && visit.as_ref().is_some_and(|v| v.holds(o.visit))
                         && o.matches(i, rules_doc.revision)
                 }
                 (None, None) => true,

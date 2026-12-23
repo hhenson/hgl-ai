@@ -415,6 +415,46 @@ async fn a_change_of_the_policy_keeps_the_request() {
     assert!(answering.findings().is_empty());
 }
 
+/// The policy drops its last stage once the read is open. The first stage is
+/// the last one now, and its review was asked for before the read.
+#[tokio::test]
+async fn a_first_review_from_before_the_read_cannot_become_the_last() {
+    for answered_before in [false, true] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let note = requests(&p).remove(0);
+        give(&ctx, &word(&note, 41, false)).await;
+        give(&ctx, &ended(&note, 42)).await;
+        assert_eq!(asks(&p).len(), 1);
+        let first = receipt(&asks(&p)[0], 43, NEON, "clean");
+        if answered_before {
+            give(&ctx, &first).await;
+        }
+        let before = asks(&p).len();
+        assert_eq!(before, 1 + usize::from(answered_before));
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let stages = &mut r["review"]["rule"][0]["path"][0]["stage"];
+            stages.as_array_mut().unwrap().pop().unwrap();
+        })
+        .await;
+        give(&ctx, &changed(44)).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), before + 1, "{answered_before}");
+        let again = notes.last().unwrap();
+        assert_eq!(again.env.recipient(), notes[0].env.recipient());
+        // The early answer, late or repeated, neither counts nor asks anew.
+        give(&ctx, &first).await;
+        give(&ctx, &changed(45)).await;
+        assert_eq!((asks(&p).len(), asked(&p).len()), (before + 1, 0));
+        give(&ctx, &receipt(again, 46, NEON, "clean")).await;
+        assert_eq!((asks(&p).len(), asked(&p).len()), (before + 1, 1));
+        assert_eq!(requests(&p).len(), 1);
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn without_an_independent_designer_the_reason_is_shown() {
     for case in ["none", "two", "wrote"] {

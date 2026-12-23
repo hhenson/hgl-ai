@@ -168,6 +168,19 @@ impl Read {
     }
 }
 
+impl Row {
+    /// Whether the review request in force went out by this NOTE place.
+    pub(super) fn asked_by(&self, through: u64) -> bool {
+        let order = self.routing.review.as_ref().filter(|o| o.sent);
+        order.is_some_and(|o| {
+            let reviewer = o.intent.reviewer.as_ref();
+            reviewer
+                .and_then(|(w, _)| self.proofs.newest_request(w, &o.intent.head, o.visit))
+                .is_some_and(|request| request <= through)
+        })
+    }
+}
+
 impl Routing {
     /// Keep what the designer says of the request in force.
     pub(in crate::dispatch) fn said(&mut self, s: Said, max_bytes: usize) {

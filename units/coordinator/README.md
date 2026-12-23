@@ -319,7 +319,8 @@ designer could not read. After one, only a new head gets a new request.
 
 A last review that was asked for before the read held does not count, and is
 asked for again, once: an answer to the early one that comes later asks for no
-third. Its receipt can still take an earlier stage.
+third. Its receipt can still take an earlier stage. The same holds for a first
+review from before the read that a change of the policy makes the last.
 
 **Not ready for a rollout.** The tests play the designer. Today's roles cannot
 complete the read: `units/roles/src/job.rs` takes a topic turn of the architect

@@ -451,6 +451,14 @@ impl Proofs {
         self.requests.keys().next_back().copied().unwrap_or(0)
     }
 
+    /// The NOTE place of the newest request to this reviewer for a visit.
+    pub fn newest_request(&self, worker: &Worker, head: &str, visit: u64) -> Option<u64> {
+        let mut newest = self.requests.iter().rev();
+        newest
+            .find(|(_, r)| r.worker == *worker && r.head == head && r.visit == visit)
+            .map(|(seq, _)| *seq)
+    }
+
     /// Whether this reviewer's receipt answers the request NOTE at this place,
     /// even one that earns no credit.
     pub fn answers(&self, request: u64, reviewer: &Seat) -> bool {
