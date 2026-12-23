@@ -1,45 +1,49 @@
-//! Join a bridge-stamped Ready to a same-repository PR. The task owns
-//! the branch. The forge assigns the PR number. A SHA proves neither.
+//! Join a bridge-stamped Ready to a same-repository PR. The worker's binding
+//! says who may send it, and the repository's row what it may change. The task
+//! owns the branch. The forge assigns the PR number. A SHA proves neither.
 use super::{Delivery, ForgejoForge, Ingress, Settings, record, sync};
-use crate::{
-    fact::{Binding, ForgeFact, digest, exact_commit},
-    invalid,
-};
+use crate::fact::{Binding, ForgeFact, digest, exact_commit};
 use hgl_ai_kit::{
     Doc, Handled, Hub, Message, Revision,
     hub::{Seat, is_host, is_id, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
 
 mod claims;
 mod provider;
 mod queue;
+mod refusals;
+mod rows;
+mod worker;
 pub(super) use claims::Claims;
 pub(super) use queue::{Queues, checks, handle, workers};
+pub use refusals::Figures;
+pub(super) use refusals::Refusals;
+pub use rows::Row;
+pub(super) use rows::{Rows, valid};
 
 pub(super) const SUBJECT: &str = "evt.roles.ready";
 
-// Explicit, opt-in ownership on a shared forge. No inferred association
-// from issue text, a branch name convention, or the PR's current commit.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Assignment {
-    repo: String,
-    issue: u64,
-    bridge: String,
-    branch: String,
-    label: String,
-    paths: Vec<String>,
-    writer_id: u64,
-    #[serde(skip)]
-    serial: std::sync::Arc<tokio::sync::Mutex<()>>,
-}
+/// One attempt at a time for each task.
+#[derive(Default)]
+pub(super) struct Turns(std::sync::Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>);
 
-impl Assignment {
-    pub(super) fn is_for(&self, repo: &str, issue: u64) -> bool {
-        self.repo == repo && self.issue == issue
+impl Turns {
+    async fn of(&self, task: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let turn = {
+            let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            let running = turns.get(task).and_then(Weak::upgrade);
+            running.unwrap_or_else(|| {
+                let turn = Arc::default();
+                turns.insert(task.to_owned(), Arc::downgrade(&turn));
+                turn
+            })
+        };
+        turn.lock_owned().await
     }
 }
 
@@ -62,45 +66,6 @@ fn clean_path(path: &str) -> bool {
     !path.contains('\\')
         && !path.chars().any(char::is_control)
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
-}
-
-pub(super) fn validate(cfg: &Settings) -> crate::Result<()> {
-    let mut tasks = BTreeSet::new();
-    let mut branches = BTreeSet::new();
-    for row in &cfg.ready {
-        if !cfg.repositories.contains(&row.repo)
-            || row.issue == 0
-            || row.writer_id == 0
-            || !tasks.insert((&row.repo, row.issue))
-            || !branches.insert((&row.repo, &row.branch))
-            || !row.bridge.strip_prefix("bridge.").is_some_and(is_host)
-            || !branch_ok(&row.branch)
-            || !branch_ok(&cfg.main_branch)
-            || row.branch == cfg.main_branch
-            || row.label.trim().is_empty()
-            || row.paths.is_empty()
-            || row
-                .paths
-                .iter()
-                .any(|p| !clean_path(p.strip_suffix('/').unwrap_or(p)))
-        {
-            return Err(invalid("invalid or ambiguous forge Ready assignment"));
-        }
-    }
-    Ok(())
-}
-
-impl Assignment {
-    fn owns(&self, path: &str) -> bool {
-        clean_path(path)
-            && self.paths.iter().any(|p| {
-                if p.ends_with('/') {
-                    path.starts_with(p)
-                } else {
-                    path == p
-                }
-            })
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,9 +157,9 @@ impl Intent {
 }
 
 struct Ready<'a> {
-    assignment: &'a Assignment,
+    work: &'a Work,
+    row: &'a Row,
     repo: &'a ForgejoForge,
-    head: &'a str,
     base: &'a str,
 }
 
@@ -210,30 +175,54 @@ type Result<T> = std::result::Result<T, Handled>;
 fn retry() -> Handled {
     Handled::Stuck("could not confirm Ready on the forge".into())
 }
-fn refuse() -> Handled {
-    Handled::Refused("invalid or conflicting Ready".into())
+/// `why` names the cause and what to do. Text from the forge or a note is
+/// [`shown`] in it.
+fn refuse(why: impl Into<String>) -> Handled {
+    Handled::Refused(why.into())
 }
 
-fn check(msg: &Message) -> Result<()> {
+/// Text of another in a log line or a health check: short, and with no control
+/// character.
+fn shown(text: &str) -> String {
+    const MOST: usize = 120;
+    let mut line = text.chars().take(MOST).collect::<String>();
+    if line.len() < text.len() {
+        line.push('…');
+    }
+    line.escape_debug().to_string()
+}
+
+/// Its host.
+fn check(msg: &Message) -> Result<&str> {
+    let host = msg.env.sender.strip_prefix("bridge.");
+    let Some(host) = host.filter(|host| is_host(host)) else {
+        return Err(refuse("the Ready is not from a bridge"));
+    };
     if msg.env.kind != SUBJECT
         || msg.env.v != 1
-        || !msg.env.sender.strip_prefix("bridge.").is_some_and(is_host)
-        || msg.env.role.as_deref() != Some("implementor")
         || !msg.body["text"].as_str().is_some_and(|s| !s.is_empty())
-        || msg
-            .body
-            .get("branch")
-            .is_some_and(|b| !b.as_str().is_some_and(branch_ok))
         || msg
             .body
             .get("override")
             .is_some_and(|v| !v.as_str().is_some_and(is_id))
     {
-        return Err(refuse());
+        return Err(refuse("the message is no valid evt.roles.ready.v1"));
+    }
+    if msg.env.role.as_deref() != Some("implementor") {
+        return Err(refuse("the Ready is not from an implementor"));
+    }
+    if let Some(branch) = msg.body.get("branch")
+        && !branch.as_str().is_some_and(branch_ok)
+    {
+        return Err(refuse(format!(
+            "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
+            shown(&branch.to_string())
+        )));
     }
     // Compatibility with v1 examples. Authorship never grants ownership.
     if let Some(row) = msg.body.get("ready_authors") {
-        let about = msg.env.about.as_ref().ok_or_else(refuse)?;
+        let wrong = || refuse("the Ready's ready_authors are not of its task");
+        let about = msg.env.about.as_ref().ok_or_else(wrong)?;
         if row["task"]["repo"].as_str() != about.repo.as_deref()
             || row["task"]["issue"].as_u64() != about.issue
             || !row["families"].as_array().is_some_and(|a| {
@@ -247,19 +236,21 @@ fn check(msg: &Message) -> Result<()> {
                 })
             })
         {
-            return Err(refuse());
+            return Err(wrong());
         }
     }
-    Ok(())
+    Ok(host)
 }
 
-// Keep only checked routing fields. A queued Ready must never inherit
-// authority from a replacement assignment or a different repository.
-// The task is here too: its queue is worked without the settings.
+// Keep only checked routing fields. A queued Ready must never go to another
+// branch, writer, main branch or forge than the ones it came for. Its worker's
+// binding and the row's scopes are read again at each attempt.
 #[derive(Serialize, Deserialize)]
 struct Work {
     repo: String,
     issue: u64,
+    /// Whose bridge sent it.
+    host: String,
     branch: String,
     assignment: String,
     id: String,
@@ -267,65 +258,116 @@ struct Work {
     pr: Option<u64>,
 }
 
-fn assignment_id(ingress: &Ingress, row: &Assignment) -> String {
-    let target = ingress
-        .repos
-        .values()
-        .find(|r| r.repo == row.repo)
-        .map(|r| (&r.api_base, &r.owner));
-    digest(&(row, &ingress.main_branch, target))
+impl Work {
+    fn task(&self) -> String {
+        format!("{}#{}", self.repo, self.issue)
+    }
 }
 
-fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assignment, Work)>> {
-    check(msg)?;
-    let about = msg.env.about.as_ref().ok_or_else(refuse)?;
-    let name = about.repo.as_ref().ok_or_else(refuse)?;
-    let issue = about.issue.filter(|&i| i > 0).ok_or_else(refuse)?;
-    let head = about
-        .head
-        .as_deref()
-        .filter(|s| exact_commit(s))
-        .ok_or_else(refuse)?;
-    let Some(row) = ingress
-        .ready
-        .iter()
-        .find(|r| &r.repo == name && r.issue == issue)
-    else {
-        // Other stacks share the stream.
-        return Ok(None);
+fn forge_of<'a>(ingress: &'a Ingress, repo: &str) -> Option<&'a ForgejoForge> {
+    ingress.repos.values().find(|r| r.repo == repo)
+}
+
+fn assignment_id(ingress: &Ingress, work: &Work, writer_id: u64) -> String {
+    let target = forge_of(ingress, &work.repo).map(|r| (&r.api_base, &r.owner));
+    let task = (&work.repo, work.issue, &work.branch);
+    digest(&(task, writer_id, &ingress.main_branch, target))
+}
+
+/// The task that a message names, for the health check.
+fn task_of(msg: &Message) -> String {
+    let about = msg.env.about.as_ref();
+    let repo = about.and_then(|about| about.repo.as_deref());
+    let issue = about.and_then(|about| about.issue);
+    match (repo, issue) {
+        (Some(repo), Some(issue)) => format!("{}#{issue}", shown(repo)),
+        _ => format!("Ready {} without a task", shown(&msg.env.id)),
+    }
+}
+
+async fn checked(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    msg: &Message,
+    attempt: Attempt,
+) -> Result<Work> {
+    let host = check(msg)?.to_owned();
+    let nameless = || refuse("the Ready does not name its repository, issue and full head");
+    let about = msg.env.about.as_ref().ok_or_else(nameless)?;
+    let repo = about.repo.as_ref().ok_or_else(nameless)?;
+    let issue = about.issue.filter(|&i| i > 0).ok_or_else(nameless)?;
+    let head = about.head.as_deref().filter(|s| exact_commit(s));
+    let head = head.ok_or_else(nameless)?;
+    let Some(row) = ingress.rows.of(repo) else {
+        return Err(refuse(format!(
+            "{} has no [[forge.ready]] row in the forge adaptor's settings: add one",
+            shown(repo)
+        )));
     };
-    if let Some(parts) = &msg.env.seat_parts
-        && !matches!(&parts.seat, Seat::Worker { role, repo, issue: task }
-            if role == "impl" && repo == name && *task == issue)
-    {
-        return Err(refuse());
+    if forge_of(ingress, repo).is_none() {
+        return Err(refuse(format!(
+            "the forge adaptor was started without {}: start it again",
+            shown(repo)
+        )));
     }
-    // The branch is optional in v1. The assignment names the branch, whose
-    // live tip must be this head. A stated branch can only disagree.
-    let branch = msg.body["branch"].as_str();
-    if row.bridge != msg.env.sender
-        || branch.is_some_and(|s| s != row.branch)
-        || about.pr.is_some_and(|p| p == 0 || p == issue)
+    let worker = msg.env.seat_parts.as_ref().map(|parts| &parts.seat);
+    if !matches!(worker, Some(Seat::Worker { role, repo: of, issue: task })
+        if role == "impl" && of == repo && *task == issue)
     {
-        return Err(refuse());
+        return Err(refuse(format!(
+            "the Ready's seat_parts do not name impl-{}#{issue}, the task's worker",
+            shown(repo)
+        )));
     }
-    Ok(Some((
-        row,
-        Work {
-            repo: row.repo.clone(),
-            issue,
-            branch: row.branch.clone(),
-            assignment: assignment_id(ingress, row),
-            id: msg.env.id.clone(),
-            head: head.to_owned(),
-            pr: about.pr,
-        },
-    )))
+    if about.pr.is_some_and(|pr| pr == 0 || pr == issue) {
+        return Err(refuse("the Ready names no valid pull request"));
+    }
+    // Roles checked the branch on the forge. An older one can leave it out.
+    let branch = match msg.body["branch"].as_str() {
+        Some(branch) => branch.to_owned(),
+        None => {
+            let saved = read_doc(hub, &binding_key(repo, issue), attempt).await?;
+            let claim = saved.map(|doc| serde_json::from_value::<Intent>(doc.value));
+            let claim = claim.transpose().map_err(|_| retry())?;
+            let none = || refuse("the Ready names no branch, and the task has none yet: name it");
+            claim.ok_or_else(none)?.branch
+        }
+    };
+    if branch == ingress.main_branch {
+        return Err(refuse(format!(
+            "branch {} is the main branch: push the work to a branch of the task",
+            shown(&branch)
+        )));
+    }
+    let mut work = Work {
+        repo: repo.clone(),
+        issue,
+        host,
+        branch,
+        assignment: String::new(),
+        id: msg.env.id.clone(),
+        head: head.to_owned(),
+        pr: about.pr,
+    };
+    work.assignment = assignment_id(ingress, &work, row.writer_id);
+    Ok(work)
+}
+
+fn other_pr(own: u64, named: u64) -> Handled {
+    refuse(format!(
+        "the task's pull request is #{own}, not #{named}: send a Ready that names it, or none"
+    ))
+}
+
+fn own_number(issue: u64) -> Handled {
+    refuse(format!(
+        "the forge gave issue #{issue} as the pull request: repair the forge"
+    ))
 }
 
 fn publication_error(status: axum::http::StatusCode) -> Handled {
     if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
-        Handled::Refused("whole Ready comparison exceeds the event limit".into())
+        Handled::Refused("whole Ready comparison exceeds the event limit: split the change".into())
     } else {
         retry()
     }
@@ -356,6 +398,17 @@ async fn lookup(hub: &dyn Hub, key: &str) -> Result<Option<Doc>> {
             Err(e) if super::read::transient_lookup(&e) => super::read::backoff(hub).await,
             Err(_) => return Err(retry()),
         }
+    }
+}
+
+/// An ordinary delivery goes back to its queue or the kit if the hub is away.
+async fn read_doc(hub: &dyn Hub, key: &str, attempt: Attempt) -> Result<Option<Doc>> {
+    match attempt {
+        Attempt::Unskip => lookup(hub, key).await,
+        Attempt::Delivery => hub
+            .doc_get(key)
+            .await
+            .map_err(|_| Handled::Stuck("the hub could not be read".into())),
     }
 }
 
@@ -400,9 +453,10 @@ pub(super) async fn is_bound(
 // to locate its cursor, and finish only this leased message's batch.
 // No live assignment or provider read is required to replay saved facts.
 async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<bool> {
-    let about = msg.env.about.as_ref().ok_or_else(refuse)?;
-    let repo = about.repo.as_deref().ok_or_else(refuse)?;
-    let issue = about.issue.ok_or_else(refuse)?;
+    let nameless = || refuse("the Ready does not name its task");
+    let about = msg.env.about.as_ref().ok_or_else(nameless)?;
+    let repo = about.repo.as_deref().ok_or_else(nameless)?;
+    let issue = about.issue.ok_or_else(nameless)?;
     let Some(saved) = lookup(hub, &binding_key(repo, issue)).await? else {
         return Ok(false);
     };
@@ -428,63 +482,110 @@ async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Resul
 async fn apply(
     ingress: &Ingress,
     hub: &dyn Hub,
-    row: &Assignment,
+    work: &Work,
+    attempt: Attempt,
+    held: Option<&mut queue::Held<'_>>,
+) -> Result<()> {
+    publish(ingress, hub, work, attempt, held).await?;
+    ingress.refusals.taken(&work.task());
+    Ok(())
+}
+
+/// Whether an earlier delivery of this Ready has published it.
+async fn is_published(ingress: &Ingress, hub: &dyn Hub, work: &Work, pr: u64) -> Result<bool> {
+    let pending = record::key(&work.repo, pr);
+    let request = Attempt::Delivery.request(&work.id);
+    let _guard = ingress.lock(&pending).await;
+    record::completed(hub, &ingress.risk, &pending, &request)
+        .await
+        .map_err(|_| retry())
+}
+
+async fn publish(
+    ingress: &Ingress,
+    hub: &dyn Hub,
     work: &Work,
     attempt: Attempt,
     mut held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
-    let _task = row.serial.lock().await;
-    if work.assignment != assignment_id(ingress, row) {
-        return Err(refuse());
-    }
-    let name = &row.repo;
-    let issue = row.issue;
+    let name = &work.repo;
+    let issue = work.issue;
     let head = work.head.as_str();
-    let repo = ingress
-        .repos
-        .values()
-        .find(|r| &r.repo == name)
-        .ok_or_else(refuse)?;
+    let key = binding_key(name, issue);
+    let _task = ingress.turns.of(&key).await;
+    // A Ready whose row has left the settings has no authority to go on. It
+    // waits for the row or a skip.
+    let (Some(row), Some(repo)) = (ingress.rows.of(name), forge_of(ingress, name)) else {
+        return Err(Handled::Stuck(queue::NO_ROW.into()));
+    };
+    if work.assignment != assignment_id(ingress, work, row.writer_id) {
+        return Err(refuse(
+            "the writer, the main branch or the forge in the settings changed after the Ready came: send a new Ready",
+        ));
+    }
     let ready = Ready {
-        assignment: row,
+        work,
+        row: &row,
         repo,
-        head,
         base: &ingress.main_branch,
     };
-    let key = binding_key(name, issue);
     let full = repo.full(name);
-    let saved = match attempt {
-        Attempt::Unskip => lookup(hub, &key).await?,
-        Attempt::Delivery => hub.doc_get(&key).await.map_err(|_| retry())?,
-    };
-    let (mut intent, mut revision) = match saved {
+    let saved = match read_doc(hub, &key, attempt).await? {
         Some(doc) => {
             let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
             // The reply to its creation can have been lost.
             ingress.claims.add(&key, &intent);
+            Some((intent, doc.revision))
+        }
+        None => None,
+    };
+    if let Err(why) = worker::check(hub, work, attempt).await {
+        // One that is published already asks for nothing. Its task can have
+        // ended before this repeat of it.
+        let bound = saved.as_ref().and_then(|(intent, _)| intent.pr);
+        if attempt == Attempt::Delivery
+            && let Some(pr) = bound
+            && is_published(ingress, hub, work, pr).await?
+        {
+            return Ok(());
+        }
+        return Err(why);
+    }
+    let (mut intent, mut revision) = match saved {
+        Some((intent, revision)) => {
             if intent.refused.contains(&work.id) {
-                return Err(Handled::Refused("Ready was previously refused".into()));
+                return Err(refuse(
+                    "Ready was previously refused by the forge: send a new Ready",
+                ));
+            }
+            if intent.branch != work.branch {
+                return Err(refuse(format!(
+                    "the task's branch is {}, not {}: push the work there",
+                    shown(&intent.branch),
+                    shown(&work.branch)
+                )));
             }
             if intent.repository != full
                 || intent.issue != issue
-                || intent.branch != row.branch
                 || intent.base != ready.base
                 || intent.writer_id != row.writer_id
-                || intent
-                    .pr
-                    .or(intent.created)
-                    .zip(work.pr)
-                    .is_some_and(|(a, b)| a != b)
             {
-                return Err(refuse());
+                return Err(refuse(
+                    "the task's saved claim is of another writer, main branch or owner than the settings: put those back",
+                ));
             }
-            (intent, Some(doc.revision))
+            if let Some((own, named)) = intent.pr.or(intent.created).zip(work.pr)
+                && own != named
+            {
+                return Err(other_pr(own, named));
+            }
+            (intent, Some(revision))
         }
-        None => (
-            Intent {
+        None => {
+            let intent = Intent {
                 repository: full,
                 issue,
-                branch: row.branch.clone(),
+                branch: work.branch.clone(),
                 base: ready.base.into(),
                 writer_id: row.writer_id,
                 marker: new_id(),
@@ -495,16 +596,17 @@ async fn apply(
                 confirmed_head: None,
                 empty_opening: None,
                 tips: Vec::new(),
-            },
-            None,
-        ),
+            };
+            ingress.claims.is_free(&key, &intent)?;
+            (intent, None)
+        }
     };
     let request = attempt.request(&work.id);
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
     let known = intent.pr.or(intent.created);
     let tracking = if !intent.unsent && intent.pr.is_none() {
-        let tip = row.branch_tip(repo).await?;
+        let tip = provider::tip(repo, &work.branch).await?;
         if intent.tips.last() != Some(&tip) {
             intent.tips.push(tip);
             let prior = revision.ok_or_else(retry)?;
@@ -515,14 +617,17 @@ async fn apply(
             );
         }
         let pr = ready.branch_pr().await?.ok_or_else(retry)?;
-        if pr == issue || known.or(work.pr).is_some_and(|p| p != pr) {
-            return Err(refuse());
+        if pr == issue {
+            return Err(own_number(pr));
+        }
+        if let Some(own) = known.or(work.pr).filter(|own| *own != pr) {
+            return Err(other_pr(pr, own));
         }
         Some(pr)
     } else {
         known
     };
-    let base = if let Some(pr) = tracking {
+    let provider::Live { base, allowed } = if let Some(pr) = tracking {
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
         if attempt == Attempt::Delivery
@@ -554,9 +659,9 @@ async fn apply(
             pr,
             verified_open: verifying_claim,
         };
-        ready.live(Some(tracking)).await?
+        ready.live(Some(tracking), &[]).await?
     } else {
-        ready.live(None).await?
+        ready.live(None, &[]).await?
     };
 
     let files = repo
@@ -564,18 +669,21 @@ async fn apply(
         .await
         .map_err(|err| match err {
             crate::Error::PageLimit(_) => {
-                Handled::Refused("Ready comparison exceeds the page limit".into())
+                refuse("Ready comparison exceeds the page limit: put the change on a newer main")
             }
             crate::Error::IncompleteComparison(_)
             | crate::Error::Invalid(_)
-            | crate::Error::ResponseTooLarge => {
-                Handled::Refused("cannot prove a whole Ready comparison".into())
-            }
+            | crate::Error::ResponseTooLarge => refuse(
+                "cannot prove a whole Ready comparison: put the change on main without merges",
+            ),
             _ => retry(),
         })?;
-    if files.is_empty() || !files.iter().all(|p| row.owns(p)) {
-        return Err(refuse());
+    if files.is_empty() {
+        return Err(refuse(format!(
+            "nothing differs between {head} and main: push the change first"
+        )));
     }
+    provider::inside(&allowed, &files)?;
 
     record::check_binding(hub, name, issue, head, &files).map_err(publication_error)?;
 
@@ -584,14 +692,19 @@ async fn apply(
         // An empty all-states listing cannot prove non-creation.
         Some(r) if !intent.unsent => (existing.ok_or_else(retry)?, r),
         prior => {
-            if existing.is_some()
-                || work.pr.is_some()
-                || intent.created.is_some()
-                || intent.pr.is_some()
-            {
-                return Err(refuse());
+            if let Some(pr) = existing {
+                return Err(refuse(format!(
+                    "branch {} has pull request #{pr}, which the adaptor did not make: close it and use a new branch",
+                    shown(&work.branch)
+                )));
             }
-            ready.check_create(&intent, &base).await?;
+            if let Some(pr) = work.pr.or(intent.created).or(intent.pr) {
+                return Err(refuse(format!(
+                    "pull request #{pr} is not one of branch {}: send a Ready without it",
+                    shown(&work.branch)
+                )));
+            }
+            ready.check_create(&intent, &base, &files).await?;
             // A skip between the claim and the outcome of the POST would
             // leave the claim spent with no proof of what was created.
             if let Some(held) = held.as_deref_mut() {
@@ -600,10 +713,9 @@ async fn apply(
             let available = match prior {
                 Some(revision) => revision,
                 None => {
+                    ingress.claims.reserve(&key, &intent)?;
                     let created = hub.doc_create(&key, json!(intent)).await;
-                    let revision = created.map_err(|_| retry())?;
-                    ingress.claims.add(&key, &intent);
-                    revision
+                    created.map_err(|_| retry())?
                 }
             };
             intent.unsent = false;
@@ -611,7 +723,7 @@ async fn apply(
                 .doc_update(&key, json!(intent), available)
                 .await
                 .map_err(|_| retry())?;
-            match ready.open(&mut intent, &base).await {
+            match ready.open(&mut intent, &base, &files).await {
                 Ok(()) => (),
                 Err(provider::OpenFailure::Uncertain) => return Err(retry()),
                 Err(provider::OpenFailure::NotCreated(reason)) => {
@@ -635,11 +747,12 @@ async fn apply(
             (ready.branch_pr().await?.ok_or_else(retry)?, saved)
         }
     };
-    if number == issue
-        || tracking.or(intent.created).is_some_and(|p| p != number)
-        || work.pr.is_some_and(|p| p != number)
-    {
-        return Err(refuse());
+    if number == issue {
+        return Err(own_number(number));
+    }
+    let named = tracking.or(intent.created).filter(|p| *p != number);
+    if let Some(named) = named.or(work.pr.filter(|p| *p != number)) {
+        return Err(other_pr(number, named));
     }
 
     // A webhook may already have published the unbound PR. Serialize
@@ -670,7 +783,10 @@ async fn apply(
         pr: number,
         verified_open: true,
     };
-    if ready.live(Some(tracking)).await? != base || pull["base"]["sha"] != base || indexed != head {
+    if ready.live(Some(tracking), &files).await?.base != base
+        || pull["base"]["sha"] != base
+        || indexed != head
+    {
         return Err(retry());
     }
     let observation = record::Observation::Snapshot {
@@ -744,24 +860,17 @@ async fn apply(
 
 #[cfg(test)]
 pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
-    match checked(ingress, msg) {
-        Ok(Some((row, work))) => apply(
-            ingress,
-            ingress.hub.as_ref(),
-            row,
-            &work,
-            Attempt::Delivery,
-            None,
-        )
-        .await
-        .err()
-        .unwrap_or(Handled::Done),
-        Ok(None) => Handled::Done,
-        Err(result) => result,
-    }
+    let hub = ingress.hub.as_ref();
+    let outcome = async {
+        let work = checked(ingress, hub, msg, Attempt::Delivery).await?;
+        apply(ingress, hub, &work, Attempt::Delivery, None).await
+    };
+    outcome.await.err().unwrap_or(Handled::Done)
 }
 
 #[cfg(test)]
-pub(super) fn slot_for_test(ingress: &Ingress, msg: &Message) -> serde_json::Value {
-    json!(checked(ingress, msg).unwrap().unwrap().1)
+pub(super) async fn slot_for_test(ingress: &Ingress, msg: &Message) -> serde_json::Value {
+    let hub = ingress.hub.as_ref();
+    let work = checked(ingress, hub, msg, Attempt::Delivery).await;
+    json!(work.unwrap())
 }

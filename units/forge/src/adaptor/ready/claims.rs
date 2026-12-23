@@ -1,6 +1,6 @@
-//! The tasks in hand: each saved create claim. The settings decide which
-//! Ready is taken. A claim is followed also after its row has left them.
-use super::{BINDINGS, ForgejoForge, Hub, Ingress, Intent, Result, provider, retry};
+//! The tasks in hand: each saved create claim. A claim is followed also after
+//! its worker was cleared or its repository's row has left the settings.
+use super::{BINDINGS, ForgejoForge, Hub, Ingress, Intent, Result, provider, refuse, retry, shown};
 use crate::invalid;
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub(in crate::adaptor) struct Claim {
     key: String,
     repository: String,
+    issue: u64,
     branch: String,
 }
 
@@ -24,12 +25,22 @@ impl Claims {
     }
 
     pub(super) fn add(&self, key: &str, intent: &Intent) {
-        let claim = Claim {
-            key: key.to_owned(),
-            repository: intent.repository.clone(),
-            branch: intent.branch.clone(),
-        };
-        self.rows().insert(key.to_owned(), claim);
+        self.rows().insert(key.to_owned(), Claim::new(key, intent));
+    }
+
+    /// Refused if another task has claimed the branch.
+    pub(super) fn is_free(&self, key: &str, intent: &Intent) -> Result<()> {
+        Claim::new(key, intent).is_free(&self.rows())
+    }
+
+    /// Take the branch before the claim is saved: of two tasks at one time, only
+    /// one goes on. It stays taken if the hub's answer is lost.
+    pub(super) fn reserve(&self, key: &str, intent: &Intent) -> Result<()> {
+        let mut rows = self.rows();
+        let claim = Claim::new(key, intent);
+        claim.is_free(&rows)?;
+        rows.insert(key.to_owned(), claim);
+        Ok(())
     }
 
     pub(in crate::adaptor) fn of(&self, repo: &ForgejoForge) -> Vec<Claim> {
@@ -54,6 +65,30 @@ impl Claims {
 }
 
 impl Claim {
+    fn new(key: &str, intent: &Intent) -> Self {
+        Self {
+            key: key.to_owned(),
+            repository: intent.repository.clone(),
+            issue: intent.issue,
+            branch: intent.branch.clone(),
+        }
+    }
+
+    fn is_free(&self, rows: &BTreeMap<String, Claim>) -> Result<()> {
+        let other = rows.values().find(|claim| {
+            claim.key != self.key
+                && claim.repository == self.repository
+                && claim.branch == self.branch
+        });
+        other.map_or(Ok(()), |other| {
+            Err(refuse(format!(
+                "branch {} is task #{}'s: push this task's work to a branch of its own",
+                shown(&self.branch),
+                other.issue
+            )))
+        })
+    }
+
     pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
         provider::tip(repo, &self.branch).await
     }

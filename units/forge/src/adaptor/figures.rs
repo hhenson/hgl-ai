@@ -1,4 +1,4 @@
-//! Figures of the host file that a worker reads again each time it needs them:
+//! Figures and rows of the host file that a worker reads again each time it needs them:
 //! a change needs no restart, and a value that is not valid leaves the last
 //! good ones in force.
 use super::{ROLE, Settings};
@@ -13,7 +13,7 @@ pub(super) struct Source<T> {
     last: Mutex<(T, Option<String>)>,
 }
 
-impl<T: Copy> Source<T> {
+impl<T: Clone> Source<T> {
     pub fn new(first: T, file: Option<PathBuf>, pick: fn(&Settings) -> crate::Result<T>) -> Self {
         Self {
             file,

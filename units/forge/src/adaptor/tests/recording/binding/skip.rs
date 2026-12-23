@@ -216,7 +216,7 @@ async fn send_at(bus: &MemoryHub, id: &str, head: &str) {
                     head: Some(head.into()),
                     ..Default::default()
                 })
-                .from_seat("seat-a", "implementor"),
+                .from_parts(worker("demo", 12), "implementor"),
         )
         .await
         .unwrap();
@@ -312,17 +312,16 @@ async fn unskip_binds_only_the_latest_proved_push_once_after_publish_failure() {
 }
 
 fn reconfigure(ingress: &mut Arc<Ingress>, change: &str) {
-    let rows = &mut Arc::get_mut(ingress).unwrap().ready;
-    match change {
-        "widened" => {
-            let mut row = json!(rows[0]);
-            row["paths"] = json!(["units/demo/", "docs/"]);
-            rows[0] = serde_json::from_value(row).unwrap();
-        }
-        "retired" => rows.clear(),
-        "unchanged" => (),
+    let scope = json!([{"label":"unit:demo","paths":["units/demo/","docs/"]}]);
+    let row = |writer: u64| json!({"repo":"demo","writer_id":writer,"scope":scope});
+    let rows = match change {
+        "widened" => vec![row(7)],
+        "other writer" => vec![row(8)],
+        "retired" => vec![],
+        "unchanged" => return,
         _ => unreachable!(),
-    }
+    };
+    Arc::get_mut(ingress).unwrap().rows = table(rows);
 }
 
 #[tokio::test(start_paused = true)]
@@ -458,13 +457,30 @@ async fn uncommitted_unskip_cannot_inherit_a_replacement_assignment() {
     let mut running = serve(&ingress).await;
     skip_blocked(&bus, &ingress, &mut running, HEAD).await;
     running.stop().await.unwrap();
-    state.lock().unwrap().unavailable = false;
-    for change in ["widened", "retired"] {
+    {
+        let mut f = state.lock().unwrap();
+        f.unavailable = false;
+        f.path = "docs/new.md";
+    }
+    for (change, why) in [
+        ("other writer", Some("changed after the Ready came")),
+        ("retired", Some("has no [[forge.ready]] row")),
+        // The scopes are read as they are now.
+        ("widened", None),
+    ] {
         let mut restarted = start(&bus, &state);
         reconfigure(&mut restarted, change);
         let running = serve(&restarted).await;
-        assert_eq!(ask(&bus, "unskip").await["state"], "refused");
-        assert_eq!(state.lock().unwrap().posts, 0);
+        let reply = ask(&bus, "unskip").await;
+        match why {
+            Some(why) => {
+                assert_eq!(reply["state"], "refused", "{change}");
+                assert!(reply.to_string().contains(why), "{reply}");
+            }
+            None => assert_eq!(reply["state"], "done", "{reply}"),
+        }
+        let posts = usize::from(why.is_none());
+        assert_eq!(state.lock().unwrap().posts, posts, "{change}");
         running.stop().await.unwrap();
     }
 }
@@ -618,7 +634,7 @@ async fn uncertain_append_starts_a_worker_even_when_the_kit_skips_before_retry()
     send(&bus, "blocked").await;
     empty.reached().await;
     let msg = hub.fetch("blocked").await.unwrap().unwrap();
-    hub.doc_create(&slot, ready::slot_for_test(&ingress, &msg))
+    hub.doc_create(&slot, ready::slot_for_test(&ingress, &msg).await)
         .await
         .unwrap();
     empty.open();
