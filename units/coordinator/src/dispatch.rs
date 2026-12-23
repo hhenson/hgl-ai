@@ -4,6 +4,7 @@
 use crate::{
     Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
     events::{Bind, Fact, Step, fact},
+    wake::On,
 };
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
@@ -141,6 +142,10 @@ struct Row {
     // event of its own that offers the task again.
     #[serde(default)]
     wants_room: bool,
+    // Due a worker once state has folded the task's document through this
+    // EVT place. The wake then tries it again (wake.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaits: Option<u64>,
     // The last note that this unit sent to the implementor. Older rows go by
     // the decision that bound it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,12 +202,20 @@ impl Row {
             pending: None,
             deferred: None,
             wants_room: false,
+            awaits: None,
             last_note: None,
             stepped: None,
             unserved: Vec::new(),
             refused_ready: None,
             reports: Vec::new(),
         }
+    }
+
+    /// State reads the same events and can be behind. That ends by itself, so
+    /// it holds up no other task (#3559). An offer of room tries it too.
+    fn await_state(&mut self, through: u64) {
+        self.awaits = Some(through);
+        self.wants_room = true;
     }
 
     fn key(task: &Task) -> String {
@@ -621,6 +634,7 @@ impl Dispatch {
                 self.notes.send(hub, &step.worker.seat(), note).await?;
             }
             journal.row.wants_room = false;
+            journal.row.awaits = None;
         }
         journal.row.pending = None;
         journal.row.deferred = None;
@@ -789,17 +803,18 @@ impl Dispatch {
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
         let mut queued = None;
+        // A skipped label can occupy any place before this turn. The end of
+        // another task, or a wake, is no event of this one.
+        let turn = if freed { 0 } else { trigger.saturating_sub(1) };
+        let due = row.work.labels_at.max(turn);
         for (task, doc) in Self::slots(hub, s).await? {
             if task == row.task {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
-                ensure!(place >= row.work.labels_at, "state has not folded labels");
-                // A skipped label can occupy any place before this turn. The
-                // end of another task is no event of this one.
-                ensure!(
-                    freed || place >= trigger.saturating_sub(1),
-                    "waiting for state before turn end"
-                );
+                if place < due {
+                    row.await_state(due);
+                    return Ok(None);
+                }
                 queued = Some(
                     doc["queue"].is_object()
                         && doc.get("closed_at").is_none()
@@ -832,8 +847,13 @@ impl Dispatch {
                 }
             }
         }
-        if !queued.context("waiting for the task document")? {
-            return Ok(None);
+        match queued {
+            Some(true) => (),
+            Some(false) => return Ok(None),
+            None => {
+                row.await_state(due);
+                return Ok(None);
+            }
         }
         let Some(class) = row.work.class else {
             return Ok(None);
@@ -902,6 +922,7 @@ impl Dispatch {
                 }
                 rev = j.save(hub, Some(rev)).await?;
                 if j.row.pending.is_none() {
+                    crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
                     continue;
                 }
             }
@@ -909,6 +930,7 @@ impl Dispatch {
                 let why = crate::redact::single_line(&why, self.tuning.get().escalation_bytes);
                 crate::wake::unassigned(hub, &task, trigger, &why).await?;
             }
+            crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
         }
         Ok(())
     }
@@ -925,6 +947,7 @@ impl Dispatch {
         let row = &mut journal.row;
         row.deferred = None;
         row.wants_room = false;
+        row.awaits = None;
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
         if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
@@ -1305,6 +1328,7 @@ impl Dispatch {
         // Replays finish publication above. Never mint a second outcome
         // under an old trigger if the rules have changed in the meantime.
         let mut changed = false;
+        let mut woken = false;
         let attempt = match fact {
             Fact::Seat(w) => {
                 let mut observed = Snapshot::default();
@@ -1494,10 +1518,12 @@ impl Dispatch {
                 }
             }
             // Judge the covered history again and publish the step; route
-            // below rechecks the task, head, rules and reservations.
+            // below rechecks the task, head, rules and reservations. A task
+            // that waited for its document is due its worker now.
             Fact::Wake(_) => {
                 changed = true;
-                false
+                woken = row.awaits.is_some() && row.pending.is_none();
+                woken
             }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
@@ -1510,7 +1536,7 @@ impl Dispatch {
             // The room is offered once, when all is folded.
             journal.row.wants_room = true;
         } else if attempt {
-            self.admit(hub, &mut journal, (trigger, false), previous_class)
+            self.admit(hub, &mut journal, (trigger, woken), previous_class)
                 .await?;
         }
         let row = &mut journal.row;
@@ -1607,6 +1633,7 @@ impl Unit for Dispatch {
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
             self.tuning.check(),
+            crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
         ]

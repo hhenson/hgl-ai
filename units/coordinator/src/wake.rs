@@ -3,16 +3,54 @@
 //! must be folded through. The watcher only publishes one wake decision
 //! per bound once state has folded that far. The coordinator consumes it
 //! in EVT order with every other event and routes the task again.
+//! A task that is due a worker before state has its document waits in the
+//! same list, for the document's own fold (#3559). State writes a timeline
+//! before the task's document, so neither stands for the other.
 use crate::{Task, timeline};
 use anyhow::Result;
 use futures::{StreamExt, stream::SelectAll};
-use hgl_ai_kit::{About, Draft, Hub, HubError};
+use hgl_ai_kit::{About, Check, Draft, Hub, HubError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) const WAITS: &str = "doc.coordinator.waits";
-pub(crate) const RULE: &str = "timeline-caught-up";
+const TIMELINE_RULE: &str = "timeline-caught-up";
+const TASK_RULE: &str = "task-caught-up";
+
+/// The document of state that a wait is for.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum On {
+    #[default]
+    Timeline,
+    Task,
+}
+
+impl On {
+    fn is_timeline(&self) -> bool {
+        *self == On::Timeline
+    }
+
+    fn key(self, task: &Task) -> String {
+        match self {
+            On::Timeline => timeline::key(task),
+            On::Task => format!("doc.state.task.{}", task.key()),
+        }
+    }
+
+    async fn folded(self, hub: &dyn Hub, task: &Task) -> Result<Option<u64>> {
+        let doc = hub.doc_get(&self.key(task)).await?;
+        Ok(doc.and_then(|d| timeline::folded_in(&d.value)))
+    }
+}
+
+/// Whether a decision of this rule wakes its task.
+pub(crate) fn wakes_by(rule: &serde_json::Value) -> bool {
+    rule == TIMELINE_RULE || rule == TASK_RULE
+}
+
+type Listed = BTreeMap<(Task, On), u64>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Waits {
@@ -24,37 +62,40 @@ struct Wait {
     #[serde(flatten)]
     task: Task,
     through: u64,
+    #[serde(default, skip_serializing_if = "On::is_timeline")]
+    on: On,
 }
 
-fn list(value: serde_json::Value) -> Result<BTreeMap<Task, u64>> {
+fn list(value: serde_json::Value) -> Result<Listed> {
     let waits: Waits = serde_json::from_value(value)?;
     Ok(waits
         .waits
         .into_iter()
-        .map(|w| (w.task, w.through))
+        .map(|w| ((w.task, w.on), w.through))
         .collect())
 }
 
 /// Record, move or clear the bound a task waits for.
-pub(crate) async fn set(hub: &dyn Hub, task: &Task, through: Option<u64>) -> Result<()> {
+pub(crate) async fn set(hub: &dyn Hub, task: &Task, on: On, through: Option<u64>) -> Result<()> {
+    let key = (task.clone(), on);
     loop {
         let doc = hub.doc_get(WAITS).await?;
         let mut waits = match &doc {
             Some(d) => list(d.value.clone())?,
             None => BTreeMap::new(),
         };
-        let before = waits.get(task).copied();
+        let before = waits.get(&key).copied();
         if before == through {
             return Ok(());
         }
         match through {
-            Some(at) => waits.insert(task.clone(), at),
-            None => waits.remove(task),
+            Some(at) => waits.insert(key.clone(), at),
+            None => waits.remove(&key),
         };
         let waits = Waits {
             waits: waits
                 .into_iter()
-                .map(|(task, through)| Wait { task, through })
+                .map(|((task, on), through)| Wait { task, through, on })
                 .collect(),
         };
         let value = serde_json::to_value(&waits)?;
@@ -71,13 +112,18 @@ pub(crate) async fn set(hub: &dyn Hub, task: &Task, through: Option<u64>) -> Res
     }
 }
 
-pub(crate) fn id(task: &Task, through: u64) -> String {
-    format!("wake-{through}-{}", crate::review::scope(task))
-}
-
-async fn publish(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
-    let reason = format!("task timeline folded through {through}");
-    once(hub, task, id(task, through), through, RULE, "again", reason).await
+async fn publish(hub: &dyn Hub, task: &Task, on: On, through: u64) -> Result<()> {
+    let scope = crate::review::scope(task);
+    let (id, rule, what) = match on {
+        On::Timeline => (format!("wake-{through}-{scope}"), TIMELINE_RULE, "timeline"),
+        On::Task => (
+            format!("wake-task-{through}-{scope}"),
+            TASK_RULE,
+            "document",
+        ),
+    };
+    let reason = format!("task {what} folded through {through}");
+    once(hub, task, id, through, rule, "again", reason).await
 }
 
 /// Tell the author of a Ready at a head that was sent back what it waits for.
@@ -143,40 +189,65 @@ pub(crate) async fn once(
     Ok(())
 }
 
-/// Publish a wake for each listed task whose timeline has caught up.
+/// Publish a wake for each wait whose document has caught up.
 pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     let Some(doc) = hub.doc_get(WAITS).await? else {
         return Ok(());
     };
-    for (task, through) in list(doc.value)? {
-        if timeline::folded(hub, &task)
-            .await?
-            .is_some_and(|f| f >= through)
-        {
-            publish(hub, &task, through).await?;
+    for ((task, on), through) in list(doc.value)? {
+        if on.folded(hub, &task).await?.is_some_and(|f| f >= through) {
+            publish(hub, &task, on, through).await?;
         }
     }
     Ok(())
+}
+
+/// The tasks that state has yet to catch up with, for the health check. The
+/// wait is ordinary and ends by itself, so it is no failure.
+pub(crate) async fn check(hub: &dyn Hub) -> Check {
+    const NAME: &str = "task-documents";
+    match behind(hub).await {
+        Ok(tasks) if tasks.is_empty() => Check::ok(NAME, "no task waits for state"),
+        Ok(tasks) => Check::ok(NAME, format!("waiting for state: {}", tasks.join(", "))),
+        Err(_) => Check::warn(
+            NAME,
+            format!("{WAITS} cannot be read"),
+            "check the hub and the coordinator's documents",
+        ),
+    }
+}
+
+async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let Some(doc) = hub.doc_get(WAITS).await? else {
+        return Ok(found);
+    };
+    for ((task, on), through) in list(doc.value)? {
+        if on == On::Task && on.folded(hub, &task).await?.is_none_or(|f| f < through) {
+            found.push(format!("{}#{} to EVT {through}", task.repo, task.issue));
+        }
+    }
+    Ok(found)
 }
 
 /// Wake each parked row, and each land ask and operator's step that is due
 /// again.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     tokio::select! {
-        ended = timelines(hub.clone()) => ended,
+        ended = folds(hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::STEP, hub) => ended,
     }
 }
 
-/// Follow the waits document and each listed task's timeline. A watch
+/// Follow the waits document and the document of each wait. A watch
 /// opened while its document is first written can start after that write,
 /// so each opened watch is reconciled with a read of the current value. A
 /// restart resumes from the persisted list.
-async fn timelines(hub: Arc<dyn Hub>) -> Result<()> {
+async fn folds(hub: Arc<dyn Hub>) -> Result<()> {
     let mut waits_doc = hub.doc_watch(WAITS).await?;
     let mut waits = BTreeMap::new();
-    let mut timelines = SelectAll::new();
+    let mut docs = SelectAll::new();
     let mut current = hub.doc_get(WAITS).await?;
     loop {
         if let Some(doc) = current.take() {
@@ -185,16 +256,15 @@ async fn timelines(hub: Arc<dyn Hub>) -> Result<()> {
             } else {
                 list(doc.value)?
             };
-            timelines = SelectAll::new();
-            for (task, through) in &waits {
-                let docs = hub.doc_watch(&timeline::key(task)).await?;
-                let owned: Task = task.clone();
-                timelines.push(docs.map(move |d| (owned.clone(), d)).boxed());
-                if timeline::folded(hub.as_ref(), task)
-                    .await?
-                    .is_some_and(|f| f >= *through)
-                {
-                    publish(hub.as_ref(), task, *through).await?;
+            docs = SelectAll::new();
+            for (wait, through) in &waits {
+                let (task, on) = wait;
+                let watched = hub.doc_watch(&on.key(task)).await?;
+                let owned = wait.clone();
+                docs.push(watched.map(move |d| (owned.clone(), d)).boxed());
+                let folded = on.folded(hub.as_ref(), task).await?;
+                if folded.is_some_and(|f| f >= *through) {
+                    publish(hub.as_ref(), task, *on, *through).await?;
                 }
             }
         }
@@ -203,12 +273,12 @@ async fn timelines(hub: Arc<dyn Hub>) -> Result<()> {
                 let Some(doc) = doc else { return Ok(()) };
                 current = Some(doc?);
             }
-            Some((task, doc)) = timelines.next(), if !timelines.is_empty() => {
+            Some((wait, doc)) = docs.next(), if !docs.is_empty() => {
                 let doc = doc?;
-                if let Some(through) = waits.get(&task)
+                if let Some(through) = waits.get(&wait)
                     && timeline::folded_in(&doc.value).is_some_and(|f| f >= *through)
                 {
-                    publish(hub.as_ref(), &task, *through).await?;
+                    publish(hub.as_ref(), &wait.0, wait.1, *through).await?;
                 }
             }
         }

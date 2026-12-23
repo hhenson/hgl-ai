@@ -38,6 +38,13 @@ events, the coordinator checks the task timeline and reads intervening
 issue events for the latest labels. Missing evidence leaves the trigger
 for redelivery.
 
+State reads the same events and can be behind. A task whose document is not
+there yet, or not yet folded through its label, waits in
+`doc.coordinator.waits`, and its label is done: no other task stops (#3559).
+The watcher follows the document and publishes a `task-caught-up` decision
+once state has folded that far. The coordinator then picks the worker. The
+health check `task-documents` names the tasks that wait, and does not fail.
+
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. So the end of any task, and a change of the rules,
 offers the room to those that wait: by `queue_priority`, then by label place,
@@ -199,8 +206,8 @@ must agree on account, runtime and start time as well as model and family.
 Contradictory pin stamps and invalid heads block the chain.
 A slice 2 row publishes one task-scoped `park` decision after the upgrade.
 Its place follows all history slice 2 saw, so the row parks until the task
-timeline is folded through it. `doc.coordinator.waits` lists parked rows.
-A watcher follows those timelines and publishes a wake decision, which the
+timeline is folded through it. `doc.coordinator.waits` lists these rows too.
+The watcher follows those timelines and publishes a wake decision, which the
 coordinator consumes in EVT order to route the row again. State indexes
 an event ID once, so recovery then reads every EVT place from the task's
 first turn through the migration decision. A contradicting copy blocks the

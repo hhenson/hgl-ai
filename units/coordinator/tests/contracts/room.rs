@@ -67,8 +67,24 @@ pub(super) async fn full() -> (Player, UnitToml, Ctx, Message) {
 pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, m) = setup().await;
     assert_eq!(m.body["number"], FIRST);
-    revise(&p, "rules", "doc.rules.rules", |r| {
-        r["tasks_in_hand"] = json!(1);
+    roomy(&p, 1).await;
+    let answering = p.answer_requests(&unit).await;
+    let others = [
+        label(&p, &m, 2, ("hgl-ai", 77)).await,
+        label(&p, &m, 3, (repo, 66)).await,
+    ];
+    for m in [&m, &others[0], &others[1]] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
+    assert!(answering.findings().is_empty());
+    (p, unit, ctx, m)
+}
+
+/// Rules under which N alone limits the tasks in hand.
+pub(super) async fn roomy(p: &Player, n: u64) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(n);
         // Either family can review, so N alone is short.
         let offers = r["mix"][0]["models"].clone();
         for row in r["mix"].as_array_mut().unwrap() {
@@ -81,17 +97,6 @@ pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
         }
     })
     .await;
-    let answering = p.answer_requests(&unit).await;
-    let others = [
-        label(&p, &m, 2, ("hgl-ai", 77)).await,
-        label(&p, &m, 3, (repo, 66)).await,
-    ];
-    for m in [&m, &others[0], &others[1]] {
-        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
-    }
-    assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
-    assert!(answering.findings().is_empty());
-    (p, unit, ctx, m)
 }
 
 #[tokio::test]

@@ -496,7 +496,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 crate::schema::accepts("evt.coordinator.decision.v2", b),
                 "invalid decision"
             );
-            if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
+            if crate::wake::wakes_by(&b["rule"]) && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
             } else if b["rule"] == crate::again::LAND.rule && b["state"] == "not-acted" {
                 Ok(Fact::Again(task(about()?.issue)?))
