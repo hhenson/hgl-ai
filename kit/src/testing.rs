@@ -8,4 +8,5 @@ pub mod hub_process;
 pub mod hub_suite;
 pub mod layout;
 pub mod player;
+pub mod relay;
 pub mod schema;
