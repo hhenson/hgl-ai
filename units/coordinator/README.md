@@ -590,7 +590,7 @@ The reason gives the turn and each refusal, the turn's error or the worker's
 words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
-refused.
+refused, and so is one whose `role` the contract does not have (#4161).
 
 The deputy, the control seat that answers the owner, works on no task (#3857).
 Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing, also
