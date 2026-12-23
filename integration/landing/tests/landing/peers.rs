@@ -1,7 +1,11 @@
 //! The played peers: what the bridge, the builder and the tester say. None of
 //! it is between the lander and the forge.
+use crate::forge::Forge;
 use futures::StreamExt;
-use hgl_ai_kit::{About, Draft, Hub, Reply, hub::nats::NatsHub};
+use hgl_ai_kit::{
+    About, Draft, Hub, Reply,
+    hub::{Seat, nats::NatsHub},
+};
 use serde_json::{Value, json};
 
 macro_rules! example {
@@ -15,12 +19,29 @@ pub fn rules() -> Value {
     example!("rules/doc.rules.v2.examples/ok/review-2026-12-14.json")
 }
 
+fn worker(about: &About) -> Value {
+    json!({"kind": "worker", "role": "impl", "repo": about.repo, "issue": about.issue})
+}
+
+/// The bridge's record of the task's worker, bound on its host, and its key.
+pub fn binding(about: &About) -> (String, Value) {
+    let mut record = example!("bridge/doc.bridge.seat.v2.examples/ok/worker-running.json");
+    let binding = record["bindings"][0].take();
+    let seat = worker(about);
+    let parts: Seat = serde_json::from_value(seat.clone()).unwrap();
+    let record = json!({
+        "seat": seat, "repo": about.repo, "issue": about.issue, "bindings": [binding],
+    });
+    (format!("doc.bridge.seat.{}", parts.key().unwrap()), record)
+}
+
 /// A turn that wrote the change from `main` to the head of `about`.
 pub fn turn(about: &About, main: &str) -> Draft {
     let mut body = example!("bridge/evt.bridge.turn.v2.examples/ok/ended.json")["body"].take();
     let task = json!({"repo": about.repo, "issue": about.issue});
-    let seat = json!({"kind": "worker", "role": "impl", "repo": about.repo, "issue": about.issue});
-    body["seat"] = seat;
+    body["seat"] = worker(about);
+    let number = about.issue.unwrap();
+    body["id"] = json!(format!("20261219T083000Z-host-a-impl-demo-{number}-1-1"));
     body["task"] = task.clone();
     body["target"] = task;
     body["target"]["kind"] = json!("tree");
@@ -59,7 +80,7 @@ pub fn review(about: &About, main: &str) -> Draft {
 }
 
 pub fn ready(about: &About, branch: &str) -> Draft {
-    let seat = json!({"kind": "worker", "role": "impl", "repo": about.repo, "issue": about.issue});
+    let seat = worker(about);
     let about = About {
         pr: None,
         ..about.clone()
@@ -71,9 +92,9 @@ pub fn ready(about: &About, branch: &str) -> Draft {
     ready
 }
 
-/// Answer each gate request with a build and a test run that pass. `tree`: of
-/// the merge that is gated.
-pub async fn gate(builder: NatsHub, tester: NatsHub, tree: String, recipe: u64) {
+/// Answer each gate request with a build and a test run that pass. The merge has
+/// the tree of its head: each task here starts from the main that it lands on.
+pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
     let mut requests = builder.requests("builder").await.unwrap();
     while let Some(delivery) = requests.next().await {
         let delivery = delivery.unwrap();
@@ -95,7 +116,8 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, tree: String, recipe: u64) 
             built[k] = m.body[k].clone();
         }
         built["base_sha"] = m.body["base"].clone();
-        built["tree"] = json!(tree);
+        let [head, unit] = ["head", "unit"].map(|k| m.body[k].as_str().unwrap());
+        built["tree"] = json!(forge.tree(head));
         let mut build = built.clone();
         build["asked"] = json!({"request": m.to_json()});
         builder.doc_create(&key, build).await.unwrap();
@@ -114,7 +136,7 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, tree: String, recipe: u64) 
         for k in ["repo", "head", "unit", "base_sha", "tree"] {
             run[k] = built[k].clone();
         }
-        run["recipe_rev"] = json!(recipe);
+        run["recipe_rev"] = json!(forge.recipe(head, unit));
         let mut verdict = run.clone();
         verdict.as_object_mut().unwrap().remove("asked");
         verdict["word"] = run["status"].clone();
