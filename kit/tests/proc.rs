@@ -315,7 +315,11 @@ mod ready {
             // Neither this process's children nor a turn's environment has the socket.
             anyhow::ensure!(std::env::var_os("NOTIFY_SOCKET").is_none());
             anyhow::ensure!(!ctx.env.contains_key(std::ffi::OsStr::new("NOTIFY_SOCKET")));
-            tokio::runtime::Runtime::new()?.block_on(async {
+            // A seat's unit builds this file too, with a Tokio that has this runtime only.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
                 let hub = Arc::new(MemoryHub::scripted().0.connect("sample"));
                 let running = Service::new("sample", "v1", hub).start(Runs).await?;
                 running.join().await?;
