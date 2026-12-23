@@ -1,6 +1,6 @@
 #!/usr/bin/env -S -i /bin/sh
 case $# in
-2) case "$1 $2" in "--supervised status"|"--supervised check"|"--reserved install") ;; *) exit 2 ;; esac ;;
+2) case "$1 $2" in "--supervised status"|"--supervised check"|"--reserved install"|"--reserved install-idle") ;; *) exit 2 ;; esac ;;
 1) case $1 in check|rollback|status|verify|selection|start-a|start-b|drain|abandon) ;; *) exit 2 ;; esac ;;
 *) exit 2 ;;
 esac
@@ -114,6 +114,8 @@ verify_installed() {
 
 # The live pointer commits the journal and both complete sets together
 # before any destination changes. Until completion only rollback can repair it.
+# The one argument is what the manager must find first: `settled` for a roll, or
+# `unused` for `install-idle`, before a service of the pair starts.
 deploy() {
     [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
     /usr/bin/rm "$state/checked"
@@ -124,8 +126,8 @@ deploy() {
     note_uptime "$next/from"
     if [ -n "$manager" ]; then
         case $(/usr/bin/cat "$state/slot") in
-            a) "$manager" settled a b ;;
-            b) "$manager" settled b a ;;
+            a) "$manager" "$1" a b ;;
+            b) "$manager" "$1" b a ;;
             *) die 'standby busy' ;;
         esac
     fi
@@ -195,7 +197,8 @@ case $1 in
             *) die 'invalid phase' ;;
         esac ;;
     verify) verify ;;
-    install) deploy ;;
+    install) deploy settled ;;
+    install-idle) [ -n "$manager" ] || die 'not a service'; deploy unused ;;
     rollback) rollback ;;
     *) pair "$1" ;;
 esac
