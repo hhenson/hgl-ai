@@ -59,6 +59,10 @@ async fn a_stop_between_the_event_and_the_settlement_gives_one_event() {
         // Not sent again: the hub knows a repeated id for a short time only.
         assert_eq!(sent, 1, "{case}");
 
+        // Marked, so a repeat reads no stream.
+        let saved = hub.doc_get(SAVED).await.unwrap().unwrap().value;
+        assert_eq!(saved["sent"], true, "{case}");
+
         // It stays refused, also if the label is there now. A new Ready is taken.
         state.lock().unwrap().issue["labels"] = json!([{"name":"unit:demo"}]);
         let outcome = ready::handle(&restarted, hub, &msg).await;
