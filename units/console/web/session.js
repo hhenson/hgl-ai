@@ -6,6 +6,9 @@ let info = null;
  *  acts for them carries. */
 export const signedIn = () => (info?.csrf ? info : null);
 
+/** Whether someone could sign in: not where no sign-in is set up. */
+export const canSignIn = () => info?.sign_in === true;
+
 const watchers = [];
 
 /** Call `act` each time it was read who is signed in: soon after the page is loaded, and

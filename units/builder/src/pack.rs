@@ -2,7 +2,7 @@
 //! Stage the entire build privately, publish by one rename.
 use crate::{
     build::{StepStatus, StepSummary, Summary},
-    exec::{ArtifactTarget, Cancel},
+    exec::{ArtifactTarget, Cancel, Collected},
     lane::{Lane, Prepared},
 };
 use anyhow::{Context, Result, ensure};
@@ -62,6 +62,11 @@ fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<Stri
             "test link needs a tracked file"
         );
     }
+}
+
+/// The files left out, for an error about one that is not there.
+fn why(got: &Collected) -> String {
+    got.why().map(|why| format!(": {why}")).unwrap_or_default()
 }
 
 pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Result<()> {
@@ -158,7 +163,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             let staging = tempfile::tempdir_in(&root)?;
             fs::create_dir_all(dest.parent().unwrap())?;
             ensure!(!dest.exists(), "duplicate executable {name}");
-            let files = lane.exec.collect(
+            let got = lane.exec.collect(
                 &job.ws,
                 ".",
                 &[exe],
@@ -168,11 +173,16 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
+                    limit: job.opts.artifact_limit.get(),
                 },
                 cancel,
             );
-            ensure!(files.len() == 1, "could not collect {name}");
-            fs::rename(&files[0], dest)?;
+            ensure!(
+                got.files.len() == 1,
+                "could not collect {name}{}",
+                why(&got)
+            );
+            fs::rename(&got.files[0], dest)?;
             names.insert(format!("artifacts/{rel}"));
         }
     }
@@ -233,7 +243,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             "test program name collision"
         );
         for patterns in patterns.chunks(crate::exec::ARTIFACT_FILES) {
-            let files = lane.exec.collect(
+            let got = lane.exec.collect(
                 &job.ws,
                 &of(&base),
                 patterns,
@@ -243,15 +253,20 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
+                    limit: job.opts.artifact_limit.get(),
                 },
                 cancel,
             );
-            ensure!(files.len() == patterns.len(), "missing test file");
+            ensure!(
+                got.files.len() == patterns.len(),
+                "missing test file{}",
+                why(&got)
+            );
             ensure!(
                 patterns.iter().all(|p| dest.join(p).is_file()),
                 "wrong test file"
             );
-            for file in files {
+            for file in got.files {
                 names.insert(format!(
                     "artifacts/{}",
                     file.strip_prefix(tmp.path())?.display()
@@ -264,7 +279,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 continue;
             }
             let staging = tempfile::tempdir_in(&root)?;
-            let files = lane.exec.collect(
+            let got = lane.exec.collect(
                 &job.ws,
                 &crate::unit::dir(unit),
                 std::slice::from_ref(source),
@@ -274,16 +289,18 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                     kept: &[],
                     spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
+                    limit: job.opts.artifact_limit.get(),
                 },
                 cancel,
             );
             let to = dest.join(name);
             ensure!(
-                files.len() == 1 && !to.exists(),
-                "cannot materialize tracked link {link}"
+                got.files.len() == 1 && !to.exists(),
+                "cannot materialize tracked link {link}{}",
+                why(&got)
             );
             fs::create_dir_all(&dest)?;
-            fs::rename(&files[0], &to)?;
+            fs::rename(&got.files[0], &to)?;
             names.insert(format!(
                 "artifacts/{}",
                 to.strip_prefix(tmp.path())?.display()

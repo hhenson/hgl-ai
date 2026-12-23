@@ -409,6 +409,22 @@ export function questions(docs, status) {
   };
 }
 
+/**
+ * What is sent for `draft`, the reader's choice and words so far, or why it is no answer yet.
+ * The option is always named, also the recommended one: what was tapped is what is recorded.
+ */
+export function reply(q, draft) {
+  const { choice = "", text = "", note = "" } = draft ?? {};
+  const more = note.trim() ? { note: note.trim() } : {};
+  if (choice === "other") {
+    return text.trim() ? { send: { choice, text: text.trim() }, says: "your own answer" } : { why: "Write your answer first." };
+  }
+  if (choice === "reject") return { send: { choice, ...more }, says: "none of these" };
+  const option = q.options.find((o) => `option ${o.label}` === choice);
+  if (!option) return { why: "Choose an answer first." };
+  return { send: { choice: "option", option: option.label, ...more }, says: option.label };
+}
+
 /** Those that have every word of `words`, in any part of them. */
 export function found(rows, words) {
   const all = words.toLowerCase().split(/\s+/).filter(Boolean);

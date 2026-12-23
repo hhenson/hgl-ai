@@ -548,6 +548,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         Some(n) if disk.ok() && n > 0 => Check::ok("disk", format!("{n} GB available")),
         _ => Check::fail("disk", "missing or exhausted", "check free space"),
     });
+    if host.role == Role::Hub {
+        checks.push(crate::store::check(&RealSystem, host, &s.limits));
+    }
     if let Ok(limits) = fs::read_to_string("/proc/self/limits")
         && let Some((soft, hard)) = parse_nofile_limits(&limits)
         && soft < hard

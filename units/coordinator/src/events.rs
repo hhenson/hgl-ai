@@ -35,6 +35,20 @@ pub(crate) struct Unserved {
     pub paths: Vec<String>,
 }
 
+/// A build or a test run that a worker asked for and that was not run.
+pub(crate) struct NotRun {
+    pub worker: Worker,
+    /// A test run, and not a build.
+    pub test: bool,
+    /// The build or the run.
+    pub id: String,
+    /// The worker's first ask. It is the same after each new try.
+    pub ask: Option<String>,
+    pub head: Option<String>,
+    pub cause: Option<String>,
+    pub reason: String,
+}
+
 /// The designer's word on one step of this unit (#2693): done, or blocked.
 pub(crate) struct Said {
     pub id: String,
@@ -111,6 +125,8 @@ pub(crate) enum Fact {
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
+    // A worker's own build or test run was not run.
+    NotRun(Box<NotRun>),
     /// The designer's answer to a contract read.
     Said(Task, Box<Said>),
     WriterConflict(Task),
@@ -148,6 +164,7 @@ impl Fact {
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
             Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
+            Self::NotRun(n) => Some(&n.worker.task),
             Self::Rules
             | Self::Allowance
             | Self::Reading(_)
@@ -321,7 +338,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Rules)
         }
-        ("evt.lander.status" | "evt.lander.override" | "evt.watcher.stall", 1) => {
+        ("evt.lander.status" | "evt.lander.override", 1) => {
             Ok(crate::lander::read(m)?.map_or(Fact::Other, Fact::Lander))
         }
         ("evt.lander.refused", 1) => Ok(Fact::Refusal(crate::refusal::Refusal::read(m)?)),
@@ -568,6 +585,34 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             ensure!(task(about()?.issue)? == w.task, "blocked for another task");
             Ok(Fact::Blocked(w))
         }
+        ("evt.builder.not_run" | "evt.tester.not_run", 1) => {
+            let test = m.env.kind == "evt.tester.not_run";
+            let unit = if test { "tester" } else { "builder" };
+            let sender = m.env.sender.strip_prefix(unit);
+            ensure!(
+                sender.is_some_and(
+                    |rest| rest.is_empty() || rest.strip_prefix('.').is_some_and(is_host)
+                ) && crate::schema::accepts(&format!("{}.v1", m.env.kind), b),
+                "invalid report of work that was not run"
+            );
+            // A gate, a release's tests and a topic's work name no worker.
+            if b["notify_parts"]["kind"] != "worker" {
+                return Ok(Fact::Other);
+            }
+            let worker: Worker = serde_json::from_value(b["notify_parts"].clone())?;
+            let a = about()?;
+            ensure!(task(a.issue)? == worker.task, "not run for another task");
+            let text = |k: &str| b[k].as_str().map(str::to_owned);
+            Ok(Fact::NotRun(Box::new(NotRun {
+                worker,
+                test,
+                id: text("id").filter(|id| is_id(id)).context("missing id")?,
+                ask: a.ask.clone(),
+                head: a.head.clone(),
+                cause: text("not_run_cause"),
+                reason: text("reason").unwrap_or_default(),
+            })))
+        }
         ("evt.roles.done", 2) => {
             ensure!(
                 b["text"].as_str().is_some_and(|s| !s.is_empty()),
@@ -598,7 +643,11 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if crate::wake::wakes_by(&b["rule"]) && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
-            } else if b["rule"] == crate::again::LAND.rule && b["state"] == "not-acted" {
+            } else if [&crate::again::LAND, &crate::again::RUN]
+                .iter()
+                .any(|list| b["rule"] == list.rule)
+                && b["state"] == "not-acted"
+            {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))

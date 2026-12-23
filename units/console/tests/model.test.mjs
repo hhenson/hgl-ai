@@ -387,6 +387,12 @@ test("a question has its options, what it holds up and what came of its answer",
     ["q-5", "", "Withdrawn by the seat that asked", []],
     ["q-6", "Ask me later", "", ["Received", "Still on its way to who asked"]],
   ]);
+  // The option is named, also the recommended one, and half an answer is none.
+  const sent = (draft) => model.reply(open[0], draft);
+  assert.deepEqual(sent({ choice: "option a", text: "left over", note: " but slowly " }), { send: { choice: "option", option: "a", note: "but slowly" }, says: "a" });
+  assert.deepEqual(sent({ choice: "reject" }).send, { choice: "reject" });
+  assert.deepEqual(sent({ choice: "other", text: " Ask me later ", note: "left over" }).send, { choice: "other", text: "Ask me later" });
+  assert.deepEqual([undefined, { choice: "option z" }, { choice: "other", text: " " }].map((d) => sent(d).send), [undefined, undefined, undefined]);
   assert.deepEqual(model.found(over, " GONE  drop ").map((q) => q.id), ["q-3"]);
   assert.equal(model.found(over, "").length, 4);
 });
