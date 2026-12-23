@@ -7,7 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use hgl_ai_kit::{Hub, UtcClock, testing::layout::LaidOut};
+use hgl_ai_kit::{
+    Hub, UtcClock,
+    testing::{hub_process::OwnedDir, layout::LaidOut},
+};
 
 use super::{Daemon, layout, program};
 
@@ -75,4 +78,24 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
         }
     }
     panic!("the watch ended");
+}
+
+/// What the page's other parts get of the sign-in, in node, on the file as it is embedded.
+#[test]
+fn the_sign_in_as_the_page_has_it() {
+    let dir = OwnedDir::new("console-session").unwrap();
+    for (name, text) in [
+        ("session.js", include_str!("../../web/session.js")),
+        ("session.test.mjs", include_str!("../session.test.mjs")),
+        ("package.json", r#"{ "type": "module" }"#),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let run = Command::new("node")
+        .args(["--test", "session.test.mjs"])
+        .current_dir(dir.path())
+        .output()
+        .expect("node");
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
 }
