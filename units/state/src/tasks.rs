@@ -750,10 +750,12 @@ impl Work {
                     self.finish();
                 }
                 "issue-opened" => {
-                    // Only a reopen queues it again, and ends an earlier
-                    // landing's hold on it. The forge also reports an issue
-                    // that a landing left open.
-                    if self.row.get("closed_at").is_some() {
+                    // An opening after an end is a reopen, as the coordinator
+                    // has it. The closure before it can be missing: the forge
+                    // states none from while its adaptor was away. It withholds
+                    // the opening of an issue that a landing left open, unless
+                    // the operator asks for that read (hgl-ai#3716).
+                    if self.row.get("closed_at").is_some() || self.row.get("landed").is_some() {
                         remove(&mut self.row, &["landed"]);
                         if let Some(queue) = &self.claimable {
                             self.row["queue"] = queue.clone();
