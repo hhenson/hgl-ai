@@ -385,6 +385,7 @@ mod tests {
             memory_mib: 128,
             file_mib: 256,
             reload_seconds: 30,
+            reply_age_seconds: None,
             reload_check_ms: 100,
             other_hosts: vec![],
             remove_hosts: vec![],
@@ -462,6 +463,25 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p = profile();
         p.home = "/srv/../elsewhere".into();
         assert!(p.validate().is_err());
+    }
+
+    /// hgl-ai#3940
+    #[test]
+    fn a_reply_age_out_of_range_is_refused_with_the_profile() {
+        let mut p = profile();
+        // The hub's own profile, as `install profile` prints it, names none.
+        assert!(!toml::to_string(&p).unwrap().contains("reply_age_seconds"));
+        p.validate().unwrap();
+        for (age, good) in [(599, false), (600, true), (86400, true), (86401, false)] {
+            p.reply_age_seconds = Some(age);
+            match p.validate() {
+                Ok(()) => assert!(good, "{age}"),
+                Err(e) => {
+                    assert!(!good, "{age}: {e}");
+                    assert_eq!(e.to_string(), "reply_age_seconds must be 600 to 86400");
+                }
+            }
+        }
     }
 
     #[test]

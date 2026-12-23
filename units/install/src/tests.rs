@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::ReplyAge;
 use futures::StreamExt as _;
 use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
 use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
@@ -49,6 +50,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         memory_mib: 128,
         file_mib: 256,
         reload_seconds: 30,
+        reply_age_seconds: None,
         reload_check_ms: 100,
         other_hosts: vec![],
         remove_hosts: vec![],
@@ -96,7 +98,8 @@ async fn isolated_jetstream() -> Result<()> {
     p.monitor = 0;
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
-    hub::provision(&js, &layout, Missing::Create).await?;
+    let age = hub::REPLY_AGE;
+    hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
     // The streams of the common file, requests and replies, and a bucket for each
     // unit with an identity. A new contract changes the count, not this test.
     let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
@@ -142,8 +145,8 @@ async fn isolated_jetstream() -> Result<()> {
     kv.put("keep", "data".into()).await?;
     let again = Plan::build(&p, &paths, &server, &layout)?;
     assert!(again.files.is_empty() && !again.config_changed);
-    hub::provision(&js, &layout, Missing::Create).await?;
-    hub::provision(&js, &layout, Missing::Refuse).await?;
+    hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age)).await?;
     assert_eq!(kv.get("keep").await?, Some("data".into()));
     for name in ["EVT", "REQ", "KV_doc_builder"] {
         let original = js.get_stream(name).await?.cached_info().config.clone();
@@ -155,16 +158,61 @@ async fn isolated_jetstream() -> Result<()> {
         }
         js.update_stream(&drift).await?;
         assert!(
-            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age))
+                .await
+                .is_err(),
             "{name}"
         );
         assert!(
-            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age))
+                .await
+                .is_err(),
             "verify must not repair"
         );
         js.update_stream(&original).await?;
     }
-    hub::provision(&js, &layout, Missing::Refuse).await?;
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age)).await?;
+    Ok(())
+}
+
+/// hgl-ai#3940
+#[tokio::test]
+async fn the_age_of_a_reply_changes_while_the_hub_runs() -> Result<()> {
+    let (dir, mut p, _paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let paths = Paths::open(&p)?;
+    let layout = hub::contracts()?;
+    let keys = Plan::build(&p, &paths, &manager.server, &layout)?.keys;
+    let (_, js) = keys.admin(&manager.url()).await?;
+    let ages = async || -> Result<[u64; 3]> {
+        let reply = js.get_stream("REPLY").await?.cached_info().config.clone();
+        let req = js.get_stream("REQ").await?.cached_info().config.clone();
+        let ages = [reply.max_age, reply.duplicate_window, req.duplicate_window];
+        Ok(ages.map(|age| age.as_secs()))
+    };
+    assert_eq!(ages().await?, [7200; 3]);
+
+    // A hub from before the setting: only apply changes it, and restarts nothing.
+    let old = std::time::Duration::from_secs(86400);
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Set(old)).await?;
+    p.reply_age_seconds = Some(7200);
+    run(&p, &manager, Mode::Prepare).await?;
+    let error = run(&p, &manager, Mode::Verify).await.unwrap_err();
+    assert!(error.to_string().contains("run install apply"), "{error}");
+    assert_eq!(ages().await?, [86400; 3]);
+    for age in [7200, 14400, 600] {
+        p.reply_age_seconds = Some(age);
+        run(&p, &manager, Mode::Apply).await?;
+        run(&p, &manager, Mode::Verify).await?;
+        assert_eq!(ages().await?, [u64::from(age); 3]);
+    }
+    // A profile that names none, as other commands apply the hub's own, leaves it.
+    p.reply_age_seconds = None;
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(ages().await?, [600; 3]);
+    assert_eq!(manager.starts.get(), 1);
     Ok(())
 }
 
@@ -1062,10 +1110,10 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
         assert!(js.get_stream("KV_doc_usage").await.is_err());
         // A hub that was stopped at the start meets this check first.
         let new = BTreeSet::from(["receiver".to_owned()]);
-        let late = hub::provision(&js, &layout, Missing::Add(&new)).await;
+        let late = hub::provision(&js, &layout, Missing::Add(&new), ReplyAge::Keep).await;
         assert!(late.is_err());
         assert!(js.get_stream("KV_doc_receiver").await.is_err());
-        hub::provision(&js, &before("receiver")?, Missing::Create).await?;
+        hub::provision(&js, &before("receiver")?, Missing::Create, ReplyAge::Keep).await?;
     }
 
     // Stopped after the config change, on a hub that had no record. The next run still knows what is new.

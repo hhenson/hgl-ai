@@ -65,6 +65,11 @@ struct Profile {
     /// How long the hub may take to read its configuration again.
     #[serde(default = "reload_seconds")]
     reload_seconds: u32,
+    /// How long the hub keeps a reply, and knows a request that is asked again. Without it
+    /// a hub that is there keeps its own, so no command that applies the hub's own profile
+    /// changes it, and a new one gets [`hub::REPLY_AGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_age_seconds: Option<u32>,
     /// How often it is asked in that time whether it has.
     #[serde(default = "reload_check_ms")]
     reload_check_ms: u32,
@@ -98,6 +103,10 @@ impl Profile {
     }
     fn file_bytes(&self) -> u64 {
         u64::from(self.file_mib) << 20
+    }
+    fn reply_age(&self) -> Option<std::time::Duration> {
+        let age = self.reply_age_seconds?;
+        Some(std::time::Duration::from_secs(age.into()))
     }
     fn ports(&self) -> [u16; 3] {
         [self.client, self.local, self.monitor]
@@ -152,6 +161,13 @@ impl Profile {
         ensure!(
             (1..=3600).contains(&self.reload_seconds),
             "reload_seconds must be 1 to 3600"
+        );
+        ensure!(
+            self.reply_age_seconds
+                .is_none_or(|age| hub::REPLY_AGES.contains(&age)),
+            "reply_age_seconds must be {} to {}",
+            hub::REPLY_AGES.start(),
+            hub::REPLY_AGES.end()
         );
         ensure!(
             (10..=10_000).contains(&self.reload_check_ms),
