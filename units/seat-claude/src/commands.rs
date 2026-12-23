@@ -10,7 +10,7 @@ use hgl_ai_kit::way::Check;
 use serde_json::{Value, json};
 
 use crate::claude::session::{self, Level};
-use crate::claude::{Config, RUNTIME, UNIT, VARIABLE, login, run};
+use crate::claude::{Config, RUNTIME, UNIT, VARIABLE, login, renewal, run};
 use crate::cli::{MAX_CODE, Paste};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::login::{LoginError, binding_dir};
@@ -422,6 +422,8 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
         dir: &login,
         timeout: cfg.usage_timeout,
     };
+    // The bridge calls this at its own interval, which renews an idle account's login too.
+    settle(cfg, &login)?;
     let got = runtime(crate::claude::usage::collect(&src, &cfg.host, account))?;
     match got {
         Ok(record) => Ok(serde_json::to_value(record)?),
@@ -431,6 +433,14 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
         )),
         Err(s) => Err(refuse(s.code, s.why)),
     }
+}
+
+/// Without it the command still does its own work, so a failure is a warning.
+fn settle(cfg: &Config, login: &Path) -> anyhow::Result<()> {
+    if let Err(e) = runtime(renewal::settle(cfg, login, renewal::now()))? {
+        tracing::warn!("the login's sign-in: {e}");
+    }
+    Ok(())
 }
 
 fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
@@ -549,12 +559,17 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let dir = session::prepare(&login, &b)
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
     debug_assert_eq!(dir, binding_dir(&login, &b));
+    settle(cfg, &login)?;
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
 fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let b = binding_of(req)?;
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
+    // The binding can hold the only sign-in that still works: without it, nothing goes.
+    let failed = |e| refuse(None, format!("keeping the login's sign-in: {e}"));
+    let held = renewal::Held::lock(&login).map_err(failed)?;
+    held.gather().map_err(failed)?;
     let forgotten =
         session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     Ok(json!({ "forgotten": forgotten }))
@@ -591,6 +606,16 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "a login directory of its own needs Linux on this adaptor",
             "serve one login on this host",
         )
+    });
+    let minutes = cfg.renew_before.as_secs() / 60;
+    let renewed = format!("a login is renewed {minutes}m before its sign-in ends");
+    out.push(match &cfg.renew_before_bad {
+        None => Check::ok("renewal", renewed),
+        Some(bad) => Check::warn(
+            "renewal",
+            format!("{renewed}: {bad}"),
+            format!("correct renew_before in [{UNIT}] of the host file"),
+        ),
     });
     out.push(match std::fs::symlink_metadata(&cfg.logins.root) {
         Ok(m) if m.is_dir() => Check::ok("logins", "the logins' directory is there"),

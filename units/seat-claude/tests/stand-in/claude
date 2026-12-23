@@ -10,6 +10,10 @@
 #                                  one run; a word of the prompt picks the ending:
 #                                  `quota`, `refuse`, `crash`, else it ends well
 #                                  (`tool`: after a Bash call; `hang`: never)
+#                                  (`renew`: after it renewed its sign-in)
+# With `$HOME/vendor/refresh`, the one refresh token that the vendor takes, it renews a
+# sign-in as 2.1.354 does (hgl-ai#3797): from 5 minutes before its end, by a new file
+# renamed over the old one. A refused renewal clears the tokens in the same way.
 # A run keeps its session as the real CLI does:
 #   $CLAUDE_CONFIG_DIR/projects/<cwd, each character not a letter or digit as ->/<id>.jsonl
 # and `--resume ID` continues one there, or fails as the CLI does.
@@ -29,14 +33,38 @@ id() {
   echo "$h" | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)\(.\{12\}\)$/\1-\2-\3-\4-\5/'
 }
 
+home=${HOME:-/nonexistent}
+
 signed_in() {
-  [ -n "${CLAUDE_CONFIG_DIR:-}" ] && grep -q accessToken "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null
+  [ -n "${CLAUDE_CONFIG_DIR:-}" ] && grep -q '"accessToken":"[^"]' "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null
+}
+
+saved() {
+  sed -n "s/.*\"$1\":\"\{0,1\}\([^,\"}]*\).*/\1/p" "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null
+}
+
+# renew [now]: the sign-in of $CLAUDE_CONFIG_DIR, where it is due or at once.
+renew() {
+  [ -f "$home/vendor/refresh" ] && signed_in || return 0
+  [ "${1:-}" = now ] || [ "$(saved expiresAt)" -lt $((($(date +%s) + 300) * 1000)) ] || return 0
+  [ ! -f "$home/vendor/down" ] || return 0
+  new=$CLAUDE_CONFIG_DIR/.credentials.json.tmp
+  if [ "$(saved refreshToken)" = "$(cat "$home/vendor/refresh")" ]; then
+    echo renewed >>"$home/vendor/log"
+    n=$(grep -c renewed "$home/vendor/log")
+    echo "refresh-$n" >"$home/vendor/refresh"
+    text="{\"claudeAiOauth\":{\"accessToken\":\"access-$n\",\"refreshToken\":\"refresh-$n\",\"expiresAt\":$((4102444800000 + n))}}"
+  else
+    echo refused >>"$home/vendor/log"
+    text='{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}'
+  fi
+  (umask 077 && echo "$text" >"$new")
+  mv -f "$new" "$CLAUDE_CONFIG_DIR/.credentials.json"
 }
 
 # hgl-ai#3661: no start of the CLI may load the account's claude.ai connectors.
 [ "${ENABLE_CLAUDEAI_MCP_SERVERS:-}" = false ] || die "the account's connectors are on"
 
-home=${HOME:-/nonexistent}
 # A helper that keeps our output open, in our group, until the test's FIFO closes.
 if [ -p "$home/helper" ]; then
   echo $$ >>"$home/groups"
@@ -56,6 +84,7 @@ case "${1:-}" in
   auth)
     case "${2:-}" in
       status)
+        renew
         if signed_in; then
           cat "$fixtures/claude-auth.json"
         else
@@ -101,6 +130,7 @@ esac
 [ "${1:-}" = -p ] || die "unknown arguments: $*"
 if [ "${2:-}" = /usage ]; then
   [ "${3:-}" = --strict-mcp-config ] || die "MCP servers of other scopes are on"
+  renew
   signed_in || die "not signed in"
   cat "$fixtures/claude-usage.txt"
   exit 0
@@ -160,6 +190,7 @@ init() {
   echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$session\",\"claude_code_version\":\"$version\",\"model\":\"$model\",\"tools\":[$tools]}"
 }
 
+case $prompt in *renew*) renew now ;; *) renew ;; esac
 if ! signed_in; then
   init
   echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\",\"session_id\":\"$session\"}"

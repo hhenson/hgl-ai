@@ -10,6 +10,7 @@ mod child;
 pub mod command;
 pub mod login;
 pub mod parser;
+pub mod renewal;
 pub mod run;
 pub mod session;
 pub mod usage;
@@ -103,6 +104,31 @@ pub struct Settings {
     pub max_line: Option<usize>,
     /// How long one usage probe may take (`2m`).
     pub usage_timeout: Option<String>,
+    /// How long before its end a login's sign-in is renewed (`30m`). Any value is read: a
+    /// bad one must not stop the workers ([`renew_before`]).
+    pub renew_before: Option<serde_json::Value>,
+}
+
+/// The bridge reads each login's usage every 15 minutes, which renews it in time, and the
+/// CLI of a worker renews by itself 5 minutes before the end.
+const RENEW_BEFORE: Duration = Duration::from_secs(30 * 60);
+/// Below, the CLI of a worker comes first. Above, a sign-in of 8 hours is renewed too often.
+const RENEW_BEFORE_RANGE: std::ops::RangeInclusive<Duration> =
+    Duration::from_secs(5 * 60)..=Duration::from_secs(4 * 3600);
+
+/// The setting in force, and what is wrong with the one written, where the default is used
+/// in its place.
+fn renew_before(written: Option<&serde_json::Value>) -> (Duration, Option<String>) {
+    let Some(v) = written else {
+        return (RENEW_BEFORE, None);
+    };
+    match v.as_str().and_then(hgl_ai_kit::settings::parse_duration) {
+        Some(d) if RENEW_BEFORE_RANGE.contains(&d) => (d, None),
+        _ => (
+            RENEW_BEFORE,
+            Some(format!("renew_before is not a duration from 5m to 4h: {v}")),
+        ),
+    }
 }
 
 /// The settings, resolved.
@@ -116,6 +142,9 @@ pub struct Config {
     pub host: String,
     pub limits: Limits,
     pub usage_timeout: Duration,
+    pub renew_before: Duration,
+    /// Why `renew_before` is not the one written.
+    pub renew_before_bad: Option<String>,
 }
 
 impl Config {
@@ -147,6 +176,7 @@ impl Config {
                 .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
             None => Duration::from_secs(120),
         };
+        let (renew_before, renew_before_bad) = renew_before(s.renew_before.as_ref());
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
             limits.max_line = n;
@@ -173,6 +203,8 @@ impl Config {
             },
             limits,
             usage_timeout,
+            renew_before,
+            renew_before_bad,
         })
     }
 
@@ -326,6 +358,24 @@ mod tests {
         assert_eq!(c.logins.root, PathBuf::from("/l"));
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        // A bad `renew_before` stops no worker: the default is in force, and health says so.
+        assert_eq!((c.renew_before, c.renew_before_bad), (RENEW_BEFORE, None));
+        for (written, minutes, bad) in [
+            ("\"1h\"", 60, false),
+            ("\"4m\"", 30, true),
+            ("\"9h\"", 30, true),
+            ("\"soon\"", 30, true),
+            ("20", 30, true),
+        ] {
+            std::fs::write(&host, format!("[seat-claude]\nrenew_before = {written}\n")).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            assert_eq!(
+                c.renew_before,
+                Duration::from_secs(minutes * 60),
+                "{written}"
+            );
+            assert_eq!(c.renew_before_bad.is_some(), bad, "{written}");
+        }
         std::fs::write(&host, "[seat-claude]\nlogin = \"/l\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-claude]\nhost = \"\"\n").unwrap();
