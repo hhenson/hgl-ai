@@ -1,5 +1,6 @@
 //! Room that no end of a task makes: an allowance that is back, a helper's
 //! finished ask, and a first bind that the bridge refused (#2994).
+use super::review::routing::altered::idling;
 use super::room::{assigned, end, label, roomy};
 use super::*;
 use hgl_ai_kit::clock::utc_stamp;
@@ -279,11 +280,11 @@ async fn the_first_reading_of_all_starts_the_waiting_task() {
         }
         assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
         assert_eq!(waiting(&ctx).await.len(), 1);
-        let wake = reset(&p, &ctx, async {
-            // The watcher has looked at what there is, which is nothing.
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
-            }
+        let (watching, idle) = idling(&ctx, WAITS);
+        let wake = reset(&p, &watching, async {
+            // The watcher has looked and found no document. From here only a
+            // watch, or a change of the list, makes it look again.
+            idle.notified().await;
             for (key, doc) in &docs {
                 usage.doc_create(key, doc.clone()).await.unwrap();
             }
