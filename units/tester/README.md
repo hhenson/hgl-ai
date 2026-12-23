@@ -115,6 +115,21 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
+The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
+has its task and a place on this host, or another run's result. `reason` says
+in words which of these it waits for. `queue_position` counts from 1 among the
+runs of this host that wait for a task or a place, and a run that waits for a
+result has none. The run is then `running`, and `evt.tester.run` says that it
+started. A run that ends before that has no such event. A restart takes up the
+queued ones again.
+
+While it runs, `steps` has a row for each step that runs or has ended, and from
+the first row on each one that the plan leaves out, `skipped` with its word.
+`total_steps` counts those too. The rows are written beside the program. If the
+hub is slow the newest rows replace those not yet written, so a short step can
+show only its end. A run that ends without a result keeps its last rows, and a
+step that ran is then `stopped`.
+
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
 At the program's end each one left gets one attempt, all of them within
