@@ -67,10 +67,7 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     doc
 }
 fn lane(dir: &Path) -> Lane {
-    let contracts = dir.join("contracts");
-    Examples::write(&contracts);
-    let cfg =
-        serde_json::from_value(json!({"host":"test-a","root":dir,"contracts":contracts})).unwrap();
+    let cfg = serde_json::from_value(json!({"host":"test-a","root":dir})).unwrap();
     Lane::new(cfg).unwrap()
 }
 fn worker(dir: &Path) -> Worker {
@@ -110,10 +107,7 @@ async fn a_build_larger_than_the_tester_takes_is_refused_by_size_and_limit() {
     let e = Examples::new();
     let p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let contracts = dir.path().join("contracts");
-    Examples::write(&contracts);
-    let cfg = json!({"host":"test-a","root":dir.path(),"contracts":contracts,
-        "build_artifacts_gib":1});
+    let cfg = json!({"host":"test-a","root":dir.path(),"build_artifacts_gib":1});
     let w = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
     let ctx = Ctx {
         unit: "tester".into(),

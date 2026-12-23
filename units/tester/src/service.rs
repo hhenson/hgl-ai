@@ -673,10 +673,7 @@ impl Worker {
     /// An error and its first cause for this host's log.
     fn logged(&self, e: &anyhow::Error) -> (String, String) {
         let cfg = &self.lane.cfg;
-        let known = [
-            (cfg.contracts.as_path(), "[contracts]"),
-            (cfg.root.as_path(), "[root]"),
-        ];
+        let known = [(cfg.root.as_path(), "[root]")];
         let line = |e: &(dyn std::error::Error + 'static)| {
             crate::redact::local(&crate::recipe::logged(e), &known, HUB_MESSAGE)
         };
@@ -684,7 +681,7 @@ impl Worker {
     }
     fn shared(&self, text: &str, max: usize) -> String {
         let cfg = &self.lane.cfg;
-        crate::redact::shared(text, &[&cfg.contracts, &cfg.root], max)
+        crate::redact::shared(text, &[&cfg.root], max)
     }
     fn check_submission(r: &Value) -> Result<&str> {
         let id = field(r, "id")?;
@@ -1227,8 +1224,7 @@ impl Worker {
         // unreachable hub, and takes requests until then.
         let doc = h.doc_get(&name).await?;
         let doc = doc.context("unknown build").map_err(refusal)?;
-        // An error is this host's own, and is tried again.
-        if let Some(why) = self.lane.judge_build(&name, &doc.value)? {
+        if let Some(why) = self.lane.judge_build(&name, &doc.value) {
             return Err(Refusal(why).into());
         }
         crate::asker::check_build(r, &doc.value).map_err(refusal)
@@ -1333,10 +1329,9 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let hub = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(
-            json!({"host":"test-a","root":root.path(),"contracts":"unused","tree":"unused"}),
-        )
-        .unwrap();
+        let cfg =
+            serde_json::from_value(json!({"host":"test-a","root":root.path(),"tree":"unused"}))
+                .unwrap();
         let w = Worker::new(Lane::new(cfg).unwrap());
         let request = p
             .contracts
@@ -1412,7 +1407,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let worker = || {
                 let cfg = serde_json::from_value(
-                    json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
+                    json!({"host":"test-a","root":dir.path(),"tree":"unused"}),
                 )
                 .unwrap();
                 Worker::new(Lane::new(cfg).unwrap())
@@ -1495,10 +1490,9 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let hub = p.connect("tester");
         let dir = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(
-            json!({"host":"test-a","root":dir.path(),"contracts":"unused","tree":"unused"}),
-        )
-        .unwrap();
+        let cfg =
+            serde_json::from_value(json!({"host":"test-a","root":dir.path(),"tree":"unused"}))
+                .unwrap();
         let lane = Lane::new(cfg).unwrap();
         let records = lane.launcher.records().unwrap().clone();
         use crate::exec::record::{Container, Record};
@@ -1541,10 +1535,7 @@ mod tests {
         let p = Player::new(&examples.roots()).unwrap();
         let h = p.connect("tester");
         let root = tempfile::tempdir().unwrap();
-        let cfg = serde_json::from_value(
-            json!({"host":"test-a","root":root.path(),"contracts":"unused"}),
-        )
-        .unwrap();
+        let cfg = serde_json::from_value(json!({"host":"test-a","root":root.path()})).unwrap();
         let worker = Worker::new(Lane::new(cfg).unwrap());
         let mut signal = Vec::new();
         let mut done = Vec::new();
@@ -1641,10 +1632,9 @@ mod tests {
         h.doc_create(&key(id), interrupted).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..2 {
-            let cfg = serde_json::from_value(
-                json!({"host":"test-a","root":dir.path(),"tree":"unused","contracts":"unused"}),
-            )
-            .unwrap();
+            let cfg =
+                serde_json::from_value(json!({"host":"test-a","root":dir.path(),"tree":"unused"}))
+                    .unwrap();
             let worker = Worker::new(Lane::new(cfg).unwrap());
             worker.start(h.clone()).await.unwrap();
             worker.shutdown().await;

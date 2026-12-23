@@ -42,14 +42,7 @@ impl Drop for Daemon {
 
 /// The program as `identity` on `host`, with its files in `dir`. `more` is the
 /// rest of its settings.
-fn daemon(
-    live: &LaidOut,
-    identity: &str,
-    host: &str,
-    dir: &Path,
-    contracts: &Path,
-    more: &str,
-) -> Daemon {
+fn daemon(live: &LaidOut, identity: &str, host: &str, dir: &Path, more: &str) -> Daemon {
     let place = |name: &str| dir.join(name);
     fs::write(place("key"), live.credential(identity).render()).unwrap();
     // A tester that runs here already reads it.
@@ -77,7 +70,7 @@ fn daemon(
         place("settings.toml"),
         format!(
             "[hub]\nurl = {:?}\ncredential = {:?}\n\
-             [tester]\nhost = {host:?}\nroot = {:?}\ncontracts = {contracts:?}\n{more}",
+             [tester]\nhost = {host:?}\nroot = {:?}\n{more}",
             live.url(),
             place("key"),
             place("root"),
@@ -194,7 +187,7 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
         let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
         let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
         let mut results = operator.consume("results", &kinds).await.unwrap();
-        let _daemon = daemon(&live, "tester", "test-a", dir.path(), &root, "");
+        let _daemon = daemon(&live, "tester", "test-a", dir.path(), "");
         let log = dir.path().join("log");
 
         build(&builder, &event, &record, "20261219-090500-ab12cd").await;
@@ -250,7 +243,7 @@ async fn two_testers_test_each_build_once_and_answer_each_request_once() {
             let host = testers[i].strip_prefix("tester.").unwrap();
             let peer = testers[1 - i].strip_prefix("tester.").unwrap();
             let more = format!("[tester.peers.{peer}]\nplatform = {os:?}\narch = {arch:?}\n");
-            daemon(&live, testers[i], host, dirs[i].path(), &root, &more)
+            daemon(&live, testers[i], host, dirs[i].path(), &more)
         });
         for _ in testers {
             let d = results.next().await.unwrap().unwrap();
@@ -364,7 +357,7 @@ impl Site {
     /// Start the program and wait until it is up. Its `id` tells it from others.
     async fn start(&mut self) -> (Daemon, Value) {
         let dir = self.dir.path();
-        let daemon = daemon(&self.live, "tester", "test-a", dir, &self.root, "");
+        let daemon = daemon(&self.live, "tester", "test-a", dir, "");
         (daemon, next(&mut self.ups).await["id"].clone())
     }
     async fn build(&self, id: &str) {
