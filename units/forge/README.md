@@ -458,8 +458,9 @@ issue was deleted (#3455). It does so too for a record that it fails to load,
 also one of a label. A `null` row is passed over only if a second read has it
 in the same place, and `last` is then the greatest ID of the other rows, or a
 greater one read before. If the second read differs or fails, the history is
-unknown and gives no `last`. One lost label record clears nothing: the labels
-and the history then disagree, and the transitions are unknown. The risk that
+unknown and gives no `last`. One lost label record clears nothing wrongly.
+Either the labels and the history disagree, and the transitions are unknown,
+or the label itself or its latest record still shows the truth. The risk that
 remains: a label can count as cleared by the owner when it is not, only where
 an addition and the later removal by somebody else are both lost, each in
 both reads.
