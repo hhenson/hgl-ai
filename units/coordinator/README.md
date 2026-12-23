@@ -50,7 +50,12 @@ later event of its own. So the end of any task, and a change of the rules,
 offers the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
-cap.
+cap. A pull request that an end is known to have closed does not, even while
+state still shows it open: nothing offers the room again once state catches up.
+A bind that such an offer began holds its place, so a redelivery finishes it
+before it looks for more. A refusal is saved with the end of its step, and its
+`park` follows from there. The same event does not offer that task the room
+again: only a later one does.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
@@ -329,7 +334,9 @@ Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
 out. Until it is out, a newer Ready or the task's end takes it back. A note
 that is out still gets its decision. If EVT no longer holds the Ready, the
-refusal counts if its head is that of the newest Ready in the row. A refusal
+refusal counts if its head is that of the newest Ready in the row. If the
+worker already has a note of the same cause at the same head, the next such
+refusal goes to the controller, whatever other causes came in between. A refusal
 does not stop the review of a pull request that is open at the same head.
 
 ### A worker that stands still
@@ -421,10 +428,13 @@ answer, with the time since when and that of the next try.
 
 A refusal marked `"value": {"again": true}` is a fault of the lander, such as
 a write that failed, and says nothing of the change (#3407). Nobody is told.
-The ask waits in that list and holds back no other change. The lander did not
-take it and keeps its answer to the id, so the next try has a new one. A drop
+The ask waits in that list and holds back no other change. No event tries it
+again before its time. The lander did not
+take it and keeps its answer to the id, so the next try has a new one: the
+first id with `-try-N`. An earlier copy can still reach the lander, so the row
+knows every try, by the one entry of the first id. A drop
 meanwhile still holds, since the lander keeps that too (#3384). From the
-second such answer in a row `land-asks` warns.
+second such answer in a row to one step `land-asks` warns.
 
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request in the step's first save, before anything is sent: a drop can
@@ -570,8 +580,10 @@ begins, whatever comes first (#3389). Events after it can have come before it, t
 the landing at an earlier place, to the row of the lifetime that this ends.
 The new row reads EVT again from the opening to its tail and folds what is of
 the task. It saves its place after each event, so a cut goes on from there.
-Nothing is sent on the way: one step and one offer of room follow. What EVT
-no longer holds is lost to it.
+Nothing is sent on the way: one step and one offer of room follow, at
+whichever event of the task finishes the reading. What EVT no longer holds is
+lost to it. A PR first seen after a landing is of the next lifetime, also if
+that landing had to wait for the forge.
 
 An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.

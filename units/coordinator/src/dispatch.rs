@@ -158,9 +158,25 @@ struct Row {
     unserved: Vec<routing::HandBack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_ready: Option<routing::RefusedReady>,
+    // The bridge's last refusal of a bind that no event of the task asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unassigned: Option<Unassigned>,
     // Workers that stand still, until the controller is told of each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reports: Vec<routing::Report>,
+}
+
+/// Saved with the end of its step, before its park goes out.
+#[derive(Serialize, Deserialize)]
+struct Unassigned {
+    /// The event whose delivery asked for the bind.
+    at: u64,
+    why: String,
+    /// The bind was for an offer of room. It is not made again for the same
+    /// event: only a later one tries the task again.
+    offered: bool,
+    /// The park is on record.
+    told: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -207,6 +223,7 @@ impl Row {
             stepped: None,
             unserved: Vec::new(),
             refused_ready: None,
+            unassigned: None,
             reports: Vec::new(),
         }
     }
@@ -226,6 +243,14 @@ impl Row {
         match crate::evidence::recover::<Archive>(hub, &Self::key(task)).await? {
             Some((saved, _)) => Ok(saved.row),
             None => Ok(Self::new(task)),
+        }
+    }
+
+    /// The task's newest saved row, which the pool can still hold.
+    async fn newest(hub: &dyn Hub, task: &Task) -> Result<Self> {
+        match crate::evidence::recover::<Journal>(hub, KEY).await? {
+            Some((journal, _)) if journal.row.task == *task => Ok(journal.row),
+            _ => Self::read(hub, task).await,
         }
     }
 
@@ -505,15 +530,19 @@ impl Dispatch {
             .await
     }
 
+    /// With `offer`, the step is for the room that this event made. Its refusal
+    /// is then kept in the row, and `park` puts it on record.
     async fn finish(
         &self,
         hub: &dyn Hub,
         journal: &mut Journal,
         mut revision: Revision,
         retry: bool,
-    ) -> Result<Handled> {
+        offer: Option<u64>,
+    ) -> Result<(Handled, Revision)> {
         let step = journal.row.pending.as_ref().context("missing step")?;
         let replay = step.delivery();
+        let scope = step.scope.clone();
         // Both labels and turn ends can arrive while the delivery is
         // skipped. Recheck the queue through the newest such trigger.
         let labels = journal.row.work.labels_at;
@@ -531,14 +560,38 @@ impl Dispatch {
                 .await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
+                // It is still for the room, if the first one was.
+                next.scope = scope;
                 revision = journal.save(hub, Some(revision)).await?;
                 self.resolve(hub, journal, &mut revision, false).await?
             } else {
                 Handled::Done
             };
         }
-        journal.save(hub, Some(revision)).await?;
-        Ok(outcome)
+        if let (Some(at), Handled::Refused(why)) = (offer, &outcome) {
+            journal.row.unassigned = Some(self.unassigned(at, why, true));
+        }
+        revision = journal.save(hub, Some(revision)).await?;
+        Ok((outcome, revision))
+    }
+
+    fn unassigned(&self, at: u64, why: &str, offered: bool) -> Unassigned {
+        Unassigned {
+            at,
+            why: crate::redact::single_line(why, self.tuning.get().escalation_bytes),
+            offered,
+            told: false,
+        }
+    }
+
+    /// Put a refused bind on record, once.
+    async fn park(&self, hub: &dyn Hub, j: &mut Journal, rev: Revision) -> Result<Revision> {
+        let Some(owed) = j.row.unassigned.as_mut().filter(|u| !u.told) else {
+            return Ok(rev);
+        };
+        crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
+        owed.told = true;
+        j.save(hub, Some(rev)).await
     }
 
     async fn resolve(
@@ -736,6 +789,7 @@ impl Dispatch {
     async fn restore(hub: &dyn Hub, current: &Task, s: &mut Snapshot) -> Result<()> {
         // A bridge retains its history after landing. Restore the task's
         // end marker and its own writers before counting those bindings.
+        let mut ends = BTreeMap::new();
         let tasks: BTreeSet<_> = s
             .workers
             .keys()
@@ -746,7 +800,9 @@ impl Dispatch {
             .collect();
         for task in tasks {
             if task != *current {
-                let mut work = Row::read(hub, &task).await?.work;
+                let row = Row::read(hub, &task).await?;
+                ends.insert(task.clone(), row.closing);
+                let mut work = row.work;
                 if let Some(history) = s.tasks.remove(&task) {
                     work.writers.extend(history.writers);
                 }
@@ -760,12 +816,27 @@ impl Dispatch {
             }
             let repo = pr["repo"].as_str().context("missing repo")?;
             let number = pr["number"].as_u64().context("missing PR")?;
+            let task: Option<Task> = match pr.get("task") {
+                Some(task) => Some(serde_json::from_value(task.clone())?),
+                None => None,
+            };
+            // State can be behind the end that made this room, and nothing
+            // offers the room again once it has caught up.
+            if let Some(task) = &task
+                && let Some(folded) = pr["folded"]["place"].as_u64()
+            {
+                if !ends.contains_key(task) {
+                    let row = Box::pin(Row::newest(hub, task)).await?;
+                    ends.insert(task.clone(), row.closing);
+                }
+                if ends[task].released(number, folded) {
+                    continue;
+                }
+            }
             s.pulls.entry(repo.into()).or_default().insert(number);
-            if let Some(task) = pr.get("task") {
-                s.pr_tasks
-                    .entry(repo.into())
-                    .or_default()
-                    .insert(number, serde_json::from_value(task.clone())?);
+            if let Some(task) = task {
+                let links = s.pr_tasks.entry(repo.into()).or_default();
+                links.insert(number, task);
             }
         }
         Ok(())
@@ -890,21 +961,40 @@ impl Dispatch {
             return Ok(());
         };
         let rules = rules(hub).await?;
+        // A cut can have come between a refusal and its park.
+        let untold = |r: &&Row| r.unassigned.as_ref().is_some_and(|u| !u.told);
+        let open = rows.iter().filter(|r| !r.work.ended);
+        let owed: Vec<_> = open.filter(untold).map(|r| r.task.clone()).collect();
         let mut waiting: Vec<_> = rows
             .into_iter()
             .filter(|r| !r.work.ended)
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
-                Some(step) => step.scope.is_some() && step.delivery() == trigger,
-                None => r.wants_room && rules.starts(&r.task.repo, r.review.labels()),
+                Some(step) => step.delivery() == trigger,
+                None => {
+                    let refused = r.unassigned.as_ref();
+                    !refused.is_some_and(|u| u.offered && u.at >= trigger)
+                        && r.wants_room
+                        && rules.starts(&r.task.repo, r.review.labels())
+                }
             })
-            .map(|r| (rules.priority(&r.task.repo), r.work.labels_at, r.task))
+            // An open step holds its place already. Finish it before the full
+            // room ends the search below.
+            .map(|r| {
+                let priority = rules.priority(&r.task.repo);
+                (r.pending.is_none(), priority, r.work.labels_at, r.task)
+            })
             .collect();
         waiting.sort();
         unmoved(hub, revision).await?;
-        for (_, _, task) in waiting {
-            let (mut j, rev) =
-                Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
+        let reads = self.tuning.get().history_reads;
+        for task in owed {
+            let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+            let rev = rev.context("missing task pool")?;
+            self.park(hub, &mut j, rev).await?;
+        }
+        for (.., task) in waiting {
+            let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
             if !retry {
@@ -926,10 +1016,8 @@ impl Dispatch {
                     continue;
                 }
             }
-            if let Handled::Refused(why) = self.finish(hub, &mut j, rev, retry).await? {
-                let why = crate::redact::single_line(&why, self.tuning.get().escalation_bytes);
-                crate::wake::unassigned(hub, &task, trigger, &why).await?;
-            }
+            let done = self.finish(hub, &mut j, rev, retry, Some(trigger)).await?;
+            self.park(hub, &mut j, done.1).await?;
             crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
         }
         Ok(())
@@ -1147,14 +1235,18 @@ impl Dispatch {
             } else {
                 None
             };
+            let mut began = false;
+            let mut result = Handled::Done;
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
             if let Some(task) = &task {
-                let result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
-                if !matches!(result, Handled::Done) {
+                result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
+                // One that is refused can have finished the reading as well.
+                began = self.ended_or_began(hub, task, m.place.seq).await?.1;
+                if !began && !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                if landed {
+                if landed || began {
                     Box::pin(self.route(hub, task, m.place.seq)).await?;
                 }
             }
@@ -1167,19 +1259,20 @@ impl Dispatch {
                 }
             }
             // An end makes room, and so can other rules.
-            if rules || landed {
+            if rules || landed || began {
                 Box::pin(self.fill_room(hub, m.place.seq)).await?;
             }
-            return Ok(Handled::Done);
+            return Ok(result);
         }
         let Some(task) = task else {
             return Ok(Handled::Done);
         };
         let bound = matches!(fact, Fact::Bound(..));
         let opened = matches!(fact, Fact::Reopened(_));
-        let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
-        if bound || !matches!(result, Handled::Done) {
+        // Any event of the task can finish the reading of a new lifetime.
+        let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
+        if !began && (bound || !matches!(result, Handled::Done)) {
             // A refused bind ends the wait for the document all the same.
             if !bound && matches!(result, Handled::Refused(_)) {
                 let reads = self.tuning.get().history_reads;
@@ -1189,21 +1282,25 @@ impl Dispatch {
             return Ok(result);
         }
         Box::pin(self.route(hub, &task, m.place.seq)).await?;
-        // An end without a landing frees the same accounts as one with it.
-        if can_end || opened {
-            let (j, _) = Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
-            let ended = j.row.closing.ended_at(m.place.seq);
-            if ended {
-                for input in self.review_inputs(hub).await? {
-                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
-                }
-            }
-            // A label of the new lifetime can have come before it began.
-            if ended || opened || j.row.closing.replayed == m.place.seq {
-                Box::pin(self.fill_room(hub, m.place.seq)).await?;
+        // An end without a landing frees the same accounts as one with it. The
+        // row of a new lifetime no longer has the end of the one before.
+        if ended || began {
+            for input in self.review_inputs(hub).await? {
+                Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
             }
         }
+        // A label of the new lifetime can have come before it began.
+        if ended || opened || began {
+            Box::pin(self.fill_room(hub, m.place.seq)).await?;
+        }
         Ok(result)
+    }
+
+    /// Whether the task ended at this event, and whether this delivery read
+    /// its new lifetime through. The row says so again to a redelivery.
+    async fn ended_or_began(&self, hub: &dyn Hub, task: &Task, at: u64) -> Result<(bool, bool)> {
+        let closing = Box::pin(Row::newest(hub, task)).await?.closing;
+        Ok((closing.ended_at(at), closing.replayed == at))
     }
 
     // The lander names the task where it knows it. A merge by the owner's
@@ -1272,7 +1369,24 @@ impl Dispatch {
             // Fence a concurrent first refusal before another request can
             // be in flight. On replay the previous outcome is unknown.
             let revision = journal.save(hub, revision).await?;
-            return self.finish(hub, &mut journal, revision, true).await;
+            // A task can be offered the room of its own event. A wake's step
+            // has a scope too, and is an offer only if a lifetime began there.
+            let scoped = journal
+                .row
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.scope.is_some());
+            let woken = matches!(fact, Fact::Wake(_)) && journal.row.closing.replayed != trigger;
+            let offer = (scoped && !woken).then_some(trigger);
+            let (outcome, revision) = self
+                .finish(hub, &mut journal, revision, true, offer)
+                .await?;
+            if offer.is_some() {
+                // The bind was refused, and not the event: the rest follows.
+                self.park(hub, &mut journal, revision).await?;
+                return Ok(Handled::Done);
+            }
+            return Ok(outcome);
         }
         if journal.row.work.ended {
             // Every event of an ended task takes up what its end still owes.
@@ -1321,7 +1435,8 @@ impl Dispatch {
             if let Some(rev) = revision
                 && journal.row.binds_for_operator(seat)
             {
-                self.resume(hub, &mut journal, rev).await?;
+                let (_, rev) = self.resume(hub, &mut journal, rev, Some(trigger)).await?;
+                self.park(hub, &mut journal, rev).await?;
             }
             return Ok(Handled::Done);
         }
@@ -1581,7 +1696,10 @@ impl Dispatch {
             .as_ref()
             .is_some_and(|p| p.delivery() == trigger)
         {
-            return self.finish(hub, &mut journal, revision, false).await;
+            let done = self
+                .finish(hub, &mut journal, revision, false, None)
+                .await?;
+            return Ok(done.0);
         }
         Ok(Handled::Done)
     }
