@@ -458,6 +458,16 @@ impl Gate<'_> {
             if let Some(open) = open {
                 let why = format!("review findings at EVT {}", open.at);
                 // An answer that saw an older main waits for its next review.
+                if names.is_some() && open.old_main {
+                    // An earlier clean fills the stage, and yet a later one is
+                    // missing. This only states it: the coordinator tells the
+                    // controller, and requests no review yet (#3551).
+                    let lacks = format!(
+                        "missing: a clean review of the current main after the findings at EVT {}",
+                        open.at
+                    );
+                    st.take::<()>(2, Err(anyhow::Error::msg(lacks)));
+                }
                 let e = if names.is_none() || open.old_main {
                     anyhow::Error::msg(why)
                 } else {
