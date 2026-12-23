@@ -17,6 +17,9 @@ case "$*" in
     args=$*
     printf '%s\n' "${args%% --bin *}" >>"$LOG.runner"
     exec "$REAL_CARGO" "$@" ;;
+  'test '*)
+    echo "${PWD##*/}: cargo $*" >>"$LOG"
+    [ -z "${REAL_TESTS:-}" ] || exec "$REAL_CARGO" "$@" ;;
   *) echo "${PWD##*/}: cargo $*" >>"$LOG" ;;
 esac
 STUB
@@ -31,7 +34,7 @@ echo /target/ >.gitignore
 git config user.name fixture
 git config user.email fixture@example.invalid
 mkdir ci units
-cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" ci/
+cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-silence.rs" ci/
 ln -s "$root/kit" kit
 ln -s "$root/units/checks" units/checks
 # The runner checks repository identity. Reuse the checks unit's declaration.
@@ -408,6 +411,80 @@ v3-gate: HGL_AI_V3_RELEASE_OPT=fast is not a number from 0 to 3: the default, 0,
 v3-gate: release builds at optimisation level 0 (HGL_AI_V3_RELEASE_OPT)
 opt 0 units 256
 EXPECTED
+
+# The watcher of one test program. $NEVER has no writer: a read of it waits for ever.
+rustc --edition 2024 -o "$work/silence" ci/v3-silence.rs
+mkfifo "$work/never"
+export NEVER="$work/never" PIDS="$work/pids"
+watch() {
+  seconds=$1 expected=$2
+  rm -f "$work/silent"
+  status=0
+  HGL_AI_V3_TEST_SILENCE_SECONDS=$seconds HGL_AI_V3_SILENT_FILE="$work/silent" \
+    "$work/silence" /bin/sh -c "$3" >"$work/out" 2>&1 || status=$?
+  test "$status" -eq "$expected" || { echo "status $status"; cat "$work/out"; exit 1; }
+}
+watch 60 3 'echo one; echo two >&2; printf three; exit 3'
+printf 'one\ntwo\nthree' | cmp - "$work/out"
+test ! -e "$work/silent"
+watch 60 143 'kill -TERM $$'
+# A program that leaves a child with its output ends when it ends itself.
+watch 60 0 'cat <>"$NEVER" & echo $! >"$PIDS"; echo done'
+grep -x done "$work/out"
+kill "$(cat "$PIDS")"
+# The slow tests are named, without those that have ended. What it started ends with it.
+watch 1 124 'echo "test a::slow has been running for over 60 seconds"
+echo "test a::late has been running for over 60 seconds"
+echo "test a::late ... ok"
+cat <>"$NEVER" & echo $! >"$PIDS"; wait'
+echo 'test a::slow' | cmp - "$work/silent"
+grep -F 'wrote nothing for 1 s (HGL_AI_V3_TEST_SILENCE_SECONDS) and is stopped. It was running: test a::slow' "$work/out"
+if kill -0 "$(cat "$PIDS")" 2>/dev/null; then echo "a child was left"; exit 1; fi
+watch 1 124 'echo "test a::done ... ok"; printf "test a::now - should panic ... "; read -r x <>"$NEVER"'
+echo 'test a::now' | cmp - "$work/silent"
+watch 1 124 'echo hello; read -r x <>"$NEVER"'
+echo 'program sh' | cmp - "$work/silent"
+
+# In the gate: a silent test fails its unit by name, and everything else still runs.
+git restore --source="$good" --staged --worktree .
+for unit in first other; do
+  mkdir -p "units/$unit/src" "units/$unit/tests"
+  printf '[package]\nname = "silent-%s"\nversion = "0.1.0"\nedition = "2021"\n[features]\nintegration = []\n[workspace]\n' \
+    "$unit" >"units/$unit/Cargo.toml"
+  echo '#[test] fn after() { println!("after"); }' >"units/$unit/tests/after.rs"
+  echo '#[test] fn quick() {}' >"units/$unit/src/lib.rs"
+  (cd "units/$unit" && "$REAL_CARGO" generate-lockfile --offline)
+done
+cat >units/first/src/lib.rs <<'RUST'
+mod deep {
+    #[test]
+    fn stuck() {
+        let never = std::env::var_os("NEVER").unwrap();
+        let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(never).unwrap();
+        std::io::Read::read(&mut pipe, &mut [0]).unwrap();
+    }
+}
+RUST
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+export REAL_TESTS=1
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_TEST_SILENCE_SECONDS=1 RUST_TEST_THREADS=1
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_TEST_SILENCE_SECONDS RUST_TEST_THREADS
+reject 'v3-gate: FAIL units/first: test deep::stuck')
+grep -x 'v3-gate: a test program is stopped after 1 s of silence (HGL_AI_V3_TEST_SILENCE_SECONDS)' "$work/out"
+grep -x 'v3-gate: units/other: ends' "$work/out"
+(HGL_AI_V3_TEST_SILENCE_SECONDS=1 RUST_TEST_THREADS=1
+export HGL_AI_V3_TEST_SILENCE_SECONDS RUST_TEST_THREADS
+reject 'v3-gate: FAIL units/first: test deep::stuck' --integration first)
+grep -x 'test after ... ok' "$work/out"
+unset REAL_TESTS
+git restore --source="$good" --staged --worktree .
+for bad in x 05 100000; do
+  (HGL_AI_V3_TEST_SILENCE_SECONDS=$bad && export HGL_AI_V3_TEST_SILENCE_SECONDS && gate first) >"$work/out"
+  grep -F 'is stopped after 300 s of silence' "$work/out"
+done
+(HGL_AI_V3_TEST_SILENCE_SECONDS=0 && export HGL_AI_V3_TEST_SILENCE_SECONDS && gate first) >"$work/out"
+grep -F "no limit on a test's silence (HGL_AI_V3_TEST_SILENCE_SECONDS=0)" "$work/out"
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"
