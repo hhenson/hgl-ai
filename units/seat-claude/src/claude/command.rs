@@ -40,6 +40,10 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
         s(&mut a, &["--resume", id]);
     }
     s(&mut a, &["--permission-mode", "bypassPermissions"]);
+    // No MCP server of the user, the project, a plugin or the account: only those of an
+    // `--mcp-config`, and no role's profile names one (hgl-ai#3661). An older CLI that
+    // does not know the flag fails the run.
+    s(&mut a, &["--strict-mcp-config"]);
     for d in t.writable {
         a.push("--add-dir".into());
         a.push(d.into());
@@ -132,6 +136,7 @@ mod tests {
                 "S1",
                 "--permission-mode",
                 "bypassPermissions",
+                "--strict-mcp-config",
                 "--add-dir",
                 "/w/w1/r-1",
                 "--add-dir",
@@ -152,6 +157,7 @@ mod tests {
         let fresh = strs(&command(Path::new("claude"), &fresh, &[]));
         assert!(!fresh.contains(&"--resume".to_string()));
         assert!(!fresh.contains(&"--effort".to_string()));
+        assert!(fresh.contains(&"--strict-mcp-config".to_string()));
         // The prompt is never an argument.
         assert!(!fresh.iter().any(|a| a.contains("PROMPT")));
     }
