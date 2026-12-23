@@ -117,11 +117,12 @@ pub fn build(c: Context<'_>) -> String {
 fn skills(s: &mut String, ready: &Ask) {
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
         include_str!("../skills/debug.md"),
+        include_str!("../skills/ask.md"),
         include_str!("../skills/replies.md")
     );
 }

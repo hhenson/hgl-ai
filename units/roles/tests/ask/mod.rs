@@ -1,0 +1,138 @@
+//! An implementor's words to the owner, from its turn (hgl-ai#3860).
+use super::*;
+
+const QUESTION: &str = "evt.roles.question";
+/// A question of an earlier turn that waits for the owner.
+const EARLIER: &str = "q-0123abcd";
+
+fn questions(r: &Value) -> Vec<&Value> {
+    let all = r["messages"].as_array().unwrap().iter();
+    all.filter(|m| m["kind"] == QUESTION).collect()
+}
+
+/// Shell for the agent: `ask ARGS` that has to be refused, with the reason in `file`.
+fn refused(args: &str, file: &str) -> String {
+    format!("if hgl-ai ask {args} >{file} 2>&1; then exit 1; fi\n")
+}
+
+impl Fixture {
+    /// The implementor's turn runs `text`, and its handoff waits for `asked`.
+    fn asks(&self, text: &str, req: &Value) -> Value {
+        self.adaptor(&format!("{text}\nexec run/program \"$@\""));
+        let r = self.turn(req);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        r
+    }
+    fn said(&self, file: &str) -> String {
+        fs::read_to_string(self.root.join(file)).unwrap()
+    }
+}
+
+#[test]
+fn an_implementor_asks_replies_and_withdraws() {
+    let f = Fixture::new();
+    let text = [
+        "hgl-ai ask --title 'Drain wording' --priority p2 --question 'Keep it?' \
+         --option 'a:Keep it' --option 'b:Change it' --consequence 'b:One wording.' \
+         --suggest b --reason 'It is shorter.' --example '`2 turns left`' --json >asked\n",
+        "id=$(sed 's/.*\\(q-[0-9a-f]*\\).*/\\1/' asked)\n",
+        "echo 'The card is on page 3.' | hgl-ai ask reply $id --body-file - >sent\n",
+        "hgl-ai ask --title Second --priority p3 --question 'Which one?' --issue demo#7 >second\n",
+        "hgl-ai ask withdraw $(head -n 1 second) --reason 'settled' --json >withdrawn\n",
+        &refused("withdraw $(head -n 1 second)", "again"),
+        &refused("withdraw q-feedf00d", "foreign"),
+        &refused("reply c-89ab4567 --body Yes", "conversation"),
+        &refused(
+            "--title T --priority p2 --question Q --suggest z",
+            "suggested",
+        ),
+    ]
+    .concat();
+    let r = f.asks(&text, &assign());
+
+    let id = read(f.root.join("asked"))["id"].clone();
+    let second = f.said("second").lines().next().unwrap().to_owned();
+    assert_eq!(read(f.root.join("withdrawn")), json!({"id":second}));
+    for (command, file) in [("ask", "asked"), ("ask-withdraw", "withdrawn")] {
+        let record = json!({"args":["--json"],"exit":0,"result":read(f.root.join(file))});
+        let errors = check(&format!("cmd.roles.{command}.v1"), &record);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    // The checks of a turn's result have read each body against its contract.
+    let said = questions(&r);
+    let task = json!({"repo":"demo","issue":12,"ask":id});
+    assert_eq!(
+        said.iter().map(|m| &m["body"]["type"]).collect::<Vec<_>>(),
+        ["ask", "message", "ask", "withdraw"]
+    );
+    assert_eq!((&said[0]["about"], &said[1]["about"]), (&task, &task));
+    assert_eq!(said[0]["body"]["issue"], "demo#12");
+    assert_eq!(
+        said[0]["body"]["options"][1],
+        json!({"label":"b","line":"Change it","consequence":"One wording."})
+    );
+    assert_eq!(said[1]["body"]["text"], "The card is on page 3.\n");
+    assert!(said[1]["body"].get("outcome").is_none());
+    assert_eq!(said[2]["body"]["issue"], "demo#7");
+    assert_eq!(said[3]["about"]["ask"], json!(second));
+    for (file, why) in [
+        ("again", "no open question of this seat"),
+        ("foreign", "no open question of this seat"),
+        ("conversation", "a question has an id like"),
+        ("suggested", "no such option"),
+    ] {
+        assert!(f.said(file).contains(why), "{file}: {}", f.said(file));
+    }
+    let prompt = f.said("prompt");
+    for part in ["hgl-ai ask --title", "ask reply ID --outcome", "`blocked`"] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+}
+
+/// A question of an earlier turn: it can be withdrawn while it waits, and no more once its
+/// answer is here, where the outcome is said.
+#[test]
+fn an_answered_question_takes_an_outcome_and_no_withdrawal() {
+    let f = Fixture::new();
+    let mut req = assign();
+    let first = f.asks("", &req);
+    req["handoff"] = json!({"revision":1,"record":first["handoff"]});
+    req["handoff"]["record"]["role"]["asked"] = json!([EARLIER]);
+    req["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
+    let r = f.asks(&format!("hgl-ai ask withdraw {EARLIER} >sent"), &req);
+    assert_eq!(questions(&r)[0]["body"]["type"], "withdraw");
+
+    let mut note = contract("roles/note.answer.v1.examples/ok/answer.json");
+    let env = note["env"].as_object_mut().unwrap();
+    env.remove("to");
+    env.insert("to_parts".into(), req["seat"].clone());
+    env["about"] = json!({"repo":"demo","issue":12,"ask":EARLIER});
+    req["notes"][0]["note"] = note;
+    req["handoff"]["record"]["role"]["head"] = json!(f.head());
+    req["turn_id"] = json!("20261219T120000Z-host-a-impl-demo-12-1-3");
+    let text = format!(
+        "{}hgl-ai ask reply {EARLIER} --outcome --body 'The wording is changed.' >sent",
+        refused(&format!("withdraw {EARLIER}"), "late")
+    );
+    let r = f.asks(&text, &req);
+    assert!(f.said("late").contains("no open question of this seat"));
+    let said = questions(&r);
+    assert_eq!(said.len(), 1);
+    assert_eq!(
+        said[0]["body"],
+        json!({"type":"message","text":"The wording is changed.","outcome":true})
+    );
+}
+
+#[test]
+fn a_reviewer_does_not_ask() {
+    let f = Fixture::reviewer();
+    let req = f.review("review", "clean");
+    let text = refused("--title T --priority p2 --question Q", "asked");
+    fs::write(f.root.join("before"), text).unwrap();
+    let r = f.turn(&req);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert!(questions(&r).is_empty());
+    let why = f.said("asked");
+    assert!(why.contains("a review or a sign-off cannot ask"), "{why}");
+}
