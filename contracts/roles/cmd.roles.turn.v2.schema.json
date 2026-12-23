@@ -1099,7 +1099,7 @@
                 },
                 "pushed": {
                   "type": "boolean",
-                  "description": "The forge took the push. false: the round end is owed, and the turn fails, or ends `blocked` where the check of the commit refused its files (hgl-ai#4242: evt.roles.blocked.v1 `commit_refused`)."
+                  "description": "The forge took the push. false: the round end is owed, and the turn fails, or ends `blocked` where the check of the commit refused its files (hgl-ai#4242: evt.roles.blocked.v1 `commit_refused`), or `busy` where another git process still held the checkout after the role's own tries."
                 },
                 "refusal": {
                   "type": "string",
