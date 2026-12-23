@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use hgl_ai_kit::Seat;
 use serde::{Deserialize, Serialize};
 
 use crate::Tuning;
@@ -230,6 +231,43 @@ pub(crate) fn possible<'p>(policy: &'p Policy, change: &Change, tuning: &Tuning)
         }
     }
     found
+}
+
+/// Whether a later clean `r` answers a finding: a stage of the rule that matches `change`
+/// takes it, by every condition that names no other stage. A receipt of a family that
+/// wrote the change must also have the stage's role. Without a rule only such a family is
+/// left out. This is the lander's own test, `Judgement::takes` and its caller (#3537).
+pub(crate) fn takes(
+    policy: Option<&Policy>,
+    change: &Change,
+    r: &Receipt,
+    tuning: &Tuning,
+) -> bool {
+    let wrote = change.authors.known().is_ok_and(|a| a.contains(&r.family));
+    let change = Normal::of(change, &[], tuning);
+    // As in `judge`, an unknown fact ends the search without a rule.
+    let matched = policy.and_then(|policy| {
+        let mut rules = policy.rule.iter();
+        rules.find_map(|rule| match when(&rule.when, &change) {
+            When3::False(_) => None,
+            When3::Unknown { .. } => Some(None),
+            When3::True => Some(Some((policy, rule))),
+        })?
+    });
+    let Some((policy, rule)) = matched else {
+        return r.verdict == "clean" && !wrote;
+    };
+    let role = match Seat::from_key(&r.seat) {
+        Ok(Seat::Worker { role, .. }) => Some(role),
+        _ => None,
+    };
+    rule.path.iter().any(|path| {
+        let search = Search::new(policy, path, &change, &[]);
+        path.stage.iter().enumerate().any(|(i, stage)| {
+            (!wrote || role.as_ref() == Some(&stage.role(i)))
+                && search.refuses(stage, r, None).is_none()
+        })
+    })
 }
 
 /// The change's facts as the conditions read them: an empty author or contributor list
