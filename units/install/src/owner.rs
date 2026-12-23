@@ -88,8 +88,8 @@ const WORK: &str = ".run-";
 /// The rights of each token (FORGE-4). The lander only pushes with Git.
 const LANDER_SCOPES: &str = "write:repository";
 const ADAPTOR_READS: &str = "read:user,read:issue,read:repository";
-/// It makes pull requests only where a Ready may write.
-const ADAPTOR_WRITES: &str = "read:user,read:issue,write:repository";
+/// It makes pull requests, and sets their tier label, only where a Ready may write.
+const ADAPTOR_WRITES: &str = "read:user,write:issue,write:repository";
 /// Pass a producer's bytes to a file that only root can read.
 const TO_FILE: &str = r#"umask 077; out=$1; shift; "$@" >"$out""#;
 /// Unpack as root with none of the producer's owners or modes.
@@ -467,6 +467,27 @@ impl Plan {
         }
         Ok(all)
     }
+
+    /// Those of them that a `[[forge.ready]]` row names. The forge lets nobody
+    /// label a pull request without the right to write there.
+    fn writes(&self, watched: &[String]) -> Result<Vec<String>> {
+        let owner = self.word("forge", &["owner"])?;
+        let rows = self.setting("forge", &["ready"]).ok();
+        let mut all = Vec::new();
+        for row in rows.and_then(|v| v.as_array()).into_iter().flatten() {
+            let repo = row.get("repo").and_then(|v| v.as_str());
+            let repo = repo.context("a row of program.forge.settings.ready names no repository")?;
+            let repo = format!("{owner}/{repo}");
+            ensure!(
+                watched.contains(&repo),
+                "program.forge.settings does not watch {repo}, which a row of ready names"
+            );
+            if !all.contains(&repo) {
+                all.push(repo);
+            }
+        }
+        Ok(all)
+    }
 }
 
 impl Owner<'_> {
@@ -701,9 +722,8 @@ impl Owner<'_> {
             "the receiver's state must be outside the repositories"
         );
         let main = r.settings.get("main").and_then(|v| v.as_str());
-        let writes = plan
-            .setting("forge", &["ready"])
-            .is_ok_and(|v| v.as_array().is_some_and(|rows| !rows.is_empty()));
+        let watched = plan.watched()?;
+        let writes = plan.writes(&watched)?;
         let events = plan.setting("forge", &["events"])?.as_array();
         let access = access::Request {
             step: Step::Check,
@@ -721,18 +741,20 @@ impl Owner<'_> {
             lander: access::User {
                 name: r.lander.clone(),
                 repositories: r.repositories.clone(),
+                writes: r.repositories.clone(),
                 scopes: LANDER_SCOPES.into(),
                 has_token: lander_token,
             },
             adaptor: access::User {
                 name: plan.forge.adaptor.clone(),
-                repositories: plan.watched()?,
-                scopes: if writes {
-                    ADAPTOR_WRITES
-                } else {
+                repositories: watched,
+                scopes: if writes.is_empty() {
                     ADAPTOR_READS
+                } else {
+                    ADAPTOR_WRITES
                 }
                 .into(),
+                writes,
                 has_token: adaptor_token,
             },
             hook: access::Hook {
@@ -1442,19 +1464,14 @@ impl Owner<'_> {
                 self.change_settings(&forge, &new, limit, &|| ask_forge(Step::Pushes))?;
             }
             access(&forge.access, Step::Users)?;
-            let keep = |path: &Path, secret: String, what: &str| -> Result<()> {
-                let words = ["secret", text(path)?];
-                self.install(v3(), &words, secret, limit)?;
+            let keep = |path: &Path, secret: String, what: &str, replace: bool| -> Result<()> {
+                let words = ["secret", text(path)?, "--replace"];
+                let words = &words[..if replace { 3 } else { 2 }];
+                self.install(v3(), words, secret, limit)?;
                 report!("  made {what}, kept in {}", path.display());
                 Ok(())
             };
-            let lander = (&forge.access.lander, &secrets.lander, true);
-            for (user, path, git_login) in
-                [lander, (&forge.access.adaptor, &secrets.adaptor, false)]
-            {
-                if user.has_token {
-                    continue;
-                }
+            let fresh = |user: &access::User, path: &Path, git_login: bool| -> Result<()> {
                 let label = format!("hgl-v3-{}", &hgl_ai_kit::hub::new_id()[..8]);
                 let cmd = git()
                     .args(["install", "token", &user.name, &label])
@@ -1471,12 +1488,24 @@ impl Owner<'_> {
                     format!("{token}\n")
                 };
                 let what = format!("token {label} of {} ({})", user.name, user.scopes);
-                keep(path, text, &what)?;
+                keep(path, text, &what, user.has_token)
+            };
+            let (lander, adaptor) = (&forge.access.lander, &forge.access.adaptor);
+            if !lander.has_token {
+                fresh(lander, &secrets.lander, true)?;
+            }
+            // One of an earlier run can lack a right that this one gives.
+            let mut lacks = Vec::new();
+            if adaptor.has_token {
+                let words = ["token-lacks", text(&secrets.adaptor)?];
+                lacks = self.ask(v3(), &words, serde_json::to_string(&forge.access)?, limit)?;
+            } else {
+                fresh(adaptor, &secrets.adaptor, false)?;
             }
             if !has_secret {
                 let id = hgl_ai_kit::hub::new_id;
                 let secret = format!("{}{}\n", id(), id());
-                keep(&secrets.hook, secret, "the webhook secret")?;
+                keep(&secrets.hook, secret, "the webhook secret", false)?;
             }
             let secret = self.run(
                 plain().arg("/usr/bin/cat").arg(text(&secrets.hook)?),
@@ -1514,6 +1543,18 @@ impl Owner<'_> {
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
+            if !lacks.is_empty() {
+                report!(
+                    "The token of {} lacks {}. It gets a new one:",
+                    adaptor.name,
+                    lacks.join(", ")
+                );
+                // It reads its token at its start alone. A run that is stopped
+                // from here on leaves it stopped, and the next one starts it.
+                self.install(v3(), &["stop", "forge"], String::new(), limit)?;
+                fresh(adaptor, &secrets.adaptor, false)?;
+                report!("  the earlier one still works. Remove it on the forge");
+            }
             report!(
                 "v3 services (each has {} to report its health):",
                 plan.health_wait
@@ -1657,6 +1698,8 @@ mod tests {
         /// The secret files of the v3 user, and whether the hub is upgraded.
         kept: RefCell<BTreeMap<String, String>>,
         applied: Cell<bool>,
+        /// What the forge says that the adaptor's stored token lacks.
+        lacks: Cell<&'static [&'static str]>,
         /// How often the forge started, and starts that fail.
         starts: Cell<u32>,
         failing: Cell<u32>,
@@ -1709,8 +1752,10 @@ mod tests {
                 let first = words.split(' ').next().unwrap();
                 match first {
                     "secret" if !refused => {
-                        let old = self.kept.borrow_mut().insert(last.into(), input.clone());
-                        assert!(old.is_none(), "a secret was replaced");
+                        let path = words.split(' ').nth(1).unwrap();
+                        let old = self.kept.borrow_mut().insert(path.into(), input.clone());
+                        assert_eq!(old.is_some(), last == "--replace", "{path}");
+                        self.lacks.set(&[]);
                     }
                     "backup" => fs::write(Path::new(last).join("manifest.json"), "{}")?,
                     "apply" if !refused => self.applied.set(true),
@@ -1733,6 +1778,11 @@ mod tests {
                     };
                     self.ran.borrow_mut().push((words.clone(), input));
                     let said = serde_json::json!({"ok": true, "messages": [said]});
+                    return Ok(Output::success(said.to_string()));
+                }
+                if !refused && first == "token-lacks" {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    let said = serde_json::json!({"ok": true, "messages": self.lacks.get()});
                     return Ok(Output::success(said.to_string()));
                 }
                 if refused || first == "verify" && !self.applied.get() {
@@ -1825,6 +1875,7 @@ mod tests {
                 refuse: Default::default(),
                 kept: Default::default(),
                 applied: Default::default(),
+                lacks: Default::default(),
                 starts: Default::default(),
                 failing: Default::default(),
                 busy: Default::default(),
@@ -2058,7 +2109,7 @@ mod tests {
                     "systemctl" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "token" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "secret" => l.replace("/home/svc/s/", ""),
-                    "hub" | "start" => l.to_owned(),
+                    "hub" | "start" | "stop" => l.to_owned(),
                     "runuser" => "read secret".into(),
                     _ => word.to_owned(),
                 }
@@ -2178,6 +2229,7 @@ mod tests {
             .chain([
                 "profile",
                 "access Users",
+                "token-lacks",
                 "read secret",
                 "access Hook",
                 "stage",
@@ -2215,6 +2267,99 @@ mod tests {
         // Nothing to change in the forge's settings, so no restart.
         assert_eq!(host.starts.get(), 0);
         assert!(!host.file(&format!("base{STATE}/{BEFORE}")).exists());
+    }
+
+    #[test]
+    fn a_second_run_replaces_an_adaptors_token_that_lacks_a_right() {
+        let host = Host::new();
+        let ready = |rows: &'static str| {
+            host.plan(|t| {
+                let rows: toml::Table = toml::from_str(rows).unwrap();
+                let forge = t["program"]["forge"]["settings"].as_table_mut().unwrap();
+                forge.extend(rows);
+            });
+        };
+        host.run().unwrap();
+        let access = || -> access::Request {
+            let ran = host.ran.borrow();
+            let (_, input) = ran.iter().rfind(|(l, _)| l == "access").unwrap();
+            serde_json::from_str(input).unwrap()
+        };
+        assert_eq!(access().adaptor.scopes, ADAPTOR_READS);
+        assert_eq!(access().adaptor.writes, Vec::<String>::new());
+        let lander = host.kept.borrow()["/home/svc/s/lander.auth"].clone();
+        host.kept
+            .borrow_mut()
+            .insert("/home/svc/s/forge.token".into(), "old\n".into());
+
+        // The rows ask for more than that token may do.
+        let repo = access().lander.repositories[0].clone();
+        assert_eq!(repo, "o/hgl-ai", "the rows below name it");
+        ready("[[ready]]\nrepo = 'hgl-ai'\nissue = 1\n[[ready]]\nrepo = 'hgl-ai'\nissue = 2");
+        host.lacks.set(&["write:issue", "write:repository"]);
+        let steps = host.run().unwrap();
+        let at = |step: &str| steps.iter().position(|s| s == step).unwrap();
+        assert!(at("access Users") < at("token-lacks"));
+        // Nothing of the change comes between its stop and its start.
+        assert_eq!(
+            steps[at("access Mains") + 1..]
+                .iter()
+                .rev()
+                .take(5)
+                .rev()
+                .collect::<Vec<_>>(),
+            [
+                "stop forge",
+                "token v3-forge",
+                "secret forge.token --replace",
+                "start 60s lander forge rules",
+                "access Close",
+            ]
+        );
+        assert_eq!(
+            access().adaptor.scopes,
+            "read:user,write:issue,write:repository"
+        );
+        assert_eq!(access().adaptor.writes, [repo]);
+        assert_eq!(host.kept.borrow()["/home/svc/s/forge.token"], "tok2\n");
+        assert_eq!(host.kept.borrow()["/home/svc/s/lander.auth"], lander);
+
+        // One that has every right stays, and its adaptor runs on.
+        let kept = host.kept.borrow().clone();
+        let steps = host.run().unwrap();
+        assert!(steps.contains(&"token-lacks".into()));
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.starts_with("stop") || s.starts_with("token v3"))
+        );
+        assert_eq!(*host.kept.borrow(), kept);
+
+        // Stopped after the adaptor's stop: the next run ends the change.
+        for step in ["install stop", "install token v3-forge", "install secret"] {
+            host.lacks.set(&["write:issue"]);
+            host.refuse.replace(Some(step));
+            assert!(
+                host.run()
+                    .unwrap_err()
+                    .contains("run the same command again")
+            );
+            assert!(
+                !host.steps().iter().any(|s| s.starts_with("start ")),
+                "{step}"
+            );
+            assert_eq!(*host.kept.borrow(), kept, "{step}");
+            host.refuse.replace(None);
+            assert!(host.run().unwrap().contains(&"stop forge".into()), "{step}");
+        }
+
+        for (rows, reason) in [
+            ("[[ready]]\nissue = 1", "names no repository"),
+            ("[[ready]]\nrepo = 'other'", "does not watch o/other"),
+        ] {
+            ready(rows);
+            assert!(host.run().unwrap_err().contains(reason), "{reason}");
+        }
     }
 
     #[test]
