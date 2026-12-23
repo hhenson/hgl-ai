@@ -116,6 +116,8 @@ impl fmt::Display for Issue {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Item {
     place: Place,
+    /// When the stream of the place was made: another one counts anew.
+    stream: Time,
     /// The whole event. None once it is settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<Value>,
@@ -135,6 +137,7 @@ impl Item {
     async fn new(hub: &dyn Hub, msg: &Message, skipped: bool) -> Result<Self, HubError> {
         Ok(Self {
             place: msg.place.clone(),
+            stream: hub.stream_state(&msg.env.kind).await?.created,
             message: Some(msg.to_json()),
             to: Vec::new(),
             made: made(hub, msg).await?,
@@ -143,17 +146,31 @@ impl Item {
         })
     }
 
+    fn at(&self) -> At {
+        At {
+            stream: self.stream,
+            seq: self.place.seq,
+        }
+    }
+
     fn entry(&self) -> Option<Entry> {
         Entry::read(self.message.as_ref()?, self.made.as_deref())
     }
+}
+
+/// A place in the order of the events, also where their stream was made again.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct At {
+    stream: Time,
+    seq: u64,
 }
 
 /// The document of a decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Placed {
     on: Issue,
-    /// The place of the event that the comment is of.
-    seq: u64,
+    /// Of the event that the comment is of.
+    at: At,
 }
 
 /// What is read of an event.
@@ -266,6 +283,8 @@ struct Open {
     doc: String,
     /// The issues that it is known to go to, without those that have it.
     to: BTreeSet<Issue>,
+    /// Those that have it.
+    has: BTreeSet<Issue>,
     /// It states no issue, and the rules' one is not fixed yet.
     unstated: bool,
     decision: Option<String>,
@@ -310,7 +329,8 @@ impl Decisions {
 
     fn add(&self, item: &Item, entry: &Entry, now: Time) {
         // In the order of the places, as the worker takes what is due at one time.
-        let key = format!("{:020}.{}", item.place.seq, digest(&entry.id));
+        let made = item.stream.timestamp_nanos_opt().unwrap_or_default();
+        let key = format!("{made:020}.{:020}.{}", item.place.seq, digest(&entry.id));
         let mut to: BTreeSet<_> = item.to.iter().cloned().collect();
         to.extend(entry.stated.clone());
         to.extend(entry.was.clone());
@@ -318,6 +338,7 @@ impl Decisions {
         open.entry(key.clone()).or_insert_with(|| Open {
             doc: doc_name(&entry.id),
             to,
+            has: BTreeSet::new(),
             unstated: entry.stated.is_none() && item.to.is_empty(),
             decision: entry.decision.clone(),
             failed: false,
@@ -348,23 +369,32 @@ impl Decisions {
         })
     }
 
-    /// This issue has it, so those that waited for that are tried at once.
+    /// This issue has it. The first time, those that waited for that are tried at once.
+    /// Not at each try: they would be tried again without a pause.
     fn written(&self, key: &str, issue: &Issue, now: Time) {
+        let mut new = false;
         self.change(key, |open| {
             open.to.remove(issue);
+            new = open.has.insert(issue.clone());
         });
-        self.wake(now);
+        if new {
+            self.wake(key, now);
+        }
     }
 
     /// It is over, so those that waited for it are tried at once.
     fn over(&self, key: &str, now: Time) {
         self.open.lock().unwrap().remove(key);
-        self.wake(now);
+        self.wake(key, now);
     }
 
-    fn wake(&self, now: Time) {
+    /// `by`: this one is not woken itself.
+    fn wake(&self, by: &str, now: Time) {
         let mut open = self.open.lock().unwrap();
-        for (key, open) in open.iter_mut().filter(|(_, open)| open.behind) {
+        let waiting = open
+            .iter_mut()
+            .filter(|(key, open)| open.behind && *key != by);
+        for (key, open) in waiting {
             open.behind = false;
             self.due.add(key.clone(), now);
         }
@@ -653,7 +683,7 @@ async fn record(
         .as_ref()
         .and_then(|doc| serde_json::from_value::<Placed>(doc.value.clone()).ok());
     // An unskip can write one after a later one of its decision.
-    let later = placed.as_ref().filter(|p| p.seq > item.place.seq);
+    let later = placed.as_ref().filter(|p| p.at > item.at());
     let fixed = !item.to.is_empty();
     if !fixed {
         let before = placed.as_ref().filter(|_| later.is_none());
@@ -662,7 +692,10 @@ async fn record(
     let to = item.to.clone();
     if let Some(key) = key {
         // Before anything can fail, so that no later one comes first on any of them.
-        decisions.change(key, |open| open.to = to.iter().cloned().collect());
+        decisions.change(key, |open| {
+            let left = to.iter().filter(|issue| !open.has.contains(*issue));
+            open.to = left.cloned().collect();
+        });
         let same = |open: &Open| open.decision.is_some() && open.decision == entry.decision;
         if decisions.after(key, same) {
             return Err(BEHIND.into());
@@ -727,7 +760,7 @@ async fn record(
         if !noted && let Some(decision) = &entry.decision {
             let now = Placed {
                 on: issue.clone(),
-                seq: item.place.seq,
+                at: item.at(),
             };
             if placed.as_ref() != Some(&now) {
                 let name = format!("{PLACED}{decision}");

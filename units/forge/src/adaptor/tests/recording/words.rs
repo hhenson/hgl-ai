@@ -18,6 +18,8 @@ struct Forge {
     answers: VecDeque<Option<u16>>,
     /// An issue that the forge does not have.
     gone: u64,
+    /// The issue of each read.
+    reads: Vec<u64>,
 }
 
 fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
@@ -28,6 +30,9 @@ fn start(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
         let path = path.strip_prefix("/repos/Owner/demo/issues/").unwrap();
         let (issue, rest) = path.split_once('/').unwrap();
         let issue: u64 = issue.parse().unwrap();
+        if req.method == Method::Get {
+            f.reads.push(issue);
+        }
         if f.gone == issue {
             return Ok(Reply::new(404, ""));
         }
@@ -412,6 +417,54 @@ async fn a_correction_reaches_its_issue_though_the_wrong_one_cannot_be_written()
         rig.later().await;
         assert_eq!((rig.at(13).len(), rig.all()), (3, 3), "{wrong}");
         has(&rig.owed().unwrap(), &["event e-1", "0 more"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_waits_on_one_of_its_issues_is_tried_once_in_each_pause() {
+    let mut rig = Rig::new();
+    rig.forge(|f| f.gone = 31);
+    rig.decide("e-1", with(decision("dec-1"), json!({"issue":"demo#31"})))
+        .await;
+    for (event, id, issue) in [("e-2", "dec-2", "demo#13"), ("e-3", "dec-3", "demo#14")] {
+        let moved = json!({"what":"corrected","issue":issue,"was_issue":"demo#31"});
+        rig.decide(event, with(decision(id), moved)).await;
+    }
+    assert_eq!((rig.at(13).len(), rig.at(14).len()), (1, 1));
+    for _ in 0..3 {
+        rig.forge(|f| f.reads.clear());
+        rig.later().await;
+        let mut reads = rig.forge(|f| f.reads.clone());
+        reads.sort_unstable();
+        assert_eq!(reads, [13, 14, 31]);
+    }
+    has(&rig.owed().unwrap(), &["event e-1", "2 more"]);
+    rig.forge(|f| f.gone = 0);
+    rig.later().await;
+    let texts = rig.at(31);
+    assert_eq!((texts.len(), rig.all(), rig.owed()), (3, 5, None));
+    for (text, id) in texts.iter().zip(["`dec-1`", "`dec-2`", "`dec-3`"]) {
+        has(text, &[id]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_holds_also_after_the_events_stream_was_made_again() {
+    let mut rig = Rig::new();
+    rig.events = 900;
+    rig.decide("e-1", with(decision("dec-1"), json!({"issue":"demo#12"})))
+        .await;
+    // Its places count from the start again.
+    rig.bus.remake_stream("EVT");
+    rig.events = 0;
+    let moved = json!({"what":"corrected","issue":"demo#13"});
+    rig.decide("e-2", with(decision("dec-1"), moved)).await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (2, 1));
+    let struck = json!({"what":"struck","issue":"demo#13"});
+    rig.decide("e-3", with(decision("dec-1"), struck)).await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (2, 2));
+    for text in rig.at(13) {
+        assert!(!text.contains("newest word"), "{text}");
     }
 }
 
