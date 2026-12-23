@@ -89,6 +89,23 @@ uid=$(id -u "$2")
 shift 3
 exec setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"
 SCRIPT
+    # The helper's one word for a step on the disk. After the step that `cut-at` names, a kill
+    # ends the helper and the shell that called it.
+    cat > t/mv <<'SCRIPT'
+#!/bin/sh
+/usr/bin/mv "$@" || exit
+[ -e /t/cut-at ] || exit 0
+read -r left < /t/cut-at
+left=$((left - 1))
+echo "$left" > /t/cut-at
+[ "$left" = 0 ] || exit 0
+rm /t/cut-at
+read -r stat < "/proc/$PPID/stat"
+set -- ${stat##*) }
+kill -KILL "$2" "$PPID"
+SCRIPT
+    chmod 755 t/mv
+    sed -i 's|/usr/bin/mv |/t/mv |' t/helper/common.sh t/helper/hgl-ai-deploy
     for tool in systemctl loginctl sudo runuser; do
         chmod 755 "t/$tool" t/allowed
         path=$(readlink -f "/usr/bin/$tool" || readlink -f "/usr/sbin/$tool")
@@ -265,6 +282,19 @@ bridge)
     install pair bridge
     runs $a
     rests $single
+    # One request is a whole change of sides, in both directions: the other one has ended first.
+    changes() {
+        ctl reset-failed $single $a
+        ctl --no-block start "$2"
+        next one
+        ctl start "$2"
+        ended=$(ctl show -P InactiveEnterTimestampMonotonic "$1")
+        began=$(ctl show -P ExecMainStartTimestampMonotonic "$2")
+        [ "$(ctl show -P ActiveState "$1")" = inactive ] && [ "$ended" -le "$began" ] ||
+            fail "$1 ended at $ended and $2 began at $began"
+    }
+    changes $a $single
+    changes $single $a
     # Or it has a slot that runs and is not enabled. That one runs on.
     ctl enable $single
     ctl disable $a
@@ -357,6 +387,7 @@ agent)
 
     # It ends for a new version by itself, and runs that one.
     echo "$(release 2)" > $marker
+    refuse "Leave deploy in the agent's settings" install pair deploy --back
     roll two 2
     echo 75 >&6
     next two
@@ -397,7 +428,34 @@ agent)
     has two 2
     grep -F "cannot put back $(release 4)" home/.local/state/hgl-v3/logs/deploy-agent.log
 
+    # Or it is cut off after a step on the disk, of which it has four. The agent before runs
+    # again, with nobody's help, and the helper can end what was cut off.
+    for step in 1 2 3 4; do
+        release 6 > $marker
+        roll bad 6
+        echo $step > cut-at
+        echo 75 >&6
+        next bad
+        while read -r ran <&5 && [ "$ran" = bad ]; do :; done
+        [ "$ran" = two ] && [ ! -e cut-at ] || fail "$ran runs after step $step"
+        ctl start $a
+        runs $a
+        "$base/$unit/hgl-ai-deploy" status > out
+        grep -q '^installed' out || login sudo -n -- "$base/$unit/hgl-ai-deploy" rollback
+        has two 2
+    done
+
+    # The old agent fails after the install. That says nothing of the new version.
+    release 7 > $marker
+    roll three 7
+    broke three
+    has three 7
+    login sudo -n -- "$base/$unit/hgl-ai-deploy" rollback
+    ctl restart $a
+    next two
+
     # It puts back nothing else: one back already, another version, or no order.
+    release 4 > $marker
     broke two
     has two 2
     roll three 5
@@ -421,6 +479,11 @@ agent)
 
     rm -r "$units/$a.d"
     ctl daemon-reload
+    # An agent that has not read its settings can still have the unit.
+    touch home/.local/share/hgl-v3/services/deploy-agent.toml
+    refuse 'since before its settings changed' install pair deploy --back
+    ctl restart $a
+    next three
     install pair deploy --back
     next three
     runs $single

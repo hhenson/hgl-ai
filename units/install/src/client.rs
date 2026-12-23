@@ -14,10 +14,11 @@ use hgl_ai_kit::{
     hub::{cred::Credential, is_head, is_host, new_id},
     testing::player::UnitToml,
 };
-#[cfg(test)]
-pub(crate) use launch::INTERRUPT;
 #[cfg(all(test, feature = "integration"))]
-pub(crate) use launch::fixtures::{install_workers, stage_workers};
+pub(crate) use launch::{
+    INTERRUPT,
+    fixtures::{install_workers, stage_workers},
+};
 pub(crate) use mac::Role;
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -435,6 +436,8 @@ fn put_file(dir: &File, dest: &str, bytes: &[u8], replace: bool) -> Result<()> {
         } else {
             RenameFlags::NOREPLACE
         };
+        #[cfg(test)]
+        crate::managed::cut()?;
         renameat_with(dir, &stage, dir, dest, flags)?;
         dir.sync_all()?;
         Ok(())
