@@ -363,9 +363,52 @@ async fn expiry_uses_the_hub_clock() {
     )
     .await;
     let args = ["status".into(), "hgl-ai#2385".into()];
-    assert!(command::run(c.hub.as_ref(), &args).await.is_ok());
+    let shown = command::run(c.hub.as_ref(), &args).await.unwrap();
+    assert_eq!(shown.value.as_array().unwrap().len(), 1);
     clock.advance(chrono::Duration::minutes(5));
-    assert!(command::run(c.hub.as_ref(), &args).await.is_err());
+    let shown = command::run(c.hub.as_ref(), &args).await.unwrap();
+    assert_eq!(shown.value["task"]["state"]["name"], "DONE");
+    assert!(shown.value["timeline"].is_null());
+    assert!(
+        shown.text.starts_with("hgl-ai#2385 DONE "),
+        "{}",
+        shown.text
+    );
+    let why = "the rules keep it for 5m after a task ends (timeline_kept)";
+    assert!(shown.text.contains(why), "{}", shown.text);
+    let args = ["state".into(), "get".into(), "timeline.hgl-ai.2385".into()];
+    let error = command::run(c.hub.as_ref(), &args).await.err().unwrap();
+    assert!(error.to_string().contains(why), "{error}");
+}
+
+// hgl-ai#3665: without `timeline_kept` a timeline goes as its task ends.
+#[tokio::test]
+async fn status_answers_for_a_landed_task_when_the_rules_keep_no_timeline() {
+    use hgl_ai_kit::Hub;
+    let (bus, c) = context();
+    bus.connect("rules")
+        .doc_create("doc.rules.rules", json!({}))
+        .await
+        .unwrap();
+    let p = Projector::default();
+    let about = example("evt.roles.ready.v1", "ready")["env"]["about"].clone();
+    let name = format!("{}#{}", about["repo"].as_str().unwrap(), about["issue"]);
+    let args = ["status".into(), name.clone()];
+    apply(&p, &c, example("evt.roles.ready.v1", "ready"), 1).await;
+    let shown = command::run(c.hub.as_ref(), &args).await.unwrap();
+    assert!(shown.value.is_array());
+    let mut landed = example("evt.lander.landed.v1", "by-rules");
+    landed["env"]["about"] = about;
+    apply(&p, &c, landed, 2).await;
+    let shown = command::run(c.hub.as_ref(), &args).await.unwrap();
+    assert_eq!(shown.value["task"]["landed"]["place"], 2);
+    assert!(
+        shown.text.starts_with(&format!("{name} DONE "))
+            && shown.text.contains("landed at EVT/2")
+            && shown.text.contains("the rules set no time to keep it"),
+        "{}",
+        shown.text
+    );
 }
 
 #[tokio::test]
@@ -2663,6 +2706,45 @@ async fn only_ready_queues_a_task_and_priority_orders_it() {
         let queue = queued.then(|| json!({"priority":priority,"created_at":created_at}));
         assert_eq!(task.get("queue"), queue.as_ref(), "{names:?}");
     }
+}
+
+// hgl-ai#3651: the forge sends no label event when a reopen changes no label.
+#[tokio::test]
+async fn a_reopened_issue_is_queued_by_the_labels_it_kept() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.hgl-ai.2385";
+    let labelled = example("evt.forge.issue.v1", "labelled");
+    apply(&p, &c, labelled.clone(), 1).await;
+    let queue = get(&c, key).await["queue"].clone();
+    assert!(queue.is_object());
+    apply(&p, &c, example("evt.forge.issue.v1", "closed"), 2).await;
+    assert!(get(&c, key).await.get("queue").is_none());
+    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 3).await;
+    assert_eq!(get(&c, key).await["queue"], queue);
+    // A label event that comes while it is closed counts at the reopen.
+    apply(&p, &c, example("evt.forge.issue.v1", "closed"), 4).await;
+    let mut claimed = labelled;
+    claimed["body"]["names"] = json!(["ready", "claimed"]);
+    apply(&p, &c, claimed, 5).await;
+    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 6).await;
+    assert!(get(&c, key).await.get("queue").is_none());
+}
+
+// The forge reports an open issue again when it starts. That is no reopen.
+#[tokio::test]
+async fn an_issue_that_a_landing_left_open_is_not_queued_again() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.hgl-ai.2385";
+    apply(&p, &c, example("evt.forge.issue.v1", "labelled"), 1).await;
+    let mut landed = example("evt.lander.landed.v1", "by-rules");
+    landed["env"]["about"]["repo"] = json!("hgl-ai");
+    landed["env"]["about"]["issue"] = json!(2385);
+    apply(&p, &c, landed, 2).await;
+    assert_eq!(get(&c, key).await["landed"]["place"], 2);
+    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 3).await;
+    assert!(get(&c, key).await.get("queue").is_none());
 }
 
 #[tokio::test]
