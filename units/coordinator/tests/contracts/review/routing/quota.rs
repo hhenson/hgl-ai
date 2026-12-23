@@ -242,6 +242,52 @@ async fn a_cut_at_the_end_of_a_spent_review_asks_the_next_account_once() {
     }
 }
 
+/// Another account has room for the same model, and has not read the change.
+#[tokio::test]
+async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
+    let (mut p, unit, ctx, first) = reviewing(true).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    // codex-b is spent when the author disputes.
+    give(&ctx, &review_ran_out(&p, &first)).await;
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-2".into();
+    inject(&p, &mut m);
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
+        assert_eq!(waiting(&ctx).await, 1);
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1);
+        assert!(reason(&said[0]).contains("only the binding that gave the findings"));
+    }
+    assert!(resets(&p, &ctx).await.is_empty());
+    read_again(&p, &ctx, "codex-b").await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &reset[0]).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 2));
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    let second = asks(&p).pop().unwrap();
+    assert_eq!(second.env.recipient(), first.env.recipient());
+    assert_eq!(second.body["review"]["earlier"], HEAD);
+    let findings = &second.body["review"]["findings"];
+    assert_eq!(findings[0]["seq"], finding.place.seq);
+    let mut clean = receipt(&second, 0, NEON, "clean");
+    clean.env.id = "clean-1".into();
+    inject(&p, &mut clean);
+    give(&ctx, &clean).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 /// An implementor at work on claude-a. The mix offers these accounts.
 async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = coding().await;

@@ -47,7 +47,12 @@ pub struct History {
     pub hosts: BTreeSet<String>,
     pub current: Option<Binding>,
     pub owed: Option<String>,
+    // It holds nothing: the bridge cleared it, or it is set aside.
     pub cleared: bool,
+    // The task was opened again since, so a cleared one can be bound anew.
+    pub(crate) again: bool,
+    // Of an earlier lifetime, and the bridge has yet to clear it.
+    pub(crate) set_aside: bool,
 }
 
 #[derive(Deserialize)]
@@ -195,13 +200,17 @@ impl Snapshot {
     }
 
     /// A worker of an earlier lifetime holds nothing of this one. Its bridge
-    /// may not have cleared it yet.
-    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>) {
-        for (role, &last) in prior {
-            if let Some(h) = self.workers.get_mut(&task.worker(role))
-                && h.last_number <= last
+    /// may not have cleared it yet. `again`: this is not the task's first.
+    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>, again: bool) {
+        for (w, h) in self.workers.iter_mut().filter(|(w, _)| w.task == *task) {
+            h.again = again;
+            if !h.cleared
+                && prior
+                    .get(&w.role)
+                    .is_some_and(|last| h.last_number <= *last)
             {
                 h.cleared = true;
+                h.set_aside = true;
             }
         }
     }

@@ -179,7 +179,8 @@ async fn review_publication_waits_for_the_archive_and_replays_once() {
     let mut edit = set("policy", "review", dec14());
     edit.body["thread"] = json!("q-1234abcd");
     bus.cut(&revision_key(2), 0);
-    assert_eq!(Rules.request(&ctx, &edit).await.state, State::Refused);
+    // The service stops while it waits to try again.
+    assert!(Rules.request(&ctx, &edit).now_or_never().is_none());
     let doc = reader.doc_get(RULES).await.unwrap().unwrap();
     assert_eq!(doc.revision, Revision(2));
     assert_eq!(doc.value["review"], dec14());
