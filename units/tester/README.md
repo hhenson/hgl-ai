@@ -130,6 +130,12 @@ hub is slow the newest rows replace those not yet written, so a short step can
 show only its end. A run that ends without a result keeps its last rows, and a
 step that ran is then `stopped`.
 
+`usual_ms` says how long such a run usually takes. It is the median `wall_ms`
+of the passes in the hub's records that ran the same tests on this host, by the
+same `tests.toml`, as often and with the same steps left out. A role's own tests
+are compared within one build only. Without such a pass the field is absent. It
+is worked out beside the program, so a run that ends at once can lack it.
+
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
 At the program's end each one left gets one attempt, all of them within
