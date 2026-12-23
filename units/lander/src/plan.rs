@@ -2,12 +2,12 @@
 //! answer them. A request's ids follow from the ask, both commits and the
 //! work it replaces, so a restart asks the same request again.
 use crate::{
-    builds::{Want, platform as stated},
+    builds::{Change, Want, platform as stated},
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
     queue::LandAsk,
-    standing::{Status, blocked, ends, fails},
+    standing::{self, Status, Unmet, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, Hub, Message};
@@ -109,6 +109,8 @@ pub struct Gate<'a> {
     pub unit: &'a str,
     /// The revision of the staged merge's `tests.toml`.
     pub test_recipe: u64,
+    /// Read for the unit `repository` alone.
+    pub change: Option<&'a Change>,
     pub originals: &'a [&'a Message],
     /// The EVT place that began the head's current visit.
     pub after: u64,
@@ -159,7 +161,8 @@ impl Gate<'_> {
             "head":self.ask.head,
             "base":self.staged.main,
             "issue":self.ask.pr,
-            "full":true,
+            // `false` lets the builder leave out steps by their `paths`.
+            "full":self.unit != REPOSITORY,
             "requester":"lander",
             "purpose":"gate",
             "unit":self.unit,
@@ -212,6 +215,7 @@ impl Gate<'_> {
                 build_recipe,
                 test_recipe: self.test_recipe,
                 packed: &packed,
+                change: self.change,
             };
             if want.verdict_state(hub, built, verdict).await.is_ok() {
                 return Some(Work {
@@ -351,17 +355,21 @@ fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
 }
 
 fn not_run(what: &str, platform: &str, b: &Value) -> anyhow::Error {
-    unasked(
-        platform,
-        what,
-        b["reason"].as_str().unwrap_or("no reason given"),
-    )
+    let reason = b["reason"].as_str().unwrap_or("no reason given");
+    let unmet = lacks(platform, what, reason);
+    match b["id"].as_str() {
+        Some(id) => unmet.lacking(id).into(),
+        None => unmet.into(),
+    }
+}
+
+fn lacks(platform: &str, what: &str, reason: &str) -> Unmet {
+    standing::not_run(format!("{platform}: {what} not run: {reason}"))
 }
 
 /// The status shows it as missing. The ask ends: a new one asks again.
 pub fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
-    let why = format!("{platform}: {what} not run: {reason}");
-    ends(Status::Missing, "build_not_run", "BLOCKED", why)
+    lacks(platform, what, reason).into()
 }
 
 #[cfg(test)]
@@ -457,6 +465,50 @@ mod tests {
         }
     }
 
+    /// The row that hgl-ai#3591 proposes to the owner for hgl-ai (units/README.md).
+    /// `.cargo/` and `clippy.toml` reach the build of every unit, and the gate
+    /// `repository` builds none. It cannot run the proof of `ci/v3-*` either.
+    #[test]
+    fn the_row_proposed_for_hgl_ai_refuses_what_reaches_every_unit() {
+        let rows = json!({"lander":{"verdicts":["linux-x86_64"]},
+            "repository":{"verdicts":["linux-x86_64"],"paths":["integration/",
+                "design/","docs/","units/README.md","README.md","AGENTS.md"]}});
+        let unit = |names: &[&str]| unit_of("hgl-ai", &rows, &paths(names));
+        let covered = [
+            "integration/landing/run.sh",
+            "design/v3/README.md",
+            "docs/build.md",
+            "units/README.md",
+            "README.md",
+            "AGENTS.md",
+            // An entry is a prefix, also one that names a file.
+            "README.md.old",
+        ];
+        assert_eq!(unit(&covered).unwrap(), REPOSITORY);
+        for path in [
+            ".cargo/config.toml",
+            "clippy.toml",
+            "crates/gh/src/lib.rs",
+            "recipes/hgl-ai.toml",
+            "packaging/memcap",
+            "Cargo.toml",
+            "Cargo.lock",
+            "ci/release-plan.sh",
+            "ci/v3-gate.sh",
+            "recipe.toml",
+            "tests.toml",
+            "docs.md",
+            "crates/README.md",
+        ] {
+            // Alone, and beside a path that the row covers.
+            for names in [&[path][..], &["docs/build.md", path]] {
+                let e = unit(names).unwrap_err();
+                assert_eq!(e.to_string(), format!("no gate covers {path}"));
+                assert!(ends_ask(&e), "{names:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_empty_prefix_covers_nothing() {
         let rows = json!({"tree":{"verdicts":["linux-x86_64"]},
@@ -490,6 +542,7 @@ mod tests {
                 staged: &staged(main),
                 unit: "tree",
                 test_recipe: 1,
+                change: None,
                 originals: &[],
                 after: visit,
             }
@@ -500,6 +553,8 @@ mod tests {
         let first = gate("b", "macos-arm64", "");
         assert!(crate::schema::accepts("req.builder.run.v2", &first.body));
         assert_eq!(first.body["arch"], "aarch64");
+        // No path leaves out a step of a unit.
+        assert_eq!(first.body["full"], true);
         assert_eq!(first.about.as_ref().unwrap().issue, Some(12));
         let again = gate("b", "macos-arm64", "");
         assert_eq!((&again.id, &again.body), (&first.id, &first.body));
@@ -545,6 +600,7 @@ mod tests {
                 staged: &staged,
                 unit: "tree",
                 test_recipe: 1,
+                change: None,
                 originals: &originals,
                 after,
             };
@@ -580,6 +636,7 @@ mod tests {
                 staged: &staged,
                 unit: "tree",
                 test_recipe: 1,
+                change: None,
                 originals: &[],
                 after: 0,
             };

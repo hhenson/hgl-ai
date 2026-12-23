@@ -2,6 +2,7 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
+    builds::Change,
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
@@ -395,10 +396,16 @@ impl Lander {
             // Saved, although its public view may be owed: the next round
             // publishes it. A refusal here would be about a queued ask.
             if result.is_ok() || journal.queue().accepted(msg) {
-                let asks = journal.queue().asks();
-                let place = asks.iter().position(|a| a.pr == pr);
+                // The public view can lag, so the reply names the entry (#3389).
+                let queue = journal.queue();
+                let entry = queue.entry_of(&msg.env.id).context("no accepted ask")?;
+                let mut value = json!({"request":entry});
+                if let Some(i) = queue.asks().iter().position(|a| a.request == entry) {
+                    value["place"] = json!(i + 1);
+                    value["of"] = json!(queue.asks().len());
+                }
                 let mut reply = Reply::accepted();
-                reply.value = place.map(|i| json!({"place":i + 1,"of":asks.len()}));
+                reply.value = Some(value);
                 r.news.send_modify(|n| *n += 1);
                 return Ok(reply);
             }
@@ -795,7 +802,11 @@ impl Lander {
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
-            let body = refused(ask, end, &why, judged.main.as_deref());
+            let mut body = refused(ask, end, &why, judged.main.as_deref());
+            let lacked = judged.standing.lacked();
+            if !lacked.is_empty() {
+                body["ids"] = json!(lacked);
+            }
             ensure!(
                 schema::accepts("evt.lander.refused.v1", &body),
                 "invalid refusal"
@@ -944,7 +955,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
-            hold_labels: &s.hold_labels,
+            hold_labels: &|| s.hold_labels.clone(),
             unit: &unit,
             rows: Some(&j.rows),
             work: &j.work,
@@ -994,11 +1005,17 @@ impl Lander {
         let recipe = format!("{}:{}tests.toml", staged.merge, plan::directory(&unit.unit));
         let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
         let recipe = recipe.ok().context("missing tests.toml in the merge")?;
+        // Without it no pass of a whole repository counts, so none is asked for.
+        let change = match unit.unit.as_str() {
+            plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
+            _ => None,
+        };
         let gate = plan::Gate {
             ask,
             staged,
             unit: &unit.unit,
             test_recipe: plan::recipe_rev(recipe.as_bytes()),
+            change: change.as_ref(),
             originals: &originals,
             after,
         };
@@ -1109,7 +1126,8 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
-            hold_labels: &s.hold_labels,
+            // Of now, at each check: an owner's new hold stops this attempt.
+            hold_labels: &|| self.settings.current().hold_labels,
             unit,
             rows: Some(&judged.rows),
             work: &judged.work,

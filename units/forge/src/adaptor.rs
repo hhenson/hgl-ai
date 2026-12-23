@@ -23,12 +23,15 @@ use url::{Host, Url};
 
 use super::ForgejoForge;
 use crate::{Result, http::Http, invalid, private_text};
+mod due;
 mod figures;
+mod landings;
+pub use landings::Figures as LandedFigures;
 mod pulls;
 pub use pulls::Figures as ReadFigures;
 mod read;
 mod ready;
-pub use ready::Assignment;
+pub use ready::{Figures as RefusedFigures, Row as ReadyRow};
 mod record;
 mod risk;
 pub use risk::Figures;
@@ -51,7 +54,9 @@ pub struct Settings {
     pub url: String,
     pub events: Vec<String>,
     #[serde(default)]
-    pub ready: Vec<Assignment>,
+    pub ready: Vec<ReadyRow>,
+    #[serde(default)]
+    pub refused: RefusedFigures,
     pub secret_file: String,
     pub token_file: String,
     pub api_base: String,
@@ -65,6 +70,8 @@ pub struct Settings {
     pub read: ReadFigures,
     #[serde(default)]
     pub tier: TierFigures,
+    #[serde(default)]
+    pub landed: LandedFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -78,7 +85,11 @@ struct Ingress {
     key: Hmac<Sha256>,
     main_branch: String,
     subscriptions: Vec<String>,
-    ready: Vec<Assignment>,
+    rows: ready::Rows,
+    refusals: ready::Refusals,
+    turns: ready::Turns,
+    claims: ready::Claims,
+    queues: ready::Queues,
     review_bot: String,
     repos: BTreeMap<String, ForgejoForge>,
     hub: Arc<dyn Hub>,
@@ -87,6 +98,7 @@ struct Ingress {
     deferred: read::Deferred,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
+    landings: landings::Landings,
     stats: Arc<Stats>,
 }
 
@@ -117,8 +129,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// `file` is the host file that `cfg` came from: `[forge.risk]`, `[forge.read]`
-    /// and `[forge.tier]` are read again there.
+    /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]` and `[forge.landed]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -130,10 +142,12 @@ impl Receiver {
         {
             return Err(invalid("no supported webhook subscriptions"));
         }
-        ready::validate(cfg)?;
+        let rows = ready::Rows::new(ready::valid(cfg)?, file.clone());
+        let refusals = ready::Refusals::new(cfg.refused.valid()?, file.clone());
         let figures = cfg.risk.valid()?;
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
+        let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -188,11 +202,16 @@ impl Receiver {
                 key,
                 main_branch: cfg.main_branch.clone(),
                 subscriptions: cfg.events.clone(),
-                ready: cfg.ready.clone(),
+                rows,
+                refusals,
+                turns: Default::default(),
+                claims: Default::default(),
+                queues: Default::default(),
                 review_bot: cfg.review_bot.clone(),
                 risk: risk::Risk::new(&repos, figures, file),
                 pulls,
                 tiers,
+                landings,
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -204,9 +223,13 @@ impl Receiver {
 
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
+        ready::load(&ingress).await?;
         risk::load(&ingress).await?;
         tiers::load(&ingress).await?;
+        landings::load(&ingress).await?;
         let service = async move {
+            // First what landed, so the scan does not report its issue as open.
+            landings::once(&ingress).await;
             for (repo, number) in ingress.reconcile().await? {
                 ingress.defer(repo, number);
             }
@@ -215,8 +238,9 @@ impl Receiver {
             workers.spawn(risk::work(ingress.clone()));
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
+            workers.spawn(landings::work(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
-                .consume(&[ready::SUBJECT, tiers::SUBJECT])
+                .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
                 .await?;

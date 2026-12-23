@@ -1,6 +1,9 @@
 use super::*;
 use crate::{http::scripted::Scripted, provider};
-use hgl_ai_kit::{hub::memory::MemoryHub, testing::contract};
+use hgl_ai_kit::{
+    hub::memory::MemoryHub,
+    testing::{contract, player::Fixtures},
+};
 use serde_json::json;
 const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -11,7 +14,12 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         risk: risk::Risk::new(&repos, Figures::default(), None),
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
-        ready: vec![],
+        landings: landings::Landings::new(LandedFigures::default(), None),
+        rows: ready::Rows::new(Default::default(), None),
+        refusals: ready::Refusals::new(RefusedFigures::default(), None),
+        turns: Default::default(),
+        claims: Default::default(),
+        queues: Default::default(),
         path: "/hook".into(),
         key: Hmac::new_from_slice(b"fixture").unwrap(),
         main_branch: "main".into(),
@@ -96,6 +104,8 @@ fn demo() -> Scripted {
             "pulls/40" => pull(40),
             "pulls/41" => pull(41),
             "/users/Owner" => json!({"id":8,"login":"Owner"}),
+            // A Ready that is taken waits for the forge.
+            "issues/12" => return Ok(crate::http::Reply::new(503, "")),
             _ if path.starts_with("issues/40/timeline") => push(81),
             _ if path.starts_with("issues/41/timeline") => push(87),
             _ => json!([]),
@@ -111,7 +121,13 @@ async fn contracts_for_signed_facts_and_read() {
     let dir = contracts();
     let path = dir.path().join("unit.toml");
     std::fs::write(&path, include_str!("../../../unit.toml")).unwrap();
-    let report = contract::service(&[dir.path().to_owned()], &path, |hub| async move {
+    let bound = "bridge/doc.bridge.seat.v2.examples/ok/worker-running.json";
+    let bound = std::fs::read(dir.path().join(bound)).unwrap();
+    let bound = serde_json::from_slice(&bound).unwrap();
+    let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let roots = [dir.path().to_owned()];
+    let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
+    let report = contract::service_with(&roots, &path, prepare, |hub| async move {
         let mut repo = provider(Arc::new(
             Scripted::new("https://forge.example/api/v1")
                 .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
@@ -123,17 +139,30 @@ async fn contracts_for_signed_facts_and_read() {
         let service = Arc::get_mut(&mut ingress).unwrap();
         service.repos.insert("owner/demo".into(), demo);
         service.risk = risk::Risk::new(&service.repos, Figures::default(), None);
+        service.rows = binding::rows(&["demo"]);
         tokio::spawn(risk::work(ingress.clone()));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
-            .consume(&[ready::SUBJECT, tiers::SUBJECT])
+            .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
             .ways(&["read"])
             .start(read::Reader(ingress))
             .await
     })
     .await;
-    report.assert_clean();
     assert!(report.not_run.is_empty());
+    // The examples in v2's form name no worker by its parts, so nothing says
+    // who may send them. The v3 form, `first-issue-branch`, is taken.
+    let v2 = ["override", "ready", "v3-no-authors"];
+    assert_eq!(report.findings.len(), v2.len(), "{:#?}", report.findings);
+    for (finding, name) in report.findings.iter().zip(v2) {
+        let file = format!("evt.roles.ready.v1.examples/ok/{name}.json: Refused(");
+        assert!(finding.contains(&file), "{finding}");
+        assert!(
+            finding.contains("seat_parts do not name impl-demo#"),
+            "{finding}"
+        );
+    }
+    assert!(!report.played.is_empty());
 
     let (bus, _) = MemoryHub::scripted();
     let ingress = receiver(&bus);

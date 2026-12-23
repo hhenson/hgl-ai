@@ -1,40 +1,7 @@
 //! One running coordinator while its figures change in the host file.
 use super::*;
-use hgl_ai_coordinator::{Live, Tuning};
+use hgl_ai_coordinator::Tuning;
 use hgl_ai_kit::way::Level;
-
-pub(super) struct HostFile(std::path::PathBuf);
-
-impl HostFile {
-    pub(super) fn new(name: &str) -> Self {
-        let name = format!("coordinator-{}-{name}.toml", std::process::id());
-        let file = Self(std::env::temp_dir().join(name));
-        file.set("");
-        file
-    }
-    pub(super) fn set(&self, tuning: &str) {
-        self.write(&format!(
-            "[coordinator]\nlanding = \"landing.toml\"\nbind_seconds = 30\n\
-             hub = {{ url = \"nats://hub:4222\", credential = \"hub.nk\" }}\n\
-             [coordinator.tuning]\n{tuning}\n"
-        ));
-    }
-    fn write(&self, text: &str) {
-        std::fs::write(&self.0, text).unwrap();
-    }
-    pub(super) fn start(&self, d: Dispatch) -> Dispatch {
-        Dispatch {
-            tuning: Live::at(self.0.clone()),
-            ..d
-        }
-    }
-}
-
-impl Drop for HostFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 async fn done(d: &Dispatch, ctx: &Ctx, m: &Message) {
     assert_eq!(d.handle(ctx, m).await, Handled::Done);
@@ -58,7 +25,10 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     sendback_note_bytes 262144 (default 262144), \
                     lander_text_bytes 1024 (default 1024), \
                     land_ask_seconds 30 (default 30), \
-                    land_retry_seconds 300 (default 300)";
+                    land_retry_seconds 300 (default 300), \
+                    land_valid_seconds 1209600 (default 1209600), \
+                    step_tries 3 (default 3), \
+                    step_reason_bytes 4096 (default 4096)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 

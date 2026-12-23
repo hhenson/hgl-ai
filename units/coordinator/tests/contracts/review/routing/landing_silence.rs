@@ -116,7 +116,7 @@ async fn a_renewal_waits_for_the_ended_entry_by_the_timer() {
     let (mut p, unit, ctx, answering) = queued(carries).await;
     let first = asked(&p)[0].clone();
     unrun(&p, 42, MAIN, Some(46)).await;
-    let no = refusal(42, "build_not_run", "BLOCKED", false);
+    let no = no_gate(42, 46);
     give(&ctx, &re(&p, no)).await;
     // The ended entry is still listed, and no event tells when it leaves.
     give(&ctx, &stall(46)).await;
@@ -155,7 +155,7 @@ async fn a_cut_before_the_wait_is_saved_asks_again_and_saves_it() {
 
 #[tokio::test]
 async fn the_time_to_the_next_try_follows_the_host_file() {
-    let file = tuning::HostFile::new("landing-retry");
+    let file = HostFile::new("landing-retry");
     file.set("land_ask_seconds = 7\nland_retry_seconds = 60");
     let (p, _, ctx, m) = issue_12().await;
     let d = file.start(lands());

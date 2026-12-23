@@ -64,7 +64,7 @@ fn follow(
             work::Cut::Admitted(turn) => {
                 next["turn"] = turn.clone();
                 replies::commit(&seat::document(&seat::key(topic)?), &mut next);
-                next = work::ended(&next, &TurnOut::failed("restart"), None, now)?;
+                next = work::ended(&next, &TurnOut::failed("restart"), None, true, now)?;
             }
             work::Cut::Not => {
                 next.as_object_mut().unwrap().remove("turn");
@@ -572,7 +572,10 @@ impl SeatRt {
         out: Result<TurnOut>,
     ) -> Result<()> {
         let out = out.unwrap_or_else(|_| TurnOut::failed("crashed"));
-        ensure!(work::finish(bus, &doc, &run.id, &out).await?, "lost turn");
+        ensure!(
+            work::finish(bus, &doc, &run.id, &out, true).await?,
+            "lost turn"
+        );
         self.activity.turn_ended(bus.hub.clock().now());
         // A close run again has no delivery of its own. A send of the seat's
         // own ask that admission found publishing settles before the note goes.

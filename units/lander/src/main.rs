@@ -26,9 +26,13 @@ impl command::Command for Land {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
-        let serve =
-            matches!(ctx.args.as_slice(), [] if ctx.request.is_none()) || ctx.args == ["serve"];
-        let (repo, request) = match ctx.args.as_slice() {
+        // The front passes its group word on. `land` alone never starts the service.
+        let (front, args) = match ctx.args.as_slice() {
+            [group, args @ ..] if group == "land" => (true, args),
+            args => (false, args),
+        };
+        let serve = args == ["serve"] || (args.is_empty() && !front && ctx.request.is_none());
+        let (repo, request) = match args {
             _ if serve => (None, None),
             [cmd, args @ ..] if cmd == "override" => {
                 if args.is_empty() && ctx.request.is_none() {
@@ -127,6 +131,39 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_group_word_of_the_front_changes_no_answer() {
+        let answer = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let parsed = command::parse(&args, &mut std::io::empty());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(&args, parsed, &mut std::io::empty(), &mut out, &mut err);
+            let text = |b| String::from_utf8(b).unwrap();
+            (code, text(out), text(err))
+        };
+        let ways = format!("{}\n", overrides::WAYS.join("\n"));
+        assert_eq!(answer(&["land", "override"]), (0, ways, String::new()));
+        let none = "/nonexistent/host.toml";
+        for args in [
+            &["override"][..],
+            &["override", "drop"],
+            &["override", "merge", "demo#34", "short", "--reason", "test"],
+            &["pending", "--all"],
+            &["pending", "demo", "--host-file", none],
+            &["serve", "--host-file", none],
+            &["other"],
+        ] {
+            let front = [&["land"], args].concat();
+            assert_eq!(answer(&front), answer(args), "{args:?}");
+        }
+        // The service starts on no words at all, not on the group word alone.
+        for args in [&["land"][..], &["land", "land", "pending"]] {
+            let (code, out, err) = answer(args);
+            assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
+            assert_eq!(err, "lander: expected land pending, override or serve\n");
+        }
+    }
 
     #[test]
     fn request_errors_omit_the_supplied_name() -> Result<()> {

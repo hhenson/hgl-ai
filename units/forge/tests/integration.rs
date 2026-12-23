@@ -76,6 +76,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             "forge",
             "state",
             "bridge.host-a",
+            "bridge.host-b",
             "operator",
             "lander",
             "coordinator",
@@ -175,6 +176,11 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         .connect("bridge.host-a", Arc::new(UtcClock))
         .await
         .unwrap();
+    ready::bind(&bridge).await;
+    let stranger = hub
+        .connect("bridge.host-b", Arc::new(UtcClock))
+        .await
+        .unwrap();
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
@@ -201,8 +207,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         "hub":{"url":hub.url(),"credential":private("key",&hub.credential("forge").render())},
         "url":url,"api_base":base,"owner":"owner","repositories":["demo"],"main_branch":"main",
         "review_bot":"advisory","events":["issues","issue_label","issue_comment","pull_request_label","pull_request_review"],
-        "ready":[{"repo":"demo","issue":99,"branch":"work/99","bridge":"bridge.host-a",
-            "label":"ready","paths":["units/demo/"],"writer_id":7}],
+        "ready":[{"repo":"demo","writer_id":7,"scope":[{"label":"ready","paths":["units/demo/"]}]}],
         "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
     }});
     let config = private("host.toml", &toml::to_string(&settings).unwrap());
@@ -300,6 +305,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 );
                 assert_eq!(next(&mut events, "comment").await.body["body"], "two");
                 ready::repair(&bridge, &operator, &forge, &mut events, &unavailable).await;
+                ready::refused(&stranger, &mut events).await;
             }
         };
         tokio::select! {

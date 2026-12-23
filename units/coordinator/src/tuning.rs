@@ -37,12 +37,19 @@ pub struct Tuning {
     pub sendback_evidence_bytes: usize,
     /// Bytes of a whole send-back text, as its note encodes it.
     pub sendback_note_bytes: usize,
-    /// Bytes kept of the text that comes with a lander's answer.
+    /// Bytes kept of the text that comes with a lander's answer, and of a
+    /// line or a path in the forge's refusal of a Ready.
     pub lander_text_bytes: usize,
     /// Seconds that one land request waits for the lander's reply.
     pub land_ask_seconds: usize,
     /// Seconds until a land request that waits for the lander is tried again.
     pub land_retry_seconds: usize,
+    /// Seconds for which the lander can take a land request that was sent.
+    pub land_valid_seconds: usize,
+    /// How often one operator's step is tried before it is answered.
+    pub step_tries: usize,
+    /// Bytes of an operator's reason in the note and the decision of a step.
+    pub step_reason_bytes: usize,
 }
 
 impl Default for Tuning {
@@ -61,6 +68,9 @@ impl Default for Tuning {
             lander_text_bytes: 1024,
             land_ask_seconds: 30,
             land_retry_seconds: 300,
+            land_valid_seconds: 1_209_600,
+            step_tries: 3,
+            step_reason_bytes: 4096,
         }
     }
 }
@@ -71,7 +81,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 13] = [
+const KEYS: [Key; 16] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -138,6 +148,24 @@ const KEYS: [Key; 13] = [
         name: "land_retry_seconds",
         range: 1..=86_400,
         slot: |t| &mut t.land_retry_seconds,
+    },
+    Key {
+        name: "land_valid_seconds",
+        // Longer than the day in which the hub takes an id sent again for a
+        // repeat: a retry is then either a repeat of an ask that is still
+        // good or a good one itself (#3310).
+        range: 86_401..=31_536_000,
+        slot: |t| &mut t.land_valid_seconds,
+    },
+    Key {
+        name: "step_tries",
+        range: 1..=100,
+        slot: |t| &mut t.step_tries,
+    },
+    Key {
+        name: "step_reason_bytes",
+        range: 64..=65_536,
+        slot: |t| &mut t.step_reason_bytes,
     },
 ];
 
@@ -279,7 +307,8 @@ mod tests {
                     policy_id_bytes = 90\npolicy_error_bytes = 600\n\
                     sendback_evidence_bytes = 4096\nsendback_note_bytes = 5000\n\
                     lander_text_bytes = 200\nland_ask_seconds = 45\n\
-                    land_retry_seconds = 90";
+                    land_retry_seconds = 90\nland_valid_seconds = 172800\n\
+                    step_tries = 5\nstep_reason_bytes = 500";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -295,6 +324,9 @@ mod tests {
             lander_text_bytes: 200,
             land_ask_seconds: 45,
             land_retry_seconds: 90,
+            land_valid_seconds: 172_800,
+            step_tries: 5,
+            step_reason_bytes: 500,
         };
         assert_eq!(t, first);
 
@@ -305,7 +337,9 @@ mod tests {
                      policy_id_bytes = 0\npolicy_error_bytes = 1.5\n\
                      sendback_evidence_bytes = 65537\nsendback_note_bytes = 1000001\n\
                      lander_text_bytes = 63\nland_ask_seconds = 0\n\
-                     land_retry_seconds = 86401\nother = 1";
+                     land_retry_seconds = 86401\nland_valid_seconds = 86400\n\
+                     step_tries = 0\nstep_reason_bytes = 63\n\
+                     other = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -329,6 +363,9 @@ mod tests {
                 "lander_text_bytes is 63, not an integer from 64 to 16384",
                 "land_ask_seconds is 0, not an integer from 1 to 3600",
                 "land_retry_seconds is 86401, not an integer from 1 to 86400",
+                "land_valid_seconds is 86400, not an integer from 86401 to 31536000",
+                "step_tries is 0, not an integer from 1 to 100",
+                "step_reason_bytes is 63, not an integer from 64 to 65536",
                 "unknown key other",
             ]
         );
@@ -343,6 +380,13 @@ mod tests {
         // A key taken out of the file, or the whole table, is the default.
         assert!(t.apply(None).is_empty());
         assert_eq!(t, Tuning::default());
+    }
+
+    #[test]
+    fn a_land_request_outlasts_the_hubs_window_for_repeats() {
+        let window = hgl_ai_kit::testing::layout::DUPLICATE_WINDOW.as_secs() as usize;
+        let valid = KEYS.iter().find(|k| k.name == "land_valid_seconds");
+        assert_eq!(*valid.unwrap().range.start(), window + 1);
     }
 
     #[test]

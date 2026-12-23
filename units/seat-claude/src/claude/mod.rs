@@ -64,6 +64,9 @@ const SECRET_KEYS: &[&str] = &[
 
 // Keep v2's unattended settings in addition to the kit's BROWSER default.
 const UNATTENDED: &[(&str, &str)] = &[
+    // The account's connectors, mail among them, are no worker's tools
+    // (hgl-ai#3661). `command` keeps out every other MCP server of a run.
+    ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
     ("GH_BROWSER", "/usr/bin/false"),
     ("GH_PROMPT_DISABLED", "1"),
     ("AGY_CLI_NONINTERACTIVE_HEADLESS", "1"),
@@ -273,6 +276,18 @@ mod tests {
         );
         for key in OVERRIDING_CREDENTIALS {
             assert!(!LOGIN_ENV.allows(key.as_ref()), "{key}");
+        }
+    }
+
+    /// Every start of the CLI goes through `unattended::command` with these overrides
+    /// (hgl-ai#3661): nothing the service inherits turns the connectors back on.
+    #[test]
+    fn every_start_of_the_cli_turns_the_accounts_connectors_off() {
+        let key = "ENABLE_CLAUDEAI_MCP_SERVERS";
+        for inherited in [vec![], vec![(key.into(), "true".into())]] {
+            let cmd = unattended::command("claude", &inherited, UNATTENDED).unwrap();
+            let set = cmd.get_envs().find(|(k, _)| *k == key);
+            assert_eq!(set, Some((key.as_ref(), Some("false".as_ref()))));
         }
     }
 

@@ -50,6 +50,9 @@ pub(super) async fn started(h: &dyn Hub, r: &Value) -> Result<()> {
     }
     if let Some(steps) = plan::selectors(r)? {
         v["tests"] = json!(steps);
+    }
+    // A whole recipe can be asked for more than once too.
+    if !r["times"].is_null() || !v["tests"].is_null() {
         v["times"] = json!(plan::times(&r["times"])?)
     }
     h.publish(
@@ -99,6 +102,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "about",
         "fingerprint",
+        "test_plan",
         "replacement",
         "replaced",
         "taking",

@@ -134,8 +134,9 @@ the command line.
    replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
    while it is not seen stopped. Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
-   the table. The contracts tree, the landing policy (#3260), the skills and
-   `[tree]` cannot be replaced this way.
+   the table. The contracts tree, the landing policy, the skills and
+   `[tree]` cannot be replaced this way. The owner replaces the policy, see
+   "Other landing rules".
 
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
@@ -187,7 +188,7 @@ the command line.
 7. Before landing, stage the contract tree under `contracts` and supply
    `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
    v3 policy outside the service home and the legacy policy directory.
-   Staging pins one digest and path. Each reader must declare
+   Staging pins one digest and path, and refuses another policy. Each reader must declare
    `file.lander.landing.v1` and accept the landing setting. The lander
    provides that contract, the coordinator consumes it. Doctor checks
    both installed settings. Check remote login, hook and Git rights through their health
@@ -266,14 +267,30 @@ It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
-**The first task.** The adaptor opens a pull request only for a task with a
-`[[forge.ready]]` row (units/forge), and reads the rows at its start. Stage the
-forge again with the row and `replace = true`, then restart it. If its token was
-made without rows, it cannot write: see "Rights" below.
+**The first task.** The adaptor opens pull requests only in a repository with a
+`[[forge.ready]]` row (units/forge). Give one row for each repository at the
+first stage, in the forge's settings:
+
+```toml
+[[program.forge.settings.ready]]
+repo = "demo"
+writer_id = 7                       # the number of the adaptor's forge user
+[[program.forge.settings.ready.scope]]
+label = "unit:{unit}"               # an issue with this label
+paths = ["units/{unit}/"]           # may change these paths
+```
+
+A task needs no edit and no restart: its worker and branch come from its Ready.
+For another scope, stage the forge again with `replace = true`. It may run
+meanwhile, and reads the rows again at each Ready. A new repository also joins
+`repositories`, which needs a restart. If `install landing` makes the adaptor's
+user, its number is known only then: correct `writer_id` the same way before the
+first task, and in the file of `install landing` too. Until then a Ready is
+refused, and the health check `ready` says why.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
-their own, with doctor, the operator's commands, a first review by the rules below,
-its clean receipt up to the lander's ask, and a later row. It joins units, so no
+their own, with the row above, doctor, the operator's commands, a first review by
+the rules below and its clean receipt up to the lander's ask. It joins units, so no
 suite runs it. Run it before a first start from a new release set.
 
 ## First rules
@@ -553,6 +570,7 @@ dir = "/var/backups/hgl-v3"         # the default
 
 [forge]
 adaptor = "v3-forge"                # the default: the adaptor's user
+feed_rows = 500                     # the default, see "Pushes that the adaptor cannot see"
 
 [program.lander]                    # as for `install stage`
 includes = ["hgl-ai#2410/evt-made"] # once verified, see "First start beside v2"
@@ -571,6 +589,7 @@ manifest = "/reviewed/forge/unit.toml"
 secret_file = "~/example/hook.secret" # made here
 token_file = "~/example/forge.token"  # made here
 # url, events, api_base, owner, repositories, ... as units/forge has them
+[[program.forge.settings.ready]]     # one for each repository, see "The first task"
 
 [receiver]
 path = "/reviewed/hgl-ai-forge"
@@ -591,8 +610,27 @@ service = "forgejo.service"         # the default
   that they are gone, or names what is left.
 - **Rights.** Both users are restricted: they see only the repositories they are
   given. The lander's token may only write repositories. The adaptor's may only
-  read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
-  file and run the command again. Remove the old token on the forge.
+  read, unless `[[forge.ready]]` has rows. Then it may also write issues and
+  repositories (`write:issue,write:repository`), since it sets the labels and opens
+  the pull request, and its user may write in the repositories that the rows name.
+  It is never one of those who may push `main`.
+- **A stored token that lacks a right.** Each run asks the forge what the adaptor's
+  token may do. If it lacks a scope, or the forge no longer knows it, the run stops
+  the adaptor, makes a new token, replaces the file and starts the adaptor. The old
+  token still works: remove it on the forge. A token that may do too much is not
+  noticed, and the lander's is not asked about. For those remove the file and run
+  the command again.
+- **Pushes that the adaptor cannot see.** The adaptor proves the opening of a pull
+  request from the branch's pushes in the repository's activity feed. Forgejo leaves
+  out, without an error, those of an account that is `private` or hides its activity,
+  and the Ready then stays pending (#3657). So each run compares the newest `feed_rows`
+  rows of the feed as the administrator and as the adaptor's user see it, in each
+  repository that a ready row names. For an account that may write and has no push
+  there, it asks for these two settings. Each account that it finds is named in a
+  `WARNING` line, there and again at the end. The run goes on, since not every account
+  pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
+  the user to `public` answers 200 and changes nothing. Only the account itself can
+  show its activity again. A pending Ready then goes on by itself.
 - **Needed first.** The v3 user can read `landing.path` and each program,
   manifest and credential that the file names. `main` protected with named users, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
@@ -605,6 +643,31 @@ service = "forgejo.service"         # the default
   judgement (#2410, comment 122886, item 1). `includes` is the reviewer's
   statement of that: without it the command refuses before its first change, but
   it cannot see it in the build. `--undo` does not ask for it.
+
+### Other landing rules
+
+`install landing FILE --policy`, run as root, replaces the landing rules in force
+(#3260), and nothing else. It is the owner's step: the v3 user can pin only what
+root has put there. In FILE, the file of the first landing, give `landing.path` and
+`landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
+
+1. It checks the new rules against their contract, the file in force against the
+   pin, and that each staged reader (lander, coordinator) names that path. Each
+   must run and be enabled, or be stopped. A refusal has changed nothing.
+2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
+3. It starts the readers that ran, the lander first. Each has `health_wait` to
+   report its health.
+
+The coordinator reads the rules only at its start, so no reader runs while they
+change: each has the new ones, or is stopped. The receiver reads the file at each
+push. It refuses a landing that was judged by the rules before, and the lander
+judges it again. v2's landings need not stop.
+
+After a failure the old rules, their pin and the readers come back. If that
+fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rules and
+the names of the readers: correct the cause and run the same command again. Until
+then `install landing FILE` refuses. To go back later, give the earlier
+reviewed file the same way.
 
 ## Host changes
 

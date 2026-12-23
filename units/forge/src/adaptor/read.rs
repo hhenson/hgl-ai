@@ -1,5 +1,5 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, record, risk, sync::Origin, tiers};
+use super::{Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
@@ -19,6 +19,7 @@ impl Unit for Reader {
         checks.push(self.0.risk.check());
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
+        checks.push(self.0.landings.check());
         checks
     }
 
@@ -26,6 +27,9 @@ impl Unit for Reader {
         let hub = ctx.hub.as_ref();
         if msg.env.kind == tiers::SUBJECT {
             return tiers::handle(&self.0, hub, msg).await;
+        }
+        if msg.env.kind == landings::SUBJECT {
+            return landings::handle(&self.0, hub, msg).await;
         }
         super::ready::handle(&self.0, hub, msg).await
     }
@@ -239,7 +243,8 @@ impl Ingress {
                 }
             }
             for number in listed.into_iter().chain(missed) {
-                if gone.contains(&(&repo.repo, number)) {
+                // One that is still to be closed after its landing is read then.
+                if gone.contains(&(&repo.repo, number)) || self.landings.holds(&repo.repo, number) {
                     continue;
                 }
                 match self.read(hub, repo, number, None).await {
@@ -248,7 +253,7 @@ impl Ingress {
                     // A provider read (including ref activity for a moved
                     // PR) can fail independently of the open list. Retry
                     // that item from scratch after the workers start.
-                    Err(StatusCode::BAD_GATEWAY) => {
+                    Err(StatusCode::BAD_GATEWAY | sync::NO_PUSH) => {
                         tracing::warn!(repo=%repo.repo, number, "deferring forge snapshot");
                         deferred.push((repo, number));
                     }
@@ -263,12 +268,28 @@ impl Ingress {
     }
 
     // The create claim can name a PR that closed before any of its facts
-    // were published. Nothing else on the hub then knows its number.
+    // were published. Nothing else on the hub then knows its number. If the
+    // answer to the create was lost too, only the forge has it.
     async fn unpublished_bindings(&self, hub: &dyn Hub, repo: &ForgejoForge) -> Result<Vec<u64>> {
         let mut found = Vec::new();
-        for row in &self.ready {
+        let mut pulls = None;
+        for claim in self.claims.of(repo) {
             let unreadable = || invalid("could not read a forge binding");
-            if let Some(pr) = row.bound(hub, repo).await.map_err(|_| unreadable())?
+            let mut pr = claim.bound(hub).await.map_err(|_| unreadable())?;
+            if claim.is_lost(hub).await.map_err(|_| unreadable())? {
+                if pulls.is_none() {
+                    let path = format!("{}/pulls?state=all", repo.repo_api(&repo.repo)?);
+                    let all = repo.list("pull requests by claim", &path).await;
+                    // Its Ready looks for an open one again. Do not hold up the rest.
+                    pulls = Some(all.unwrap_or_else(|_| {
+                        tracing::warn!(repo=%repo.repo, "could not look for a lost pull request");
+                        Vec::new()
+                    }));
+                }
+                let pulls = pulls.as_deref().unwrap_or_default();
+                pr = claim.lost(hub, pulls).await.map_err(|_| unreadable())?;
+            }
+            if let Some(pr) = pr
                 && !record::closed(hub, &repo.repo, pr)
                     .await
                     .map_err(|_| unreadable())?
@@ -486,13 +507,16 @@ impl Ingress {
             && item["state"] == "open"
             && let Some(head) = crate::sha_at(&item, "/head/sha")
         {
-            let assignment = self.ready.iter().find(|row| row.tracks(repo, &item));
+            let claims = self.claims.tracking(repo, &item);
             // A scan or webhook can see the same lagging PR index as
             // Ready. Keep the exact tip and retry the entire snapshot
             // before exposing a head or a thread count for the old tip.
-            if let Some(row) = assignment {
-                row.recover_claim(hub, repo, number, &item).await?;
-                let tip = row
+            for claim in &claims {
+                claim.recover(hub, repo, number, &item).await?;
+            }
+            // They all name this branch.
+            if let Some(claim) = claims.first() {
+                let tip = claim
                     .branch_tip(repo)
                     .await
                     .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -509,7 +533,7 @@ impl Ingress {
             }
             let observation = record::Observation::Snapshot {
                 pull: &item,
-                assigned: assignment.is_some(),
+                assigned: !claims.is_empty(),
             };
             let (_, progress) = record::observe_cursor(hub, repo, number, observation).await?;
             return Ok((item, progress.origin()));
@@ -594,10 +618,10 @@ impl Delivery {
                 if item["state"] == "closed" {
                     let hub = ingress.hub.as_ref();
                     origin = record::saved_origin(hub, repo, number).await?;
-                    if origin.empty.is_none()
-                        && let Some(row) = ingress.ready.iter().find(|row| row.tracks(repo, &item))
-                    {
-                        origin.empty = row.recover_claim(hub, repo, number, &item).await?;
+                    for claim in ingress.claims.tracking(repo, &item) {
+                        if origin.empty.is_none() {
+                            origin.empty = claim.recover(hub, repo, number, &item).await?;
+                        }
                     }
                 }
                 // Bound the timeline proof by the signed revision even if

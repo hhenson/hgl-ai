@@ -99,15 +99,15 @@ fn encoded(s: &str) -> usize {
 }
 
 /// One review or refusal: what names it, then what it says.
-struct Item {
-    seq: u64,
-    head: String,
-    parts: Vec<String>,
+pub(super) struct Item {
+    pub seq: u64,
+    pub head: String,
+    pub parts: Vec<String>,
 }
 
 /// Join the items within `max_bytes` as JSON. Every item stays named by its
 /// place while there is room at all. What they say is cut first, from the end.
-fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
+pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     let more = |n: usize, seq: u64| format!("\nand {n} more, the last at EVT {seq}\n");
     let mut room = max_bytes.saturating_sub(encoded(&title));
     let mut named = 0;
@@ -219,15 +219,16 @@ async fn text(
     Ok(fit(title, &items, tuning.sendback_note_bytes))
 }
 
-/// Whether this visit's faults start an implementor for a pin update.
+/// Whether this visit's faults start an implementor for a pin update. `entry`
+/// is the newest `main` that is known, and the queue's entry in force.
 pub(super) fn starts(
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
     objections: &[Objection],
-    main: Option<(u64, &str)>,
+    entry: (Option<(u64, &str)>, Option<&str>),
 ) -> bool {
-    (!objections.is_empty() || !row.faults(main).is_empty())
+    (!objections.is_empty() || !row.faults(entry).is_empty())
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
@@ -238,10 +239,10 @@ pub(super) async fn correct(
     c: &Candidate,
     pool: &Pool<'_>,
     objections: &[Objection],
-    main: Option<(u64, &str)>,
+    entry: (Option<(u64, &str)>, Option<&str>),
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
-    let faults = row.faults(main);
+    let faults = row.faults(entry);
     let mut why = Vec::new();
     if !objections.is_empty() {
         why.push(("receipt-findings", "review findings"));
@@ -294,13 +295,24 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    fn faults(&self, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
+    fn faults(&self, (main, newer): (Option<(u64, &str)>, Option<&str>)) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
         visit.map_or_else(Vec::new, |now| {
             let mut found = self.refusals.faults(&now, main);
-            found.retain(|(r, _)| !self.routing.replaced(&now, r));
+            found.retain(|(r, _)| {
+                newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r)
+            });
             found
         })
+    }
+
+    /// The implementor has this send-back's note.
+    pub(super) fn sent_back(&mut self, order: &Order) {
+        if order.intent.action == "sendback"
+            && order.intent.recipient == Some(self.task.worker("impl").seat())
+        {
+            self.last_note = Some(order.note_id());
+        }
     }
 
     /// A decision applies to one visit of one head.
@@ -365,8 +377,7 @@ impl Order {
 
     fn told(&self, t: &Task, note: &Message) -> Draft {
         let mut decision = self.decision(t);
-        decision.body["note"] = json!({"stream":note.place.stream,"seq":note.place.seq,
-            "id":note.env.id,"time":hgl_ai_kit::clock::utc_stamp(note.env.time)});
+        decision.body["note"] = crate::dispatch::step::noted(note);
         if let Some(seat @ Seat::Worker { .. }) = &self.intent.recipient {
             decision.body["worker"] = json!(seat);
         }
@@ -467,6 +478,9 @@ impl Dispatch {
             }
         }
         order.sent = true;
+        if order.told_first() {
+            j.row.sent_back(&order);
+        }
         j.row.routing.sendback = current.then_some(order);
         *rev = j.save(hub, Some(*rev)).await?;
         Ok(())

@@ -1,0 +1,134 @@
+//! `evt.forge.refused.v1`: a refused Ready is published once, before it is settled.
+//! The refusal is saved first. So the Ready stays refused after a stop, also if
+//! what was wrong is put right meanwhile, and no other event is made for it.
+use super::{Attempt, Hub, Result, Stop, digest, hub_away, read_doc};
+use hgl_ai_kit::{About, Draft};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+const KIND: &str = "evt.forge.refused";
+/// The contract's: so many paths are named.
+const MOST_PATHS: usize = 20;
+
+/// The contract says what each means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Cause {
+    NotServed,
+    Unbound,
+    NoScope,
+    Outside,
+    Branch,
+    Moved,
+    Comparison,
+    Closed,
+    Forge,
+}
+
+/// Who can put it right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum To {
+    Worker,
+    Operator,
+}
+
+/// The event's body without the Ready's id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::adaptor) struct Refusal {
+    cause: Cause,
+    to: To,
+    pub line: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
+}
+
+impl Refusal {
+    pub(super) fn new(cause: Cause, line: String) -> Self {
+        let to = match cause {
+            Cause::Outside | Cause::Moved => To::Worker,
+            _ => To::Operator,
+        };
+        Self {
+            cause,
+            to,
+            line: line.replace(char::is_control, " "),
+            paths: Vec::new(),
+        }
+    }
+
+    pub(super) fn to(mut self, to: To) -> Self {
+        self.to = to;
+        self
+    }
+
+    pub(super) fn paths<'a>(mut self, paths: impl Iterator<Item = &'a String>) -> Self {
+        self.paths = paths.take(MOST_PATHS).cloned().collect();
+        self
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    refusal: Refusal,
+    /// The hub has the event.
+    sent: bool,
+}
+
+fn key(id: &str) -> String {
+    format!("doc.forge.refused.{id}")
+}
+
+/// An error if an earlier attempt refused this Ready. An operator who gives it
+/// again asks once more, unless the hub has the event: then the answer is out.
+pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result<()> {
+    let Some(doc) = read_doc(hub, &key(id), attempt).await? else {
+        return Ok(());
+    };
+    let saved: Saved = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+    if attempt == Attempt::Unskip && !saved.sent {
+        return Ok(());
+    }
+    Err(Stop::Refused(saved.refusal))
+}
+
+/// The refusal that holds, once the hub has its event.
+pub(super) async fn publish(
+    hub: &dyn Hub,
+    id: &str,
+    about: About,
+    refusal: Refusal,
+) -> Result<Refusal> {
+    let untold = |_| Stop::Stuck("the hub did not take the refusal of the Ready".into());
+    let key = key(id);
+    let event = format!("refused-{}", digest(id));
+    let (mut saved, revision, new) = match hub.doc_get(&key).await.map_err(untold)? {
+        Some(doc) => {
+            let saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| hub_away())?;
+            (saved, doc.revision, false)
+        }
+        None => {
+            let saved = Saved {
+                refusal,
+                sent: false,
+            };
+            let made = hub.doc_create(&key, json!(saved)).await;
+            (saved, made.map_err(untold)?, true)
+        }
+    };
+    if saved.sent {
+        return Ok(saved.refusal);
+    }
+    // The answer to an earlier attempt can have been lost. The hub knows a
+    // repeated id for a short time only, and this read is of the whole stream.
+    if new || hub.fetch(&event).await.map_err(untold)?.is_none() {
+        let mut body = json!(saved.refusal);
+        body["ready"] = json!(id);
+        let draft = Draft::new(KIND, body).id(event).about(about);
+        hub.publish(draft).await.map_err(untold)?;
+    }
+    saved.sent = true;
+    let marked = hub.doc_update(&key, json!(saved), revision).await;
+    marked.map_err(untold)?;
+    Ok(saved.refusal)
+}

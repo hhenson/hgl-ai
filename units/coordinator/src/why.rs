@@ -1,0 +1,297 @@
+//! `hgl-ai coordinator why TASK` (cmd.coordinator.why.v1), from v2's
+//! `route list` and `route show`: a task's decisions as they were published.
+//! It reads and never writes. Rules, tasks and seats are not read, so nothing
+//! here can judge a decision again.
+use crate::{Task, redact::line, timeline};
+use anyhow::{Context, Result, bail, ensure};
+use futures::StreamExt;
+use hgl_ai_kit::{
+    EventStep, Hub, Message, Place, Seat,
+    clock::utc_stamp,
+    command::{self, Done},
+    hub::{EVENTS, is_repo},
+};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fmt::Write};
+
+const USAGE: &str = "usage: hgl-ai coordinator why REPO#N";
+const DECISION: &str = "evt.coordinator.decision";
+/// EVT places asked for at once.
+const AHEAD: usize = 64;
+
+/// The task that the arguments ask about, or none where they start the
+/// service. Any other invocation fails, before a file or the hub is read. The
+/// front passes its group word on, and only a question may come that way: a
+/// group with no verb must not start a second service.
+pub fn asked(ctx: &command::Ctx) -> Result<Option<Task>> {
+    ensure!(ctx.request.is_none(), "no request file is taken; {USAGE}");
+    let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["why", task] | ["coordinator", "why", task] => Ok(Some(named(task)?)),
+        [] | ["serve"] => Ok(None),
+        _ => bail!(USAGE),
+    }
+}
+
+pub(crate) fn named(text: &str) -> Result<Task> {
+    text.split_once('#')
+        .filter(|(repo, n)| {
+            is_repo(repo)
+                && !repo.starts_with('-')
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        .and_then(|(repo, n)| {
+            Some(Task {
+                repo: repo.into(),
+                issue: n.parse().ok()?,
+            })
+        })
+        .with_context(|| format!("{text:?} is not a task; {USAGE}"))
+}
+
+/// The task's decisions by EVT place, and what could not be shown.
+#[derive(Default)]
+struct Record {
+    decisions: BTreeMap<u64, Message>,
+    /// For a person: the result has no field for these.
+    beside: Vec<String>,
+}
+
+impl Record {
+    fn add(&mut self, task: &Task, m: Message) {
+        let about = m.env.about.as_ref();
+        // The issue names the task. The PR has a number of its own.
+        if !about
+            .is_some_and(|a| a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue))
+        {
+            return;
+        }
+        if m.env.sender != "coordinator"
+            || m.env.v != 2
+            || !crate::schema::accepts("evt.coordinator.decision.v2", &m.body)
+        {
+            let what = format!("decision {} at {} breaks its contract", m.env.id, m.place);
+            self.beside.push(what);
+            return;
+        }
+        // A copy published again keeps the first one's place.
+        if !self.decisions.values().any(|d| d.env.id == m.env.id) {
+            self.decisions.insert(m.place.seq, m);
+        }
+    }
+}
+
+/// One step of EVT: what is at the place `seq`.
+async fn at(hub: &dyn Hub, seq: u64) -> hgl_ai_kit::hub::Result<EventStep> {
+    let after = Place::new(EVENTS, seq.saturating_sub(1));
+    let through = Place::new(EVENTS, seq);
+    hub.event_next(&[DECISION.to_owned()], &after, &through)
+        .await
+}
+
+/// State's timeline says where the decisions of a task are. It can be behind,
+/// and says only which event of the task came last, not how far state has read.
+/// So read every EVT place after that one. A record that cannot be read hides
+/// no other.
+async fn record(hub: &dyn Hub, task: &Task) -> Result<Record> {
+    let first = hub.doc_get(&timeline::key(task)).await?;
+    ensure!(
+        first.is_some_and(|d| d.value["withdrawn"] != true),
+        "no record of task {}#{}",
+        task.repo,
+        task.issue
+    );
+    let (rows, folded) = timeline::events(hub, task, DECISION).await?;
+    let folded = folded.context("the timeline moved while it was read; ask again")?;
+    let mut record = Record::default();
+    let mut known = futures::stream::iter(rows)
+        .map(|(id, seq)| async move { (id, seq, at(hub, seq).await) })
+        .buffered(AHEAD);
+    while let Some((id, seq, step)) = known.next().await {
+        let why = match step? {
+            EventStep::Event(m) if m.env.id == id => {
+                record.add(task, *m);
+                continue;
+            }
+            EventStep::Unread(_) => "cannot be read",
+            _ => "is no longer on the hub",
+        };
+        let what = format!("decision {id} at {} {why}", Place::new(EVENTS, seq));
+        record.beside.push(what);
+    }
+
+    let tail = hub.events_tail().await?;
+    // What has aged out since the fold is one gap, however long.
+    let after = Place::new(EVENTS, folded);
+    let first = hub
+        .event_next(&[DECISION.to_owned()], &after, &tail)
+        .await?;
+    let from = match first {
+        EventStep::Gap { last, .. } => last.seq,
+        _ => folded,
+    };
+    let mut steps = futures::stream::iter(from..tail.seq)
+        .map(|before| at(hub, before + 1))
+        .buffered(AHEAD);
+    while let Some(step) = steps.next().await {
+        match step? {
+            EventStep::Event(m) => record.add(task, *m),
+            EventStep::Unread(m) => {
+                let what = format!(
+                    "a decision at {} cannot be read, of this task or another",
+                    m.place
+                );
+                record.beside.push(what);
+            }
+            _ => {}
+        }
+    }
+    Ok(record)
+}
+
+/// v2's RoutingEvent: the body as recorded, with what the envelope holds.
+fn shown(task: &Task, m: &Message) -> Value {
+    let mut out = json!({"id":m.env.id,"at":utc_stamp(m.env.time),"task":task,"by":m.env.sender});
+    for field in [
+        "trigger",
+        "rule",
+        "action",
+        "to",
+        "reason",
+        "candidates",
+        "state",
+        "supersedes",
+        "override",
+    ] {
+        if let Some(value) = m.body.get(field) {
+            out[field] = value.clone();
+        }
+    }
+    // A v3 step's `--over` names no seat, and why.v1 has a seat's name alone.
+    if out["override"]["over"].is_boolean() {
+        out["override"].as_object_mut().unwrap().remove("over");
+    }
+    if let Some(head) = m.env.about.as_ref().and_then(|a| a.head.as_ref()) {
+        out["head"] = json!(head);
+    }
+    out
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+/// One decision for a person, with the PR and the binding, for which why.v1
+/// has no field.
+fn describe(out: &mut String, m: &Message) -> std::fmt::Result {
+    let b = &m.body;
+    let field = |name: &str| line(text(&b[name]));
+    write!(
+        out,
+        "{} {} {}",
+        utc_stamp(m.env.time),
+        field("action"),
+        field("state")
+    )?;
+    if let Some(to) = b["to"].as_str() {
+        write!(out, " to {to}")?;
+    }
+    writeln!(out, "\n  id: {}", m.env.id)?;
+    writeln!(
+        out,
+        "  rule: {}, trigger EVT {}",
+        field("rule"),
+        b["trigger"]
+    )?;
+    writeln!(out, "  reason: {}", field("reason"))?;
+    let candidates: Vec<&str> = b["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(text)
+        .collect();
+    if !candidates.is_empty() {
+        writeln!(out, "  candidates: {}", candidates.join(", "))?;
+    }
+    if let Some(about) = &m.env.about {
+        if let Some(pr) = about.pr {
+            writeln!(out, "  pr: #{pr}")?;
+        }
+        if let Some(head) = &about.head {
+            writeln!(out, "  head: {head}")?;
+        }
+    }
+    let worker = [&b["binding"]["worker"], &b["worker"]]
+        .into_iter()
+        .find_map(|v| serde_json::from_value::<Seat>(v.clone()).ok()?.key().ok());
+    if let Some(worker) = worker {
+        write!(out, "  worker: {worker}")?;
+        for name in ["host", "account", "model"] {
+            if let Some(value) = b["binding"][name].as_str() {
+                write!(out, ", {name} {}", line(value))?;
+            }
+        }
+        writeln!(out)?;
+    }
+    if let Some(old) = b["supersedes"].as_str() {
+        writeln!(out, "  supersedes: {old}")?;
+    }
+    if let Some(request) = b["override"]["request"].as_str() {
+        writeln!(out, "  override: {request}")?;
+    }
+    Ok(())
+}
+
+/// The task's document where it is blocked, with the revision that
+/// `unblock --at` names.
+async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
+    let key = format!("doc.coordinator.blocked.{}", task.key());
+    let Some(doc) = hub.doc_get(&key).await? else {
+        return Ok(Value::Null);
+    };
+    let mut value = doc.value;
+    ensure!(
+        value["state"] == "blocked"
+            && value["reasons"].is_array()
+            && value.get("task").is_none_or(|t| *t == json!(task)),
+        "invalid document {key}"
+    );
+    value["revision"] = json!(doc.revision);
+    Ok(value)
+}
+
+/// The result, and a line for each decision that it could not show.
+pub async fn why(hub: &dyn Hub, task: &Task) -> Result<(Done, Vec<String>)> {
+    let Record { decisions, beside } = record(hub, task).await?;
+    let blocked = blocked(hub, task).await?;
+    let mut out = format!(
+        "{}#{}: {} decision(s)\n",
+        task.repo,
+        task.issue,
+        decisions.len()
+    );
+    for m in decisions.values() {
+        describe(&mut out, m)?;
+    }
+    if !blocked.is_null() {
+        writeln!(out, "blocked at revision {}", blocked["revision"])?;
+        for r in blocked["reasons"].as_array().into_iter().flatten() {
+            let field = |name: &str| line(text(&r[name]));
+            writeln!(
+                out,
+                "  {} {} since {}: {}; clears when: {}",
+                field("code"),
+                field("reference"),
+                field("since"),
+                field("detail"),
+                field("clears")
+            )?;
+        }
+    }
+    let decisions: Vec<Value> = decisions.values().map(|m| shown(task, m)).collect();
+    // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the
+    // document that held a release, and has none.
+    let value = json!({"task":task,"decisions":decisions,"taken":[],"blocked":blocked});
+    Ok((Done::new(value, out), beside))
+}

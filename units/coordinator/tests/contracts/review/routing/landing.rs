@@ -86,6 +86,12 @@ fn refusal(seq: u64, failure: &str, kind: &str, retry: bool) -> Message {
     m.body["main"] = json!(MAIN);
     m
 }
+/// The gate's one build was not run. A stall at `reported` will name it.
+fn no_gate(seq: u64, reported: u64) -> Message {
+    let mut m = refusal(seq, "build_not_run", "BLOCKED", false);
+    m.body["ids"] = json!([build(reported)]);
+    m
+}
 /// The one build that the gate of this report lacked.
 fn build(seq: u64) -> String {
     format!("20261218-{seq:06}-0c1d2e")
@@ -509,7 +515,7 @@ async fn an_answer_about_another_ask_changes_nothing_here() {
         let first = asked(&p)[0].env.id.clone();
         if about == "the ended step" {
             unrun(&p, 41, MAIN, Some(42)).await;
-            let ended = refusal(41, "build_not_run", "BLOCKED", false);
+            let ended = no_gate(41, 42);
             give(&ctx, &re(&p, ended)).await;
             queue(&p, None).await;
             give(&ctx, &stall(42)).await;
@@ -544,11 +550,7 @@ async fn a_renewal_with_a_lost_reply_asks_for_one_request() {
     let first = asked(&p)[0].clone();
     drop(a);
     unrun(&p, 42, MAIN, Some(46)).await;
-    give(
-        &ctx,
-        &re(&p, refusal(42, "build_not_run", "BLOCKED", false)),
-    )
-    .await;
+    give(&ctx, &re(&p, no_gate(42, 46))).await;
     // The ended ask has yet to leave the queue: do not stand in it again.
     let again = stall(46);
     give(&ctx, &again).await;
@@ -1146,7 +1148,7 @@ async fn an_earlier_finding_never_carries_and_never_holds_a_reviewed_head() {
 async fn a_gate_not_run_is_asked_again_only_on_the_watchers_report() {
     for refused in [true, false] {
         let (mut p, unit, ctx, _a) = queued(carries).await;
-        let no = re(&p, refusal(42, "build_not_run", "BLOCKED", false));
+        let no = re(&p, no_gate(42, 46));
         unrun(&p, 42, MAIN, Some(46)).await;
         if refused {
             give(&ctx, &no).await;
@@ -1177,7 +1179,7 @@ async fn a_gate_not_run_is_asked_again_only_on_the_watchers_report() {
         queue(&p, asked(&p).last()).await;
         give(&ctx, &stall(46)).await;
         queue(&p, None).await;
-        let again = re(&p, refusal(47, "build_not_run", "BLOCKED", false));
+        let again = re(&p, no_gate(47, 48));
         unrun(&p, 47, MAIN, Some(48)).await;
         give(&ctx, &again).await;
         assert_eq!(asked(&p).len(), 2, "refused first: {refused}");
@@ -1347,7 +1349,7 @@ async fn a_repository_whose_v2_landing_is_off_is_asked_for() {
 
 #[tokio::test]
 async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
-    let file = tuning::HostFile::new("landing");
+    let file = HostFile::new("landing");
     file.set("land_ask_seconds = 7\nlander_text_bytes = 64");
     let (p, unit, ctx, m) = setup_route(14, true, false).await;
     let _answering = p.answer_requests(&unit).await;
@@ -1383,7 +1385,7 @@ async fn the_wait_for_a_reply_and_the_kept_text_follow_the_host_file() {
 
 #[tokio::test]
 async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
-    let file = tuning::HostFile::new("landing-wait");
+    let file = HostFile::new("landing-wait");
     file.set("land_ask_seconds = 7");
     let (p, _, ctx, m) = issue_12().await;
     let d = file.start(lands());
@@ -1401,8 +1403,33 @@ async fn the_wait_for_a_reply_is_short_and_the_ask_outlasts_it() {
     assert_eq!((ask.until.unwrap() - ask.time).num_days(), 14);
 }
 
+/// #3389: how long an ask is good is a live figure. It outlasts the day in
+/// which the hub takes an id sent again for a repeat.
+#[tokio::test]
+async fn the_life_of_an_ask_follows_the_host_file() {
+    let file = HostFile::new("landing-valid");
+    for (text, seconds) in [
+        ("land_valid_seconds = 172800", 172_800),
+        // A bad value keeps the last good one.
+        ("land_valid_seconds = 86400", 172_800),
+        ("", 1_209_600),
+    ] {
+        file.set("land_valid_seconds = 172800");
+        let (p, unit, ctx, m) = issue_12().await;
+        let _a = p.answer_requests(&unit).await;
+        let d = file.start(lands());
+        file.set(text);
+        assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+        let ask = asked(&p).remove(0).env;
+        let life = ask.until.unwrap() - ask.time;
+        assert_eq!(life.num_seconds(), seconds, "{text}");
+    }
+}
+
 #[path = "landing_drops.rs"]
 mod drops;
+#[path = "landing_entries.rs"]
+mod entries;
 #[path = "landing_reconcile.rs"]
 mod reconcile;
 #[path = "landing_silence.rs"]

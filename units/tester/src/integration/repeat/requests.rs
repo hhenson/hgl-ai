@@ -713,7 +713,7 @@ async fn uncertain_binding(committed: bool) {
 }
 
 #[tokio::test]
-async fn binding_conflict_stops_retrying_reads_at_expiry() {
+async fn binding_conflict_at_expiry_repeats_the_saved_answer() {
     let e = Examples::new();
     let mut p = Player::new(&e.roots()).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -721,10 +721,8 @@ async fn binding_conflict_stops_retrying_reads_at_expiry() {
     let (built, server) = pack(&p).await;
     let (w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
     let req = custom(&p, &built);
-    assert_eq!(
-        ask(&mut p, &mut service, RUN, &req).await.state,
-        State::Accepted
-    );
+    let first = ask(&mut p, &mut service, RUN, &req).await;
+    assert_eq!(first.state, State::Accepted);
     w.drained().await;
     let binding = format!("doc.tester.request.{}", req["env"]["id"].as_str().unwrap());
     let until = message(&req).env.until.unwrap();
@@ -738,12 +736,152 @@ async fn binding_conflict_stops_retrying_reads_at_expiry() {
     interrupted(&mut service, &cut, &place).await;
     cut.fail_next_read(&binding);
     p.clock.set(until);
-    let reply = tokio::select! {
-        _ = cut.read_failed.notified() => panic!("retried binding read at expiry"),
-        reply = answer(&p, &mut service, &req, before, place) => reply,
-    };
-    assert_eq!(reply, Reply::refused("late: request expired"));
+    interrupted(&mut service, &cut, &place).await;
+    p.clock.advance(Duration::seconds(1));
+    let reply = answer(&p, &mut service, &req, before, place).await;
+    assert_eq!(reply, first.repeated());
+    assert_eq!(
+        crate::service::records(cut.as_ref()).await.unwrap().len(),
+        1
+    );
     assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn late_redelivery_of_a_finished_run_repeats_its_answer() {
+    late_redelivery(RUN, false).await;
+}
+
+#[tokio::test]
+async fn late_redelivery_of_a_finished_again_repeats_its_answer() {
+    late_redelivery(AGAIN, false).await;
+}
+
+#[tokio::test]
+async fn late_redelivery_after_a_restart_answers_the_bound_run() {
+    late_redelivery(RUN, true).await;
+}
+
+#[tokio::test]
+async fn late_redelivery_after_a_restart_answers_the_bound_again() {
+    late_redelivery(AGAIN, true).await;
+}
+
+/// `restart`: the tester stops with the submission saved and no answer sent.
+async fn late_redelivery(contract: &str, restart: bool) {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let cut = cut::Cut::new(h.clone());
+    let (built, server) = pack(&p).await;
+    let (mut w, mut service) = start_on(cut.clone(), &e, dir.path()).await;
+    w.finish_discovery().await;
+    let mut req = custom(&p, &built);
+    let mut prefix = "request";
+    let mut runs = 1;
+    if contract == AGAIN {
+        let mut old = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&req))
+            .await
+            .unwrap();
+        old["status"] = "not-run".into();
+        old["published"] = true.into();
+        let id = old["id"].as_str().unwrap().to_owned();
+        h.doc_create(&format!("doc.tester.run.{id}"), old)
+            .await
+            .unwrap();
+        req = fixture(&p, AGAIN, "coordinator.json");
+        req["body"]["id"] = id.into();
+        prefix = "again";
+        runs = 2;
+    }
+    let binding = format!("doc.tester.{prefix}.{}", req["env"]["id"].as_str().unwrap());
+    let late = message(&req).env.until.unwrap() + Duration::seconds(1);
+    let reply = if restart {
+        let held = cut.hold_create_reply(&binding);
+        let mut writes = h.doc_watch(&binding).await.unwrap();
+        let place = p.give_raw(contract, &req).unwrap();
+        writes.next().await.unwrap().unwrap();
+        assert!(service.stop_unless(std::future::ready(())).await.is_none());
+        assert!(held.is_closed());
+        w.shutdown().await;
+        p.clock.set(late);
+        (w, service) = start_on(cut.clone(), &e, dir.path()).await;
+        answer(&p, &mut service, &req, 0, place).await
+    } else {
+        let first = ask(&mut p, &mut service, contract, &req).await;
+        w.drained().await;
+        p.clock.set(late);
+        assert_eq!(
+            ask(&mut p, &mut service, contract, &req).await,
+            first.clone().repeated()
+        );
+        first
+    };
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    let saved = h.doc_get(&binding).await.unwrap().unwrap().value;
+    assert_eq!(reply.value, Some(json!({"id":saved["id"]})));
+    w.finish_discovery().await;
+    w.drained().await;
+
+    // The kit refuses another ask under this id. So does the tester.
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: h.clone(),
+    };
+    let mut other = req.clone();
+    other["body"]["id"] = "20261218-181501-123456".into();
+    let refused = tester.request(&ctx, &message(&other)).await;
+    assert_eq!(refused.state, State::Refused);
+    assert!(refused.reason.unwrap().contains("request id names another"));
+
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    let rows = crate::service::records(h.as_ref()).await.unwrap();
+    assert_eq!(rows.len(), runs);
+    assert_eq!(events(&p, "evt.tester.run").len(), 2);
+    assert_eq!(events(&p, "req.builder.artifact").len(), 2);
+    assert_eq!(events(&p, "note.test").len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn late_request_without_a_saved_submission_makes_no_run() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let h = p.connect("tester");
+    let (built, server) = pack(&p).await;
+    let (w, service) = start(&p, &e, dir.path()).await;
+    w.finish_discovery().await;
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: h.clone(),
+    };
+    let run = custom(&p, &built);
+    let again = fixture(&p, AGAIN, "coordinator.json");
+    for (prefix, req) in [("request", run), ("again", again)] {
+        let req = message(&req);
+        p.clock.set(req.env.until.unwrap());
+        let name = format!("doc.tester.{prefix}.{}", req.env.id);
+        for marked in [false, true] {
+            if marked {
+                h.doc_create(&name, json!({"expired":true})).await.unwrap();
+            }
+            assert_eq!(
+                tester.request(&ctx, &req).await,
+                Reply::refused("late: request expired"),
+                "{prefix} {marked}"
+            );
+        }
+    }
+    let rows = crate::service::records(h.as_ref()).await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();
@@ -812,6 +950,44 @@ async fn run_recovers_lost_build_read_and_ambiguous_create_once() {
     assert_eq!(events(&p, "evt.tester.run").len(), 2);
     assert_eq!(events(&p, "req.builder.artifact").len(), 2);
     assert_eq!(events(&p, "note.test").len(), 1);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+/// The night's suites are asked for by kind, so the start names no test.
+#[tokio::test]
+async fn a_night_asked_for_twice_starts_with_its_count() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let cases = [(None, 1), (Some(json!(2)), 2), (Some(json!(2.0)), 2)];
+    for (i, (times, runs)) in cases.into_iter().enumerate() {
+        let mut req = fixture(&p, RUN, "nightly.json");
+        req["env"]["id"] = format!("night-{i}").into();
+        req["body"]["id"] = format!("20261219-090000-4d5e6{i}").into();
+        req["body"]["repo"] = "demo".into();
+        req["body"]["build"] = built["body"]["id"].clone();
+        if let Some(times) = &times {
+            req["body"]["times"] = times.clone();
+        }
+        let reply = ask(&mut p, &mut service, RUN, &req).await;
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        w.drained().await;
+        let mut starts = events(&p, "evt.tester.run");
+        starts.retain(|m| m.body["event"] == "started");
+        assert_eq!(starts.len(), i + 1);
+        let start = &starts[i].body;
+        assert_eq!(start.get("times"), times.map(|_| json!(2)).as_ref());
+        assert!(start.get("tests").is_none());
+        let verdicts = events(&p, "evt.tester.verdict");
+        assert_eq!(verdicts[i].body["tests"]["passed"], runs);
+    }
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

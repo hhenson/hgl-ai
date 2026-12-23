@@ -1,0 +1,195 @@
+//! A task from its issue to its landing. The programs run before the first one
+//! starts, and nothing here writes a settings file or starts a program.
+use crate::{
+    Events, document,
+    forge::{Forge, MAIN},
+    forge_ref, ok, peers,
+};
+use hgl_ai_kit::{About, Answer, Draft, Hub, Message, Reply, State, hub::nats::NatsHub};
+use serde_json::{Value, json};
+use std::{process::Command, time::Duration};
+
+pub const REPO: &str = "repos/owner/demo";
+
+pub struct Farm<'a> {
+    pub forge: &'a Forge,
+    pub events: Events,
+    /// It reads the documents.
+    pub state: NatsHub,
+    pub bridge: NatsHub,
+    pub coordinator: NatsHub,
+}
+
+pub struct Task {
+    pub unit: &'static str,
+    /// The main branch that it starts from.
+    pub main: String,
+    pub head: String,
+    pub tree: String,
+    pub about: About,
+}
+
+/// The number of the repository's label with this name.
+async fn label(forge: &Forge, name: &str) -> Value {
+    let labels = forge
+        .api("owner", "GET", &format!("{REPO}/labels"), Value::Null)
+        .await;
+    let mut labels = labels.as_array().unwrap().iter();
+    let found = labels.find(|label| label["name"] == name);
+    found.unwrap_or_else(|| panic!("no label {name}"))["id"].clone()
+}
+
+impl Farm<'_> {
+    /// A new issue of this unit, its branch, which adds one file, and its worker's
+    /// binding. Then the worker's Ready, and the pull request that it opens.
+    pub async fn start(&mut self, unit: &'static str, file: &str) -> Task {
+        let mut labels = Vec::new();
+        for name in [
+            &format!("unit:{unit}"),
+            "complexity:complex",
+            "risk:ordinary",
+        ] {
+            labels.push(label(self.forge, name).await);
+        }
+        let issue = json!({"title": format!("Add {file}"), "body": "The task.", "labels": labels});
+        let issues = format!("{REPO}/issues");
+        let issue = self.forge.api("owner", "POST", &issues, issue).await;
+        let number = issue["number"].as_u64().unwrap();
+        let seen = |m: &Message| {
+            let about = m.env.about.as_ref();
+            m.env.kind == "evt.forge.issue" && about.and_then(|a| a.issue) == Some(number)
+        };
+        self.events.until("the adaptor has the issue", seen).await;
+
+        let main = forge_ref(self.forge, MAIN).unwrap();
+        self.forge.fetch("writer", MAIN);
+        let path = format!("units/{unit}/{file}");
+        let head = self
+            .forge
+            .commit("writer", Some(&main), &[(&path, "new\n")]);
+        let tree = self.forge.tree(&head);
+        let branch = format!("tasks/demo-{number}");
+        self.forge
+            .push("writer", &head, &format!("refs/heads/{branch}"));
+        self.forge.recorded();
+
+        let mut about = About {
+            repo: Some("demo".into()),
+            issue: Some(number),
+            head: Some(head.clone()),
+            ..Default::default()
+        };
+        // The coordinator's bind has the bridge write this before the first turn.
+        let (key, binding) = peers::binding(&about);
+        self.bridge.doc_create(&key, binding).await.unwrap();
+        self.bridge
+            .publish(peers::ready(&about, &branch))
+            .await
+            .unwrap();
+        let opened = |m: &Message| m.body["kind"] == "pull-request-opened";
+        let opened = self.events.until("the pull request is open", opened).await;
+        let opened = opened.env.about.unwrap();
+        assert_eq!(opened.head.as_ref(), Some(&head));
+        about.pr = opened.pr;
+        let pr = about.pr.unwrap();
+        let pull = format!("{REPO}/pulls/{pr}");
+        let pull = self.forge.api("owner", "GET", &pull, Value::Null).await;
+        assert_eq!(pull["head"]["ref"], *branch);
+
+        // The tier, as the coordinator labels it. The webhook tells the adaptor.
+        let tier = json!({"labels": [label(self.forge, "tier-2").await]});
+        let path = format!("{REPO}/issues/{pr}/labels");
+        self.forge.api("owner", "POST", &path, tier).await;
+        let has_tier = |m: &Message| {
+            let names = m.body["names"].as_array();
+            m.env.kind == "evt.forge.pr"
+                && m.env.about.as_ref().and_then(|a| a.pr) == Some(pr)
+                && names.is_some_and(|n| n.contains(&json!("tier-2")))
+        };
+        self.events.until("the tier is known", has_tier).await;
+        Task {
+            unit,
+            main,
+            head,
+            tree,
+            about,
+        }
+    }
+
+    /// The task's evidence, and the coordinator's ask to land it.
+    pub async fn ask(&self, task: &Task) {
+        // Evidence counts only once the receiver has named the visit.
+        let pr = task.about.pr.unwrap().to_string();
+        document(&self.state, "doc.lander.visits.demo", |v| {
+            v["seen"][&pr].is_object()
+        })
+        .await;
+        for said in [
+            peers::turn(&task.about, &task.main),
+            peers::review(&task.about, &task.main),
+        ] {
+            self.bridge.publish(said).await.unwrap();
+        }
+        let ask = Draft::new("req.lander.land", json!({})).about(task.about.clone());
+        let until = self.coordinator.clock().now() + Duration::from_secs(300);
+        let Answer::Reply(reply) = self.coordinator.request(ask, until).await.unwrap() else {
+            panic!("the lander gave no answer");
+        };
+        let (_, reply) = Reply::of(&reply.body).unwrap();
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    }
+
+    /// The task lands by the gate of its own unit: one merge of the judged head
+    /// onto the judged main, on both hosts. It returns the merge.
+    pub async fn landed(&mut self, task: &Task) -> String {
+        let landed = |m: &Message| m.env.kind == "evt.lander.landed";
+        let landed = self.events.until("landed", landed).await;
+        assert_eq!(landed.env.about.unwrap().pr, task.about.pr);
+        let units = json!([{"unit": task.unit, "platforms": ["linux-x86_64"]}]);
+        assert_eq!(landed.body["units"], units);
+        assert_eq!(self.events.gated(&task.head), [task.unit]);
+
+        let merge = landed.body["merge"]["merge_commit"].as_str().unwrap();
+        assert_eq!(landed.body["merge"]["previous_main"], *task.main);
+        assert_eq!(forge_ref(self.forge, MAIN).as_deref(), Some(merge));
+        let git = |bare, args: &[&str]| {
+            let mut git = Command::new("git");
+            ok(git.arg("--git-dir").arg(bare).args(args))
+        };
+        let show = ["show", "--no-patch", "--format=%P %T", merge];
+        let judged = format!("{} {} {}", task.main, task.head, task.tree);
+        assert_eq!(git(self.forge.bare(), &show), judged);
+        assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]), merge);
+        merge.to_owned()
+    }
+
+    /// The adaptor closes the pull request, with one comment that has the landed
+    /// commit, and the issue. The hub is told of both, and never that the issue is open.
+    pub async fn closed(&mut self, task: &Task, merge: &str) {
+        let (issue, pr) = (task.about.issue.unwrap(), task.about.pr.unwrap());
+        let mut left = vec!["issue-closed", "pull-request-closed"];
+        while !left.is_empty() {
+            let one_of = |m: &Message| {
+                let about = m.env.about.as_ref();
+                let own = about.is_some_and(|a| a.issue == Some(issue) || a.pr == Some(pr));
+                own && m.body["kind"].as_str().is_some_and(|kind| {
+                    assert_ne!(kind, "issue-opened", "the landed task is reported as open");
+                    left.contains(&kind)
+                })
+            };
+            let m = self.events.until("closed on the forge", one_of).await;
+            left.retain(|kind| m.body["kind"] != *kind);
+        }
+        for path in [format!("issues/{issue}"), format!("pulls/{pr}")] {
+            let path = format!("{REPO}/{path}");
+            let row = self.forge.api("owner", "GET", &path, Value::Null).await;
+            assert_eq!(row["state"], "closed", "{path}");
+        }
+        let path = format!("{REPO}/issues/{pr}/comments");
+        let rows = self.forge.api("owner", "GET", &path, Value::Null).await;
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let text = rows[0]["body"].as_str().unwrap();
+        assert!(text.contains(merge) && text.contains(&task.head), "{text}");
+    }
+}

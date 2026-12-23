@@ -188,6 +188,7 @@ async fn both_build_versions_require_current_originals_for_the_build_and_run() {
         build_recipe: 41,
         test_recipe: 7,
         packed: &Default::default(),
+        change: None,
     };
     let mut ask: Value = serde_json::from_str(include_str!(
         "../../../contracts/builder/req.builder.run.v2.examples/ok/gate.json"
@@ -502,6 +503,7 @@ async fn nightly_selector_never_proves_a_gate_even_with_the_good_records() {
         build_recipe: 41,
         test_recipe: 7,
         packed: &Default::default(),
+        change: None,
     };
     let (hub, _) = MemoryHub::scripted();
     let h = hub.connect("lander");
@@ -911,4 +913,30 @@ fn an_id_reused_for_another_head_is_not_the_accepted_ask() {
     other.env.about.as_mut().unwrap().head = Some("e".repeat(40));
     assert!(q.apply(&other, intake()).is_err());
     assert!(q.accepted(&first) && !q.accepted(&other));
+}
+
+/// #3389: an ask for a head that has an entry joins it, and the queue still
+/// says which one after a restart and after that entry has left.
+#[test]
+fn a_joined_ask_keeps_the_entry_it_joined() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let first = request();
+    q.apply(&first, intake()).unwrap();
+    let mut later = first.clone();
+    later.place.seq += 1;
+    later.env.id = "later".into();
+    q.apply(&later, intake()).unwrap();
+    q.begin(&q.asks()[0].clone()).unwrap();
+    q.settle(&q.asks()[0].clone(), true).unwrap();
+    assert!(q.asks().is_empty());
+    let q = Queue::restore("hgl-ai", &json!(q)).unwrap();
+    let own = first.env.id.as_str();
+    assert_eq!(q.entry_of(own), Some(own));
+    assert_eq!(q.entry_of("later"), Some(own));
+    assert_eq!(q.entry_of("unknown"), None);
+    for bad in ["later", "unknown"] {
+        let mut state = json!(q);
+        state["accepted"]["later"]["joined"] = json!(bad);
+        assert!(Queue::restore("hgl-ai", &state).is_err(), "{bad}");
+    }
 }

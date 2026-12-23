@@ -1,0 +1,54 @@
+# How the unit `repository` of hgl-ai is built (file.builder.recipe.v1, contracts/README.md):
+# the paths outside units/, kit/ and contracts/ that the owner's landing settings give it
+# (units/README.md). v2 does not read this file: its recipe is recipes/hgl-ai.toml.
+repo = "hgl-ai"
+unit = "repository"
+
+[[step]]
+name = "fmt"
+cwd = "integration/landing"
+run = "cargo fmt --check"
+needs = ["tool:cargo"]
+time = "5m"
+
+[[step]]
+name = "clippy"
+cwd = "integration/landing"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+parser = "cargo"
+needs = ["tool:cargo", "step:fmt"]
+time = "30m"
+
+# The program that builds and starts the test from a checkout: no other step reads it.
+[[step]]
+name = "launcher"
+run = "sh -n integration/landing/run.sh"
+needs = ["tool:sh"]
+time = "5m"
+
+# v2's guard, with its list ci/deployment-literals.tsv, while it exists: that of
+# units/checks reads contracts/, kit/ and units/ alone.
+[[step]]
+name = "literals"
+run = "cargo run --locked -p hgl-ai-ci -- deployment-literals"
+needs = ["tool:cargo", "tool:git"]
+memcap_gb = 4
+time = "10m"
+
+# The test, the two programs that it starts, and the hub's layout, which it reads.
+[[step]]
+name = "compile"
+run = """
+set -e
+for unit in lander forge; do
+  cargo build --release --locked --bins --manifest-path "units/$unit/Cargo.toml" --message-format=json
+done
+cargo build --release --locked --tests --manifest-path integration/landing/Cargo.toml --message-format=json
+tar -cf "$HGL_AI_BUILD_DIR/contracts.tar" contracts/*/hub.toml
+"""
+parser = "cargo"
+artifacts = ["$HGL_AI_BUILD_DIR/contracts.tar"]
+needs = ["tool:cargo", "tool:tar", "step:clippy"]
+platforms = ["linux"]
+memcap_gb = 8
+time = "30m"

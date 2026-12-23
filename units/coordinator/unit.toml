@@ -2,14 +2,14 @@ name = "coordinator"
 job = "Binds workers, requests reviews and architect signoff, sends failed work back, asks for landings and ends each task once."
 platforms = ["linux-x86_64", "linux-arm64"]
 provides = ["evt.coordinator.decision.v2", "note.assign.v1", "note.review.v2", "note.signoff.v1", "note.sendback.v1",
-  "note.landed.v1", "note.closed.v1"]
+  "note.landed.v1", "note.closed.v1", "cmd.coordinator.why.v1"]
 consumes = [
-  "doc.rules.v2", "doc.usage.account.v1", "doc.bridge.seat.v2",
+  "doc.rules.v2", "doc.usage.account.v1", "doc.bridge.seat.v2", "doc.bridge.note.v1",
   "doc.state.task.v1", "doc.state.timeline.v1", "doc.state.pr.v1", "req.bridge.bind.v1",
-  "evt.roles.ready.v1", "evt.forge.pr.v1", "file.lander.landing.v1",
+  "evt.roles.ready.v1", "evt.forge.pr.v1", "evt.forge.refused.v1", "file.lander.landing.v1",
   "evt.roles.receipt.v2", "evt.roles.signoff.v2", "evt.rules.changed.v1", "evt.bridge.seat.v1", "evt.lander.status.v1", "evt.lander.refused.v1",
   "req.lander.land.v1", "doc.lander.queue.v1", "override-record.v1", "evt.watcher.stall.v1",
   "evt.forge.issue.v1", "evt.bridge.turn.v2", "evt.roles.done.v2", "evt.lander.landed.v1",
   "evt.coordinator.decision.v2"
 ]
-commands = []
+commands = ["coordinator"]

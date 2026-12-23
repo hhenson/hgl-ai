@@ -5,9 +5,9 @@
 use super::routing::published;
 use super::*;
 use crate::{
-    Candidate,
+    Bar, Candidate,
     again::Later,
-    lander::{Answer as Said, Review, What},
+    lander::{Answer as Said, Review, Signoff, What},
     proof::Checked,
     refusal::{Refusal, Refusals},
     review::Visit,
@@ -47,15 +47,18 @@ pub(super) struct Land {
     // The newest status finds no review that counts. This is its place.
     #[serde(default)]
     missing: Option<u64>,
+    // The newest status finds no signoff that counts. This is its place.
+    #[serde(default)]
+    unsigned: Option<u64>,
+    // Signoffs through this place did not count for the lander.
+    #[serde(default)]
+    signoff_after: u64,
     // The answers that had ended an ask by this place are older than the
     // step. A newer one can be of the entry that its request joined.
     #[serde(default)]
     seen: u64,
     state: Standing,
 }
-
-/// The newest status of each ask, by its request.
-pub(super) type Heard = BTreeMap<String, Said>;
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Standing {
@@ -117,8 +120,10 @@ impl Land {
         }
         let own = self.names(a.request.as_deref());
         match &a.what {
-            What::Status(review) if own && self.open() => {
+            What::Status(review, signoff) if own && self.open() => {
                 self.state = Standing::Queued;
+                // The entry is ours: an older one's answer says nothing of it.
+                self.entry.clone_from(&a.request);
                 // Only the newest one counts, in whatever order they come.
                 if a.seq <= self.status.0 {
                     return;
@@ -138,6 +143,19 @@ impl Land {
                 }
                 if let Review::Wrote(wrote) = review {
                     self.wrote.extend(wrote.iter().cloned());
+                }
+                self.unsigned = None;
+                match signoff {
+                    Signoff::Holds => self.signoff_after = 0,
+                    Signoff::Unjudged => (),
+                    // Ask for one fresh signoff. If the lander does not count
+                    // that either, no other will help.
+                    Signoff::Missing => {
+                        self.unsigned = Some(a.seq);
+                        if self.signoff_after == 0 {
+                            self.signoff_after = a.seq;
+                        }
+                    }
                 }
             }
             What::Dropped(_)
@@ -175,10 +193,10 @@ impl Land {
         self.state = Standing::Refused(r.clone());
     }
 
-    /// Whether this answer ended an entry that the step did not know. The
-    /// lander keeps the first request of an entry and tells a later one its
-    /// place alone, so only this answer names the entry that ours joined. A
-    /// console can also have asked again since our own ask ended.
+    /// Whether this answer ended an entry that the step did not know. A reply
+    /// that names no entry (#3389) leaves it to this answer to name the one
+    /// that our ask joined. A console can also have asked again since our own
+    /// ask ended.
     fn missed(&self, r: &Refusal) -> bool {
         r.seq > self.seen
             && match &self.state {
@@ -238,7 +256,8 @@ impl Land {
     /// An ask that no evidence, watcher or author will move on. A `dropped`
     /// head has an operator's drop of any of its entries, and no watcher
     /// will report the gate of an `unwatched` one.
-    fn attention(&self, evidence: u64, dropped: bool, unwatched: bool) -> Option<String> {
+    fn attention(&self, ask: &Ask<'_>, dropped: bool, unwatched: bool) -> Option<String> {
+        let evidence = ask.evidence;
         match &self.state {
             Standing::Queued if dropped && self.listed_ours() => Some(format!(
                 "an operator dropped this head, but our land ask {} went out before that was known and is in the lander's queue: drop it too",
@@ -248,6 +267,12 @@ impl Land {
                 // The review holds here on evidence that the lander had.
                 self.missing.filter(|at| *at > evidence).map(|_| {
                     "the lander finds no review that counts, but the review holds here: compare the landing settings of both".into()
+                })
+            }).or_else(|| {
+                // The owner's word reaches the lander alone.
+                let owner = ask.change.assessment.bar == Some(Bar::Owner);
+                self.unsigned.filter(|at| !owner && *at > evidence).map(|_| {
+                    "the lander finds no signoff that counts, but the signoff holds here: compare the landing settings of both".into()
                 })
             }),
             Standing::Refused(r) if unwatched => Some(format!(
@@ -363,21 +388,9 @@ pub(super) struct Ask<'a> {
 
 impl routing::Routing {
     /// Take the lander's or the watcher's word on an ask.
-    pub(super) fn answered(&mut self, a: Said, now: Option<&Visit>) {
+    pub(super) fn answered(&mut self, a: &Said) {
         if let Some(land) = &mut self.land {
-            land.answered(&a);
-        }
-        if let (What::Status(_), Some(request)) = (&a.what, a.request.clone()) {
-            // An entry can outlast a visit, and a status can come before
-            // the push of its head. The rest is of heads that have gone.
-            if let Some(now) = now {
-                self.heard
-                    .retain(|_, h| h.head.as_ref() == Some(&now.head) || h.seq > now.after);
-            }
-            let newest = self.heard.get(&request).is_none_or(|h| a.seq > h.seq);
-            if newest {
-                self.heard.insert(request, a);
-            }
+            land.answered(a);
         }
     }
 
@@ -390,6 +403,11 @@ impl routing::Routing {
     /// Receipts through this place cannot stand on a possible carry.
     pub(super) fn denied(&self, now: Option<&Visit>) -> u64 {
         self.step(now).map_or(0, |l| l.denied_at)
+    }
+
+    /// Signoffs through this place did not count for the lander.
+    pub(super) fn signoff_after(&self, now: Option<&Visit>) -> u64 {
+        self.step(now).map_or(0, |l| l.signoff_after)
     }
 
     /// Why another review of this visit cannot help.
@@ -408,7 +426,7 @@ impl routing::Routing {
     ) -> Option<String> {
         self.step(now)
             .filter(|l| now.is_some_and(|now| !l.renewed(ask, said, now)))?
-            .attention(ask.evidence, dropped, unwatched)
+            .attention(ask, dropped, unwatched)
     }
 
     /// Whether a newer entry than the one this answer ended is in force.
@@ -445,35 +463,40 @@ impl Dispatch {
     /// answer alone. A dropped step is followed too: a request of ours that
     /// was on its way at the drop can still make an entry (#3384), and so can
     /// the operator. True if the row changed.
-    pub(super) async fn follow(&self, hub: &dyn Hub, row: &mut Row, now: &Visit) -> Result<bool> {
+    pub(super) fn follow(&self, row: &mut Row, now: &Visit, listed: Option<Entry>) -> bool {
         let issue = row.task.issue;
         let Some(land) = row.routing.land.as_mut().filter(|l| {
             l.covers(now) && !matches!(l.state, Standing::Landed(_) | Standing::Closed(_))
         }) else {
-            return Ok(false);
+            return false;
         };
+        // The answer to the entry can have come before the step knew it.
+        let mut changed = false;
+        if let (Standing::Queued, Some(entry)) = (&land.state, &land.entry)
+            && let Some(r) = row.refusals.ended(now, entry)
+        {
+            land.end(r);
+            changed = true;
+        }
         let drops = row.refusals.drops(now, issue);
-        match listed(hub, &row.task, now.pr, &now.head).await? {
-            Some(e) if e.task.is_none() && !drops.contains(&e.request) => {
-                if !land.other(&e.request) {
-                    return Ok(false);
+        match listed {
+            Some(e) if e.live(&row.refusals, now, &drops) => {
+                if land.other(&e.request) {
+                    land.adopt(e.request, &row.refusals);
+                    changed = true;
                 }
-                if land.entry.is_some() {
-                    row.refusals.spend(now);
-                }
-                land.adopt(e.request, &row.routing.heard);
-                Ok(true)
             }
             // A drop ends the step that has no entry (#3308).
             None if drops.is_empty() => match row.refusals.last(now, issue) {
                 Some(r) if land.missed(r) => {
                     land.end(r);
-                    Ok(true)
+                    changed = true;
                 }
-                _ => Ok(false),
+                _ => (),
             },
-            _ => Ok(false),
+            _ => (),
         }
+        changed
     }
 
     /// Whether the step waits for a watcher's report that cannot come. The
@@ -487,6 +510,10 @@ impl Dispatch {
             return Ok(false);
         }
         let repo = hgl_ai_kit::key_token(&r.repo).map_err(anyhow::Error::msg)?;
+        // The refusal names the work. Without any, the builder refused it.
+        if r.ids.is_empty() {
+            return Ok(true);
+        }
         let Some(doc) = hub
             .doc_get(&format!("doc.state.pr.{repo}.{}", r.pr))
             .await?
@@ -501,13 +528,9 @@ impl Dispatch {
         let waits = &doc.value["waits"];
         let ours = doc.value["head"] == json!(r.head)
             && waits["on"] == "gate"
-            && waits["result"] == "not-run"
-            && r.main
-                .as_ref()
-                .is_none_or(|main| waits["main"] == json!(main));
+            && waits["result"] == "not-run";
         let mut work = waits["platforms"].as_array().into_iter().flatten();
-        // It reports each piece of work once.
-        Ok(!ours || work.all(|w| w["id"].as_str().is_none_or(|id| row.refusals.spent(id))))
+        Ok(!ours || !work.any(|w| w["id"].as_str().is_some_and(|id| r.ids.contains(id))))
     }
 
     /// A new step for this change, in place of the one that `same` ended.
@@ -550,6 +573,8 @@ impl Dispatch {
             wrote: same.map_or_else(BTreeSet::new, |l| l.wrote.clone()),
             status: (0, None),
             missing: None,
+            unsigned: None,
+            signoff_after: same.map_or(0, |l| l.signoff_after),
             seen: last.map_or(0, |r| r.seq),
             state: Standing::Asking,
         })
@@ -588,9 +613,6 @@ impl Dispatch {
             old => {
                 let at = (trigger, rev);
                 let next = self.begin(hub, &j.row, at, ask, old.as_ref()).await?;
-                if old.is_some() {
-                    j.row.refusals.spend(&now);
-                }
                 fresh = true;
                 next
             }
@@ -607,7 +629,10 @@ impl Dispatch {
         // Save what the queue shows with the step, before anything is sent.
         // A drop can empty the queue before a replay reads it again.
         let met = match &entry {
-            Some(entry) if land.open() => land.meet(entry, ask, trigger, &j.row.routing.heard),
+            // One whose answer is on record has only yet to leave the queue.
+            Some(entry) if land.open() && j.row.refusals.ended(&now, &entry.request).is_none() => {
+                land.meet(entry, ask, trigger, &j.row.refusals)
+            }
             _ => None,
         };
         if fresh || met.is_some() {
@@ -632,6 +657,9 @@ impl Dispatch {
         }
         let tuning = self.tuning.get();
         let clock = hub.clock();
+        // The lander judges the change when it takes the ask, so an old one
+        // lands nothing unproved.
+        let valid = chrono::Duration::seconds(tuning.land_valid_seconds as i64);
         let due = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
         // The refusal that ended the last ask has yet to take it out of the
         // queue.
@@ -646,7 +674,7 @@ impl Dispatch {
         let sent = clock.now();
         let answer = tokio::select! {
             biased;
-            answer = hub.request(land.ask(&task), sent + ASK_LASTS) => Some(answer?),
+            answer = hub.request(land.ask(&task), sent + valid) => Some(answer?),
             () = clock.until(sent + wait) => None,
         };
         let Some(Answer::Reply(answer)) = answer else {
@@ -657,14 +685,24 @@ impl Dispatch {
         match reply.state {
             State::Done | State::Accepted => {
                 land.state = Standing::Queued;
-                // Another request can have made the entry first.
-                let changed = match listed(hub, &task, c.pr, &c.head).await? {
-                    Some(Entry {
-                        request,
-                        task: None,
-                    }) => land.adopt(request, &j.row.routing.heard),
-                    _ => false,
+                // Another request can have made the entry first. The reply
+                // names it, since the queue's view can still be owed (#3389).
+                let named = reply.value.as_ref().and_then(|v| v["request"].as_str());
+                let entry = match named {
+                    Some(request) => Some(request.to_owned()),
+                    None => listed(hub, &task, c.pr, &c.head)
+                        .await?
+                        .filter(|e| e.live(&j.row.refusals, &now, &drops))
+                        .map(|e| e.request),
                 };
+                let mut changed = false;
+                if let Some(entry) = entry {
+                    changed = land.adopt(entry.clone(), &j.row.refusals);
+                    if let Some(r) = j.row.refusals.ended(&now, &entry) {
+                        land.end(r);
+                        changed = true;
+                    }
+                }
                 put(hub, j, &land, rev).await?;
                 Ok(Asked::told(changed))
             }
@@ -716,7 +754,7 @@ impl Land {
     /// Take in the entry that the lander's queue shows for this head. `None`
     /// if it is known, or is the ended one that has yet to leave. True if it
     /// can change the route.
-    fn meet(&mut self, e: &Entry, ask: &Ask<'_>, trigger: u64, heard: &Heard) -> Option<bool> {
+    fn meet(&mut self, e: &Entry, ask: &Ask<'_>, trigger: u64, said: &Refusals) -> Option<bool> {
         let asking = matches!(self.state, Standing::Asking);
         if let Some(other) = &e.task {
             return asking.then(|| {
@@ -726,25 +764,30 @@ impl Land {
             });
         }
         self.other(&e.request)
-            .then(|| self.adopt(e.request.clone(), heard))
+            .then(|| self.adopt(e.request.clone(), said))
     }
 
     /// The step stands in this entry of the lander's queue. True if a status
     /// that came before says something new of the review.
-    fn adopt(&mut self, request: String, heard: &Heard) -> bool {
-        let said = heard.get(&request);
+    fn adopt(&mut self, request: String, said: &Refusals) -> bool {
+        let said = said.heard(&request);
         if !self.names(Some(&request)) {
             // What was said of the entry before is not of this one.
             self.status = (0, None);
             self.missing = None;
+            self.unsigned = None;
         }
         self.state = Standing::Queued;
         self.entry = Some(request);
-        let before = (self.denied_at, self.wrote.len(), self.status.1.clone());
+        let known = |l: &Self| {
+            let denied = (l.denied_at, l.signoff_after);
+            (denied, l.wrote.len(), l.status.1.clone())
+        };
+        let before = known(self);
         if let Some(a) = said.filter(|a| a.seq > self.status.0) {
             self.answered(a);
         }
-        before != (self.denied_at, self.wrote.len(), self.status.1.clone())
+        before != known(self)
     }
 
     fn denied(&mut self, ask: &Ask<'_>, trigger: u64, reason: String) {
@@ -755,12 +798,6 @@ impl Land {
         };
     }
 }
-
-/// How long the lander can take an ask. It is longer than the day in which the
-/// hub takes an id sent again for a repeat: a retry is then either a repeat of
-/// an ask that is still good or a good one itself (#3310). The lander judges
-/// the change when it takes the ask, so an old one lands nothing unproved.
-const ASK_LASTS: chrono::Duration = chrono::Duration::days(14);
 
 /// The kit refuses a late try with this reason and keeps the reply for a day.
 /// It still gives the lander a later try of the same id (#3036), so the reply
@@ -795,13 +832,37 @@ async fn put(hub: &dyn Hub, j: &mut Journal, land: &Land, rev: Revision) -> Resu
 }
 
 /// What the lander's queue holds for this exact change.
-struct Entry {
+pub(super) struct Entry {
     request: String,
     /// The task it was asked for, as REPO#N, if that is not ours.
     task: Option<String>,
 }
 
-async fn listed(hub: &dyn Hub, task: &Task, pr: u64, head: &str) -> Result<Option<Entry>> {
+impl Entry {
+    /// Whether it is ours and still in force. The queue's view can show one a
+    /// while after its end.
+    fn live(&self, said: &Refusals, now: &Visit, drops: &BTreeSet<String>) -> bool {
+        self.task.is_none()
+            && !drops.contains(&self.request)
+            && said.ended(now, &self.request).is_none()
+    }
+}
+
+/// The request of the entry that the lander's queue has in force for this
+/// visit, whether or not a step stands in it. An answer to another entry says
+/// nothing of the head: the entry in force finds each fault for itself.
+pub(super) fn in_force(e: Option<&Entry>, row: &Row, now: &Visit) -> Option<String> {
+    let drops = row.refusals.drops(now, row.task.issue);
+    e.filter(|e| e.live(&row.refusals, now, &drops))
+        .map(|e| e.request.clone())
+}
+
+pub(super) async fn listed(
+    hub: &dyn Hub,
+    task: &Task,
+    pr: u64,
+    head: &str,
+) -> Result<Option<Entry>> {
     let key = format!(
         "doc.lander.queue.{}",
         hgl_ai_kit::key_token(&task.repo).map_err(anyhow::Error::msg)?

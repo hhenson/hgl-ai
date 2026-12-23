@@ -586,7 +586,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
             }
             _ => {
                 set("hub", hub.into())?;
-                if matches!(name, "coordinator" | "lander") {
+                if crate::doctor::POLICY_READERS.contains(&name) {
                     let policy = settings
                         .landing
                         .as_ref()

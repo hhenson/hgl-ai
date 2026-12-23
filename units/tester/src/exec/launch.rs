@@ -20,13 +20,13 @@ impl Method {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
                 let out =
-                    Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
+                    cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
                         .args([
                             "1G",
                             "--time",
                             "10s",
                             "--profile",
-                            "test",
+                            PROFILE,
                             "--",
                             "/usr/bin/true",
                         ])
@@ -149,6 +149,22 @@ type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 #[cfg(all(test, feature = "integration"))]
 type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 
+/// The one profile that this unit asks cap for. `tests/cap.rs` asks the real cap for
+/// it (hgl-ai#3006).
+pub const PROFILE: &str = "test";
+
+/// The start of a cap command line. `program` is cap itself, or the `hgl-ai` that has it.
+fn cap_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    if Path::new(command.get_program())
+        .file_name()
+        .is_some_and(|p| p == "hgl-ai")
+    {
+        command.arg("cap");
+    }
+    command
+}
+
 /// One command about to start, recorded or not.
 pub struct Launch {
     #[cfg(all(test, feature = "integration"))]
@@ -162,9 +178,10 @@ pub struct Launch {
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
+    /// Directories that the command may read and not write.
+    pub(super) readable: Vec<PathBuf>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
-    profile: &'static str,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
@@ -254,14 +271,10 @@ impl Launcher {
             fenced: self.fenced.clone(),
             recorded,
             roots: writable.collect(),
+            readable: Vec::new(),
             sockets: None,
             diagnostics: None,
             registration: None,
-            profile: match what {
-                "fetch" | "toolchain" => "fetch",
-                "source" => "source",
-                _ => "test",
-            },
         })
     }
     /// A session around cap cannot prove anything about its inner command.
@@ -439,23 +452,17 @@ impl Launch {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
         #[cfg(all(test, feature = "integration"))]
-        let mut command = Command::new(
+        let mut command = cap_command(
             std::env::var_os("HGL_AI_TEST_CAP")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new("tests/support/cap").canonicalize().unwrap()),
         );
         #[cfg(not(all(test, feature = "integration")))]
         let mut command =
-            Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
-        if Path::new(command.get_program())
-            .file_name()
-            .is_some_and(|p| p == "hgl-ai")
-        {
-            command.arg("cap");
-        }
+            cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
         command
             .arg(format!("{}B", spec.mem_bytes))
-            .args(["--profile", self.profile]);
+            .args(["--profile", PROFILE]);
         if let Some(time) = spec.time {
             command
                 .arg("--time")
@@ -469,6 +476,9 @@ impl Launch {
         }
         for root in &self.roots {
             command.arg("--writable").arg(root);
+        }
+        for dir in &self.readable {
+            command.arg("--readable").arg(dir);
         }
         if let Some(dir) = &self.sockets {
             command.arg("--sockets").arg(dir);
@@ -1304,17 +1314,11 @@ mod tests {
         let path = launch.recorded.as_ref().unwrap().0.evidence();
         let proof = std::fs::File::create_new(&path).unwrap();
         proof.lock().unwrap();
-        let mut command = Command::new(program);
-        if Path::new(command.get_program())
-            .file_name()
-            .is_some_and(|p| p == "hgl-ai")
-        {
-            command.arg("cap");
-        }
+        let mut command = cap_command(program);
         // The read holds the inner session until takeover. With no
         // nonce on the command, sweeping carriers cannot pass this.
         command
-            .args(["1G", "--profile", "test", "--writable"])
+            .args(["1G", "--profile", PROFILE, "--writable"])
             .arg(dir.path())
             .args([
                 "--",

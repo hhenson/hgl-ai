@@ -2,11 +2,17 @@
 //! own users with their tokens, a webhook, and the lander's right to push
 //! main. It runs as the forge's user, which owns the forge's admin command.
 //! Secrets go through pipes alone: never a command line, a message or a log.
-use crate::sys::{Cmd, System};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    forge::rights::PROBES,
+    sys::{Cmd, System},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";
@@ -25,6 +31,8 @@ pub enum Step {
     Pushes,
     /// The users and what they may do in each repository, not yet with main.
     Users,
+    /// Whose pushes the adaptor's user cannot see. It changes nothing.
+    Feed,
     /// The webhook that feeds the adaptor.
     Hook,
     /// Let the lander push main. Only once the receiver guards it.
@@ -54,6 +62,8 @@ pub struct Request {
     pub main: String,
     pub lander: User,
     pub adaptor: User,
+    /// So many of the newest rows of an activity feed are compared.
+    pub feed_rows: u32,
     pub hook: Hook,
 }
 
@@ -63,6 +73,8 @@ pub struct User {
     pub name: String,
     /// `owner/name` of each repository that this user can see.
     pub repositories: Vec<String>,
+    /// Those of them where it may write.
+    pub writes: Vec<String>,
     pub scopes: String,
     /// Its token file is there already.
     pub has_token: bool,
@@ -99,6 +111,9 @@ pub fn token(text: &str) -> Result<&str> {
 /// repository's collaborators, protection and webhooks.
 const ADMIN_SCOPES: &str = "read:user,write:repository";
 
+/// Before each account whose pushes the adaptor's user cannot see.
+pub const WARNING: &str = "WARNING: ";
+
 /// Marks the temporary administrators, the only users that this command deletes.
 pub const TEMPORARY: &str = "hgl-v3-tmp-";
 
@@ -116,6 +131,18 @@ struct Api<'a> {
 
 impl Api<'_> {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+        self.call_as(None, method, path, body)
+    }
+
+    /// With `user`, the administrator asks as this user: the forge answers what
+    /// that user may see.
+    fn call_as(
+        &self,
+        user: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value)> {
         let mut text = line("url", &format!("{}{path}", self.base.trim_end_matches('/')))?;
         text += &line("request", method)?;
         text += &line(
@@ -123,6 +150,9 @@ impl Api<'_> {
             &format!("Authorization: token {}", self.admin.token),
         )?;
         text += &line("header", "Accept: application/json")?;
+        if let Some(user) = user {
+            text += &line("header", &format!("Sudo: {user}"))?;
+        }
         if let Some(body) = body {
             text += &line("header", "Content-Type: application/json")?;
             text += &line("data-raw", &body.to_string())?;
@@ -141,7 +171,11 @@ impl Api<'_> {
 
     /// The answer, or `None` where the forge has no such thing.
     fn get(&self, path: &str) -> Result<Option<Value>> {
-        match self.call("GET", path, None)? {
+        self.get_as(None, path)
+    }
+
+    fn get_as(&self, user: Option<&str>, path: &str) -> Result<Option<Value>> {
+        match self.call_as(user, "GET", path, None)? {
             (200, value) => Ok(Some(value)),
             (404, _) => Ok(None),
             (status, _) => bail!("the forge answered {status} to GET {path}"),
@@ -536,7 +570,7 @@ impl Request {
     }
 
     fn users(&self, sys: &dyn System, api: &Api) -> Result<()> {
-        for (user, may) in [(&self.lander, "write"), (&self.adaptor, "read")] {
+        for user in [&self.lander, &self.adaptor] {
             let name = &user.name;
             if !self.user(api, user)? {
                 // Restricted: it sees no repository that it is not given. Nobody
@@ -555,7 +589,122 @@ impl Request {
                 report!("made the forge user {name}");
             }
             for repo in &user.repositories {
-                self.permission(api, repo, name, may)?;
+                let writes = user.writes.contains(repo);
+                self.permission(api, repo, name, if writes { "write" } else { "read" })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The pushes in the newest rows of the activity feed as `user` sees it, by
+    /// row and account, and the last row read. It reads `feed_rows` rows, or down
+    /// to the row `until`.
+    fn feed(
+        &self,
+        api: &Api,
+        repo: &str,
+        user: Option<&str>,
+        until: Option<u64>,
+    ) -> Result<(BTreeMap<u64, String>, u64)> {
+        let (mut pushes, mut read, mut last) = (BTreeMap::new(), 0, 0);
+        for page in 1.. {
+            let path = format!("/repos/{repo}/activities/feeds?limit=50&page={page}");
+            let rows = api.get_as(user, &path)?;
+            let rows = rows.as_ref().and_then(Value::as_array);
+            let rows = rows.with_context(|| format!("the forge shows no activity of {repo}"))?;
+            for row in rows {
+                last = row["id"].as_u64().context("a row of activity has no id")?;
+                // The pushes of a deleted account count for nothing.
+                let account = &row["act_user"];
+                if row["op_type"] == "commit_repo" && account["id"].as_u64().is_some() {
+                    let name = account["login"].as_str().context("a push of nobody")?;
+                    pushes.insert(last, name.to_owned());
+                }
+            }
+            read += rows.len();
+            let done = match until {
+                Some(row) => last <= row,
+                None => read >= self.feed_rows as usize,
+            };
+            if rows.is_empty() || done {
+                break;
+            }
+        }
+        Ok((pushes, last))
+    }
+
+    /// Why the forge keeps the pushes of `name` from others, and the repair.
+    fn hidden(&self, api: &Api, name: &str) -> Result<Vec<&'static str>> {
+        let user = api.get(&format!("/users/{name}"))?.unwrap_or_default();
+        let (status, settings) = api.call_as(Some(name), "GET", "/user/settings", None)?;
+        let mut why = Vec::new();
+        if user["visibility"] == "private" {
+            why.push("its visibility is private, set it to `limited`");
+        }
+        // One that must change its password first, for example, is refused.
+        if status != 200 {
+            why.push("the forge does not show whether it hides its activity");
+        } else if settings["hide_activity"] == true {
+            why.push("it hides its activity, switch that off in its own settings");
+        }
+        Ok(why)
+    }
+
+    /// The adaptor proves the opening of a pull request from the branch's pushes
+    /// in the activity feed. The forge leaves out those of an account whose
+    /// activity the reader may not see, without an error (#3657). So compare what
+    /// both see, and ask about each account that may write and has no push there.
+    fn unseen(&self, api: &Api) -> Result<()> {
+        let reader = &self.adaptor.name;
+        for repo in &self.adaptor.writes {
+            let (all, last) = self.feed(api, repo, None, None)?;
+            // Read second and as far down, so that a new row is not missing here.
+            let (seen, _) = self.feed(api, repo, Some(reader), Some(last))?;
+            let mut accounts = BTreeMap::<&str, usize>::new();
+            for (row, name) in &all {
+                *accounts.entry(name).or_default() += usize::from(!seen.contains_key(row));
+            }
+            let writers = api.get(&format!("/repos/{repo}/assignees"))?;
+            let writers = writers.as_ref().and_then(Value::as_array);
+            let writers =
+                writers.with_context(|| format!("the forge names no writer of {repo}"))?;
+            let writers = writers.iter().filter_map(|user| user["login"].as_str());
+            let mut quiet = Vec::new();
+            for name in writers {
+                let own = same(name, reader) || same(name, &self.lander.name);
+                if !own && !accounts.contains_key(name) {
+                    quiet.push(name);
+                }
+            }
+            let mut found = false;
+            let mut warn = |name: &str, why: String| {
+                found = true;
+                report!(
+                    "{WARNING}{reader} cannot see the pushes of {name} in {repo}: {why}. A Ready \
+                     for a branch that {name} pushed would stay pending"
+                );
+            };
+            for (name, missing) in accounts.iter().filter(|(_, missing)| **missing > 0) {
+                let why = match self.hidden(api, name)? {
+                    none if none.is_empty() => "the forge does not say why".into(),
+                    some => some.join(", and "),
+                };
+                warn(
+                    name,
+                    format!("{missing} are missing in its activity feed; {why}"),
+                );
+            }
+            for name in quiet {
+                let why = self.hidden(api, name)?;
+                if !why.is_empty() {
+                    warn(name, why.join(", and "));
+                }
+            }
+            if !found {
+                report!(
+                    "{reader} sees every push in the newest {} rows of the activity feed of {repo}",
+                    self.feed_rows
+                );
             }
         }
         Ok(())
@@ -600,6 +749,7 @@ impl Request {
             Step::Pushes => self.pushes(&api),
             Step::Mains => self.mains(&api),
             Step::Users => self.users(sys, &api),
+            Step::Feed => self.unseen(&api),
             Step::Hook => self.hook(&api),
             Step::Allow => {
                 for repo in &self.lander.repositories {
@@ -617,6 +767,67 @@ impl Request {
                 Ok(())
             }
         }
+    }
+
+    /// The scopes that the adaptor's stored token `text` lacks. Only the forge
+    /// knows them. It is asked once the user has its rights in the repositories,
+    /// so that a refusal is the token's. A request for a write has an empty
+    /// body, which no route takes, so nothing changes.
+    pub fn lacks(&self, sys: &dyn System, text: &str) -> Result<Vec<&str>> {
+        let user = &self.adaptor;
+        let again = "Remove the file, then run the same command again";
+        let token = token(text)
+            .map_err(|_| anyhow!("the file of {} holds no token. {again}", user.name))?;
+        let api = Api {
+            sys,
+            base: &self.api,
+            admin: Admin {
+                name: user.name.clone(),
+                token: token.to_owned(),
+            },
+        };
+        let scopes: Vec<_> = user.scopes.split(',').collect();
+        let (own, found) = api.call("GET", "/user", None)?;
+        match own {
+            // The forge knows this token no longer.
+            401 => return Ok(scopes),
+            200 => ensure!(
+                found["login"].as_str().is_some_and(|n| same(n, &user.name)),
+                "the file of {} holds another user's token. {again}",
+                user.name
+            ),
+            403 => (),
+            status => bail!("the forge answered {status} to GET /user"),
+        }
+        let mut lacks = Vec::new();
+        for scope in scopes {
+            let status = if scope == "read:user" {
+                own
+            } else {
+                let probe = PROBES.iter().find(|p| p.scope == scope);
+                let probe = probe.with_context(|| format!("no request shows {scope}"))?;
+                let all = if probe.is_write() {
+                    &user.writes
+                } else {
+                    &user.repositories
+                };
+                let repo = all.first().and_then(|r| r.split_once('/'));
+                let (owner, repo) = repo.context("no repository to ask about")?;
+                let body = probe.is_write().then(|| json!({}));
+                let path = probe.path_for(owner, repo);
+                let (status, _) = api.call(probe.method, &path, body.as_ref())?;
+                ensure!(
+                    status == 403 || probe.allowed.contains(&status),
+                    "the forge answered {status} to {}",
+                    probe.line()
+                );
+                status
+            };
+            if status == 403 {
+                lacks.push(scope);
+            }
+        }
+        Ok(lacks)
     }
 
     /// A new token of `name`, for the caller's pipe alone.
@@ -658,7 +869,7 @@ pub fn reaches_loopback(allowed: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use crate::sys::{Input, Output};
-    use std::{cell::RefCell, collections::BTreeMap};
+    use std::cell::RefCell;
 
     /// The forge's API and admin command, played.
     struct Forge {
@@ -828,6 +1039,7 @@ mod tests {
         let user = |name: &str| User {
             name: name.into(),
             repositories: vec!["o/one".into()],
+            writes: vec![],
             scopes: "read:repository".into(),
             has_token: false,
         };
@@ -841,8 +1053,12 @@ mod tests {
             wait: 7,
             api: "http://f/api/v1/".into(),
             main: "main".into(),
-            lander: user("v3-lander"),
+            lander: User {
+                writes: vec!["o/one".into()],
+                ..user("v3-lander")
+            },
             adaptor: user("v3-forge"),
+            feed_rows: 100,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
                 events: vec!["issues".into()],
@@ -892,6 +1108,202 @@ mod tests {
         assert_eq!(forge.rule.borrow()["required_approvals"], 1);
         assert_eq!(r.issue(&forge, "v3-lander", "t").unwrap(), "abc123");
         assert!(r.issue(&forge, "v2", "t").is_err());
+    }
+
+    #[test]
+    fn the_adaptor_writes_only_where_a_ready_row_says() {
+        let (_dir, forge, mut r) = setup();
+        r.step = Step::Users;
+        for (writes, may) in [(vec![], "read"), (vec!["o/one".into()], "write")] {
+            r.adaptor.writes = writes;
+            r.run(&forge).unwrap();
+            assert_eq!(forge.members.borrow()["v3-forge"], may);
+            assert_eq!(forge.members.borrow()["v3-lander"], "write");
+        }
+    }
+
+    /// The forge's answers to one token: `method path` and the status.
+    struct Token(BTreeMap<&'static str, u16>, &'static str);
+    impl System for Token {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            assert!(!cmd.line().contains("tok9"), "a secret on a command line");
+            let Input::Secret(text) = &cmd.input else {
+                panic!("no request")
+            };
+            let text = std::str::from_utf8(text).unwrap();
+            assert!(text.contains("Authorization: token tok9"));
+            let get = |key: &str| {
+                let line = text.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+                line.trim_start_matches(" = \"")
+                    .trim_end_matches('"')
+                    .to_owned()
+            };
+            let path = get("url")
+                .strip_prefix("http://f/api/v1")
+                .unwrap()
+                .to_owned();
+            let asked = format!("{} {path}", get("request"));
+            // A write that the forge could take would be one.
+            assert!(asked.starts_with("GET ") || get("data-raw") == "{}");
+            let status = self.0.get(asked.as_str()).unwrap_or(&500);
+            let body = json!({"login": self.1});
+            Ok(Output::success(format!("{body}\n{status}")))
+        }
+    }
+
+    #[test]
+    fn the_forge_says_what_a_stored_token_lacks() {
+        let (_dir, _forge, mut r) = setup();
+        r.adaptor.repositories = vec!["o/none".into(), "o/one".into()];
+        r.adaptor.writes = vec!["o/one".into()];
+        r.adaptor.scopes = "read:user,write:issue,write:repository".into();
+        let (issue, branch) = ("POST /repos/o/one/issues", "POST /repos/o/one/branches");
+        let lacks = |r: &Request, own: u16, issue_: u16, branch_: u16| {
+            let says = [("GET /user", own), (issue, issue_), (branch, branch_)];
+            let forge = Token(says.into(), "V3-Forge");
+            let said = r.lacks(&forge, "tok9\n");
+            said.map(|l| l.join(",")).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(lacks(&r, 200, 422, 422).unwrap(), "");
+        assert_eq!(lacks(&r, 200, 403, 422).unwrap(), "write:issue");
+        assert_eq!(lacks(&r, 403, 403, 403).unwrap(), r.adaptor.scopes);
+        // One that the forge no longer knows.
+        assert_eq!(lacks(&r, 401, 500, 500).unwrap(), r.adaptor.scopes);
+        // An answer that says nothing of the token replaces none.
+        for (own, issue_) in [(500, 422), (200, 404), (200, 201), (200, 500)] {
+            let why = lacks(&r, own, issue_, 422).unwrap_err();
+            assert!(why.contains("the forge answered"), "{why}");
+        }
+        let other = Token([("GET /user", 200)].into(), "v3-lander");
+        let why = r.lacks(&other, "tok9").unwrap_err().to_string();
+        assert!(why.contains("another user's token"), "{why}");
+        let why = r.lacks(&other, "no token\n").unwrap_err().to_string();
+        assert!(why.contains("holds no token"), "{why}");
+
+        r.adaptor.scopes = "read:user,read:issue,read:repository".into();
+        r.adaptor.writes.clear();
+        let reads = [
+            ("GET /user", 200),
+            ("GET /repos/o/none/issues?limit=1", 200),
+            ("GET /repos/o/none", 403),
+        ];
+        let said = Token(reads.into(), "v3-forge");
+        assert_eq!(r.lacks(&said, "tok9").unwrap(), ["read:repository"]);
+    }
+
+    /// The activity of one repository, newest first: row, kind and account. The
+    /// adaptor's user gets none of an account that is private or hides it.
+    struct Activity {
+        rows: Vec<(u64, &'static str, &'static str)>,
+        private: Vec<&'static str>,
+        hides: Vec<&'static str>,
+        /// The forge refuses to answer for it.
+        locked: Vec<&'static str>,
+        asked: RefCell<Vec<String>>,
+    }
+    impl System for Activity {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            let Input::Secret(text) = &cmd.input else {
+                panic!("no request")
+            };
+            let text = std::str::from_utf8(text).unwrap();
+            assert!(text.contains("request = \"GET\""), "it changes nothing");
+            let user = text.split("Sudo: ").nth(1);
+            let user = user.map(|rest| rest.split('"').next().unwrap());
+            let path = text.split("http://f/api/v1").nth(1).unwrap();
+            let path = path.split('"').next().unwrap();
+            self.asked.borrow_mut().push(path.to_owned());
+            let (mut status, mut value) = (200, json!({"is_admin": true}));
+            if let Some(page) = path.strip_prefix("/repos/o/one/activities/feeds?limit=50&page=") {
+                let hidden = |name| self.private.contains(&name) || self.hides.contains(&name);
+                let rows = self.rows.iter().filter(|r| user.is_none() || !hidden(r.2));
+                let rows = rows.map(|(id, kind, name)| {
+                    let number = if *name == "Ghost" { -1 } else { 7 };
+                    json!({"id": id, "op_type": kind, "act_user": {"id": number, "login": name}})
+                });
+                let rows: Vec<_> = rows.collect();
+                let page = page.parse::<usize>().unwrap() - 1;
+                value = json!(rows.chunks(2).nth(page).unwrap_or_default());
+            } else if path == "/repos/o/one/assignees" {
+                let all = ["v3-forge", "v3-lander", "ann", "bob", "cid", "dan", "eve"];
+                value = all.map(|name| json!({"login": name})).into();
+            } else if let Some(name) = path.strip_prefix("/users/") {
+                let private = self.private.contains(&name);
+                value = json!({"visibility": if private { "private" } else { "limited" }});
+            } else if path == "/user/settings" {
+                let user = user.unwrap();
+                value = json!({"hide_activity": self.hides.contains(&user)});
+                if self.locked.contains(&user) {
+                    status = 403;
+                }
+            }
+            Ok(Output::success(format!("{value}\n{status}")))
+        }
+    }
+
+    #[test]
+    fn an_account_whose_pushes_the_adaptor_cannot_see_is_named() {
+        let (_dir, _forge, mut r) = setup();
+        r.step = Step::Feed;
+        let go = |r: &Request, forge: &Activity| {
+            crate::MESSAGES.set(Some(vec![]));
+            forge.asked.take();
+            r.run(forge).unwrap();
+            crate::MESSAGES.take().unwrap()
+        };
+        let push = "commit_repo";
+        let mut forge = Activity {
+            rows: vec![
+                (9, push, "ann"),
+                (8, push, "bob"),
+                (7, "create_issue", "cid"),
+                (6, push, "bob"),
+                (5, push, "Ghost"),
+                (4, push, "v3-forge"),
+            ],
+            private: vec![],
+            hides: vec![],
+            locked: vec![],
+            asked: Default::default(),
+        };
+        // Only where the adaptor opens pull requests does it need the pushes.
+        assert_eq!(go(&r, &forge), Vec::<String>::new());
+        r.adaptor.writes = vec!["o/one".into()];
+        let all = "v3-forge sees every push in the newest 100 rows of the activity feed of o/one";
+        assert_eq!(go(&r, &forge), [all]);
+
+        // `bob` has pushed, `cid` and `dan` may.
+        forge.private = vec!["bob", "Ghost"];
+        forge.hides = vec!["bob", "cid"];
+        forge.locked = vec!["dan"];
+        let said = go(&r, &forge);
+        let named = [
+            (
+                "bob",
+                "2 are missing in its activity feed; its visibility is private, set it to `limited`, and it hides",
+            ),
+            (
+                "cid",
+                "it hides its activity, switch that off in its own settings",
+            ),
+            ("dan", "the forge does not show whether it hides"),
+        ];
+        assert_eq!(said.len(), named.len(), "{said:?}");
+        for (line, (name, why)) in said.iter().zip(named) {
+            let start =
+                format!("{WARNING}v3-forge cannot see the pushes of {name} in o/one: {why}");
+            assert!(line.starts_with(&start), "{line}");
+        }
+
+        // No push yet: only the accounts themselves can tell.
+        forge.rows = vec![(1, "create_repo", "ann")];
+        assert_eq!(go(&r, &forge).len(), 3);
+        // It reads no further than the figure says, and as far for both.
+        forge.rows = (1..=9).rev().map(|id| (id, push, "ann")).collect();
+        r.feed_rows = 3;
+        go(&r, &forge);
+        let pages = |n| format!("/repos/o/one/activities/feeds?limit=50&page={n}");
+        assert_eq!(forge.asked.borrow()[1..5], [1, 2, 1, 2].map(pages));
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use super::*;
-use hgl_ai_kit::hub::Seat;
 
 #[tokio::test(start_paused = true)]
 async fn only_matching_structured_implementor_may_write() {
@@ -28,7 +27,12 @@ async fn only_matching_structured_implementor_may_write() {
             assert_eq!(state.lock().unwrap().posts, 1);
         } else {
             assert!(matches!(outcome, Handled::Refused(_)));
-            assert!(ingress.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+            let saved = ingress.hub.doc_keys("doc.forge.").await.unwrap();
+            assert!(
+                saved
+                    .iter()
+                    .all(|key| key.starts_with("doc.forge.refused."))
+            );
             assert_eq!(state.lock().unwrap().posts, 0);
         }
     }
@@ -203,7 +207,12 @@ async fn whole_comparison_must_fit_after_escaping_before_claim() {
     let outcome = ready::handle(&service, service.hub.as_ref(), &ready_note(&service)).await;
     assert!(matches!(outcome,Handled::Refused(reason) if reason.contains("event limit")));
     assert_eq!(state.lock().unwrap().posts, 0);
-    assert!(service.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+    let saved = service.hub.doc_keys("doc.forge.").await.unwrap();
+    assert!(
+        saved
+            .iter()
+            .all(|key| key.starts_with("doc.forge.refused."))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -229,7 +238,7 @@ async fn lagging_bound_pr_retries_only_while_live_ref_matches() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
-fn two_repos(
+pub(super) fn two_repos(
     bus: &MemoryHub,
     demo: &Arc<StdMutex<Forge>>,
     other: &Arc<StdMutex<Forge>>,
@@ -237,7 +246,7 @@ fn two_repos(
     let mut service = start(bus, demo);
     let second = Arc::into_inner(start_repo(bus, other, "other")).unwrap();
     let both = Arc::get_mut(&mut service).unwrap();
-    both.ready.extend(second.ready);
+    both.rows = rows(&["demo", "other"]);
     both.repos.extend(second.repos);
     service
 }
@@ -340,29 +349,47 @@ async fn kit_keeps_consuming_past_permanent_and_transient_failures_and_recovers_
 
 #[tokio::test(start_paused = true)]
 async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim() {
-    let (bus, _) = MemoryHub::scripted();
-    let state = Arc::new(StdMutex::new(Forge {
-        fail_after_post: true,
-        ..Default::default()
-    }));
-    let service = start(&bus, &state);
-    let msg = ready_note(&service);
-    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
-    assert!(bus.stored().is_empty());
-    {
-        let mut f = state.lock().unwrap();
-        f.open_items = json!([]);
-        f.timeline = json!([{"id":82,"type":"close","created_at":DATE}]);
-        f.pulls[1]["state"] = json!("closed");
-        f.pulls[1]["closed_at"] = json!(DATE);
-    }
-    for _ in 0..2 {
-        let restarted = start(&bus, &state);
-        assert!(restarted.reconcile().await.unwrap().is_empty());
-        let events = bus.stored();
-        assert_eq!(events.len(), 1);
-        let closed = events[0].decode().unwrap();
-        assert_eq!(closed.body["kind"], "pull-request-closed");
-        assert_eq!(closed.env.about.unwrap().pr, Some(40));
+    // Also if the answer to the create is lost, so that no number is saved.
+    for lose_reply in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let state = Arc::new(StdMutex::new(Forge {
+            fail_after_post: !lose_reply,
+            lose_reply,
+            ..Default::default()
+        }));
+        let service = start(&bus, &state);
+        let mut msg = ready_note(&service);
+        assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+        assert!(bus.stored().is_empty());
+        {
+            let mut f = state.lock().unwrap();
+            f.open_items = json!([]);
+            f.timeline = json!([{"id":82,"type":"close","created_at":DATE}]);
+            f.pulls[1]["state"] = json!("closed");
+            f.pulls[1]["closed_at"] = json!(DATE);
+            // One of the same branch that is not the claim's.
+            let mut foreign = pull(41, BRANCH);
+            foreign["state"] = json!("closed");
+            f.pulls.push(foreign);
+        }
+        for _ in 0..2 {
+            let restarted = unlisted(&bus, &state);
+            assert!(restarted.reconcile().await.unwrap().is_empty());
+            let events = bus.stored();
+            assert_eq!(events.len(), 1);
+            let closed = events[0].decode().unwrap();
+            assert_eq!(closed.body["kind"], "pull-request-closed");
+            assert_eq!(closed.env.about.unwrap().pr, Some(40));
+        }
+        if !lose_reply {
+            // Another branch would not help, so the refusal sends nobody there.
+            msg.body["branch"] = json!("tasks/demo-12b");
+            let outcome = apply(&start(&bus, &state), &msg).await;
+            assert!(
+                matches!(&outcome, Handled::Refused(why)
+                    if why.contains("#40 of branch tasks/demo-12 is closed") && why.contains("the operator")),
+                "{outcome:?}"
+            );
+        }
     }
 }

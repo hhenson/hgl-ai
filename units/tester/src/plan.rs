@@ -1,5 +1,6 @@
 //! Freeze selectors at admission. Result rows are never selectors for a retry.
 use crate::lane::{Lane, field};
+use crate::selection::PlanRow;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
@@ -36,11 +37,73 @@ pub fn times(v: &Value) -> Result<u32> {
         .context("invalid test count")
 }
 
+/// The plan that a release run of `b` follows, once `check_plan` has taken it.
+/// A night and named tests have their own scope.
+pub fn test_plan<'a>(r: &Value, b: &'a Value) -> Option<&'a Value> {
+    let whole = r["kind"] == "release" && r["worktree_trigger"] != "nightly";
+    b.get("test_plan").filter(|plan| whole && !plan.is_null())
+}
+
+fn by_path(plan: &Value) -> bool {
+    let mut rows = plan.as_array().into_iter().flatten();
+    rows.any(|row| !row["selection"].is_null())
+}
+
+/// What the builder's contract says of a plan in words alone: which builds
+/// have one, and that no path leaves out a step without a comparison.
+pub fn check_plan(r: &Value, b: &Value) -> Result<()> {
+    let Some(plan) = test_plan(r, b) else {
+        return Ok(());
+    };
+    ensure!(
+        b["unit"] == "repository" && matches!(b["purpose"].as_str(), Some("gate" | "ready")),
+        "only a gate or Ready build of the unit repository can have a test plan"
+    );
+    ensure!(
+        !by_path(plan) || b["compared"].is_string(),
+        "the build's test plan leaves out a step by path, but the build names no compared commit"
+    );
+    Ok(())
+}
+
+/// The event and the record must leave out the same steps for the same reasons,
+/// or both have no plan. The run follows the record and holds the event's plan.
+pub fn same_plan(r: &Value, b: &Value) -> Result<()> {
+    let rows = |v| -> Result<Option<Vec<PlanRow>>> {
+        let Some(plan) = test_plan(r, v) else {
+            return Ok(None);
+        };
+        let mut rows: Vec<PlanRow> =
+            serde_json::from_value(plan.clone()).context("invalid test plan")?;
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(rows))
+    };
+    ensure!(
+        rows(r)? == rows(b)?,
+        "build leaves out other steps than its event says"
+    );
+    Ok(())
+}
+
+/// What a run takes from the plan of `b`, the build as its event states it.
+fn freeze_plan(r: &mut Value, b: &Value) {
+    r["full"] = full(r, b).into();
+    if let Some(plan) = test_plan(r, b) {
+        r["test_plan"] = plan.clone();
+    }
+}
+
+/// Whether nothing but its `on` leaves a step out of this run, as v2's
+/// `ran_full`: no omission from the build, and no path in its plan.
+pub fn full(r: &Value, b: &Value) -> bool {
+    r["kind"] == "release" && b["without"].is_null() && !test_plan(r, b).is_some_and(by_path)
+}
+
 fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Value) -> Value {
     let mut r = json!({"v":1,"id":id,"kind":kind,"repo":b["repo"],"host":host,"arch":b["arch"],
         "platform":b["platform"],"executor":"local","started_at":utc_stamp(h.clock().now()),
         "log_dir":"","steps":[],"status":"queued","asked":asked,"build":b["id"],"builder":b["host"],
-        "unit":b["unit"],"purpose":b["purpose"],"full":kind=="release" && b["without"].is_null()});
+        "unit":b["unit"],"purpose":b["purpose"]});
     for k in ["head", "base_sha", "tree", "for"] {
         if !b[k].is_null() {
             r[k] = b[k].clone()
@@ -108,6 +171,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
             r[k] = v.clone()
         }
     }
+    freeze_plan(&mut r, b);
     if let Some(a) = &m.env.about {
         r["about"] = json!(a)
     }
@@ -165,6 +229,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
             r[k] = v.clone()
         }
     }
+    freeze_plan(&mut r, &b);
     selectors(&r)?;
     crate::asker::of(&r)?;
     Ok(r)
@@ -183,6 +248,7 @@ pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
         "build",
         "builder",
         "full",
+        "test_plan",
         "unit",
         "kind",
         "head",
@@ -264,5 +330,71 @@ fn a_retry_changes_delivery_but_not_the_ask() {
         let mut changed = next.clone();
         changed["request"][part][key] = "other".into();
         assert!(!same_ask(&first, &changed));
+    }
+}
+
+#[test]
+fn only_a_path_in_the_plan_of_a_whole_repository_makes_a_run_less_than_full() {
+    let run = |kind: &str, trigger: &str| json!({"kind":kind,"worktree_trigger":trigger});
+    let build = |unit: &str, purpose: &str, word: Value| {
+        let mut row = json!({"name":"docs"});
+        if let Some(word) = word.as_object() {
+            row.as_object_mut().unwrap().extend(word.clone());
+        }
+        json!({"unit":unit,"purpose":purpose,"test_plan":[{"name":"test"}, row]})
+    };
+    let path = || json!({"selection":"unrelated"});
+    let on = json!({"trigger_skip":"trigger-mismatch"});
+    let release = run("release", "full");
+    for purpose in ["gate", "ready"] {
+        assert!(!full(&release, &build("repository", purpose, path())));
+        assert!(full(&release, &build("repository", purpose, on.clone())));
+        assert!(full(&release, &build("repository", purpose, Value::Null)));
+    }
+    // A night follows no plan, so none makes it less than full.
+    let night = run("release", "nightly");
+    let b = build("repository", "gate", path());
+    assert!(test_plan(&night, &b).is_none() && full(&night, &b));
+    let custom = run("custom", "full");
+    let b = build("repository", "gate", path());
+    assert!(test_plan(&custom, &b).is_none() && !full(&custom, &b));
+    // An omission from the build still does, with a plan and without.
+    for mut b in [b, json!({"unit":"builder","purpose":"artifact"})] {
+        b["without"] = "integration".into();
+        assert!(!full(&release, &b));
+    }
+}
+
+#[test]
+fn a_plan_is_only_for_a_whole_repository_and_a_path_needs_a_comparison() {
+    let release = json!({"kind":"release","worktree_trigger":"full"});
+    let build = |unit: &str, purpose: &str, row: Value, compared: Value| json!({"unit":unit,"purpose":purpose,"test_plan":[row],"compared":compared});
+    let ran = || json!({"name":"test"});
+    let path = || json!({"name":"test","selection":"unrelated"});
+    let on = || json!({"name":"test","trigger_skip":"main-only"});
+    let sha = || json!("5a7c9e1f3b5d7f90a2c4e6f8b0d2f4a6c8e0f1b3");
+    for purpose in ["gate", "ready"] {
+        for (row, compared) in [(path(), sha()), (ran(), Value::Null), (on(), Value::Null)] {
+            check_plan(&release, &build("repository", purpose, row, compared)).unwrap();
+        }
+        let e = check_plan(&release, &build("repository", purpose, path(), Value::Null));
+        let e = e.unwrap_err().to_string();
+        assert!(e.contains("no compared commit"), "{e}");
+    }
+    for (unit, purpose) in [
+        ("builder", "gate"),
+        ("builder", "ready"),
+        ("repository", "artifact"),
+        ("repository", "release"),
+    ] {
+        let mut b = build(unit, purpose, ran(), sha());
+        let e = check_plan(&release, &b).unwrap_err().to_string();
+        assert!(e.contains("only a gate or Ready build"), "{e}");
+        // Named tests and a night of the same build follow no plan.
+        for (kind, trigger) in [("custom", "full"), ("release", "nightly")] {
+            check_plan(&json!({"kind":kind,"worktree_trigger":trigger}), &b).unwrap();
+        }
+        b.as_object_mut().unwrap().remove("test_plan");
+        check_plan(&release, &b).unwrap();
     }
 }

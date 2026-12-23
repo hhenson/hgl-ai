@@ -568,6 +568,54 @@
         "pattern": "^[a-z][a-z0-9-]{0,22}$"
       },
       "description": "Added (coordinator card): with `carried`, the families that v2 recorded for that head."
+    },
+    "idle": {
+      "type": "object",
+      "description": "Added (#3634), only on `phase` `ended` with `outcome` `clean` of a worker's turn, and stated by the bridge, never by roles or the model: the worker has nothing open. The turn ran for a note (`notes` is not empty: neither a round end alone nor a probe turn states it), it sent no evt.roles message but `run` and `limit`, the worker's document (doc.bridge.seat) lists no ask, no note for the worker waits at the bridge, and the turn did not end the task. Reader check, which the schema does not make: `idle` on any other phase, outcome or seat, or with empty `notes`, is refused. It is a fact and no judgement: a worker whose change is under review can be idle too. Where it is absent, nothing is known (an older bridge).",
+      "properties": {
+        "refused": {
+          "type": "array",
+          "description": "Each build or test request that the bridge sent for this turn and that was refused. Absent where none was; never empty (oneOf).",
+          "oneOf": [
+            {
+              "const": [],
+              "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf."
+            },
+            {
+              "type": "array",
+              "description": "A list with at least one item."
+            }
+          ],
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,160}$",
+                "description": "The request's envelope id."
+              },
+              "kind": {
+                "enum": [
+                  "req.builder.run",
+                  "req.tester.run"
+                ],
+                "description": "The request's kind."
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "Why it was refused: the reply's `reason` (reply.v1), cut to 512 characters."
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "reason"
+            ]
+          }
+        }
+      }
     }
   },
   "required": [
@@ -576,7 +624,7 @@
     "host",
     "seat"
   ],
-  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1). An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids. Seat references of the v2 records (trigger from and to, actions to, note and notes from) are seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465).",
+  "description": "evt.bridge.turn: a turn started, ended or failed, with its note and its ending, and that an owed round end was done. From v2 TurnRecord (crates/proto/src/turns.rs) and the `failed` Event: ending, note, progress, retry (crates/proto/src/events.rs). Left out of TurnRecord: v (the envelope's). Added: phase, notes and override (card); ending, note, progress and retry (v2 Event); for workers bound to a task (#2445): task, binding, account, can_write, start_head, end_head, forge_has, owed_host, from_turn, and `seat` as its parts (seat-parts.v1); idle (#3634), with its reader check. An end has one order: it is decided in doc.bridge.seat.<seat>, then published here under the id that the turn's start named, then marked published there; it is published once and never changed, and two bridges that publish it publish one id and one content. A turn whose push the forge refused ends with `forge_has` false and its round end owed; that it is done later is `round-end-done`, under an id of its own, so a recovery never takes an earlier writer's work into its own span. The lander reads the chain of turns that wrote a change from these ends (`can_write`, `start_head`, `end_head`, `family`), and `hgl-ai bridge override turns TASK` publishes them again under their first ids. Seat references of the v2 records (trigger from and to, actions to, note and notes from) are seat-ref.v1: a seat's parts, or v2's written name, which is legacy only (hgl-ai#2465).",
   "oneOf": [
     {
       "properties": {

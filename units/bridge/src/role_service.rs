@@ -22,6 +22,7 @@ pub(super) struct TurnOut {
     pub diagnostics: serde_json::Map<String, Value>,
     /// The command's result, whole. Null where it gave none.
     pub result: Value,
+    pub said: note_send::Said,
 }
 
 impl TurnOut {
@@ -32,6 +33,7 @@ impl TurnOut {
             model_ran: false,
             diagnostics: Default::default(),
             result: Value::Null,
+            said: Default::default(),
         }
     }
 }
@@ -105,6 +107,7 @@ pub(super) async fn turn(
             break;
         }
     }
+    out.said = handler.said();
     Ok(out)
 }
 
@@ -153,6 +156,7 @@ impl Job {
                 .into(),
             model_ran: result.get("run").is_some(),
             result: result.clone(),
+            said: Default::default(),
             ending: result.get("failure").map(|f| f["ending"].clone()),
         };
         ensure!(

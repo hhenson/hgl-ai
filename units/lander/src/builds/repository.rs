@@ -1,0 +1,217 @@
+//! The unit `repository` (hgl-ai#3548). Its builder can leave out a step of
+//! either recipe file, by its `on` or its `paths`, and names what the tester
+//! runs. The lander checks that the records agree. It does not plan again.
+use super::{BUILD, Want, string};
+use crate::{evidence::carry, git::GitWorkspace, landing::Staged, plan::REPOSITORY};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+/// What the lander itself reads of a change: the staged merge against its main.
+#[derive(Debug)]
+pub struct Change {
+    /// It touches `recipe.toml` or `tests.toml`.
+    recipes: bool,
+    /// The steps that `[release]` asks for, where the change is a release cut.
+    release: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Tests {
+    release: Option<Release>,
+    #[serde(default)]
+    step: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Release {
+    paths: Vec<String>,
+    steps: Vec<String>,
+}
+
+/// As the builder reads it (units/builder/src/recipe.rs `generated_path_ok`). A
+/// pattern would cover nothing here, and the cut would pass as another change.
+fn plain(path: &str) -> bool {
+    !path.contains(['\\', ':', '[', ']', '*', '?', '{', '}', '!'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+}
+
+fn covers(listed: &str, path: &str) -> bool {
+    path.strip_prefix(listed)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+impl Change {
+    pub async fn read(ws: &GitWorkspace, staged: &Staged) -> Result<Self> {
+        let tests = format!("{}:tests.toml", staged.merge);
+        let tests = ws.run_checked(&["show", &tests], None, None).await;
+        let tests = tests.ok().context("missing tests.toml in the merge")?;
+        let paths = carry::files(ws, &staged.main, &staged.merge, false).await;
+        Self::of(&tests, &paths.context("the merge cannot be compared")?)
+    }
+
+    pub(super) fn of(tests: &str, paths: &BTreeSet<String>) -> Result<Self> {
+        let tests: Tests = toml::from_str(tests)
+            .map_err(|_| anyhow::anyhow!("tests.toml of the merge cannot be read"))?;
+        let mut release = None;
+        if let Some(Release { paths: cut, steps }) = tests.release {
+            ensure!(
+                !cut.is_empty()
+                    && cut.iter().all(|p| plain(p))
+                    && !steps.is_empty()
+                    && steps
+                        .iter()
+                        .all(|s| tests.step.iter().any(|t| t.name == *s)),
+                "[release] of tests.toml in the merge cannot be read"
+            );
+            let hit = |path: &String| cut.iter().any(|p| covers(p, path));
+            release = paths.iter().any(hit).then_some(steps);
+        }
+        Ok(Self {
+            recipes: ["recipe.toml", "tests.toml"]
+                .iter()
+                .any(|f| paths.contains(*f)),
+            release,
+        })
+    }
+}
+
+/// Whether the builder may have left out steps of this work.
+pub(super) fn planned(d: &Value) -> bool {
+    d["unit"] == REPOSITORY && matches!(string(&d["purpose"]), "gate" | "ready")
+}
+
+fn rows<'a>(d: &'a Value, key: &str) -> &'a [Value] {
+    d[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn test_plan(build: &Value) -> Option<&[Value]> {
+    let plan = build["test_plan"].as_array().filter(|_| planned(build));
+    plan.map(Vec::as_slice)
+}
+
+/// One row of a planned build or run. `plan_agrees` holds a run to its plan.
+pub(super) fn step(kind: &str, r: &Value) -> bool {
+    let (selection, trigger) = (&r["selection"], &r["trigger_skip"]);
+    if r.get("changed_paths").is_some() {
+        return false;
+    }
+    match string(&r["status"]) {
+        // Of a build it is why the paths chose the step: `matched`, `required`.
+        "pass" => {
+            trigger.is_null()
+                && (selection.is_null()
+                    || selection == "full"
+                    || kind == BUILD && selection != "unrelated")
+        }
+        "skipped" if r["reason"].is_null() => {
+            (selection == "unrelated" && trigger.is_null())
+                || (selection.is_null() && trigger.is_string())
+        }
+        "skipped" => {
+            kind == BUILD
+                && selection.is_null()
+                && trigger.is_null()
+                && r["reason"] == "left out by the landed recipe"
+        }
+        _ => false,
+    }
+}
+
+/// Work with no step that passed: a plan has left out each one.
+pub(super) fn may_be_empty(kind: &str, d: &Value) -> bool {
+    !rows(d, "steps").is_empty() && (kind != BUILD || test_plan(d).is_some())
+}
+
+/// The run did what its build names, and without a plan every step.
+pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
+    let plan = test_plan(build);
+    let by_path = plan.is_some_and(|p| p.iter().any(|row| !row["selection"].is_null()));
+    ensure!(
+        run["full"] == !by_path,
+        "`full` of the tests differs from their plan"
+    );
+    let ran = rows(run, "steps");
+    let same = |row: &Value| {
+        let runs = row["selection"].is_null() && row["trigger_skip"].is_null();
+        ran.iter().any(|r| {
+            ["name", "selection", "trigger_skip"]
+                .iter()
+                .all(|k| r[k] == row[k])
+                && r["status"] == if runs { "pass" } else { "skipped" }
+        })
+    };
+    ensure!(
+        match plan {
+            // No name is twice in the plan (`check`), so this is one for one.
+            Some(plan) => plan.len() == ran.len() && plan.iter().all(same),
+            None => ran.iter().all(|r| r["status"] == "pass"),
+        },
+        "the tests differ from their plan"
+    );
+    Ok(())
+}
+
+fn left_out_by_path(build: &Value) -> bool {
+    ["steps", "test_plan"]
+        .iter()
+        .flat_map(|key| rows(build, key))
+        .any(|row| row["selection"] == "unrelated")
+}
+
+/// `builds`: the statement's record, then all work behind it and its tests.
+pub(super) fn check(want: &Want<'_>, builds: &[&Value], run: &Value) -> Result<()> {
+    if want.unit != REPOSITORY {
+        return Ok(());
+    }
+    let change = want.change.context("the change was not compared")?;
+    for build in builds {
+        let mut names = BTreeSet::new();
+        let mut plan = rows(build, "test_plan").iter();
+        ensure!(
+            plan.all(|row| names.insert(string(&row["name"]))),
+            "a test plan names a step twice"
+        );
+    }
+    if builds.iter().any(|b| left_out_by_path(b)) {
+        ensure!(
+            !change.recipes,
+            "a path left out a step, and the change touches a recipe file"
+        );
+        ensure!(
+            builds.iter().all(|b| b["compared"] == want.target.main),
+            "a path left out a step by a comparison with another commit"
+        );
+    }
+    let Some(steps) = &change.release else {
+        return Ok(());
+    };
+    // By its steps, not by `compared` (v2: crates/gh/src/gate/release.rs).
+    let plan = builds.first().and_then(|b| test_plan(b));
+    let plan = plan.context("a release cut without a test plan")?;
+    let mut here = steps
+        .iter()
+        .filter(|s| plan.iter().any(|row| row["name"] == **s))
+        .peekable();
+    ensure!(
+        here.peek().is_some(),
+        "no step of [release] is in the test plan"
+    );
+    let passed = |s: &String| {
+        rows(run, "steps")
+            .iter()
+            .any(|r| r["name"] == *s && r["status"] == "pass")
+    };
+    ensure!(
+        here.all(passed),
+        "a release cut whose [release] steps did not pass"
+    );
+    Ok(())
+}

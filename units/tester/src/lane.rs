@@ -208,6 +208,8 @@ impl Lane {
     pub fn with_method(cfg: Settings, method: Method) -> Result<Self> {
         ensure!(hgl_ai_kit::hub::is_host(&cfg.host), "invalid host");
         cfg.figures.check().map_err(anyhow::Error::msg)?;
+        // Also without a pool, so that turning it on later cannot stop the start.
+        cfg.resources.min_jobs()?;
         tracing::info!(figures = %cfg.figures, "settings in force");
         fs::create_dir_all(&cfg.root)?;
         let records = cfg.root.join("records");
@@ -706,6 +708,10 @@ impl Lane {
             release: r["kind"] == "release",
             times: crate::plan::times(&r["times"])?,
             only,
+            plan: crate::plan::test_plan(r, &b)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
             trigger: r
                 .get("worktree_trigger")
                 .cloned()
@@ -797,6 +803,25 @@ fn only_an_issue_on_task_work_names_a_task() {
         assert_eq!(of("custom", purpose, both.clone()), bound);
     }
     assert_eq!(of("rehearsal", "custom", both), None);
+}
+
+#[test]
+fn a_job_floor_out_of_range_stops_the_start_with_and_without_a_pool() {
+    let root = tempfile::tempdir().unwrap();
+    let start = |resources: Value| {
+        let cfg = json!({"host":"test-a","root":root.path(),"contracts":"unused",
+            "resources":resources});
+        Lane::with_method(serde_json::from_value(cfg).unwrap(), Method::Rlimit)
+    };
+    for resources in [
+        json!({"step_min_jobs":1025}),
+        json!({"step_min_jobs":1025,"concurrency":0}),
+        json!({"step_min_jobs":1025,"concurrency":1}),
+    ] {
+        let e = start(resources.clone()).err().unwrap().to_string();
+        assert!(e.contains("resources.step_min_jobs"), "{resources}: {e}");
+    }
+    assert!(start(json!({"step_min_jobs":1024})).is_ok());
 }
 
 #[test]

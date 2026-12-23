@@ -1,6 +1,7 @@
 //! What a run's platform, processor and trigger leave out, and what that does
 //! to the steps that remain.
 use super::*;
+use serde_json::json;
 
 const OTHER_ARCH: &str = if cfg!(target_arch = "x86_64") {
     "aarch64"
@@ -185,4 +186,151 @@ fn a_named_step_left_out_blocks_the_named_step_that_needs_it() {
         Some("needs step base, which this run's trigger does not select")
     );
     assert_eq!(of(2), ("other", StepStatus::Pass));
+}
+
+/// `day`, `night` for the night alone, and `last`, which needs `day`, with the
+/// build's plan of them.
+fn planned(rows: serde_json::Value) -> Build {
+    let mut build = Build::from_recipe(
+        Recipe::parse(&format!(
+            "repo = 'fixture'\n[[step]]\nname = 'day'\nrun = 'day'\n\
+             [[step]]\nname = 'night'\nrun = 'night'\non = ['nightly']\n\
+             [[step]]\nname = 'last'\nrun = 'last'\nneeds = ['day']\n\
+             [[step]]\nname = 'mac'\nrun = 'mac'\nplatforms = ['macos']\n\
+             [[step]]\nname = 'other'\nrun = 'other'\narch = ['{OTHER_ARCH}']\n"
+        ))
+        .unwrap(),
+    );
+    build.opts.release = true;
+    build.opts.keep_going = true;
+    build.opts.trigger = Trigger::Full;
+    build.opts.plan = Some(serde_json::from_value(rows).unwrap());
+    build
+}
+
+fn run(build: &Build) -> Summary {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    build.run::<2>(&exec, &Cancel::default(), |_| {}).summary
+}
+
+#[test]
+fn a_plan_decides_in_place_of_the_scope() {
+    use crate::build::{StepSelection, TriggerSkip};
+    use StepStatus::{Pass, Skipped};
+    // The scope alone leaves out `night` and shows no row for it.
+    let s = run(&planned(
+        json!([{"name":"day"},{"name":"night"},{"name":"last"}]),
+    ));
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(statuses(&s), [Pass, Pass, Pass]);
+
+    let s = run(&planned(json!([
+        {"name":"last","selection":"unrelated"},
+        {"name":"night","trigger_skip":"trigger-mismatch"},
+        {"name":"day"},
+    ])));
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(s.total_steps, Some(3));
+    let rows: Vec<_> = s
+        .steps
+        .iter()
+        .map(|r| (r.name.as_str(), r.status, r.selection, r.trigger_skip))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("day", Pass, None, None),
+            ("night", Skipped, None, Some(TriggerSkip::TriggerMismatch)),
+            ("last", Skipped, Some(StepSelection::Unrelated), None),
+        ]
+    );
+}
+
+#[test]
+fn a_plan_that_leaves_out_every_step_passes() {
+    let build = planned(json!([
+        {"name":"day","selection":"unrelated"},
+        {"name":"night","trigger_skip":"trigger-mismatch"},
+        {"name":"last","selection":"unrelated"},
+    ]));
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("no step runs"));
+    let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(statuses(&s), [StepStatus::Skipped; 3]);
+
+    // Also where only its `on` leaves out each, which fails a run by scope.
+    let mut build = planned(json!([{"name":"night","trigger_skip":"trigger-mismatch"}]));
+    build.recipe.steps.retain(|s| s.name == "night");
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(statuses(&s), [StepStatus::Skipped]);
+}
+
+#[test]
+fn a_plan_cannot_leave_out_a_step_without_triggers_by_its_trigger() {
+    let mut build = planned(json!([{"name":"day","trigger_skip":"main-only"}]));
+    build.recipe.steps.retain(|s| s.name == "day");
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.steps.is_empty());
+    let reason = s.reason.unwrap();
+    assert!(
+        reason.contains("leaves out step day by its trigger"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_step_that_needs_one_the_plan_left_out_is_not_run() {
+    for (word, on) in [
+        (json!({"name":"day","selection":"unrelated"}), None),
+        (
+            json!({"name":"day","trigger_skip":"main-only"}),
+            Some(vec![crate::recipe::StepTrigger::Main]),
+        ),
+    ] {
+        let mut build = planned(json!([word, {"name":"night"}, {"name":"last"}]));
+        build.recipe.steps[0].on = on;
+        let s = run(&build);
+        assert_eq!(s.status, BuildStatus::NotRun);
+        assert_eq!(
+            statuses(&s),
+            [StepStatus::Skipped, StepStatus::Pass, StepStatus::NotRun]
+        );
+        assert_eq!(
+            s.steps[2].reason.as_deref(),
+            Some("needs step day, which the build's test plan leaves out")
+        );
+    }
+}
+
+#[test]
+fn a_plan_that_is_not_the_steps_of_this_host_one_for_one_is_not_run() {
+    let all = json!([{"name":"day"},{"name":"night"},{"name":"last"}]);
+    let with = |row: serde_json::Value| {
+        let mut rows = all.clone();
+        rows.as_array_mut().unwrap().push(row);
+        rows
+    };
+    for (rows, why) in [
+        (json!([]), "has no row for step day"),
+        (
+            json!([{"name":"day"},{"name":"last"}]),
+            "has no row for step night",
+        ),
+        (with(json!({"name":"gone"})), "names step gone, which"),
+        (with(json!({"name":"mac"})), "names step mac, which"),
+        (with(json!({"name":"other"})), "names step other, which"),
+        (with(json!({"name":"day"})), "names step day twice"),
+        (
+            with(json!({"name":"day","selection":"unrelated"})),
+            "names step day twice",
+        ),
+    ] {
+        let s = run(&planned(rows));
+        assert_eq!(s.status, BuildStatus::NotRun);
+        assert!(s.steps.is_empty());
+        let reason = s.reason.unwrap();
+        assert!(reason.contains(why), "{reason}");
+    }
 }

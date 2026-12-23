@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use hgl_ai_kit::{
     Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
-    Unit, settings::HubSettings,
+    Unit,
+    settings::HubSettings,
+    way::{Override, WayOutcome},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,10 +20,38 @@ use std::collections::{BTreeMap, BTreeSet};
 mod closing;
 mod landing;
 mod routing;
+mod step;
 use closing::Lands;
 
 const KEY: &str = "doc.coordinator.pool";
 const RULES: &str = "doc.rules.rules";
+
+/// What others say of a task. The rules and the coordinator's own decisions
+/// are of none.
+const TASK_EVENTS: [&str; 14] = [
+    "evt.forge.issue",
+    "evt.roles.ready",
+    "evt.roles.receipt",
+    "evt.roles.signoff",
+    "evt.bridge.seat",
+    "evt.lander.status",
+    "evt.lander.refused",
+    "evt.lander.override",
+    "evt.watcher.stall",
+    "evt.forge.pr",
+    "evt.forge.refused",
+    "evt.bridge.turn",
+    "evt.roles.done",
+    "evt.lander.landed",
+];
+
+/// An event with its task, as far as one is proved.
+struct Found {
+    fact: Fact,
+    task: Option<Task>,
+    /// What the PR brings, if the event is of one.
+    staged: Option<crate::pull::Staged>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,9 +136,20 @@ struct Row {
     label_id: Option<String>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
-    // Refused for want of room. The next task that ends makes some.
+    // Refused for want of room, or held by `start_labels`. Neither has an
+    // event of its own that offers the task again.
     #[serde(default)]
     wants_room: bool,
+    // The last note that this unit sent to the implementor. Older rows go by
+    // the decision that bound it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_note: Option<String>,
+    // The operator's last step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stepped: Option<step::Stepped>,
+    // Readies that the forge refused, until each is handed back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unserved: Vec<routing::HandBack>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -150,6 +191,9 @@ impl Row {
             pending: None,
             deferred: None,
             wants_room: false,
+            last_note: None,
+            stepped: None,
+            unserved: Vec::new(),
         }
     }
 
@@ -426,23 +470,16 @@ impl Dispatch {
 
     pub async fn start(self, service: Service) -> Result<Running, HubError> {
         service
-            .consume(&[
-                "evt.forge.issue",
-                "evt.roles.ready",
-                "evt.roles.receipt",
-                "evt.roles.signoff",
-                "evt.rules.changed",
-                "evt.bridge.seat",
-                "evt.lander.status",
-                "evt.lander.refused",
-                "evt.lander.override",
-                "evt.watcher.stall",
-                "evt.forge.pr",
-                "evt.bridge.turn",
-                "evt.roles.done",
-                "evt.lander.landed",
-                "evt.coordinator.decision",
-            ])
+            .consume(
+                &[
+                    &TASK_EVENTS[..],
+                    &["evt.rules.changed", "evt.coordinator.decision"],
+                ]
+                .concat(),
+            )
+            .ways(&step::WAYS)
+            // The kit's own ways come at v1 too, as they did before the step.
+            .override_versions(&[1, 2])
             .start(self)
             .await
     }
@@ -543,9 +580,12 @@ impl Dispatch {
                         if step.incomplete_labels {
                             journal.row.work.class = None;
                         }
-                        // Nothing of its own tries this task again.
-                        journal.row.wants_room =
-                            step.scope.is_some() && journal.row.deferred.is_none();
+                        // Nothing of its own tries this task again. After an
+                        // operator's step it waits as it did before.
+                        if step.asked.is_none() {
+                            journal.row.wants_room =
+                                step.scope.is_some() && journal.row.deferred.is_none();
+                        }
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
                     }
@@ -558,6 +598,7 @@ impl Dispatch {
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
+            journal.row.last_note = note.id.clone();
             if let Some(m) = hub.fetch(note.id.as_deref().unwrap()).await? {
                 ensure!(
                     m.env.sender == hub.identity()
@@ -571,6 +612,7 @@ impl Dispatch {
             } else {
                 self.notes.send(hub, &step.worker.seat(), note).await?;
             }
+            journal.row.wants_room = false;
         }
         journal.row.pending = None;
         journal.row.deferred = None;
@@ -761,13 +803,16 @@ impl Dispatch {
                         row.label_id.as_deref().context("missing label id")?,
                     );
                     let through = (place, folded["id"].as_str().context("missing folded id")?);
+                    // A label read again for a new lifetime is folded, and
+                    // can come after the event that lets the task in.
+                    let known = if freed { row.work.labels_at } else { 0 };
                     for label in
                         crate::timeline::labels(hub, &row.task, anchor, through, &row.review)
                             .await?
                     {
                         // A later trigger will handle its own labels. Recover
                         // any intervening label skipped before this turn.
-                        if label.place > trigger {
+                        if label.place > trigger.max(known) {
                             return Ok(None);
                         }
                         row.work.labels_at = label.place;
@@ -785,6 +830,13 @@ impl Dispatch {
         let Some(class) = row.work.class else {
             return Ok(None);
         };
+        if !rules(hub)
+            .await?
+            .starts(&row.task.repo, row.review.labels())
+        {
+            row.wants_room = true;
+            return Ok(None);
+        }
         s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
@@ -793,6 +845,7 @@ impl Dispatch {
             completed: None,
             incomplete_labels: false,
             replay: None,
+            asked: None,
             scope: freed.then(|| crate::review::scope(&row.task)),
             worker,
             class,
@@ -802,7 +855,8 @@ impl Dispatch {
 
     /// Offer the room that this event made to the tasks that were refused for
     /// want of it, in owner priority, then label order. None of them has an
-    /// event of its own to try it again (#3407).
+    /// event of its own to try it again (#3407). One that `start_labels` holds
+    /// waits with them until other rules list its labels (#3612).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
         let Some((rows, revision)) = rows(hub).await? else {
             return Ok(());
@@ -814,7 +868,7 @@ impl Dispatch {
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
                 Some(step) => step.scope.is_some() && step.delivery() == trigger,
-                None => r.wants_room,
+                None => r.wants_room && rules.starts(&r.task.repo, r.review.labels()),
             })
             .map(|r| (rules.priority(&r.task.repo), r.work.labels_at, r.task))
             .collect();
@@ -828,8 +882,10 @@ impl Dispatch {
             if !retry {
                 let class = j.row.work.class;
                 let in_hand = self.admit(hub, &mut j, (trigger, true), class).await?;
-                let refused = |s: &Step| s.choice.is_err();
-                if j.row.pending.as_ref().is_some_and(refused) {
+                let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
+                if let Some(step) = refused
+                    && (j.row.closing.replayed != trigger || hub.fetch(&step.id()).await?.is_some())
+                {
                     // Its refusal is on record. Say nothing new.
                     if rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit) {
                         break;
@@ -870,7 +926,7 @@ impl Dispatch {
             row.pending = self
                 .ready(hub, row, (trigger, freed), &mut snapshot)
                 .await?;
-            row.wants_room = row.pending.as_ref().is_some_and(|s| s.choice.is_err());
+            row.wants_room |= row.pending.as_ref().is_some_and(|s| s.choice.is_err());
             if let Some(step) = &row.pending
                 && let Ok(pick) = &step.choice
             {
@@ -882,23 +938,116 @@ impl Dispatch {
         Ok(snapshot.in_hand().len())
     }
 
-    async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+    /// What this delivery says, with the message that says it: the first copy
+    /// of its event, or each conflict between the two.
+    async fn read(&self, hub: &dyn Hub, m: &Message) -> Result<Vec<(Message, Fact)>, Handled> {
+        // A duplicate can arrive while the original delivery is set aside.
+        // Resolve its first EVT place before ordering, dedup or publication.
+        let original = match hub.fetch(&m.env.id).await {
+            Ok(value) => value,
+            Err(e) => return Err(Handled::Stuck(e.to_string())),
+        };
+        let inconsistent = || Err(Handled::Refused("inconsistent event identity".into()));
+        let writes =
+            |e: &Message| e.body["can_write"] == true || e.body["phase"] == "round-end-done";
+        let m = match &original {
+            Some(first)
+                if first.place.seq <= m.place.seq
+                    && crate::writers::authenticated(first)
+                    && crate::writers::authenticated(m)
+                    && (writes(first) || writes(m)) =>
+            {
+                // The retained ID can resolve before either delivery was
+                // folded. A conflicting copy must invalidate the writer
+                // even if the original has already been acknowledged. Mark
+                // the task each copy claims writer evidence for, which may
+                // differ from the task the other copy names.
+                if first.body != m.body || crate::writers::fixed(first) != crate::writers::fixed(m)
+                {
+                    let mut tasks = Vec::new();
+                    for copy in [first, m] {
+                        if writes(copy)
+                            && let Ok(Fact::Turn(task)) = fact(copy)
+                            && !tasks.contains(&task)
+                        {
+                            tasks.push(task);
+                        }
+                    }
+                    if tasks.is_empty() {
+                        return inconsistent();
+                    }
+                    let conflict = |task| (m.clone(), Fact::WriterConflict(task));
+                    return Ok(tasks.into_iter().map(conflict).collect());
+                }
+                first
+            }
+            // Two authenticated answers for one target under one EVT ID
+            // contradict each other, in either delivery order. A copy with
+            // the same fixed envelope and body is the original published
+            // again, like an exact copy, and keeps the first place.
+            Some(first)
+                if first.place.seq <= m.place.seq
+                    && (first.env != m.env || first.body != m.body)
+                    && let (Ok(Fact::Receipt(task, one)), Ok(Fact::Receipt(again, other))) =
+                        (fact(first), fact(m))
+                    && task == again =>
+            {
+                if first.env.fixed() == m.env.fixed() && first.body == m.body {
+                    first
+                } else {
+                    let signoff = [first, m]
+                        .iter()
+                        .any(|copy| copy.env.kind == "evt.roles.signoff");
+                    let targets = vec![one.target(), other.target()];
+                    let conflict = Fact::ReceiptConflict(task, signoff, targets);
+                    return Ok(vec![(m.clone(), conflict)]);
+                }
+            }
+            Some(first)
+                if first.env != m.env
+                    || first.body != m.body
+                    || first.place.stream != m.place.stream
+                    || first.place.seq > m.place.seq =>
+            {
+                return inconsistent();
+            }
+            Some(first) => first,
+            None => m,
+        };
+        let fact = match fact(m) {
+            Ok(Fact::Pull(mut o)) => {
+                o.indexed = original.is_some();
+                Fact::Pull(o)
+            }
+            Ok(f) => f,
+            Err(e) => return Err(Handled::Refused(e.to_string())),
+        };
+        Ok(vec![(m.clone(), fact)])
+    }
+
+    /// The fact with its task, as far as one is proved, and what its PR
+    /// brings to the task.
+    async fn locate(
+        &self,
+        hub: &dyn Hub,
+        m: &Message,
+        fact: Fact,
+    ) -> Result<Result<Found, &'static str>> {
         // Keep no copy of a refusal's text that is not masked and cut.
         let fact = match fact {
             Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
             fact => fact,
         };
-        let landed = m.env.kind == "evt.lander.landed";
         // The lander answers for a PR. Its task was proved first, or the
         // answer is kept until it is.
         let answered = match &fact {
             Fact::Lander(a) => {
                 let keep = |r: &mut crate::refusal::Refusals| {
-                    let status = matches!(a.what, crate::lander::What::Status(_));
+                    let status = matches!(a.what, crate::lander::What::Status(..));
                     let request = a.request.as_ref().filter(|_| status);
-                    request.is_some_and(|id| r.asked(id, a.seq))
-                        || r.dropped(a, None)
-                        || r.report(a, None)
+                    let asked = request.is_some_and(|id| r.asked(id, a.seq));
+                    // What it says of the review counts once a step stands.
+                    r.hear(a, None) | asked | r.dropped(a, None) | r.report(a, None)
                 };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
@@ -919,18 +1068,36 @@ impl Dispatch {
         };
         let task = match answered {
             Some((Some(task), Some(n))) if task.issue != n => {
-                return Ok(Handled::Refused("conflicting PR owner".into()));
+                return Ok(Err("conflicting PR owner"));
             }
             Some((owner, _)) => owner,
             None => fact.task().cloned(),
         };
+        let mut staged = None;
         let (fact, task) = match fact {
-            Fact::Landed(l) => match Self::landed_task(hub, &l).await? {
+            Fact::Landed(l) => match Self::landed_task(hub, m.place.seq, &l).await? {
                 Ok(Some(task)) => (Fact::Closed(task.clone(), Some(l)), Some(task)),
                 Ok(None) => (Fact::Other, None),
-                Err(why) => return Ok(Handled::Refused(why.into())),
+                Err(why) => return Ok(Err(why)),
+            },
+            Fact::Pull(o) => match o.stage(hub).await? {
+                Ok(Some((task, with))) => {
+                    staged = Some(with);
+                    (Fact::Pull(o), Some(task))
+                }
+                Ok(None) => (Fact::Pull(o), None),
+                Err(why) => return Ok(Err(why)),
             },
             fact => (fact, task),
+        };
+        Ok(Ok(Found { fact, task, staged }))
+    }
+
+    async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        let landed = m.env.kind == "evt.lander.landed";
+        let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
+            Ok(found) => found,
+            Err(why) => return Ok(Handled::Refused(why.into())),
         };
         let rules = matches!(fact, Fact::Rules);
         let names_main = landed
@@ -970,31 +1137,28 @@ impl Dispatch {
             }
             return Ok(Handled::Done);
         }
-        let (task, initial) = if let Fact::Pull(o) = &fact {
-            match o.stage(hub).await? {
-                Ok(Some((task, staged))) => (task, Some(staged)),
-                Ok(None) => return Ok(Handled::Done),
-                Err(why) => return Ok(Handled::Refused(why.into())),
-            }
-        } else if let Some(task) = task {
-            (task, None)
-        } else {
+        let Some(task) = task else {
             return Ok(Handled::Done);
         };
         let bound = matches!(fact, Fact::Bound(..));
+        let opened = matches!(fact, Fact::Reopened(_));
         let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
-        let result = Box::pin(self.fold(hub, m, fact, task.clone(), initial)).await?;
+        let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         if bound || !matches!(result, Handled::Done) {
             return Ok(result);
         }
         Box::pin(self.route(hub, &task, m.place.seq)).await?;
         // An end without a landing frees the same accounts as one with it.
-        if can_end {
+        if can_end || opened {
             let (j, _) = Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
-            if j.row.closing.ended_at(m.place.seq) {
+            let ended = j.row.closing.ended_at(m.place.seq);
+            if ended {
                 for input in self.review_inputs(hub).await? {
                     Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
                 }
+            }
+            // A label of the new lifetime can have come before it began.
+            if ended || opened || j.row.closing.replayed == m.place.seq {
                 Box::pin(self.fill_room(hub, m.place.seq)).await?;
             }
         }
@@ -1005,10 +1169,11 @@ impl Dispatch {
     // hand names its PR alone, whose proved binding then gives the task.
     async fn landed_task(
         hub: &dyn Hub,
+        at: u64,
         l: &crate::events::Landing,
     ) -> Result<Result<Option<Task>, &'static str>> {
         let proved = match l.pr {
-            Some(pr) => crate::pull::Observation::answered(hub, (&l.repo, pr), |_| false).await?,
+            Some(pr) => crate::pull::Observation::landed(hub, (&l.repo, pr), at, l).await?,
             None => None,
         };
         if let (Some(named), Some(proved)) = (l.issue, &proved)
@@ -1030,10 +1195,28 @@ impl Dispatch {
         task: Task,
         initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
+        self.fold_one(hub, m, fact, task, initial, false).await
+    }
+
+    /// With `replay`, of a lifetime that began before this event, only change
+    /// the row: what was issued for it in the one before is not issued again.
+    async fn fold_one(
+        &self,
+        hub: &dyn Hub,
+        m: &Message,
+        fact: Fact,
+        task: Task,
+        initial: Option<crate::pull::Staged>,
+        replay: bool,
+    ) -> Result<Handled> {
         let tuning = self.tuning.get();
-        let (mut journal, revision) =
-            Journal::load(hub, &task, Some(m.place.seq), tuning.history_reads).await?;
         let trigger = m.place.seq;
+        let load = async || Journal::load(hub, &task, Some(trigger), tuning.history_reads).await;
+        let (mut journal, mut revision) = load().await?;
+        if !replay && journal.row.closing.replay.is_some() {
+            self.replay(hub, &task, trigger).await?;
+            (journal, revision) = load().await?;
+        }
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
         Self::publish_review(hub, &journal.row).await?;
@@ -1065,7 +1248,7 @@ impl Dispatch {
                 Fact::Bound(_, seat) => self.late(hub, &mut journal, &mut rev, seat).await?,
                 Fact::Seat(w) => self.late(hub, &mut journal, &mut rev, w.seat()).await?,
                 Fact::Reopened(_) if journal.row.reopens() => {
-                    self.reopen(hub, &mut journal, &mut rev).await?;
+                    self.reopen(hub, &mut journal, &mut rev, trigger).await?;
                     return Ok(Handled::Done);
                 }
                 Fact::Closed(_, Some(l)) if journal.row.corrects(&l) => {
@@ -1085,14 +1268,23 @@ impl Dispatch {
                 _ if newer => rev = journal.save(hub, Some(rev)).await?,
                 _ => (),
             }
-            if journal.row.reopened_meanwhile() {
-                self.reopen(hub, &mut journal, &mut rev).await?;
+            if journal.row.reopens() {
+                self.reopen(hub, &mut journal, &mut rev, trigger).await?;
             } else {
                 self.close_out(hub, &mut journal, &mut rev).await?;
             }
             return Ok(Handled::Done);
         }
-        if matches!(fact, Fact::Bound(..)) || journal.row.closing.stale(trigger, &fact) {
+        if let Fact::Bound(_, seat) = &fact {
+            // The bridge wrote the bind of a step that had no answer.
+            if let Some(rev) = revision
+                && journal.row.binds_for_operator(seat)
+            {
+                self.resume(hub, &mut journal, rev).await?;
+            }
+            return Ok(Handled::Done);
+        }
+        if journal.row.closing.stale(trigger, &fact) {
             return Ok(Handled::Done);
         }
         let row = &mut journal.row;
@@ -1119,6 +1311,13 @@ impl Dispatch {
                 row.refusals.record(&m.env.id, refusal, now.as_ref());
                 false
             }
+            Fact::Unserved(_, refusal) => {
+                let why = self.unserved(hub, &mut journal, trigger, &refusal).await?;
+                if let Some(why) = why {
+                    return Ok(Handled::Refused(why.into()));
+                }
+                false
+            }
             Fact::Receipt(_, proof) => {
                 row.proofs
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
@@ -1140,10 +1339,12 @@ impl Dispatch {
             }
             Fact::Pull(o) => {
                 let staged = initial.context("missing staged PR")?;
-                if !row.review.knows(o.number) {
-                    row.refusals.absorb(staged.refusals, task.issue);
-                }
-                match row.review.observe(hub, &o, staged.pull).await? {
+                let pull = if row.review.knows(o.number) {
+                    staged.pull
+                } else {
+                    row.absorb(staged)
+                };
+                match row.review.observe(hub, &o, pull).await? {
                     Err(why) => {
                         // It can state the head of a landing all the same.
                         let landed = journal.take_landings(hub, trigger).await?;
@@ -1193,14 +1394,15 @@ impl Dispatch {
             Fact::Lander(a) => {
                 // A drop names the queue's entry, not when it was asked for.
                 if let Some(request) = &a.request
-                    && matches!(a.what, crate::lander::What::Status(_))
+                    && matches!(a.what, crate::lander::What::Status(..))
                 {
                     row.refusals.asked(request, a.seq);
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
                 row.refusals.report(&a, now.as_ref());
-                row.routing.answered(a, now.as_ref());
+                row.refusals.hear(&a, now.as_ref());
+                row.routing.answered(&a);
                 false
             }
             Fact::Closed(_, Some(landing)) => {
@@ -1287,14 +1489,18 @@ impl Dispatch {
             }
         };
         changed |= journal.take_landings(hub, trigger).await?;
-        if attempt {
+        if attempt && replay {
+            // The room is offered once, when all is folded.
+            journal.row.wants_room = true;
+        } else if attempt {
             self.admit(hub, &mut journal, (trigger, false), previous_class)
                 .await?;
         }
         let row = &mut journal.row;
-        if (changed || attempt) && !row.work.ended && row.review.active() {
+        if (changed || attempt) && !replay && !row.work.ended && row.review.active() {
+            let scope = shared.then(|| crate::review::scope(&task));
             row.review
-                .refresh(&task, trigger, shared, &rules(hub).await?, &self.landing);
+                .refresh(&task, trigger, scope, &rules(hub).await?, &self.landing);
         }
         let mut revision = journal.save(hub, revision).await?;
         if journal
@@ -1307,8 +1513,9 @@ impl Dispatch {
             Self::publish_review(hub, &journal.row).await?;
         }
         if journal.row.work.ended {
-            if journal.row.reopened_meanwhile() {
-                self.reopen(hub, &mut journal, &mut revision).await?;
+            if journal.row.reopens() {
+                self.reopen(hub, &mut journal, &mut revision, trigger)
+                    .await?;
             } else {
                 self.close_out(hub, &mut journal, &mut revision).await?;
             }
@@ -1343,6 +1550,16 @@ impl Unit for Dispatch {
             },
             _ => "off: no readable review policy".into(),
         };
+        let starts = match &rules {
+            Ok(r) if r.start_labels.is_empty() => "off: every task in the queue starts".into(),
+            Ok(r) => r
+                .start_labels
+                .iter()
+                .map(|(repo, labels)| format!("{repo}: {}", labels.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; "),
+            Err(_) => "unknown: no readable rules".into(),
+        };
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -1366,115 +1583,31 @@ impl Unit for Dispatch {
         vec![
             check,
             Check::ok("writer-family", writers),
+            Check::ok("start-labels", starts),
             self.tuning.check(),
             crate::again::check(ctx.hub.as_ref()).await,
         ]
     }
+    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        self.tuning.refresh();
+        self.take_step(ctx.hub.as_ref(), req, ov).await
+    }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
-        // A duplicate can arrive while the original delivery is set aside.
-        // Resolve its first EVT place before ordering, dedup or publication.
-        let original = match ctx.hub.fetch(&m.env.id).await {
-            Ok(value) => value,
-            Err(e) => return Handled::Stuck(e.to_string()),
+        let hub = ctx.hub.as_ref();
+        let facts = match self.read(hub, m).await {
+            Ok(facts) => facts,
+            Err(outcome) => return outcome,
         };
-        let writes =
-            |e: &Message| e.body["can_write"] == true || e.body["phase"] == "round-end-done";
-        let m = match &original {
-            Some(first)
-                if first.place.seq <= m.place.seq
-                    && crate::writers::authenticated(first)
-                    && crate::writers::authenticated(m)
-                    && (writes(first) || writes(m)) =>
-            {
-                // The retained ID can resolve before either delivery was
-                // folded. A conflicting copy must invalidate the writer
-                // even if the original has already been acknowledged. Mark
-                // the task each copy claims writer evidence for, which may
-                // differ from the task the other copy names.
-                if first.body != m.body || crate::writers::fixed(first) != crate::writers::fixed(m)
-                {
-                    let mut tasks = Vec::new();
-                    for copy in [first, m] {
-                        if writes(copy)
-                            && let Ok(Fact::Turn(task)) = fact(copy)
-                            && !tasks.contains(&task)
-                        {
-                            tasks.push(task);
-                        }
-                    }
-                    if tasks.is_empty() {
-                        return Handled::Refused("inconsistent event identity".into());
-                    }
-                    for task in tasks {
-                        match self
-                            .handle_fact(ctx.hub.as_ref(), m, Fact::WriterConflict(task))
-                            .await
-                        {
-                            Ok(Handled::Done) => (),
-                            Ok(outcome) => return outcome,
-                            Err(e) => return Handled::Stuck(e.to_string()),
-                        }
-                    }
-                    return Handled::Done;
-                }
-                first
+        for (m, fact) in facts {
+            // Boxed, as each large step below it: a debug build must fit in
+            // the stack of a test's thread.
+            match Box::pin(self.handle_fact(hub, &m, fact)).await {
+                Ok(Handled::Done) => (),
+                Ok(outcome) => return outcome,
+                Err(e) => return Handled::Stuck(e.to_string()),
             }
-            // Two authenticated answers for one target under one EVT ID
-            // contradict each other, in either delivery order. A copy with
-            // the same fixed envelope and body is the original published
-            // again, like an exact copy, and keeps the first place.
-            Some(first)
-                if first.place.seq <= m.place.seq
-                    && (first.env != m.env || first.body != m.body)
-                    && let (Ok(Fact::Receipt(task, one)), Ok(Fact::Receipt(again, other))) =
-                        (fact(first), fact(m))
-                    && task == again =>
-            {
-                if first.env.fixed() == m.env.fixed() && first.body == m.body {
-                    first
-                } else {
-                    let signoff = [first, m]
-                        .iter()
-                        .any(|copy| copy.env.kind == "evt.roles.signoff");
-                    let targets = vec![one.target(), other.target()];
-                    return match self
-                        .handle_fact(
-                            ctx.hub.as_ref(),
-                            m,
-                            Fact::ReceiptConflict(task, signoff, targets),
-                        )
-                        .await
-                    {
-                        Ok(outcome) => outcome,
-                        Err(e) => Handled::Stuck(e.to_string()),
-                    };
-                }
-            }
-            Some(first)
-                if first.env != m.env
-                    || first.body != m.body
-                    || first.place.stream != m.place.stream
-                    || first.place.seq > m.place.seq =>
-            {
-                return Handled::Refused("inconsistent event identity".into());
-            }
-            Some(first) => first,
-            None => m,
-        };
-        let fact = match fact(m) {
-            Ok(Fact::Pull(mut o)) => {
-                o.indexed = original.is_some();
-                Fact::Pull(o)
-            }
-            Ok(f) => f,
-            Err(e) => return Handled::Refused(e.to_string()),
-        };
-        // Boxed, as each large step below it: a debug build must fit in the
-        // stack of a test's thread.
-        match Box::pin(self.handle_fact(ctx.hub.as_ref(), m, fact)).await {
-            Ok(outcome) => outcome,
-            Err(e) => Handled::Stuck(e.to_string()),
         }
+        Handled::Done
     }
 }

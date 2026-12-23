@@ -21,11 +21,25 @@ pub(crate) struct Landing {
     pub base: String,
 }
 
+/// A Ready that the forge adaptor does not act on, as the adaptor wrote it.
+pub(crate) struct Unserved {
+    /// The Ready's event ID.
+    pub ready: String,
+    pub head: String,
+    pub pr: Option<u64>,
+    pub cause: String,
+    /// The worker can put it right.
+    pub worker: bool,
+    pub line: String,
+    pub paths: Vec<String>,
+}
+
 pub(crate) enum Fact {
     Rules,
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
+    Unserved(Task, Unserved),
     Pull(crate::pull::Observation),
     // The lander names the PR. Its task comes from the verified binding.
     Refusal(crate::refusal::Refusal),
@@ -54,6 +68,7 @@ impl Fact {
     pub(crate) fn task(&self) -> Option<&Task> {
         match self {
             Self::Ready(t)
+            | Self::Unserved(t, _)
             | Self::Labelled(t, _)
             | Self::Closed(t, _)
             | Self::Reopened(t)
@@ -313,6 +328,30 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             }
             Ok(Fact::Ready(t))
         }
+        ("evt.forge.refused", 1) => {
+            let a = about()?;
+            ensure!(
+                m.env.sender == "forge"
+                    && a.head.as_deref().is_some_and(commit)
+                    && a.pr != Some(0)
+                    && crate::schema::accepts("evt.forge.refused.v1", b),
+                "invalid refusal of a Ready"
+            );
+            let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+            let refusal = Unserved {
+                ready: text("ready"),
+                head: a.head.clone().context("missing head")?,
+                pr: a.pr,
+                cause: text("cause"),
+                worker: b["to"] == "worker",
+                line: text("line"),
+                paths: match b.get("paths") {
+                    Some(paths) => serde_json::from_value(paths.clone())?,
+                    None => Vec::new(),
+                },
+            };
+            Ok(Fact::Unserved(task(a.issue)?, refusal))
+        }
         ("evt.lander.landed", 1) => {
             let about = about()?;
             ensure!(m.env.sender == "lander", "invalid landing sender");
@@ -448,9 +487,62 @@ pub(crate) struct Step {
     // several, each under its own IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    // An operator's step, which no event gives. Its IDs are its request's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<AskedBy>,
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, String>,
+}
+
+/// The request of an operator's step, `override step TASK assign`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AskedBy {
+    pub request: String,
+    /// The operator's reason, masked and cut.
+    pub reason: String,
+    /// The decision that bound the worker before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+}
+
+impl AskedBy {
+    /// Its part of the step's IDs. A request's own ID can be as long as one
+    /// may be.
+    pub fn key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&self.request));
+        format!("override-{}", &digest[..32])
+    }
+
+    /// Mark a decision as this request's.
+    pub fn mark(&self, body: &mut Value) {
+        body["rule"] = json!("override");
+        body["override"] = json!({"request":self.request});
+        if let Some(old) = &self.supersedes {
+            body["supersedes"] = json!(old);
+        }
+    }
+
+    pub fn note(&self, task: &Task, class: Option<Complexity>) -> Draft {
+        let id = format!("route-{}", self.key());
+        let text = format!(
+            "[coord] Assign {}#{}, by the operator's word: {}",
+            task.repo, task.issue, self.reason
+        );
+        let mut body = json!({"text":text});
+        if let Some(class) = class {
+            body["class"] = json!(class);
+        }
+        Draft::new("note.assign", body)
+            .id(format!("assign-{}", self.key()))
+            .about(About {
+                step: Some(id),
+                repo: Some(task.repo.clone()),
+                issue: Some(task.issue),
+                ..About::default()
+            })
+    }
 }
 
 impl Step {
@@ -459,6 +551,9 @@ impl Step {
     }
 
     fn key(&self) -> String {
+        if let Some(asked) = &self.asked {
+            return asked.key();
+        }
         match &self.scope {
             Some(scope) => format!("{}-{scope}", self.trigger),
             None => self.trigger.to_string(),
@@ -496,12 +591,18 @@ impl Step {
                 event["reason"] = json!(why);
             }
         }
+        if let Some(asked) = &self.asked {
+            asked.mark(&mut event);
+        }
         Draft::new("evt.coordinator.decision", event)
             .v(2)
             .id(self.id())
             .about(self.about())
     }
     pub fn note(&self) -> Draft {
+        if let Some(asked) = &self.asked {
+            return asked.note(&self.worker.task, Some(self.class));
+        }
         let about = About {
             step: Some(self.id()),
             ..self.about()

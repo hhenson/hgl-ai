@@ -63,7 +63,7 @@
       ]
     },
     "full": {
-      "description": "v2: every step, none left out by its path filter. Only a gate or Ready (v2: only a verdict build).",
+      "description": "v2: every step, none left out by its path filter. Only a gate or Ready (v2: only a verdict build). Absent or false on a gate or Ready of the unit `repository` (hgl-ai#3548): `paths` may leave out steps, unless the change touches `recipe.toml` or `tests.toml`. For any other unit no path leaves out a step of a gate or Ready, whatever this says.",
       "type": "boolean"
     },
     "notify": {

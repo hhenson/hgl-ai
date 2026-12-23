@@ -313,15 +313,30 @@ async fn an_event_must_restate_the_request_of_its_build() {
     let good = builder.doc_get(&name).await.unwrap().unwrap();
     let mut unasked = good.value.clone();
     unasked.as_object_mut().unwrap().remove("asked");
-    let at = builder.doc_update(&name, unasked, good.revision).await;
+    let first = builder.doc_update(&name, unasked, good.revision).await;
+    let mut at = first.unwrap();
     refused(&built, "invalid build document").await;
-    // The build and its event agree on a unit that nobody asked for.
-    let mut other = good.value.clone();
-    assert_eq!(other["unit"], built["body"]["unit"]);
-    other["asked"]["request"]["body"]["unit"] = "another".into();
-    let at = builder.doc_update(&name, other, at.unwrap()).await;
-    refused(&built, "build was asked for another unit").await;
-    builder.doc_delete(&name, at.unwrap()).await.unwrap();
+    // The build and its event agree on what nobody asked for.
+    let commit = "c".repeat(40);
+    for (k, v, why) in [
+        ("unit", json!("another"), "build was asked for another unit"),
+        ("issue", json!(8), "build is for another task"),
+        ("repo", json!("other"), "build is for another task"),
+        ("head", json!(commit), "build is of another commit"),
+    ] {
+        let mut other = good.value.clone();
+        assert_ne!(other["asked"]["request"]["body"][k], v);
+        other["asked"]["request"]["body"][k] = v;
+        at = builder.doc_update(&name, other, at).await.unwrap();
+        refused(&built, why).await;
+    }
+    let (mut other, mut moved) = (good.value.clone(), built.clone());
+    other["head"] = commit.clone().into();
+    moved["body"]["head"] = commit.clone().into();
+    moved["env"]["about"]["head"] = commit.into();
+    at = builder.doc_update(&name, other, at).await.unwrap();
+    refused(&moved, "build is of another commit").await;
+    builder.doc_delete(&name, at).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
     // A host that cannot judge the record has to try again.
@@ -511,6 +526,65 @@ async fn an_event_for_another_task_starts_no_run() {
     let starts = events(&p, "evt.tester.run");
     assert_eq!(starts[0].body["task"], json!({"repo":"demo","issue":7}));
     assert_eq!(events(&p, "note.test").len(), 1);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
+/// Refused before there is a run, so the event's own id is free for a right one.
+#[tokio::test]
+async fn an_event_that_restates_its_build_wrongly_leaves_its_run_id_free() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let seat = worker_seat("impl", "demo");
+    let mut good = ready(&p, seat, "20261220-020100-ab0010", "ask-one", &packed).await;
+    let h = p.connect("builder");
+    let name = "doc.builder.build.20261220-020100-ab0010";
+    let mut doc = h.doc_get(name).await.unwrap().unwrap();
+    for v in [&mut good["body"], &mut doc.value] {
+        v["tree"] = "d".repeat(40).into();
+    }
+    h.doc_update(name, doc.value, doc.revision).await.unwrap();
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut places = Vec::new();
+    for (at, v) in [
+        ("/body/tree", json!("c".repeat(40))),
+        ("/body/test_plan", json!([{"name":"unit"}])),
+        ("/env/about/head", json!("c".repeat(40))),
+    ] {
+        let mut wrong = good.clone();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        wrong.pointer_mut(parent).unwrap()[key] = v;
+        places.push(p.give_raw(BUILT, &wrong).unwrap());
+    }
+    places.push(p.give_raw(BUILT, &good).unwrap());
+    let last = places.last().unwrap();
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    let of = |place: &Place| {
+        let mut all = status.handled.iter();
+        all.find(|(at, _, _)| at == place).unwrap().2.clone()
+    };
+    let refused = |why: &str| Handled::Refused(why.into());
+    assert_eq!(
+        places.iter().map(of).collect::<Vec<_>>(),
+        [
+            refused("build is of another tree"),
+            refused("build leaves out other steps than its event says"),
+            refused("build is for another commit of its task"),
+            Handled::Done
+        ]
+    );
+    w.drained().await;
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["status"], "pass");
+    assert_eq!(notes[0].body["tree"], good["body"]["tree"]);
     service.stop().await.unwrap();
     w.shutdown().await;
     server.abort();

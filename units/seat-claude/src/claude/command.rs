@@ -8,6 +8,18 @@ use std::path::{Path, PathBuf};
 
 use hgl_ai_kit::adaptor::proc::CmdSpec;
 
+/// The CLI's own tools that no run gets (hgl-ai#3684): a cloud task that `RemoteTrigger`
+/// creates can get the account's connectors, mail among them; `ListAgents` lists the
+/// account's other sessions.
+const DENIED_TOOLS: &str = "RemoteTrigger,ListAgents";
+
+/// `SendMessage` continues a run's own subagents, and also reaches any other session whose
+/// name it is given. The CLI has no rule for that part, so a hook refuses every address
+/// but `main` (the run itself) and an agentId. It reads the call as JSON, where a quote
+/// inside a text is escaped, so no message can pass for an address. A checkout's settings
+/// could turn hooks off; these come before them.
+const SETTINGS: &str = r#"{"disableAllHooks":false,"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]}]}}"#;
+
 /// What one run needs: v2's `TurnInput`, with the model and effort that the request
 /// names in place of a seat's resolved binding.
 #[derive(Debug, Clone)]
@@ -40,6 +52,12 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
         s(&mut a, &["--resume", id]);
     }
     s(&mut a, &["--permission-mode", "bypassPermissions"]);
+    // No MCP server of the user, the project, a plugin or the account: only those of an
+    // `--mcp-config`, and no role's profile names one (hgl-ai#3661). An older CLI that
+    // does not know the flag fails the run.
+    s(&mut a, &["--strict-mcp-config"]);
+    s(&mut a, &["--disallowedTools", DENIED_TOOLS]);
+    s(&mut a, &["--settings", SETTINGS]);
     for d in t.writable {
         a.push("--add-dir".into());
         a.push(d.into());
@@ -132,6 +150,11 @@ mod tests {
                 "S1",
                 "--permission-mode",
                 "bypassPermissions",
+                "--strict-mcp-config",
+                "--disallowedTools",
+                "RemoteTrigger,ListAgents",
+                "--settings",
+                SETTINGS,
                 "--add-dir",
                 "/w/w1/r-1",
                 "--add-dir",
@@ -152,6 +175,9 @@ mod tests {
         let fresh = strs(&command(Path::new("claude"), &fresh, &[]));
         assert!(!fresh.contains(&"--resume".to_string()));
         assert!(!fresh.contains(&"--effort".to_string()));
+        assert!(fresh.contains(&"--strict-mcp-config".to_string()));
+        assert!(fresh.contains(&DENIED_TOOLS.to_string()));
+        assert!(fresh.contains(&SETTINGS.to_string()));
         // The prompt is never an argument.
         assert!(!fresh.iter().any(|a| a.contains("PROMPT")));
     }

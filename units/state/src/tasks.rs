@@ -210,6 +210,9 @@ pub(super) struct Work {
     landing: bool,
     fixing: bool,
     done: bool,
+    // The queue entry that the last label event allows, kept while the
+    // issue is closed: a reopen with the same labels has no label event.
+    claimable: Option<Value>,
     timeline: Vec<Value>,
     bytes: usize,
     part: usize,
@@ -681,6 +684,13 @@ impl Work {
                     self.finish();
                 }
                 "issue-opened" => {
+                    // Only a reopen queues it again. The forge also reports
+                    // an issue that a landing left open.
+                    if self.row.get("closed_at").is_some()
+                        && let Some(queue) = &self.claimable
+                    {
+                        self.row["queue"] = queue.clone();
+                    }
                     remove(&mut self.row, &["closed_at"]);
                     self.done = false;
                 }
@@ -692,16 +702,15 @@ impl Work {
                     };
                     let priority = has("priority");
                     self.row["priority"] = json!(priority);
-                    if !self.done
-                        && (priority || has("ready"))
+                    let claimable = has("ready")
                         && !["claimed", "blocked", "needs-owner", "pr-ready"]
                             .into_iter()
-                            .any(has)
-                    {
-                        self.row["queue"] =
-                            json!({"priority":priority,"created_at":b["created_at"]})
-                    } else {
-                        remove(&mut self.row, &["queue"]);
+                            .any(has);
+                    self.claimable = claimable
+                        .then(|| json!({"priority":priority,"created_at":b["created_at"]}));
+                    match &self.claimable {
+                        Some(queue) if !self.done => self.row["queue"] = queue.clone(),
+                        _ => remove(&mut self.row, &["queue"]),
                     }
                 }
                 _ => {}

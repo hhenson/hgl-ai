@@ -63,7 +63,7 @@ async fn hold(hub: &Arc<dyn Hub>, id: &str) -> Value {
     hub.doc_get(&key).await.unwrap().unwrap().value["hold"].clone()
 }
 
-fn bound(bus: &MemoryHub) -> usize {
+pub(super) fn bound(bus: &MemoryHub) -> usize {
     bus.stored()
         .into_iter()
         .filter(|m| m.subject == "evt.forge.pr" && m.decode().unwrap().body["whole"] == true)
@@ -72,7 +72,7 @@ fn bound(bus: &MemoryHub) -> usize {
 
 /// The kit defers each Ready while the forge is down. Nothing advances the
 /// clock, so no retry here comes from a backoff.
-async fn deferred(bus: &MemoryHub, ingress: &Arc<Ingress>, ids: &[&str]) -> Running {
+pub(super) async fn deferred(bus: &MemoryHub, ingress: &Arc<Ingress>, ids: &[&str]) -> Running {
     let mut running = serve(ingress).await;
     for id in ids {
         send(bus, id).await;

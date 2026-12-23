@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "evt.forge.refused: the forge adaptor does not act on a Ready (evt.roles.ready): it opens or updates no pull request for it. No v2 source (hgl-ai#3606). The envelope's about is the Ready's: repo, issue and head, and pr where the Ready has one. A Ready that the adaptor will try again is not refused and has no such event.",
+  "properties": {
+    "ready": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The envelope id of the evt.roles.ready that is refused."
+    },
+    "cause": {
+      "type": "string",
+      "enum": [
+        "not-served",
+        "unbound",
+        "no-scope",
+        "outside",
+        "branch",
+        "moved",
+        "comparison",
+        "closed",
+        "forge"
+      ],
+      "description": "Why. not-served: the adaptor's settings have no row for this repository. unbound: the worker has no binding on the host that sent the Ready. no-scope: no label of the issue has a row that allows paths. outside: a changed path is outside what the issue's labels allow. branch: the branch is `main` or another task's, or it has a pull request that is not this task's. moved: the branch is no longer at the Ready's head. comparison: the change against its base is empty, or it cannot be compared whole. closed: the issue is not open. forge: the forge refused the write."
+    },
+    "to": {
+      "type": "string",
+      "enum": [
+        "worker",
+        "operator"
+      ],
+      "description": "Who can put it right: the worker that sent the Ready, or the operator."
+    },
+    "line": {
+      "type": "string",
+      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+      "description": "One line for a person: what is wrong and what to do."
+    },
+    "paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A path in the repository, as evt.forge.pr `files` has it."
+      },
+      "description": "Only with the cause outside: the first changed paths that are outside, at most 20. The schema has no word for a list's length, so the adaptor keeps to it."
+    }
+  },
+  "required": [
+    "ready",
+    "cause",
+    "to",
+    "line"
+  ]
+}

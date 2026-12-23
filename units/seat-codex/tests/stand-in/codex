@@ -72,9 +72,14 @@ esac
 grep -q acct-fixture-0001 "$CODEX_HOME/auth.json"
 resume=no
 if [ "$1" = resume ]; then resume=yes; shift; fi
-[ "$1" = --json ] && [ "$2" = --strict-config ] && [ "$3" = -m ] || exit 2
-model=$4
-shift 4
+[ "$1" = --json ] && [ "$2" = --strict-config ] || exit 2
+shift 2
+# hgl-ai#3661: no run may have the account's apps, a plugin or the user's MCP servers.
+[ "$1 $2 $3 $4 $5" = "--disable apps --disable plugins --ignore-user-config" ] || exit 2
+shift 5
+[ "$1" = -m ] || exit 2
+model=$2
+shift 2
 [ "$1" = -c ] && [ "$2" = 'cli_auth_credentials_store="file"' ] || exit 2
 while [ "$1" = -c ]; do
   case "$2" in *permissions*|*sandbox*) exit 2 ;; esac

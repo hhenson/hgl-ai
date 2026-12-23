@@ -48,7 +48,10 @@ One loop for each repository of the landing settings, beside the kit's service:
 before it is stated. After an interruption that same refusal is stated, even
 if its reason has gone, and the ask cannot land. What can still change
 (a missing review, a freeze, a hold label, an open question) is a status and the
-ask waits.
+ask waits. Where the gate's work was not run, `ids` names the build or test run.
+
+The reply to an accepted ask names the entry that took it, `request`: its own,
+or the older one for the same head that it joined.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
@@ -77,14 +80,36 @@ change cannot choose its own. The rows are read again at each check of an attemp
 | the same | any other | refused: `no gate covers PATH` |
 
 - The row covers the prefixes in its `paths`, or every path if it has no `paths`. That
-  also holds where it is the only row. An empty prefix makes the file invalid.
+  also holds where it is the only row. An empty prefix makes the file invalid. An entry
+  that names a file is a prefix too: `README.md` covers `README.md.old`.
 - A path of `units/repository/`, `units/kit/` or `units/contracts/` is refused: the names
   are reserved (`contracts/README.md`). A change that needs two gates is refused.
 - **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
   ask goes on once the owner has set it. That is a repository with no row, and one with
   only `repository` whose `main` or merge has a `units/*/unit.toml`.
+- The gate of `repository` can leave out steps ([below](#a-step-left-out)).
 - The unit `repository` has its `tests.toml` at the root. The status names it, and
   `evt.lander.landed` has empty `units`: nothing is deployed from it.
+
+### A step left out
+
+For the unit `repository` alone (#3548, #3594). The gate is asked with `full: false`,
+and the builder can leave out a step of either recipe file by its `paths`
+(`selection: "unrelated"`) or its `on` (`trigger_skip`). Its record names what the
+tests run, `test_plan`. The lander checks that the records agree. It does not plan again.
+
+- The run has the rows of the plan, one for one, with the same words, and its `full` is
+  false if a path left out a step. A name twice in a plan fails. Without a plan every
+  test step passed. A build or run in which nothing ran counts only by a plan.
+- A build step that ran can say why it was chosen (`matched`, `required`). One that ran on
+  chosen paths only (`changed_paths`) never counts.
+- If a path left out a step, `compared` is the staged main, in the statement and in the
+  work behind it, and the change touches neither `recipe.toml` nor `tests.toml`.
+- **A release cut** is a change to a path of `[release]` in the merge's `tests.toml`, by
+  the lander's own comparison of the staged main with the merge. It needs a plan, and each
+  step of `[release]` that the plan has, at least one, passed.
+- If that table or comparison cannot be read, no pass counts and no gate is asked. Line 5
+  has the reason.
 
 ### Risk
 
@@ -115,7 +140,9 @@ document shows its removal by the owner of the pull request's repository.
 - A pull request with a label of `hold_labels`, in whatever case, does not land:
   line 7 `fails` and names the label. The ask waits, asks for no gate, and goes on
   once the label is off. Both checks of an attempt read the labels from this
-  document, and its revision is the last read before the push. `owner_question_labels`
+  document, and its revision is the last read before the push. Each check also
+  reads `hold_labels` as it is then, and a list that changed after the second
+  check stops the push (#3389). `owner_question_labels`
   does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
   of the task do not count here.
 - The task counts for `risk-high` and for owner questions, also where it moved to
@@ -208,6 +235,8 @@ lease. `hub` needs a restart.
 
 ## Operator commands
 
+`pending`, `override` and `serve` also take the leading `land` that the front
+passes on. `land` alone is refused and never starts the service.
 `override` alone lists the ways. Use `override merge REPO#PR HEAD` or
 `override drop REPO#PR HEAD --at REVISION --ask-id LAND_ID` with the values
 from `pending`. The kit also supports `skip ID` and `unskip ID`. Each request

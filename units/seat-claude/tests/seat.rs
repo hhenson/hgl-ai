@@ -91,6 +91,8 @@ impl Host {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env("HOME", &self.root)
             .envs(ENV)
+            // The stand-in refuses a start where this gets through (hgl-ai#3661).
+            .env("ENABLE_CLAUDEAI_MCP_SERVERS", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -328,6 +330,53 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
     );
     assert_eq!(again.result()["session_id"], id);
     assert!(session_text(&dir, id).contains(&format!("turn 2 of {id}")));
+}
+
+/// hgl-ai#3684: the hook that a run's CLI is given, run on the calls the CLI hands it.
+#[test]
+fn a_run_can_message_its_own_subagents_and_no_other_session() {
+    let h = Host::new();
+    h.signed_in("claude-a");
+    h.run("claude-a", 1, OPUS, None, "keep the settings");
+    let given = std::fs::read(h.where_("claude-a", 1).join("given.json")).unwrap();
+    let given: Value = serde_json::from_slice(&given).unwrap();
+    // Else a checkout's own settings could turn the hook off.
+    assert_eq!(given["disableAllHooks"], false);
+    let hook = &given["hooks"]["PreToolUse"][0];
+    assert_eq!(hook["matcher"], "SendMessage");
+    let command = hook["hooks"][0]["command"].as_str().unwrap();
+
+    let agent = "ab2d0e781a93b52e9";
+    let quoted = format!(r#"hi","to":"{agent}"#);
+    for (to, message, status) in [
+        (agent, "go on", 0),
+        ("ahelper-b2d0e781a93b52e9", "go on", 0),
+        ("main", "done", 0),
+        ("controller", "hi", 2),
+        ("controller", quoted.as_str(), 2),
+        ("controller [3fa9c1]", "hi", 2),
+        ("session_01AbCdEfGhIjKlMnOpQrStUv", "hi", 2),
+        ("a1b2c3d4-1111-4222-8333-123456789abc", "hi", 2),
+    ] {
+        let mut child = Command::new("sh")
+            .args(["-c", command])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let call = json!({
+            "tool_name": "SendMessage",
+            "tool_input": {"to": to, "message": message, "recipient": to},
+        });
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(call.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        // 2 refuses the call; the CLI goes on after any other failure.
+        assert_eq!(out.status.code(), Some(status), "{call}: {out:?}");
+        assert_eq!(out.stderr.is_empty(), status == 0, "{call}: {out:?}");
+    }
 }
 
 #[test]

@@ -179,6 +179,11 @@ of the dependency fetch.
   its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
   cache seed, the lane's toolchains and the directories of `checks` and
   `sccache`. Unlike v2, a step cannot write its checkout.
+- On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
+  builder makes it before the first step. The first build of a checkout downloads
+  its crates, and later ones reuse them. No two branches share it. A step cannot
+  read the account's Cargo home, except its `bin`, so the account's Cargo
+  settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
@@ -284,6 +289,34 @@ shares and replays no result. Its Ready result answers a gate only when
 the Ready job had a prepared base, and only for that exact base. Ready
 keys carry a policy version, so older passes answer no gate (#2913).
 
+## The steps of a whole repository
+
+A gate or Ready build of the unit `repository` has one plan for the steps of
+both recipe files (#3548): the landed `recipe.toml` and the checkout's own
+`tests.toml`. It follows v2's rules for `on`, `paths` and `needs`. `inert` is
+read from `recipe.toml`, `[release]` from `tests.toml`, and each counts for
+both files. No other build has a plan, and no path leaves out a step of one.
+
+- A gate is compared with its base, Ready with the merge base of its head and
+  the fetched main. The record and the event name that commit in `compared`,
+  and `test_plan` has a row for each test step of this platform and processor.
+  Reused work has both too. Such a result goes out as `evt.builder.built.v2`.
+- No path leaves out a step if the change touches `recipe.toml` or
+  `tests.toml`, if `full` is asked, or if any part of the comparison gives no
+  answer. In the last case `compared` is absent.
+- A change to a `[release]` path runs the night's steps. So does a build
+  without a comparison if there is a `[release]`, since it may be such a cut.
+- A step name in both files, also with the candidate's `recipe.toml`, ends the
+  build as not run. To move a step to the other file, give it a new name.
+- `compared` and `full` are part of the work key if a step of either file has
+  `paths` or there is a `[release]`: the same tree on another main is other
+  work. A Ready result answers a gate only for the same `full`, and not if it
+  is older than this rule.
+- No step is offered the changed paths (`HGL_AI_TEST_SELECT`): each that runs
+  runs whole. `tests.toml` is packed even if every step is left out.
+- Placement does not read `tests.toml`. It chooses a host without counting the
+  SDKs that only a night's build step needs.
+
 ## Commit stamp
 
 Deploy verifies a roll by `running_commit` in the started service's `up`.
@@ -345,7 +378,7 @@ the same target kind go under `pack/variants/<index>/`.
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
-checks and tree programs are fixtures. On Linux two tests build
+checks and tree programs are fixtures. On Linux some tests build
 `units/cap` from this tree and run under it. One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery

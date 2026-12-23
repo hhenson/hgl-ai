@@ -584,7 +584,9 @@ impl Journal {
         };
         let attempt = Attempt::new(&record.primary, &record.nonce, Some(land));
         let next = remote.mark(&record.mark, &attempt).await?;
-        current.settled(gate.settings, &rules, &record.ask.repo, hub.clock().now())?;
+        let holds = (gate.hold_labels)();
+        let now = hub.clock().now();
+        current.settled(gate.settings, &rules, &record.ask.repo, now, &holds)?;
         // One delivered since the tail read is known, though the documents do
         // not show it yet.
         ensure!(!(gate.news)(), "news of the change during the last checks");

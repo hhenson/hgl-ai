@@ -23,6 +23,40 @@ pub(super) struct Handler {
     /// The command's turn, which its warnings name.
     pub job: String,
     warning: Arc<Mutex<Option<String>>>,
+    said: Mutex<Said>,
+}
+
+/// What became of the turn's messages, by its relay and by its result, as far
+/// as the end states it ([`work::ended`]).
+#[derive(Clone, Default)]
+pub(super) struct Said {
+    /// A role event but `run` went out, or may have.
+    pub spoke: bool,
+    /// The build and test runs that their service refused.
+    pub refused: Vec<Value>,
+}
+
+impl Said {
+    fn note(&mut self, kind: &str, sent: &Result<Value>) {
+        match (kind, sent) {
+            ("req.builder.run" | "req.tester.run", Ok(reply)) if reply["state"] == "refused" => {
+                let reason = reply["reason"].as_str().unwrap_or_default();
+                self.refused.push(json!({"id":reply["id"],"kind":kind,
+                    "reason":redact::single_line(reason, 512)}));
+            }
+            // Usage says nothing of the work.
+            ("evt.roles.run", _) => {}
+            (_, Ok(_)) => self.spoke |= kind.starts_with("evt.roles."),
+            // Only a check here or a denial shows that nothing went out.
+            (_, Err(error)) => {
+                let unknown = error.is::<requests::Unknown>()
+                    || error
+                        .downcast_ref::<kit::HubError>()
+                        .is_some_and(|e| !matches!(e, kit::HubError::Denied { .. }));
+                self.spoke |= unknown && kind.starts_with("evt.roles.");
+            }
+        }
+    }
 }
 
 // A control seat cannot send a worker's report, distillation, Ready or
@@ -67,7 +101,12 @@ impl Handler {
             turn,
             job,
             warning,
+            said: Default::default(),
         }
+    }
+
+    pub fn said(&self) -> Said {
+        self.said.lock().unwrap().clone()
     }
 
     /// Nothing goes out for a turn that the document no longer shows, as
@@ -262,6 +301,13 @@ impl Handler {
     /// Send under `stable` where it is given: a note already on the hub under
     /// it is not sent again (a close that runs again sends each layer once).
     pub async fn send_as(&self, message: &Value, stable: Option<String>) -> Result<Value> {
+        let sent = self.send_checked(message, stable).await;
+        let kind = message["kind"].as_str().unwrap_or_default();
+        self.said.lock().unwrap().note(kind, &sent);
+        sent
+    }
+
+    async fn send_checked(&self, message: &Value, stable: Option<String>) -> Result<Value> {
         self.current().await?;
         let kind = message["kind"].as_str().context("no kind")?;
         let v = version(&self.cfg.role, kind).context("role may not send this kind")?;
@@ -796,6 +842,78 @@ mod relay_tests {
         hub.doc_update(&key, next, live.revision).await.unwrap();
         // Prepared, it goes and waits for its reply.
         assert!(handler.send(&request).now_or_never().is_none());
+    }
+
+    /// Refused at the relay or from the result, a run is kept for the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_run_is_kept_with_its_reason_masked_and_cut() {
+        let (p, mut handler) = bound_relay().await;
+        let turn = "20261219T120000Z-one-debug-demo-12-1";
+        (handler.turn, handler.job) = (turn.into(), turn.into());
+        let key = seat::document("worker.debug.demo.12");
+        let live = handler.bus.hub.doc_get(&key).await.unwrap().unwrap();
+        let mut next = live.value;
+        next["bindings"][0]["step"] = json!("s");
+        next["bindings"][0]["request"] = json!("r");
+        next["turn"]["id"] = json!(turn);
+        next["turn"]["binding"] = json!(1);
+        next["turn"]["prepared"] = json!({});
+        let hub = &handler.bus.hub;
+        hub.doc_update(&key, next, live.revision).await.unwrap();
+        let builder = p.connect(&p.identity("builder"));
+        let mut requests = builder.requests("builder").await.unwrap();
+        let ask = json!({"kind":"req.builder.run","about":{"repo":"demo","issue":12},
+            "body":{"id":"20261219-085000-4c2a19","repo":"demo","issue":12,
+                "head":"1".repeat(40),"purpose":"iterate","unit":"demo"}});
+        let reason = format!("token=abcdef0123456789\n{}", "é".repeat(600));
+        let answer = async {
+            let asked = requests.next().await.unwrap().unwrap();
+            let m = asked.message.clone().unwrap();
+            let reply = json!({"id":m.env.id,"state":"refused","reason":reason});
+            builder.answer(&m, reply).await.unwrap();
+            m.env.id
+        };
+        let send = async { handler.send(&ask).await.unwrap() };
+        let (sent, id) = tokio::join!(send, answer);
+        assert_eq!(sent["state"], "refused");
+        let said = handler.said();
+        assert!(!said.spoke);
+        assert_eq!(said.refused.len(), 1);
+        let row = &said.refused[0];
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["kind"], "req.builder.run");
+        let kept = row["reason"].as_str().unwrap();
+        assert!(kept.starts_with("[redacted]\\né"), "{kept}");
+        assert!(kept.len() <= 512 && kept.ends_with('…'), "{kept}");
+    }
+
+    #[test]
+    fn a_role_event_counts_as_sent_unless_nothing_can_have_gone_out() {
+        let spoke = |kind: &str, sent: Result<Value>| {
+            let mut said = Said::default();
+            said.note(kind, &sent);
+            assert!(said.refused.is_empty());
+            said.spoke
+        };
+        let ok = || Ok(json!({"id":"one"}));
+        assert!(spoke("evt.roles.blocked", ok()));
+        assert!(!spoke("evt.roles.run", ok()));
+        assert!(!spoke("note.distil", ok()));
+        let accepted = json!({"id":"one","state":"accepted"});
+        assert!(!spoke("req.builder.run", Ok(accepted)));
+        let denied = kit::HubError::Denied {
+            subject: "evt".into(),
+            who: "bridge".into(),
+        };
+        let away = kit::HubError::Unreachable {
+            url: "memory".into(),
+            reason: "away".into(),
+        };
+        assert!(!spoke("evt.roles.ready", Err(denied.into())));
+        assert!(!spoke("evt.roles.ready", Err(anyhow::anyhow!("invalid"))));
+        assert!(spoke("evt.roles.ready", Err(away.into())));
+        let unknown = requests::Unknown("one".into());
+        assert!(spoke("evt.roles.question", Err(unknown.into())));
     }
 
     /// Topic 12 may ask nothing about task 13: the answer would be 13's, and

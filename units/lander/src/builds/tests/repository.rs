@@ -1,0 +1,380 @@
+//! The unit `repository`: what its plan may leave out, and what still holds.
+use super::*;
+use crate::{
+    landing::Staged,
+    plan::{self, State},
+    queue::LandAsk,
+};
+
+const RELEASE: &str = "[release]\npaths=['docs/releases']\nsteps=['full','mac-full']\n\
+                       [[step]]\nname='full'\n[[step]]\nname='mac-full'\n";
+
+fn change(tests: &str, paths: &[&str]) -> Result<Change> {
+    Change::of(tests, &paths.iter().map(|p| p.to_string()).collect())
+}
+
+fn by_path(name: &str) -> Value {
+    json!({"name":name,"selection":"unrelated"})
+}
+
+fn by_on(name: &str) -> Value {
+    json!({"name":name,"trigger_skip":"trigger-mismatch"})
+}
+
+/// What the tester records for these rows.
+fn ran(plan: &Value) -> Value {
+    let row = |row: &Value| {
+        let mut row = row.clone();
+        let runs = row.as_object().unwrap().len() == 1;
+        row["status"] = json!(if runs { "pass" } else { "skipped" });
+        row
+    };
+    plan.as_array().unwrap().iter().map(row).collect()
+}
+
+impl Gate {
+    /// The records of [Gate::new] for a whole repository, without a plan.
+    fn whole() -> Self {
+        let mut g = Self::new();
+        g.unit = "repository";
+        g.change = Some(change("", &["src/a"]).unwrap());
+        for d in [&mut g.build, &mut g.maker] {
+            d["asked"]["request"]["body"]["unit"] = json!("repository");
+            d["asked"]["request"]["body"]["full"] = json!(false);
+        }
+        for d in [&mut g.run, &mut g.tested] {
+            d["asked"]["event"]["unit"] = json!("repository");
+        }
+        g.builds("unit", json!("repository"));
+        g.runs("unit", json!("repository"));
+        g
+    }
+
+    fn planned(plan: Value) -> Self {
+        let mut g = Self::whole();
+        let full = plan.as_array().unwrap().iter();
+        let full = full.clone().all(|row| row.get("selection").is_none());
+        g.builds("compared", g.build["base_sha"].clone());
+        g.runs("steps", ran(&plan));
+        g.runs("full", json!(full));
+        g.builds("test_plan", plan);
+        g
+    }
+
+    /// In the statement, its record and the work behind it.
+    fn builds(&mut self, key: &str, value: Value) {
+        for d in [&mut self.built.body, &mut self.build, &mut self.maker] {
+            d[key] = value.clone();
+        }
+    }
+
+    fn runs(&mut self, key: &str, value: Value) {
+        for d in [&mut self.verdict.body, &mut self.run, &mut self.tested] {
+            d[key] = value.clone();
+        }
+    }
+
+    fn without(&mut self, key: &str) {
+        for d in [&mut self.built.body, &mut self.build, &mut self.maker] {
+            d.as_object_mut().unwrap().remove(key);
+        }
+    }
+
+    async fn refused(&self, why: &str) {
+        let e = self.pass().await.expect_err(why).to_string();
+        assert!(e.contains(why), "{e}, not {why}");
+    }
+}
+
+#[tokio::test]
+async fn work_without_a_plan_proves_a_gate_only_with_every_step() {
+    let mut g = Gate::whole();
+    g.pass().await.unwrap();
+    // A build before the plans made no comparison to choose steps by.
+    g.change = Some(change("", &["recipe.toml", "tests.toml"]).unwrap());
+    g.pass().await.unwrap();
+    g.change = None;
+    g.refused("the change was not compared").await;
+    for row in [by_path("docs"), by_on("docs")] {
+        let mut g = Gate::whole();
+        g.runs("steps", ran(&json!([{"name":"unit"}, row])));
+        g.refused("the tests differ from their plan").await;
+    }
+    let mut g = Gate::whole();
+    g.runs("full", json!(false));
+    g.refused("`full` of the tests").await;
+}
+
+#[tokio::test]
+async fn a_run_has_the_rows_of_its_plan_one_for_one() {
+    let plan = json!([{"name":"unit"}, by_path("docs"), by_on("full")]);
+    Gate::planned(plan.clone()).pass().await.unwrap();
+    let mut g = Gate::planned(plan.clone());
+    let mut turned = ran(&plan);
+    turned.as_array_mut().unwrap().reverse();
+    g.runs("steps", turned);
+    g.pass().await.unwrap();
+    for steps in [
+        json!([{"name":"unit"}, by_path("docs")]),
+        json!([{"name":"unit"}, by_path("docs"), by_on("full"), {"name":"more"}]),
+        json!([{"name":"unit"}, by_path("docs"), {"name":"full"}]),
+        json!([{"name":"unit"}, by_path("docs"), by_path("full")]),
+        json!([by_on("unit"), by_path("docs"), by_on("full")]),
+        json!([{"name":"other"}, by_path("docs"), by_on("full")]),
+        json!([{"name":"unit"}, by_path("docs"),
+            {"name":"full","trigger_skip":"main-only"}]),
+    ] {
+        let mut g = Gate::planned(plan.clone());
+        g.runs("steps", ran(&steps));
+        g.refused("the tests differ from their plan").await;
+    }
+}
+
+#[tokio::test]
+async fn the_full_of_a_run_agrees_with_its_plan() {
+    for (row, full) in [(by_path("docs"), false), (by_on("docs"), true)] {
+        let mut g = Gate::planned(json!([{"name":"unit"}, row]));
+        assert_eq!(g.run["full"], full);
+        g.pass().await.unwrap();
+        g.runs("full", json!(!full));
+        g.refused("`full` of the tests").await;
+        // Also where only the verdict says so.
+        g.runs("full", json!(full));
+        g.verdict.body["full"] = json!(!full);
+        g.refused("`full` of the tests").await;
+    }
+}
+
+#[tokio::test]
+async fn a_plan_can_leave_out_every_step_and_no_step_can_be_missing() {
+    let mut g = Gate::planned(json!([by_path("unit"), by_on("full")]));
+    g.pass().await.unwrap();
+    // A change of a file that no step reads: no build step ran either.
+    let out = json!([{"name":"compile","status":"skipped","selection":"unrelated"}]);
+    g.builds("steps", out);
+    g.pass().await.unwrap();
+    g.without("test_plan");
+    assert!(g.pass().await.is_err());
+    for empty in [true, false] {
+        let mut g = Gate::planned(json!([]));
+        if empty {
+            g.builds("steps", json!([]));
+        }
+        assert!(g.pass().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_name_twice_in_a_plan_fails_the_proof() {
+    let g = Gate::planned(json!([{"name":"unit"}, {"name":"unit"}]));
+    g.refused("names a step twice").await;
+}
+
+#[tokio::test]
+async fn a_path_leaves_out_a_step_only_by_a_comparison_with_the_staged_main() {
+    let why = "a comparison with another commit";
+    let old = json!("e".repeat(40));
+    let build_step = json!([{"name":"compile","status":"pass","selection":"matched"},
+        {"name":"docs","status":"skipped","selection":"unrelated"}]);
+    for by_test in [true, false] {
+        let gate = || {
+            let row = if by_test {
+                by_path("docs")
+            } else {
+                by_on("docs")
+            };
+            let mut g = Gate::planned(json!([{"name":"unit"}, row]));
+            if !by_test {
+                g.builds("steps", build_step.clone());
+            }
+            g
+        };
+        gate().pass().await.unwrap();
+        let mut g = gate();
+        g.maker["compared"] = old.clone();
+        g.refused(why).await;
+        let mut g = gate();
+        for d in [&mut g.built.body, &mut g.build] {
+            d["compared"] = old.clone();
+        }
+        g.refused(why).await;
+        let mut g = gate();
+        g.without("compared");
+        g.refused(why).await;
+        for file in ["recipe.toml", "tests.toml"] {
+            let mut g = gate();
+            g.change = Some(change("", &["src/a", file]).unwrap());
+            g.refused("touches a recipe file").await;
+        }
+        let mut g = gate();
+        g.change = Some(change("", &["docs/recipe.toml"]).unwrap());
+        g.pass().await.unwrap();
+    }
+    // No path left out a step, so what it was compared with is nothing here.
+    let mut g = Gate::planned(json!([{"name":"unit"}, by_on("full")]));
+    g.builds("compared", old);
+    g.pass().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_event_cannot_name_another_plan_than_its_record() {
+    for (key, value) in [
+        ("compared", json!("e".repeat(40))),
+        ("test_plan", json!([{"name":"unit"}])),
+    ] {
+        let mut g = Gate::planned(json!([{"name":"unit"}, by_on("full")]));
+        g.build[key] = value;
+        g.refused("event differs from record").await;
+    }
+}
+
+#[tokio::test]
+async fn a_build_step_of_a_repository_can_say_which_paths_chose_it() {
+    for (valid, row) in [
+        (true, json!({"status":"pass","selection":"matched"})),
+        (true, json!({"status":"pass","selection":"required"})),
+        (true, json!({"status":"pass","selection":"nightly"})),
+        (true, json!({"status":"skipped","selection":"unrelated"})),
+        (
+            false,
+            json!({"status":"pass","selection":"matched","changed_paths":1}),
+        ),
+        (false, json!({"status":"pass","selection":"unrelated"})),
+        (false, json!({"status":"skipped","selection":"matched"})),
+        (
+            false,
+            json!({"status":"skipped","selection":"unrelated","changed_paths":0}),
+        ),
+        (
+            false,
+            json!({"status":"skipped","selection":"unrelated","trigger_skip":"main-only"}),
+        ),
+        (
+            false,
+            json!({"status":"skipped","selection":"unrelated","reason":"stopped"}),
+        ),
+        (false, json!({"status":"skipped"})),
+    ] {
+        let mut row = row;
+        row["name"] = json!("docs");
+        let steps = json!([{"name":"compile","status":"pass"}, row]);
+        let mut g = Gate::planned(json!([{"name":"unit"}]));
+        g.builds("steps", steps.clone());
+        assert_eq!(g.pass().await.is_ok(), valid, "{row}");
+        // For every other unit a path leaves out nothing, whatever the build says.
+        let mut g = Gate::new();
+        g.builds("compared", g.build["base_sha"].clone());
+        g.builds("test_plan", json!([{"name":"unit"}]));
+        g.pass().await.unwrap();
+        g.builds("steps", steps);
+        assert!(g.pass().await.is_err(), "{row}");
+    }
+    let mut g = Gate::new();
+    g.builds("compared", g.build["base_sha"].clone());
+    g.builds("test_plan", json!([{"name":"unit"}, by_on("full")]));
+    g.runs("steps", ran(&json!([{"name":"unit"}, by_on("full")])));
+    assert!(g.pass().await.is_err());
+    // Nor may the gate of another unit be asked for less than every step.
+    let mut g = Gate::new();
+    g.build["asked"]["request"]["body"]["full"] = json!(false);
+    g.refused("wrong build scope").await;
+}
+
+#[tokio::test]
+async fn a_release_cut_is_proved_by_its_steps_and_not_by_the_comparison() {
+    let cut = &["docs/releases/1.md"];
+    let gate = |plan: Value, compared: bool, paths: &[&str]| {
+        let mut g = Gate::planned(plan);
+        g.change = Some(change(RELEASE, paths).unwrap());
+        if !compared {
+            g.without("compared");
+        }
+        g
+    };
+    for compared in [true, false] {
+        let out = json!([{"name":"unit"}, by_on("full")]);
+        let g = gate(out.clone(), compared, cut);
+        g.refused("[release] steps did not pass").await;
+        // The same plan is right for a change of no release path.
+        for other in ["docs/releases-old.md", "docs"] {
+            gate(out.clone(), compared, &[other]).pass().await.unwrap();
+        }
+        // `mac-full` has no row on this platform.
+        let all = json!([{"name":"unit"}, {"name":"full"}]);
+        gate(all, compared, cut).pass().await.unwrap();
+        let none = gate(json!([{"name":"unit"}]), compared, cut);
+        none.refused("no step of [release]").await;
+    }
+    let one = json!([{"name":"full"}, by_on("mac-full")]);
+    let g = gate(one, true, cut);
+    g.refused("[release] steps did not pass").await;
+    let g = gate(json!([{"name":"unit"}, by_path("full")]), true, cut);
+    g.refused("[release] steps did not pass").await;
+    let mut g = Gate::whole();
+    g.change = Some(change(RELEASE, cut).unwrap());
+    g.runs("steps", ran(&json!([{"name":"unit"}, {"name":"full"}])));
+    g.refused("a release cut without a test plan").await;
+}
+
+#[test]
+fn a_release_table_that_cannot_be_read_is_no_change_at_all() {
+    let steps = "[[step]]\nname='full'\n";
+    for table in [
+        "[release]\n",
+        "[release]\npaths='docs'\nsteps=['full']\n",
+        "[release]\npaths=[]\nsteps=['full']\n",
+        "[release]\npaths=['docs']\nsteps=[]\n",
+        "[release]\npaths=['docs']\nsteps=['other']\n",
+        "[release]\npaths=['docs/**']\nsteps=['full']\n",
+        "[release]\npaths=['docs/']\nsteps=['full']\n",
+        "[release]\npaths=['../docs']\nsteps=['full']\n",
+        "[release",
+    ] {
+        let e = change(&format!("{table}{steps}"), &["src/a"]).unwrap_err();
+        assert!(e.to_string().contains("cannot be read"), "{table}: {e}");
+    }
+    change(steps, &["src/a"]).unwrap();
+}
+
+/// Whoever asked for the statement, the work behind it was compared with an
+/// older main.
+#[tokio::test]
+async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
+    for behind in [false, true] {
+        let mut g = Gate::planned(json!([{"name":"unit"}, by_path("docs")]));
+        if behind {
+            g.maker["compared"] = json!("e".repeat(40));
+        }
+        assert_eq!(g.maker["purpose"], "ready");
+        let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":11,"issue":7,
+            "head":g.build["head"],"asked_at":"20261218T000000Z","request":"land-1",
+            "revision":1}))
+        .unwrap();
+        let staged = Staged {
+            pr: 11,
+            main: string(&g.build["base_sha"]).into(),
+            head: ask.head.clone(),
+            tree: string(&g.build["tree"]).into(),
+            merge: "d".repeat(40),
+        };
+        let gate = plan::Gate {
+            ask: &ask,
+            staged: &staged,
+            unit: g.unit,
+            test_recipe: 7,
+            change: g.change.as_ref(),
+            originals: &[&g.built, &g.verdict],
+            after: 0,
+        };
+        let hub = g.hub().await.connect("lander");
+        match gate.state(&hub, "linux-x86_64").await.unwrap() {
+            State::Pass(work) => assert!(!behind && work.build == g.built.place.seq),
+            State::Open(request) => {
+                assert!(behind);
+                assert_eq!(request.body["full"], false);
+                assert!(accepts("req.builder.run.v2", &request.body));
+            }
+            State::Testing(id) => panic!("{id}"),
+        }
+    }
+}

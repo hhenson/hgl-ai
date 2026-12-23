@@ -44,16 +44,19 @@ fn build_doc(p: &Player, event: &Value) -> Value {
     if ask.is_string() {
         doc["asked"] = of("ready-worker.json");
         let body = &mut doc["asked"]["request"]["body"];
-        for k in ["purpose", "unit", "test", "for"] {
+        for k in ["purpose", "unit", "test", "for", "head"] {
             if let Some(v) = event["body"].get(k) {
                 body[k] = v.clone();
             }
         }
+        for k in ["repo", "issue"] {
+            body[k] = event["env"]["about"][k].clone();
+        }
         let env = doc["asked"]["request"]["env"].as_object_mut().unwrap();
         env.insert("id".into(), ask.clone());
-        for k in ["repo", "issue"] {
-            env["about"][k] = event["env"]["about"][k].clone();
-        }
+        let mut about = event["env"]["about"].clone();
+        about.as_object_mut().unwrap().remove("ask");
+        env.insert("about".into(), about);
         env.remove("seat_parts");
         for (seat, at) in [("notify", "seat"), ("notify_parts", "seat_parts")] {
             if let Some(v) = event["body"].get(seat) {

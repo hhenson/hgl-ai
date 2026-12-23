@@ -43,7 +43,19 @@ later event of its own. So the end of any task, and a change of the rules,
 offers the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
-cap. Bridge bindings and live reservations supply the pool counts.
+cap.
+
+`start_labels` in `doc.rules` lists, by repository, the labels that a task
+starts by (#3612). A task starts by rule only if its issue has a listed label
+and no unlisted one of that label's scope, which is its text through the first
+`:`. Labels compare whole and by case. A repository without a list starts every
+task of its queue. A task that is held takes no place and has no decision. It
+is offered again when its labels change, and with the waiting tasks when the
+rules do. A task in hand keeps its worker, and a pin update whose failure
+starts an implementor is in hand already. The health check `start-labels` shows
+the lists in force. An operator's step is not held to them (see below).
+
+Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
 reservations and the latest task row. Before changing tasks the coordinator
@@ -93,9 +105,12 @@ service one level above the test program, never from a build-time path.
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
-| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line |
-| `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request. The request itself stays good for 14 days |
+| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, and a line or a path of the forge's refusal of a Ready |
+| `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
+| `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
+| `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
+| `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
 `review_*_bytes` keys before `escalation_bytes`. For refused review rows, a
@@ -286,6 +301,26 @@ task row once EVT has dropped it. Text is redacted and bounded, first each
 part and then the whole note. What is cut keeps its EVT place. `branch`
 and `class` are left out, since no event here names them.
 
+### A Ready that the forge refused
+
+The forge adaptor states each Ready that it does not act on, with the reason
+(`evt.forge.refused.v1`, #3613). The coordinator acts on it once, if it names
+the task's newest Ready and the task is not over:
+
+- `to` is `worker` and the implementor is bound: one `note.sendback` with the
+  line and the paths, then its decision.
+- Otherwise: one `escalate` for the controller with the line. Its note waits,
+  as every escalation's does, for a live service that sends `note.escalate`.
+
+Both have the rule `ready-refused` and go by the task, since there is often no
+pull request yet. What to say is saved in the task's row before anything goes
+out. Until it is out, a newer Ready or the task's end takes it back. A note
+that is out still gets its decision. If EVT no longer holds the Ready, the
+refusal counts if its head is that of the newest Ready in the row. A refusal
+does not stop the review of a pull request that is open at the same head.
+
+### Not ported
+
 These v2 tests are not ported:
 
 - `manual_sendback_carries_the_split_pr_branch_and_refuses_an_intervening_push`,
@@ -317,7 +352,7 @@ gate do not release it.
 
 Save the step with its one request id, publish its decision, then ask. Check
 the rules and the row again before every request. Wait `land_ask_seconds` for
-the reply, but let the lander take the ask for 14 days. A lost reply is asked
+the reply, but let the lander take the ask for `land_valid_seconds`. A lost reply is asked
 for again under the same id, which the lander takes once. The step keeps
 that id (#3310). The hub takes a repeat for sent already only for a
 day, so a later try is a new message, and it can meet the kept refusal of an
@@ -359,11 +394,19 @@ first, and the renewal would undo it.
 
 Read the queue before anything rests on the step (#3314). The step moves to
 an entry that somebody else made since. The lander keeps the first request of
-an entry and tells a later one only its place, so our ask can join an entry
-that has gone when the queue is read again. If the queue lists nothing, a
-newer answer that ended an ask for this head ends the step. The queue
-corrects that if it lists our own request later. An answer that came before
-any step, such as before the signoff, counts when the step starts.
+an entry, and its reply to a later one names that request. The step takes it
+up in the save of the reply, so a late answer to an entry that has gone ends
+nothing, also while the queue's document is owed (#3389). A reply that names
+no request is of an older lander: then the queue tells, and if it lists
+nothing, a newer answer that ended an ask for this head ends the step. The
+queue corrects that if it lists our own request later. An entry that an
+answer has ended is not taken up again from an old view of the queue. An
+answer that came before any step, such as before the signoff, counts when the
+step starts. The queue is read without a step too, so a failed gate of an
+entry that another has replaced sends nobody back.
+
+Keep the newest status of each ask from before its PR's task is proved, as
+what it says and not only its place. It then counts as if it came after.
 
 Keep an operator's drop as a fact of its head, even if no step knows the
 entry yet or the PR's task is not proved. It counts for the task that the
@@ -384,7 +427,10 @@ no more and slice 3 requests the review. Only the newest status of the entry
 counts, in whatever order they come, and one that did not come to judge the
 review says nothing of it. If the lander misses a review that holds here on
 older evidence, one `escalate` says so, since the two then read different
-settings. A family that the lander names as a
+settings. If it misses only a signoff that holds here, ask for a fresh one
+once: the earlier no longer counts for this step. If the lander misses that
+too, one `escalate` says so. An owner's word reaches the lander alone, so
+nothing is said of that. A family that the lander names as a
 writer reviews no more at this head, unless the stage lets it. A broken chain of turns goes to the
 controller, whether or not the review and the signoff here still hold, since
 neither mends it.
@@ -393,7 +439,7 @@ neither mends it.
 | --- | --- |
 | status, or a refusal with `retry` | hold: the lander keeps the ask |
 | `review` refused | review, then a new step on newer evidence |
-| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report are both in. The report names the same `main` and work that no earlier ask has used. If `doc.state.pr` holds no such work, no report can come: one `escalate` |
+| `build_not_run` | a new step once this refusal and the watcher's `not_run_wait` gate report of the same work are both in, in either order. The refusal names its work, so the report of an earlier attempt renews nothing. If it names none, or `doc.state.pr` does not hold it, no report can come: one `escalate` |
 | failed gate or conflict | slice 4 sends it back; a new head asks again. If `main` moved first, nothing goes back and a new step gets a fresh gate |
 | `stacked`, `WAIT`, `BEHIND` | a new step when `main` moves, and on nothing else; if it names no `main`, one `escalate` |
 | any other refusal | one `escalate`, then a new step on newer evidence or Ready |
@@ -427,7 +473,8 @@ A task ends once, by the first of these:
 
 - `evt.lander.landed.v1` for its issue. A record that names the PR alone,
   as for a merge by the owner's hand, ends the task that the PR was proved
-  to belong to. One that names another task, another PR or another head than
+  to belong to. If no task is proved yet, it is kept with the PR and counts
+  once one is. One that names another task, another PR or another head than
   the forge's merge is refused. One for a head that the forge has not yet
   stated is kept in the row, and so is one that names no PR and has the head
   of a PR that gave way to another. The event is done, since the kit gives the
@@ -448,7 +495,8 @@ are open the second one's events are refused, so that it is seen, but kept
 for when the first closes. A Ready that names no PR counts only for the PR
 followed at its place: after the close at which the earlier one gave way,
 whatever becomes of that one later. A cut can leave a proved PR out of the
-task's row, so the proofs are read again before a closure ends the task.
+task's row, so the proofs are read again before a closure ends the task, and
+before a landing of a PR that the row does not have is judged by its head.
 
 `pull-request-closed` confirms that a PR did not land: `units/forge` states a
 merge onto main only as `pull-request-merged`. A closed PR can still be opened
@@ -470,7 +518,96 @@ What went out before the end is recorded, and no more work is sent: a
 send-back whose note is out gets its decision. A bind with no known outcome
 is voided. If the bridge wrote it all the same, its decision follows and that
 worker gets the note too, as does any seat bound after the end.
+
+The place at which an issue was opened again says where its new lifetime
+begins, whatever comes first (#3389). Events after it can have come before it, to the ended row, or before
+the landing at an earlier place, to the row of the lifetime that this ends.
+The new row reads EVT again from the opening to its tail and folds what is of
+the task. It saves its place after each event, so a cut goes on from there.
+Nothing is sent on the way: one step and one offer of room follow. What EVT
+no longer holds is lost to it.
+
 An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.
 Events of the earlier one, and its PRs, then change nothing. Reopening a
 closed PR is not followed: the task needs a new PR.
+
+## An operator's step
+
+`hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
+ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
+(#3644). It sends `override.coordinator.v2` as the operator, the one identity
+whose step is taken. `--id` names the request: the same one twice is one step.
+`--wait` is how long the command waits for the answer (300 seconds).
+
+`assign` is the one step served. Every other step, the way `unblock`, and an
+`assign` with `to`, `over`, `carried` or `wrote` are refused as not served yet.
+So `unit.toml` does not list the contract in `provides`.
+
+| The task | The step |
+| --- | --- |
+| has no worker | binds one and assigns now, ahead of the tasks that wait |
+| has a worker | sends one more `note.assign` with the operator's reason. Binding, session and branch stay |
+| has a worker, and `--account` is given | binds that worker again, on this account |
+
+Against a step that binds, these do not stand: N, the repository cap, account
+limits and usage, a hold, `start_labels` and a missing place in the queue. The
+answer and the decision's reason name what was set aside; where N is full, the
+repository cap is not looked at. The candidate with the fewest against it is taken, then the order of the mix. The task counts
+toward N from then on. A step that binds needs a class, and an account and
+model that the mix offers for it.
+
+A step is refused, with what stands in the way, while a turn of the worker
+runs, while its last note is not over (`doc.bridge.note.*` has no end), and
+once the task is over. A bind that the bridge refuses refuses the step too, and
+the task waits on as before.
+
+The step is saved in the task's row before anything goes out, and its IDs come
+from the request. A restart finishes it once. Its decision has the rule
+`override` and names the request. If a bind has no answer after `step_tries`,
+the command says that the outcome is not known. The bind stays open. It is
+finished when the bridge states it, or by the next step for the task, which
+is then refused and says so.
+
+## Why a task stands where it does
+
+`hgl-ai coordinator why REPO#N [--json]` shows a task's decisions as they were
+published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates.
+The command reads no rules and no task row, so nothing is decided again, and
+it writes nothing. A task is its issue: the PR is shown apart from it.
+
+Two kinds of decision record the rules' revision, as `rules rN:` before the
+reason: the orders of review routing (review, signoff, send-back, escalation
+and the park of a pin update's send-back) and the land step. The others record
+none, also where the rules decided them: an assignment (`queue-assign`) rests
+on the mix, accounts and limits, and a candidate's tier on the tier rules. The
+command shows them as they are and does not fill in a revision.
+
+State's timeline gives the places of the decisions, and the place of the
+task's own last event. It does not say how far state has read, so the command
+reads each later EVT place, to show a decision that state has yet to fold.
+That is one hub request for each event of every unit since the task's last
+one, 64 at once, with the event's whole payload. A task that has been quiet
+for long costs most, up to all that EVT keeps, which is 14 days.
+
+A task without a timeline is unknown: exit 1. A decision that EVT no longer
+has, that cannot be read or that breaks its contract is named on standard
+error, and the others are shown.
+
+`why.v1` has no field for the PR, the binding, the tier or the note. The text
+form shows the PR and the binding. A v3 step's `--over` names no seat, so the
+JSON leaves `over` out. `taken` is always empty: `doc.bridge.seat.v2` replaced
+the document that held a release. `blocked` is `doc.coordinator.blocked.*`,
+which nothing writes yet.
+
+The command reads `[coordinator.hub]` of the host file, else its common
+`[hub]`, as in the operator's file, and none of the service's other keys. The
+program with no words, or with `serve` alone, is the service. The group with
+no verb, `hgl-ai coordinator`, is refused.
+
+It adapts `route list` and `route show` from `crates/hgl-ai/src/cmd/route.rs`
+and the decision's fields from `crates/gh/src/routing/events.rs`, #2409's
+sources at `564092aba6cbcb1e934fbae7079941e4eb86914e`. Differences: one task in
+place of a repository or an ID, EVT in place of the routing stream, no
+`--exceptions`, and no publishing. V2's sidecar test stays behind with the
+sidecar.

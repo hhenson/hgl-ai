@@ -1,0 +1,24 @@
+{
+  "repo": "demo",
+  "unit": "demo",
+  "step": [
+    {
+      "name": "unit",
+      "run": "tests/demo",
+      "time": "10m"
+    },
+    {
+      "name": "debugger",
+      "run": "tests/debugger",
+      "platforms": [
+        "linux",
+        "macos"
+      ],
+      "time": "10m",
+      "terminal": true,
+      "needs": [
+        "step:unit"
+      ]
+    }
+  ]
+}

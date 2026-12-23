@@ -60,10 +60,13 @@ pub fn landing(p: &Policy, home: &Path) -> Result<()> {
     ensure!(
         fs::read(root.join(POLICY_SCHEMA))?
             == include_bytes!("../../../contracts/lander/file.lander.landing.v1.schema.json"),
-        "wrong policy schema"
+        "the staged contracts hold another landing contract than this installer"
     );
     policy(&text, &root)
 }
+
+/// The services that read the landing policy, in the order in which they start.
+pub const POLICY_READERS: [&str; 2] = ["lander", "coordinator"];
 
 const POLICY_SCHEMA: &str = "lander/file.lander.landing.v1.schema.json";
 
@@ -134,13 +137,23 @@ fn revoked_cutoffs(table: &toml::Table) -> Result<()> {
 fn shared_policy(host: &Host, s: &Settings) -> Result<()> {
     let policy = s.landing.as_ref().context("missing policy")?;
     landing(policy, &host.home)?;
-    for role in ["coordinator", "lander"] {
+    for role in POLICY_READERS {
         ensure!(s.program.contains_key(role), "policy reader not installed");
+    }
+    readers_agree(host, s, policy)
+}
+
+/// Each staged reader has the path of `policy`.
+pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy) -> Result<()> {
+    for role in POLICY_READERS {
+        if !s.program.contains_key(role) {
+            continue;
+        }
         let text = host
             .managed
             .read(&host.base.join(format!("services/{role}.toml")))?
             .context("missing service file")?;
-        reader_policy(&text, role, policy)?;
+        reader_policy(&text, role, policy).with_context(|| role.to_owned())?;
     }
     Ok(())
 }

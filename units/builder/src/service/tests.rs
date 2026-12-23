@@ -1,5 +1,6 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
+mod askers;
 mod hosts;
 #[cfg(feature = "integration")]
 mod serving;
@@ -1140,6 +1141,94 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
             worker.end(h.as_ref(), FIRST).await.unwrap_err().to_string(),
             "already built"
         );
+    }
+}
+
+/// A reader of v1 would take a step that the plan left out for one that ran.
+#[tokio::test(start_paused = true)]
+async fn a_result_with_a_comparison_or_a_plan_goes_out_as_v2() {
+    let roots = hosts::examples::Examples::new();
+    let mut contracts = Contracts::open(&roots.roots()).unwrap();
+    let gate = include_str!(
+        "../../../../contracts/builder/doc.builder.build.v2.examples/ok/gate-test-plan.json"
+    );
+    let ready = include_str!(
+        "../../../../contracts/builder/doc.builder.build.v2.examples/ok/ready-test-plan.json"
+    );
+    let gate: Value = serde_json::from_str(gate).unwrap();
+    // The Ready of a control seat, which has a name and no parts.
+    let mut control: Value = serde_json::from_str(ready).unwrap();
+    control.as_object_mut().unwrap().remove("notify_parts");
+    control["notify"] = "desk".into();
+    let env = control["asked"]["request"]["env"].as_object_mut().unwrap();
+    env.remove("seat_parts");
+    env.insert("seat".into(), "desk".into());
+    for whole in [gate, control] {
+        for (gone, v) in [
+            (&[][..], 2),
+            (&["compared"], 2),
+            (&["test_plan"], 2),
+            (&PLAN, 1),
+        ] {
+            for status in ["pass", "not-run"] {
+                let mut row = whole.clone();
+                row["status"] = status.into();
+                row["reason"] = "ended".into();
+                for k in gone {
+                    row.as_object_mut().unwrap().remove(*k);
+                }
+                let (memory, h) = hub();
+                let name = key(field(&row, "id").unwrap());
+                h.doc_create(&name, row.clone()).await.unwrap();
+                publish(h.as_ref(), &row).await.unwrap();
+                let [event] = &memory.stored()[..] else {
+                    panic!("{:?}", memory.sent_calls());
+                };
+                let event = event.decode().unwrap();
+                let contract = format!("{}.v{}", event.env.kind, event.env.v);
+                let errors = contracts.check(&contract, &event.to_json());
+                assert!(errors.is_empty(), "{contract}: {errors:?}");
+                if status == "pass" {
+                    assert_eq!(contract, format!("evt.builder.built.v{v}"), "{gone:?}");
+                    assert!(PLAN.iter().all(|k| event.body[*k] == row[*k]));
+                } else {
+                    assert_eq!(contract, "evt.builder.not_run.v1");
+                    assert!(PLAN.iter().all(|k| event.body[*k].is_null()));
+                }
+            }
+        }
+    }
+}
+
+/// hgl-ai#3595: a gate answers for its own `full`, and only from a pass with a plan.
+#[tokio::test(start_paused = true)]
+async fn a_whole_repositorys_ready_answers_a_gate_with_its_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let w = worker(root.path()).await;
+    let (head, main) = ("a".repeat(40), "b".repeat(40));
+    let ask = |unit: &str, full: Value| json!({"repo":"demo","unit":unit,"head":head,"purpose":"ready","full":full});
+    let of = |unit: &str, full| w.lane.ready_key(&ask(unit, full), &main).unwrap();
+    assert_eq!(of("demo", Value::Null), of("demo", true.into()));
+    let k = of("repository", Value::Null);
+    assert_eq!(k, of("repository", false.into()));
+    assert_ne!(k, of("repository", true.into()));
+    let input = w.lane.ready_input(&ask("repository", Value::Null), &main);
+    use sha2::{Digest, Sha256};
+    let old = json!(["ready.v2", input.unwrap()]).to_string();
+    assert_ne!(k, hex::encode(Sha256::digest(old)));
+
+    std::fs::create_dir_all(root.path().join("artifacts").join(FIRST)).unwrap();
+    let (_, h) = hub();
+    let mut proof = record(FIRST, "pass");
+    proof["unit"] = "repository".into();
+    proof["ready_key"] = k.into();
+    h.doc_create(&key(FIRST), proof).await.unwrap();
+    for (full, answers) in [(false, true), (true, false)] {
+        let mut gate = record(SECOND, "running");
+        gate["base"] = main.clone().into();
+        gate["asked"] = json!({"request":{"body":ask("repository", full.into())}});
+        let answer = w.ready_gate(h.as_ref(), &gate).await.unwrap();
+        assert_eq!(answer.is_some(), answers);
     }
 }
 

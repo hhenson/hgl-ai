@@ -138,7 +138,12 @@ async fn permanent_rejection_releases_the_task_for_a_corrected_ready() {
         let result = ready::handle(&service, hub, &ready_note(&service)).await;
         assert!(matches!(result, Handled::Refused(why) if !why.contains("private")));
         assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
-        assert!(bus.stored().is_empty());
+        assert_eq!(bus.stored().len(), 1);
+        let refusal = &super::refused::events(&bus)[0].body;
+        assert_eq!(
+            (&refusal["cause"], &refusal["to"]),
+            (&json!("forge"), &json!("operator"))
+        );
         drop(service);
 
         let restarted = start(&bus, &state);
@@ -148,6 +153,31 @@ async fn permanent_rejection_releases_the_task_for_a_corrected_ready() {
         );
         assert_eq!(state.lock().unwrap().posts, 2);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejection_keeps_its_reason_if_the_refusal_is_not_saved_at_first() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        rejected: Some(Ok(Reply::new(422, ""))),
+        ..Default::default()
+    }));
+    let service = start(&bus, &state);
+    let msg = ready_note(&service);
+    bus.cut(&format!("doc.forge.refused.{}", msg.env.id), 0);
+    let first = ready::handle(&service, service.hub.as_ref(), &msg).await;
+    assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    let restarted = start(&bus, &state);
+    let again = ready::handle(&restarted, restarted.hub.as_ref(), &msg).await;
+    assert!(matches!(&again, Handled::Refused(why) if why.contains("HTTP 422")));
+    let events = super::refused::events(&bus);
+    assert!(
+        events[0].body["line"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 422")
+    );
+    assert_eq!((events.len(), state.lock().unwrap().posts), (1, 1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -193,6 +223,8 @@ async fn interrupted_reset_preserves_refusal_before_and_after_commit() {
         assert_eq!(claim.value["unsent"], false);
         claim.value["unsent"] = json!(true);
         claim.value["refused"] = json!([msg.env.id]);
+        claim.value["reasons"] = json!({(msg.env.id.as_str()): {"cause":"forge","to":"operator",
+            "line":"forge rejected PR creation (HTTP 422)"}});
         // Model the server committing the interrupted write before the retry.
         let written = if committed {
             Some(

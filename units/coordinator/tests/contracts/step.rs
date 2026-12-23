@@ -1,0 +1,492 @@
+//! `override step TASK assign`: the operator starts a named task, or gives
+//! the worker that a task has one more turn (#3644).
+use super::room::{assigned, end, full, full_with};
+use super::*;
+use hgl_ai_coordinator::step;
+use hgl_ai_kit::{
+    command,
+    way::{Override, WayOutcome},
+};
+
+const TURN: &str = "20261218T170000Z-host-a-impl-hgl-ai-2385-1-1";
+const WHY: &str = "the builder is back";
+
+pub(super) fn request(id: &str, issue: u64, value: Value) -> Message {
+    let e = json!({
+        "env":{"id":id,"kind":"req.coordinator.override","v":2,"time":"20261218T170000Z",
+            "sender":"operator","until":"20261218T170500Z"},
+        "body":{"way":"step","item":{"repo":"hgl-ai","issue":issue},"value":value,"reason":WHY}
+    });
+    Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("REQ", 1)).unwrap()
+}
+
+pub(super) fn assign() -> Value {
+    json!({"step":"assign"})
+}
+
+pub(super) async fn take(ctx: &Ctx, m: &Message) -> WayOutcome {
+    let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
+    dispatch().way(ctx, m, &ov).await
+}
+
+pub(super) fn refusal(outcome: WayOutcome) -> String {
+    match outcome {
+        WayOutcome::Refused(why) => why,
+        WayOutcome::Done(done) => panic!("{done:?}"),
+    }
+}
+
+pub(super) fn set_aside(outcome: WayOutcome) -> Vec<String> {
+    match outcome {
+        WayOutcome::Done(done) => done.set_aside,
+        WayOutcome::Refused(why) => panic!("{why}"),
+    }
+}
+
+fn sent(p: &Player, kind: &str) -> Vec<Message> {
+    let all = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    all.filter(|m| m.env.kind == kind).collect()
+}
+
+/// The first task has its worker, whose first note came to an end.
+async fn idle() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    {
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        assert!(answering.findings().is_empty());
+    }
+    written(&p).await;
+    let note = &sent(&p, "note.assign")[0];
+    over(&p, note).await;
+    (p, unit, ctx, m)
+}
+
+/// The bridge's document of the last bind.
+async fn written(p: &Player) {
+    let bind = sent(p, "req.bridge.bind").pop().unwrap().body;
+    let mut binding = bind.clone();
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let doc = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
+        "bindings":[binding]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+}
+
+/// The bridge's record of a note whose turn started.
+pub(super) async fn over(p: &Player, note: &Message) {
+    let doc = json!({"note":note.env.id,"seq":note.place.seq,"seat":note.env.recipient(),
+        "end":{"kind":"turn","turn":TURN,"at":"20261218T170000Z"}});
+    let key = format!("doc.bridge.note.{}", note.env.id);
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(&key, doc).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_named_task_starts_ahead_of_the_others_over_a_full_count() {
+    let (mut p, unit, ctx, m) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let ask = request("ov-1", 66, assign());
+    let aside = set_aside(take(&ctx, &ask).await);
+    assert_eq!(aside, ["tasks in hand: 1 of 1"]);
+    assert_eq!(assigned(&p), [2385, 66]);
+
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.body["rule"], "override");
+    assert_eq!(decision.body["override"], json!({"request":"ov-1"}));
+    assert_eq!(decision.body["binding"]["worker"]["issue"], 66);
+    let why = decision.body["reason"].as_str().unwrap();
+    assert!(why.contains("tasks in hand: 1 of 1"), "{why}");
+    assert!(why.ends_with(&format!("the operator: {WHY}")), "{why}");
+    let note = sent(&p, "note.assign").pop().unwrap();
+    assert_eq!(note.env.about.unwrap().step, Some(decision.env.id));
+    assert_eq!(note.body["class"], "complex");
+    assert!(note.body["text"].as_str().unwrap().contains(WHY));
+
+    // The same request again is the same step.
+    let before = p.hub.stored().len();
+    assert_eq!(set_aside(take(&ctx, &ask).await), aside);
+    assert_eq!(p.hub.stored().len(), before);
+    // It counts now: the end of the first makes no room for the third.
+    let end = end(&m, 9, true);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 66]);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn labels_holds_limits_and_the_queue_do_not_stand_against_a_step() {
+    let (p, unit, ctx, _) = full_with("hgl-ai").await;
+    let answering = p.answer_requests(&unit).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["start_labels"] = json!({"hgl-ai":["unit:state"]});
+        r["dispatch_hold"]["holds"] = json!([{"id":1,"covers":{"kind":"fleet"},
+            "reason":"night","by":"operator","at":"20261218T120000Z"}]);
+        for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+            a["workers"] = json!(0);
+        }
+    })
+    .await;
+    revise(&p, "state", "doc.state.task.hgl-ai.77", |r| {
+        r.as_object_mut().unwrap().remove("queue");
+    })
+    .await;
+    let aside = set_aside(take(&ctx, &request("ov-1", 77, assign())).await).join("\n");
+    for part in [
+        "not in the queue",
+        "start_labels",
+        "tasks in hand",
+        "dispatch hold",
+        "account limit",
+    ] {
+        assert!(aside.contains(part), "{part}: {aside}");
+    }
+    assert_eq!(assigned(&p), [2385, 77]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_worker_gets_one_more_turn_and_keeps_its_binding() {
+    let (mut p, unit, ctx, _) = idle().await;
+    let bound = ctx.hub.doc_get(IMPL_DOC).await.unwrap().unwrap();
+    let first = sent(&p, "note.assign").pop().unwrap();
+    let ask = request("ov-1", 2385, assign());
+    assert_eq!(set_aside(take(&ctx, &ask).await), Vec::<String>::new());
+
+    assert_eq!(sent(&p, "req.bridge.bind").len(), 1);
+    let now = ctx.hub.doc_get(IMPL_DOC).await.unwrap().unwrap();
+    assert_eq!(now.revision, bound.revision);
+    let notes = sent(&p, "note.assign");
+    let note = notes.last().unwrap();
+    assert_eq!(
+        (notes.len(), note.env.recipient()),
+        (2, first.env.recipient())
+    );
+    assert!(note.body["text"].as_str().unwrap().contains(WHY));
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.body["worker"], json!(note.env.recipient()));
+    assert_eq!(decision.body["note"]["id"], note.env.id);
+    assert_eq!(decision.body["note"]["seq"], note.place.seq);
+    assert_eq!(decision.body["override"], json!({"request":"ov-1"}));
+    assert_eq!(note.env.about.as_ref().unwrap().step, Some(decision.env.id));
+
+    // The same request gives no second note, and another waits for this one.
+    assert_eq!(set_aside(take(&ctx, &ask).await), Vec::<String>::new());
+    let again = request("ov-2", 2385, assign());
+    let why = refusal(take(&ctx, &again).await);
+    assert!(why.contains(&note.env.id), "{why}");
+    assert_eq!(sent(&p, "note.assign").len(), 2);
+    over(&p, note).await;
+    let third = request("ov-3", 2385, assign());
+    set_aside(take(&ctx, &third).await);
+    assert_eq!(sent(&p, "note.assign").len(), 3);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_account_that_is_named_binds_the_worker_again() {
+    let (mut p, unit, ctx, _) = idle().await;
+    let old = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    let answering = p.answer_requests(&unit).await;
+    let value = json!({"step":"assign","account":"codex-b"});
+    set_aside(take(&ctx, &request("ov-1", 2385, value)).await);
+    let bind = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    assert_eq!(
+        (&bind["number"], &bind["account"]),
+        (&json!(2), &json!("codex-b"))
+    );
+    assert_eq!(bind["model"], "gpt-6.2-sol");
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.env.id, bind["step"]);
+    assert_eq!(decision.body["supersedes"], old["step"]);
+    assert_eq!(sent(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_step_is_refused_with_what_stands_in_the_way() {
+    let (p, _, ctx, m) = idle().await;
+    let before = p.hub.stored().len();
+    let bridge = async |edit: fn(&mut Value)| revise(&p, "bridge.host-a", IMPL_DOC, edit).await;
+    let assigning = request("ov-1", 2385, assign());
+    bridge(|d| d["turn"] = json!({"id":TURN})).await;
+    let why = refusal(take(&ctx, &assigning).await);
+    assert!(why.contains(TURN), "{why}");
+    bridge(|d| {
+        d.as_object_mut().unwrap().remove("turn");
+    })
+    .await;
+
+    for (value, part) in [
+        (json!({"step":"debug"}), "\"debug\" is not served yet"),
+        (
+            json!({"step":"assign","to":"impl-2"}),
+            "\"to\" is not served yet",
+        ),
+        (
+            json!({"step":"assign","over":true}),
+            "\"over\" is not served yet",
+        ),
+        (
+            json!({"step":"assign","carried":"a".repeat(40),"wrote":["gpt"]}),
+            "\"carried\" is not served yet",
+        ),
+        (json!({"step":"assign","model":"m"}), "not an override"),
+        (
+            json!({"step":"assign","account":"claude-z"}),
+            "the mix gives no model for this class on claude-z",
+        ),
+        (
+            json!({"step":"assign","account":"codex-b","model":"other"}),
+            "the mix gives no other on codex-b",
+        ),
+    ] {
+        let why = refusal(take(&ctx, &request("ov-2", 2385, value)).await);
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    let mut unblock = request("ov-3", 2385, assign());
+    unblock.body["way"] = json!("unblock");
+    unblock.body["item"]["at"] = json!(3);
+    unblock.body.as_object_mut().unwrap().remove("value");
+    let why = refusal(take(&ctx, &unblock).await);
+    assert!(why.contains("\"unblock\" is not served yet"), "{why}");
+    let mut other = request("ov-4", 2385, assign());
+    other.env.sender = "forge".into();
+    assert!(refusal(take(&ctx, &other).await).contains("only the operator"));
+    let mut older = request("ov-4", 2385, assign());
+    older.env.v = 1;
+    assert!(refusal(take(&ctx, &older).await).contains("not an override"));
+    let why = refusal(take(&ctx, &request("ov-5", 999, assign())).await);
+    assert!(why.contains("no such task"), "{why}");
+
+    // Two complexity labels are no class.
+    let mut unclear = label_of(&p, &m, 77).await;
+    unclear.body["names"] = json!(["ready", "complexity:simple", "complexity:complex"]);
+    assert_eq!(dispatch().handle(&ctx, &unclear).await, Handled::Done);
+    let why = refusal(take(&ctx, &request("ov-6", 77, assign())).await);
+    assert!(why.contains("no class"), "{why}");
+    assert_eq!(p.hub.stored().len(), before);
+
+    let ended = end(&m, 9, false);
+    assert_eq!(dispatch().handle(&ctx, &ended).await, Handled::Done);
+    let why = refusal(take(&ctx, &request("ov-7", 2385, assign())).await);
+    assert!(why.contains("the task is over"), "{why}");
+}
+
+async fn label_of(p: &Player, m: &Message, issue: u64) -> Message {
+    super::room::label(p, m, 2, ("hgl-ai", issue)).await
+}
+
+#[tokio::test]
+async fn a_bridge_that_refuses_the_bind_refuses_the_step_and_the_task_waits_on() {
+    let (mut p, unit, ctx, m) = full().await;
+    p.fixtures = p
+        .fixtures
+        .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+    let answering = p.answer_requests(&unit).await;
+    let why = refusal(take(&ctx, &request("ov-1", 77, assign())).await);
+    assert_eq!(why, "tree in use");
+    assert_eq!(assigned(&p), [2385]);
+    drop(answering);
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let _answering = p.answer_requests(&unit).await;
+    let end = end(&m, 9, true);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+}
+
+/// The note does not go out, or goes out and the unit stops at once.
+struct CutNote(bool);
+#[async_trait::async_trait]
+impl Notes for CutNote {
+    async fn send(
+        &self,
+        hub: &dyn Hub,
+        seat: &hgl_ai_kit::Seat,
+        note: Draft,
+    ) -> anyhow::Result<u64> {
+        if self.0 {
+            Inbox.send(hub, seat, note).await?;
+        }
+        anyhow::bail!("cut at the note")
+    }
+}
+
+/// Stop at each write in turn, then take the same request again.
+#[tokio::test]
+async fn a_restart_at_any_write_finishes_the_step_once() {
+    let once = HostFile::new("step");
+    once.set("step_tries = 1");
+    for (bound, point, after) in [
+        (false, "doc.coordinator.pool", 0),
+        // Between the bind and its decision.
+        (false, "evt.coordinator.decision", 0),
+        (false, "note", 0),
+        (false, "note", 1),
+        (false, "doc.coordinator.pool", 1),
+        (true, "doc.coordinator.pool", 0),
+        (true, "note", 0),
+        (true, "note", 1),
+        (true, "evt.coordinator.decision", 0),
+        (true, "doc.coordinator.pool", 1),
+    ] {
+        let at = format!("{bound} {point} {after}");
+        let (p, unit, ctx, _) = if bound { idle().await } else { full().await };
+        let answering = p.answer_requests(&unit).await;
+        let issue = if bound { 2385 } else { 66 };
+        let count = |kind| sent(&p, kind).len();
+        let decided = count("evt.coordinator.decision");
+        let binds = count("req.bridge.bind");
+        let ask = request("ov-1", issue, assign());
+        let mut d = once.start(dispatch());
+        if point == "note" {
+            d.notes = Arc::new(CutNote(after == 1));
+        } else {
+            p.hub.cut(point, after);
+        }
+        let ov: Override = serde_json::from_value(ask.body.clone()).unwrap();
+        let why = refusal(d.way(&ctx, &ask, &ov).await);
+        assert!(why.contains("no outcome after 1 tries"), "{at}: {why}");
+        set_aside(take(&ctx, &ask).await);
+        set_aside(take(&ctx, &ask).await);
+        assert_eq!(assigned(&p), [2385, issue], "{at}");
+        assert_eq!(count("evt.coordinator.decision"), decided + 1, "{at}");
+        let steps: std::collections::BTreeSet<_> = sent(&p, "req.bridge.bind")
+            .iter()
+            .map(|m| m.body["step"].to_string())
+            .collect();
+        assert_eq!(steps.len(), binds + usize::from(!bound), "{at}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// A request for the second task whose binds get no answer.
+async fn unanswered() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx, _) = full().await;
+    let ask = request("ov-1", 66, assign());
+    let (outcome, ()) = tokio::join!(take(&ctx, &ask), async {
+        for n in 1..=3 {
+            // The first bind of the test was answered.
+            p.hub
+                .until(|_| sent(&p, "req.bridge.bind").len() == n + 1)
+                .await;
+            let bind = sent(&p, "req.bridge.bind").pop().unwrap();
+            p.clock.set(bind.env.until.unwrap());
+        }
+    });
+    let why = refusal(outcome);
+    assert!(why.contains("no outcome after 3 tries"), "{why}");
+    assert_eq!(assigned(&p), [2385]);
+    (p, unit, ctx)
+}
+
+#[tokio::test]
+async fn the_next_step_for_the_task_finishes_a_bind_with_no_answer() {
+    let (p, unit, ctx) = unanswered().await;
+    let answering = p.answer_requests(&unit).await;
+    let why = refusal(take(&ctx, &request("ov-2", 66, assign())).await);
+    assert!(why.contains("is finished now"), "{why}");
+    assert_eq!(assigned(&p), [2385, 66]);
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.body["override"], json!({"request":"ov-1"}));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_bind_with_no_answer_is_finished_when_the_bridge_states_it() {
+    let (p, unit, ctx) = unanswered().await;
+    // The first of them was written after all.
+    let mut binding = sent(&p, "req.bridge.bind").pop().unwrap().body;
+    let worker = binding.as_object_mut().unwrap().remove("worker").unwrap();
+    let bridge = p.connect("bridge.host-a");
+    let doc = json!({"seat":worker,"repo":"hgl-ai","issue":66,"bindings":[binding]});
+    let key = "doc.bridge.seat.worker.impl.hgl-ai.66";
+    bridge.doc_create(key, doc).await.unwrap();
+    let mut bound = example("bridge/evt.bridge.seat.v1.examples/ok/bound.json");
+    bound["body"]["seat"] = worker;
+    bound["body"]["task"] = json!({"repo":"hgl-ai","issue":66});
+    let bound = Message::decode(&serde_json::to_vec(&bound).unwrap(), Place::new("EVT", 9));
+    let answering = p.answer_requests(&unit).await;
+    assert_eq!(
+        dispatch().handle(&ctx, &bound.unwrap()).await,
+        Handled::Done
+    );
+    assert_eq!(assigned(&p), [2385, 66]);
+    let decision = sent(&p, "evt.coordinator.decision").pop().unwrap();
+    assert_eq!(decision.body["override"], json!({"request":"ov-1"}));
+    assert!(answering.findings().is_empty());
+}
+
+struct Asks(Arc<dyn Hub>, tokio::runtime::Handle);
+
+impl command::Command for Asks {
+    fn unit(&self) -> &str {
+        "coordinator"
+    }
+    fn version(&self) -> &str {
+        "test"
+    }
+    fn run(&self, ctx: &command::Ctx) -> anyhow::Result<command::Done> {
+        let asked = step::asked(ctx)?.expect("a step");
+        self.1.block_on(step::send(self.0.as_ref(), asked))
+    }
+}
+
+/// The command and the service, with the kit's own answer to the same
+/// request asked twice.
+#[tokio::test]
+async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
+    let (p, unit, ctx, _) = full().await;
+    let answering = p.answer_requests(&unit).await;
+    let now = ctx.hub.clock().now();
+    let service = Service::new("coordinator", "v1", ctx.hub.clone());
+    let running = dispatch().start(service.boot(now, None).started(now));
+    let running = running.await.unwrap();
+    let hub = p.connect("operator");
+    let ask = async |args: &str| {
+        let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+        let cmd = Asks(hub.clone(), tokio::runtime::Handle::current());
+        let run = move || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = command::run(&cmd, &args, &mut std::io::empty(), &mut out, &mut err);
+            let text = |b| String::from_utf8(b).unwrap();
+            (code, text(out) + &text(err))
+        };
+        tokio::task::spawn_blocking(run).await.unwrap()
+    };
+    let step = "coordinator override step hgl-ai#66 assign --reason now --id ov-1";
+    assert_eq!(ask(step).await, (0, "done ov-1\n".into()));
+    assert_eq!(ask(step).await, (0, "done before ov-1\n".into()));
+    assert_eq!(assigned(&p), [2385, 66]);
+    let (code, said) = ask("override step hgl-ai#999 assign --reason now --id ov-2").await;
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("refused ov-2: state has no such task"),
+        "{said}"
+    );
+
+    let before = p.hub.stored().len();
+    for args in [
+        "override",
+        "override unblock hgl-ai#66 --at 3 --reason r",
+        "override step hgl-ai#66 debug --reason r",
+        "override step hgl-ai assign --reason r",
+        "override step hgl-ai#66 assign",
+        "override step hgl-ai#66 assign --reason r --over",
+        "override step hgl-ai#66 assign --reason r --model m",
+        "override step hgl-ai#66 assign --reason r --wait 0",
+        "override step hgl-ai#66 assign --reason r --reason s",
+    ] {
+        let (code, said) = ask(args).await;
+        assert_eq!(code, 2, "{args}: {said}");
+        assert!(
+            said.contains("usage: hgl-ai coordinator override step"),
+            "{said}"
+        );
+    }
+    assert_eq!(p.hub.stored().len(), before);
+    assert!(answering.findings().is_empty());
+    running.stop().await.unwrap();
+}

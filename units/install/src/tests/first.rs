@@ -2,7 +2,7 @@
 //! correct it later, and run commands of their own.
 use super::*;
 use crate::{
-    client::{Host, INTERRUPT, Stage, digest},
+    client::{Host, INTERRUPT, Repin, Stage, digest},
     doctor::ANY_OWNER,
 };
 use futures::StreamExt;
@@ -150,6 +150,88 @@ async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<(
     write(&f.base.join("services/rules.toml"), "changed")?;
     let e = f.stage(&next, true).unwrap_err();
     assert!(e.to_string().contains("artifact drift"), "{e}");
+    Ok(())
+}
+
+// The v3 user's half of `install landing --policy`. Root's half is played in
+// `owner::tests`.
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "services with settings are Linux only")]
+async fn the_pinned_policy_follows_the_file_and_no_stage_replaces_it() -> Result<()> {
+    let f = Beside::new().await?;
+    ANY_OWNER.set(true);
+    let policy = f.dir.path().join("landing.toml");
+    let new = format!("{LANDING}[github.gate.demo.units.more]\nverdicts=['linux-x86_64']\n");
+    let table = |text: &str| {
+        let (path, sha) = (policy.display(), digest(text.as_bytes()));
+        format!("[limits]\nadaptor_seconds=600\n[landing]\npath='{path}'\nsha256='{sha}'\n")
+    };
+    // The packed tests have no other unit's directory.
+    let service = |name: &str, list: &str, more: &str| -> Result<String> {
+        let (path, manifest) = (f.dir.path().join(name), f.dir.path().join("reader.toml"));
+        let code = b"#!/bin/sh\n";
+        fs::write(&path, code)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let text = format!(
+            "name='{name}'\njob='x'\nplatforms=['linux-x86_64','linux-arm64']\ncommands=[]\n{list}\n"
+        );
+        write(&manifest, &text)?;
+        Ok(format!(
+            "[program.{name}]\npath='{}'\nsha256='{}'\nmanifest='{}'\n{more}",
+            path.display(),
+            digest(code),
+            manifest.display()
+        ))
+    };
+    let id = "file.lander.landing.v1";
+    let lander = service(
+        "lander",
+        &format!("provides=['{id}']\nconsumes=[]"),
+        "includes=['hgl-ai#2410/evt-made']\n",
+    )?;
+    write(&policy, LANDING)?;
+    f.stage(&format!("{}{lander}", table(LANDING)), true)?;
+    let list = format!("provides=[]\nconsumes=['{id}']");
+    f.stage(&service("coordinator", &list, "")?, true)?;
+
+    let pin = |now: &str, known: &str, write: bool| -> Result<()> {
+        let sha = |text: &str| digest(text.as_bytes());
+        Host::open_at(f.p.home.clone(), false)?.repin(&Repin {
+            path: policy.clone(),
+            now: sha(now),
+            known: vec![sha(known)],
+            write,
+        })
+    };
+    let pinned = || -> Result<String> {
+        let settings = Host::open_at(f.p.home.clone(), false)?.settings()?;
+        Ok(settings.landing.context("no pin")?.sha256)
+    };
+    // Without root's file neither the pin nor a stage moves.
+    assert!(pin(&new, LANDING, true).is_err());
+    assert!(f.stage(&table(&new), true).is_err());
+    assert_eq!(pinned()?, digest(LANDING.as_bytes()));
+    write(&policy, &new)?;
+    let e = f.stage(&table(&new), true).unwrap_err().to_string();
+    assert!(
+        e.contains("already pinned") && e.contains("--policy"),
+        "{e}"
+    );
+    let e = pin(&new, "third", true).unwrap_err().to_string();
+    assert!(e.contains("neither the old nor the new"), "{e}");
+    pin(&new, LANDING, false)?;
+    assert_eq!(pinned()?, digest(LANDING.as_bytes()));
+    pin(&new, LANDING, true)?;
+    pin(&new, LANDING, true)?;
+    assert_eq!(pinned()?, digest(new.as_bytes()));
+    // The readers keep their settings, which name the same path.
+    f.stage(&table(&new), true)?;
+    let e = f.stage(&table(LANDING), true).unwrap_err().to_string();
+    assert!(e.contains("already pinned"), "{e}");
+    let host = Host::open_at(f.p.home.clone(), false)?;
+    let (rows, _) = crate::doctor::run(&host).await?;
+    let row = rows.iter().find(|c| c.name == "landing");
+    assert_eq!(row.context("landing")?.level, Level::Ok);
     Ok(())
 }
 
@@ -335,6 +417,15 @@ const SERVICES: [&str; 9] = [
     "forge",
 ];
 
+/// The README's first block of this language below these words.
+fn example(below: &'static str, language: &str) -> Result<&'static str> {
+    let text = include_str!("../../README.md").split_once(below);
+    text.and_then(|(_, text)| text.split_once(&format!("```{language}\n")))
+        .and_then(|(_, text)| text.split_once("```"))
+        .map(|(block, _)| block)
+        .context(below)
+}
+
 /// The programs of the other units on this installer's files. `real.sh` builds
 /// them and runs this. No unit's suite does.
 #[tokio::test]
@@ -356,10 +447,11 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let forge = format!(
         "url='http://127.0.0.1:{}/hook'\nevents=['pull_request','push','issues']\n\
          secret_file='{}'\ntoken_file='{}'\napi_base='http://127.0.0.1:1/api/v1'\nowner='owner'\n\
-         repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n",
+         repositories=['demo']\nmain_branch='main'\nreview_bot='bot'\n{}",
         port()?,
         private("hook.secret", word)?,
-        private("forge.token", word)?
+        private("forge.token", word)?,
+        example("**The first task.**", "toml")?
     );
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
@@ -497,13 +589,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         ("## First rules", 12, "claude-a", "claude-b"),
         ("### Later: Codex and AGY", 13, "codex-a", "agy-a"),
     ] {
-        let text = include_str!("../../README.md")
-            .split_once(heading)
-            .and_then(|(_, text)| text.split_once("```json\n"))
-            .and_then(|(_, text)| text.split_once("```"))
-            .context(heading)?
-            .0
-            .replace("\"host-a\"", "\"one\"");
+        let text = example(heading, "json")?.replace("\"host-a\"", "\"one\"");
         let rules: serde_json::Value = serde_json::from_str(&text)?;
         // In the order of the text, as the runbook says.
         let mut keys: Vec<_> = rules.as_object().context("rules")?.iter().collect();
@@ -583,20 +669,5 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         let line = format!("demo#{} at {issue:040x} ", issue + 100);
         assert!(pending.contains(&line), "{pending}");
     }
-
-    // The first task's row comes after the first stage.
-    let row = "[[program.forge.settings.ready]]\nrepo='demo'\nissue=1\nbranch='tasks/demo-1'\n\
-        bridge='bridge.one'\nlabel='unit:demo'\npaths=['units/demo/']\nwriter_id=7\n";
-    let table = f.program("forge", &fs::read(bin.join("forge"))?, "replace=true\n")?;
-    f.stage(
-        &format!("{table}[program.forge.settings]\n{forge}{row}"),
-        false,
-    )?;
-    let (_, mut adaptor) = start("forge")?;
-    assert!(!adaptor.wait()?.success());
-    assert_eq!(
-        fs::read_to_string(log("forge"))?,
-        "Error: forge request was not sent\n"
-    );
     Ok(())
 }

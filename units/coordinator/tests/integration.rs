@@ -121,28 +121,30 @@ async fn history_shows_what_the_durable_passed_by() {
     assert_eq!(read(skipped, last).await, (None, all[2..].to_vec()));
 }
 
+/// The service, stopped when dropped.
+struct Program(Child);
+
 /// The built program: the pack's, one level above this test, else the one that
 /// Cargo names when it runs the test. Cargo can keep the two in different
 /// directories, and a packed test may hold no path of the build (pack.sh).
-struct Program(Child);
+fn program() -> Command {
+    let test = std::env::current_exe().unwrap();
+    let packed = test.ancestors().nth(2).unwrap().join("hgl-ai-coordinator");
+    let program = if packed.exists() {
+        packed
+    } else {
+        std::env::var_os("CARGO_BIN_EXE_hgl-ai-coordinator")
+            .expect("no program beside this test, and none named by Cargo")
+            .into()
+    };
+    Command::new(program)
+}
 
 impl Program {
     fn start(settings: &Path) -> Self {
-        let test = std::env::current_exe().unwrap();
-        let packed = test.ancestors().nth(2).unwrap().join("hgl-ai-coordinator");
-        let program = if packed.exists() {
-            packed
-        } else {
-            std::env::var_os("CARGO_BIN_EXE_hgl-ai-coordinator")
-                .expect("no program beside this test, and none named by Cargo")
-                .into()
-        };
-        let mut c = Command::new(&program);
+        let mut c = program();
         c.env("HGL_AI_HOST_FILE", settings);
-        Self(
-            c.spawn()
-                .unwrap_or_else(|e| panic!("{}: {e}", program.display())),
-        )
+        Self(c.spawn().unwrap_or_else(|e| panic!("{c:?}: {e}")))
     }
 }
 
@@ -282,6 +284,7 @@ async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathB
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
     let units = [
         "coordinator",
+        "operator",
         "forge",
         "state",
         "lander",
@@ -679,4 +682,152 @@ async fn the_built_program_keeps_a_landing_that_comes_before_its_merge() {
     played.notes(&author, &["note.landed"]).await;
     let second = played.bind(&mut binds).await;
     assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
+}
+
+#[tokio::test]
+async fn the_built_program_starts_the_task_that_the_operator_names() {
+    let (live, played, dir, settings) = rig(|_| ()).await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    // N is 1: the first task has its worker, and the second waits.
+    let first = played.label(FIRST).await;
+    let second = played.label(SECOND).await;
+    let hub = live.connect("coordinator", Arc::new(UtcClock)).await;
+    let ctx = Ctx {
+        unit: "coordinator".into(),
+        hub: Arc::new(hub.unwrap()),
+    };
+    let stopped = Dispatch {
+        notes: Arc::new(Inbox),
+        landing: toml::from_str(GATE).unwrap(),
+        bind_seconds: 30,
+        tuning: Default::default(),
+    };
+    for place in [first, second] {
+        let place = Place::new(EVENTS, place);
+        let label = ctx.hub.read_at(&place).await.unwrap().unwrap();
+        if place.seq == first {
+            let (done, _) = tokio::join!(stopped.handle(&ctx, &label), played.bind(&mut binds));
+            assert_eq!(done, Handled::Done);
+        } else {
+            assert_eq!(stopped.handle(&ctx, &label).await, Handled::Done);
+        }
+    }
+    drop(stopped);
+    assert_eq!(stored(&live, NOTES).await, ["note.assign"]);
+
+    let _program = Program::start(&settings);
+    let common = dir.path().join("operator.toml");
+    let credential = dir.path().join("operator-key");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let url = live.url();
+    let table = format!("[hub]\nurl = {url:?}\ncredential = {credential:?}\n");
+    fs::write(&common, table).unwrap();
+    let ask = async || {
+        let mut c = program();
+        c.args(["coordinator", "override", "step", "hgl-ai#2386", "assign"])
+            .args(["--reason", "first of all", "--id", "ov-1", "--host-file"])
+            .arg(&common);
+        let out = tokio::task::spawn_blocking(move || c.output().unwrap());
+        let out = out.await.unwrap();
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{error}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (said, seat) = tokio::join!(ask(), played.bind(&mut binds));
+    assert_eq!(said, "done ov-1\n");
+    assert!(matches!(seat, Seat::Worker { issue: SECOND, .. }));
+    let notes = played.notes(&seat, &["note.assign"]).await;
+    assert!(
+        notes[0].body["text"]
+            .as_str()
+            .unwrap()
+            .contains("first of all")
+    );
+    // The hub takes the ID once, so this is the first answer again.
+    assert_eq!(ask().await, "done ov-1\n");
+    assert_eq!(stored(&live, NOTES).await, ["note.assign", "note.assign"]);
+}
+
+/// Run `why` with the service's own host file, as the installed front does.
+fn why(settings: &Path, task: &str) -> (Option<i32>, Value) {
+    let out = program()
+        .args(["coordinator", "why", task, "--json", "--host-file"])
+        .arg(settings)
+        .output()
+        .unwrap();
+    let value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{task}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+    (out.status.code(), value)
+}
+
+#[tokio::test]
+async fn the_built_program_shows_the_decisions_of_each_task_and_makes_none() {
+    let (live, played, dir, settings) = rig(|_| ()).await;
+    let clock = Arc::new(UtcClock);
+    let hub = live.connect("coordinator", clock).await.unwrap();
+    let decide = async |id: &str, issue: u64, reason: &str| {
+        let e = example("coordinator/evt.coordinator.decision.v2.examples/ok/review");
+        let mut body = e["body"].clone();
+        body["reason"] = json!(reason);
+        let mut about: About = serde_json::from_value(e["env"]["about"].clone()).unwrap();
+        about.issue = Some(issue);
+        let event = Draft::new("evt.coordinator.decision", body).v(2);
+        let sent = hub.publish(event.id(id).about(about)).await.unwrap();
+        sent.place.seq
+    };
+    for (id, issue) in [("d-1", FIRST), ("d-2", SECOND)] {
+        let place = decide(id, issue, &format!("rules r7: {issue}")).await;
+        let row = json!({"place":place,"id":id,"kind":"evt.coordinator.decision",
+            "at":"20261219T090000Z","state":"QUEUED"});
+        let doc = json!({"repo":"hgl-ai","issue":issue,"rows":[row],
+            "folded":{"place":place,"id":id}});
+        let key = format!("doc.state.timeline.hgl-ai.{issue}");
+        played.state.doc_create(&key, doc).await.unwrap();
+    }
+    // State has yet to fold this one.
+    decide("d-3", FIRST, "rules r8: again").await;
+
+    let before = stored(&live, EVENTS).await;
+    let first = why(&settings, "hgl-ai#2385");
+    assert_eq!(first.0, Some(0), "{first:?}");
+    let shown: Vec<_> = first.1["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["id"].as_str().unwrap(), d["reason"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("d-1", "rules r7: 2385"), ("d-3", "rules r8: again")]
+    );
+    assert_eq!(why(&settings, "hgl-ai#2385"), first);
+    let second = why(&settings, "hgl-ai#2386");
+    assert_eq!(second.1["decisions"].as_array().unwrap().len(), 1);
+    assert_eq!(second.1["decisions"][0]["id"], "d-2");
+    assert_eq!(stored(&live, EVENTS).await, before);
+    assert_eq!(stored(&live, NOTES).await, Vec::<String>::new());
+    assert!(hub.doc_keys("doc.coordinator.").await.unwrap().is_empty());
+
+    assert_eq!(why(&settings, "hgl-ai#9999").0, Some(1));
+    assert_eq!(why(&settings, "hgl-ai#0").0, Some(1));
+    // The operator's file and identity: the common table alone.
+    let common = dir.path().join("operator.toml");
+    let credential = dir.path().join("operator-key");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let table = format!(
+        "[hub]\nurl = {:?}\ncredential = {credential:?}\n",
+        live.url()
+    );
+    fs::write(&common, table).unwrap();
+    assert_eq!(why(&common, "hgl-ai#2385"), first);
+
+    // Nothing listens on port 1.
+    let away = dir.path().join("hub-away.toml");
+    let table =
+        format!("[coordinator.hub]\nurl = \"nats://127.0.0.1:1\"\ncredential = {credential:?}\n");
+    fs::write(&away, table).unwrap();
+    let (code, value) = why(&away, "hgl-ai#2385");
+    assert_eq!(code, Some(10), "{value}");
+    let error = value["error"].as_str().unwrap();
+    assert!(error.starts_with("hub unreachable at "), "{error}");
 }

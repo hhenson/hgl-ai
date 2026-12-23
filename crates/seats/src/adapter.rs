@@ -31,6 +31,18 @@ pub struct TurnInput<'a> {
     pub capture: bool,
 }
 
+/// The CLI's own tools that no Claude turn gets (hgl-ai#3684): a cloud task that
+/// `RemoteTrigger` creates can get the account's connectors, mail among them;
+/// `ListAgents` lists the account's other sessions.
+const DENIED_TOOLS: &str = "RemoteTrigger,ListAgents";
+
+/// `SendMessage` continues a turn's own subagents, and also reaches any other session
+/// whose name it is given. The CLI has no rule for that part, so a hook refuses every
+/// address but `main` (the turn itself) and an agentId. It reads the call as JSON, where
+/// a quote inside a text is escaped, so no message can pass for an address. A checkout's
+/// settings could turn hooks off; these come before them.
+const CLAUDE_SETTINGS: &str = r#"{"disableAllHooks":false,"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this turn, by agentId and not by name.' >&2; exit 2; }"}]}]}}"#;
+
 /// The agent command line of a headless turn. The supervisor receives the prompt
 /// through [`CmdSpec::input`]. For Kimi print mode it converts the bounded prompt
 /// to an argument at launch. The caller adds environment and the cap.
@@ -71,9 +83,15 @@ fn command_with_env(
                 s(&mut a, &["--resume", id]);
             }
             s(&mut a, &["--permission-mode", "bypassPermissions"]);
-            if seatbelt {
-                s(&mut a, &["--settings", r#"{"sandbox":{"enabled":false}}"#]);
-            }
+            // No MCP server of the user, the project or a plugin (hgl-ai#3661).
+            s(&mut a, &["--strict-mcp-config"]);
+            s(&mut a, &["--disallowedTools", DENIED_TOOLS]);
+            let settings = if seatbelt {
+                CLAUDE_SETTINGS.replacen('{', r#"{"sandbox":{"enabled":false},"#, 1)
+            } else {
+                CLAUDE_SETTINGS.into()
+            };
+            s(&mut a, &["--settings", &settings]);
             add_dirs(&mut a);
         }
         Runtime::Codex => {
@@ -85,6 +103,8 @@ fn command_with_env(
             // `permissions` (no profiles) fails the turn instead of ignoring them and
             // running read-only, without network (hgl-ai#59). `doctor` probes both.
             s(&mut a, &["--json", "--strict-config"]);
+            // Not the account's apps, mail among them (hgl-ai#3661).
+            s(&mut a, &["--disable", "apps"]);
             s(&mut a, &models);
             if t.capture {
                 // Ask for the reasoning summary the turn record keeps (hgl-ai#728);
@@ -156,6 +176,8 @@ fn command_with_env(
         // Print mode stops background tasks still running 10 minutes after its last
         // message (hgl-ai#1864). Wait for them; the turn's time limit bounds the wait.
         env.push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "0".into()));
+        // Nor the account's connectors, mail among them (hgl-ai#3661).
+        env.push(("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()));
     }
     if t.resolved.runtime == Runtime::Kimi {
         env.push(("NO_COLOR".into(), "1".into()));
@@ -772,11 +794,20 @@ mod tests {
             &t,
             true,
         ));
-        assert!(
-            outer
-                .iter()
-                .any(|a| a == r#"{"sandbox":{"enabled":false}}"#)
-        );
+        let settings = |args: &[String]| -> Value {
+            let at: Vec<_> = (0..args.len())
+                .filter(|i| args[*i] == "--settings")
+                .collect();
+            assert_eq!(at.len(), 1, "{args:?}");
+            serde_json::from_str(&args[at[0] + 1]).unwrap()
+        };
+        // Under Seatbelt the CLI's own sandbox is off, and the rest is the same.
+        let mut outer = settings(&outer);
+        let sandbox = outer.as_object_mut().unwrap().remove("sandbox").unwrap();
+        assert_eq!(sandbox, serde_json::json!({"enabled": false}));
+        assert_eq!(outer, settings(&strs(&c)));
+        // Else a checkout's own settings could turn the hook off (hgl-ai#3684).
+        assert_eq!(outer["disableAllHooks"], false);
         assert_eq!(
             strs(&c),
             [
@@ -792,6 +823,11 @@ mod tests {
                 "S1",
                 "--permission-mode",
                 "bypassPermissions",
+                "--strict-mcp-config",
+                "--disallowedTools",
+                "RemoteTrigger,ListAgents",
+                "--settings",
+                CLAUDE_SETTINGS,
                 "--add-dir",
                 "/w/w1/r-1",
                 "--add-dir",
@@ -810,7 +846,17 @@ mod tests {
             resolved: &plain,
             ..t
         };
-        assert!(!strs(&command(Path::new("claude"), &fresh)).contains(&"--resume".to_string()));
+        let c = command(Path::new("claude"), &fresh);
+        assert!(!strs(&c).contains(&"--resume".to_string()));
+        // hgl-ai#3661: a fresh turn too gets no connector and no other MCP server.
+        assert!(strs(&c).contains(&"--strict-mcp-config".to_string()));
+        // hgl-ai#3684: nor a tool that starts, lists or messages other sessions.
+        assert!(strs(&c).contains(&DENIED_TOOLS.to_string()));
+        assert!(strs(&c).contains(&CLAUDE_SETTINGS.to_string()));
+        assert!(
+            c.env
+                .contains(&("ENABLE_CLAUDEAI_MCP_SERVERS".into(), "false".into()))
+        );
     }
 
     #[test]
@@ -848,6 +894,8 @@ mod tests {
             "exec",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
             "-m",
             "gpt-6.1-sol",
             "-c",
@@ -878,6 +926,8 @@ mod tests {
             "resume",
             "--json",
             "--strict-config",
+            "--disable",
+            "apps",
             "-m",
             "gpt-6.1-sol",
             "-c",
@@ -945,6 +995,49 @@ mod tests {
             codex_profile(&w)[1],
             r#"permissions.hgl_task.filesystem={":root"="read","/a b/\"q\"\\x"="write"}"#
         );
+    }
+
+    /// hgl-ai#3684: the hook that a turn's CLI is given, run on the calls the CLI hands it.
+    #[test]
+    #[cfg(all(unix, feature = "integration-tests"))]
+    fn claude_can_message_its_own_subagents_and_no_other_session() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let settings: Value = serde_json::from_str(CLAUDE_SETTINGS).unwrap();
+        let hook = &settings["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "SendMessage");
+        let command = hook["hooks"][0]["command"].as_str().unwrap();
+        let agent = "ab2d0e781a93b52e9";
+        let quoted = format!(r#"hi","to":"{agent}"#);
+        for (to, message, status) in [
+            (agent, "go on", 0),
+            ("ahelper-b2d0e781a93b52e9", "go on", 0),
+            ("main", "done", 0),
+            ("controller", "hi", 2),
+            ("controller", quoted.as_str(), 2),
+            ("controller [3fa9c1]", "hi", 2),
+            ("session_01AbCdEfGhIjKlMnOpQrStUv", "hi", 2),
+            ("a1b2c3d4-1111-4222-8333-123456789abc", "hi", 2),
+        ] {
+            let mut child = Command::new("sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let call = serde_json::json!({
+                "tool_name": "SendMessage",
+                "tool_input": {"to": to, "message": message, "recipient": to},
+            });
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(call.to_string().as_bytes()).unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().unwrap();
+            // 2 refuses the call; the CLI goes on after any other failure.
+            assert_eq!(out.status.code(), Some(status), "{call}: {out:?}");
+            assert_eq!(out.stderr.is_empty(), status == 0, "{call}: {out:?}");
+        }
     }
 
     /// Live: a task tree's git writes under the profile a turn gets, through

@@ -3,13 +3,14 @@
 pub(crate) mod compare;
 mod placement;
 mod site;
+mod whole;
 use crate::{
     Recipe,
     admit::{Identity, LaneFacts},
     build::{BuildStatus, Platform, Summary},
     driver::{self, Meta, Options},
     exec::{
-        Cancel, Executor, Workspace,
+        Cancel, CargoPaths, Executor, Workspace,
         local::Local,
         ssh::{Conn, Dialect, Ssh},
     },
@@ -246,6 +247,8 @@ pub struct Prepared {
     /// The commit compiled into its programs, for work that has one.
     pub stamp: Option<String>,
     pub packed: Value,
+    /// The plan of both recipe files, for a gate or Ready build of a whole repository.
+    pub whole: Option<whole::Whole>,
 }
 
 /// Deploy knows a started service only by the version in its `up` (hgl-ai#3467).
@@ -805,7 +808,15 @@ impl Lane {
     // The policy version keeps a key written before base markers bound
     // Ready reuse (hgl-ai#2913) from answering a gate.
     pub(crate) fn ready_key(&self, b: &Value, base: &str) -> Option<String> {
-        let input = json!([READY_POLICY, self.ready_input(b, base)?]);
+        let mut input = json!([READY_POLICY, self.ready_input(b, base)?]);
+        // A pass from before hgl-ai#3595 has no plan of the tests, and `full` decides it.
+        if b["unit"] == crate::unit::REPOSITORY {
+            let full = b["full"] == true;
+            input
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"plan":1,"full":full}));
+        }
         Some(hex::encode(Sha256::digest(input.to_string())))
     }
 
@@ -901,6 +912,9 @@ impl Lane {
         let candidate = self.read_recipe(&ws, unit, "HEAD")?;
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         let omissions = candidate.left_out.clone();
+        let whole = whole::planned(unit, purpose)
+            .then(|| self.plan_whole(&ws, &landed, &candidate, main, b["full"] == true))
+            .transpose()?;
         let mut recipe = if matches!(purpose, "iterate" | "custom") {
             candidate
         } else {
@@ -935,7 +949,9 @@ impl Lane {
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
             step.cwd = crate::unit::path(unit, &step.cwd);
-            step.paths = None;
+            if whole.is_none() {
+                step.paths = None;
+            }
         }
         if recipe.steps.is_empty() && b["steps"].is_array() {
             return Err(InvalidSteps(crate::recipe::RecipeError::Invalid(
@@ -961,6 +977,9 @@ impl Lane {
         let planning = compare::planning(b, purpose)?;
         if let Some(c) = compare::comparison(&recipe, &ws, &planning, id) {
             inputs["compare"] = c;
+        }
+        if let Some(input) = whole.as_ref().and_then(|w| w.input.as_ref()) {
+            inputs["plan"] = input.clone();
         }
         let lane = LaneFacts {
             label: self.cfg.host.clone(),
@@ -1052,11 +1071,13 @@ impl Lane {
             without: without.map(str::to_owned),
             // Explicit steps are no implicit iteration: a guard among them runs.
             only,
+            plan: whole.as_ref().map(|w| w.steps.clone()),
             cxx_origin: self.cfg.git_urls.get(repo).map(|url| driver::CxxOrigin {
                 url: url.clone(),
                 active: matches!(purpose, "artifact" | "release"),
             }),
             env,
+            cargo: self.cargo_home(&ws)?,
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
@@ -1083,6 +1104,7 @@ impl Lane {
             version,
             stamp,
             packed,
+            whole,
         })
     }
     pub fn execute_job(
@@ -1115,6 +1137,15 @@ impl Lane {
             bail!("executor lost supervision")
         }
         summary.total_steps = Some(total);
+        // The tester reads the packed tests.toml, from a step that passed. Where the plan
+        // left out the recipe's own `pack`, the packing below is that row.
+        if job.whole.is_some() && summary.status == BuildStatus::Pass {
+            summary.steps.retain(|s| {
+                s.name != "pack"
+                    || s.status != crate::build::StepStatus::Skipped
+                    || s.reason.is_some()
+            });
+        }
         if synthetic
             && (summary.status != BuildStatus::Pass || job.opts.without.as_deref() == Some("pack"))
         {

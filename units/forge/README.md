@@ -30,31 +30,84 @@ token. By default no Ready can write to the forge.
 
 ## Ready
 
-For a task owned by this stack, supply one `[[forge.ready]]` row in
-the host file before dispatch. The example values are illustrative.
+One `[[forge.ready]]` row in the host file for each repository whose Readies
+are taken. No task is named there. The example values are illustrative.
 
 ```toml
 [[forge.ready]]
 repo = "demo"
-issue = 12
-branch = "tasks/demo-12"
-bridge = "bridge.host-a"
-label = "unit:demo"
-paths = ["units/demo/"]
 writer_id = 7
+
+[[forge.ready.scope]]
+label = "unit:{unit}"
+paths = ["units/{unit}/"]
+
+[[forge.ready.scope]]
+label = "unit:kit"
+paths = ["kit/"]
+
+[forge.refused]
+shown = 5     # so many tasks with a refused Ready are kept for the health check
+quoted = 300  # so many characters of a quoted name or list stand in a refusal
 ```
 
-The branch and issue must each be unique within the repository. A path
-ending in `/` allows a directory tree. Any other path names one file.
-Use the numeric ID of the dedicated forge writer. Its token needs to read
-its own identity, repository data and Git objects, create pull
+`writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
+read its own identity, repository data and Git objects, create pull
 requests and set labels. The adaptor makes no Git pushes.
 
-An implementor Ready from that bridge must name the task and exact live
-head. A structured seat must be the task's `impl` worker.
-The Ready may omit its branch, also on first creation. The assignment
-names the branch, and a stated one must agree. The
-adaptor checks the open issue, required label, branch, main and complete
+**Scopes.** A changed path must be allowed by a scope whose label the issue has.
+With several labels, the paths of each are allowed; the lander still refuses a
+change that crosses units. `{unit}` stands for one name, `[a-z][a-z0-9-]*`, in the
+label and its paths. A scope with the exact label comes before one with `{unit}`.
+A scope with no `label` holds for every task. A path ending in `/` allows a
+directory tree, `"/"` the whole repository, and any other path one file. So the
+row of a repository without `units/` has one scope, `paths = ["/"]`.
+
+The rows and the figures are read again at each attempt: a change needs no restart.
+A file that is not valid leaves the last good ones in force, and the health check
+`ready` says why. The other settings of `[forge]`, also `repositories` and
+`main_branch`, are read at the start only.
+
+**The worker.** A Ready names its task's `impl` worker in `seat_parts`. The adaptor
+reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if the worker
+is not cleared and a binding that is not void names the host whose bridge sent it.
+An earlier binding counts once a finished turn has proven it: a Ready can wait while
+its task moves to another host, and the check of the live head decides whether it is
+current. The bridge voids an unproven one at a move, and its Ready is refused. A
+repeat of a published Ready is done and never refused, whatever has changed since:
+the settings, or its worker was cleared.
+
+**The branch** is the Ready's, which roles checked on the forge. A Ready without one
+takes the branch of the task's saved claim. The main branch and a branch that
+another task has claimed are refused.
+
+**A refusal** says its cause and what to do, in the log and in the health check
+`ready`, which shows the newest ones, one for each task. A task's refusal goes once a
+Ready of it is taken, and at a restart. A Ready for a repository with no row is
+refused too. If the hub or the record cannot be read, nothing is refused: the Ready
+waits.
+
+Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
+the direct path and from the queue. `to` is `worker` for the causes `outside` and
+`moved` and for an empty `comparison`, and `operator` for the rest. The refusal is
+saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
+if what was wrong is right by then, and has one event. So the way on is a new Ready.
+If the hub does not take the event, the Ready is tried again. These are in the log
+and in health only:
+
+- a Ready with no readable task or head: there is nothing to publish under;
+- a message that is no valid `evt.roles.ready.v1`, or whose id is another Ready's:
+  the contract has no cause for it;
+- a refused unskip: the operator has the answer. Once the hub has the event of the
+  first refusal, each unskip gets the same answer, and only a new Ready helps. Until
+  then an unskip is checked afresh.
+
+A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
+row has left the settings: scans, webhooks and the start follow its branch and its
+pull request.
+
+The Ready must name the exact live head. The
+adaptor checks the open issue, its labels, branch, main and complete
 changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
 refused before creation. An HTTP 200 that is not the answer asked for,
@@ -77,7 +130,8 @@ Uncertain outcomes keep the claim spent, including malformed success
 replies and server or gateway failures that may follow creation.
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
-number and current PR fields. An empty list cannot rule out an in-flight
+number and current PR fields. The start finds one that closed meanwhile the
+same way, and publishes its closure. An empty list cannot rule out an in-flight
 write. A crash before sending or before recording a rejection requires
 operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
@@ -86,9 +140,21 @@ and comparison. A stamped PR must agree.
 
 Exhausting the page limit on a fixed commit range refuses the comparison.
 On a transient failure the adaptor saves the whole event and its place in
-`doc.forge.deferred.*` and appends its routing fields to a per-task FIFO
-in `doc.forge.retry.*` before acknowledgement. Health reports the ID at
-the front of each pending queue. Other tasks continue independently.
+`doc.forge.deferred.*` and appends its routing fields, with the repository,
+issue and branch, to a per-task FIFO in `doc.forge.retry.*` before
+acknowledgement. Each queue that holds a Ready has one worker, found from
+the slots at the start, which ends when the queue is empty. Health reports
+the ID at the front of each such queue and what its last attempt waited for: the
+read of the forge that failed, the hub, or a state that is not there yet. The log
+has each new reason. Other tasks continue independently.
+
+A queued Ready keeps its branch, writer, main branch and forge: if one of them
+changes in the settings, it is refused. Its worker's record and the scopes are read
+again. If its repository's row has left the settings it writes nothing. Health says
+so, and it waits until the row is back or it is skipped. A slot that cannot
+be read, such as one from before the slot named its task and host, holds the later
+Readies of its own task only. Health names its queue. Replace the program
+only while no `ready-*` check fails.
 
 Once the hub confirms settlement, the worker rechecks the assignment
 and live refs. A lagging PR can catch up while its branch still matches.
@@ -153,7 +219,7 @@ late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
 A PR that was bound before this place was saved needs one full read.
 
-Both histories can lag the live branch. Tracking starts on the assigned
+Both histories can lag the live branch. Tracking starts on the claimed
 branch even if a scan or hook published the opening before the first
 binding. Until the PR is verified, Ready saves exact task branch tips
 on the create claim before listing PRs, even if the create reply supplied
@@ -170,6 +236,13 @@ must be the one in the create reply or, if the reply was lost, in the
 opening timeline row. That row has the PR's author and creation time.
 Any other first push defers.
 
+Forgejo leaves out of the feed, without an error, the rows of an account whose
+activity the adaptor's user may not see: one that is `private` or hides its
+activity (#3657). If the feed was read to its end and has no push of the branch,
+the Ready waits and its reason says this. Set the account to `limited`, or let it
+show its activity. The Ready then goes on by itself. `install landing` names such
+accounts beforehand.
+
 For a lost reply or another changed head, the adaptor uses branch
 activity immediately before creation to identify the opening. A
 different reported tip still counts as an observation. Once the
@@ -181,7 +254,7 @@ keeps any unverified moves pending.
 Ready checks the branch again before comparison and on the final
 check, including a tip that supersedes the request.
 
-For assigned branches, scans and webhooks also check the exact ref.
+For claimed branches, scans and webhooks also check the exact ref.
 A PR snapshot that disagrees with the ref waits for retry. A known head
 can explain a lagging index, but a newer PR revision at that same head
 can indicate a return. The adaptor saves the latest disagreeing revision
@@ -266,7 +339,7 @@ PR in `doc.forge.tier.*`, and one worker adds `tier-N` to the PR on the forge if
 no tier label as high is there. It removes none: the highest governs. A decision
 that comes again writes nothing.
 
-Nothing is written where the task has no `[[forge.ready]]` row or its verified
+Nothing is written where the repository has no `[[forge.ready]]` row or the task's verified
 binding is with another PR, so nothing in a repository that v3 only follows, or
 where the PR is closed or its live head is no longer the decision's.
 
@@ -281,6 +354,38 @@ retry_s = 30   # the wait after a label that could not be written
 ```
 
 It works like `[forge.risk]` below. The health check `tier` shows it.
+
+## After a landing
+
+On `evt.lander.landed` the adaptor writes one comment on the pull request, with the
+landed commit and the head, and closes it. It closes the task's issue only if the
+pull request says that it closes it: the last thing that the forge recorded on the
+issue about this pull request is a closing reference. The pull request that the
+adaptor makes says `Closes #N`. To keep the issue open, edit that before the landing.
+No other issue is closed.
+
+- The pull request ends as closed, not as merged: the adaptor's user may not merge.
+  One that the forge already shows as merged gets no comment.
+- The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.
+  A repeat finds the comment by its marker and the author, and closes only what is
+  open. Once all is done nothing is closed again, so what a person opens later stays
+  open.
+- At the start, before the scan of the open items, it reads the landings that EVT got
+  since the last start (`doc.forge.landings` has the place) and closes them. Else the
+  scan would report a landed task's issue as opened, and the coordinator would take
+  it as a new task. What cannot be closed yet is left out of the scan, and is read
+  once it is settled. The first start reads all of EVT, one call for each event.
+- Nothing is written where the repository has no `[[forge.ready]]` row.
+
+While something could not be done, the health check `landed` names the pull request
+and the reason, and it is tried again. Other events do not wait.
+
+```toml
+[forge.landed]
+retry_s = 30   # the wait after a comment or closure that could not be made
+```
+
+It works like `[forge.risk]` below. The health check `landed` shows it.
 
 ## Risk evidence
 

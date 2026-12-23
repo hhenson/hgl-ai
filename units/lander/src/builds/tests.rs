@@ -2,6 +2,8 @@ use super::*;
 use hgl_ai_kit::{Place, hub::memory::MemoryHub};
 use serde_json::json;
 
+mod repository;
+
 macro_rules! fixture {
     ($path:literal) => {
         serde_json::from_str::<Value>(include_str!(concat!(
@@ -15,6 +17,8 @@ macro_rules! fixture {
 
 // A gate restating a worker's Ready build and its release tests on the same tree.
 struct Gate {
+    unit: &'static str,
+    change: Option<Change>,
     built: Message,
     verdict: Message,
     build: Value,
@@ -62,6 +66,8 @@ impl Gate {
         verdict.body.as_object_mut().unwrap().remove("asked");
         verdict.body["word"] = json!("pass");
         Self {
+            unit: "demo",
+            change: None,
             built,
             verdict,
             build,
@@ -71,7 +77,7 @@ impl Gate {
         }
     }
 
-    async fn pass(&self) -> Result<DispatchPass> {
+    async fn hub(&self) -> MemoryHub {
         let (hub, _) = MemoryHub::scripted();
         for (owner, kind, value) in [
             ("builder", BUILD, &self.build),
@@ -84,6 +90,11 @@ impl Gate {
                 .await
                 .unwrap();
         }
+        hub
+    }
+
+    async fn pass(&self) -> Result<DispatchPass> {
+        let hub = self.hub().await;
         let want = Want {
             target: Target {
                 repo: "demo",
@@ -92,12 +103,13 @@ impl Gate {
                 head: string(&self.build["head"]),
                 main: string(&self.build["base_sha"]),
             },
-            unit: "demo",
+            unit: self.unit,
             platform: "linux-x86_64",
             tree: string(&self.build["tree"]),
             build_recipe: 41,
             test_recipe: 7,
             packed: &Default::default(),
+            change: self.change.as_ref(),
         };
         want.verdict_state(&hub.connect("lander"), &self.built, &self.verdict)
             .await
@@ -296,6 +308,7 @@ async fn packed_artifacts_allow_explicit_false_or_omitted_full() {
         build_recipe: 1,
         test_recipe: 1,
         packed: &BTreeMap::from([("tester".into(), string(&artifact["version"]).into())]),
+        change: None,
     };
     for flag in [None, Some(false), Some(true)] {
         if let Some(full) = flag {
@@ -605,6 +618,7 @@ async fn packed_proof(id: &Value, version: &str, docs: &[&Value]) -> Result<Disp
         build_recipe: 1,
         test_recipe: 1,
         packed: &BTreeMap::from([("demo".into(), version.into())]),
+        change: None,
     };
     let mut proof = DispatchPass::default();
     proof

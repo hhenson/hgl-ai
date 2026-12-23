@@ -18,6 +18,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod sendback;
+mod unserved;
+pub(super) use unserved::HandBack;
 
 enum Delivery {
     Sent,
@@ -50,9 +52,6 @@ pub(super) struct Routing {
     unbound: Option<sendback::Unbound>,
     #[serde(default)]
     pub(super) land: Option<landing::Land>,
-    // What the lander said of each ask, for when the step adopts one.
-    #[serde(default)]
-    pub(super) heard: super::landing::Heard,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -285,8 +284,11 @@ impl Order {
         };
         Some(self.addressed(t, note))
     }
+    fn note_id(&self) -> String {
+        format!("note-{}", self.id)
+    }
     fn addressed(&self, t: &Task, note: Draft) -> Draft {
-        note.id(format!("note-{}", self.id)).about(About {
+        note.id(self.note_id()).about(About {
             step: Some(self.id.clone()),
             ..self.about(t)
         })
@@ -541,6 +543,7 @@ impl Dispatch {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
+        self.hand_back(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
         // later Ready, so that none vanishes.
         if !j.row.routing.repeated.is_empty() {
@@ -577,11 +580,16 @@ impl Dispatch {
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
-        if let Some(now) = &visit
-            && self.follow(hub, &mut j.row, now).await?
-        {
-            rev = j.save(hub, Some(rev)).await?;
+        // Read the queue even without a step, as before the signoff (#3389).
+        let mut newer = None;
+        if let Some(now) = &visit {
+            let listed = landing::listed(hub, task, now.pr, &now.head).await?;
+            newer = landing::in_force(listed.as_ref(), &j.row, now);
+            if self.follow(&mut j.row, now, listed) {
+                rev = j.save(hub, Some(rev)).await?;
+            }
         }
+        let newer = newer.as_deref();
         if let Some(c) = &mut candidate {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
@@ -615,8 +623,9 @@ impl Dispatch {
             };
             let check = |main, carry| {
                 let (row, landing) = (&j.row, &self.landing);
+                let after = row.routing.signoff_after(visit.as_ref());
                 row.proofs
-                    .check(task, c, &row.review, &pool, landing, main, carry)
+                    .check(task, c, &row.review, &pool, landing, main, carry, after)
             };
             let denied = j.row.routing.denied(visit.as_ref());
             // The lander names `main` only for an ask, and the first ask needs
@@ -647,7 +656,7 @@ impl Dispatch {
                 if let Some(order) = &j.row.routing.review
                     && !order.sent
                     && order.step().is_some()
-                    && sendback::starts(&j.row, c, &pool, &objections, known)
+                    && sendback::starts(&j.row, c, &pool, &objections, (known, newer))
                 {
                     let order = order.clone();
                     self.supplant(hub, &mut j, &order).await?;
@@ -657,8 +666,9 @@ impl Dispatch {
                     j.save(hub, Some(rev)).await?;
                     return Box::pin(self.routed(hub, task, trigger)).await;
                 }
+                let entry = (known, newer);
                 sendback =
-                    sendback::correct(hub, &j.row, c, &pool, &objections, known, &tuning).await?;
+                    sendback::correct(hub, &j.row, c, &pool, &objections, entry, &tuning).await?;
                 if let (Some(want), Some(old)) = (&sendback, &j.row.routing.unbound)
                     && let Some(told) = old.instead(want, c, &rules, rules_doc.revision, &tuning)
                 {
@@ -669,7 +679,14 @@ impl Dispatch {
                 || checked.as_ref().is_ok_and(|v| v.signed);
             if !signed {
                 signoff = Some(if independent {
-                    Intent::new(c, "signoff", signer, "architect bar applies".into())
+                    let mut why = "architect bar applies".to_owned();
+                    let after = j.row.routing.signoff_after(visit.as_ref());
+                    if after > 0 {
+                        why += &format!(
+                            "; the lander finds no signoff that counts (EVT {after}): sign again, a copy of the same text does not count"
+                        );
+                    }
+                    Intent::new(c, "signoff", signer, why)
                 } else {
                     Intent::escalate(
                         c,
@@ -887,7 +904,10 @@ impl Dispatch {
                 .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
                 .await?;
             match done {
-                Delivery::Sent => j.row.routing.slot(slot).as_mut().unwrap().sent = true,
+                Delivery::Sent => {
+                    j.row.routing.slot(slot).as_mut().unwrap().sent = true;
+                    j.row.sent_back(&order);
+                }
                 Delivery::Pending => continue,
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;

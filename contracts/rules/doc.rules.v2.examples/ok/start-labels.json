@@ -1,0 +1,8 @@
+{
+  "start_labels": {
+    "hgl-ai": [
+      "unit:coordinator",
+      "unit:state"
+    ]
+  }
+}

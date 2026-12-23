@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `arch`, `recipe_rev` (the build recipe it resolved and ran; `summary.v1` leaves it optional for queued work), `purpose` and `unit` are required; a gate, a release and an artifact name `base_sha`, a release and an artifact `version`; a build of the `release` unit names `packed` (`packing.v1`), whatever its purpose. A gate, Ready, release or artifact build gives proof, so it is no build of a role's tree, has no step that chose its tests by changed path (`changed_paths`, which v2's `VerdictValue::of` refuses as a verdict) and no step left out (`without`, an artifact's only); built, it hands on `test` with `release` alone. A role's build that hands on tests names them. Added beside it: `purpose`, `unit`, `notify`, `notify_parts`, `test`, `version`, `packed`, `without`, `for`, `replaces`. The envelope carries the request's `about`, so a gate's result names the task where the request did. The tester takes the task from here to keep the run's output in the task's place. Where a seat asked, `env.about.ask` is the envelope id of the `req.builder.run` that this build answers (the record's `asked.request.env.id`, the same after `again` and `fresh`), never the build's id; the `build` note to that seat carries it too, and the tester takes it from here into its record (`doc.tester.run`, `asked.event.ask`) and its `test` note.",
+  "description": "evt.builder.built: a build that ran ended, built or failed (builder card). The body is v2's `Summary` (`summary.v1`) as `build_event` (crates/build-client/src/store.rs) publishes it, filled by the builder: the rows of build steps, and no `tests`. Narrowed: `status` is `pass` or `fail`; `head`, `arch`, `recipe_rev` (the build recipe it resolved and ran; `summary.v1` leaves it optional for queued work), `purpose` and `unit` are required; a gate, a release and an artifact name `base_sha`, a release and an artifact `version`; a build of the `release` unit names `packed` (`packing.v1`), whatever its purpose. A gate, Ready, release or artifact build gives proof, so it is no build of a role's tree, has no step that chose its tests by changed path (`changed_paths`, which v2's `VerdictValue::of` refuses as a verdict) and no step left out (`without`, an artifact's only); built, it hands on `test` with `release` alone. One exception (hgl-ai#3548): a gate or Ready build of the unit `repository` may leave out steps by their `paths` (rows `skipped` with `selection` `unrelated`), and its `test_plan` says which steps of `tests.toml` run where this contract says that the file runs whole. A role's build that hands on tests names them. Added beside it: `purpose`, `unit`, `notify`, `notify_parts`, `test`, `compared`, `test_plan`, `version`, `packed`, `without`, `for`, `replaces`. The envelope carries the request's `about`, so a gate's result names the task where the request did. The tester takes the task from here to keep the run's output in the task's place. Where a seat asked, `env.about.ask` is the envelope id of the `req.builder.run` that this build answers (the record's `asked.request.env.id`, the same after `again` and `fresh`), never the build's id; the `build` note to that seat carries it too, and the tester takes it from here into its record (`doc.tester.run`, `asked.event.ask`) and its `test` note.",
   "$ref": "summary.v1.schema.json",
   "type": "object",
   "properties": {
@@ -27,7 +27,7 @@
       "description": "Added (card): what is to be tested, which the tester starts from. After a gate, Ready, release or artifact build that built: `release`, the unit's `tests.toml` whole, once (no `steps`, no `times`). After a role's build: the named `steps` that its request asked (at least one; the tester refuses an empty list), each run `times`, for the asking seat; a custom build that built always hands them on. Absent: no tests follow, which only a failed build or an `iterate` build that asked none says.",
       "type": "object",
       "properties": {
-        "release": {"description": "The unit's `tests.toml`, whole.", "type": "boolean"},
+        "release": {"description": "The unit's `tests.toml`, whole, or as `test_plan` says where there is one.", "type": "boolean"},
         "steps": {
           "description": "Named steps of `tests.toml`, or the role's own tests that a custom build packed.",
           "type": "array",
@@ -40,6 +40,14 @@
           "maximum": 1000
         }
       }
+    },
+    "compared": {
+      "description": "Added (hgl-ai#3548): the record's `compared`.",
+      "$ref": "doc.builder.build.v2.schema.json#/properties/compared"
+    },
+    "test_plan": {
+      "description": "Added (hgl-ai#3548): the record's `test_plan`.",
+      "$ref": "doc.builder.build.v2.schema.json#/properties/test_plan"
     },
     "version": {
       "description": "Added (card): an artifact or a release build: the unit's version, the commit of `main` that last changed it.",

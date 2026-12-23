@@ -15,6 +15,19 @@ night alone. Redelivery and a restart go on from that document even if
 newer artifacts have arrived.
 Named runs can repeat a test. Only release runs produce verdicts.
 
+A gate or Ready build of the unit `repository` can have a `test_plan`
+(hgl-ai#3548). Its release run then follows that plan in place of each
+step's `on`. The tester reads the plan from the build's record, also on a
+restart and for `again`. A plan on any other build that a release run tests,
+or one that leaves out a step by path where the build names no `compared`
+commit, ends the run as not run, with that reason. The plan needs one row for each step of the packed
+`tests.toml` for this platform and processor. A name twice, a missing row or
+an unknown step ends the run as not run, with that reason. A step left out is
+a row `skipped` with the plan's word, and a run that leaves out every step
+passes. A step that runs but needs one left out is not run. The run's `full`
+is false if a path left out a step (`selection`). A step that only its `on`
+left out (`trigger_skip`) keeps it true.
+
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
@@ -45,10 +58,12 @@ a worker or topic by its parts (`notify_parts`), never by a rendered name.
 Gate, release, artifact and night runs have no asker. A build event is
 read by the version it carries and must restate its build's request: the
 seat, the ask, the task, the named tests, how often they run and the build
-under test (`for`). The request must also be for the unit that was
-built. One that does not, that names a test twice or none, whose build
-record is missing or invalid, or that leaves no space for a result in a
-hub message, is refused: it starts no run and holds up no later event.
+under test (`for`). The request must also be for the unit and the commit
+that were built. Only a custom build's commit can differ from its task's
+head, as a probe on top of it. An event that does not, that names a test
+twice or none, whose build record is missing or invalid, or that leaves no
+space for a result in a hub message, is refused: it starts no run and holds
+up no later event.
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in
@@ -72,7 +87,9 @@ same `--thread THREAD` if supplied. For a request file, retry with
 Run `test override` alone to list the available ways offline.
 
 For `run`, `again` and `log`, the request deadline stops both in-flight
-reads and retries, including reads after a definite binding conflict.
+reads and retries. A `run` or `again` whose submission was saved in time
+keeps its answer when it is delivered again after the deadline: the same
+run, and no second one. Without a saved submission it is refused as late.
 Before queuing work, `run` and `again` save the submission with the request
 ID in a private hub document. After a lost acknowledgement, an empty
 read can race a delayed write. At expiry the tester tries to write an
@@ -169,13 +186,19 @@ service reads both again before each use, so a change needs no restart. A
 value out of range, or a file that does not load, keeps the last good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
-of a step whose recipe sets no `min_jobs`, while memory allows. The tester
-logs the value at its start, and a restart applies a change. `HGL_AI_CAP`
-selects the cap program.
+of a step whose recipe sets no `min_jobs`, while memory allows. A value out
+of range stops the start. The tester logs the value at its start if
+`resources.concurrency` is set, and a restart applies a change. On macOS a
+step gets its session's fixed share of the cores, or its recipe's `min_jobs`
+where that is more. `HGL_AI_CAP` selects the cap program.
 A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
 cap refuses the flag elsewhere, so such a step names its `platforms`.
+A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
+not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
+is set for every configured SDK. A step is not given one that it does not need, and can
+read it only where cap lets every step read, as below `/usr`.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
@@ -196,6 +219,8 @@ symlinks without following them.
 Run `cargo test --locked` for unit and contract tests. With
 `--features integration` the suite also runs the installed command and
 packed programs with the kit hub, a simulated builder and a cap double.
+On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
+profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. It uses no live JetStream.

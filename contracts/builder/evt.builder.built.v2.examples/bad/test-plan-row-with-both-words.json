@@ -1,0 +1,61 @@
+{
+  "env": {
+    "id": "built-gate-test-plan",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261223T100130Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl_core",
+      "issue": 31,
+      "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+      "pr": 32
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261223-100000-ab3592",
+    "repo": "hgl_core",
+    "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+    "base_sha": "5a7c9e1f3b5d7f90a2c4e6f8b0d2f4a6c8e0f1b3",
+    "host": "build-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "started_at": "20261223T100000Z",
+    "log_dir": "",
+    "purpose": "gate",
+    "unit": "repository",
+    "recipe_rev": 3,
+    "status": "pass",
+    "steps": [
+      {
+        "name": "compile",
+        "status": "pass"
+      },
+      {
+        "name": "docs",
+        "status": "skipped",
+        "selection": "unrelated"
+      }
+    ],
+    "test": {
+      "release": true
+    },
+    "compared": "5a7c9e1f3b5d7f90a2c4e6f8b0d2f4a6c8e0f1b3",
+    "test_plan": [
+      {
+        "name": "test"
+      },
+      {
+        "name": "docs-links",
+        "selection": "unrelated",
+        "trigger_skip": "trigger-mismatch"
+      },
+      {
+        "name": "test-full",
+        "trigger_skip": "trigger-mismatch"
+      }
+    ]
+  }
+}

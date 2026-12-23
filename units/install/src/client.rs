@@ -27,18 +27,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Keep a secret that `install landing` made. An existing file always stays.
-pub fn keep_secret(path: &Path, secret: &str) -> Result<()> {
+/// Keep a secret that `install landing` made. An existing file stays, and this
+/// refuses it, unless `replace` is set.
+pub fn keep_secret(home: &Path, path: &Path, secret: &str, replace: bool) -> Result<()> {
     ensure!(!secret.trim().is_empty(), "no secret");
-    let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
-    let managed = Managed::new(&home, unsafe { libc::geteuid() });
+    let managed = Managed::new(home, unsafe { libc::geteuid() });
     let dir = path.parent().context("no directory")?;
-    ensure!(dir.starts_with(&home), "a secret belongs under this home");
+    ensure!(dir.starts_with(home), "a secret belongs under this home");
     let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
     for dir in missing.into_iter().rev() {
         managed.mkdir(dir)?;
     }
-    managed.write(path, secret, None)
+    let old = if replace { managed.read(path)? } else { None };
+    managed.write(path, secret, old.as_deref())
+}
+
+/// A secret file of this home, read as strictly as it is written.
+pub fn secret(home: &Path, path: &Path) -> Result<String> {
+    ensure!(path.starts_with(home), "a secret belongs under this home");
+    let managed = Managed::new(home, unsafe { libc::geteuid() });
+    managed.read(path)?.context("the secret file is gone")
 }
 
 #[derive(Deserialize)]
@@ -118,6 +126,19 @@ struct Program {
 pub struct Policy {
     pub path: PathBuf,
     pub sha256: String,
+}
+/// The host's half of `install landing --policy`. Root has put the file there:
+/// this login can only follow it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repin {
+    pub path: PathBuf,
+    /// The digest of the file that is there now.
+    pub now: String,
+    /// The digests that may be pinned until then.
+    pub known: Vec<String>,
+    /// Without it nothing changes.
+    pub write: bool,
 }
 #[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -661,6 +682,30 @@ impl Host {
         Ok(())
     }
 
+    /// Pin the landing policy that root installed in the place of a known one.
+    pub fn repin(&mut self, r: &Repin) -> Result<()> {
+        let mut settings = self.settings()?;
+        let pin = settings.landing.as_ref();
+        let pin = pin.context("no landing policy is staged here yet")?;
+        ensure!(
+            pin.path == r.path && (pin.sha256 == r.now || r.known.contains(&pin.sha256)),
+            "the staged landing policy is neither the old nor the new one: {} with SHA-256 {}",
+            pin.path.display(),
+            pin.sha256
+        );
+        let policy = Policy {
+            path: r.path.clone(),
+            sha256: r.now.clone(),
+        };
+        crate::doctor::landing(&policy, &self.home)?;
+        crate::doctor::readers_agree(self, &settings, &policy)?;
+        if r.write && *pin != policy {
+            settings.landing = Some(policy);
+            self.save(&settings)?;
+        }
+        Ok(())
+    }
+
     pub fn stage(&mut self, s: Stage) -> Result<()> {
         self.stage_with(s, |host, app| {
             crate::components::stopped(&crate::components::read(host, &[app]), app)
@@ -719,7 +764,7 @@ impl Host {
         if let Some(policy) = s.landing.clone() {
             ensure!(
                 settings.landing.as_ref().is_none_or(|old| old == &policy),
-                "landing policy already pinned"
+                "landing policy already pinned. Only the owner replaces it: install landing FILE --policy"
             );
             crate::doctor::policy_schema(self)?;
             crate::doctor::landing(&policy, &self.home)?;
@@ -802,7 +847,7 @@ impl Host {
                     "remote services including deploy agent need host-specific issuance"
                 );
             }
-            if matches!(name, "coordinator" | "lander") {
+            if crate::doctor::POLICY_READERS.contains(&name) {
                 // The lander owns this contract and provides it.
                 let reads = if name == "lander" {
                     &unit.provides
@@ -971,6 +1016,32 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_is_replaced_only_when_told_so() {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("secret").unwrap();
+        let home = dir.path().canonicalize().unwrap().join("svc");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&home)
+            .unwrap();
+        let path = home.join("s/forge.token");
+        assert!(secret(&home, &path).is_err());
+        keep_secret(&home, &path, "old\n", false).unwrap();
+        assert!(keep_secret(&home, &path, "new\n", false).is_err());
+        assert!(keep_secret(&home, &path, "\n", true).is_err());
+        assert_eq!(secret(&home, &path).unwrap(), "old\n");
+        keep_secret(&home, &path, "new\n", true).unwrap();
+        assert_eq!(secret(&home, &path).unwrap(), "new\n");
+        assert_eq!(path.metadata().unwrap().mode() & 0o7777, 0o600);
+        // A run that was stopped can have removed it.
+        std::fs::remove_file(&path).unwrap();
+        keep_secret(&home, &path, "again\n", true).unwrap();
+        assert!(keep_secret(&home, Path::new("/elsewhere/t"), "x", true).is_err());
+        assert!(secret(&home, Path::new("/elsewhere/t")).is_err());
+    }
+
     #[test]
     fn service_path_keeps_commands_first_and_includes_private_tools() {
         assert_eq!(

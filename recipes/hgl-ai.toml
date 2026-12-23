@@ -344,14 +344,30 @@ env = { HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration --hub landing"
 platforms = ["linux"]
-paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "ci/v3-*"]
+paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "tests.toml", "ci/v3-*"]
 cargo_group = "v3-hub"
 parallel_safe = true
 memcap_gb = 16
 time = "30m"
 parser = "lines"
 patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
-needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
+needs = ["tool:cargo", "tool:git", "tool:tar", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
+
+[[step]]
+name = "v3-gate-integration"
+# The proof of ci/v3-gate.sh and its helpers, in fixture repositories. It compiles them, so
+# no step of v3 runs it: v3's tester compiles nothing. The gate runs offline, and the fetch
+# gets the packages of units/checks, which it builds (hgl-ai#3591).
+on = ["nightly", "release"]
+run = "cargo fetch --locked --manifest-path units/checks/Cargo.toml && sh ci/v3-gate-test.sh"
+platforms = ["linux"]
+paths = ["ci/v3-*", "kit/**", "units/checks/**"]
+cargo_group = "v3-hub"
+parallel_safe = true
+memcap_gb = 8
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:rustc", "tool:git"]
 
 [[step]]
 name = "test-time"
@@ -497,11 +513,13 @@ fixture cargo test --locked -p hgl-ai-tree --features integration-tests --lib --
   --skip a_stale_index_lock_does_not_stop_the_removal --skip a_turn_end_registers_only_the_tasks_clean_pushed_branch --skip detached_recovery &&
 fixture cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
   note_send::tests::a_task_turn_stamps note_send::tests::an_event_publish_failure \
-  note_send::tests::confirmed_ready_requires_positive_pr_binding note_send::tests::ready_refuses &&
+  note_send::tests::confirmed_ready_requires_positive_pr_binding note_send::tests::ready_refuses \
+  note_send::tests::ready_checks_the_checked_out_branch &&
 fixture cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
   batch::draft_title_tests::a_forgejo_rebuild batch::tests::batch_open_names_each \
   batch::tests::batch_small_count_follows batch::tests::batch_counts_deleted_lines \
   sequence::dispatch::tests::publication_judges gate::tests::github_lagging_base \
+  land::check::head_git::tests:: land::history::tests:: \
   gate::carry::tests:: train::history::tests:: batch::git::tests:: \
   batch::tests::batch_orders_two_parent batch::tests::batch_rejects_stacked \
   coord::tests::dry_run_once coord::tests::a_failed_backlog_round_fails_once \

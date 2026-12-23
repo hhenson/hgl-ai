@@ -4,7 +4,7 @@
 use crate::{
     Profile,
     access::{self, Step},
-    client::{Policy, digest},
+    client::{Policy, Repin, digest},
     receiver,
     sys::{Cmd, System},
 };
@@ -16,6 +16,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
+    num::NonZeroU32,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -54,6 +55,9 @@ fn step_wait() -> String {
 fn adaptor_user() -> String {
     "v3-forge".into()
 }
+fn feed_rows() -> NonZeroU32 {
+    const { NonZeroU32::new(500).unwrap() }
+}
 fn snapshots() -> PathBuf {
     "/var/backups/hgl-v3".into()
 }
@@ -63,6 +67,8 @@ const STATE: &str = "/etc/hgl-v3";
 const BEFORE: &str = "app.ini.before";
 /// The settings changed and the forge has not started with them yet.
 const RESTART: &str = "restart-forge";
+/// A replacement of the landing rules that has not ended.
+const CHANGE: &str = "policy-change";
 /// Git commands that change nothing. A restart may cut them off.
 const READS: [&str; 14] = [
     "upload-pack",
@@ -86,8 +92,8 @@ const WORK: &str = ".run-";
 /// The rights of each token (FORGE-4). The lander only pushes with Git.
 const LANDER_SCOPES: &str = "write:repository";
 const ADAPTOR_READS: &str = "read:user,read:issue,read:repository";
-/// It makes pull requests only where a Ready may write.
-const ADAPTOR_WRITES: &str = "read:user,read:issue,write:repository";
+/// It makes pull requests, and sets their tier label, only where a Ready may write.
+const ADAPTOR_WRITES: &str = "read:user,write:issue,write:repository";
 /// Pass a producer's bytes to a file that only root can read.
 const TO_FILE: &str = r#"umask 077; out=$1; shift; "$@" >"$out""#;
 /// Unpack as root with none of the producer's owners or modes.
@@ -130,11 +136,16 @@ struct Forges {
     /// The adaptor's own user. The lander's is `receiver.lander`.
     #[serde(default = "adaptor_user")]
     adaptor: String,
+    /// So many of the newest rows of a repository's activity feed are compared,
+    /// to find accounts whose pushes the adaptor cannot see.
+    #[serde(default = "feed_rows")]
+    feed_rows: NonZeroU32,
 }
 impl Default for Forges {
     fn default() -> Self {
         Self {
             adaptor: adaptor_user(),
+            feed_rows: feed_rows(),
         }
     }
 }
@@ -204,6 +215,18 @@ struct Secrets {
     lander: PathBuf,
     adaptor: PathBuf,
     hook: PathBuf,
+}
+
+/// What a later run needs to end a replacement of the landing rules.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    /// The services that it stopped, and starts again.
+    readers: Vec<String>,
+    /// The digest of the new rules.
+    to: String,
+    /// The rules before, whole.
+    rules: String,
 }
 
 /// The temporary administrator of a run. It goes at the end, however that is.
@@ -453,6 +476,27 @@ impl Plan {
         }
         Ok(all)
     }
+
+    /// Those of them that a `[[forge.ready]]` row names. The forge lets nobody
+    /// label a pull request without the right to write there.
+    fn writes(&self, watched: &[String]) -> Result<Vec<String>> {
+        let owner = self.word("forge", &["owner"])?;
+        let rows = self.setting("forge", &["ready"]).ok();
+        let mut all = Vec::new();
+        for row in rows.and_then(|v| v.as_array()).into_iter().flatten() {
+            let repo = row.get("repo").and_then(|v| v.as_str());
+            let repo = repo.context("a row of program.forge.settings.ready names no repository")?;
+            let repo = format!("{owner}/{repo}");
+            ensure!(
+                watched.contains(&repo),
+                "program.forge.settings does not watch {repo}, which a row of ready names"
+            );
+            if !all.contains(&repo) {
+                all.push(repo);
+            }
+        }
+        Ok(all)
+    }
 }
 
 impl Owner<'_> {
@@ -559,19 +603,28 @@ impl Owner<'_> {
         Ok(())
     }
 
-    /// True if the same file is there. Another one is never replaced.
-    fn has(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+    /// Root's own file, if it is there.
+    fn there(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         self.protected(path)?;
         let at = self.at(path);
         let Ok(m) = at.symlink_metadata() else {
+            return Ok(None);
+        };
+        ensure!(
+            m.is_file() && m.uid() == self.uid && m.mode() & 0o022 == 0 && m.nlink() == 1,
+            "{} is not a plain file that only root can change",
+            path.display()
+        );
+        Ok(Some(fs::read(&at)?))
+    }
+
+    /// True if the same file is there. Another one is never replaced.
+    fn has(&self, path: &Path, bytes: &[u8]) -> Result<bool> {
+        let Some(there) = self.there(path)? else {
             return Ok(false);
         };
         ensure!(
-            m.is_file()
-                && m.uid() == self.uid
-                && m.mode() & 0o022 == 0
-                && m.nlink() == 1
-                && fs::read(&at)? == bytes,
+            there == bytes,
             "{} is already there and differs from the reviewed file. Nothing was replaced",
             path.display()
         );
@@ -583,6 +636,10 @@ impl Owner<'_> {
             report!("{} is already there", path.display());
             return Ok(());
         }
+        self.place(path, bytes, mode, RenameFlags::NOREPLACE)
+    }
+
+    fn place(&self, path: &Path, bytes: &[u8], mode: u32, flags: RenameFlags) -> Result<()> {
         let at = self.at(path);
         self.dirs(path.parent().context("no directory")?, 0o755)?;
         let dir = at.parent().context("no directory")?;
@@ -596,7 +653,7 @@ impl Owner<'_> {
             file.write_all(bytes)?;
             file.set_permissions(fs::Permissions::from_mode(mode))?;
             file.sync_all()?;
-            renameat_with(CWD, &stage, CWD, &at, RenameFlags::NOREPLACE)?;
+            renameat_with(CWD, &stage, CWD, &at, flags)?;
             Ok(())
         })();
         if done.is_err() {
@@ -674,9 +731,8 @@ impl Owner<'_> {
             "the receiver's state must be outside the repositories"
         );
         let main = r.settings.get("main").and_then(|v| v.as_str());
-        let writes = plan
-            .setting("forge", &["ready"])
-            .is_ok_and(|v| v.as_array().is_some_and(|rows| !rows.is_empty()));
+        let watched = plan.watched()?;
+        let writes = plan.writes(&watched)?;
         let events = plan.setting("forge", &["events"])?.as_array();
         let access = access::Request {
             step: Step::Check,
@@ -694,20 +750,23 @@ impl Owner<'_> {
             lander: access::User {
                 name: r.lander.clone(),
                 repositories: r.repositories.clone(),
+                writes: r.repositories.clone(),
                 scopes: LANDER_SCOPES.into(),
                 has_token: lander_token,
             },
             adaptor: access::User {
                 name: plan.forge.adaptor.clone(),
-                repositories: plan.watched()?,
-                scopes: if writes {
-                    ADAPTOR_WRITES
-                } else {
+                repositories: watched,
+                scopes: if writes.is_empty() {
                     ADAPTOR_READS
+                } else {
+                    ADAPTOR_WRITES
                 }
                 .into(),
+                writes,
                 has_token: adaptor_token,
             },
+            feed_rows: plan.forge.feed_rows.get(),
             hook: access::Hook {
                 url: plan.word("forge", &["url"])?.into(),
                 events: events
@@ -1042,6 +1101,184 @@ impl Owner<'_> {
         Ok(())
     }
 
+    /// The reviewed landing rules, checked against their contract.
+    fn rules(&self, plan: &Plan) -> Result<Vec<u8>> {
+        let policy = self.reviewed(&plan.landing.path, &plan.landing.sha256, "the landing file")?;
+        let rules = crate::doctor::reviewed_policy(std::str::from_utf8(&policy)?)?;
+        for repo in &plan.receiver.repositories {
+            let name = repo.rsplit('/').next().unwrap_or_default();
+            ensure!(
+                rules
+                    .get("github")
+                    .and_then(|g| g.get("gate")?.get(name))
+                    .is_some(),
+                "the landing file has no rules for {name}"
+            );
+        }
+        ensure!(
+            plan.policy.is_absolute() && !plan.policy.starts_with("/etc/hgl-ai"),
+            "v3's landing rules may not go into v2's directory"
+        );
+        Ok(policy)
+    }
+
+    /// The lock of this command, a directory of this run and this installer in it.
+    fn begin(&self, made: &mut Made) -> Result<(fs::File, Work, PathBuf)> {
+        made.dirs(self, Path::new(LIBEXEC))?;
+        let lock = fs::File::open(self.at(Path::new(LIBEXEC)))?;
+        lock.try_lock()
+            .map_err(|_| anyhow::anyhow!("another run of this command is not done yet"))?;
+        let work = self.work(Path::new(LIBEXEC), 0o755)?;
+        let this = self.program(&work, "hgl-ai-install", &fs::read(&self.installer)?)?;
+        Ok((lock, work, this))
+    }
+
+    fn home(&self, account: &str) -> Result<String> {
+        let entry = self.run(
+            Cmd::new("getent").args(["passwd", account]),
+            "looking up the v3 service user",
+        )?;
+        let home = entry.trim().split(':').nth(5);
+        let home = home.filter(|h| h.starts_with('/'));
+        Ok(home.context("the v3 service user has no home")?.to_owned())
+    }
+
+    fn unfinished(&self) -> Result<Option<Change>> {
+        let Some(bytes) = self.there(&Path::new(STATE).join(CHANGE))? else {
+            return Ok(None);
+        };
+        let change = toml::from_str(std::str::from_utf8(&bytes)?);
+        Ok(Some(change.map_err(|_| {
+            anyhow::anyhow!("{STATE}/{CHANGE} is not this command's record")
+        })?))
+    }
+
+    /// Replace the landing rules that are in force, and nothing else. No reader
+    /// runs from before the file changes until the host has its new pin, so
+    /// each has the new rules, or the old ones again after a failure.
+    pub fn replace_policy(&self, file: &Path) -> Result<()> {
+        ensure!(
+            unsafe { libc::geteuid() } == self.uid,
+            "run this command as root: the landing rules are root's"
+        );
+        let plan = Plan::read(file)?;
+        let limit = wait(&plan.step_wait)?;
+        report!("Checking first. A refusal here has changed nothing.");
+        let new = self.rules(&plan)?;
+        let mut made = Made::default();
+        let (_lock, _work, this) = self.begin(&mut made)?;
+        let this = text(&this)?;
+        let home = self.home(&plan.account)?;
+        let ask = |words: &[&str], input: String| {
+            let v3 = self.as_user(&plan.account, None, &home).arg(this);
+            self.ask(v3, words, input, limit)
+        };
+
+        let open = self.unfinished()?;
+        let now = self.there(&plan.policy)?.with_context(|| {
+            let path = plan.policy.display();
+            format!("{path} is not there. install landing FILE makes it")
+        })?;
+        let old = match &open {
+            Some(change) => change.rules.clone().into_bytes(),
+            None => now.clone(),
+        };
+        ensure!(
+            now == new || now == old,
+            "an earlier replacement of {} has not ended. End it first, with the rules of \
+             SHA-256 {}",
+            plan.policy.display(),
+            digest(&now)
+        );
+        let mut known = vec![digest(&old), digest(&new)];
+        known.extend(open.as_ref().map(|change| change.to.clone()));
+        let pin = |now: &[u8], write: bool| -> Result<()> {
+            let request = Repin {
+                path: plan.policy.clone(),
+                now: digest(now),
+                known: known.clone(),
+                write,
+            };
+            ask(&["policy-pin"], serde_json::to_string(&request)?).map(drop)
+        };
+        pin(&now, false)?;
+        if open.is_none() && now == new {
+            report!("These landing rules are already in force. Nothing was changed.");
+            return Ok(());
+        }
+        let running = ask(&["readers", "running"], String::new())?;
+        let stopped = open.iter().flat_map(|change| &change.readers);
+        let stopped: Vec<_> = stopped.chain(&running).collect();
+        let readers: Vec<String> = crate::doctor::POLICY_READERS
+            .into_iter()
+            .filter(|name| stopped.iter().any(|s| s == name))
+            .map(str::to_owned)
+            .collect();
+        let start = |names: &[String]| -> Result<()> {
+            let mut words = vec!["start", plan.health_wait.as_str()];
+            words.extend(names.iter().map(String::as_str));
+            for line in ask(&words, String::new())? {
+                report!("  {line}");
+            }
+            Ok(())
+        };
+        // With no name it only looks whether the hub would let one start.
+        if !readers.is_empty() {
+            start(&[])?;
+        }
+
+        report!("Every check passed. Now the changes.");
+        made.keep();
+        let change = Change {
+            readers: readers.clone(),
+            to: digest(&new),
+            rules: String::from_utf8(old.clone()).context("the old landing rules are no text")?,
+        };
+        if open.is_some() {
+            // The run before may have left the pin on either side.
+            pin(&now, true)?;
+        }
+        self.note(CHANGE, &toml::to_string(&change)?)?;
+        let put = |rules: &[u8]| -> Result<()> {
+            if self.there(&plan.policy)?.as_deref() != Some(rules) {
+                ask(&["readers", "stop"], String::new())?;
+                self.place(&plan.policy, rules, 0o644, RenameFlags::empty())?;
+            }
+            pin(rules, true)?;
+            if !readers.is_empty() {
+                report!(
+                    "{} (each has {} to report its health):",
+                    readers.join(", "),
+                    plan.health_wait
+                );
+                start(&readers)?;
+            }
+            Ok(fs::remove_file(self.at(Path::new(STATE)).join(CHANGE))?)
+        };
+        let Err(why) = self.go_on().and_then(|()| put(&new)) else {
+            report!(
+                "Done. The landing rules have SHA-256 {}, before {}. The same command puts \
+                 the earlier ones back, from their own reviewed file.",
+                digest(&new),
+                digest(&old)
+            );
+            return Ok(());
+        };
+        match put(&old) {
+            Ok(()) => bail!("{why:#}. The earlier landing rules are in force again"),
+            Err(e) => bail!(
+                "{why:#}. PUTTING THE EARLIER LANDING RULES BACK FAILED TOO: {e:#}. These may \
+                 be stopped, and do not start them by hand: {}. Correct this, then run the same \
+                 command again",
+                if readers.is_empty() {
+                    "none".into()
+                } else {
+                    readers.join(", ")
+                }
+            ),
+        }
+    }
+
     fn go(&self, file: &Path, undo: bool, left: &RefCell<Option<String>>) -> Result<()> {
         ensure!(
             unsafe { libc::geteuid() } == self.uid,
@@ -1059,22 +1296,7 @@ impl Owner<'_> {
             "Checking first. Until every check passes, the one change is a temporary \
              administrator on the forge. The last line says what became of it."
         );
-        let policy = self.reviewed(&plan.landing.path, &plan.landing.sha256, "the landing file")?;
-        let rules = crate::doctor::reviewed_policy(std::str::from_utf8(&policy)?)?;
-        for repo in &plan.receiver.repositories {
-            let name = repo.rsplit('/').next().unwrap_or_default();
-            ensure!(
-                rules
-                    .get("github")
-                    .and_then(|g| g.get("gate")?.get(name))
-                    .is_some(),
-                "the landing file has no rules for {name}"
-            );
-        }
-        ensure!(
-            plan.policy.is_absolute() && !plan.policy.starts_with("/etc/hgl-ai"),
-            "v3's landing rules may not go into v2's directory"
-        );
+        let policy = self.rules(&plan)?;
         let receiver = self.reviewed(
             &plan.receiver.path,
             &plan.receiver.sha256,
@@ -1085,29 +1307,25 @@ impl Owner<'_> {
             Path::new(LIBEXEC).join(format!("receiver-{}", &plan.receiver.sha256[..12]));
         if !undo {
             plan.stated()?;
-            self.has(&plan.policy, &policy)?;
+            ensure!(
+                self.unfinished()?.is_none(),
+                "a replacement of the landing rules has not ended. Run it again first: \
+                 install landing FILE --policy"
+            );
+            self.has(&plan.policy, &policy).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e:#}. Only install landing FILE --policy replaces landing rules in force"
+                )
+            })?;
         }
         self.has(&installed, &receiver)?;
 
         let mut made = Made::default();
-        made.dirs(self, Path::new(LIBEXEC))?;
-        let lock = fs::File::open(self.at(Path::new(LIBEXEC)))?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("another run of this command is not done yet"))?;
-        let work = self.work(Path::new(LIBEXEC), 0o755)?;
-        let this = self.program(&work, "hgl-ai-install", &fs::read(&self.installer)?)?;
+        let (_lock, work, this) = self.begin(&mut made)?;
         let trial = self.program(&work, "hgl-ai-receiver", &receiver)?;
 
-        let entry = self.run(
-            Cmd::new("getent").args(["passwd", account]),
-            "looking up the v3 service user",
-        )?;
-        let home = entry
-            .trim()
-            .split(':')
-            .nth(5)
-            .filter(|h| h.starts_with('/'))
-            .context("the v3 service user has no home")?;
+        let home = self.home(account)?;
+        let home = home.as_str();
         let this = text(&this)?;
         let plain = || self.as_user(account, None, home);
         let v3 = || plain().arg(this);
@@ -1221,7 +1439,7 @@ impl Owner<'_> {
 
         report!("Every check passed. Now the changes.");
         made.keep();
-        let change = || -> Result<()> {
+        let change = || -> Result<Vec<String>> {
             self.put(&plan.policy, &policy, 0o644)?;
             self.put(&installed, &receiver, 0o755)?;
             self.dirs(dir, 0o700)?;
@@ -1256,19 +1474,26 @@ impl Owner<'_> {
                 self.change_settings(&forge, &new, limit, &|| ask_forge(Step::Pushes))?;
             }
             access(&forge.access, Step::Users)?;
-            let keep = |path: &Path, secret: String, what: &str| -> Result<()> {
-                let words = ["secret", text(path)?];
-                self.install(v3(), &words, secret, limit)?;
+            // Not every account that may write pushes a task's branch, so what
+            // this finds, or cannot find out, stops nothing.
+            let mut unseen = ask_forge(Step::Feed).unwrap_or_else(|e| {
+                let warning = access::WARNING;
+                vec![format!(
+                    "{warning}whether the adaptor sees every push is not known: {e:#}"
+                )]
+            });
+            for line in &unseen {
+                report!("  {line}");
+            }
+            unseen.retain(|line| line.starts_with(access::WARNING));
+            let keep = |path: &Path, secret: String, what: &str, replace: bool| -> Result<()> {
+                let words = ["secret", text(path)?, "--replace"];
+                let words = &words[..if replace { 3 } else { 2 }];
+                self.install(v3(), words, secret, limit)?;
                 report!("  made {what}, kept in {}", path.display());
                 Ok(())
             };
-            let lander = (&forge.access.lander, &secrets.lander, true);
-            for (user, path, git_login) in
-                [lander, (&forge.access.adaptor, &secrets.adaptor, false)]
-            {
-                if user.has_token {
-                    continue;
-                }
+            let fresh = |user: &access::User, path: &Path, git_login: bool| -> Result<()> {
                 let label = format!("hgl-v3-{}", &hgl_ai_kit::hub::new_id()[..8]);
                 let cmd = git()
                     .args(["install", "token", &user.name, &label])
@@ -1285,12 +1510,24 @@ impl Owner<'_> {
                     format!("{token}\n")
                 };
                 let what = format!("token {label} of {} ({})", user.name, user.scopes);
-                keep(path, text, &what)?;
+                keep(path, text, &what, user.has_token)
+            };
+            let (lander, adaptor) = (&forge.access.lander, &forge.access.adaptor);
+            if !lander.has_token {
+                fresh(lander, &secrets.lander, true)?;
+            }
+            // One of an earlier run can lack a right that this one gives.
+            let mut lacks = Vec::new();
+            if adaptor.has_token {
+                let words = ["token-lacks", text(&secrets.adaptor)?];
+                lacks = self.ask(v3(), &words, serde_json::to_string(&forge.access)?, limit)?;
+            } else {
+                fresh(adaptor, &secrets.adaptor, false)?;
             }
             if !has_secret {
                 let id = hgl_ai_kit::hub::new_id;
                 let secret = format!("{}{}\n", id(), id());
-                keep(&secrets.hook, secret, "the webhook secret")?;
+                keep(&secrets.hook, secret, "the webhook secret", false)?;
             }
             let secret = self.run(
                 plain().arg("/usr/bin/cat").arg(text(&secrets.hook)?),
@@ -1328,21 +1565,37 @@ impl Owner<'_> {
             // Before the v3 lander starts, which may move main itself.
             still()?;
 
+            if !lacks.is_empty() {
+                report!(
+                    "The token of {} lacks {}. It gets a new one:",
+                    adaptor.name,
+                    lacks.join(", ")
+                );
+                // It reads its token at its start alone. A run that is stopped
+                // from here on leaves it stopped, and the next one starts it.
+                self.install(v3(), &["stop", "forge"], String::new(), limit)?;
+                fresh(adaptor, &secrets.adaptor, false)?;
+                report!("  the earlier one still works. Remove it on the forge");
+            }
             report!(
                 "v3 services (each has {} to report its health):",
                 plan.health_wait
             );
             let mut words = vec!["start", plan.health_wait.as_str()];
             words.extend(plan.order());
-            self.install(v3(), &words, String::new(), limit)
+            self.install(v3(), &words, String::new(), limit)?;
+            Ok(unseen)
         };
-        change().map_err(|e| {
+        let unseen = change().map_err(|e| {
             anyhow::anyhow!(
                 "{e:#}. Stopped. What was changed is named above and can stay. \
                  Correct this, then run the same command again"
             )
         })?;
         report!("Done. v3 can judge landings. This command can run again, or with --undo.");
+        for line in unseen {
+            report!("{line}");
+        }
         Ok(())
     }
 
@@ -1471,6 +1724,10 @@ mod tests {
         /// The secret files of the v3 user, and whether the hub is upgraded.
         kept: RefCell<BTreeMap<String, String>>,
         applied: Cell<bool>,
+        /// What the forge says of the pushes that the adaptor cannot see.
+        unseen: Cell<&'static str>,
+        /// What the forge says that the adaptor's stored token lacks.
+        lacks: Cell<&'static [&'static str]>,
         /// How often the forge started, and starts that fail.
         starts: Cell<u32>,
         failing: Cell<u32>,
@@ -1482,6 +1739,12 @@ mod tests {
         /// How often main was read, and from which time on it has moved.
         mains: Cell<u32>,
         moves: Cell<Option<u32>>,
+        /// `refuse` holds for one command alone.
+        once: Cell<bool>,
+        /// The digest that the v3 user has pinned, and each running reader
+        /// with that of the rules it started with.
+        pin: RefCell<String>,
+        readers: RefCell<BTreeMap<String, String>>,
     }
 
     thread_local! {
@@ -1509,17 +1772,26 @@ mod tests {
             }
             let last = line.rsplit(' ').next().unwrap();
             let refused = self.refuse.borrow().is_some_and(|r| line.contains(r));
+            if refused && self.once.take() {
+                self.refuse.replace(None);
+            }
             let words = line.split(" --json install ").nth(1).map(str::to_owned);
             let out = if let Some(words) = &words {
                 let first = words.split(' ').next().unwrap();
                 match first {
                     "secret" if !refused => {
-                        let old = self.kept.borrow_mut().insert(last.into(), input.clone());
-                        assert!(old.is_none(), "a secret was replaced");
+                        let path = words.split(' ').nth(1).unwrap();
+                        let old = self.kept.borrow_mut().insert(path.into(), input.clone());
+                        assert_eq!(old.is_some(), last == "--replace", "{path}");
+                        self.lacks.set(&[]);
                     }
                     "backup" => fs::write(Path::new(last).join("manifest.json"), "{}")?,
                     "apply" if !refused => self.applied.set(true),
                     _ => (),
+                }
+                if !refused && let Some(said) = self.policy_step(words, &input) {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    return Ok(Output::success(said.to_string()));
                 }
                 let asks = |step: &str| {
                     first == "access" && input.contains(&format!(r#""step":"{step}""#))
@@ -1534,6 +1806,16 @@ mod tests {
                     };
                     self.ran.borrow_mut().push((words.clone(), input));
                     let said = serde_json::json!({"ok": true, "messages": [said]});
+                    return Ok(Output::success(said.to_string()));
+                }
+                if !refused && asks("feed") {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    let said = serde_json::json!({"ok": true, "messages": [self.unseen.get()]});
+                    return Ok(Output::success(said.to_string()));
+                }
+                if !refused && first == "token-lacks" {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    let said = serde_json::json!({"ok": true, "messages": self.lacks.get()});
                     return Ok(Output::success(said.to_string()));
                 }
                 if refused || first == "verify" && !self.applied.get() {
@@ -1626,6 +1908,8 @@ mod tests {
                 refuse: Default::default(),
                 kept: Default::default(),
                 applied: Default::default(),
+                unseen: Cell::new("all seen"),
+                lacks: Default::default(),
                 starts: Default::default(),
                 failing: Default::default(),
                 busy: Default::default(),
@@ -1633,6 +1917,9 @@ mod tests {
                 entered: Default::default(),
                 mains: Default::default(),
                 moves: Default::default(),
+                once: Default::default(),
+                pin: Default::default(),
+                readers: Default::default(),
                 dir,
             };
             host.forge_runs();
@@ -1644,6 +1931,87 @@ mod tests {
             }
             host.plan(|_| {});
             host
+        }
+
+        fn in_force(&self) -> String {
+            digest(&fs::read(self.file("base/etc/hgl-v3/landing.toml")).unwrap())
+        }
+
+        /// What the v3 user's half of a replacement answers.
+        fn policy_step(&self, words: &str, input: &str) -> Option<serde_json::Value> {
+            let mut readers = self.readers.borrow_mut();
+            let mut said = vec![];
+            match words.split(' ').collect::<Vec<_>>()[..] {
+                ["policy-pin"] => {
+                    let r: Repin = serde_json::from_str(input).unwrap();
+                    let mut pin = self.pin.borrow_mut();
+                    if self.in_force() != r.now || *pin != r.now && !r.known.contains(&pin) {
+                        return Some(serde_json::json!({"ok": false, "error": "another pin"}));
+                    }
+                    if r.write {
+                        *pin = r.now;
+                    }
+                }
+                ["readers", "running"] => said.extend(readers.keys().cloned()),
+                ["readers", "stop"] => readers.clear(),
+                ["start", _, ref names @ ..] => {
+                    for name in names
+                        .iter()
+                        .filter(|n| ["lander", "coordinator"].contains(n))
+                    {
+                        let own = readers.entry(name.to_string());
+                        own.or_insert_with(|| self.in_force());
+                    }
+                }
+                _ => return None,
+            }
+            Some(serde_json::json!({"ok": true, "messages": said}))
+        }
+
+        /// A host after its first landing step, with both readers running, and
+        /// the owner's file with other rules. Gives the old digest and the new.
+        fn to_replace() -> (Self, String, String) {
+            let host = Self::new();
+            host.run().unwrap();
+            let old = host.in_force();
+            host.pin.replace(old.clone());
+            for name in ["lander", "coordinator"] {
+                host.readers.borrow_mut().insert(name.into(), old.clone());
+            }
+            let rules = fs::read_to_string(host.file("landing.toml")).unwrap();
+            fs::write(host.file("landing.toml"), format!("# more\n{rules}")).unwrap();
+            host.plan(|_| {});
+            let new = digest(&fs::read(host.file("landing.toml")).unwrap());
+            (host, old, new)
+        }
+
+        fn replace(&self) -> std::result::Result<Vec<String>, String> {
+            self.ran.borrow_mut().clear();
+            let owner = Owner {
+                sys: self,
+                uid: unsafe { libc::geteuid() },
+                base: self.file("base"),
+                installer: self.file("installer"),
+            };
+            let done = owner.replace_policy(&self.file("plan.toml"));
+            // None has other rules than the file, whatever happened.
+            for (name, rules) in self.readers.borrow().iter() {
+                assert_eq!(*rules, self.in_force(), "{name}");
+            }
+            done.map_err(|e| e.to_string())?;
+            let ran = self.ran.borrow();
+            Ok(ran.iter().map(|(l, _)| l.clone()).skip(1).collect())
+        }
+
+        /// The rules in force and pinned, the readers that run, and whether
+        /// the replacement has ended.
+        fn policy_state(&self) -> (String, String, usize, bool) {
+            (
+                self.in_force(),
+                self.pin.borrow().clone(),
+                self.readers.borrow().len(),
+                !self.file(&format!("base{STATE}/{CHANGE}")).exists(),
+            )
         }
 
         fn pushes_for(&self, seconds: u32) {
@@ -1775,7 +2143,7 @@ mod tests {
                     "systemctl" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "token" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "secret" => l.replace("/home/svc/s/", ""),
-                    "hub" | "start" => l.to_owned(),
+                    "hub" | "start" | "stop" => l.to_owned(),
                     "runuser" => "read secret".into(),
                     _ => word.to_owned(),
                 }
@@ -1829,6 +2197,7 @@ mod tests {
             .chain(COPY)
             .chain([
                 "access Users",
+                "access Feed",
                 "token v3-lander",
                 "secret lander.auth",
                 "token v3-forge",
@@ -1874,7 +2243,7 @@ mod tests {
             let mut all = ran.iter().filter(|(l, _)| l == word);
             all.nth(n).unwrap().1.clone()
         };
-        let hook: access::Request = serde_json::from_str(&input("access", 4)).unwrap();
+        let hook: access::Request = serde_json::from_str(&input("access", 5)).unwrap();
         let secret = kept["/home/svc/s/hook.secret"].trim_end();
         assert_eq!(hook.hook.secret.as_deref(), Some(secret));
         // Each token has its own user, and only the rights that it needs.
@@ -1895,6 +2264,8 @@ mod tests {
             .chain([
                 "profile",
                 "access Users",
+                "access Feed",
+                "token-lacks",
                 "read secret",
                 "access Hook",
                 "stage",
@@ -1932,6 +2303,132 @@ mod tests {
         // Nothing to change in the forge's settings, so no restart.
         assert_eq!(host.starts.get(), 0);
         assert!(!host.file(&format!("base{STATE}/{BEFORE}")).exists());
+    }
+
+    #[test]
+    fn a_second_run_replaces_an_adaptors_token_that_lacks_a_right() {
+        let host = Host::new();
+        let ready = |rows: &'static str| {
+            host.plan(|t| {
+                let rows: toml::Table = toml::from_str(rows).unwrap();
+                let forge = t["program"]["forge"]["settings"].as_table_mut().unwrap();
+                forge.extend(rows);
+            });
+        };
+        host.run().unwrap();
+        let access = || -> access::Request {
+            let ran = host.ran.borrow();
+            let (_, input) = ran.iter().rfind(|(l, _)| l == "access").unwrap();
+            serde_json::from_str(input).unwrap()
+        };
+        assert_eq!(access().adaptor.scopes, ADAPTOR_READS);
+        assert_eq!(access().adaptor.writes, Vec::<String>::new());
+        let lander = host.kept.borrow()["/home/svc/s/lander.auth"].clone();
+        host.kept
+            .borrow_mut()
+            .insert("/home/svc/s/forge.token".into(), "old\n".into());
+
+        // The rows ask for more than that token may do.
+        let repo = access().lander.repositories[0].clone();
+        assert_eq!(repo, "o/hgl-ai", "the rows below name it");
+        ready("[[ready]]\nrepo = 'hgl-ai'\nissue = 1\n[[ready]]\nrepo = 'hgl-ai'\nissue = 2");
+        host.lacks.set(&["write:issue", "write:repository"]);
+        let steps = host.run().unwrap();
+        let at = |step: &str| steps.iter().position(|s| s == step).unwrap();
+        assert!(at("access Users") < at("token-lacks"));
+        // Nothing of the change comes between its stop and its start.
+        assert_eq!(
+            steps[at("access Mains") + 1..]
+                .iter()
+                .rev()
+                .take(5)
+                .rev()
+                .collect::<Vec<_>>(),
+            [
+                "stop forge",
+                "token v3-forge",
+                "secret forge.token --replace",
+                "start 60s lander forge rules",
+                "access Close",
+            ]
+        );
+        assert_eq!(
+            access().adaptor.scopes,
+            "read:user,write:issue,write:repository"
+        );
+        assert_eq!(access().adaptor.writes, [repo]);
+        assert_eq!(host.kept.borrow()["/home/svc/s/forge.token"], "tok2\n");
+        assert_eq!(host.kept.borrow()["/home/svc/s/lander.auth"], lander);
+
+        // One that has every right stays, and its adaptor runs on.
+        let kept = host.kept.borrow().clone();
+        let steps = host.run().unwrap();
+        assert!(steps.contains(&"token-lacks".into()));
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.starts_with("stop") || s.starts_with("token v3"))
+        );
+        assert_eq!(*host.kept.borrow(), kept);
+
+        // Stopped after the adaptor's stop: the next run ends the change.
+        for step in ["install stop", "install token v3-forge", "install secret"] {
+            host.lacks.set(&["write:issue"]);
+            host.refuse.replace(Some(step));
+            assert!(
+                host.run()
+                    .unwrap_err()
+                    .contains("run the same command again")
+            );
+            assert!(
+                !host.steps().iter().any(|s| s.starts_with("start ")),
+                "{step}"
+            );
+            assert_eq!(*host.kept.borrow(), kept, "{step}");
+            host.refuse.replace(None);
+            assert!(host.run().unwrap().contains(&"stop forge".into()), "{step}");
+        }
+
+        for (rows, reason) in [
+            ("[[ready]]\nissue = 1", "names no repository"),
+            ("[[ready]]\nrepo = 'other'", "does not watch o/other"),
+        ] {
+            ready(rows);
+            assert!(host.run().unwrap_err().contains(reason), "{reason}");
+        }
+    }
+
+    #[test]
+    fn pushes_that_the_adaptor_cannot_see_are_named_again_at_the_end_and_stop_nothing() {
+        let host = Host::new();
+        host.plan(|t| {
+            let forge = toml::from_str("feed_rows = 7").unwrap();
+            t.insert("forge".into(), toml::Value::Table(forge));
+        });
+        let go = || {
+            crate::MESSAGES.set(Some(vec![]));
+            host.run().unwrap();
+            let said = crate::MESSAGES.take().unwrap();
+            let done = said.iter().position(|l| l.starts_with("Done.")).unwrap();
+            (said[..done].join("\n"), said[done + 1..].join("\n"))
+        };
+        let (before, after) = go();
+        assert!(before.contains("all seen") && !after.contains("all seen"));
+        let ran = host.ran.borrow();
+        let asked = ran
+            .iter()
+            .find(|(_, input)| input.contains(r#""step":"feed""#));
+        let asked: access::Request = serde_json::from_str(&asked.unwrap().1).unwrap();
+        assert_eq!(asked.feed_rows, 7);
+        drop(ran);
+        host.unseen.set("WARNING: v3-forge cannot see bob");
+        let (before, after) = go();
+        assert!(before.contains("cannot see bob") && after.contains("cannot see bob"));
+        host.plan(|t| {
+            let forge = toml::from_str("feed_rows = 0").unwrap();
+            t.insert("forge".into(), toml::Value::Table(forge));
+        });
+        assert!(host.run().is_err());
     }
 
     #[test]
@@ -2191,6 +2688,154 @@ mod tests {
             let why = host.run().unwrap_err();
             assert!(why.contains(reason) && host.untouched(), "{reason}: {why}");
         }
+    }
+
+    #[test]
+    fn other_rules_reach_the_file_the_pin_and_every_reader_or_none() {
+        let (host, old, new) = Host::to_replace();
+        // The full command never takes this step.
+        let why = host.run().unwrap_err();
+        assert!(why.contains("install landing FILE --policy"), "{why}");
+        assert_eq!(host.policy_state(), (old.clone(), old.clone(), 2, true));
+        let steps = host.replace().unwrap();
+        let wanted = [
+            "policy-pin",
+            "readers running",
+            "start 60s",
+            "readers stop",
+            "policy-pin",
+            "start 60s lander coordinator",
+        ];
+        assert_eq!(steps, wanted);
+        assert_eq!(host.policy_state(), (new.clone(), new.clone(), 2, true));
+        let policy = host.file("base/etc/hgl-v3/landing.toml");
+        assert_eq!(fs::metadata(&policy).unwrap().mode() & 0o777, 0o644);
+        // Again, it changes nothing, and the full command goes on.
+        assert_eq!(host.replace().unwrap(), ["policy-pin"]);
+        host.run().unwrap();
+
+        // Only what ran is started again.
+        let (host, _, new) = Host::to_replace();
+        host.readers.borrow_mut().clear();
+        let steps = host.replace().unwrap();
+        assert!(!steps.iter().any(|s| s.starts_with("start")), "{steps:?}");
+        assert_eq!(host.policy_state(), (new.clone(), new, 0, true));
+    }
+
+    #[test]
+    fn a_failed_replacement_leaves_the_old_rules_everywhere() {
+        for (step, once) in [
+            ("install readers stop", true),
+            ("install readers stop", false),
+            ("install start 60s lander", true),
+        ] {
+            let (host, old, new) = Host::to_replace();
+            host.refuse.replace(Some(step));
+            host.once.set(once);
+            let why = host.replace().unwrap_err();
+            assert!(why.contains("rules are in force again"), "{step}: {why}");
+            assert_eq!(host.policy_state(), (old.clone(), old, 2, true), "{step}");
+            host.refuse.replace(None);
+            host.replace().unwrap();
+            assert_eq!(host.policy_state(), (new.clone(), new, 2, true), "{step}");
+        }
+        // No reader comes back, so none has other rules. The next run knows
+        // which ones to start.
+        let (host, old, new) = Host::to_replace();
+        host.refuse.replace(Some("install start 60s lander"));
+        let why = host.replace().unwrap_err();
+        assert!(why.contains("FAILED TOO"), "{why}");
+        assert!(why.contains("lander, coordinator"), "{why}");
+        assert_eq!(host.policy_state(), (old.clone(), old, 0, false));
+        host.refuse.replace(None);
+        let why = host.run().unwrap_err();
+        assert!(why.contains("has not ended"), "{why}");
+        host.replace().unwrap();
+        assert_eq!(host.policy_state(), (new.clone(), new, 2, true));
+    }
+
+    #[test]
+    fn a_replacement_that_was_killed_is_ended_by_the_next_run() {
+        // Killed after the readers stopped, after the file, and after the pin.
+        for (file, pinned) in [(false, false), (true, false), (true, true)] {
+            let (host, old, new) = Host::to_replace();
+            let policy = host.file("base/etc/hgl-v3/landing.toml");
+            let change = Change {
+                readers: vec!["lander".into(), "coordinator".into()],
+                to: new.clone(),
+                rules: fs::read_to_string(&policy).unwrap(),
+            };
+            let note = host.file(&format!("base{STATE}/{CHANGE}"));
+            fs::write(&note, toml::to_string(&change).unwrap()).unwrap();
+            fs::set_permissions(&note, fs::Permissions::from_mode(0o600)).unwrap();
+            host.readers.borrow_mut().clear();
+            if file {
+                fs::write(&policy, fs::read(host.file("landing.toml")).unwrap()).unwrap();
+            }
+            if pinned {
+                host.pin.replace(new.clone());
+            }
+            // It still can go back.
+            host.refuse.replace(Some("install start 60s lander"));
+            host.once.set(true);
+            let why = host.replace().unwrap_err();
+            assert!(why.contains("in force again"), "{file} {pinned}: {why}");
+            assert_eq!(host.policy_state(), (old.clone(), old, 2, true));
+            host.replace().unwrap();
+            assert_eq!(host.policy_state(), (new.clone(), new, 2, true));
+        }
+        // Third rules do not cut in between the two.
+        let (host, old, new) = Host::to_replace();
+        host.refuse.replace(Some("install start 60s lander"));
+        host.replace().unwrap_err();
+        host.refuse.replace(None);
+        let policy = host.file("base/etc/hgl-v3/landing.toml");
+        fs::write(&policy, fs::read(host.file("landing.toml")).unwrap()).unwrap();
+        let rules = fs::read_to_string(host.file("landing.toml")).unwrap();
+        fs::write(host.file("landing.toml"), format!("# third\n{rules}")).unwrap();
+        host.plan(|_| {});
+        let why = host.replace().unwrap_err();
+        assert!(why.contains("End it first") && why.contains(&new), "{why}");
+        assert_eq!(host.policy_state(), (new, old, 0, false));
+    }
+
+    #[test]
+    fn a_replacement_that_a_check_refuses_changes_nothing() {
+        let (host, old, _) = Host::to_replace();
+        let same = (old.clone(), old.clone(), 2, true);
+        for step in [
+            "getent",
+            "install policy-pin",
+            "install readers running",
+            "install start 60s",
+        ] {
+            host.refuse.replace(Some(step));
+            host.replace().unwrap_err();
+            assert_eq!(host.policy_state(), same, "{step}");
+            assert!(!host.steps().iter().any(|s| s.contains("readers stop")));
+        }
+        host.refuse.replace(None);
+        // The host pinned other rules than those in force.
+        host.pin.replace("other".into());
+        assert!(host.replace().unwrap_err().contains("another pin"));
+        host.pin.replace(old);
+        let reviewed = fs::read(host.file("landing.toml")).unwrap();
+        fs::write(host.file("landing.toml"), "changed since").unwrap();
+        let why = host.replace().unwrap_err();
+        assert!(why.contains("not the reviewed file"), "{why}");
+        host.plan(|_| {});
+        let why = host.replace().unwrap_err();
+        assert!(why.contains("not valid TOML"), "{why}");
+        fs::write(host.file("landing.toml"), reviewed).unwrap();
+        host.plan(|t| {
+            t["receiver"]["repositories"] = vec!["o/other"].into();
+        });
+        assert!(host.replace().unwrap_err().contains("no rules for other"));
+        host.plan(|_| {});
+        assert_eq!(host.policy_state(), same);
+        fs::remove_file(host.file("base/etc/hgl-v3/landing.toml")).unwrap();
+        host.readers.borrow_mut().clear();
+        assert!(host.replace().unwrap_err().contains("is not there"));
     }
 
     #[test]
