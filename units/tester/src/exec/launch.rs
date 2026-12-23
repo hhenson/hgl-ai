@@ -26,7 +26,7 @@ impl Method {
                             "--time",
                             "10s",
                             "--profile",
-                            "test",
+                            Profile::Test.name(),
                             "--",
                             "/usr/bin/true",
                         ])
@@ -149,6 +149,29 @@ type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 #[cfg(all(test, feature = "integration"))]
 type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 
+/// The profiles that this unit asks cap for. A launch takes only one of these, so the
+/// test that asks cap for each of them misses none (hgl-ai#3006).
+macro_rules! profiles {
+    ($($profile:ident = $name:literal),+) => {
+        #[derive(Clone, Copy)]
+        enum Profile {
+            $($profile),+
+        }
+
+        impl Profile {
+            #[cfg(all(test, feature = "integration", target_os = "linux"))]
+            const ALL: &[Profile] = &[$(Profile::$profile),+];
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Profile::$profile => $name),+
+                }
+            }
+        }
+    };
+}
+profiles!(Test = "test", Fetch = "fetch", Source = "source");
+
 /// One command about to start, recorded or not.
 pub struct Launch {
     #[cfg(all(test, feature = "integration"))]
@@ -164,7 +187,7 @@ pub struct Launch {
     roots: Vec<PathBuf>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
-    profile: &'static str,
+    profile: Profile,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
@@ -258,9 +281,9 @@ impl Launcher {
             diagnostics: None,
             registration: None,
             profile: match what {
-                "fetch" | "toolchain" => "fetch",
-                "source" => "source",
-                _ => "test",
+                "fetch" | "toolchain" => Profile::Fetch,
+                "source" => Profile::Source,
+                _ => Profile::Test,
             },
         })
     }
@@ -455,7 +478,7 @@ impl Launch {
         }
         command
             .arg(format!("{}B", spec.mem_bytes))
-            .args(["--profile", self.profile]);
+            .args(["--profile", self.profile.name()]);
         if let Some(time) = spec.time {
             command
                 .arg("--time")
@@ -1288,6 +1311,44 @@ mod tests {
                 assert!(path.exists());
             }
         }
+    }
+
+    /// hgl-ai#3006: this tree's cap, not the stand-in that takes any name.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn real_cap_accepts_every_profile_that_a_launch_can_name() {
+        // A build directory of its own, as the builder's test of this cap has: Cargo's
+        // settings for this test would rebuild shared dependencies (hgl-ai#3474), and
+        // `units/cli` also builds a program named `hgl-ai` (hgl-ai#3445).
+        let test = std::env::current_exe().unwrap();
+        let own = test.parent().unwrap().join("real-cap");
+        let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(["build", "--locked", "--bin", "hgl-ai"])
+            .args(["--manifest-path", "../cap/Cargo.toml"])
+            .env("CARGO_TARGET_DIR", &own)
+            .env("CARGO_BUILD_BUILD_DIR", &own)
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{why}");
+        let program = own.join("debug/hgl-ai");
+
+        let dir = tempfile::tempdir().unwrap();
+        let ask = |name: &str| {
+            Command::new(&program)
+                .args(["cap", "1G", "--profile", name, "--writable"])
+                .arg(dir.path())
+                .args(["--", "/usr/bin/true"])
+                .output()
+                .unwrap()
+        };
+        for profile in Profile::ALL {
+            let out = ask(profile.name());
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{}: {why}", profile.name());
+        }
+        // cap does judge the name: an unknown one is a usage error.
+        assert_eq!(ask("unknown").status.code(), Some(2));
     }
 
     // Installed boundary probe. The ordinary gate plays cap from the unit fixture.
