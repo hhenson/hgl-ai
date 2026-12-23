@@ -297,6 +297,71 @@ function allowancesView() {
     all.length ? h("ul", { class: "strip" }, all.map(allowance)) : h("p", { class: "empty card" }, "No account has been read."));
 }
 
+const LINE = document.createElement("template");
+LINE.innerHTML = `<svg class="line" viewBox="0 0 100 32" preserveAspectRatio="none" role="img"><path class="grid" d="M0 1H100M0 31H100"/><path class="past"/></svg>`;
+
+const share = (x) => `${Math.round(x)}%`;
+const at = ({ at, share: x }) => `${share(x)}, ${clock(at)}`;
+
+/** The past of one figure, 0 to 100 percent. What the pointer is on is said below it. */
+function line(host, { id, name, pieces, points, most }) {
+  const [from, to] = [points[0].at, points.at(-1).at];
+  const e = LINE.content.firstElementChild.cloneNode(true);
+  const place = (p) => `${((100 * (p.at - from)) / (to - from)).toFixed(1)} ${(31 - 0.3 * p.share).toFixed(1)}`;
+  e.querySelector(".past").setAttribute("d", pieces.map((x) => `M${x.map(place).join("L")}${x.length > 1 ? "" : "h.4"}`).join(""));
+  const says = `highest ${at(most)}`;
+  e.setAttribute("aria-label", `${name} of ${host} since ${clock(from)}, ${says}`);
+  e.dataset.line = `${host} ${id}`;
+  return h("div", { class: "past" }, h("div", { class: "ends" }, h("b", null, name), h("small", { "data-says": says }, says)), e,
+    h("div", { class: "ends" }, h("small", null, clock(from)), h("small", null, clock(to))));
+}
+document.addEventListener("pointermove", (e) => {
+  const on = e.target.closest?.(".line");
+  for (const says of document.querySelectorAll("[data-says]")) {
+    if (!on?.parentElement.contains(says) && says.textContent !== says.dataset.says) says.textContent = says.dataset.says;
+  }
+  if (!on) return;
+  const [host, id] = on.dataset.line.split(" ");
+  const found = model.machines(state.docs, now()).find((m) => m.host === host)?.past.find((p) => p.id === id);
+  if (!found) return;
+  const { left, width } = on.getBoundingClientRect();
+  on.parentElement.querySelector("[data-says]").textContent = at(model.nearest(found.points, (e.clientX - left) / width));
+});
+
+const silence = (m) => h("small", { class: "warn" }, `▲ Silent since ${clock(m.at)}`);
+
+const machine = (m) => {
+  const figure = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), h("span", null, share(x.share))), bar(x.share, null, false)) : null;
+  const figures = [figure("CPU", m.cpu), figure("Memory", m.memory), figure("Disk", m.disk)].filter(Boolean);
+  return h("li", { class: "card" }, h("b", null, m.host),
+    m.silent ? silence(m) : figures.length ? figures : h("small", null, "It states no figure."));
+};
+
+function machinesView() {
+  const all = model.machines(state.docs, now());
+  return h("section", { class: "late" }, h("h2", null, "Machines ", h("small", null, all.length ? h("a", { href: "#health" }, "all figures, and the past") : "")),
+    all.length ? h("ul", { class: "strip" }, all.map(machine)) : h("p", { class: "empty card" }, "No machine has stated its load."));
+}
+
+const machineRow = (m) => {
+  const figure = (label, x) => cell(label, null, x ? [share(x.share), x.says ? h("small", null, x.says) : null] : m.silent ? "" : h("span", { class: "quiet" }, "not stated"));
+  return h("tr", null,
+    cell("", null, m.host, m.silent ? silence(m) : null),
+    figure("CPU", m.cpu), figure("memory", m.memory), figure("disk", m.disk),
+    cell("disk busy", null, m.busy ? share(m.busy.share) : "", m.rate ? h("small", null, m.rate) : null),
+    cell("load of 1, 5, 15 min", null, m.loads),
+    cell("read", { class: "nowrap" }, clock(m.at)));
+};
+
+function loadView() {
+  const all = model.machines(state.docs, now());
+  return h("section", null, h("h2", null, "Machines"),
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", "Load of 1, 5, 15 min", "Read"], all.map(machineRow), "machines")
+      : h("p", { class: "empty card" }, "No machine has stated its load."),
+    all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts" }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
+      h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
+}
+
 const MOST = 5;
 
 /** A build or test run that is going: what it is for, its time against the usual one, its step. */
@@ -345,6 +410,7 @@ function tasksView() {
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
     allowancesView(),
+    machinesView(),
     h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
       day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];
@@ -485,6 +551,7 @@ function healthView() {
       services.length ? table(["Service", "Host", "Last said", "Started", "Version"], services.map(serviceRow), "services")
         : h("p", { class: "empty card" }, "No service has said that it started."),
       h("p", { class: "quiet" }, "This is what was last said of each service. No document says yet whether it runs now.")),
+    loadView(),
   ];
 }
 

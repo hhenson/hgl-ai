@@ -2,7 +2,7 @@ name = "bridge"
 job = "Delivers a note to one turn of a control seat or a bound worker on this host."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 provides = [
-  "doc.bridge.seat.v2", "doc.bridge.note.v1", "doc.bridge.load.v1", "evt.bridge.turn.v2",
+  "doc.bridge.seat.v2", "doc.bridge.note.v1", "doc.bridge.load.v1", "evt.bridge.host.v1", "evt.bridge.turn.v2",
   "evt.bridge.account.v1", "evt.bridge.seat.v1", "evt.bridge.note.v1", "evt.bridge.drain.v2",
   "req.bridge.run.v1", "req.bridge.bind.v1", "doc.bridge.handoff.v1",
   "cmd.bridge.relay.v2", "cmd.bridge.prepared.v1", "note.distil.v1", "note.report.v1",
@@ -19,7 +19,7 @@ consumes = [
   # Fetch by ID to reconcile a publication whose acknowledgement was lost.
   "evt.roles.question.v1", "evt.roles.asked.v1",
   "envelope.v1", "doc.rules.v2", "cmd.roles.turn.v2", "cmd.seat.forget.v1",
-  "cmd.seat.describe.v1", "cmd.seat.usage.v1",
+  "cmd.seat.describe.v1", "cmd.seat.usage.v1", "cmd.tree.list.v1",
   "req.builder.run.v2", "req.tester.run.v1", "req.builder.log.v1",
   "req.tester.log.v1", "req.forge.write.v1", "req.rules.set.v1",
   "req.scheduler.trigger.v1", "req.builder.again.v2", "req.tester.again.v1",

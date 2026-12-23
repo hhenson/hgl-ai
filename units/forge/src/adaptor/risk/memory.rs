@@ -144,9 +144,9 @@ impl Rows {
             .or_insert(row);
     }
 
-    // Give the document these rows. One that would use the room of the next
-    // `refreshing` is left out.
-    fn write(&self, value: &mut Value, mut whole: Whole) {
+    // Give the document these rows, up to so many bytes in all. One that does
+    // not fit is left out.
+    fn write(&self, value: &mut Value, mut whole: Whole, most: usize) {
         let parts = value.as_object_mut().expect("a document is an object");
         parts.remove("seen");
         let refreshing = parts.remove("refreshing");
@@ -162,7 +162,7 @@ impl Rows {
                 one["names"] = json!(names);
             }
             let more = one.to_string().len() + 1;
-            if size + more > LIMIT {
+            if size + more > most {
                 whole = whole.without(row.from);
                 continue;
             }
@@ -182,7 +182,7 @@ impl Rows {
             }
             let one = json!({"full_repo":who.full_repo,"number":who.number,"last":last});
             let more = one.to_string().len() + 1;
-            if size + more > LIMIT {
+            if size + more > most {
                 whole = whole.without(Some(last + 1));
                 continue;
             }
@@ -213,6 +213,23 @@ fn whole(seen: &Value) -> Whole {
         true => Whole::No(seen["from"].as_u64()),
         false => Whole::Yes,
     }
+}
+
+/// The places of the subjects in a result that state a removal by the owner from
+/// before the greatest order that its `seen` left out. Such a one proves nothing.
+pub(super) fn doubted(value: &Value) -> Vec<usize> {
+    let Whole::No(from) = whole(&value["seen"]) else {
+        return Vec::new();
+    };
+    let early = |t: &Value| {
+        let owners = t["action"] == "removed" && t["actor"]["owner"] == true;
+        owners && from.is_none_or(|from| t["id"].as_u64().is_none_or(|id| id < from))
+    };
+    let subjects = list(&value["read"]["subjects"]).enumerate();
+    subjects
+        .filter(|(_, s)| list(&s["transitions"]["latest"]).any(early))
+        .map(|(at, _)| at)
+        .collect()
 }
 
 pub(super) struct Memory {
@@ -300,15 +317,21 @@ impl Memory {
         self.saw.insert(key(who, label));
     }
 
+    /// A record with this id was read on the subject's timeline. That gives no
+    /// sighting its order.
+    pub fn reach(&mut self, who: &IssueRef, last: u64) {
+        if last > self.rows.last.get(who).copied().unwrap_or(0) {
+            self.rows.reached(who, last);
+            self.reached.insert(who.clone());
+        }
+    }
+
     /// A timeline of the subject was read whole, up to `last`, and that read
     /// began after all that was seen on it so far. So a later record came after
     /// that too. This gives the `last` to state: a record that was deleted, or
     /// that this read did not show, does not make it smaller.
     pub fn place(&mut self, who: &IssueRef, last: u64) -> u64 {
-        if last > self.rows.last.get(who).copied().unwrap_or(0) {
-            self.rows.reached(who, last);
-            self.reached.insert(who.clone());
-        }
+        self.reach(who, last);
         let last = self.rows.last.get(who).copied().unwrap_or(0);
         for (_, row) in self.rows.of.iter_mut().filter(|((of, _), _)| of == who) {
             row.from = row.from.or(Some(last + 1));
@@ -401,8 +424,8 @@ impl Memory {
         })
     }
 
-    /// Give the document with the new result its `seen`.
-    pub fn commit(&self, value: &mut Value) {
+    /// Give the document with the new result its `seen`, up to so many bytes in all.
+    pub fn commit(&self, value: &mut Value, most: usize) {
         let known = list(&value["read"]["subjects"])
             .filter(|s| s["transitions"]["state"] == "known")
             .filter_map(issue)
@@ -416,7 +439,7 @@ impl Memory {
             Whole::No(_) if unplaced => Whole::No(None),
             whole => whole,
         };
-        rows.write(value, whole);
+        rows.write(value, whole, most);
     }
 
     /// What the attempt saw, for a document that gets no result of it.
@@ -460,6 +483,6 @@ impl Sighting {
             all.merge(key.clone(), row.clone());
         }
         let whole = whole(&value["seen"]);
-        all.write(value, whole);
+        all.write(value, whole, LIMIT);
     }
 }

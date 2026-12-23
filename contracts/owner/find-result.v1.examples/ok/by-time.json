@@ -1,0 +1,23 @@
+{
+  "threads": [
+    {
+      "id": "c-39470001",
+      "title": "The release cadence",
+      "kind": "conversation",
+      "state": "open",
+      "updated_at": "20261223T160500Z",
+      "projects": [
+        "demo",
+        "example-repo"
+      ]
+    },
+    {
+      "id": "q-0badc0de",
+      "title": "How often do we release?",
+      "kind": "question",
+      "state": "answered",
+      "updated_at": "20261201T090000Z"
+    }
+  ],
+  "days": []
+}

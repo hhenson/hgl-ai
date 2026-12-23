@@ -72,6 +72,24 @@ impl Site {
         self.worker.submit(self.h.clone(), ask).await.unwrap();
     }
 
+    /// The hub does not take the first write after the build's inputs are known.
+    async fn submit_and_lose_the_next_write(&self, id: &str, ask: Value) {
+        let wrote = format!("wrote:{}", key(id));
+        let mut gate = self.memory.gate(&wrote);
+        self.worker.submit(self.h.clone(), ask).await.unwrap();
+        loop {
+            gate.reached().await;
+            if self.saved(id).await["fingerprint"].is_string() {
+                self.memory.cut(&key(id), 0);
+                gate.open();
+                return;
+            }
+            let next = self.memory.gate(&wrote);
+            gate.open();
+            gate = next;
+        }
+    }
+
     async fn saved(&self, id: &str) -> Value {
         get(self.h.as_ref(), id).await.unwrap().value
     }
@@ -200,25 +218,53 @@ async fn a_record_follows_its_build_from_the_queue_to_the_end() {
     assert!(seen.iter().any(night), "left out only at the end");
 }
 
+/// hgl-ai#3877: the usual length is in the record before the first step, and with the
+/// steps where that write was lost.
+#[tokio::test(start_paused = true)]
+async fn a_record_states_how_long_such_a_build_usually_takes() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut times = Vec::new();
+    for (id, lost) in [(FIRST, false), (SECOND, false), (THIRD, true)] {
+        // The median, the upper one of two.
+        times.sort_unstable();
+        let usual = times
+            .get(times.len() / 2)
+            .map_or(Value::Null, |ms| json!(ms));
+        let mut rows = site.h.doc_watch(&key(id)).await.unwrap();
+        // A cold build does the work itself.
+        let mut ask = site.ask(id);
+        ask["asked"]["request"]["body"]["cold"] = true.into();
+        if lost {
+            site.submit_and_lose_the_next_write(id, ask).await;
+        } else {
+            site.worker.submit(site.h.clone(), ask).await.unwrap();
+        }
+        let mut early = false;
+        let last = loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            if row["steps"].as_array().unwrap().is_empty() {
+                early |= !row["usual_ms"].is_null();
+            } else {
+                assert_eq!(row["usual_ms"], usual, "{row}");
+            }
+            if !pending(&row) {
+                break row;
+            }
+        };
+        assert_eq!(last["status"], "pass", "{last}");
+        assert!(last["reused"].is_null(), "{last}");
+        assert_eq!(early, !usual.is_null() && !lost, "{id}");
+        times.push(last["wall_ms"].as_u64().unwrap());
+        site.worker.drained().await;
+    }
+}
+
 /// hgl-ai#3877: what the hub does not take of the steps costs the build nothing.
 #[tokio::test(start_paused = true)]
 async fn a_build_outlives_a_step_that_its_record_does_not_take() {
     let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
-    let wrote = format!("wrote:{}", key(FIRST));
-    let mut gate = site.memory.gate(&wrote);
-    site.submit(FIRST).await;
-    loop {
-        gate.reached().await;
-        // The build's last write before the steps.
-        if site.saved(FIRST).await["fingerprint"].is_string() {
-            site.memory.cut(&key(FIRST), 0);
-            gate.open();
-            break;
-        }
-        let next = site.memory.gate(&wrote);
-        gate.open();
-        gate = next;
-    }
+    site.submit_and_lose_the_next_write(FIRST, site.ask(FIRST))
+        .await;
     let row = site.ended(FIRST).await;
     assert_eq!(row["status"], "pass", "{row}");
     site.worker.drained().await;

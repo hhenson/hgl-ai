@@ -55,7 +55,7 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
-pub const SOURCES: [Source; 9] = [
+pub const SOURCES: [Source; 10] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -134,6 +134,7 @@ pub const SOURCES: [Source; 9] = [
             "replaced_by",
         ],
     ),
+    all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
 ];
 
 impl Source {

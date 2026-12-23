@@ -188,7 +188,9 @@ and the next one makes it good.
   build that starts at once states neither.
 - **Running:** `steps` has a row for each step that started, ended or was left
   out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
-  only the steps that this build runs, with the packing.
+  only the steps that this build runs, with the packing. `usual_ms` is the
+  median time of the passes of this unit on this host with the same recipe,
+  stated before the first step. It is absent where there is none.
 - **Ended:** `total_steps` counts all rows, those left out too, as the lander
   and deploy check. A build that a restart stopped states no total, and its
   running steps are `stopped`.

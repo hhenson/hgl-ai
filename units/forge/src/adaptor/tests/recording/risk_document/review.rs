@@ -552,7 +552,8 @@ async fn a_binding_that_could_not_hold_the_document_is_not_the_task() {
     drop(failed);
     let again = rig.ingress.risk.bind(&hub, "alpha", 40, 12).await.unwrap();
     assert!(again.is_some());
-    drop(again);
+    bind(&rig.bus, 40, 12).await;
+    again.unwrap().saved();
     rig.idle().await;
     let doc = rig.doc().await.unwrap().value;
     assert_eq!(doc["read"]["task"]["to"]["number"], 12);

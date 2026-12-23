@@ -1,0 +1,22 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000002",
+    "kind": "req.owner.answer",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "console",
+    "until": "20261223T160200Z"
+  },
+  "body": {
+    "id": "c-39470001",
+    "type": "decide",
+    "line": "Release every two weeks.",
+    "message": "req-3947-0003",
+    "issue": "demo#12",
+    "replaces": {
+      "thread": "q-0badc0de",
+      "id": "dec-3947-0001"
+    },
+    "user": "github:owner-login"
+  }
+}

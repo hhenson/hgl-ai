@@ -57,7 +57,6 @@ impl Visit {
 pub(super) struct Evidence {
     /// The contract's `read`, but for its `refresh`.
     pub value: Value,
-    pub complete: bool,
     pub head: String,
     pub visit: Visit,
     /// Every issue whose change makes this old. None: the set is not known.
@@ -121,6 +120,93 @@ async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)>
     Ok((rows, doubt))
 }
 
+/// What a read of a timeline for another purpose showed of it. The records can be
+/// gone when the history itself is read.
+#[derive(Default, Clone)]
+struct Glimpse {
+    ids: BTreeSet<u64>,
+    /// The records of labels.
+    labels: Vec<Value>,
+}
+
+impl Glimpse {
+    fn of(rows: &[Value]) -> Self {
+        let labels = rows.iter().filter(|row| row["type"] == "label");
+        Self {
+            ids: rows.iter().filter_map(|row| row["id"].as_u64()).collect(),
+            labels: labels.cloned().collect(),
+        }
+    }
+
+    fn tell(&self, owner: &Owner<'_>, who: &IssueRef, memory: &mut Memory) {
+        remember(&latest(&self.labels, owner).0, who, memory);
+        if let Some(last) = self.ids.last() {
+            memory.reach(who, *last);
+        }
+    }
+
+    /// Whether it has a record of a label that the earlier one did not have.
+    fn adds_to(&self, earlier: &Self) -> bool {
+        let mut ids = self.labels.iter().filter_map(|row| row["id"].as_u64());
+        ids.any(|id| !earlier.ids.contains(&id))
+    }
+}
+
+/// The latest transitions, but for those that clear their label.
+fn remember(history: &BTreeMap<String, Transition>, who: &IssueRef, memory: &mut Memory) {
+    for t in history.values().filter(|t| !t.clears) {
+        if let (Some(label), Some(id)) = (t.row["label"].as_str(), t.row["id"].as_u64()) {
+            memory.transition(who, label, id);
+        }
+    }
+}
+
+// Only a whole timeline says how far it goes.
+fn reach(read: &Result<(Vec<Value>, Doubt)>) -> Option<u64> {
+    match read {
+        Ok((rows, None)) => last_of(rows),
+        _ => None,
+    }
+}
+
+// One more look at a timeline, after all that was seen on its subject.
+async fn order(
+    repo: &ForgejoForge,
+    owner: &Owner<'_>,
+    who: &IssueRef,
+    api: &str,
+    memory: &mut Memory,
+) {
+    let read = timeline(repo, api).await;
+    if let Ok((rows, _)) = &read {
+        Glimpse::of(rows).tell(owner, who, memory);
+    }
+    if let Some(last) = reach(&read) {
+        memory.place(who, last);
+    }
+}
+
+/// What one look at the pull request showed, also where it then failed.
+#[derive(Default)]
+struct Look {
+    labels: Vec<String>,
+    records: Glimpse,
+}
+
+impl Look {
+    fn see(&self, own: &IssueRef, memory: &mut Memory) {
+        self.labels.iter().for_each(|label| memory.see(own, label));
+    }
+
+    // For an attempt that ends before it reads the subjects.
+    async fn tell(&self, repo: &ForgejoForge, own: &IssueRef, memory: &mut Memory) {
+        if !self.records.labels.is_empty() {
+            let owner = Owner::read(repo).await;
+            self.records.tell(&owner, own, memory);
+        }
+    }
+}
+
 /// The names of the labels that an issue or pull request row has.
 fn shown(row: &Value) -> impl Iterator<Item = &str> {
     let labels = row["labels"].as_array().into_iter().flatten();
@@ -131,7 +217,7 @@ fn shown(row: &Value) -> impl Iterator<Item = &str> {
 async fn stand(
     repo: &ForgejoForge,
     number: u64,
-    mut see: impl FnMut(&Value),
+    look: &mut Look,
 ) -> std::result::Result<Option<(Stand, Value)>, &'static str> {
     let api = repo.repo_api(&repo.repo).map_err(|_| PULL)?;
     let pull = repo
@@ -144,14 +230,16 @@ async fn stand(
     {
         return Err("the forge answered with another pull request");
     }
-    see(&pull);
+    look.labels.extend(shown(&pull).map(str::to_owned));
     match pull["state"].as_str() {
         Some("open") => (),
         Some("closed") => return Ok(None),
         _ => return Err(PULL),
     }
     // After the pull request: a push between the two reads shows here.
-    let push = sync::latest_push(repo, number).await.map_err(|_| PULL)?;
+    let records = sync::records(repo, number).await.map_err(|_| PULL)?;
+    look.records = Glimpse::of(records.as_array().map_or(&[][..], Vec::as_slice));
+    let push = sync::latest_push(&records).map_err(|_| PULL)?;
     let stand = Stand {
         head: sha_at(&pull, "/head/sha").ok_or(PULL)?.to_owned(),
         base: [
@@ -177,18 +265,19 @@ pub(super) async fn read(
     let hub = ingress.hub.as_ref();
     let full = repo.full(&repo.repo).to_ascii_lowercase();
     let own = IssueRef::new(&full, number);
-    let mut labels = Vec::new();
-    let first = stand(repo, number, |row| {
-        labels.extend(shown(row).map(str::to_owned))
-    })
-    .await;
-    labels.iter().for_each(|label| memory.see(&own, label));
+    let mut look = Look::default();
+    let first = stand(repo, number, &mut look).await;
+    look.see(&own, memory);
     let (first, pull) = match first {
         Ok(Some(found)) => found,
         Ok(None) => return Seen::Closed,
-        Err(why) => return Seen::Unreadable(why),
+        Err(why) => {
+            look.tell(repo, &own, memory).await;
+            return Seen::Unreadable(why);
+        }
     };
     let Ok(visit) = visit(hub, repo, number, &pull, &first).await else {
+        look.tell(repo, &own, memory).await;
         return Seen::Unreadable(super::HUB);
     };
     let mut complete = visit != Visit::Unknown;
@@ -196,6 +285,7 @@ pub(super) async fn read(
     let mut seen = Vec::new();
     let mut watched = BTreeSet::new();
     let mut led = Vec::new();
+    let mut pulls = BTreeSet::new();
     let mut resolve = async |named: IssueRef, may_be_pull: bool| {
         let (value, to, labels) = resolve(repo, &named).await;
         complete &= match value["is"].as_str() {
@@ -203,9 +293,18 @@ pub(super) async fn read(
             Some("pull-request") => may_be_pull,
             _ => false,
         };
-        watched.insert(named.clone());
+        // From here an event that shows a label on it is written to the document.
+        // One that came earlier in this attempt is remembered here.
+        let found = [Some(named.clone()), to.clone()].into_iter().flatten();
+        let found = found.collect::<BTreeSet<_>>();
+        for (who, label) in ingress.risk.watch(target, &found) {
+            seen.push((to.clone().unwrap_or(who), label));
+        }
+        watched.extend(found);
+        if value["is"] == "pull-request" {
+            pulls.insert(named.clone());
+        }
         if let Some(to) = to {
-            watched.insert(to.clone());
             subjects.insert(to.clone());
             seen.extend(labels.into_iter().map(|label| (to.clone(), label)));
             led.push((named, to));
@@ -216,7 +315,8 @@ pub(super) async fn read(
         Some(issue) => resolve(IssueRef::new(&full, issue), false).await,
         None => Value::Null,
     };
-    let closing = closing(repo, number, &pull, references).await;
+    let mut glimpses = Vec::new();
+    let closing = closing(repo, number, &pull, references, &mut glimpses).await;
     let known = closing.is_ok();
     let closing = match closing {
         Ok(refs) => {
@@ -229,14 +329,36 @@ pub(super) async fn read(
         Err(reason) => unknown(reason),
     };
     complete &= known;
-    // From here an event that shows a label on one of them is remembered.
-    ingress.risk.watch(target, &watched);
     ingress.risk.came(&watched).await;
+    // The timelines that were read for other purposes, each with the reference
+    // that it was read by.
+    let outside = memory.outside(&subjects);
+    let mut showed = BTreeMap::<IssueRef, Vec<(IssueRef, Glimpse)>>::new();
+    for (named, closes, glimpse) in glimpses {
+        let to = led.iter().find(|(from, _)| *from == named);
+        let to = to.map_or(&named, |(_, to)| to).clone();
+        // One that closes, or can, and that was not found to be an issue keeps
+        // it under its own name. One that is only mentioned is no subject, and
+        // neither is a pull request.
+        let open = closes != Some(false) && !pulls.contains(&named);
+        if subjects.contains(&to) || outside.contains(&to) || open {
+            showed.entry(to).or_default().push((named, glimpse));
+        }
+    }
+    let records = std::mem::take(&mut look.records);
+    let of_own = showed.entry(own.clone()).or_default();
+    of_own.push((own.clone(), records.clone()));
     // What was seen on an issue follows it, also while it is not in the set.
-    for who in memory.outside(&subjects) {
-        if let (_, Some(to), _) = self::resolve(repo, &who).await
-            && to != who
-        {
+    let mut labelled = BTreeSet::new();
+    for who in outside {
+        let (_, Some(to), labels) = self::resolve(repo, &who).await else {
+            continue;
+        };
+        if !labels.is_empty() && !subjects.contains(&to) {
+            labelled.insert(to.clone());
+        }
+        seen.extend(labels.into_iter().map(|label| (to.clone(), label)));
+        if to != who {
             led.push((who, to));
         }
     }
@@ -247,17 +369,28 @@ pub(super) async fn read(
     let owner = Owner::read(repo).await;
     let mut rows = Vec::new();
     for who in &subjects {
-        let (value, whole) = subject(repo, &owner, who, memory).await;
+        let showed = showed.remove(who).unwrap_or_default();
+        let (value, whole) = subject(repo, &owner, who, &showed, memory).await;
         complete &= whole;
         rows.push(value);
     }
-    let mut labels = Vec::new();
-    let last = stand(repo, number, |row| {
-        labels.extend(shown(row).map(str::to_owned))
-    })
-    .await;
-    if !matches!(&last, Ok(Some((last, _))) if *last == first) {
-        labels.iter().for_each(|label| memory.see(&own, label));
+    for (who, glimpses) in &showed {
+        for (_, glimpse) in glimpses {
+            glimpse.tell(&owner, who, memory);
+        }
+    }
+    // A label that is still there has its order only from a later look.
+    for who in &labelled {
+        if let Ok(api) = who.api() {
+            order(repo, &owner, who, &api, memory).await;
+        }
+    }
+    let mut look = Look::default();
+    let last = stand(repo, number, &mut look).await;
+    let same = matches!(&last, Ok(Some((last, _))) if *last == first);
+    if !same || look.records.adds_to(&records) {
+        look.see(&own, memory);
+        look.records.tell(&owner, &own, memory);
         return match last {
             Ok(Some(_)) => Seen::Moved,
             Ok(None) => Seen::Closed,
@@ -268,7 +401,6 @@ pub(super) async fn read(
         value: json!({"complete":complete,"full_repo":full,"head":first.head,
             "visit":visit.value(),"revision":first.revision,"task":task,
             "closing":closing,"subjects":rows}),
-        complete,
         head: first.head,
         visit,
         subjects: known.then_some(watched),
@@ -327,7 +459,7 @@ async fn visit(
     )
 }
 
-fn unknown(reason: &str) -> Value {
+pub(super) fn unknown(reason: &str) -> Value {
     json!({"state":"unknown","reason":reason})
 }
 
@@ -498,11 +630,13 @@ fn transition(
     Ok(Some((name.to_owned(), next, doubt)))
 }
 
-// Whether all of it is known comes with it.
+// Whether all of it is known comes with it. `showed` is what other reads of this
+// attempt had of its timeline, each with the reference that it was read by.
 async fn subject(
     repo: &ForgejoForge,
     owner: &Owner<'_>,
     who: &IssueRef,
+    showed: &[(IssueRef, Glimpse)],
     memory: &mut Memory,
 ) -> (Value, bool) {
     const LABELS: &str = "the labels could not be read";
@@ -519,12 +653,20 @@ async fn subject(
     for name in before.iter().flatten() {
         memory.see(who, name);
     }
-    // Only a whole timeline says how far it goes.
-    let reach = |read: &Result<(Vec<Value>, Doubt)>| match read {
-        Ok((rows, None)) => last_of(rows),
-        _ => None,
-    };
     let read = timeline(repo, &api).await;
+    for (named, glimpse) in showed {
+        // A reference that leads here can have led elsewhere a moment before.
+        // Then the two timelines have no record in common.
+        let has = |row: &Value| {
+            row["id"]
+                .as_u64()
+                .is_some_and(|id| glimpse.ids.contains(&id))
+        };
+        let other = |rows: &[Value]| named != who && !rows.iter().any(has);
+        if !read.as_ref().is_ok_and(|(rows, _)| other(rows)) {
+            glimpse.tell(owner, who, memory);
+        }
+    }
     let last = reach(&read).map(|last| memory.place(who, last));
     let (history, wrong) = match &read {
         Ok((rows, doubt)) => {
@@ -536,11 +678,7 @@ async fn subject(
             Some("a page of the label history could not be read"),
         ),
     };
-    for t in history.values().filter(|t| !t.clears) {
-        if let (Some(label), Some(id)) = (t.row["label"].as_str(), t.row["id"].as_u64()) {
-            memory.transition(who, label, id);
-        }
-    }
+    remember(&history, who, memory);
     let now = names(repo, &api).await;
     for name in now.iter().flatten() {
         memory.see(who, name);
@@ -572,12 +710,8 @@ async fn subject(
     let whole = row["transitions"]["state"] == "known";
     // The labels that stay outstanding were read again after the history, so
     // only one more look at it gives their order.
-    if !whole
-        && !now.is_empty()
-        && last.is_some()
-        && let Some(last) = reach(&timeline(repo, &api).await)
-    {
-        memory.place(who, last);
+    if !whole && !now.is_empty() && last.is_some() {
+        order(repo, owner, who, &api, memory).await;
     }
     (row, whole)
 }
@@ -652,11 +786,17 @@ fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Opt
 }
 
 // The forge records a closing reference on the issue. One that is not there has none.
-async fn recorded(repo: &ForgejoForge, number: u64, issue: &IssueRef) -> Result<bool> {
+async fn recorded(
+    repo: &ForgejoForge,
+    number: u64,
+    issue: &IssueRef,
+    glimpse: &mut Glimpse,
+) -> Result<bool> {
     let path = format!("{}/timeline", issue.api()?);
     let Some(events) = repo.list_opt("issue timeline", &path).await? else {
         return Ok(false);
     };
+    *glimpse = Glimpse::of(&events);
     let last = recorded_action(&events, &repo.full(&repo.repo), number)?;
     Ok(last == Some(true))
 }
@@ -668,16 +808,18 @@ pub(in crate::adaptor) async fn closes(
     issue: u64,
 ) -> Result<bool> {
     let issue = IssueRef::new(&repo.full(&repo.repo), issue);
-    recorded(repo, number, &issue).await
+    recorded(repo, number, &issue, &mut Glimpse::default()).await
 }
 
 // v2's closing: the title, the description, the comments and the code
-// comments name the candidates.
+// comments name the candidates. What the timeline of each showed comes with
+// whether it closes. None: that could not be told.
 async fn closing(
     repo: &ForgejoForge,
     number: u64,
     pull: &Value,
     references: usize,
+    glimpses: &mut Vec<(IssueRef, Option<bool>, Glimpse)>,
 ) -> std::result::Result<BTreeSet<IssueRef>, &'static str> {
     const TEXTS: &str = "a text that can name a closing issue could not be read";
     let full = repo.full(&repo.repo).to_ascii_lowercase();
@@ -706,10 +848,10 @@ async fn closing(
     }
     let mut out = BTreeSet::new();
     for issue in candidates {
-        let closes = recorded(repo, number, &issue)
-            .await
-            .map_err(|_| "the record of a closing reference could not be read")?;
-        if closes {
+        let mut glimpse = Glimpse::default();
+        let closes = recorded(repo, number, &issue, &mut glimpse).await;
+        glimpses.push((issue.clone(), closes.as_ref().ok().copied(), glimpse));
+        if closes.map_err(|_| "the record of a closing reference could not be read")? {
             out.insert(issue);
         }
     }
