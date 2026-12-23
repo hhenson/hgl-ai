@@ -1,12 +1,14 @@
 # Usage
 
-First slice of `hgl-ai#2398` (prioritized for `#2636`): the **account availability**
-row read by `coordinator/src/rotation.rs`.
+Two slices of `hgl-ai#2398`: the **account availability** row read by
+`coordinator/src/rotation.rs` (`#2636`), and the **tokens of a task** so far, by worker
+and binding, that state shows in the task's row (`#2979`).
 
 - Provides: `doc.usage.account.v1` (`doc.usage.account.<runtime>.<account>`),
-  `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`).
-- Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1` (and its own
-  `evt.usage.override` via `override-record.v1`).
+  `override.usage.v1` (way `rewrite`, plus the kit's `skip` and `unskip`),
+  `evt.usage.cost.v1`.
+- Consumes: `up.v1`, `override-record.v1`, `evt.bridge.account.v1`, `evt.roles.run.v2`,
+  `evt.bridge.seat.v1` (and its own `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
   `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
   `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
@@ -56,7 +58,41 @@ named in `#2398`):
 - `src/schema.rs` and `build.rs`: copied from `units/state/` to validate
   contract schemas embedded at build time.
 
-## Behaviour and limits in this slice
+For the tokens of a task, copied and adapted from v2 at `69318a31`:
+
+- `crates/proto/src/usage.rs` -> `src/run.rs`: `ProviderTurnUsage` and its `validate`,
+  with the seat as its parts, the task and the binding.
+- `crates/bus/src/usage.rs::usage_provider_turn` -> `src/task.rs`: once for each turn. v2
+  keyed it by the turn and its time; here the key is the id of the `EVT` event.
+- `crates/roles/src/tests/provider.rs::provider_turn_gets_private_environment_and_session`
+  -> `tests/unit/tasks.rs`: the assertions on the provider and the tokens.
+- Not carried: `QuotaRefusal`, `usage_subject` and the usage stream's retry loop (the kit
+  publishes); that test's environment, session and redaction assertions (the roles
+  unit's). v2 has no sum for a task and no binding history: that fold is new.
+
+## The tokens of a task
+
+- `doc.usage.task.<repo>.<issue>` is private. It keeps each run by its event's id, under
+  the worker's role and the binding's number, and what the bridge stated of the binding.
+  `evt.usage.cost` is made from it whole, so its order and repeats do not matter.
+- The event's id is a digest of its body: the figures stated again after a restart are
+  the same event.
+- The host, login and model are the `bound` statement's. The run's fingerprint and model
+  are not used. The first statement of a binding stands; another one is refused. The
+  binding has the effort where the statement gives one.
+- A run whose binding is not stated yet is kept and is in no figure, the totals included,
+  until the statement comes.
+- An unknown reading is kept as `null` and adds nothing. `figure.v1` cannot mark a sum as
+  partly unknown, so a sum is of the known readings. A binding or topic with no known
+  reading for tokens in, or none for tokens out, is left out until it has one.
+- No price is known, so no `cost` or `currency` is stated.
+- A control seat's run without a topic, and a legacy run, charge no task.
+- The first start counts the events that the hub still has from before usage read these
+  kinds, one read for each event, before the unit is up. `doc.usage.task-history` marks
+  it done. It logs a warning with the number of events that are gone or cannot be read,
+  and one for each binding that has runs and no statement: those runs stay in no figure.
+
+## Behaviour and limits of account availability
 
 - `evt.bridge.account.v1` readings with `signed_in: false` succeed without
   writing `doc.usage.account.*`.
@@ -82,9 +118,8 @@ named in `#2398`):
   rewrite. `coordinator` reads `doc.usage.account.*`
   directly and does not consult `doc.usage.forgotten.*` until kit delete
   support or a contract mark is added.
-- Deferred to the post-`#2636` slice of `#2398`: `doc.usage.model.*`,
-  `doc.usage.host.*`, `doc.usage.cost.*`, `evt.usage.spent`, `evt.usage.cost`,
-  forecast calculation, and `QuotaRefusal`/`ProviderTurnUsage`/review-record
-  folding.
+- Deferred to later slices of `#2398`: `doc.usage.model.*`, `doc.usage.host.*`,
+  `doc.usage.cost.*`, `evt.usage.spent`, prices, forecast calculation, and
+  `QuotaRefusal`/review-record folding.
 
 Run `sh ci/v3-gate.sh --hub usage` on Linux.

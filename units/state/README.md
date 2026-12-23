@@ -19,7 +19,10 @@ next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 
 A task's wait on a question ends at its answer, or when the operator closes
-the question with `hgl-ai thread override close` (hgl-ai#3853).
+the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
+on a closed question starts no wait. The close sends the asking seat no note,
+since the owner said nothing: whoever closes it gives the seat its next work.
+Whether to add an operator's note is with the owner in thread `q-af37f1f0`.
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.

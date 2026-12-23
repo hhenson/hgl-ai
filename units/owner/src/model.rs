@@ -576,6 +576,11 @@ impl Thread {
             || self.messages.iter().any(|m| m.sender == OWNER)
     }
 
+    /// Whether it is an open thread of v2, which takes the words for it ([`crate::import`]).
+    pub fn is_v2s(&self) -> bool {
+        self.has(&crate::import::mark_id(&self.id))
+    }
+
     pub fn is_open(&self) -> bool {
         self.state == ThreadState::Open
     }
@@ -805,6 +810,11 @@ pub fn conversation_id(request: &str, salt: u32) -> String {
 pub fn day_title(day: &str) -> Option<String> {
     let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
     Some(format!("The terminal, {}", date.format("%-d %B %Y")))
+}
+
+/// The id of the message `n` of a thread, where it came with none: the same one always.
+pub fn message_id(thread: &str, n: u64) -> String {
+    derived("message", &format!("{thread}.{n}"))
 }
 
 /// An id that follows from the message `of`, so that what is made of it is made once.

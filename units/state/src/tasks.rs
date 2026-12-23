@@ -414,7 +414,7 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
-    fn block(&mut self, e: &Event, detail: &str) {
+    fn block(&mut self, e: &Event, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
         self.unblock(place);
         let ask = e.about["ask"].as_str().map(str::to_owned);
@@ -432,7 +432,11 @@ impl Work {
                 turn.reported = Some(ReportedBlock { ask: ask.clone() });
             }
         }
-        self.wait(Wait::Owner { place, ask }, "owner", detail);
+        // Nothing will answer a closed question, whichever event came first.
+        let closed = |id: &String| fleet.closed_asks.contains(id);
+        if !ask.as_ref().is_some_and(closed) {
+            self.wait(Wait::Owner { place, ask }, "owner", detail);
+        }
     }
     fn unblock(&mut self, origin: u64) {
         self.waiting
@@ -499,7 +503,7 @@ impl Work {
                 self.unblock(place);
                 self.landing = true;
             }
-            "block" | "park" | "escalate" => self.block(e, text(&b["reason"])),
+            "block" | "park" | "escalate" => self.block(e, text(&b["reason"]), fleet),
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let confirmed = current && (!self.requires_target(action) || e.head().is_some());
@@ -673,7 +677,7 @@ impl Work {
                         .keys()
                         .any(|key| matches!(key, Wait::Owner { .. }));
                     if !blocked || ask.is_some() {
-                        self.block(e, "");
+                        self.block(e, "", fleet);
                     }
                 }
             }
@@ -781,7 +785,7 @@ impl Work {
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
                 self.ready(e.msg.place.seq)
             }
-            "evt.roles.blocked" => self.block(e, "blocked"),
+            "evt.roles.blocked" => self.block(e, "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
             "evt.roles.asked" => {

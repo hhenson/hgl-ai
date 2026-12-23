@@ -3,7 +3,7 @@
 //! that a long unit of work does not hold it up. A write that fails is tried at the next
 //! beat and stops nothing.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::clock::utc_stamp;
@@ -44,17 +44,32 @@ impl Trouble {
     }
 }
 
-/// `[kit] alive_every` of the host file, read again at each beat. A bad value keeps the
-/// last good one.
-struct Every {
+/// A wait of `[kit]` of the host file, such as `alive_every`, read again at each use. A bad
+/// value keeps the last good one.
+pub(super) struct Every {
     file: Option<PathBuf>,
-    secs: u64,
+    key: &'static str,
+    /// In seconds, where the file does not say.
+    default: u64,
+    most: u64,
+    /// In force.
+    pub(super) secs: u64,
 }
 
 impl Every {
+    pub(super) fn new(file: Option<PathBuf>, key: &'static str, default: u64, most: u64) -> Self {
+        Self {
+            file,
+            key,
+            default,
+            most,
+            secs: default,
+        }
+    }
+
     /// Why the file's value is not in force. It names the key and never the value.
-    fn reread(&mut self) -> Option<String> {
-        match self.file.as_deref().map_or(Ok(DEFAULT), read) {
+    pub(super) fn reread(&mut self) -> Option<String> {
+        match self.read() {
             Ok(secs) => {
                 self.secs = secs;
                 None
@@ -62,29 +77,37 @@ impl Every {
             Err(why) => Some(format!("{why}; in force: {}s", self.secs)),
         }
     }
-}
 
-/// Other keys of the table are not refused: units with newer kits read the same file.
-fn read(file: &Path) -> std::result::Result<u64, String> {
-    let table: toml::Table = match settings::load_from(file, TABLE) {
-        Ok(table) => table,
-        Err(ConfigError::Read { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DEFAULT);
-        }
-        // The errors' own texts quote the file.
-        Err(ConfigError::Read { source, .. }) => {
-            return Err(format!("the host file cannot be read: {}", source.kind()));
-        }
-        Err(ConfigError::Parse { .. }) => return Err("the host file is not TOML".into()),
-        Err(_) => return Err("[kit] of the host file is not a table".into()),
-    };
-    let Some(value) = table.get("alive_every") else {
-        return Ok(DEFAULT);
-    };
-    let secs = value.as_str().and_then(settings::parse_duration);
-    secs.map(|d| d.as_secs())
-        .filter(|s| (1..=MOST).contains(s))
-        .ok_or_else(|| format!("[kit] alive_every is not a duration from 1s to {MOST}s"))
+    /// Other keys of the table are not refused: units with newer kits read the same file.
+    fn read(&self) -> std::result::Result<u64, String> {
+        let Some(file) = &self.file else {
+            return Ok(self.default);
+        };
+        let table: toml::Table = match settings::load_from(file, TABLE) {
+            Ok(table) => table,
+            Err(ConfigError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(self.default);
+            }
+            // The errors' own texts quote the file.
+            Err(ConfigError::Read { source, .. }) => {
+                return Err(format!("the host file cannot be read: {}", source.kind()));
+            }
+            Err(ConfigError::Parse { .. }) => return Err("the host file is not TOML".into()),
+            Err(_) => return Err("[kit] of the host file is not a table".into()),
+        };
+        let Some(value) = table.get(self.key) else {
+            return Ok(self.default);
+        };
+        let secs = value.as_str().and_then(settings::parse_duration);
+        secs.map(|d| d.as_secs())
+            .filter(|s| (1..=self.most).contains(s))
+            .ok_or_else(|| {
+                let (key, most) = (self.key, self.most);
+                format!("[kit] {key} is not a duration from 1s to {most}s")
+            })
+    }
 }
 
 /// The task that writes the record. Dropped, as where the service is ended, it ends.
@@ -136,10 +159,7 @@ pub(super) fn start(
             at: String::new(),
             every_s: DEFAULT,
         },
-        every: Every {
-            file,
-            secs: DEFAULT,
-        },
+        every: Every::new(file, "alive_every", DEFAULT, MOST),
         last: None,
         trouble,
     };
@@ -221,10 +241,7 @@ mod tests {
     fn a_bad_value_keeps_the_last_good_one_and_says_so() {
         let dir = crate::testing::hub_process::OwnedDir::new("kit-alive").unwrap();
         let file = dir.path().join("host.toml");
-        let mut every = Every {
-            file: Some(file.clone()),
-            secs: DEFAULT,
-        };
+        let mut every = Every::new(Some(file.clone()), "alive_every", DEFAULT, MOST);
         assert_eq!((every.reread(), every.secs), (None, 60), "no file");
         let mut with = |text: &str| {
             std::fs::write(&file, text).unwrap();
