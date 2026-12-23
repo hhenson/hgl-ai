@@ -4209,6 +4209,6 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
     );
     assert_eq!(
         deploy.doc_get(HOST).await.unwrap().unwrap().value["restarts"]["0"]["Rebooting"],
-        BOOT
+        format!("{BOOT} its-id")
     );
 }
