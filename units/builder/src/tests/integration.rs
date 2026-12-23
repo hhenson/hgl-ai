@@ -327,6 +327,8 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         next["body"]["platform"] = std::env::consts::OS.into();
         next["body"]["arch"] = std::env::consts::ARCH.into();
         if purpose == "gate" {
+            next["env"]["about"]["repo"] = "hgl-ai".into();
+            next["body"]["repo"] = "hgl-ai".into();
             next["env"]["about"]["head"] = head.clone().into();
             next["env"]["about"]["pr"] = 12.into();
             next["body"]["issue"] = 12.into();
