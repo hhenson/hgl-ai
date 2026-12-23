@@ -327,7 +327,8 @@ Nothing starts a bound worker again after these events, so each gives one
 
 | Event | Rule | When |
 | --- | --- | --- |
-| `evt.bridge.turn` ended, with `idle` | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
+| `evt.bridge.turn` ended, with `idle`, not a reviewer's | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
+| `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
 | `evt.bridge.turn` failed, outcome not `quota` | `turn-failed` | always |
 | `evt.roles.blocked` of a worker | `worker-blocked` | always |
 
@@ -336,6 +337,10 @@ sent back, or that the forge refused, is not. One whose push the forge has yet
 to state is. An idle end is passed over if a note of this unit to the
 implementor is not over and the turn did not take it in: it went out as the
 turn ended and starts the next one.
+
+A reviewer's request stands until a newer request, a Ready at another head, a
+push, a send-back or the task's end replaces it (#3713). The decision names the
+head to review. A reviewer's turn needs no `end_head`.
 
 The reason gives the turn and each refusal, the turn's error or the worker's
 words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's

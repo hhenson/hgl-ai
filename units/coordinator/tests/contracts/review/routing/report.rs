@@ -1,6 +1,6 @@
 //! The controller is told of a worker that stands still (#3643).
-use super::sendbacks::stopped;
 use super::*;
+use super::{originals::revoke, sendbacks::stopped};
 
 const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
 
@@ -186,6 +186,189 @@ async fn an_idle_end_counts_only_without_a_ready_in_hand() {
     play(&ctx, &m).await;
     play(&ctx, &next("idle-5")).await;
     assert_eq!(told(&p).len(), 3);
+    assert!(answering.findings().is_empty());
+}
+
+/// The bridge's document of the reviewer that this request went to.
+async fn seated(p: &Player, ask: &Message) {
+    let seat = ask.env.recipient().unwrap();
+    let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+    let step = ask.env.about.as_ref().unwrap().step.as_ref();
+    let bind = decisions(p, "review")
+        .into_iter()
+        .find(|d| Some(&d.env.id) == step)
+        .unwrap();
+    let mut binding = bind.body["binding"].clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    p.connect("bridge.host-b")
+        .doc_create(
+            &key,
+            json!({"seat":seat,"repo":"demo","issue":12,"bindings":[binding]}),
+        )
+        .await
+        .unwrap();
+}
+
+/// A reviewer's idle end, which has no `end_head`, with the note of `ask`.
+fn reviewer_idle(p: &Player, id: &str, ask: &Message) -> Message {
+    turn(p, "ended-idle-nothing-refused", id, |m| {
+        let b = &mut m.body;
+        b["seat"] = json!(ask.env.recipient().unwrap());
+        b["role"] = json!("reviewer");
+        b["family"] = json!("independent");
+        b["can_write"] = json!(false);
+        b["notes"] = json!([{"id":ask.env.id,"kind":"review"}]);
+        for field in ["start_head", "end_head", "forge_has"] {
+            b.as_object_mut().unwrap().remove(field);
+        }
+    })
+}
+
+/// A task under review by a seated reviewer, and the request to it.
+async fn under_review() -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    assert!(answering.findings().is_empty());
+    let ask = asks(&p).pop().unwrap();
+    seated(&p, &ask).await;
+    (p, unit, ctx, ask)
+}
+
+fn owes(m: &Message, head: &str) {
+    assert_eq!(m.body["rule"], "worker-stalled");
+    assert_eq!(m.body["to"], "controller");
+    let about = m.env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(head));
+    let why = reason(m);
+    let want = format!("no receipt for the review of {head}");
+    assert!(why.contains(&want), "{why}");
+    assert!(!why.contains("no Ready in hand"), "{why}");
+}
+
+/// #3713: its Ready is still in hand, so nothing else shows the stall.
+#[tokio::test]
+async fn a_reviewer_that_ends_idle_with_no_receipt_is_told_once() {
+    let (mut p, unit, ctx, ask) = under_review().await;
+    // A turn for another note is not the one that was to review.
+    let mut other = ask.clone();
+    other.env.id = "note-other".into();
+    play(&ctx, &reviewer_idle(&p, "idle-0", &other)).await;
+    assert!(told(&p).is_empty(), "{:?}", told(&p));
+    let end = reviewer_idle(&p, "idle-1", &ask);
+    assert!(end.body.get("end_head").is_none());
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+    }
+    let said = told(&p);
+    assert_eq!(said.len(), 1);
+    owes(&said[0], HEAD);
+    assert!(reason(&said[0]).contains("idle-1"));
+    assert_eq!(asks(&p).len(), 1);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The bridge can take the note in before the row has it as sent.
+#[tokio::test]
+async fn a_request_that_was_cut_before_its_save_counts_as_sent() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    let cut = Dispatch {
+        notes: Arc::new(super::recovery::LostReviewAck),
+        ..service()
+    };
+    assert!(matches!(cut.handle(&ctx, &m).await, Handled::Stuck(_)));
+    let ask = asks(&p).pop().unwrap();
+    seated(&p, &ask).await;
+    play(&ctx, &reviewer_idle(&p, "idle-1", &ask)).await;
+    let said = told(&p);
+    assert_eq!(said.len(), 1);
+    owes(&said[0], HEAD);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_reviewer_whose_request_was_answered_or_replaced_gives_nothing() {
+    for by in ["clean", "findings", "ready", "push", "push-cut", "end"] {
+        let (p, unit, ctx, ask) = under_review().await;
+        let answering = p.answer_requests(&unit).await;
+        let mut event = match by {
+            "clean" | "findings" => receipt(&ask, 0, NEON, by),
+            "ready" => ready(0, NEXT, Some(40)),
+            "push" | "push-cut" => {
+                let mut push = pr(0, "synchronized-with-files", NEXT, Some(12));
+                push.body["push"] = json!(1);
+                push
+            }
+            _ => {
+                close(&p, &ctx).await;
+                ready(0, HEAD, Some(40))
+            }
+        };
+        event.env.id = format!("replaced-{by}");
+        inject(&p, &mut event);
+        if by == "push-cut" {
+            // The row has the push, and its old request is not taken back yet.
+            stopped(&p, &ctx, &event, "doc.coordinator.pool", 1).await;
+        } else {
+            play(&ctx, &event).await;
+        }
+        let end = reviewer_idle(&p, "idle-1", &ask);
+        play(&ctx, &end).await;
+        assert!(told(&p).is_empty(), "{by}: {:?}", told(&p));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// Its sender is revoked, so the request still stands.
+#[tokio::test]
+async fn a_receipt_that_earns_no_credit_is_still_an_answer() {
+    for answered in [false, true] {
+        let (p, _, ctx, ask) = under_review().await;
+        let mut clean = receipt(&ask, 0, NEON, "clean");
+        clean.env.id = "clean-1".into();
+        inject(&p, &mut clean);
+        let d = revoke("bridge.host-b", clean.place.seq);
+        if answered {
+            assert_eq!(d.handle(&ctx, &clean).await, Handled::Done);
+        }
+        assert_eq!(asks(&p).len(), 1);
+        let end = reviewer_idle(&p, "idle-1", &ask);
+        assert_eq!(d.handle(&ctx, &end).await, Handled::Done);
+        assert_eq!(told(&p).len(), usize::from(!answered));
+    }
+}
+
+#[tokio::test]
+async fn a_reviewer_of_a_later_stage_is_told_of_its_own_request() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut clean = receipt(&first, 0, NEON, "clean");
+    clean.env.id = "clean-1".into();
+    inject(&p, &mut clean);
+    play(&ctx, &clean).await;
+    let last = asks(&p).pop().unwrap();
+    let seat = json!(last.env.recipient().unwrap());
+    assert_eq!(seat["role"], "review-final");
+    seated(&p, &last).await;
+    play(&ctx, &reviewer_idle(&p, "idle-1", &first)).await;
+    assert!(told(&p).is_empty(), "{:?}", told(&p));
+    let end = reviewer_idle(&p, "idle-2", &last);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+    }
+    let said = told(&p);
+    assert_eq!(said.len(), 1);
+    owes(&said[0], HEAD);
+    assert!(reason(&said[0]).contains("review-final"));
     assert!(answering.findings().is_empty());
 }
 

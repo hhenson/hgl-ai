@@ -1,6 +1,7 @@
 //! A bound worker that stands still (#3643): its turn ended with nothing open
-//! and no Ready in hand, its turn failed, or it says that it is blocked. No
-//! later event starts it again, so the controller is told once for each event.
+//! and no Ready in hand, a reviewer's with no receipt for its review (#3713),
+//! its turn failed, or it says that it is blocked. No later event starts it
+//! again, so the controller is told once for each event.
 //!
 //! What to say is saved in the task's row with the event, under IDs made from
 //! the event's place. A cut one is finished and never made twice.
@@ -28,8 +29,12 @@ pub(in crate::dispatch) struct Report {
 
 /// What stopped the worker.
 enum Halt {
-    /// Each request that was refused, and why.
-    Idle(Vec<(String, String)>),
+    Idle {
+        /// Each request that was refused, and why.
+        refused: Vec<(String, String)>,
+        /// The head whose review a reviewer still owes.
+        owed: Option<String>,
+    },
     Failed,
     Blocked,
 }
@@ -51,7 +56,10 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
                 let what = format!("{} {} was refused", text(&r["kind"]), text(&r["id"]));
                 (what, text(&r["reason"]))
             });
-            Halt::Idle(each.collect())
+            Halt::Idle {
+                refused: each.collect(),
+                owed: None,
+            }
         }
         // The account's limit is not the worker's fault, nor the task's.
         "failed" if b["outcome"] != "quota" => Halt::Failed,
@@ -109,6 +117,38 @@ impl Row {
         });
         !back && !refused
     }
+
+    /// The head that this reviewer was asked to review, if that request stands,
+    /// its turn took it in and no receipt answers it. The turn can name a note
+    /// that the row does not have as sent yet, after a cut.
+    async fn owed_review(
+        &self,
+        hub: &dyn Hub,
+        worker: &Worker,
+        notes: &Value,
+    ) -> Result<Option<String>> {
+        let Some(order) = self.routing.review.as_ref().filter(|o| {
+            let asked = o.intent.reviewer.as_ref().map(|(w, _)| w);
+            let newest = self.review.newest_ready();
+            o.intent.action == "review"
+                && asked == Some(worker)
+                && self.visits(o)
+                && newest.is_some_and(|(_, head)| head == o.intent.head)
+        }) else {
+            return Ok(None);
+        };
+        let id = order.note_id();
+        let mut taken = notes.as_array().into_iter().flatten();
+        if !taken.any(|n| n["id"] == *id) {
+            return Ok(None);
+        }
+        // A receipt that earns no credit leaves the order as it is.
+        let answered = hub
+            .fetch(&id)
+            .await?
+            .is_some_and(|note| self.proofs.answers(note.place.seq, &worker.seat()));
+        Ok((!answered).then(|| order.intent.head.clone()))
+    }
 }
 
 impl Report {
@@ -125,12 +165,20 @@ impl Report {
         let Task { repo, issue } = &worker.task;
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
+        let mut head = b["end_head"].as_str().map(str::to_owned);
         let (rule, what, said) = match halt {
-            Halt::Idle(refused) => (
-                "worker-stalled",
-                format!("{name} ended turn {turn} with nothing open and no Ready in hand"),
-                refused,
-            ),
+            Halt::Idle { refused, owed } => {
+                let lacks = match &owed {
+                    Some(head) => format!("no receipt for the review of {head}"),
+                    None => "nothing open and no Ready in hand".into(),
+                };
+                head = owed.or(head);
+                (
+                    "worker-stalled",
+                    format!("{name} ended turn {turn} with {lacks}"),
+                    refused,
+                )
+            }
             Halt::Failed => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
@@ -158,7 +206,6 @@ impl Report {
             .into_iter()
             .map(|(k, v)| (k, single_line(&v, tuning.lander_text_bytes)))
             .collect();
-        let head = b["end_head"].as_str().map(str::to_owned);
         let at = head.as_ref().map(|h| format!(" at {h}"));
         let title = format!(
             "[coord] Escalated to controller: {repo}#{issue}{}.\n",
@@ -238,7 +285,7 @@ impl Dispatch {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
         }
-        let Some((worker, halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
+        let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
             return Ok(());
         };
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
@@ -251,7 +298,14 @@ impl Dispatch {
         if bound.is_none_or(|h| h.cleared || h.current.is_none()) {
             return Ok(());
         }
-        if let Halt::Idle(_) = halt {
+        if let Halt::Idle { owed, .. } = &mut halt
+            && crate::worker::review(&worker.role)
+        {
+            *owed = row.owed_review(hub, &worker, &m.body["notes"]).await?;
+            if owed.is_none() {
+                return Ok(());
+            }
+        } else if let Halt::Idle { .. } = halt {
             if row.in_hand(m.body["end_head"].as_str()) {
                 return Ok(());
             }
