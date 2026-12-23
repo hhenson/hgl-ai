@@ -60,8 +60,14 @@ fn text(v: &Value) -> &str {
 }
 
 async fn accounts(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
-    let key = text(&event["keys"][0]);
-    let all = event.get("reverted_to").is_some() || key == "accounts";
+    // Only a set names accounts to reassert. A revert's keys are what it changed,
+    // so its unchanged groups need no live login.
+    let key = if event.get("reverted_to").is_some() {
+        ""
+    } else {
+        text(&event["keys"][0])
+    };
+    let all = key == "accounts";
     let target = key.strip_prefix("accounts.");
     let mut groups = BTreeMap::new();
     for (name, row) in map(&doc["accounts"]) {

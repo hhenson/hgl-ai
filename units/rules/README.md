@@ -41,6 +41,12 @@ pending document, immutable archive, event and request receipt before
 taking another edit. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
+An edit or revert whose result equals the current document returns
+`unchanged` at the current revision, with no event or history entry. A revert
+compares after its holds are renumbered. A changed account, or one that a set
+names, needs a live login for its whole group (host, user, runtime). A revert
+that leaves an account group as it is does not check its logins.
+
 ## Urgent events
 
 The first document sends the owner v2's urgent events, and three that v3 adds: the

@@ -892,18 +892,111 @@ async fn login_belongs_to_its_bridge_runtime_and_user_and_must_still_be_signed_i
         assert_eq!(Rules.handle(&ctx, &reading).await, Handled::Done);
     }
     refuse(&ctx, &set("again", "accounts.a", row)).await;
-    refuse(
-        &ctx,
-        &message(
-            "slack",
-            "revert",
-            json!({"revert":rev["revision"],"reason":"test","by":"owner"}),
-        ),
-    )
-    .await;
-    // A signed-out login cannot prevent unrelated edits or its removal.
+    // A signed-out login cannot prevent another account's removal by revert,
+    // unrelated edits or its own removal.
+    ok(&ctx, &from("slack", revert("undo", &rev["revision"]))).await;
+    assert!(current(&ctx).await["accounts"].get("b").is_none());
     ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+}
+
+fn signed_out(name: &str, seq: u64) -> Message {
+    let mut m = login(name, seq, true);
+    m.body["signed_in"] = json!(false);
+    m.body.as_object_mut().unwrap().remove("host");
+    m
+}
+
+#[tokio::test]
+async fn an_unrelated_revert_succeeds_with_a_signed_out_login() {
+    let ctx = with_model().await;
+    let first = ok(&ctx, &set("one", "tasks_in_hand", json!(1))).await;
+    ok(&ctx, &set("two", "tasks_in_hand", json!(2))).await;
+    assert_eq!(Rules.handle(&ctx, &signed_out("a", 2)).await, Handled::Done);
+    let accounts = current(&ctx).await["accounts"].clone();
+    // Naming the accounts still asserts them.
+    refuse(&ctx, &set("section", "accounts", accounts.clone())).await;
+    refuse(&ctx, &set("row", "accounts.a", accounts["a"].clone())).await;
+    let done = ok(&ctx, &revert("undo", &first["revision"])).await;
+    assert_eq!(done["state"], "changed");
+    let doc = current(&ctx).await;
+    assert_eq!(doc["tasks_in_hand"], 1);
+    assert_eq!(doc["accounts"], accounts);
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert_eq!(event["revision"], done["revision"]);
+    assert_eq!(event["keys"], json!(["tasks_in_hand"]));
+    assert_eq!(event["request"], "undo");
+    assert_eq!(event["reverted_to"], first["revision"]);
+    assert_eq!(event["by"], "op");
+    assert_eq!(event["reason"], "undo");
+}
+
+#[tokio::test]
+async fn a_revert_that_changes_an_account_needs_its_live_login() {
+    let ctx = with_model().await;
+    let row = current(&ctx).await["accounts"]["a"].clone();
+    let first = ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
+    let undo = revert("undo", &first["revision"]);
+    // The login moved to another user: its old placement is no longer valid.
+    let mut report = login("a", 2, true);
+    report.body["user"] = json!("other");
+    assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
+    let mut moved = row.clone();
+    moved["user"] = json!("other");
+    ok(&ctx, &set("move", "accounts.a", moved)).await;
+    refuse(&ctx, &undo).await;
+    // Bringing back a removed account needs its login too.
+    ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+    assert_eq!(Rules.handle(&ctx, &signed_out("a", 3)).await, Handled::Done);
+    refuse(&ctx, &undo).await;
+    assert_eq!(
+        Rules.handle(&ctx, &login("a", 4, true)).await,
+        Handled::Done
+    );
+    assert_eq!(ok(&ctx, &undo).await["state"], "changed");
+    assert_eq!(current(&ctx).await["accounts"]["a"], row);
+}
+
+#[tokio::test]
+async fn an_effective_no_op_revert_leaves_history_and_events_unchanged() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let hold = |id: u64| {
+        let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+        row["id"] = json!(id);
+        row
+    };
+    let first = ok(&ctx, &set("one", "dispatch_hold.1", hold(1))).await;
+    ok(&ctx, &set("two", "dispatch_hold.2", hold(2))).await;
+    ok(&ctx, &set("clear", "dispatch_hold.2", Value::Null)).await;
+    let before = h.doc_get(RULES).await.unwrap().unwrap();
+    // The documents differ only in the next hold id, which never goes back.
+    let old = store::at(h, first["revision"].as_u64().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(old, before.value);
+    let log = store::log(h).await.unwrap();
+    let events = bus.stored().len();
+    let undo = revert("undo", &first["revision"]);
+    let mut stale = revert("stale", &first["revision"]);
+    stale.body["if_revision"] = first["revision"].clone();
+    let same = json!({"state":"unchanged","revision":before.revision});
+    for m in [&undo, &stale, &revert("now", &json!(before.revision))] {
+        assert_eq!(ok(&ctx, m).await, same);
+    }
+    assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+    assert_eq!(store::log(h).await.unwrap(), log);
+    assert_eq!(bus.stored().len(), events);
+    // Its redelivery does not undo a later change. A new request does, unless
+    // it is conditional on an older revision.
+    ok(&ctx, &set("later", "tasks_in_hand", json!(5))).await;
+    assert_eq!(ok(&ctx, &undo).await, same);
+    stale.env.id = "stale-again".into();
+    assert_eq!(ok(&ctx, &stale).await["state"], "stale");
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 5);
+    let again = ok(&ctx, &revert("again", &first["revision"])).await;
+    assert_eq!(again["state"], "changed");
+    assert_eq!(current(&ctx).await, before.value);
 }
 
 async fn with_model() -> Ctx {
@@ -1175,6 +1268,15 @@ async fn recover_latest(ctx: &Ctx) {
         store::log(h).await.unwrap().last().unwrap()["reverted_to"],
         before.revision.0
     );
+}
+
+#[tokio::test]
+async fn recovery_of_an_empty_document_is_a_new_revision() {
+    let (_, ctx) = fixture();
+    ok(&ctx, &set("add", "tasks_in_hand", json!(2))).await;
+    ok(&ctx, &set("remove", "tasks_in_hand", Value::Null)).await;
+    assert_eq!(current(&ctx).await, json!({}));
+    recover_latest(&ctx).await;
 }
 
 #[tokio::test]
