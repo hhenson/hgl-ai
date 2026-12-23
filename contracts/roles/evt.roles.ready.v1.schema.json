@@ -58,5 +58,5 @@
   "required": [
     "text"
   ],
-  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, the checked branch and any override. Only v2 carries ready_authors. Read authors from the turn events (hgl-ai#2466)."
+  "description": "evt.roles.ready: the role's Ready at one pushed head (env.about.head). Every writer sends it: the implementor, and the pin updater (role `pin-updater`, a worker of role `pin`), whose Ready brings a pin update to the gate as any other change (hgl-ai#3081). The pin updater runs no model, so its message names no account, model or family. From v2's `ready` note (crates/proto/src/note.rs Note: body, ready_authors) and Event kind `ready`. A v3 Ready carries text, the checked branch and any override. Only v2 carries ready_authors. Read authors from the turn events (hgl-ai#2466)."
 }
