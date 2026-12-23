@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`.",
+  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`, `terminal`.",
   "type": "object",
   "properties": {
     "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
@@ -54,6 +54,10 @@
     "address_limit": {"type": "boolean"},
     "sockets": {
       "description": "Added (hgl-ai#3463), for a step of `tests.toml`: true where the step needs named Unix sockets. On Linux it may then make and reach them below its own `TMPDIR` and nowhere else (`cmd.cap.run.v1`, `--sockets`). Without it a step has none. A build step has none either way: only the tester reads this.",
+      "type": "boolean"
+    },
+    "terminal": {
+      "description": "Added (hgl-ai#3633), for a step of `tests.toml`: true where the step needs a pseudo-terminal, as a debugger does. On Linux it may then open one, and with it reaches every terminal of the tester's account on that host (`cmd.cap.run.v1`, `--terminal`). Without it a step on Linux has none; on macOS it changes nothing. Unlike `sockets`, a step that sets it may name any platform. Only the tester reads this: on a build step it changes nothing.",
       "type": "boolean"
     },
     "macos_debug": {"type": "boolean"},
