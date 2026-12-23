@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000021",
+    "kind": "req.owner.answer",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "console",
+    "until": "20261223T160200Z"
+  },
+  "body": {
+    "id": "q-0123abcd",
+    "type": "owner_message",
+    "body": "And the old name?",
+    "model": 3,
+    "user": "github:owner-login"
+  }
+}

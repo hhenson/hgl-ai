@@ -1,0 +1,127 @@
+{
+  "id": "c-39470001",
+  "kind": "conversation",
+  "title": "The release cadence",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261222T090000Z",
+  "updated_at": "20261223T160500Z",
+  "seq": 88,
+  "projects": [
+    "demo",
+    "example-repo"
+  ],
+  "model": "deep",
+  "messages": [
+    {
+      "id": "req-3947-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261222T090000Z",
+      "body": "Can we release weekly?",
+      "via": "page"
+    },
+    {
+      "id": "evt-3947-0002",
+      "sender": "deputy",
+      "at": "20261222T090200Z",
+      "body": "Yes. The last four releases were each ready in a week.",
+      "model": "model-b",
+      "links": [
+        {
+          "to": "demo#12",
+          "text": "The release plan"
+        },
+        {
+          "to": "doc.state.task.demo.12"
+        }
+      ]
+    },
+    {
+      "id": "req-3947-0003",
+      "sender": "owner",
+      "user": "slack:U0123",
+      "at": "20261223T155800Z",
+      "body": "Weekly is too much work. Every two weeks, please.",
+      "via": "slack"
+    },
+    {
+      "id": "evt-3947-0004",
+      "sender": "deputy",
+      "at": "20261223T155900Z",
+      "body": "For demo only, or for example-repo too?",
+      "model": "model-b",
+      "asks_back": true
+    },
+    {
+      "id": "req-3947-0005",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261223T160000Z",
+      "body": "Both. Did the last one break anything?",
+      "via": "page"
+    },
+    {
+      "id": "evt-3947-0006",
+      "sender": "deputy",
+      "at": "20261223T160100Z",
+      "body": "I don't know: no record says so.",
+      "model": "model-b",
+      "unknown": true
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dec-3947-0002",
+      "at": "20261223T160000Z",
+      "line": "Release every two weeks.",
+      "by": "deputy",
+      "message": "req-3947-0003",
+      "issue": "demo#12",
+      "replaces": {
+        "thread": "q-0badc0de",
+        "id": "dec-3947-0001"
+      }
+    },
+    {
+      "id": "dec-3947-0003",
+      "at": "20261222T090500Z",
+      "line": "Release weekly, from the next tag on.",
+      "by": "operator",
+      "replaced_by": {
+        "thread": "c-39470001",
+        "id": "dec-3947-0002"
+      },
+      "struck_at": "20261223T160500Z"
+    }
+  ],
+  "changes": [
+    {
+      "id": "chg-3947-0001",
+      "at": "20261223T160200Z",
+      "kind": "rule",
+      "what": "The release cadence is two weeks.",
+      "by": "command",
+      "key": "release.cadence",
+      "revision": 41
+    },
+    {
+      "id": "chg-3947-0002",
+      "at": "20261223T160300Z",
+      "kind": "task",
+      "what": "Filed: move the release day.",
+      "by": "table",
+      "repo": "demo",
+      "issue": 15
+    },
+    {
+      "id": "chg-3947-0003",
+      "at": "20261223T160400Z",
+      "kind": "land",
+      "what": "Asked to land the new release day.",
+      "by": "tap",
+      "repo": "demo",
+      "pr": 16
+    }
+  ]
+}
