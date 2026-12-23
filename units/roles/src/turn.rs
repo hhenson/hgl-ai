@@ -773,7 +773,7 @@ async fn run_held(
         {
             let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
             Some(checked.and_then(|()| {
-                let build = choice.at(&ck.trees, head, j.repo());
+                let build = choice.at(&ck.trees, head);
                 build
                     .map(|b| note_send::ready_build(j, head, b))
                     .map_err(|e| e.to_string())

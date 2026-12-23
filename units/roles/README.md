@@ -112,10 +112,15 @@ changes a unit of the hub host gets a Linux build without a flag. A
 platform that the unit does not list, or a unit that is not there, is
 refused.
 
+The unit `repository` is a repository without a `units/*/unit.toml`, or, in
+one that has units, what is outside `units/`, `kit/` and `contracts/`
+(#3535). It has no `unit.toml`. The request names a platform only where
+`--platform` does, and no `arch`: the builder places it by the recipe.
+Without units the worker names nothing, and any name but `repository` is
+refused. With units a Ready without `--unit` is refused.
+
 It looks twice: in the checkout when the model asks, so that a wrong choice
-can be corrected, and at the pushed commit, which decides. The unit
-defaults to the repository's own name. Without a `unit.toml` of that name,
-the request names a platform only where `--platform` does, and no `arch`.
+can be corrected, and at the pushed commit, which decides.
 
 `--unit` and `--platform` are for a Ready alone, each at most once. The
 choice is of a build. It names no host, and the lander's gates stay as
@@ -128,6 +133,7 @@ for debugging, how the answers come, and what is not available. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
 `main`, the prompt has the whole command with that unit and its platform.
+Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
 
 ## Replies

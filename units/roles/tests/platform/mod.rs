@@ -184,3 +184,79 @@ fn a_refused_push_sends_no_build() {
     assert_eq!(r["round_end"]["pushed"], false);
     assert!(find(&r, "req.builder.run").is_none());
 }
+
+impl Fixture {
+    /// Commits `file` on the branch and pushes it to `to` as well.
+    fn commit(&self, file: &str, to: &str) {
+        let path = self.src.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "platforms = [\"linux-x86_64\"]\n").unwrap();
+        self.git.run(&self.src, ["add", "-A"]).unwrap();
+        self.git
+            .run(&self.src, ["commit", "-q", "-m", file])
+            .unwrap();
+        let to = format!("HEAD:{to}");
+        self.git
+            .run(&self.src, ["push", "-q", "origin", &to])
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_repository_without_units_asks_for_repository() {
+    let ready = "hgl-ai note send --kind ready --body done";
+    for (flags, platform) in [
+        ("", None),
+        ("--unit repository", None),
+        ("--platform linux", Some("linux")),
+    ] {
+        let f = agent(&format!(
+            "for name in hgl_std hgl_core hgl-compiler hgraph hgl_jetbrains_plugin; do\n\
+             if {ready} --unit $name >>bad 2>&1; then exit 1; fi\ndone\n\
+             {ready} {flags} --json >ack"
+        ));
+        // Sources of that name are no unit.
+        f.commit("units/si/lib.hgl", "main");
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        f.pushed(&r);
+        let body = &find(&r, "req.builder.run").unwrap()["body"];
+        assert_eq!(body["unit"], "repository");
+        assert_eq!(body["head"], json!(f.head()));
+        assert_eq!(body.get("platform"), platform.map(|p| json!(p)).as_ref());
+        assert!(body.get("arch").is_none(), "{body}");
+        let bad = fs::read_to_string(f.root.join("bad")).unwrap();
+        assert_eq!(bad.matches("has no units").count(), 5, "{bad}");
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert!(!prompt.contains("--unit"), "{prompt}");
+    }
+}
+
+#[test]
+fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
+    let offer = "--kind ready --unit repository --body-file -`";
+    for (files, offered) in [
+        (&["integration/tests/a.rs"][..], true),
+        (&["integration/tests/a.rs", "kit/src/a.rs"], false),
+        (&["contracts/README.md"], false),
+        (&["integration/tests/a.rs", "units/coordinator/a.rs"], false),
+    ] {
+        let f = agent(
+            "if hgl-ai note send --kind ready --body done >bad 2>&1; then exit 1; fi\n\
+             hgl-ai note send --kind ready --unit repository --body done --json >ack",
+        );
+        f.commit("units/coordinator/unit.toml", "main");
+        for file in files {
+            f.commit(file, "q12-fix");
+        }
+        let r = f.turn(&assign());
+        assert_eq!(r["outcome"], "clean", "{r}");
+        let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+        assert_eq!(prompt.contains(offer), offered, "{files:?}: {prompt}");
+        let bad = fs::read_to_string(f.root.join("bad")).unwrap();
+        assert!(bad.contains("name the build unit with --unit"), "{bad}");
+        let body = &find(&r, "req.builder.run").unwrap()["body"];
+        assert_eq!(body["unit"], "repository");
+        assert!(body.get("platform").is_none(), "{body}");
+    }
+}

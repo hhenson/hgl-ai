@@ -237,8 +237,8 @@ impl TurnHandler<'_> {
             }
             "ready" => {
                 ensure!(out.ready.is_none(), "already requested a Ready build");
-                let choice = Choice::new(d.unit, d.platform, j.repo())?;
-                build = choice.check(self.trees, j.repo())?;
+                let choice = Choice::new(d.unit, d.platform)?;
+                build = choice.check(self.trees)?;
                 out.ready = Some(choice);
                 "evt.roles.ready"
             }
