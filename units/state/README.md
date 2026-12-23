@@ -67,6 +67,10 @@ A helper's done does not deliver the report to its requester. A topic
 can answer a legacy control ask when the report's bridge delivery proves
 the original inbox and the admission identifies that exact ask.
 
+A close that the bridge runs again starts with no notes. State takes that
+start only from a worker or topic whose last admission was its task's
+closure, and admits nothing again. Any other start with no notes is refused.
+
 ## Recovery and limits
 
 The single writer indexes accepted events under private
@@ -120,7 +124,11 @@ the task ends. `status REPO#N` then gives the task's state and landing and
 says why its timeline is not shown (hgl-ai#3665). With `--json` that is an
 object with `task`, `timeline` (null) and `why`, in place of the rows.
 
-Host `tree_inventory` keeps all heartbeat rows without paths. The v1
+Host `tree_inventory` keeps all heartbeat rows without paths. A test or
+debug tree's row gets a `seat`, as seat parts, from a turn of that worker
+in either order, never from the inventory. The seat stays until a heartbeat
+no longer lists the tree. The v1 rows cannot hold a worker's parts, so
+`trees` here and in the task document leave it out. The v1
 `trees` field keeps main trees even when idle. Tasks and copies need
 a seat or builder. Missing task `review` flags default to `false`.
 Legacy note fields require a string seat. Worker bindings remain structured.
