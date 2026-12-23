@@ -268,6 +268,9 @@ A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
 cap refuses the flag elsewhere, so such a step names its `platforms`.
+A step cannot use rootless Podman or map users: `newuidmap` gains no privilege
+in cap's profile. Such a test stays out of `tests.toml` and belongs in the
+integration tier, `sh ci/v3-gate.sh --integration` from a checkout (hgl-ai#3921).
 A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
 not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
