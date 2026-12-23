@@ -307,7 +307,12 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
     // A disconnected process can leave a pull behind until its expiry.
     let local = components::watch(before, |unit| components::read(host, &[unit]));
     let mut checks = components::records(&js, s, &local).await?;
-    checks.extend(service_checks(&req, &client, &layout, &hosts, s, local).await?);
+    // What runs under a login of its own is not staged here, and answers all the same.
+    let mut asked = s.clone();
+    for app in components::apart(host) {
+        asked.program.entry(app.into()).or_default();
+    }
+    checks.extend(service_checks(&req, &client, &layout, &hosts, &asked, local).await?);
     Ok(checks)
 }
 
@@ -563,7 +568,13 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     }
     if host.role == Role::Hub {
         let units = components::read(host, hub::APPLICATIONS);
-        checks.extend(components::rows(&s, &units));
+        let apart = components::apart(host);
+        checks.extend(components::rows(&s, &units, &apart));
+        checks.extend(
+            apart
+                .iter()
+                .map(|app| crate::console::closed(&RealSystem, app, &s.user)),
+        );
         match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {

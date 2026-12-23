@@ -346,6 +346,7 @@ pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
     let keys = Keys {
         admin,
         users: vec![],
+        apart: vec![],
     };
     Ok(keys.admin(&p.url()).await?.1)
 }
@@ -619,7 +620,7 @@ impl Plan {
             intent.validate(paths, active)?;
             retiring.push(intent);
         }
-        let mut users = Vec::new();
+        let (mut users, mut apart) = (Vec::new(), Vec::new());
         let principals = hub::principals(layout, &p.hosts())?;
         if let Some(old) = &old {
             for identity in old
@@ -637,6 +638,12 @@ impl Plan {
             }
         }
         for (principal, id) in principals {
+            if present(&creds)?
+                && let Some(key) = hub::apart(managed, &creds, &principal)?
+            {
+                apart.push((id, key));
+                continue;
+            }
             let origin = format!("# issued by {} for {principal}\n", admin.public_key());
             let file = creds.join(format!("{principal}.cred"));
             let label = format!("  # {id}");
@@ -673,7 +680,11 @@ impl Plan {
             };
             users.push(c);
         }
-        let keys = Keys { admin, users };
+        let keys = Keys {
+            admin,
+            users,
+            apart,
+        };
         let conf = keys.render(layout, p, root)?;
         let joined = match &old {
             Some(old) => hub::joined(old, &conf)?,
@@ -895,6 +906,8 @@ pub trait Manager {
     fn busy(&self) -> Vec<String>;
     fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
     fn health(&self, paths: &Paths) -> Result<()>;
+    /// When the running hub last read its configuration.
+    fn loaded(&self) -> Result<String>;
 }
 
 async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Result<()> {
@@ -1015,8 +1028,10 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     "service changed before activation"
                 );
                 if reload {
+                    let before = host.loaded()?;
                     host.control(&["kill", "--signal=HUP", SERVICE])?;
-                    plan.keys.known(&host.url(), p.reload_seconds).await?;
+                    let read = || Ok(host.loaded()? != before);
+                    plan.keys.known(&host.url(), p.reload_seconds, read).await?;
                 } else {
                     host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
                 }
