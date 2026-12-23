@@ -2,7 +2,7 @@
 //! answer them. A request's ids follow from the ask, both commits and the
 //! work it replaces, so a restart asks the same request again.
 use crate::{
-    builds::{Change, Want, platform as stated},
+    builds::{Change, Want, is_service, platform as stated},
     evidence::{Target, earlier},
     journal::{Work, current_visit},
     landing::Staged,
@@ -205,19 +205,19 @@ impl Gate<'_> {
             .about(self.ask.about()))
     }
 
-    fn statements<'a>(&'a self, sender: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
-        self.events(sender, kind).map(|m| &m.body)
+    fn statements<'a>(&'a self, unit: &'a str, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+        self.events(unit, kind).map(|m| &m.body)
     }
 
     fn events<'a>(
         &'a self,
-        sender: &'a str,
+        unit: &'a str,
         kind: &'a str,
     ) -> impl DoubleEndedIterator<Item = &'a Message> {
         self.originals
             .iter()
             .copied()
-            .filter(move |m| m.env.sender == sender && m.env.kind == kind)
+            .filter(move |m| is_service(&m.env.sender, unit) && m.env.kind == kind)
             .filter(|m| current_visit(m, self.originals, self.after))
     }
 
@@ -272,7 +272,7 @@ impl Gate<'_> {
     pub fn earlier(&self, platform: &str) -> Option<String> {
         let of = |m: &&&Message| {
             let b = &m.body;
-            m.env.sender == "builder"
+            is_service(&m.env.sender, "builder")
                 && m.env.kind == "evt.builder.built"
                 && b["repo"] == self.ask.repo
                 && b["head"] == self.ask.head
@@ -671,6 +671,11 @@ mod tests {
         let why = named(&built, 7).unwrap();
         assert!(why.contains(id) && why.contains("after EVT 7"), "{why}");
         assert_eq!(named(&built, 6), None);
+        built.env.sender = "builder.build-a".into();
+        assert_eq!(named(&built, 7).as_ref(), Some(&why));
+        built.env.sender = "tester.build-a".into();
+        assert_eq!(named(&built, 7), None);
+        built.env.sender = "builder.build-a".into();
         built.body["base_sha"] = json!("e".repeat(40));
         assert_eq!(named(&built, 7), None);
         Ok(())
@@ -743,8 +748,20 @@ mod tests {
     async fn reused_work_falls_with_the_work_it_came_from() -> Result<()> {
         const ORIGIN: &str = "20261218-000000-aaaaaa";
         const PRIOR: &str = "20261218-000000-bbbbbb";
-        for (gone, falls) in [("", false), ("build", true), ("run", true), ("prior", true)] {
+        let cases = [("", false), ("build", true), ("run", true), ("prior", true)];
+        for (hosts, (gone, falls)) in [false, true]
+            .into_iter()
+            .flat_map(|h| cases.map(|c| (h, c)))
+        {
             let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+            let of = |who: &str| match (hosts, who) {
+                (false, _) => who.to_owned(),
+                (true, "builder") => "builder.build-a".to_owned(),
+                (true, _) => format!("{who}.test-a"),
+            };
+            for unit in ["builder", "tester"] {
+                hub.unit(unit, unit, hosts);
+            }
             let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
                 "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
                 "revision":1}))?;
@@ -808,10 +825,10 @@ mod tests {
                 ),
             ] {
                 let name = format!("doc.{who}.{kind}.{id}");
-                hub.connect(who).doc_create(&name, value).await?;
+                hub.connect(&of(who)).doc_create(&name, value).await?;
             }
             let event = async |who: &str, kind: &str, body| {
-                let from = hub.connect(who);
+                let from = hub.connect(&of(who));
                 let place = from.publish(Draft::new(kind, body)).await?.place;
                 Ok::<_, anyhow::Error>(from.read_at(&place).await?.unwrap())
             };

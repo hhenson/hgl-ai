@@ -45,8 +45,6 @@ pub struct Settings {
     pub checks: PathBuf,
     pub toolchain: String,
     #[serde(default)]
-    pub sccache: Option<PathBuf>,
-    #[serde(default)]
     pub rust_default: Option<String>,
     #[serde(default)]
     pub sdk: BTreeMap<String, String>,
@@ -354,7 +352,7 @@ impl Lane {
                 .cxx_cache_gib(8)
                 .with_waits(cfg.waits.clone())
                 .rust_default(cfg.rust_default.clone())
-                .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
+                .programs([cfg.checks.clone()])
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
@@ -1048,26 +1046,6 @@ impl Lane {
         if cold {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
-        if !cold && let Some(wrapper) = self.local_wrapper() {
-            let pins = self.git(
-                &ws.src,
-                &[
-                    "ls-tree",
-                    "HEAD",
-                    "--",
-                    "rust-toolchain",
-                    "rust-toolchain.toml",
-                    &crate::unit::path(package, "rust-toolchain"),
-                    &crate::unit::path(package, "rust-toolchain.toml"),
-                ],
-            )?;
-            let compiler = format!("{}\0{}", self.cfg.toolchain, pins);
-            let settings =
-                crate::cache::rust::wrapper(&self.cfg.root, wrapper, &compiler, &self.platform());
-            if crate::cache::rust::running(&settings) {
-                env.extend(settings);
-            }
-        }
         if custom {
             let against = self
                 .cfg
@@ -1117,11 +1095,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: self.admission.as_ref().map(|a| a.build()),
-            sdk_authority: if matches!(purpose, "artifact" | "release") {
-                driver::SdkAuthority::Current
-            } else {
-                Default::default()
-            },
+            sdk_authority: self.sdk_authority(repo, unit, purpose),
             ..planning
         };
         Ok(Prepared {
@@ -1143,6 +1117,25 @@ impl Lane {
             reviewed,
         })
     }
+
+    /// Whose installer pins may write the SDK cache (hgl-ai#3811). A build of main has its
+    /// own. A proof of a whole repository has those of the recipe that `recipe activate`
+    /// installed from main, never the change's.
+    fn sdk_authority(&self, repo: &str, unit: &str, purpose: &str) -> driver::SdkAuthority {
+        if matches!(purpose, "artifact" | "release") {
+            return driver::SdkAuthority::Current;
+        }
+        if !whole::planned(unit, purpose) {
+            return Default::default();
+        }
+        fs::read_to_string(self.cfg.installed_recipes(repo).join(unit))
+            .ok()
+            .and_then(|text| Recipe::parse(&text).ok())
+            .filter(|r| r.repo == repo && r.unit.as_deref() == Some(unit))
+            .filter(|r| r.steps.iter().any(driver::needs_hgraph) && r.hgraph_repo().is_some())
+            .map_or_else(Default::default, |r| driver::SdkAuthority::Active(r.into()))
+    }
+
     pub fn execute_job(
         &self,
         job: &Prepared,

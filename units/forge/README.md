@@ -396,6 +396,10 @@ the task waits for a new Ready.
   the forge's, so their clocks must agree. A document from before #3716 has no time of the
   landing: the time of its last write counts. The override `read` states the issue in any
   case.
+- The log names an issue that the landing did not close, and the health check `landed`
+  shows it until the forge shows it closed. That alone is no warning: the pull request
+  may have asked for it. After a restart the check can also show one that was closed
+  and opened again since.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves
@@ -697,7 +701,9 @@ The scan uses numbered pages at the configured API base and restarts
 from page one if the listing changes. `doc.forge.open.*` names each issue
 and PR that was last published open. The scan also reads those absent from
 the open list, so a close or merge during downtime is published once. It
-does the same for a PR that only a create claim names. An item that the
+does the same for a PR that only a create claim names. For an open PR whose
+base is not `main_branch` it also states `pull-request-edited` with
+`base_changed` true, unless that edit is already published (#3744). An item that the
 forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.

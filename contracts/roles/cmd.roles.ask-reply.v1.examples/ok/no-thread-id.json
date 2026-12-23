@@ -1,0 +1,12 @@
+{
+  "args": [
+    "drain-wording",
+    "--body",
+    "Yes.",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "thread id \"drain-wording\": expected q-XXXXXXXX or c-XXXXXXXX"
+  }
+}

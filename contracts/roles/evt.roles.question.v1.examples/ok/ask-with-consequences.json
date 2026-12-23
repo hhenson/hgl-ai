@@ -1,0 +1,39 @@
+{
+  "env": {
+    "id": "evt-0026-7c1e",
+    "kind": "evt.roles.question",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "q-4567cdef"
+    },
+    "seat": "seat-a",
+    "role": "implementor"
+  },
+  "body": {
+    "type": "ask",
+    "title": "Drain wording",
+    "priority": "p2",
+    "issue": "demo#12",
+    "context": "",
+    "question": "Keep the v2 drain wording?",
+    "options": [
+      {
+        "label": "a",
+        "line": "Keep it",
+        "consequence": "Nobody has to learn a new word; the page and the card differ."
+      },
+      {
+        "label": "b",
+        "line": "Use the card's",
+        "consequence": "One wording everywhere; the old one is gone from the logs."
+      }
+    ],
+    "suggested": "b",
+    "example": "`draining: 2 turns left` (v2) or `finishing 2 turns` (card)",
+    "reason": "The page shows the card already."
+  }
+}

@@ -92,7 +92,7 @@ pub fn prepare(login: &Path, b: &Binding) -> std::io::Result<PathBuf> {
     let dir = binding_dir(login, b);
     private_dir(&dir)?;
     if std::fs::symlink_metadata(dir.join(auth::FILE)).is_err() {
-        renewal::gather(login)?;
+        renewal::give(login)?;
     }
     Ok(dir)
 }

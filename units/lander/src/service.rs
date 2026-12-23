@@ -2,7 +2,7 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
-    builds::Change,
+    builds::{Change, is_service},
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
@@ -1123,7 +1123,7 @@ impl Lander {
                 anyhow::bail!("no builder answered gate request {id}");
             };
             let (_, reply) = Reply::of(&m.body)
-                .filter(|(of, _)| *of == id && m.env.sender == "builder")
+                .filter(|(of, _)| *of == id && is_service(&m.env.sender, "builder"))
                 .context("invalid reply to a gate request")?;
             let again = self.now() + seconds(s.figures.retry_seconds);
             let told = match (reply.state, reply.reason) {

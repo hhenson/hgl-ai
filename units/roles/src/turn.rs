@@ -260,7 +260,8 @@ impl Checkout {
             Err(e) => e.to_string(),
         };
         tracing::warn!("the Ready build goes on without the newest main: {why}");
-        // A merge without its commit is nobody's work.
+        // A merge without its commit is nobody's work. One with it in the journal stays, and
+        // the step below finishes it.
         if let Err(e) = self.trees.drop_merge(&self.dir, false) {
             let why = format!("the merge of main could not be undone: {e}");
             let end = self.ended(start, end["head"].as_str(), Some(why), true);
@@ -559,7 +560,8 @@ async fn run_held(
         prior.active.is_none() || j.owed.is_some(),
         "unfinished writer needs the bridge's owed.turn end id"
     );
-    // Nobody has seen a merge that a dead role left before its launch.
+    // Nobody has seen a merge that a dead role left before its launch. One that it was
+    // committing is its round end's.
     ck.trees.drop_merge(&ck.dir, false)?;
     // Refuse a wrong base before anything is committed or merged.
     if let Some(base) = j.conflict() {
@@ -716,7 +718,10 @@ async fn run_held(
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
             // The branch that `check_ready` read on the forge.
             (Ok(()), Some(branch)) => {
-                result["messages"] = json!([note_send::stamp_ready(j, pass, branch, &start)]);
+                let said = work::read_work(&ck.dir)?.ready.filter(|r| r.0 == start);
+                let said = said.as_ref().map(|r| r.1.as_str());
+                let ready = note_send::stamp_ready(j, pass, branch, &start, said);
+                result["messages"] = json!([ready]);
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
         }
@@ -838,7 +843,7 @@ async fn run_held(
     }
     // The Ready build needs a round end that is paid and a run without a fault.
     let ready = match events.ready {
-        Some(choice)
+        Some((choice, said))
             if end["refusal"].is_null()
                 && run.error.is_none()
                 && !run.quota
@@ -846,10 +851,12 @@ async fn run_held(
         {
             let checked = control.step(ck.trees.check_ready(&ck.file, head)).await;
             Some(checked.and_then(|()| {
-                let build = choice.at(&ck.trees, head);
-                build
-                    .map(|b| note_send::ready_build(j, head, b))
-                    .map_err(|e| e.to_string())
+                let build = choice.at(&ck.trees, head).and_then(|build| {
+                    // The Ready comes in a later turn, which runs no model.
+                    ck.journal(|rec| rec.ready = Some((head.to_owned(), said)))?;
+                    Ok(note_send::ready_build(j, head, build))
+                });
+                build.map_err(|e| e.to_string())
             }))
         }
         _ => None,

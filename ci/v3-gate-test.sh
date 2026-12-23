@@ -86,6 +86,37 @@ mv "$runner/stale" "$runner/Cargo.toml"
 gate first
 cmp "$runner/Cargo.toml" "$work/original"
 
+# The `v3` and `v3-hub` steps make each link of one runner at once (#3836). The stub holds
+# each caller's `ln` until the other's, so both have found the link missing.
+mkdir "$work/race"
+cat >"$work/race/ln" <<'STUB'
+#!/bin/sh
+case "$*" in
+  */target/v3-gate/*) if mkdir "$MEET/first" 2>/dev/null; then : >"$MEET/turn"; else : <"$MEET/turn"; fi ;;
+esac
+exec "$REAL_LN" "$@"
+STUB
+chmod +x "$work/race/ln"
+for link in src Cargo.lock; do
+  rm "$runner/$link"
+  mkdir "$work/meet-$link"
+  mkfifo "$work/meet-$link/turn"
+  (
+    REAL_LN=$(command -v ln) MEET=$work/meet-$link PATH="$work/race:$PATH"
+    export REAL_LN MEET PATH
+    sh ci/v3-gate.sh first >"$work/out" 2>&1 &
+    one=$!
+    sh ci/v3-gate.sh --hub rules >"$work/out-hub" 2>&1 &
+    two=$!
+    status=0
+    wait "$one" || status=1
+    wait "$two" || status=1
+    exit "$status"
+  ) || { cat "$work/out" "$work/out-hub"; exit 1; }
+  test "$(readlink "$runner/$link")" = "../../units/checks/$link"
+done
+test ! -e units/checks/src/src
+
 cat >>"$recipe" <<'TOML'
 [[step]]
 name = "skip"

@@ -883,6 +883,89 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
     }
 }
 
+/// hgl-ai#3823: `exit` is what cap reports for a retry that it stopped, and nothing for one
+/// that was stopped before its launch.
+#[test]
+fn a_stop_that_cuts_off_a_retry_leaves_the_first_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (exit, by_user, gate) in [
+        (Some(143), false, false),
+        (Some(143), false, true),
+        (None, false, false),
+        (Some(143), true, false),
+        (None, true, false),
+    ] {
+        let mut build = Build::new(&[("unit", &[]), ("other", &[])]);
+        build.opts.gate = gate;
+        let external = Cancel::default();
+        let (retried, calls) = (Gate::new(), AtomicUsize::new(0));
+        let exec = Script(|step: &StepSpec, log: &Path, cancel: &Cancel| {
+            let failed = StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+            if step.name == "other" {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    retried.wait();
+                }
+                if by_user {
+                    external.cancel();
+                    return StepRun {
+                        stopped: true,
+                        ..Default::default()
+                    };
+                }
+                std::fs::write(log, "error: other").unwrap();
+                return failed;
+            }
+            if !log.with_file_name("unit@first.log").exists() {
+                std::fs::write(log, "error: first").unwrap();
+                return failed;
+            }
+            std::fs::write(log, "error: cut off").unwrap();
+            let stop = Gate::new();
+            let tx = stop.tx.clone();
+            let _hook = cancel.hook(move || tx.send(()).unwrap());
+            retried.open();
+            stop.wait();
+            StepRun {
+                exit,
+                stopped: true,
+                ..Default::default()
+            }
+        });
+        let s = build.run::<2>(&exec, &external, |_| {}).summary;
+        let unit = &s.steps[0];
+        let status = if by_user {
+            StepStatus::Stopped
+        } else {
+            StepStatus::Fail
+        };
+        assert_eq!((unit.status, unit.exit), (status, Some(1)));
+        assert_eq!(unit.reason.as_deref(), Some("the retry was stopped"));
+        assert!(unit.first_attempt.is_none());
+        let build_status = if by_user {
+            BuildStatus::Stopped
+        } else {
+            BuildStatus::Fail
+        };
+        assert_eq!(s.status, build_status);
+        assert_eq!(
+            (s.errors[0].step.as_str(), s.errors[0].message.as_str()),
+            ("unit", "first")
+        );
+        assert_eq!(s.errors_total, if by_user { 1 } else { 2 });
+        let text = crate::summary::render(&s);
+        let failed = if by_user { 0 } else { 2 };
+        assert!(text.contains(&format!("{failed} failed")), "{text}");
+        assert!(text.contains("  first  [unit.log 0-12]"), "{text}");
+        assert!(!text.contains("cut off"), "{text}");
+        // The ranges of the errors are of this log.
+        let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+        assert_eq!(log, b"error: first");
+    }
+}
+
 #[test]
 fn build_stop_before_forwarding_prevents_retry_launch() {
     use std::sync::Arc;

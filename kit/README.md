@@ -11,14 +11,15 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub` | The trait, the envelope, a message with its place, a revision. |
 | `hub::memory` | The hub with no process and no real time, for the unit tier; rights from `hub.toml`. |
 | `hub::nats`, `hub::cred` | The hub on NATS, as one identity of its NKey seed file; each unit an account of its own. |
+| `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
 | `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
 | `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
-| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10. |
+| `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
 | `way` | The override, its record, a message set aside, the reply, health, up. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
-| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
+| `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
 The kit reads a message only where its envelope is `envelope.v1`'s and it is exactly
 `env` and `body`; one it cannot read is acknowledged and stops nothing. The hub in
@@ -102,6 +103,26 @@ before writing anything. Return `Ok(None)` to act here or `Ok(Some(host))` to na
 the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
+
+## A command in a turn
+
+`command::hub(&ctx, settings)` gives a command that ends its hub (hgl-ai#3654). With
+`HGL_AI_RELAY` in `ctx.env`, which roles sets in a control seat's turn, it is the turn's
+relay (`cmd.bridge.relay.v2`), with the token of `HGL_AI_NOTE_TOKEN`: `settings` is not
+called and no credential is read. Without it `settings` gives the hub, as in every turn of
+v2. A relay that is named and cannot be used is an error. A service connects by itself and
+never calls this.
+
+| Through the relay | |
+| --- | --- |
+| `doc_get`, `doc_get_at`, `doc_keys` | As on the hub, but `Doc::created` is the Unix epoch: the relay does not give it. |
+| `request` | The bridge gives the id and the version and stamps the seat; the draft's own are not sent. So a draft with an earlier id asks for the first time, and a command's `--id` has no use in a turn. Of the reply only the body is the unit's. |
+| No answer to a request | `NoAnswer` with the bridge's id. Where the relay closes or the wait ends with no line, it is an error: the request may have been sent and its id is not known, so look before it is repeated. |
+| A request to one host, and any other call | Refused, with nothing sent. |
+| No endpoint | `Unreachable`, exit code 10. |
+
+`testing::relay::PlayedRelay` is that endpoint in front of a hub in memory. Give a command
+its `env()` as `ctx.env`; `exchanges()` has the lines, in the contract's form.
 
 ## Read rights
 

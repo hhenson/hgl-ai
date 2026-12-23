@@ -13,6 +13,7 @@ use std::{
     process::{Command, Stdio},
 };
 hgl_ai_kit::command_player_test!();
+mod ask;
 mod close;
 mod conflict;
 mod ended;
@@ -142,7 +143,7 @@ tree)
     else
         exec tree/program "$@"
     fi ;;
-note) exec roles "$@" ;;
+note|ask) exec roles "$@" ;;
 cap)
     # Play cap's own failures and kills, including a truncated stream.
     cap/program "$@" </dev/null >cap-record || {
@@ -694,6 +695,8 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         let text = sent["body"]["text"].as_str().unwrap();
         let named = pr.map_or("Ready for task demo#12 at", |_| "Ready: demo#40 at");
         assert!(text.contains(named), "{text}");
+        // What the author sent with the ask, since this turn has no model.
+        assert!(text.ends_with("\n\ndone"), "{text}");
         assert!(ready.get("run").is_none());
     }
     assert_eq!(f.run.runs().len(), 1);

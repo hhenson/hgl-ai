@@ -102,6 +102,33 @@
         "request"
       ]
     },
+    "asked": {
+      "type": "object",
+      "description": "Added (hgl-ai#3682): the controller asked for this step by req.coordinator.again: one more turn for a worker, in the binding that it has. It is no `override`: nothing is overridden, and the reports count overrides. Only on an applied `assign` or `review`, which names its `worker` and its `note`; its `supersedes` is the escalation that it answers.",
+      "properties": {
+        "request": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "The request's envelope id."
+        },
+        "seat": {
+          "$ref": "../bridge/seat-parts.v1.schema.json",
+          "description": "Who asked, by its parts: the control seat, or its topic for the task.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "control",
+                "topic"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "request",
+        "seat"
+      ]
+    },
     "note": {
       "type": "object",
       "description": "Added (#2391: state folds doc.state.task's pending and slot from events, and before a turn admits it an assign or sendback is in no other event): the note that this decision issued, as the hub acknowledged it. v2's cap.rs fold keys a pending row by that note's seq in its notes stream, and evt.bridge.turn names the note by the same place in its `notes`, so state keys the row by it and admission finds it. The coordinator publishes the note first, its about.step naming this decision's id, and then this decision with the note's place; a step cut short between the two (a restart) finds its note by that id, publishes no second note, and then publishes this decision, so every such note gets its decision. The bridge can admit the note, and end it, before this decision is folded: doc.state.task's pending and ended_early say how the two combine in either order, and a late decision neither puts admitted work back in flight nor reopens ended work. State reads events and not NOTE (page 3), so class and branch come to it here. Required for an applied assign or sendback; absent where the decision was not acted on.",
@@ -266,7 +293,7 @@
     },
     "worker": {
       "$ref": "../bridge/seat-parts.v1.schema.json",
-      "description": "Added (#2445, hgl-ai#2448): an applied v3 assign or sendback to a worker that is already bound, which this step does not bind again (an ordinary send-back round, workflow 3): the worker, by its parts. A step that binds names the worker in `binding` instead.",
+      "description": "Added (#2445, hgl-ai#2448): an applied v3 assign or sendback to a worker that is already bound, which this step does not bind again (an ordinary send-back round, workflow 3): the worker, by its parts. A step that binds names the worker in `binding` instead. With `asked`, also an applied review: the reviewer that has one more turn.",
       "properties": {
         "kind": {
           "const": "worker"
@@ -307,6 +334,10 @@
         "worker": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "asked": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -335,6 +366,10 @@
         "worker": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
+        },
+        "asked": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [
@@ -357,6 +392,10 @@
           "type": "null"
         },
         "binding": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "asked": {
           "enum": [],
           "description": "Absent: no value passes an empty enum."
         }
@@ -395,6 +434,10 @@
             "block",
             "unblock"
           ]
+        },
+        "asked": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       }
     },
@@ -406,8 +449,51 @@
         },
         "note": {
           "enum": []
+        },
+        "asked": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       }
+    },
+    {
+      "description": "Added (hgl-ai#3682): one more turn that the controller asked for: an implementor's assign, or a reviewer's standing review again. It binds nothing, so `to` is null, and it names the worker, which is already bound, and its note, which was published first. It has neither `binding` nor `override`: the first of its branches always matches, so either of them is a second match.",
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "action": {
+          "enum": [
+            "assign",
+            "review"
+          ]
+        },
+        "to": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "asked",
+        "worker",
+        "note"
+      ],
+      "oneOf": [
+        {
+          "description": "Neither."
+        },
+        {
+          "description": "Refused: a step that binds is another worker's, or this one's anew.",
+          "required": [
+            "binding"
+          ]
+        },
+        {
+          "description": "Refused: nothing is overridden.",
+          "required": [
+            "override"
+          ]
+        }
+      ]
     }
   ]
 }

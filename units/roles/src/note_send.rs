@@ -4,6 +4,7 @@ use crate::{
     Trees,
     endpoint::{self, ENDPOINT_ENV, TOKEN_ENV},
     job::{Job, build_id},
+    redact::redact,
     target::Choice,
     utc_now_stamp,
 };
@@ -27,23 +28,27 @@ pub struct Draft {
     platform: Option<String>,
 }
 
-struct TurnSend<'a> {
+pub struct TurnSend<'a> {
     endpoint: &'a str,
     token: &'a str,
 }
 
 impl<'a> TurnSend<'a> {
-    fn detect(env: &'a crate::Env) -> Result<Self> {
+    pub fn detect(env: &'a crate::Env, command: &str) -> Result<Self> {
         let get = |key: &str| {
             env.get(OsStr::new(key))
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
-                .context("note send needs a running turn")
+                .with_context(|| format!("{command} needs a running turn"))
         };
         Ok(Self {
             endpoint: get(ENDPOINT_ENV)?,
             token: get(TOKEN_ENV)?,
         })
+    }
+
+    pub async fn submit(&self, name: &str, asked: &impl Serialize) -> Result<Value> {
+        endpoint::submit(self.endpoint, self.token, name, asked).await
     }
 }
 
@@ -52,9 +57,9 @@ pub async fn send_in_turn(
     args: &[String],
     input: &mut dyn BufRead,
 ) -> Result<Done> {
-    let turn = TurnSend::detect(env)?;
+    let turn = TurnSend::detect(env, "note send")?;
     let draft = parse(args, input)?;
-    let sent = endpoint::submit(turn.endpoint, turn.token, draft).await?;
+    let sent = turn.submit("draft", &draft).await?;
     let text = if sent["deferred"] == true {
         let part = |key: &str| sent["build"][key].as_str().unwrap_or("any");
         format!(
@@ -180,7 +185,8 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
 #[derive(Default)]
 pub struct Outbox {
     pub messages: Vec<Value>,
-    pub ready: Option<Choice>,
+    /// The build to ask for, and what the author says with it.
+    pub ready: Option<(Choice, String)>,
 }
 
 pub struct TurnHandler<'a> {
@@ -239,7 +245,7 @@ impl TurnHandler<'_> {
                 ensure!(out.ready.is_none(), "already requested a Ready build");
                 let choice = Choice::new(d.unit, d.platform)?;
                 build = choice.check(self.trees)?;
-                out.ready = Some(choice);
+                out.ready = Some((choice, redact(&d.body)));
                 "evt.roles.ready"
             }
             "blocked" => "evt.roles.blocked",
@@ -285,8 +291,9 @@ pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
     json!({"kind":"req.builder.run","about":about,"body":body})
 }
 
-/// `branch` is the remote branch that has `head`. A first Ready has no pull request.
-pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str) -> Value {
+/// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
+/// author's words, from the ask at this head, go to the reviewer with it (hgl-ai#3108).
+pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str, said: Option<&str>) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
     if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
@@ -298,13 +305,14 @@ pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str) -> Value {
         None => ("Ready for task", job.issue()),
     };
     let text = format!(
-        "[{}] {ready} {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.",
+        "[{}] {ready} {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.\n\n{}",
         b.runtime,
         job.repo(),
         number,
         b.family,
         b.model,
-        note["body"]["build"].as_str().unwrap()
+        note["body"]["build"].as_str().unwrap(),
+        said.unwrap_or("The author's text for this head is not at hand.")
     );
     json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
 }
@@ -399,7 +407,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            endpoint::submit("192.0.2.1:1", "t", d)
+            endpoint::submit("192.0.2.1:1", "t", "draft", &d)
                 .await
                 .unwrap_err()
                 .to_string()

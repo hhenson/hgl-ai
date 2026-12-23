@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "note-3085-7c1e",
+    "kind": "note.sendback",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    },
+    "to": "seat-a"
+  },
+  "body": {
+    "text": "[coord] Sendback demo#40: the head conflicts with main.\n",
+    "branch": "q12-fix",
+    "conflict": {
+      "base": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344"
+    }
+  }
+}

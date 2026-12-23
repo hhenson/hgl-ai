@@ -5,7 +5,7 @@ use crate::{
     events::commit,
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
-    review_judge::possible,
+    review_judge::{possible, takes},
     tuning::Tuning,
     worker::valid_family as family,
 };
@@ -324,7 +324,7 @@ pub(crate) struct Checked<'a> {
     /// This visit's findings from the reviewers that were asked, oldest first.
     pub objections: Vec<&'a Seen>,
     pub conflict: bool,
-    /// The newest finding has no later clean receipt.
+    /// The newest finding has no later clean receipt that the matched rule takes.
     pub open_finding: bool,
     /// The newest place of a credited receipt or signoff at this head.
     pub evidence: u64,
@@ -760,14 +760,14 @@ impl Proofs {
                 })
         };
         let credit: BTreeSet<_> = past.iter().filter(|s| earns(s)).map(|s| s.seq).collect();
-        // Only a review that can earn credit answers a finding, and one of
-        // the earlier head says nothing of a finding at this one (#3314).
+        // Only a review that the lander would count answers a finding (#3537),
+        // and one of the earlier head says nothing of one at this head (#3314).
+        let policy = rules.review.as_ref();
         let open = |found: Option<u64>, exact: bool| {
             let answers = |r: &Receipt, at| {
                 r.seq > at
-                    && r.verdict == "clean"
-                    && credit.contains(&r.seq)
                     && (!exact || r.carry == Carry::Exact)
+                    && takes(policy, &change, r, &Tuning::default())
             };
             found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
         };

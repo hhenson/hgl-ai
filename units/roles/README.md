@@ -96,8 +96,9 @@ conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left. A
 conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
-no model was shown, or that a failed run left untouched, is undone. The role
-does not merge where a submodule conflicts, and the prompt says so.
+no model was shown, or that a failed run left untouched, is undone. One
+whose commit is in the journal stays, and the next step finishes that commit.
+The role does not merge where a submodule conflicts, and the prompt says so.
 
 The role also brings the branch up to date with the tip of origin's `main`
 (#3793):
@@ -149,6 +150,36 @@ can be corrected, and at the pushed commit, which decides.
 choice is of a build. It names no host, and the lander's gates stay as
 they are.
 
+## Asking the owner
+
+Inside an implementor's turn (#3860):
+
+```
+hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N]
+           [--context C | --context-file FILE] [--option LABEL:LINE]...
+           [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT]
+           [--example TEXT | --example-file FILE]
+hgl-ai ask reply ID (--body TEXT | --body-file FILE) [--outcome]
+hgl-ai ask withdraw ID [--reason TEXT]
+```
+
+Each is one `evt.roles.question`. It goes to the turn's endpoint, as `note
+send` does, and the bridge publishes it after the turn. The thread's ID is
+printed at once. Without `--issue` the question names the task. The answer
+starts a later turn.
+
+A message that the bridge refuses fails the whole turn, so everything that
+can be known is checked before it is accepted: the title, the labels, and
+that `--suggest` and `--consequence` name an option. `withdraw` takes only an
+open question of this worker: one that the handoff's `asked` holds and no
+`note.answer` of this turn answers, or one asked in this turn. `reply` also
+works after the answer, where `--outcome` marks what came of it. A thread's
+ID is a question's: the bridge takes no other yet (#3867). Secrets are masked
+in every text.
+
+A reviewer and an architect at a sign-off are refused. Their turns never get
+the answer.
+
 ## Instructions
 
 The implementor's prompt says how to ask for a Ready build, for tests and
@@ -158,6 +189,10 @@ v2's skill is not needed. Where the branch has changed one unit since
 `main`, the prompt has the whole command with that unit and its platform.
 Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
+
+After a send-back that can hold a reviewer's findings, the prompt also says
+how to dispute one (#3108): a Ready whose body names the finding and says why,
+once for each head.
 
 ## Replies
 
@@ -179,7 +214,8 @@ states. A note without a match is news and ends nothing.
 Ready needs the matched release pass of a Ready build at the clean pushed
 head of the last round end, with nothing owed. It runs no model. It names
 the remote branch that was checked, and a pull request only where the
-tester's note has one. A failure ends its wait and goes to the model.
+tester's note has one. It ends with the author's text from the ask at that
+head, which the journal keeps, since a later turn makes the Ready. A failure ends its wait and goes to the model.
 
 ## Review
 
@@ -187,7 +223,19 @@ A reviewer takes the task by issue at the head of one `note.review.v2`.
 The PR number comes from the note. Only the binding's session directory
 is writable. A later round can resume that worker's session. It checks
 the delta only when the earlier commit is available, the head changed
-and both main and the stack predecessor match the earlier scope.
+and the stack predecessor is the same. Where nothing of `main` came between,
+that is the diff of the two heads. Where `main` moved, or the branch took it
+in, it is the diff between two merges with the `main` of this round, of the
+earlier head and of the new one (#3794): what the author changed, and
+nothing that only `main` changed. The prompt names both mains and the files
+of the change that `main` changed too, and says if the delta is empty. If
+either merge conflicts, the review is a full one.
+A round at the head that was already reviewed is a dispute (#3082): the
+reviewer answers each disputed finding and does not review the rest again.
+With a saved session a later round also gets each comment on the task that
+was made or edited since the note of that reviewer's round before, or all of
+them where `history` has no such note. The prompt says that the author's text
+is a claim, and that a ruling is a comment on the issue or a text on `main`.
 Roles returns run proof even when the receipt fails. Round one always
 starts fresh with the task thread, including a retry with that binding.
 

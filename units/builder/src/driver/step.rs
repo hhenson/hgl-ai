@@ -51,6 +51,22 @@ impl Completion {
         self.summary.reason =
             Some("retry refused: tracked inputs changed or could not be verified".into());
     }
+
+    /// Add `why` there is no result of a retry to this result of the first attempt.
+    fn no_retry(&mut self, why: &str) {
+        let reason = &mut self.summary.reason;
+        let failed = reason.take().map(|r| format!("{r}; ")).unwrap_or_default();
+        *reason = Some(format!("{failed}{why}"));
+    }
+
+    /// The first attempt's failure stands when a stop cuts off its retry. Only a stop of
+    /// the whole build leaves the step without a verdict.
+    fn retry_stopped(&mut self, build: bool) {
+        if build {
+            self.summary.status = StepStatus::Stopped;
+        }
+        self.no_retry("the retry was stopped");
+    }
 }
 
 impl StepContext<'_> {
@@ -193,17 +209,7 @@ impl StepContext<'_> {
                 (o.under.clone(), o.all.clone())
             });
         if cold {
-            env.retain(|(k, _)| {
-                let key = k.to_ascii_uppercase();
-                !key.starts_with("SCCACHE_")
-                    && !matches!(
-                        key.as_str(),
-                        "RUSTC_WRAPPER"
-                            | "RUSTC_WORKSPACE_WRAPPER"
-                            | "CARGO_BUILD_RUSTC_WRAPPER"
-                            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
-                    )
-            });
+            env.retain(|(k, _)| !crate::cache::sets_rust_wrapper(k));
         }
         env.push((CHANGED_ENV.into(), under));
         env.push((CHANGED_ALL_ENV.into(), all));
@@ -317,6 +323,7 @@ impl StepContext<'_> {
         retrying: impl FnOnce(),
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
+        let build_stopped = || self.build_stop.is_cancelled();
         let mut versions = BTreeSet::new();
         let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
@@ -329,14 +336,20 @@ impl StepContext<'_> {
         // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(&spec, cancel, started) {
-            first.verification_failed(*check);
+            if check.stopped && !check.unreachable {
+                first.retry_stopped(build_stopped());
+            } else {
+                first.verification_failed(*check);
+            }
             return first;
         }
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         // Keep STEP.log as the source of final diagnostic ranges for old clients.
@@ -365,20 +378,24 @@ impl StepContext<'_> {
             .error
             .as_ref()
             .filter(|_| run.launched.is_none() && !run.unreachable);
-        if run.exit.is_none() && (run.stopped || run.limit.is_some() || refused.is_some()) {
-            // A launch refused after rotation is not a second execution.
+        // A stopped retry has no result either, even where cap reports its exit.
+        let stopped = run.stopped && !run.unreachable;
+        if stopped || run.exit.is_none() && (run.limit.is_some() || refused.is_some()) {
+            // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
                 return first;
             }
-            first.summary.limit = run.limit.map(String::from);
-            if run.stopped {
-                first.summary.status = StepStatus::Stopped;
-                first.summary.reason = Some("stopped before retry".into());
+            if !saved {
+                let _ = std::fs::remove_file(self.log(step));
+            }
+            let result = &mut first.summary;
+            result.limit = run.limit.map(String::from);
+            if stopped {
+                result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+                first.retry_stopped(build_stopped());
             } else if let Some(error) = refused {
-                let failed = first.summary.reason.take();
-                let failed = failed.map(|r| format!("{r}; ")).unwrap_or_default();
-                first.summary.reason = Some(format!("{failed}the retry could not start: {error}"));
+                first.no_retry(&format!("the retry could not start: {error}"));
             }
             return first;
         }

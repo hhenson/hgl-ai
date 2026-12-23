@@ -347,6 +347,15 @@ impl Job {
         asked.retain(|id| !ended(id));
         asked
     }
+    /// Whether a send-back can hold a reviewer's findings: not one for a conflict or a
+    /// failed pre-check.
+    pub fn findings(&self) -> bool {
+        self.items().iter().any(|i| {
+            i.note["env"]["kind"] == "note.sendback"
+                && conflict(i).is_none()
+                && i.note["body"].get("sendback_class").is_none()
+        })
+    }
     /// The matched release pass of a Ready build.
     pub fn pass(&self) -> Option<&Value> {
         self.items()

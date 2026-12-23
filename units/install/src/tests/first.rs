@@ -405,7 +405,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 10] = [
+const SERVICES: [&str; 11] = [
     "rules",
     "state",
     "usage",
@@ -415,6 +415,7 @@ const SERVICES: [&str; 10] = [
     "tester",
     "deploy",
     "notifier",
+    "console",
     "forge",
 ];
 
@@ -462,9 +463,16 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         "/path/to/slack.url",
         &private("slack.url", "http://127.0.0.1:1/x")?,
     );
+    let page = port()?;
+    let console = example("**The owner's page.**", "toml")?;
+    let (_, console) = console
+        .split_once("[program.console.settings]\n")
+        .context("page")?;
+    let console = console.replace("PORT", &page.to_string());
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
             "notifier" => notices.clone(),
+            "console" => console.clone(),
             "forge" => forge.clone(),
             "coordinator" => "bind_seconds=60\n".into(),
             "builder" => "toolchain='fixture'\n".into(),
@@ -605,6 +613,16 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     assert!(row("channels").is_none());
     let urgent = row("urgent").context("urgent")?.line();
     assert!(urgent.contains("evt.coordinator.decision"), "{urgent}");
+    // The owner's page is there, with the documents of the services beside it.
+    let checks = crate::doctor::service_within(&operator, "console", None, guard).await?;
+    for name in ["settings", "documents"] {
+        let check = checks.iter().find(|c| c.name == format!("console {name}"));
+        let check = check.context(name)?;
+        assert_eq!(check.level, Level::Ok, "{}", check.line());
+    }
+    let url = format!("http://127.0.0.1:{page}/healthz");
+    let out = Command::new("curl").args(["-fsS", &url]).output()?;
+    assert!(out.status.success(), "{out:?}");
     // Not through the front, which passes its group word on.
     let lander =
         f.p.home

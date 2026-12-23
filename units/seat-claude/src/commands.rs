@@ -437,7 +437,7 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
 
 /// Without it the command still does its own work, so a failure is a warning.
 fn settle(cfg: &Config, login: &Path) -> anyhow::Result<()> {
-    if let Err(e) = runtime(renewal::settle(cfg, login, renewal::now()))? {
+    if let Err(e) = runtime(renewal::settle(cfg, login, renewal::now()))?.map(drop) {
         tracing::warn!("the login's sign-in: {e}");
     }
     Ok(())
@@ -568,8 +568,13 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
     let login = login_of(cfg, str_of(req, "account"), Some("no-login"))?;
     // The binding can hold the only sign-in that still works: without it, nothing goes.
     let failed = |e| refuse(None, format!("keeping the login's sign-in: {e}"));
-    let held = renewal::Held::lock(&login).map_err(failed)?;
-    held.gather().map_err(failed)?;
+    let held = runtime(renewal::settle(cfg, &login, renewal::now()))?.map_err(failed)?;
+    if held.holds_back(&binding_dir(&login, &b)) {
+        return Err(refuse(
+            None,
+            "the binding holds a newer sign-in, and the vendor did not answer for it",
+        ));
+    }
     let forgotten =
         session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?;
     Ok(json!({ "forgotten": forgotten }))
@@ -607,14 +612,18 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "serve one login on this host",
         )
     });
-    let minutes = cfg.renew_before.as_secs() / 60;
-    let renewed = format!("a login is renewed {minutes}m before its sign-in ends");
+    let minutes = |d: std::time::Duration| d.as_secs().div_ceil(60);
+    let renewed = format!(
+        "a login is renewed {}m before its sign-in ends, of at least {}m",
+        minutes(cfg.renew_before),
+        minutes(cfg.renew_before_least)
+    );
     out.push(match &cfg.renew_before_bad {
         None => Check::ok("renewal", renewed),
         Some(bad) => Check::warn(
             "renewal",
             format!("{renewed}: {bad}"),
-            format!("correct renew_before in [{UNIT}] of the host file"),
+            format!("correct renew_before and usage_every in [{UNIT}] of the host file"),
         ),
     });
     out.push(match std::fs::symlink_metadata(&cfg.logins.root) {

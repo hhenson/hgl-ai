@@ -4,8 +4,9 @@ if [ "$1" = health ]; then
   exit 0
 fi
 # A disposable clone can name the real cap (hgl-ai#2999). Its own runs start in
-# the clone, and a checkout's runs in a worktree of it.
-for dir in . "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
+# the clone, and a checkout's runs in a worktree of it. An SDK installer's start
+# two levels below the directory that names it (hgl-ai#3810).
+for dir in . ../.. "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; do
   if [ -f "$dir/real-cap" ]; then exec "$(cat "$dir/real-cap")" cap "$@"; fi
 done
 # Exercise actual children in the integration tier. The cap boundary supplies

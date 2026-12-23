@@ -562,6 +562,7 @@ impl Dispatch {
             .flatten();
         crate::wake::set(hub, task, On::Timeline, wait).await?;
         crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
+        allowance::set(hub, task, j.row.waits_for_usage()).await?;
         // A parked row makes no new order until the wake.
         if wait.is_some() || j.row.review.step.is_none() {
             return Ok(None);
@@ -745,7 +746,7 @@ impl Dispatch {
                     match (next, open) {
                         // Its reviewer was not asked, so nothing goes back.
                         (None, Some(at)) if sendback.is_none() => Err(format!(
-                            "the finding at EVT {at} has no later clean receipt"
+                            "the finding at EVT {at} has no later clean receipt that counts"
                         )
                         .into()),
                         (want, _) => Ok(want),

@@ -109,6 +109,22 @@ impl Refusal {
     }
 }
 
+/// Between a request's first id and the number of a later try.
+const TRY: &str = "-try-";
+
+/// The id of a request's first try, and the number of this one.
+fn tries(request: &str) -> (&str, u64) {
+    let later = request.rsplit_once(TRY);
+    let later = later.and_then(|(first, n)| Some((first, n.parse().ok()?)));
+    later.unwrap_or((request, 1))
+}
+
+/// The id of the next try of a request that the lander could not take.
+pub(crate) fn next_try(request: &str) -> String {
+    let (first, n) = tries(request);
+    format!("{first}{TRY}{}", n + 1)
+}
+
 /// What the lander answered for one PR.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Refusals {
@@ -116,7 +132,8 @@ pub(crate) struct Refusals {
     #[serde(alias = "faults")]
     ended: BTreeMap<String, Refusal>,
     // The first place that names each request. A late answer to an earlier
-    // visit's request says nothing of this visit.
+    // visit's request says nothing of this visit. All tries of a request share
+    // the entry of its first id, since an answer to any of them can still come.
     asked: BTreeMap<String, u64>,
     // The entries that an operator dropped, by request.
     #[serde(default)]
@@ -148,6 +165,7 @@ struct Dropped {
 impl Refusals {
     /// Keep the first place at which this request is known. True if it is new.
     pub fn asked(&mut self, request: &str, at: u64) -> bool {
+        let (request, _) = tries(request);
         let known = self.asked.get(request).copied();
         if known.is_some_and(|first| first <= at) {
             return false;
@@ -284,7 +302,8 @@ impl Refusals {
     fn at(&self, now: &Visit) -> Vec<&Refusal> {
         // A request named before the last known change of head asked for an
         // earlier visit, even if this one looks like the head's first.
-        let asked = |r: &Refusal| self.asked.get(&r.request).is_none_or(|&at| at > now.after);
+        let place = |r: &Refusal| self.asked.get(tries(&r.request).0);
+        let asked = |r: &Refusal| place(r).is_none_or(|&at| at > now.after);
         self.ended
             .values()
             .filter(|r| r.pr == now.pr && r.head == now.head && r.seq > now.after)

@@ -171,3 +171,35 @@ the hosts.
 For a unit with an identity on each host, the instance's host is the `<host>`
 in its hub identity `<identity>.<host>`. A unit with one identity takes every
 request for its unit, even when the request names a host.
+
+`per_host = true` in a unit's `hub.toml` gives it one identity for each host. The
+bridge has it. The builder and the tester get it in the same way: `builder.<host>` and
+`tester.<host>`, in the accounts `builder` and `tester`, with the rights and the
+request rows that they have now. Until then their `hub.toml` names one identity each.
+
+- `<host>` is the host's short name: at most 32 lower-case letters, digits and `-`, not
+  first a `-`. The hub proves it by the instance's own credential. It is not a vendor's
+  account, a worker or a machine's display name.
+- A result from such an identity states the same host in its body: `builder.lab1`
+  sends `host` `lab1`. A verdict's `builder` names the build's host, which can be another.
+- A reader takes the unit from the identity and never compares `sender` with a bare
+  unit name. Messages from before the change keep their bare sender and stay readable.
+- Linked examples: `evt.builder.built.v2` and `evt.tester.verdict.v1`
+  `from-host-identity`, `req.builder.artifact.v1` `tester-host-to-build-host` (the
+  tester of one host asks the builder of another), `req.builder.run.v2`
+  `iterate-on-host` and `req.tester.run.v1` `custom-on-host`.
+
+**Changing a running service to an identity for each host** is **install**'s work
+(hgl-ai#2412, hgl-ai#2776), never an effect of these files alone. The old addressed
+consumer, `req_<unit>~` on `_req.<unit>.>`, refuses each new one (JetStream 10100), even
+when it is empty. In order:
+
+1. Stop new requests and automatic work. Settle effects and replies. Stop the old
+   instances and keep them from starting.
+2. Check who owns each consumer, its filter, and that nothing is pending or
+   unacknowledged. Refuse if in doubt.
+3. Apply the new layout with new credentials, and withdraw the old ones.
+4. Remove only the old addressed consumers. Keep the shared `req_<unit>`, the streams,
+   the documents and the history.
+5. Start the new instances. An old and a new reader never overlap. After an
+   interruption, check again from step 2.

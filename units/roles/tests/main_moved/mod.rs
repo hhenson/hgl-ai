@@ -59,8 +59,8 @@ impl Fixture {
         let output = cmd.env("HGL_AI_HOST_FILE", file).output().unwrap();
         self.checked(req, &["--request", "request", "--json"], output)
     }
-    /// `git` that kills its role at the `nth` command with the word `at`.
-    fn killing(&self, at: &str, nth: usize) {
+    /// `git` that does `instead`, in shell, at the `nth` command with the word `at`.
+    fn git_at(&self, at: &str, nth: usize, instead: &str) {
         let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("git"))
             .find(|git| git.is_file())
@@ -72,15 +72,21 @@ impl Fixture {
             &format!(
                 r#"hit=
 for a in "$@"; do if [ "$a" = {at} ]; then hit=1; fi; done
-[ -n "$hit" ] || exec {real} "$@"
+real='{real}'
+[ -n "$hit" ] || exec "$real" "$@"
 echo hit >>"{root}/hits"
-[ "$(wc -l <"{root}/hits")" -eq {nth} ] || exec {real} "$@"
-{real} "$@" >/dev/null 2>&1 || :
-kill -9 $PPID"#
+[ "$(wc -l <"{root}/hits")" -eq {nth} ] || exec "$real" "$@"
+{instead}"#
             ),
         );
     }
 }
+
+/// The role dies once the command is done, or before it is.
+const DONE: &str = r#""$real" "$@" >/dev/null 2>&1 || :; kill -9 $PPID"#;
+const NOT_DONE: &str = "kill -9 $PPID";
+/// The word of the one command that moves the task's branch to a journaled commit.
+const MOVE: &str = "--create-reflog";
 
 pub fn said() -> Value {
     let mut j = assign();
@@ -222,12 +228,17 @@ impl Fixture {
 #[test]
 fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
     // At the start: in the merge, and at its commit after the run. At the round end: in the
-    // second merge, and at its commit.
-    for (at, nth, worked) in [
-        ("--no-commit", 1, false),
-        ("commit-tree", 1, true),
-        ("--no-commit", 2, true),
-        ("commit-tree", 2, true),
+    // second merge, and at its commit. A commit in the journal is the dead writer's, before
+    // and after the branch moves to it (hgl-ai#3824).
+    for (at, nth, instead, worked, owes) in [
+        ("--no-commit", 1, DONE, false, 0),
+        ("commit-tree", 1, DONE, true, 1),
+        (MOVE, 1, NOT_DONE, true, 1),
+        (MOVE, 1, DONE, true, 1),
+        ("--no-commit", 2, DONE, true, 1),
+        ("commit-tree", 2, DONE, true, 1),
+        (MOVE, 2, NOT_DONE, true, 2),
+        (MOVE, 2, DONE, true, 2),
     ] {
         let f = Fixture::new();
         f.shared(&[("theirs", "0\n")]);
@@ -236,7 +247,7 @@ fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
             "echo work >>ours; cd ../../../other; echo 2 >theirs; git commit -qam again; \
              git push -q origin HEAD:main; cd \"$OLDPWD\"; {READY}"
         ));
-        f.killing(at, nth);
+        f.git_at(at, nth, instead);
         let output = f.command(&assign()).output().unwrap();
         assert!(!output.status.success(), "{at} {nth}: {output:?}");
         fs::remove_file(f.root.join("bin/git")).unwrap();
@@ -250,9 +261,10 @@ fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
         assert_eq!(r["outcome"], "clean", "{at} {nth}: {r}");
         f.pushed(&r);
         // The dead writer's round end has its work, and no merge that lacked its commit.
+        assert_eq!(r["owed_end"]["pushed"], true, "{at} {nth}: {r}");
         let owed = r["owed_end"]["head"].as_str().unwrap();
         let merges = f.at(&["rev-list", "--merges", owed]);
-        assert_eq!(merges.lines().count(), usize::from(worked), "{at} {nth}");
+        assert_eq!(merges.lines().count(), owes, "{at} {nth}");
         let tip = f.git.run(&f.forge, ["rev-parse", "main"]).unwrap();
         assert_eq!(tip.trim() != first, worked);
         f.at(&["merge-base", "--is-ancestor", tip.trim(), "HEAD"]);
@@ -262,6 +274,25 @@ fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
             assert_eq!(f.at(&["show", "HEAD:ours"]), "work\n");
         }
     }
+}
+
+/// hgl-ai#3824: the same without a kill. The ref can be locked for a moment.
+#[test]
+fn a_branch_that_does_not_move_at_once_gets_the_merge_commit_in_the_same_round_end() {
+    let f = Fixture::new();
+    f.shared(&[("theirs", "0\n")]);
+    let main = f.land(&[("theirs", "1\n")]);
+    f.model(&format!("echo work >ours; {READY}"));
+    f.git_at(MOVE, 2, "echo locked >&2; exit 1");
+    let r = f.turn(&said());
+    let hits = fs::read_to_string(f.root.join("hits")).unwrap();
+    assert_eq!(hits.lines().count(), 3);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    assert_eq!((f.rev("HEAD^2"), f.merges()), (Some(main), 1));
+    assert_eq!(f.at(&["show", "HEAD^1:ours"]), "work\n");
+    let build = find(&r, "req.builder.run").unwrap();
+    assert_eq!(build["body"]["head"], json!(f.head()));
 }
 
 #[test]

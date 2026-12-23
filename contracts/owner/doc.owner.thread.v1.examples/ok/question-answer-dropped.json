@@ -1,0 +1,47 @@
+{
+  "id": "q-4567cdf0",
+  "kind": "question",
+  "title": "Drain wording",
+  "issue": "demo#12",
+  "priority": "p2",
+  "state": "answered",
+  "seat": "impl-demo#12",
+  "created_at": "20261218T163400Z",
+  "updated_at": "20261218T170000Z",
+  "question": "Keep the v2 drain wording?",
+  "options": [
+    {
+      "label": "a",
+      "line": "Keep it",
+      "consequence": "Nobody has to learn a new word; the page and the card differ."
+    },
+    {
+      "label": "b",
+      "line": "Use the card's",
+      "consequence": "One wording everywhere; the old one is gone from the logs."
+    }
+  ],
+  "suggested": "b",
+  "reason": "The page shows the card already.",
+  "example": "`draining: 2 turns left` (v2) or `finishing 2 turns` (card)",
+  "answer": {
+    "choice": "accept",
+    "option": "b",
+    "user": "github:owner-login",
+    "handle": "owner-a",
+    "at": "20261218T170000Z",
+    "dropped": "the seat was cleared"
+  },
+  "messages": [
+    {
+      "id": "req-0034-7c1e",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "handle": "owner-a",
+      "at": "20261218T170000Z",
+      "body": "Answer: accept b: Use the card's [owner-a, 18 Dec 17:00]",
+      "dropped": "the seat was cleared"
+    }
+  ],
+  "seq": 43
+}
