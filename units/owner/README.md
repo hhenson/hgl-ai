@@ -6,8 +6,8 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
 - Provides `doc.owner.thread.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
   `req.owner.answer.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`,
   and `override.owner.v1` with the way `close`.
-- Consumes `evt.roles.question.v1`, `doc.rules.v2` (the controller's and the architect's
-  seat) and its own two events.
+- Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
+  `doc.rules.v2` (the controller's and the architect's seat) and its own two events.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -21,6 +21,9 @@ recorded on it once, and its seat gets the answer as a note. Conversations too.
    its place is the record's `seq`, and the pending document goes.
 5. The unit reads its own event and sends the note under an id made from the event's. It tries
    again until the hub has it.
+6. `evt.bridge.note` says what became of the note. Its seat and time go on the owner's
+   message, and on the answer, as `taken_by` and `taken_at`; a drop as `dropped`. A move is
+   no end: the note's next one counts. The first end that is recorded stays.
 
 Where the hub is lost between 2 and 4, the reply is `accepted` and the unit goes on at its next
 message, request, health check or start. The health check `inputs` names what is not finished.
@@ -43,8 +46,11 @@ events for 14 days only, and `thread show` puts it together again.
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.pending.<request>` | An input that is not finished |
+| `doc.owner.note.<note>` | The thread and the message that a note carries |
 
-A message in `doc.owner.thread` has an `id`, which the contract does not name.
+A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
+seat gave them (hgl-ai#3859). None is required. An `outcome` from before the owner has spoken
+in the thread is kept as a plain message. Only the seat that asked withdraws a question.
 
 ## Commands
 
@@ -105,7 +111,8 @@ from usage.
 - The rules for a question's text (package B23): one example, 2 to 4 options and a
   recommendation, the word limit, full forge links in place of bare numbers.
 - An answer posted on its issue by the unit. The note still asks the seat to post it.
-- `thread reply` and `thread withdraw` are the asking seat's (`evt.roles.question`).
+- The asking seat's own commands, `hgl-ai ask`, `ask reply` and `ask withdraw`, are the roles
+  unit's (hgl-ai#3860).
 
 Run `sh ci/v3-gate.sh --hub owner` on Linux, and with `--integration` for the real program on a
 live hub.

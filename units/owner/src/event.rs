@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Answer, Choice, Message, OPERATOR, OWNER, Priority, QOption, Thread, ThreadKind, ThreadState,
-    check_id, clipped, quote_date, valid_label,
+    Answer, Choice, Fate, Message, OPERATOR, OWNER, Priority, QOption, Thread, ThreadKind,
+    ThreadState, check_id, clipped, quote_date, valid_label,
 };
 
 /// Characters of a title at most, as `evt.roles.question.v1` has it.
@@ -28,6 +28,10 @@ pub struct Ask {
     pub options: Vec<QOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub example: String,
 }
 
 impl Ask {
@@ -68,6 +72,9 @@ pub enum Body {
     Ask(Ask),
     Message {
         text: String,
+        /// It says what came of the owner's answer.
+        #[serde(default)]
+        outcome: bool,
     },
     Withdraw {
         #[serde(default)]
@@ -243,6 +250,8 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
             at: ev.at.clone(),
             body,
             relayed: signed.is_some_and(|s| s.relayed),
+            outcome: false,
+            fate: Fate::default(),
         }
     };
     let opened = |kind: ThreadKind, seat: &str, title: &str, issue: &Option<String>| Thread {
@@ -259,6 +268,8 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
         question: String::new(),
         options: Vec::new(),
         suggested: None,
+        reason: String::new(),
+        example: String::new(),
         answer: None,
         messages: Vec::new(),
         seq: ev.seq.unwrap_or(0),
@@ -279,6 +290,8 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
                     question: a.question.clone(),
                     options: a.options.clone(),
                     suggested: a.suggested.clone(),
+                    reason: a.reason.clone(),
+                    example: a.example.clone(),
                     ..opened(ThreadKind::Question, asker, a.title.trim(), &a.issue)
                 })
             }
@@ -312,15 +325,22 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
         Body::Ask(_) | Body::Start { .. } => {
             return Err(refuse(format!("thread {} exists", ev.thread)));
         }
-        Body::Message { text } => {
+        Body::Message { text, outcome } => {
             if text.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
-            t.messages.push(message(text.clone()));
+            t.messages.push(Message {
+                outcome: *outcome && t.owner_spoke(),
+                ..message(text.clone())
+            });
         }
         Body::Withdraw { reason } => {
             if t.kind != ThreadKind::Question || !t.is_open() {
                 return Err(refuse("only an open question is withdrawn"));
+            }
+            // The asker waits until its own withdrawal, so another's would leave it waiting.
+            if !matches!(&ev.sender, Sender::Seat(seat) if *seat == t.seat) {
+                return Err(refuse(format!("the question is {}'s to withdraw", t.seat)));
             }
             t.state = ThreadState::Withdrawn;
             t.messages.push(message(if reason.trim().is_empty() {
@@ -378,6 +398,7 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
                 handle: signed.handle.clone(),
                 at: ev.at.clone(),
                 relayed: signed.relayed,
+                fate: Fate::default(),
             };
             let said = t.answer_text(&a, usize::MAX);
             t.state = ThreadState::Answered;
@@ -428,15 +449,17 @@ pub fn note_text(
     match body {
         Body::Answer { .. } => Some(format!(
             "[owner] Answer from {from}: {} {} ({}): {}\n\nQuestion: {}\n\nPost the ruling once \
-             on the owning issue. {cite}",
+             on the owning issue. {cite}\n\nWhen you have acted on it, say what changed with \
+             `hgl-ai ask reply {} --outcome --body-file FILE`.",
             t.id,
             t.title,
             t.issue.as_deref().unwrap_or("no issue"),
             t.answer_text(t.answer.as_ref()?, quote),
             clipped(t.question.trim(), quote),
+            t.id,
         )),
         Body::OwnerMessage { body } => Some(format!(
-            "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai thread reply {}`. \
+            "[owner] Message from {from} in {} {}:\n\n{}\n\nReply with `hgl-ai ask reply {}`. \
              {cite}",
             t.id,
             t.title,
@@ -444,7 +467,7 @@ pub fn note_text(
             t.id,
         )),
         Body::Start { body, .. } => Some(format!(
-            "[owner] Conversation from {from}: {} {}\n\n{}\n\nReply with `hgl-ai thread reply \
+            "[owner] Conversation from {from}: {} {}\n\n{}\n\nReply with `hgl-ai ask reply \
              {}`. {cite}",
             t.id,
             t.title,
@@ -492,6 +515,8 @@ mod tests {
                 QOption::parse("b:The second").unwrap(),
             ],
             suggested: Some("a".into()),
+            reason: "It is older.".into(),
+            example: "`a + b`".into(),
         };
         agent("e-1", 1, Body::Ask(ask))
     }
@@ -580,7 +605,10 @@ mod tests {
         let e = fold(Some(&t), &forged, "").unwrap_err();
         assert!(e.0.contains("the Owner's words from the Agent"), "{e}");
         // An agent's words, and the operator's close, in the owner's request.
-        let text = || Body::Message { text: "hi".into() };
+        let text = || Body::Message {
+            text: "hi".into(),
+            outcome: false,
+        };
         assert!(fold(Some(&t), &owner(ID, "r-1", text()), "").is_err());
         let closed = || Body::Closed { reason: "r".into() };
         assert!(fold(Some(&t), &owner(ID, "r-1", closed()), "").is_err());
@@ -625,6 +653,7 @@ mod tests {
             6,
             Body::Message {
                 text: "Thursday, after #980 lands.".into(),
+                outcome: false,
             },
         );
         reply.thread = C.into();
@@ -700,7 +729,11 @@ mod tests {
         let mut t = fold(None, &ask_event(), "").unwrap();
         let big = "x".repeat(600 << 10);
         let say = |t: &Thread, i: u64, text: String| {
-            let ev = agent(&format!("m-{i}"), 2 + i, Body::Message { text });
+            let body = Body::Message {
+                text,
+                outcome: false,
+            };
+            let ev = agent(&format!("m-{i}"), 2 + i, body);
             fold(Some(t), &ev, "").unwrap()
         };
         for i in 0..2 {

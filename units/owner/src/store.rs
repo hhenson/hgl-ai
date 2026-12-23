@@ -19,8 +19,8 @@ use serde_json::{Value, json, to_value};
 use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     model::{
-        self, Answer, Choice, Left, Limits, OPERATOR, Priority, Thread, check_id, conversation_id,
-        derived, parse_issue,
+        self, Answer, Choice, Fate, Left, Limits, OPERATOR, Priority, Thread, check_id,
+        conversation_id, derived, parse_issue,
     },
 };
 
@@ -28,13 +28,15 @@ pub const RULES: &str = "doc.rules.rules";
 pub const ANSWER: &str = "evt.owner.answer";
 pub const SAID: &str = "evt.owner.said";
 const THREAD: &str = "doc.owner.thread.";
-/// How a thread was opened ([`Opened`]). This one and the four below are the unit's own.
+/// How a thread was opened ([`Opened`]). This one and the five below are the unit's own.
 const OPENED: &str = "doc.owner.opened.";
 /// `<thread>.<message id>`: a message that the record has shortened or dropped ([`Whole`]).
 const WHOLE: &str = "doc.owner.whole.";
 /// An answer that the record has shortened.
 const ANSWERED: &str = "doc.owner.answered.";
 const PENDING: &str = "doc.owner.pending.";
+/// `<note>`: whose words a note of the unit carries ([`Carried`]).
+const NOTE: &str = "doc.owner.note.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
 const ENVELOPE_ROOM: usize = 4096;
 
@@ -69,6 +71,16 @@ struct Whole {
     /// Its number in the thread, once the record has dropped it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     n: Option<u64>,
+}
+
+/// The owner's words that a note carries: the bridge says what became of it by its id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Carried {
+    thread: String,
+    message: String,
+    /// They are the thread's answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answer: bool,
 }
 
 fn encode<T: Serialize>(v: &T) -> Value {
@@ -127,6 +139,8 @@ fn with_question(mut t: Thread, opened: Option<&Opened>) -> Thread {
         t.context.clone_from(&ask.context);
         t.question.clone_from(&ask.question);
         t.options.clone_from(&ask.options);
+        t.reason.clone_from(&ask.reason);
+        t.example.clone_from(&ask.example);
     }
     t
 }
@@ -150,17 +164,18 @@ async fn keep(hub: &dyn Hub, id: &str, left: &Left) -> Result<()> {
         loop {
             let there = hub.doc_get(&name).await?;
             let revision = there.as_ref().map(|d| d.revision);
-            let mut whole = match there {
-                Some(doc) => decode(doc)?,
-                None => Whole {
-                    message: m.clone(),
-                    n: None,
-                },
+            let there = there.map(decode::<Whole>).transpose()?;
+            // The text is whole there, and the rest is newer in the record.
+            let mut whole = Whole {
+                message: m.clone(),
+                n: Some(*n),
             };
-            if whole.n == Some(*n) {
+            if let Some(there) = &there {
+                whole.message.body.clone_from(&there.message.body);
+            }
+            if there.as_ref() == Some(&whole) {
                 break;
             }
-            whole.n = Some(*n);
             let written = match revision {
                 Some(r) => hub.doc_update(&name, encode(&whole), r).await,
                 None => hub.doc_create(&name, encode(&whole)).await,
@@ -521,7 +536,16 @@ async fn steps(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Taken> {
     let Some((kind, body)) = event_body(&i, &recorded.after) else {
         return Ok(taken);
     };
-    let mut draft = Draft::new(kind, body).id(derived("event", &i.ev.id));
+    // Before the event, and so before its note: what becomes of the note finds the words.
+    let event = derived("event", &i.ev.id);
+    let carried = Carried {
+        thread: taken.thread.clone(),
+        message: i.ev.id.clone(),
+        answer: kind == ANSWER,
+    };
+    let note = derived("note", &event);
+    create(hub, &format!("{NOTE}{note}"), &carried).await?;
+    let mut draft = Draft::new(kind, body).id(event);
     if let Some(about) = how.and_then(|o| o.about) {
         draft = draft.about(about);
     }
@@ -631,6 +655,7 @@ pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()
             handle: signed.handle.clone(),
             at: at.clone(),
             relayed: signed.relayed,
+            fate: Fate::default(),
         });
     }
     let answer = matches!(body, Body::Answer { .. });
@@ -655,6 +680,90 @@ pub async fn deliver(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<()
     }
     hub.send_note_to(&how.seat, draft).await?;
     Ok(())
+}
+
+/// Record what became of a note of this unit: `msg` is an `evt.bridge.note`, whose body its
+/// contract accepts. One of another unit's note, or of a move, changes nothing: a note that
+/// is moved has its end later.
+pub async fn ended(hub: &dyn Hub, msg: &Message) -> Result<()> {
+    let b = &msg.body;
+    let fate = match b["end"].as_str() {
+        Some("turn") => {
+            let seat: Seat = serde_json::from_value(b["seat"].clone())
+                .map_err(|e| refuse(format!("its seat cannot be read: {e}")))?;
+            Fate {
+                taken_by: Some(seat.written()),
+                taken_at: Some(utc_stamp(msg.env.time)),
+                dropped: None,
+            }
+        }
+        Some("drop") => Fate {
+            dropped: Some(match b["reason"].as_str() {
+                Some("cleared") | None => "the seat was cleared".into(),
+                Some(why) => why.into(),
+            }),
+            ..Fate::default()
+        },
+        _ => return Ok(()),
+    };
+    // An end of a note that the hub no longer held names neither.
+    if b["sender"].as_str().is_some_and(|s| s != "owner") {
+        return Ok(());
+    }
+    let note = b["note"].as_str().unwrap_or_default();
+    let Some(carried) = read::<Carried>(hub, &format!("{NOTE}{note}")).await? else {
+        return Ok(());
+    };
+    while !mark(hub, &carried, &fate).await? {}
+    Ok(())
+}
+
+/// Write `fate` where the words are, once. `false`: something was written meanwhile.
+async fn mark(hub: &dyn Hub, of: &Carried, fate: &Fate) -> Result<bool> {
+    let set = |there: &mut Fate| {
+        let new = !there.known();
+        if new {
+            there.clone_from(fate);
+        }
+        new
+    };
+    let Some((mut t, revision)) = thread_doc(hub, &of.thread).await? else {
+        return Ok(true);
+    };
+    let is = |m: &model::Message| m.id.as_deref() == Some(&of.message);
+    let kept = t.messages.iter_mut().find(|m| is(m));
+    let dropped = kept.is_none();
+    let mut new = kept.is_some_and(|m| set(&mut m.fate));
+    if let Some(a) = t.answer.as_mut().filter(|_| of.answer) {
+        new |= set(&mut a.fate);
+    }
+    let name = format!("{THREAD}{}", of.thread);
+    if new && !written(hub.doc_update(&name, encode(&t), revision).await)? {
+        return Ok(false);
+    }
+    if !dropped {
+        return Ok(true);
+    }
+    // The record no longer holds the message.
+    let name = format!("{WHOLE}{}.{}", of.thread, of.message);
+    let Some(doc) = hub.doc_get(&name).await? else {
+        return Ok(true);
+    };
+    let revision = doc.revision;
+    let mut whole: Whole = decode(doc)?;
+    if !set(&mut whole.message.fate) {
+        return Ok(true);
+    }
+    written(hub.doc_update(&name, encode(&whole), revision).await)
+}
+
+/// `false`: another write was first.
+fn written(done: hgl_ai_kit::hub::Result<Revision>) -> Result<bool> {
+    match done {
+        Ok(_) => Ok(true),
+        Err(HubError::Conflict { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---- Reads ----
@@ -726,7 +835,8 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         }
     }
     if let Some(a) = read::<Answer>(hub, &format!("{ANSWERED}{id}")).await? {
-        t.answer = Some(a);
+        let fate = t.answer.take().map(|a| a.fate).unwrap_or_default();
+        t.answer = Some(Answer { fate, ..a });
     }
     dropped.sort_by_key(|(n, _)| *n);
     t.older -= dropped.len() as u64;
@@ -765,6 +875,8 @@ mod tests {
             question: "q".into(),
             options: vec![],
             suggested: None,
+            reason: String::new(),
+            example: String::new(),
             answer: None,
             messages: vec![],
             seq: 1,
