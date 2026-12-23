@@ -430,8 +430,11 @@ ID of the configured repository's owner, on every subject.
 
 The label history is `unknown`, never empty, if a page or a record of it
 is missing, if the labels changed during the read, or if it does not
-account for a label seen before. `seen` keeps each such label across
-partial reads, discarded attempts and restarts:
+account for a label seen before. Forgejo leaves a `null` row where a
+comment that named the issue was deleted (#3455), and also where it fails to
+load a record. It is passed over only if a second read has it in the same
+place. `seen` keeps each such label across partial reads, discarded attempts
+and restarts:
 
 - Every read that shows a label counts, also of the issue or PR itself.
   An event that shows a label is published only after the documents that

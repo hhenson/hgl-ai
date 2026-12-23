@@ -322,3 +322,91 @@ async fn a_label_that_went_without_a_record_stays_unknown_until_there_is_one() {
         assert!(doc.get("kept").is_none() && doc.get("seen").is_none());
     }
 }
+
+// Forgejo's answer once a comment that named the issue is deleted (#3455).
+#[tokio::test(start_paused = true)]
+async fn a_reference_whose_comment_was_deleted_leaves_the_history_known() {
+    let mut world = World::new();
+    let early = "2026-12-18T16:00:00Z";
+    world.item(12).timeline.extend([
+        event(301, true, "risk-high", early, dev()),
+        json!({"id":302,"type":"comment_ref"}),
+        event(303, false, "risk-high", DATE, owner()),
+        json!({"id":304,"type":"comment_ref"}),
+    ]);
+    let rig = Rig::unbound(world).await;
+    bind(&rig.bus, 40, 12).await;
+    let mut rig = rig.restarted().await;
+    let before = rig.read().await;
+    assert_eq!(before["complete"], true, "{before:#}");
+    rig.world(|w| {
+        w.item(12).timeline[2] = Value::Null;
+        w.item(12).timeline[4] = Value::Null;
+    });
+    rig.hook("issues", "label_updated", 12).await;
+    for _ in 0..2 {
+        let doc = rig.current().await;
+        let read = &doc["read"];
+        assert_eq!(read["complete"], true, "{read:#}");
+        // `last` was read as 304, and does not fall with the row.
+        assert_eq!(
+            subject(read, HERE, 12)["transitions"],
+            subject(&before, HERE, 12)["transitions"]
+        );
+        assert!(doc.get("seen").is_none());
+        rig = rig.restarted().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_null_row_from_the_first_read_on_does_not_count_for_the_last_id() {
+    let mut world = World::new();
+    world.edit("", DATE);
+    world.item(12).timeline.extend([
+        event(301, false, "risk-high", DATE, owner()),
+        Value::Null,
+        Value::Null,
+    ]);
+    let rig = Rig::unbound(world).await;
+    bind(&rig.bus, 40, 12).await;
+    let rig = rig.restarted().await;
+    let read = rig.read().await;
+    let transitions = &subject(&read, HERE, 12)["transitions"];
+    assert_eq!(transitions["state"], "known", "{read:#}");
+    assert_eq!(transitions["last"], 301);
+    assert_eq!(transitions["latest"][0]["id"], 301);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_null_row_that_a_second_read_does_not_confirm_makes_the_history_unknown() {
+    const PAGE: &str = "issues/12/timeline?limit=50";
+    // The second read shows a record of a label there, or fails.
+    for shows in [true, false] {
+        let mut world = World::new();
+        world.edit("", DATE);
+        world.item(12).timeline.push(Value::Null);
+        world.at(PAGE, 2, move |w| {
+            if shows {
+                w.item(12).timeline[1] = event(301, true, "risk-high", DATE, dev());
+            } else {
+                w.down = vec![PAGE];
+            }
+        });
+        let rig = Rig::unbound(world).await;
+        bind(&rig.bus, 40, 12).await;
+        let rig = rig.restarted().await;
+        let doc = rig.when(|v| v["state"] == "read").await.value;
+        let transitions = &subject(&doc["read"], HERE, 12)["transitions"];
+        assert_eq!(
+            *transitions,
+            json!({"state":"unknown","reason":"a record of the history could not be read"})
+        );
+        assert_eq!(doc["read"]["complete"], false);
+        // What the second read shows is remembered.
+        if shows {
+            assert_eq!(seen(&doc), [(12, "risk-high".to_owned(), Some(301))]);
+        } else {
+            assert!(doc.get("seen").is_none());
+        }
+    }
+}
