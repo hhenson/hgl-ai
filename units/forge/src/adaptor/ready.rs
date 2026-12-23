@@ -4,8 +4,8 @@
 use super::{Delivery, ForgejoForge, Ingress, Settings, record, sync};
 use crate::fact::{Binding, ForgeFact, digest, exact_commit};
 use hgl_ai_kit::{
-    Doc, Handled, Hub, Message, Revision,
-    hub::{Seat, is_host, is_id, new_id},
+    About, Doc, Handled, Hub, Message, Revision,
+    hub::{Seat, is_host, is_id, is_repo, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,12 +16,14 @@ mod claims;
 mod provider;
 mod queue;
 mod refusals;
+mod refused;
 mod rows;
 mod worker;
 pub(super) use claims::Claims;
 pub(super) use queue::{Queues, checks, handle, workers};
 pub use refusals::Figures;
 pub(super) use refusals::Refusals;
+use refused::{Cause, Refusal, To};
 pub use rows::Row;
 pub(super) use rows::{Rows, valid};
 
@@ -171,14 +173,47 @@ struct Tracking<'a> {
 
 // Refused inputs are permanent. Transport, publication and ambiguous
 // mutation outcomes are retried from a durable queue for this task.
-type Result<T> = std::result::Result<T, Handled>;
-fn retry() -> Handled {
-    Handled::Stuck("could not confirm Ready on the forge".into())
+type Result<T> = std::result::Result<T, Stop>;
+
+/// Why an attempt went no further.
+#[derive(Debug)]
+pub(super) enum Stop {
+    Refused(Refusal),
+    /// Refused with no event: it is no valid Ready, its id is another one's, or
+    /// the operator who gave it again has the answer.
+    Unpublished(String),
+    Stuck(String),
 }
-/// `why` names the cause and what to do. Text from the forge or a note is
+
+impl Stop {
+    fn unpublished(self) -> Self {
+        match self {
+            Self::Refused(refusal) => Self::Unpublished(refusal.line),
+            other => other,
+        }
+    }
+}
+
+impl From<Stop> for Handled {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Refused(refusal) => Self::Refused(refusal.line),
+            Stop::Unpublished(why) => Self::Refused(why),
+            Stop::Stuck(why) => Self::Stuck(why),
+        }
+    }
+}
+
+fn retry() -> Stop {
+    Stop::Stuck("could not confirm Ready on the forge".into())
+}
+/// `why` says what is wrong and what to do. Text from the forge or a note is
 /// [`shown`] in it.
-fn refuse(why: impl Into<String>) -> Handled {
-    Handled::Refused(why.into())
+fn refuse(cause: Cause, why: impl Into<String>) -> Stop {
+    Stop::Refused(Refusal::new(cause, why.into()))
+}
+fn reject(why: &str) -> Stop {
+    Stop::Unpublished(why.into())
 }
 
 /// Text of another in a log line or a health check: short, and with no control
@@ -196,7 +231,7 @@ fn shown(text: &str) -> String {
 fn check(msg: &Message) -> Result<&str> {
     let host = msg.env.sender.strip_prefix("bridge.");
     let Some(host) = host.filter(|host| is_host(host)) else {
-        return Err(refuse("the Ready is not from a bridge"));
+        return Err(refuse(Cause::Unbound, "the Ready is not from a bridge"));
     };
     if msg.env.kind != SUBJECT
         || msg.env.v != 1
@@ -206,22 +241,28 @@ fn check(msg: &Message) -> Result<&str> {
             .get("override")
             .is_some_and(|v| !v.as_str().is_some_and(is_id))
     {
-        return Err(refuse("the message is no valid evt.roles.ready.v1"));
+        return Err(reject("the message is no valid evt.roles.ready.v1"));
     }
     if msg.env.role.as_deref() != Some("implementor") {
-        return Err(refuse("the Ready is not from an implementor"));
+        return Err(refuse(
+            Cause::Unbound,
+            "the Ready is not from an implementor",
+        ));
     }
     if let Some(branch) = msg.body.get("branch")
         && !branch.as_str().is_some_and(branch_ok)
     {
-        return Err(refuse(format!(
-            "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
-            shown(&branch.to_string())
-        )));
+        return Err(refuse(
+            Cause::Branch,
+            format!(
+                "{} is no branch name that the adaptor takes: use letters, digits, `.`, `_`, `-` and `/`",
+                shown(&branch.to_string())
+            ),
+        ));
     }
     // Compatibility with v1 examples. Authorship never grants ownership.
     if let Some(row) = msg.body.get("ready_authors") {
-        let wrong = || refuse("the Ready's ready_authors are not of its task");
+        let wrong = || reject("the Ready's ready_authors are not of its task");
         let about = msg.env.about.as_ref().ok_or_else(wrong)?;
         if row["task"]["repo"].as_str() != about.repo.as_deref()
             || row["task"]["issue"].as_u64() != about.issue
@@ -262,6 +303,16 @@ impl Work {
     fn task(&self) -> String {
         format!("{}#{}", self.repo, self.issue)
     }
+
+    fn about(&self) -> About {
+        About {
+            repo: Some(self.repo.clone()),
+            issue: Some(self.issue),
+            head: Some(self.head.clone()),
+            pr: self.pr,
+            ..Default::default()
+        }
+    }
 }
 
 fn forge_of<'a>(ingress: &'a Ingress, repo: &str) -> Option<&'a ForgejoForge> {
@@ -285,6 +336,19 @@ fn task_of(msg: &Message) -> String {
     }
 }
 
+/// What the event of a refused Ready is about. None: its task or its head cannot
+/// be read, so there is nothing to publish under.
+fn about_of(msg: &Message) -> Option<About> {
+    let about = msg.env.about.as_ref()?;
+    Some(About {
+        repo: Some(about.repo.clone().filter(|repo| is_repo(repo))?),
+        issue: Some(about.issue.filter(|&issue| issue > 0)?),
+        head: Some(about.head.clone().filter(|head| exact_commit(head))?),
+        pr: about.pr.filter(|&pr| pr > 0),
+        ..Default::default()
+    })
+}
+
 async fn checked(
     ingress: &Ingress,
     hub: &dyn Hub,
@@ -292,35 +356,47 @@ async fn checked(
     attempt: Attempt,
 ) -> Result<Work> {
     let host = check(msg)?.to_owned();
-    let nameless = || refuse("the Ready does not name its repository, issue and full head");
+    let nameless = || reject("the Ready does not name its repository, issue and full head");
     let about = msg.env.about.as_ref().ok_or_else(nameless)?;
     let repo = about.repo.as_ref().ok_or_else(nameless)?;
     let issue = about.issue.filter(|&i| i > 0).ok_or_else(nameless)?;
     let head = about.head.as_deref().filter(|s| exact_commit(s));
     let head = head.ok_or_else(nameless)?;
     let Some(row) = ingress.rows.of(repo) else {
-        return Err(refuse(format!(
-            "{} has no [[forge.ready]] row in the forge adaptor's settings: add one",
-            shown(repo)
-        )));
+        return Err(refuse(
+            Cause::NotServed,
+            format!(
+                "{} has no [[forge.ready]] row in the forge adaptor's settings: add one",
+                shown(repo)
+            ),
+        ));
     };
     if forge_of(ingress, repo).is_none() {
-        return Err(refuse(format!(
-            "the forge adaptor was started without {}: start it again",
-            shown(repo)
-        )));
+        return Err(refuse(
+            Cause::NotServed,
+            format!(
+                "the forge adaptor was started without {}: start it again",
+                shown(repo)
+            ),
+        ));
     }
     let worker = msg.env.seat_parts.as_ref().map(|parts| &parts.seat);
     if !matches!(worker, Some(Seat::Worker { role, repo: of, issue: task })
         if role == "impl" && of == repo && *task == issue)
     {
-        return Err(refuse(format!(
-            "the Ready's seat_parts do not name impl-{}#{issue}, the task's worker",
-            shown(repo)
-        )));
+        return Err(refuse(
+            Cause::Unbound,
+            format!(
+                "the Ready's seat_parts do not name impl-{}#{issue}, the task's worker",
+                shown(repo)
+            ),
+        ));
     }
     if about.pr.is_some_and(|pr| pr == 0 || pr == issue) {
-        return Err(refuse("the Ready names no valid pull request"));
+        return Err(refuse(
+            Cause::Branch,
+            "the Ready names no valid pull request",
+        ));
     }
     // Roles checked the branch on the forge. An older one can leave it out.
     let branch = match msg.body["branch"].as_str() {
@@ -329,15 +405,23 @@ async fn checked(
             let saved = read_doc(hub, &binding_key(repo, issue), attempt).await?;
             let claim = saved.map(|doc| serde_json::from_value::<Intent>(doc.value));
             let claim = claim.transpose().map_err(|_| retry())?;
-            let none = || refuse("the Ready names no branch, and the task has none yet: name it");
+            let none = || {
+                refuse(
+                    Cause::Branch,
+                    "the Ready names no branch, and the task has none yet: name it",
+                )
+            };
             claim.ok_or_else(none)?.branch
         }
     };
     if branch == ingress.main_branch {
-        return Err(refuse(format!(
-            "branch {} is the main branch: push the work to a branch of the task",
-            shown(&branch)
-        )));
+        return Err(refuse(
+            Cause::Branch,
+            format!(
+                "branch {} is the main branch: push the work to a branch of the task",
+                shown(&branch)
+            ),
+        ));
     }
     let mut work = Work {
         repo: repo.clone(),
@@ -353,21 +437,28 @@ async fn checked(
     Ok(work)
 }
 
-fn other_pr(own: u64, named: u64) -> Handled {
-    refuse(format!(
-        "the task's pull request is #{own}, not #{named}: send a Ready that names it, or none"
-    ))
+fn other_pr(own: u64, named: u64) -> Stop {
+    refuse(
+        Cause::Branch,
+        format!(
+            "the task's pull request is #{own}, not #{named}: send a Ready that names it, or none"
+        ),
+    )
 }
 
-fn own_number(issue: u64) -> Handled {
-    refuse(format!(
-        "the forge gave issue #{issue} as the pull request: repair the forge"
-    ))
+fn own_number(issue: u64) -> Stop {
+    refuse(
+        Cause::Branch,
+        format!("the forge gave issue #{issue} as the pull request: repair the forge"),
+    )
 }
 
-fn publication_error(status: axum::http::StatusCode) -> Handled {
+fn publication_error(status: axum::http::StatusCode) -> Stop {
     if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
-        Handled::Refused("whole Ready comparison exceeds the event limit: split the change".into())
+        refuse(
+            Cause::Comparison,
+            "whole Ready comparison exceeds the event limit: split the change",
+        )
     } else {
         retry()
     }
@@ -408,7 +499,7 @@ async fn read_doc(hub: &dyn Hub, key: &str, attempt: Attempt) -> Result<Option<D
         Attempt::Delivery => hub
             .doc_get(key)
             .await
-            .map_err(|_| Handled::Stuck("the hub could not be read".into())),
+            .map_err(|_| Stop::Stuck("the hub could not be read".into())),
     }
 }
 
@@ -453,7 +544,7 @@ pub(super) async fn is_bound(
 // to locate its cursor, and finish only this leased message's batch.
 // No live assignment or provider read is required to replay saved facts.
 async fn resume_unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<bool> {
-    let nameless = || refuse("the Ready does not name its task");
+    let nameless = || reject("the Ready does not name its task");
     let about = msg.env.about.as_ref().ok_or_else(nameless)?;
     let repo = about.repo.as_deref().ok_or_else(nameless)?;
     let issue = about.issue.ok_or_else(nameless)?;
@@ -486,6 +577,7 @@ async fn apply(
     attempt: Attempt,
     held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
+    refused::earlier(hub, &work.id, attempt).await?;
     publish(ingress, hub, work, attempt, held).await?;
     ingress.refusals.taken(&work.task());
     Ok(())
@@ -516,10 +608,11 @@ async fn publish(
     // A Ready whose row has left the settings has no authority to go on. It
     // waits for the row or a skip.
     let (Some(row), Some(repo)) = (ingress.rows.of(name), forge_of(ingress, name)) else {
-        return Err(Handled::Stuck(queue::NO_ROW.into()));
+        return Err(Stop::Stuck(queue::NO_ROW.into()));
     };
     if work.assignment != assignment_id(ingress, work, row.writer_id) {
         return Err(refuse(
+            Cause::NotServed,
             "the writer, the main branch or the forge in the settings changed after the Ready came: send a new Ready",
         ));
     }
@@ -555,15 +648,19 @@ async fn publish(
         Some((intent, revision)) => {
             if intent.refused.contains(&work.id) {
                 return Err(refuse(
+                    Cause::Forge,
                     "Ready was previously refused by the forge: send a new Ready",
                 ));
             }
             if intent.branch != work.branch {
-                return Err(refuse(format!(
-                    "the task's branch is {}, not {}: push the work there",
-                    shown(&intent.branch),
-                    shown(&work.branch)
-                )));
+                return Err(refuse(
+                    Cause::Branch,
+                    format!(
+                        "the task's branch is {}, not {}: push the work there",
+                        shown(&intent.branch),
+                        shown(&work.branch)
+                    ),
+                ));
             }
             if intent.repository != full
                 || intent.issue != issue
@@ -571,6 +668,7 @@ async fn publish(
                 || intent.writer_id != row.writer_id
             {
                 return Err(refuse(
+                    Cause::NotServed,
                     "the task's saved claim is of another writer, main branch or owner than the settings: put those back",
                 ));
             }
@@ -606,7 +704,7 @@ async fn publish(
     // They affect a PR only after ownership verification.
     let known = intent.pr.or(intent.created);
     let tracking = if !intent.unsent && intent.pr.is_none() {
-        let tip = provider::tip(repo, &work.branch).await?;
+        let tip = provider::tip(repo, &work.branch, Cause::Moved).await?;
         if intent.tips.last() != Some(&tip) {
             intent.tips.push(tip);
             let prior = revision.ok_or_else(retry)?;
@@ -668,20 +766,22 @@ async fn publish(
         .compare_files(name, &base, head)
         .await
         .map_err(|err| match err {
-            crate::Error::PageLimit(_) => {
-                refuse("Ready comparison exceeds the page limit: put the change on a newer main")
-            }
+            crate::Error::PageLimit(_) => refuse(
+                Cause::Comparison,
+                "Ready comparison exceeds the page limit: put the change on a newer main",
+            ),
             crate::Error::IncompleteComparison(_)
             | crate::Error::Invalid(_)
             | crate::Error::ResponseTooLarge => refuse(
+                Cause::Comparison,
                 "cannot prove a whole Ready comparison: put the change on main without merges",
             ),
             _ => retry(),
         })?;
     if files.is_empty() {
-        return Err(refuse(format!(
-            "nothing differs between {head} and main: push the change first"
-        )));
+        let why = format!("nothing differs between {head} and main: push the change first");
+        let empty = Refusal::new(Cause::Comparison, why);
+        return Err(Stop::Refused(empty.to(To::Worker)));
     }
     provider::inside(&allowed, &files)?;
 
@@ -693,16 +793,22 @@ async fn publish(
         Some(r) if !intent.unsent => (existing.ok_or_else(retry)?, r),
         prior => {
             if let Some(pr) = existing {
-                return Err(refuse(format!(
-                    "branch {} has pull request #{pr}, which the adaptor did not make: close it and use a new branch",
-                    shown(&work.branch)
-                )));
+                return Err(refuse(
+                    Cause::Branch,
+                    format!(
+                        "branch {} has pull request #{pr}, which the adaptor did not make: close it and use a new branch",
+                        shown(&work.branch)
+                    ),
+                ));
             }
             if let Some(pr) = work.pr.or(intent.created).or(intent.pr) {
-                return Err(refuse(format!(
-                    "pull request #{pr} is not one of branch {}: send a Ready without it",
-                    shown(&work.branch)
-                )));
+                return Err(refuse(
+                    Cause::Branch,
+                    format!(
+                        "pull request #{pr} is not one of branch {}: send a Ready without it",
+                        shown(&work.branch)
+                    ),
+                ));
             }
             ready.check_create(&intent, &base, &files).await?;
             // A skip between the claim and the outcome of the POST would
@@ -727,7 +833,7 @@ async fn publish(
                 Ok(()) => (),
                 Err(provider::OpenFailure::Uncertain) => return Err(retry()),
                 Err(provider::OpenFailure::NotCreated(reason)) => {
-                    if matches!(reason, Handled::Refused(_)) {
+                    if matches!(reason, Stop::Refused(_)) {
                         intent.refused.insert(work.id.clone());
                     }
                     intent.restore(hub, &key, claim).await?;
@@ -865,7 +971,7 @@ pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
         let work = checked(ingress, hub, msg, Attempt::Delivery).await?;
         apply(ingress, hub, &work, Attempt::Delivery, None).await
     };
-    outcome.await.err().unwrap_or(Handled::Done)
+    outcome.await.err().map_or(Handled::Done, Handled::from)
 }
 
 #[cfg(test)]

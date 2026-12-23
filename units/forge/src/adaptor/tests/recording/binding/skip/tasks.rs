@@ -167,7 +167,7 @@ async fn a_slot_that_cannot_be_read_is_named_and_holds_its_own_task_only() {
 }
 
 /// The task's worker changes while its Ready waits for the forge.
-async fn waited(change: impl FnOnce(&mut Value)) -> (usize, Vec<Value>) {
+async fn waited(change: impl FnOnce(&mut Value)) -> (usize, Vec<Value>, Vec<Value>) {
     let (bus, _) = MemoryHub::scripted();
     let state = unavailable(&bus);
     let ingress = start(&bus, &state);
@@ -182,22 +182,27 @@ async fn waited(change: impl FnOnce(&mut Value)) -> (usize, Vec<Value>) {
     let checks = health["value"]["checks"].as_array().unwrap().iter();
     let ready = checks.filter(|c| c["name"] == "ready").cloned().collect();
     let posts = state.lock().unwrap().posts;
-    (posts, ready)
+    let events = super::super::refused::events(&bus).into_iter();
+    (posts, ready, events.map(|event| event.body).collect())
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_ready_whose_task_moved_to_another_host_while_it_waited_is_taken() {
-    let (posts, ready) = waited(|doc| {
+    let (posts, ready, events) = waited(|doc| {
         let bindings = doc["bindings"].as_array_mut().unwrap();
         bindings.push(json!({"number":2,"host":"host-b"}));
     })
     .await;
     assert_eq!((posts, &ready[0]["level"]), (1, &json!("ok")));
+    assert!(events.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_ready_whose_worker_was_cleared_while_it_waited_is_refused_and_shown() {
-    let (posts, ready) = waited(|doc| doc["cleared"] = json!(true)).await;
+    let (posts, ready, events) = waited(|doc| doc["cleared"] = json!(true)).await;
     assert_eq!((posts, &ready[0]["level"]), (0, &json!("warn")));
     assert!(ready[0].to_string().contains("impl-demo#12 was cleared"));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["ready"], "blocked");
+    assert_eq!(events[0]["cause"], "unbound");
 }

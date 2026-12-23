@@ -1,7 +1,7 @@
 //! Whether a Ready comes from its task's worker. The bridge writes
 //! `doc.bridge.seat.<worker>` at the coordinator's bind only, before the first
 //! turn of the worker there.
-use super::{Attempt, Handled, Hub, Result, Seat, Work, read_doc, refuse};
+use super::{Attempt, Cause, Hub, Result, Seat, Stop, Work, read_doc, refuse};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
@@ -38,24 +38,26 @@ pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Resul
     let name = worker.written();
     let key = worker
         .key()
-        .map_err(|_| refuse("the Ready names no valid task"))?;
+        .map_err(|_| refuse(Cause::Unbound, "the Ready names no valid task"))?;
     let saved = read_doc(hub, &format!("{SEATS}{key}"), attempt).await?;
     let Some(doc) = saved else {
-        return Err(refuse(format!(
-            "{name} has no binding: the coordinator must start the task"
-        )));
+        return Err(refuse(
+            Cause::Unbound,
+            format!("{name} has no binding: the coordinator must start the task"),
+        ));
     };
     let record = serde_json::from_value::<Record>(doc.value).ok();
     let Some(record) = record.filter(|record| record.seat == worker) else {
         // Nothing is known, so nothing is refused.
-        return Err(Handled::Stuck(format!(
+        return Err(Stop::Stuck(format!(
             "the bridge's record of {name} is not readable"
         )));
     };
     if record.cleared {
-        return Err(refuse(format!(
-            "{name} was cleared with its task: the coordinator must start the task again"
-        )));
+        return Err(refuse(
+            Cause::Unbound,
+            format!("{name} was cleared with its task: the coordinator must start the task again"),
+        ));
     }
     let void = |b: &Binding| b.void || record.voided.contains(&b.number);
     let host = work.host.as_str();
@@ -73,7 +75,8 @@ pub(super) async fn check(hub: &dyn Hub, work: &Work, attempt: Attempt) -> Resul
     } else {
         "was never bound on"
     };
-    Err(refuse(format!(
-        "{name} {own} {host}, which sent the Ready: it is bound on {hosts}"
-    )))
+    Err(refuse(
+        Cause::Unbound,
+        format!("{name} {own} {host}, which sent the Ready: it is bound on {hosts}"),
+    ))
 }

@@ -76,6 +76,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             "forge",
             "state",
             "bridge.host-a",
+            "bridge.host-b",
             "operator",
             "lander",
             "coordinator",
@@ -176,6 +177,10 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         .await
         .unwrap();
     ready::bind(&bridge).await;
+    let stranger = hub
+        .connect("bridge.host-b", Arc::new(UtcClock))
+        .await
+        .unwrap();
     let server = tokio::spawn(async move { axum::serve(api, router).await.unwrap() });
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
@@ -300,6 +305,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 );
                 assert_eq!(next(&mut events, "comment").await.body["body"], "two");
                 ready::repair(&bridge, &operator, &forge, &mut events, &unavailable).await;
+                ready::refused(&stranger, &mut events).await;
             }
         };
         tokio::select! {

@@ -1,6 +1,7 @@
 //! Forgejo checks and the single create operation for a task branch.
 use super::{
-    ForgejoForge, Handled, Intent, Ready, Result, Tracking, record, refuse, retry, rows, shown,
+    Cause, ForgejoForge, Intent, Ready, Refusal, Result, Stop, Tracking, record, refuse, retry,
+    rows, shown,
 };
 use crate::{
     MAX_JSON,
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 pub(super) enum OpenFailure {
-    NotCreated(Handled),
+    NotCreated(Stop),
     Uncertain,
 }
 
@@ -24,13 +25,17 @@ pub(super) struct Live {
     pub allowed: BTreeSet<String>,
 }
 
-pub(super) async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
+/// `gone`: the cause if the forge has no such branch.
+pub(super) async fn tip(repo: &ForgejoForge, branch: &str, gone: Cause) -> Result<String> {
     let api = api(repo)?;
     let absent = || {
-        refuse(format!(
-            "the forge has no single branch {}: push it, then send a new Ready",
-            shown(branch)
-        ))
+        refuse(
+            gone,
+            format!(
+                "the forge has no single branch {}: push it, then send a new Ready",
+                shown(branch)
+            ),
+        )
     };
     let suffix = format!("heads/{branch}");
     let rows = repo
@@ -55,26 +60,50 @@ pub(super) async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
 }
 
 fn api(repo: &ForgejoForge) -> Result<String> {
-    repo.repo_api(&repo.repo)
-        .map_err(|_| refuse("the repository has no valid name on the forge"))
+    repo.repo_api(&repo.repo).map_err(|_| {
+        refuse(
+            Cause::NotServed,
+            "the repository has no valid name on the forge",
+        )
+    })
 }
 
 /// Every changed path is in what the labels allow.
 pub(super) fn inside(allowed: &BTreeSet<String>, files: &[String]) -> Result<()> {
-    let mut outside = files.iter().filter(|path| !rows::covers(allowed, path));
-    let Some(first) = outside.next() else {
+    let outside = files.iter().filter(|path| !rows::covers(allowed, path));
+    let mut rest = outside.clone();
+    let Some(first) = rest.next() else {
         return Ok(());
     };
-    let more = match outside.count() {
+    let more = match rest.count() {
         0 => String::new(),
         n => format!(" and {n} more"),
     };
     let allowed = allowed.iter().map(String::as_str).collect::<Vec<_>>();
-    Err(refuse(format!(
+    let why = format!(
         "{}{more} is outside {}, which the issue's labels allow: take it out of the change",
         shown(first),
         shown(&allowed.join(", "))
-    )))
+    );
+    let refusal = Refusal::new(Cause::Outside, why);
+    Err(Stop::Refused(refusal.paths(outside)))
+}
+
+#[cfg(test)]
+#[test]
+fn a_refusal_names_the_first_twenty_paths_that_are_outside() {
+    let files = (0..25).map(|i| format!("kit/{i}")).collect::<Vec<_>>();
+    let allowed = BTreeSet::from(["units/demo/".to_owned()]);
+    let Err(Stop::Refused(refusal)) = inside(&allowed, &files) else {
+        panic!("not refused");
+    };
+    let body = json!(refusal);
+    assert_eq!(body["paths"], json!(files[..20]));
+    let line = body["line"].as_str().unwrap();
+    assert!(
+        line.starts_with("kit/0 and 24 more is outside units/demo/"),
+        "{line}"
+    );
 }
 
 impl Ready<'_> {
@@ -105,10 +134,16 @@ impl Ready<'_> {
             .await
             .map_err(|_| retry())?;
         if issue["number"] != work.issue || !issue["pull_request"].is_null() {
-            return Err(refuse(format!("{task} is not an issue on the forge")));
+            return Err(refuse(
+                Cause::Closed,
+                format!("{task} is not an issue on the forge"),
+            ));
         }
         if issue["state"] != "open" {
-            return Err(refuse(format!("{task} is not open: open the issue again")));
+            return Err(refuse(
+                Cause::Closed,
+                format!("{task} is not open: open the issue again"),
+            ));
         }
         let labels = issue["labels"].as_array().into_iter().flatten();
         let labels = labels
@@ -116,14 +151,17 @@ impl Ready<'_> {
             .collect::<Vec<_>>();
         let allowed = self.row.allowed(&labels);
         if allowed.is_empty() {
-            return Err(refuse(format!(
-                "no label of {task} ({}) has a scope in [[forge.ready]]: label the issue, or add the scope",
-                shown(&labels.join(", "))
-            )));
+            return Err(refuse(
+                Cause::NoScope,
+                format!(
+                    "no label of {task} ({}) has a scope in [[forge.ready]]: label the issue, or add the scope",
+                    shown(&labels.join(", "))
+                ),
+            ));
         }
         inside(&allowed, files)?;
-        let base = tip(self.repo, self.base).await?;
-        let tip = tip(self.repo, &work.branch).await?;
+        let base = tip(self.repo, self.base, Cause::Comparison).await?;
+        let tip = tip(self.repo, &work.branch, Cause::Moved).await?;
         if let Some(tracking) = tracking {
             let branch = record::Observation::Branch {
                 head: &tip,
@@ -134,11 +172,14 @@ impl Ready<'_> {
                 .map_err(|_| retry())?;
         }
         if tip != work.head {
-            return Err(refuse(format!(
-                "branch {} is at {tip}, not at the Ready's {}: send a Ready for its present head",
-                shown(&work.branch),
-                work.head
-            )));
+            return Err(refuse(
+                Cause::Moved,
+                format!(
+                    "branch {} is at {tip}, not at the Ready's {}: send a Ready for its present head",
+                    shown(&work.branch),
+                    work.head
+                ),
+            ));
         }
         Ok(Live { base, allowed })
     }
@@ -181,14 +222,20 @@ impl Ready<'_> {
                 .ok_or_else(retry)?;
             let branch = shown(&self.work.branch);
             if pull["state"] != "open" {
-                return Err(refuse(format!(
-                    "pull request #{number} of branch {branch} is closed: a branch has one pull request"
-                )));
+                return Err(refuse(
+                    Cause::Branch,
+                    format!(
+                        "pull request #{number} of branch {branch} is closed: a branch has one pull request"
+                    ),
+                ));
             }
             if let Some(first) = found.replace(number) {
-                return Err(refuse(format!(
-                    "branch {branch} has two pull requests, #{first} and #{number}: close the foreign one"
-                )));
+                return Err(refuse(
+                    Cause::Branch,
+                    format!(
+                        "branch {branch} has two pull requests, #{first} and #{number}: close the foreign one"
+                    ),
+                ));
             }
         }
         Ok(found)
@@ -208,10 +255,13 @@ impl Ready<'_> {
             .await
             .map_err(|_| retry())?;
         if actor["id"] != intent.writer_id {
-            return Err(refuse(format!(
-                "the adaptor's token is not of the writer {}: correct writer_id in [[forge.ready]] or the token",
-                intent.writer_id
-            )));
+            return Err(refuse(
+                Cause::Forge,
+                format!(
+                    "the adaptor's token is not of the writer {}: correct writer_id in [[forge.ready]] or the token",
+                    intent.writer_id
+                ),
+            ));
         }
         if self.live(None, files).await?.base != base {
             return Err(retry());
@@ -263,10 +313,10 @@ impl Ready<'_> {
             // Explicit request, permission, or protocol rejections. Avoid
             // treating arbitrary client-range proxy codes as proof.
             400..=407 | 409..=415 | 417 | 422..=424 | 426 | 428 | 431 | 451 | 501 | 505 => {
-                return Err(NotCreated(Handled::Refused(format!(
-                    "forge rejected PR creation (HTTP {})",
-                    reply.status
-                ))));
+                return Err(NotCreated(refuse(
+                    Cause::Forge,
+                    format!("forge rejected PR creation (HTTP {})", reply.status),
+                )));
             }
             // A gateway or internal failure can follow a committed write.
             _ => return Err(Uncertain),
@@ -302,10 +352,13 @@ impl Ready<'_> {
             .await
             .map_err(|_| retry())?;
         if !intent.matches(number, &pull) {
-            return Err(refuse(format!(
-                "pull request #{number} is not the open one that the adaptor made for {}",
-                self.task()
-            )));
+            return Err(refuse(
+                Cause::Branch,
+                format!(
+                    "pull request #{number} is not the open one that the adaptor made for {}",
+                    self.task()
+                ),
+            ));
         }
         Ok(pull)
     }

@@ -84,6 +84,19 @@ Ready of it is taken, and at a restart. A Ready for a repository with no row is
 refused too. If the hub or the record cannot be read, nothing is refused: the Ready
 waits.
 
+Each refused Ready is published as `evt.forge.refused.v1` before it is settled, from
+the direct path and from the queue. `to` is `worker` for the causes `outside` and
+`moved` and for an empty `comparison`, and `operator` for the rest. The refusal is
+saved first, in `doc.forge.refused.<id>`: the Ready stays refused after a stop, also
+if what was wrong is right by then, and has one event. So the way on is a new Ready.
+If the hub does not take the event, the Ready is tried again. These are in the log
+and in health only:
+
+- a Ready with no readable task or head: there is nothing to publish under;
+- a message that is no valid `evt.roles.ready.v1`, or whose id is another Ready's:
+  the contract has no cause for it;
+- a refused unskip: the operator has the answer, and can ask again.
+
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
 row has left the settings: scans, webhooks and the start follow its branch and its
 pull request.
