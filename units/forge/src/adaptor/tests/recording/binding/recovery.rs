@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
-async fn only_matching_structured_implementor_may_write() {
+async fn only_matching_structured_writer_may_write() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
     let ingress = start(&bus, &state);
