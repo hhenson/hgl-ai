@@ -35,6 +35,7 @@ mod start;
 pub mod sys;
 mod tools;
 mod tty;
+mod worker;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -352,10 +353,33 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "token-lacks", path] => {
             let request: access::Request = request()?;
             let token = client::secret(&home()?, path.as_ref())?;
-            for scope in request.lacks(&sys::RealSystem, &token)? {
+            for scope in request.lacks(&sys::RealSystem, &request.adaptor, &token)? {
                 report!("{scope}");
             }
             return Ok(());
+        }
+        ["install", "token-lacks", path, "--git"] => {
+            let request: access::Request = request()?;
+            let user = &request.worker;
+            let token = worker::token(&home()?, path.as_ref(), &request.api, &user.name)?;
+            for scope in request.lacks(&sys::RealSystem, user, &token)? {
+                report!("{scope}");
+            }
+            return Ok(());
+        }
+        ["install", "git-login", path] => {
+            let login: worker::Login = request()?;
+            let held = worker::holds(&sys::RealSystem, &home()?, path.as_ref(), &login);
+            return whole(held.map(|user| {
+                if let Some(user) = user {
+                    report!("{user}");
+                }
+            }));
+        }
+        ["install", "git-login", path, "--keep"] => {
+            let login: worker::Login = request()?;
+            let kept = worker::keep(&sys::RealSystem, &home()?, path.as_ref(), &login);
+            return whole(kept);
         }
         ["install", "secret", path] => {
             return client::keep_secret(&home()?, path.as_ref(), &read_input()?, false);

@@ -381,9 +381,14 @@ the task waits for a new Ready.
   scan would report a landed task's issue as opened, and the coordinator would take
   it as a new task. What cannot be closed yet is left out of the scan, and is read
   once it is settled. The first start reads all of EVT, one call for each event.
-- An issue that the landing leaves open is not read again then: the read could report
-  it as opened, and the coordinator would queue the landed task again. The scan of a
-  later start still can, so close it by hand before that.
+- An issue that the landing leaves open is not stated as opened by a later start or
+  repeated read, whatever else changes on it: the coordinator would queue the landed task
+  again. It is stated once the issue's timeline has a reopening since the landing, also
+  one from while the adaptor was away. Until the landing is settled such a read states no
+  opening at all, and the issue is read again after that. The times are the lander's and
+  the forge's, so their clocks must agree. A document from before #3716 has no time of the
+  landing: the time of its last write counts. The override `read` states the issue in any
+  case.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves
@@ -463,6 +468,18 @@ partial reads, discarded attempts and restarts:
   elsewhere later, the row follows it, also after the reference was out of
   the set.
 - Labels are compared ignoring ASCII case only.
+
+Forgejo leaves a `null` row in a timeline where a comment that named the
+issue was deleted (#3455). It does so too for a record that it fails to load,
+also one of a label. A `null` row is passed over only if a second read has it
+in the same place, and `last` is then the greatest ID of the other rows, or a
+greater one read before. If the second read differs or fails, the history is
+unknown and gives no `last`. One lost label record clears nothing wrongly.
+Either the labels and the history disagree, and the transitions are unknown,
+or the label itself or its latest record still shows the truth. The risk that
+remains: a label can count as cleared by the owner when it is not, only where
+an addition and the later removal by somebody else are both lost, each in
+both reads.
 
 An incomplete result keeps the last complete one in `kept`. It is not
 repeated by itself: the next event, request or start reads again. If the

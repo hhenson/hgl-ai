@@ -68,6 +68,8 @@ pub struct Stage {
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
     limits: Option<Limits>,
+    /// The workers' forge user, from `install landing` alone.
+    worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
     contracts: Option<Policy>,
 }
@@ -158,6 +160,8 @@ pub struct Settings {
     pub includes: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Limits::is_default")]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<crate::worker::Worker>,
     /// By worker, the digest of the contract tree that its settings name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     contracts: BTreeMap<String, String>,
@@ -820,6 +824,13 @@ impl Host {
         if let Some(limits) = s.limits {
             limits.validate()?;
             settings.limits = limits;
+        }
+        if let Some(worker) = s.worker.clone() {
+            ensure!(
+                worker.file.starts_with(&self.home),
+                "the workers' login file belongs under this home"
+            );
+            settings.worker = Some(worker);
         }
         self.managed.destination(&self.base.join("bin"))?;
         let mut bundle = launch::Bundle::default();

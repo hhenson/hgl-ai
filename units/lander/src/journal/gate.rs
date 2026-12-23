@@ -10,7 +10,7 @@ use crate::{
     git::full_head,
     history,
     review_facts::MainFact,
-    review_judge::{Judgement, judge},
+    review_judge::{Judgement, Outcome, judge},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -388,6 +388,7 @@ impl Gate<'_> {
         let seen = st.take(1, crate::tier::from_originals(target, &originals));
         let settings = st.take(5, self.read_settings());
         let (Some(seen), Some((settings, file))) = (seen, settings) else {
+            st.take::<()>(1, Err(anyhow::anyhow!("not judged without the settings")));
             return (st, None);
         };
         // Under other rows the paths can need another gate.
@@ -428,7 +429,14 @@ impl Gate<'_> {
             .await;
         let facts = match facts {
             Ok(facts) => Some(facts),
-            Err(e) => st.take(2, Err(e)),
+            Err(e) => {
+                let unread = (!e.is::<Broken>()).then(|| format!("the review is not judged: {e}"));
+                let none = st.take(2, Err(e));
+                if let Some(why) = unread {
+                    st.take::<()>(1, Err(anyhow::Error::msg(why)));
+                }
+                none
+            }
         };
         let mut review = None;
         if let Some(facts) = &facts {
@@ -438,7 +446,12 @@ impl Gate<'_> {
             let judged = names.map(|_| judged(rules, facts));
             let open = facts.unanswered_finding(rules, judged.as_ref());
             if let Some(judged) = judged {
+                let unread = matches!(judged.outcome, Outcome::Unreadable(_))
+                    .then(|| format!("the review is not judged: {judged}"));
                 review = st.take(2, facts.require_review(rules, judged));
+                if let Some(why) = unread {
+                    st.take::<()>(1, Err(anyhow::Error::msg(why)));
+                }
             }
             // Whatever the policy asks after findings, an open one stops the
             // landing, also where an earlier clean fills every stage (#3388).
@@ -545,7 +558,11 @@ impl Gate<'_> {
             holds,
         };
         st.take(5, decision.verify_work(hub).await);
-        st.take(2, decision.verify_rules(hub, &facts).await);
+        let ruled = decision.verify_rules(hub, &facts).await;
+        if st.take(2, ruled).is_none() {
+            let why = "the review is not judged by the rules of now";
+            st.take::<()>(1, Err(anyhow::anyhow!(why)));
+        }
         if st.first.is_some() {
             return (st, None);
         }

@@ -29,6 +29,23 @@ impl Remote {
     }
 }
 
+/// Git has the URL on its command line, where every user of the host can read
+/// it. Never name the URL in an error.
+fn without_secret(url: &str) -> Result<()> {
+    let Ok(parsed) = url::Url::parse(&url.replace("{repo}", "repo")) else {
+        // `host:path` and a path have no place for a password.
+        ensure!(!url.contains("://"), "invalid Git URL");
+        return Ok(());
+    };
+    // `ssh://git@host` names an account and no secret.
+    let token = matches!(parsed.scheme(), "http" | "https") && !parsed.username().is_empty();
+    ensure!(
+        !token && parsed.password().is_none(),
+        "a Git URL has a user or a password in it: use `credential`"
+    );
+    Ok(())
+}
+
 /// Never name the value or the file's content in an error.
 fn secret(path: &Path) -> Result<String> {
     use std::os::unix::fs::PermissionsExt;
@@ -182,6 +199,8 @@ impl Settings {
                 .is_some_and(|owner| !owner.is_empty() && !owner.contains(['/', '{', '}'])),
             "full_name is not OWNER/{{repo}}"
         );
+        without_secret(&settings.forge.url).context("forge")?;
+        without_secret(&settings.mirror.url).context("mirror")?;
         // Other names can be set, but no setting lets a held change land.
         ensure!(
             !settings.hold_labels.is_empty()
@@ -288,6 +307,32 @@ mod tests {
             write(&format!("hold_labels={bad}\n"))?;
             assert_eq!(live.current().hold_labels, ["wait"], "{bad}");
             assert!(live.shown().1.is_some(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_url_with_a_secret_in_it_is_refused_without_its_value() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        for (url, good) in [
+            ("https://user:hidden@forge/{repo}.git", false),
+            ("https://hidden@forge/{repo}.git", false),
+            ("HTTP://:hidden@forge/{repo}.git", false),
+            ("ssh://git:hidden@forge/{repo}.git", false),
+            ("https://user:hidden@/{repo}.git", false),
+            ("https://forge:3000/{repo}.git", true),
+            ("ssh://git@forge/{repo}.git", true),
+            ("git@forge:{repo}.git", true),
+            ("/srv/git/{repo}.git", true),
+        ] {
+            for old in ["https://forge/{repo}.git", "https://second/{repo}.git"] {
+                std::fs::write(file.path(), FILE.replace(old, url))?;
+                let read = Settings::read(file.path());
+                assert_eq!(read.is_ok(), good, "{url}");
+                if let Err(e) = read {
+                    assert!(!format!("{e:#}").contains("hidden"), "{e:#}");
+                }
+            }
         }
         Ok(())
     }
