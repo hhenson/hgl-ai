@@ -179,16 +179,20 @@ pub fn cannot_start(why: &str) -> Value {
 /// A sign-in that the CLI renews reaches the login here, or from a sandbox by the next
 /// `where`, `usage` or `forget` of the login ([`renewal`]).
 pub async fn run(cfg: &Config, r: &Ready, prompt: &[u8], out: impl FnMut(&Value)) -> (bool, Value) {
-    let said = |settled: std::io::Result<()>| match settled {
+    share(cfg, r).await;
+    let ended = turn(cfg, r, prompt, out).await;
+    share(cfg, r).await;
+    ended
+}
+
+/// Failing here costs the run nothing: it has its binding's copy.
+async fn share(cfg: &Config, r: &Ready) {
+    match renewal::settle(cfg, &r.login, renewal::now()).await {
         Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => {
             tracing::warn!("the login's sign-in: {e}");
         }
         _ => {}
-    };
-    said(renewal::settle(cfg, &r.login, renewal::now()).await);
-    let ended = turn(cfg, r, prompt, out).await;
-    said(renewal::gather(&r.login));
-    ended
+    }
 }
 
 async fn turn(
