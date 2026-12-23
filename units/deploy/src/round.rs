@@ -3,7 +3,7 @@ use super::*;
 use agent::{Daemon, Status};
 use futures::StreamExt;
 use hgl_ai_kit::service::{BUILD_COMMIT, started_at};
-use local::{Helper, Image, Inspection};
+use local::{Helper, Image, Inspection, Report};
 use proof::{Flight, Proof};
 
 use std::time::Duration;
@@ -30,6 +30,8 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
 /// From the hand-over to a healthy answer, and from the start of a roll-back
 /// to a restored service.
 pub(crate) const VERIFY: Duration = Duration::from_secs(300);
+/// For an inspection, with its retries.
+pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 pub(crate) const ADMIT_LIMIT: usize = 1024 * 1024 - 16384;
 
 pub struct Store<'a> {
@@ -37,6 +39,11 @@ pub struct Store<'a> {
     name: String,
     revision: Revision,
     host: Host,
+    /// No wait ran since the last save, which was then.
+    saved: bool,
+    saved_at: hgl_ai_kit::Time,
+    /// The last save failed, which ends the pass.
+    lost: bool,
 }
 impl<'h> Store<'h> {
     pub async fn load(hub: &'h dyn Hub, label: &str) -> Result<Self> {
@@ -47,6 +54,9 @@ impl<'h> Store<'h> {
             name,
             revision: doc.revision,
             host: serde_json::from_value(doc.value)?,
+            saved: false,
+            saved_at: hub.clock().now(),
+            lost: false,
         })
     }
     /// Work on this host's order, or else on its restarts. A broken unit
@@ -86,6 +96,8 @@ impl<'h> Store<'h> {
             options.host == f.op().host && self.name == host_key(&options.host),
             "wrong order subject"
         );
+        // The report can be as old as the wait for this pass.
+        self.saved = false;
         self.refresh(options).await?;
         let unit = &f.op().unit;
         let record = self.host.units.remove(unit).context("missing unit")?;
@@ -136,7 +148,11 @@ impl<'h> Store<'h> {
                     .map(|id| (id.to_owned(), r.journal.report(id).state.clone()))
             })
             .collect();
+        self.lost = true;
         self.revision = put(self.hub, &self.name, json!(self.host), self.revision).await?;
+        self.lost = false;
+        self.saved = true;
+        self.saved_at = self.hub.clock().now();
         Ok(())
     }
 }
@@ -210,6 +226,9 @@ pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()>
         name,
         revision,
         host,
+        saved: false,
+        saved_at: h.clock().now(),
+        lost: false,
     };
     store.save().await?;
     let mut feed = h.doc_watch(SET).await?;
@@ -248,6 +267,27 @@ struct Deployer<'a, 'h> {
     flight: &'a Flight,
     plan: &'a Plan,
     proof: Proof<'a>,
+}
+
+// A save changes neither the stage nor its start. It can fail as any other, so the
+// pass can end at each one: `reconcile` then goes on from what the helper reports.
+#[async_trait::async_trait]
+impl Report for Deployer<'_, '_> {
+    async fn before_wait(&mut self) -> Result<()> {
+        if !self.store.saved {
+            self.save().await?;
+        }
+        self.store.saved = false;
+        Ok(())
+    }
+    async fn while_waiting(&mut self) -> Result<()> {
+        let every = Duration::from_secs(self.store.host.limits.fetch_report_seconds);
+        if self.proof.hub.clock().now() - self.store.saved_at < chrono::Duration::from_std(every)? {
+            return Ok(());
+        }
+        self.store.saved = false;
+        self.before_wait().await
+    }
 }
 
 impl Deployer<'_, '_> {
@@ -438,6 +478,7 @@ impl Deployer<'_, '_> {
         let (main, base) = self.change();
         let known = self.record.build == base.build
             && self.record.installed.as_ref() == Some(&base.version);
+        self.before_wait().await?;
         let interrupted = match self.local.inspect().await? {
             Inspection::Complete { installed, .. } if known && installed == base => false,
             Inspection::Incomplete { candidate, prior }
@@ -459,6 +500,7 @@ impl Deployer<'_, '_> {
         let mut body = json!(op);
         body["signer"] = json!(f.signed.signer);
         body["signature"] = json!(f.signed.signature);
+        self.before_wait().await?;
         ask(self.proof.hub, Draft::new("req.deploy.roll", body).id(id)).await?;
         let status = Status {
             installed: base.version.clone(),
@@ -486,7 +528,12 @@ impl Deployer<'_, '_> {
             Ok(v) => v,
             Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
         };
-        if let Err(e) = self.local.check(self.proof.hub, &build, &main, &base).await {
+        let (local, hub) = (self.local, self.proof.hub);
+        self.before_wait().await?;
+        if let Err(e) = local.check(hub, &build, &main, &base, self).await {
+            if self.store.lost {
+                return Err(e);
+            }
             return self.cancel("check refused", passing(&e)).await;
         }
         self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
@@ -501,6 +548,7 @@ impl Deployer<'_, '_> {
             Err(e) => return self.cancel(&e.to_string(), passing(&e)).await,
             Ok(_) => {}
         }
+        self.before_wait().await?;
         let _ = self.local.install().await;
         self.reconcile(true).await
     }
@@ -523,13 +571,13 @@ impl Deployer<'_, '_> {
 
     // A dying probe can retain the lock. Retry observations only, sharing
     // one deadline across them, never the mutating command on a read error.
-    async fn inspect(&self) -> Option<Inspection> {
-        let budget = Duration::from_secs(150);
-        let deadline = tokio::time::Instant::now() + budget;
-        wait_for_evidence(budget, Duration::from_secs(5), || async {
+    async fn inspect(&mut self) -> Result<Option<Inspection>> {
+        self.before_wait().await?;
+        let deadline = tokio::time::Instant::now() + INSPECT_WAIT;
+        let found = wait_for_evidence(INSPECT_WAIT, Duration::from_secs(5), || async {
             self.local.inspect_before(deadline).await.ok()
-        })
-        .await
+        });
+        Ok(found.await)
     }
 
     async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
@@ -538,7 +586,7 @@ impl Deployer<'_, '_> {
             return Ok(());
         }
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
-        let Some(status) = self.inspect().await else {
+        let Some(status) = self.inspect().await? else {
             self.record.installed = None;
             return self.halt("install status unavailable").await;
         };
@@ -561,14 +609,21 @@ impl Deployer<'_, '_> {
                 }
                 if !reverting {
                     if self.record.state != State::Verifying {
-                        if self.local.hand_over().await.is_err() {
+                        let local = self.local;
+                        self.before_wait().await?;
+                        if let Err(e) = local.hand_over(self).await {
+                            if self.store.lost {
+                                return Err(e);
+                            }
                             self.record.reason = Some("incoming service failed".into());
                             return self.restore(false).await;
                         }
                         self.enter(State::Verifying).await?;
                     }
+                    self.before_wait().await?;
                     match self.healthy(&main).await {
                         Some(true) => {
+                            self.before_wait().await?;
                             self.local.settle(true).await?;
                             return self.finish(false).await;
                         }
@@ -615,12 +670,13 @@ impl Deployer<'_, '_> {
                 self.record.switch_seq = Plan::load(self.proof.hub).await?.0.seq;
                 self.enter(State::RollingBack).await?;
             }
+            self.before_wait().await?;
             let _ = self.local.rollback().await;
         }
         let Some(Inspection::Complete {
             installed,
             previous,
-        }) = self.inspect().await
+        }) = self.inspect().await?
         else {
             self.record.installed = None;
             return self.halt("rollback status failed").await;
@@ -637,6 +693,7 @@ impl Deployer<'_, '_> {
             self.record.prior = Some(main.version);
             self.record.prior_build = Some(main.build);
             self.record.prior_without = self.flight.without.clone();
+            self.before_wait().await?;
             // The helper can repeat this, so ask again in the next rounds.
             if let Err(e) = self.local.settle(false).await {
                 tracing::warn!(error = %e, "cannot restore the service");
@@ -651,6 +708,7 @@ impl Deployer<'_, '_> {
             self.enter(State::Restoring).await?;
         }
         let (_, base) = self.change();
+        self.before_wait().await?;
         match self.healthy(&base).await {
             Some(true) => self.finish(true).await,
             None => self.save().await,
@@ -856,7 +914,9 @@ impl Deployer<'_, '_> {
             body["reason"] = json!(why);
             body["prior_build"] = json!(f.prior_build);
             let pin = json!({"version":op.prior,"build":f.prior_build,"reason":why,"by":"deploy","at":utc_stamp(hgl_ai_kit::Time::from_timestamp_micros(self.record.since_us).context("invalid time")?)});
-            if let Err(e) = self.pin(pin, why).await {
+            let why = why.to_owned();
+            self.before_wait().await?;
+            if let Err(e) = self.pin(pin, &why).await {
                 if !e.is::<Refusal>() {
                     return Err(e);
                 }

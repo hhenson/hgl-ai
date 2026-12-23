@@ -83,12 +83,12 @@ fn passing(e: &anyhow::Error) -> bool {
     })
 }
 
+/// How long an ask waits for its answer.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
-    let Answer::Reply(msg) = h
-        .request(draft, h.clock().now() + chrono::Duration::seconds(30))
-        .await?
-    else {
+    let Answer::Reply(msg) = h.request(draft, h.clock().now() + ASK_WAIT).await? else {
         return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;

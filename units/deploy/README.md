@@ -68,7 +68,9 @@ The service checks installation permission and the underlying work, including
 reuse and replacement, before signing. The agent verifies the order, confirms
 delivery through `req.deploy.roll` and rechecks the target manifest.
 The host report journals each transition
-and the event still owed. The service waits for completion before signing
+and the event still owed. The agent also saves it between any two waits: a
+helper's call, at most 600 seconds, an inspection or an ask. So a host at work
+never looks gone. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
 Deploy reads both versions of the builder's event and of the tester's record,
@@ -130,7 +132,7 @@ in `closed`, unless the rules pin the unit at the order's version.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. All but the last three of these
+The hub refuses a document above 1 MiB + 64 KiB. All but the last five of these
 figures keep both documents below that. Each is a setting in `[deploy.limits]`
 of the host file:
 
@@ -147,12 +149,15 @@ of the host file:
 | `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
+| `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`. |
+| `fetch_report_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 
 The service and each agent read their own host's file again at each use, so a
 change needs no restart. It counts from the next event or tick. A health check
 under way ends with the figures that it began with. All the figures are
 checked together: `0 < rest < retire < warn < pressure <= 0.926`,
-`0 < health_every_seconds <= health_restored_seconds <= 300`, each count is at
+`0 < health_every_seconds <= health_restored_seconds <= 300`,
+`720 + fetch_report_seconds <= missing_round_seconds <= 86400`, each count is at
 least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
