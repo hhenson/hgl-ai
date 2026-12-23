@@ -293,6 +293,11 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         self.add(dest, Input::Program(p.path.clone(), p.sha256.clone()))
     }
 
+    /// The program that a pair had, from where root keeps it.
+    pub(super) fn adopted(&mut self, dest: PathBuf, from: &Path, sha256: &str) -> Result<()> {
+        self.add(dest, Input::Program(from.into(), sha256.into()))
+    }
+
     pub(super) fn cli(&mut self, host: &Host, program: &Program) -> Result<String> {
         let cli = host.commands().join("bin/hgl-ai");
         self.program(cli.clone(), program)?;
@@ -541,7 +546,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             Ok(())
         };
         let mut env = String::new();
-        let args = match name {
+        let args = crate::pair::arguments(app);
+        match name {
             "builder" | "tester" => {
                 let tree = s.tree.as_ref().context("missing tree settings")?;
                 cfg.insert("tree".into(), tree.settings(host, &s.host)?);
@@ -569,9 +575,6 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                             && !p.settings.contains_key("remote"),
                         "local toolchain required"
                     );
-                    " builder serve"
-                } else {
-                    " test serve"
                 }
             }
             "deploy" => {
@@ -589,11 +592,9 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                 if role == "deploy-agent" {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
                     self.check_agent(host, settings, &p.settings)?;
-                    " agent"
                 } else {
                     check_deploy(&p.settings)?;
                     setting(&p.settings, "signer")?;
-                    " serve"
                 }
             }
             _ => {
@@ -605,9 +606,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                         .context("missing reviewed landing policy")?;
                     set("landing", policy.path.display().to_string().into())?;
                 }
-                ""
             }
-        };
+        }
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;

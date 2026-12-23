@@ -985,6 +985,103 @@ This holds only where keys are all that is new. For any other change of the
 configuration, such as a new unit in the contracts or another limit, `prepare`
 names the services that must stop first, and apply restarts the hub.
 
+## A service and its pair
+
+Deploy rolls a service without a gap if it is a pair: two services of which one runs, both
+with one program that only root and deploy's helper can write (units/deploy, "Service
+pairs"). A unit goes there from its single service, one at a time, and back (#4069).
+
+**Root's part is one command, once for all units.** FILE is a plain file of root's:
+
+```toml
+account = "hgl-v3"                  # the v3 service login, which lingers
+manager_seconds = 540               # the default: how long one step of a helper may wait
+step_wait = "10m"                   # the default, for each question to a helper
+
+[helper]                            # units/deploy/helper of the reviewed release
+path = "/reviewed/helper"
+sha256 = "..."                      # see below
+
+[unit.lander]                       # one for each unit
+path = "/reviewed/hgl-ai-land"      # the program that is staged now
+sha256 = "..."
+release = "COMMIT.BUILD"            # the commit, and the builder's ID of its build
+hands_over = false                  # the default: true for bridge, builder and tester
+```
+
+`helper.sha256` is that of `sha256sum common.sh hgl-ai-deploy pair.sh systemd-user-pair` in
+that directory. The digests in FILE cover the helper and the programs, so the command
+names two digests, of the installer and of FILE, and root uses its own copies of both:
+
+```sh
+sudo sh -euc 'umask 077; dir=$(mktemp -d /root/pairs.XXXXXXXX)
+cp -- "$1" "$dir/install"; cp -- "$2" "$dir/pairs.toml"; cd "$dir"
+printf "%s  install\n%s  pairs.toml\n" "$3" "$4" | sha256sum -c --strict
+chmod 700 install; ./install install pairs pairs.toml' pairs INSTALLER FILE SHA256 SHA256
+```
+
+- It checks everything first, and a refusal has changed nothing. It touches no service.
+- For each unit it makes `/opt/hgl-v3/units/UNIT` whole or not at all: the helper, the
+  program, `stage` of the login and the helper's journal, which starts with `release`.
+- `/etc/sudoers.d/hgl-v3-units` lets the login use fixed words of each helper, with no
+  argument of its own: what the agent uses, and `install-idle`, `verify` and, for deploy,
+  plain `status`. `verify` changes no service.
+- Again for a further unit or a new helper: units that are there keep their program and
+  journal, also if FILE no longer names them. During a roll it refuses. It changes neither
+  the login nor `hands_over` of a unit: go back first, and remove its directory as root.
+- **What this protects** is the journal, and with it the way back: a new program cannot
+  write what it is put back to. It is no wall against the hub's login, which can stop its
+  own services, start others and give the helper any program. So the console is refused
+  here. It keeps its own login and `install console FILE`.
+
+**The move**, as the login. For bridge, builder and tester choose a time when nothing runs
+on them: the single service ends its work with systemd's own limit.
+
+1. `install pair UNIT`. If the staged program is not the one that root installed, it wants
+   its `--release COMMIT.BUILD` and gives it to the helper while the single service runs on.
+   Then it stops that one, starts the selected slot and asks the helper for `ready to roll`.
+   A slot that is not ready within `wait_seconds` is stopped, and the single service runs again.
+2. Then add the unit to the staged agent, not before, and restart it. The agent reads the
+   journal of each unit that it has, and would roll a unit that is no pair:
+
+   ```toml
+   [program.deploy-agent.settings.agent.units.lander]
+   helper = "/opt/hgl-v3/units/lander/hgl-ai-deploy"
+   stage = "/opt/hgl-v3/units/lander/stage"
+   binary = "/opt/hgl-v3/units/lander/bin/lander"
+   artifact = "compile/hgl-ai-land"
+   service = true                    # false for deploy itself
+   ```
+
+From then on deploy alone replaces the program, and `stage` refuses to. Settings are staged
+as before: name the staged program, `.local/share/hgl-v3/services/bin/UNIT`. `install pair
+UNIT` again writes changed figures into the services, without a restart.
+
+**The way back**: take the unit out of the agent's settings, restart the agent, then `install
+pair UNIT --back`. The single service gets the program that the pair has now. It refuses
+during a roll, and while an old process of the pair still works. A pair whose new version is
+broken where deploy cannot put it back goes this way too: back, stage the fix, and `install
+pair UNIT --release COMMIT.BUILD`.
+
+**Deploy itself** has a helper and no pair: `serve` and the agent end with status 75 once
+their program is replaced, and systemd starts the new one. If the agent does not get ready
+within `agent_start_seconds`, `hgl-v3-deploy-agent-back.service` puts the version before back,
+only while the helper has the version that the agent noted beside its lock (`LOCK.rolling`)
+before it installed it. Its first program here must say `READY=1` (#4088).
+
+`[limits.pair]` of a stage has the figures. They go into the services with the next `install
+pair`, and doctor shows them:
+
+| Figure | Default | Of |
+| --- | --- | --- |
+| `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
+| `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
+| `agent_start_seconds` | 300 | How long deploy's agent may take to get ready. |
+| `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
+
+Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and
+the agent's `reboot` helper, which nothing here supplies.
+
 ## Host changes
 
 List other host labels in `other_hosts`. To revoke one, remove it from

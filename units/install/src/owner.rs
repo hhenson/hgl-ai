@@ -26,6 +26,7 @@ use std::{
 };
 
 mod console;
+mod pairs;
 mod sudo;
 
 /// Set by a signal to stop. A run then ends at its next step, and still

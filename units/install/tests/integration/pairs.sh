@@ -1,0 +1,355 @@
+#!/bin/sh
+# From a single service to its pair and back (hgl-ai#4069), with the built installer,
+# deploy's real helper and a real `systemd --user` of UID 1. Inside a mapped-root tree only.
+# The host is played: it has its own /opt, /etc and /usr/local, and a sudo that lets the
+# login run the lines of the installed rules and nothing else. Nothing polls: each wait is
+# for systemd's answer or for a program that writes to a pipe.
+set -eu
+if [ "$1" != inside ] && [ "$1" != there ]; then
+    [ "$(id -u)" = 0 ]
+    group=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/pairs-$$
+    mkdir "$group"
+    trap 'find "$group" -depth -type d -exec rmdir {} +' EXIT
+    unshare --mount --pid --fork --kill-child --mount-proc sh "$0" inside "$group" "$@"
+    exit
+fi
+if [ "$1" = inside ]; then
+    group=$2 case=$3 from=$4 program=$5 helper=$6
+    # Root's own directories up to `/`, which in this namespace the host's are not.
+    root=/mnt
+    mount -t tmpfs -o mode=755 tmpfs $root
+    cd $root
+    umask 022
+    mkdir -p usr/local/bin etc/sudoers.d opt proc sys dev run/user run/systemd/system tmp \
+        var/lib/systemd/linger var/tmp root t/real t/units t/given
+    for dir in /usr/*; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$dir" != /usr/local ] || continue
+        mkdir ".$dir"
+        mount --rbind "$dir" ".$dir"
+    done
+    for link in bin sbin lib lib64; do
+        if [ -L "/$link" ]; then cp -P "/$link" .; fi
+    done
+    for file in passwd group nsswitch.conf ld.so.cache alternatives machine-id; do
+        cp -RP "/etc/$file" etc/
+    done
+    for dir in proc sys dev; do mount --rbind "/$dir" $dir; done
+    chmod 1777 tmp var/tmp
+    chmod 700 root
+    mkdir -m 700 run/user/1
+    chown 1:1 run/user/1
+    cp "$program" t/hgl-ai-install
+    cp -R "$helper" t/helper
+    cp "$0" t/pairs.sh
+    cp -R "$from" t/home
+    # The fixture's own home is where another UID may not be able to go.
+    grep -rlF "$from" t/home | while read -r file; do sed -i "s|$from|/t/home|g" "$file"; done
+    login=$(id -nu 1)
+    sed -i "s/^user='.*'/user='$login'/" t/home/*.toml
+    mkdir -p t/home/.local/state/hgl-v3/logs
+    chmod 700 t/home/.local/state t/home/.local/state/hgl-v3 t/home/.local/state/hgl-v3/logs
+    chown -R 1:1 t/home "$group"
+    touch "var/lib/systemd/linger/$login"
+
+    # The host's system manager knows nothing of this login's manager.
+    cp /usr/bin/systemctl t/real/
+    cat > t/systemctl <<'SCRIPT'
+#!/bin/sh
+case $1 in
+    --system) [ "$*" = "--system is-active --quiet user@1.service" ] ;;
+    *) exec /t/real/systemctl "$@" ;;
+esac
+SCRIPT
+    cp /usr/bin/setpriv t/real/
+    chmod 4755 t/real/setpriv
+    cat > t/sudo <<'SCRIPT'
+#!/bin/sh
+[ "$1 $2" = "-n --" ] || exit 2
+shift 2
+exec /t/real/setpriv --reuid=0 --regid=0 --clear-groups -- /t/allowed "$(id -nu)" "$@"
+SCRIPT
+    cat > t/allowed <<'SCRIPT'
+#!/bin/sh
+login=$1
+shift
+grep -Fxq "$login ALL=(root) NOPASSWD: NOSETENV: $*" /etc/sudoers.d/hgl-v3-units ||
+    { echo "sudo: $login may not run $*" >&2; exit 1; }
+exec "$@"
+SCRIPT
+    # Of runuser, without the host's PAM.
+    cat > t/runuser <<'SCRIPT'
+#!/bin/sh
+[ "$1 $3" = "-u --" ] || exit 2
+uid=$(id -u "$2")
+shift 3
+exec setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"
+SCRIPT
+    for tool in systemctl sudo runuser; do
+        chmod 755 "t/$tool" t/allowed
+        path=$(readlink -f "/usr/bin/$tool" || readlink -f "/usr/sbin/$tool")
+        [ -e "$path" ] || path=$(readlink -f "/usr/sbin/$tool")
+        mount --bind "t/$tool" ".$path"
+    done
+    exec chroot $root /bin/sh /t/pairs.sh there "$group" "$case"
+fi
+
+group=$2 case=$3
+cd /t
+base=/opt/hgl-v3/units
+units=/t/home/.config/systemd/user
+for target in basic default; do echo '[Unit]' > "units/$target.target"; done
+(cd /usr/lib/systemd/user && cp shutdown.target exit.target systemd-exit.service /t/units)
+printf '[Socket]\nListenStream=%%t/bus\n' > units/dbus.socket
+cat > units/dbus.service <<'UNIT'
+[Unit]
+Requires=dbus.socket
+[Service]
+Type=notify
+ExecStart=/usr/bin/dbus-daemon --session --address=systemd: --nofork --nopidfile --systemd-activation
+UNIT
+cat > units/up.service <<'UNIT'
+[Unit]
+Requires=dbus.service
+After=dbus.service
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo up > /t/home/ran'
+UNIT
+printf '[Unit]\nWants=up.service\n' > units/default.target
+
+login() {
+    env -i PATH=/usr/bin:/bin HOME=/t/home XDG_RUNTIME_DIR=/run/user/1 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1/bus \
+        SYSTEMD_UNIT_PATH="$units:/t/units" \
+        setpriv --reuid=1 --regid=1 --clear-groups -- "$@"
+}
+ctl() { login systemctl --user "$@"; }
+install() { login /t/hgl-ai-install install "$@"; }
+release() { printf '%040d.20261218-161000-2b3c4d' "$1"; }
+fail() { echo "$*" >&2; exit 1; }
+# The first argument is in the words of the refusal.
+refuse() {
+    words=$1
+    shift
+    if "$@" > out 2>&1; then fail "unexpected success: $*"; fi
+    grep -F -- "$words" out || fail "not refused with: $words"
+}
+# A program that says when it starts. `bad` never gets ready in a pair. The others end with
+# the number that they are given.
+image() {
+    cat > "given/$1" <<PROGRAM
+#!/bin/sh
+echo $1 > "\$HOME/ran"
+[ $1 != bad ] || [ -z "\${NOTIFY_SOCKET:-}" ] || exit 1
+[ -n "\${NOTIFY_SOCKET:-}" ] || exec tail -f /dev/null
+exec systemd-notify --ready --exec ';' -- sh -c 'read -r end < "\$HOME/end"; exit "\$end"'
+PROGRAM
+}
+sum() { sha256sum "$1" | cut -d' ' -f1; }
+# The next program that started.
+next() {
+    read -r ran <&5
+    [ "$ran" = "$1" ] || fail "$ran started, not $1"
+}
+stage() {
+    sed "s|^path=.*|path='/t/given/$1'|; s|^sha256=.*|sha256='$(sum "given/$1")'|" \
+        "home/$app.toml" > stage.toml
+    [ -z "${2:-}" ] || sed -i "s|^sha256=.*|&\nreplace=true|" stage.toml
+    login /t/hgl-ai-install install stage < stage.toml
+}
+# A version by the helper, as deploy's agent installs it.
+roll() {
+    cp "given/$1" "$base/$unit/stage/program"
+    printf '%s\n' "$(release "$2")" > "$base/$unit/stage/commit"
+    chown 1 "$base/$unit/stage/program" "$base/$unit/stage/commit"
+    "$base/$unit/hgl-ai-deploy" check
+    "$base/$unit/hgl-ai-deploy" --reserved install < "$base/$unit/bin/$unit"
+}
+has() {
+    cmp "given/$1" "$base/$unit/bin/$unit"
+    "$base/$unit/hgl-ai-deploy" status > out
+    grep -Fx "installed $(release "$2")" out
+}
+runs() {
+    ctl is-active --quiet "$1"
+    ctl is-enabled --quiet "$1"
+}
+rests() {
+    [ "$(ctl show -P ActiveState "$1")" = inactive ] || fail "$1 is not idle"
+    if ctl is-enabled --quiet "$1"; then fail "$1 is enabled"; fi
+}
+# Root's file, for the program that is given.
+pairs() {
+    (cd helper && sha256sum common.sh hgl-ai-deploy pair.sh systemd-user-pair) > sums
+    cat > /root/pairs.toml <<FILE
+account = '$(id -nu 1)'
+[helper]
+path = '/t/helper'
+sha256 = '$(sum sums)'
+[unit.$unit]
+path = '/t/given/$1'
+sha256 = '$(sum "given/$1")'
+release = '$(release "$2")'
+FILE
+    # The owner's command, as the README has it.
+    sh -euc 'umask 077; dir=$(mktemp -d /root/pairs.XXXXXXXX)
+cp -- "$1" "$dir/install"; cp -- "$2" "$dir/pairs.toml"; cd "$dir"
+printf "%s  install\n%s  pairs.toml\n" "$3" "$4" | sha256sum -c --strict
+chmod 700 install; ./install install pairs pairs.toml' pairs hgl-ai-install /root/pairs.toml \
+        "$(sum hgl-ai-install)" "$(sum /root/pairs.toml)" > said 2>&1 || { cat said >&2; exit 1; }
+    cat said
+}
+
+for version in one two three bad; do image $version; done
+mkfifo home/ran home/end
+chown 1 home/ran home/end
+exec 5<> home/ran 6<> home/end
+sh -c 'echo $$ > "$1/cgroup.procs"; shift; "$@"; echo ended >&5' boot "$group" \
+    env -i PATH=/usr/bin:/bin HOME=/t/home XDG_RUNTIME_DIR=/run/user/1 \
+    SYSTEMD_UNIT_PATH="$units:/t/units" SYSTEMD_LOG_TARGET=console SYSTEMD_LOG_LEVEL=info \
+    setpriv --reuid=1 --regid=1 --clear-groups -- \
+    /usr/lib/systemd/systemd --user > manager.log 2>&1 &
+trap 'code=$?; [ $code = 0 ] || { ctl status --lines=0 'hgl-v3-*'; cat manager.log out home/.local/state/hgl-v3/logs/*; } >&2' EXIT
+next up
+
+case $case in
+bridge)
+    app=bridge unit=bridge
+    single=hgl-v3-bridge.service a=hgl-v3-bridge-a.service b=hgl-v3-bridge-b.service
+    stage one
+    ctl enable --now $single
+    next one
+    refuse 'Root makes it once' install pair bridge
+
+    # Root's step touches no service, and a second run changes nothing.
+    pairs one 1
+    runs $single
+    has one 1
+    find $base/bridge -printf '%P %m %U\n' | sort > before
+    pairs two 2
+    has one 1
+    grep -F "$base/bridge: as it was" said
+    find $base/bridge -printf '%P %m %U\n' | sort | cmp - before
+    sed -i "s/^sha256 = .*/sha256 = '$(sum stage.toml)'/" /root/pairs.toml
+    refuse 'not the reviewed' ./hgl-ai-install install pairs /root/pairs.toml
+    # The login has these words alone.
+    refuse 'may not run' login sudo -n -- $base/bridge/hgl-ai-deploy check
+
+    install pair bridge
+    next one
+    runs $a
+    rests $single
+    rests $b
+    install pair bridge > out 2>&1
+    grep -F 'runs as a pair already' out
+    login /t/hgl-ai-install doctor --json > doctor.json || :
+    jq -e '.[] | select(.name == "bridge service") | .level == "ok"' doctor.json
+    grep -F 'slot a of its pair' doctor.json
+
+    # Deploy rolls it from now on, and a stage does not.
+    roll two 2
+    $base/bridge/hgl-ai-deploy start-b
+    next two
+    $base/bridge/hgl-ai-deploy drain
+    ctl stop $a
+    runs $b
+    has two 2
+    refuse 'runs as a pair' stage three replace
+
+    # Back, with the version that deploy brought.
+    install pair bridge --back
+    next two
+    runs $single
+    cmp given/two home/.local/share/hgl-v3/services/bin/bridge
+    [ ! -e "$units/$a" ] && [ ! -e "$units/$b" ]
+
+    # The single service went on alone. The pair starts with its version.
+    ctl stop $single
+    stage three replace
+    ctl start $single
+    next three
+    refuse 'Name its commit and build' install pair bridge
+    runs $single
+    install pair bridge --release "$(release 3)"
+    next three
+    runs $b
+    rests $single
+    has three 3
+
+    # One that does not get ready there: the single service runs again.
+    install pair bridge --back
+    next three
+    ctl stop $single
+    stage bad replace
+    ctl start $single
+    next bad
+    refuse 'the single service runs again' install pair bridge --release "$(release 4)"
+    next bad
+    next bad
+    runs $single
+    rests $a
+    rests $b
+    # The fix is a new version, by the same way.
+    ctl stop $single
+    stage two replace
+    ctl start $single
+    next two
+    install pair bridge --release "$(release 5)"
+    next two
+    runs $b
+    has two 5
+    ;;
+agent)
+    app=deploy-agent unit=deploy
+    single=hgl-v3-deploy-agent.service a=hgl-v3-deploy-agent-a.service
+    back=hgl-v3-deploy-agent-back.service marker=/t/home/agent.lock.rolling
+    stage one
+    ctl enable --now $single
+    next one
+    pairs one 1
+    install pair deploy
+    next one
+    runs $a
+    rests $single
+    [ ! -e "$units/hgl-v3-deploy-agent-b.service" ]
+
+    # It ends for a new version by itself, and runs that one.
+    echo "$(release 2)" > $marker
+    roll two 2
+    echo 75 >&6
+    next two
+    ctl start $a
+    [ "$(ctl show -P Result $a)" = success ]
+    has two 2
+    rm $marker
+
+    # The next version does not start, so the one before comes back.
+    # The marker's last byte may be missing.
+    release 3 > $marker
+    roll bad 3
+    echo 75 >&6
+    next bad
+    next two
+    ctl start $a $back
+    runs $a
+    has two 2
+
+    # It puts back nothing else: no order, another version, or one back already.
+    ctl start $back
+    has two 2
+    roll three 4
+    ctl start $back
+    has three 4
+    rm $marker
+    ctl start $back
+    has three 4
+    ctl restart $a
+    next three
+
+    install pair deploy --back
+    next three
+    runs $single
+    cmp given/three home/.local/share/hgl-v3/services/bin/deploy-agent
+    [ ! -e "$units/$a" ] && [ ! -e "$units/$back" ]
+    ;;
+esac
