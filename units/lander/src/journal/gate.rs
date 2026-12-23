@@ -10,7 +10,7 @@ use crate::{
     git::full_head,
     history,
     review_facts::MainFact,
-    review_judge::{Judgement, Outcome, judge},
+    review_judge::{Judgement, Limits, Outcome, judge_with},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -73,6 +73,8 @@ pub struct Gate<'a> {
     /// The labels that keep a pull request from landing, as they are in force
     /// at each call.
     pub hold_labels: &'a dyn Fn() -> Vec<String>,
+    /// The review judge's figures.
+    pub limits: Limits,
     pub unit: &'a str,
     /// The owner's rows that chose the unit, if they did (`plan::unit_of`).
     pub rows: Option<&'a Value>,
@@ -93,16 +95,21 @@ pub(super) struct Decision {
     questions: Questions,
     risk: risk::At,
     holds: Vec<String>,
+    limits: Limits,
 }
 
-fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>) -> Judgement {
-    judge(policy, &facts.change, &facts.receipts)
+fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>, limits: &Limits) -> Judgement {
+    judge_with(policy, &facts.change, &facts.receipts, limits)
 }
 
-async fn assess(hub: &dyn Hub, facts: &Checked<'_>) -> Result<(Judgement, PolicyDoc)> {
-    let policy = PolicyDoc::read(hub).await;
+async fn assess(
+    hub: &dyn Hub,
+    facts: &Checked<'_>,
+    limits: &Limits,
+) -> Result<(Judgement, PolicyDoc)> {
+    let policy = PolicyDoc::read(hub, limits).await;
     let rules = policy.as_ref().map_err(String::as_str);
-    let review = facts.require_review(rules, judged(rules, facts))?;
+    let review = facts.require_review(rules, judged(rules, facts, limits), limits)?;
     let rules = policy.map_err(anyhow::Error::msg)?;
     require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
     Ok((review, rules))
@@ -202,10 +209,11 @@ impl Decision {
     }
 
     async fn verify_rules(&self, hub: &dyn Hub, facts: &Checked<'_>) -> Result<PolicyDoc> {
-        let (current, rules) = assess(hub, facts).await?;
+        let (current, rules) = assess(hub, facts, &self.limits).await?;
         ensure!(
             current == self.review,
-            "rules changed during gate ({current})"
+            "rules changed during gate ({})",
+            current.shown(&self.limits)
         );
         Ok(rules)
     }
@@ -412,7 +420,7 @@ impl Gate<'_> {
             st.take(7, require_unheld(&labels.pr.current, &holds));
         }
         let names = risk.as_ref().map(|(_, labels)| &labels.issue.current[..]);
-        let policy = PolicyDoc::read(hub).await;
+        let policy = PolicyDoc::read(hub, &self.limits).await;
         let writer_family = policy
             .as_ref()
             .is_ok_and(PolicyDoc::may_count_writer_family);
@@ -443,12 +451,12 @@ impl Gate<'_> {
             let rules = policy.as_ref().map_err(String::as_str);
             // Unread labels are not `unknown`, which a rule can accept: without
             // the document the review is not judged and a finding ends nothing.
-            let judged = names.map(|_| judged(rules, facts));
+            let judged = names.map(|_| judged(rules, facts, &self.limits));
             let open = facts.unanswered_finding(rules, judged.as_ref());
             if let Some(judged) = judged {
                 let unread = matches!(judged.outcome, Outcome::Unreadable(_))
-                    .then(|| format!("the review is not judged: {judged}"));
-                review = st.take(2, facts.require_review(rules, judged));
+                    .then(|| format!("the review is not judged: {}", judged.shown(&self.limits)));
+                review = st.take(2, facts.require_review(rules, judged, &self.limits));
                 if let Some(why) = unread {
                     st.take::<()>(1, Err(anyhow::Error::msg(why)));
                 }
@@ -566,6 +574,7 @@ impl Gate<'_> {
             questions,
             risk,
             holds,
+            limits: self.limits,
         };
         st.take(5, decision.verify_work(hub).await);
         let ruled = decision.verify_rules(hub, &facts).await;
