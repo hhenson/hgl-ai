@@ -15,7 +15,7 @@ async fn a_binding_whose_save_failed_is_no_task_and_is_held_again() {
     let rig = Rig::unbound(World::new()).await.restarted().await;
     rig.idle().await;
     let hub = rig.bus.connect(ROLE);
-    let bind_it = || rig.ingress.risk.bind(&hub, "alpha", 40, 12);
+    let bind_it = || rig.ingress.docs.risk.bind(&hub, "alpha", 40, 12);
     // The fence ends, and the hub does not have the binding.
     drop(bind_it().await.unwrap().unwrap());
     rig.idle().await;
@@ -115,13 +115,18 @@ async fn a_label_that_an_event_shows_before_the_attempt_finds_the_issue_is_remem
     rig.idle().await;
     rig.world(|w| w.comments = vec![json!({"id":9,"body":"closes #41"})]);
     let begun = rig.bus.gate(&format!("wrote:{DOC}"));
-    rig.ingress.risk.read_asked("alpha", 40, "a");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "a");
     begun.reached().await;
     // The event comes and ends, and the forge shows no label after it.
     let hub = rig.bus.connect(ROLE);
     let issue = risk::Subject::Issue(41);
     let names = [json!("risk-high")];
-    let event = rig.ingress.risk.before(&hub, "alpha", issue, &names).await;
+    let event = rig
+        .ingress
+        .docs
+        .risk
+        .before(&hub, "alpha", issue, &names)
+        .await;
     drop(event.unwrap());
     begun.open();
     let mut rig = rig;

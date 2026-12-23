@@ -14,10 +14,10 @@ A package of its own: the root workspace does not see it, and it links no crate 
 | `hub::relay` | The hub of a command in a control seat's turn: its bridge's relay. |
 | `lease` | One holder and fenced writes for a unit's JSON object document. |
 | `clock` | Every time and wait; `UtcClock`, and `ScriptedClock` for tests; the compact stamp. |
-| `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`. |
-| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record. |
+| `settings` | `[<unit>]` of `hgl-ai/host.toml`, or `HGL_AI_HOST_FILE`; `[kit]`, the kit's own in every unit. |
+| `service` | `up`, `health` with the `id` of the process's `up`, `override` with `skip` and `unskip` at each version the unit provides (`override_versions`, v1 by default), the aside documents; an override's claim and record; `alive`, the sign that it runs; `READY=1` to systemd. |
 | `command` | `--json`, `--request FILE`, `health`, exit codes 0, 1, 2, 3, 10; `command::hub`, the hub of a command. |
-| `way` | The override, its record, a message set aside, the reply, health, up. |
+| `way` | The override, its record, a message set aside, the reply, health, up, alive. |
 | `log` | `tracing` to standard error, filtered by `HGL_AI_LOG`. |
 | `testing` | `hub_suite`, `schema`, `player`, `command_player`, `contract`, `relay`; `hub_process` and `layout`, a real `nats-server` with the layout of the `hub.toml` files applied. |
 
@@ -143,6 +143,52 @@ The marks are read on connecting. After a change of the layout a unit connects a
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
 notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
 
+## The sign that a service runs
+
+A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
+`alive_every`, from a task of its own, until it ends. It proves that the process runs and
+reaches the hub, not that its work goes on: that is `req.<unit>.health`. A reader takes it as
+silent once `at` is older than three times `every_s`. `Alive::name(unit, host)` is its name.
+
+```toml
+[kit]
+alive_every = "60s"   # the default; from 1s to 600s
+```
+
+- The table is read again at each beat, so a change needs no restart. A bad value keeps the
+  last good one. The value in force is `every_s` of the record.
+- A write that fails is logged and tried at the next beat. While one fails, or the setting is
+  refused, health has the warning `alive`.
+- Of two processes of a unit on one host both write, and the last one stands; `id` is that of
+  its `up`. A host with no name has no record.
+- A document there that is no `alive.v1` is the unit's own and is left: a builder with an
+  identity per host has one, and so no sign of the kit's.
+- A unit that consumes `alive.v1` reads `doc.*.alive.>`: these keys of each unit's bucket and
+  no other. The harness gives it the examples under the names that their values have.
+
+## Ready, for systemd
+
+Under `Type=notify` a service sends `READY=1` to `NOTIFY_SOCKET` once: when it takes its
+requests and no check of its health fails. A warning does not hold it up. Until then health
+is asked again every `ready_every`, and health has the warning `ready` with what fails and
+the wait in force. Without `NOTIFY_SOCKET`, as under `Type=exec` and on macOS, nothing
+changes.
+
+```toml
+[kit]
+ready_every = "5s"   # the default; from 1s to 60s
+```
+
+- The table is read again at each try, so a change needs no restart. A bad value keeps the
+  last good one.
+- systemd ends a start that is not ready in `TimeoutStartSec`. So a unit whose check fails
+  until someone mends it does not stay up under `Type=notify`, and its own way out is not
+  served for longer than that.
+- `command::main` takes `NOTIFY_SOCKET` out of the environment, so no program that the
+  service starts has it. A program with a `main` of its own passes it on; systemd drops what
+  such a child sends (`NotifyAccess=main`, the default of `Type=notify`).
+- `Service::notify_socket` gives a test its own socket.
+
 ## Tests from a pack
 
 The kit's test programs run from a pack with no checkout, which may be read-only:
@@ -203,7 +249,7 @@ The kit's own documents, which no other unit reads (`units/README.md`, rule 8):
 | --- | --- |
 | `doc.<unit>.request-host.<kind>.<id>` | The first choice of host for a shared request and whether it was passed, so a redelivery follows the same decision. |
 | `doc.<unit>.request-claim.<kind>.<id>` | What was first decided of a request of the unit's own, taken in time or refused as late, with the digest of its fixed envelope and body and its place: written once, before the unit is asked or the refusal is sent, so of two deliveries the first to write decides for both. One taken goes to the unit again however late it comes, as where the unit stopped before the hub had its answer; another request under its id is refused. One refused as late and asked again, a later record, is decided anew. Kept, as the other documents of a request are: a purge would leave a marker of its size under the same key. |
-| `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. |
+| `doc.<unit>.override-claim.<id>` | An override's first write: a refusal (late, or no override), which is spent; or the claim to act, with the fixed envelope, the body and the event's id; then that its record is published. A unit's way that answers not yet (`Unit::way_or_later`) leaves the claim with no record and no reply, and is asked again each `Service::retry`, until it is done or refused. |
 | `doc.<unit>.override.<id>` | Its record (`override-record.v1`), written once, also of a refusal of a well-formed override; `evt.<unit>.override` is published from it. |
 | `doc.<unit>.aside.<id>` | A message set aside (`aside.v1`), and `accepted_at`, when the hub took it. An `unskip` takes it by revision once the `skip` that set it down has a published `done` record of it, under an attempt and a lease that it renews while the unit has the message. An attempt whose lease is taken over or ends unrenewed stops the unit's work, whose hub refuses the effects that start from then on; another takes over a retry after the lease ends. An effect started in the lease that the hub applies more than a retry later may land after the takeover: a unit keys a message's work by its id. The aside must hold the message that its key names. It writes `given` or `refused` before its record. |
 | `doc.<unit>.stuck.<id>` | A message that the unit could not get past, whole at its place, when the hub took it, and its delivery's state: `stuck`, `trying`, `past`, `aside`, `termed`. It names the consumer whose delivery it is; only that consumer's settlement moves it on. Each step is put-if-revision; `past` is written before the delivery is acknowledged, and `termed` after it is terminated. A `skip` is done once it is `termed`, or the hub says the delivery is settled. |

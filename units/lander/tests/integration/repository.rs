@@ -210,6 +210,12 @@ async fn a_release_cut_lands_only_with_its_release_steps() -> Result<()> {
         .await;
         let main = fleet.on(MAIN).await?;
         assert_eq!(landed(&hub), lands, "{path}");
+        if !lands {
+            // The owner is told which rule refused the pass (#3551).
+            let last = stated(&hub, STATUS).pop().unwrap();
+            let (_, why) = row(&last, 5);
+            assert!(why.contains("[release] steps did not pass"), "{why}");
+        }
         assert_eq!(main != fleet.rig.staged.main, lands, "{path}");
         assert_eq!(fleet.gates.lock().unwrap().len(), 1);
         running.stop().await?;

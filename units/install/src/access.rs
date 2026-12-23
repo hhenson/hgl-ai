@@ -4,6 +4,7 @@
 //! Secrets go through pipes alone: never a command line, a message or a log.
 use crate::{
     forge::rights::PROBES,
+    limits::Limits,
     sys::{Cmd, System},
     worker::{May, Visible},
 };
@@ -13,6 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Marks the users that this command made. It never takes over another one.
@@ -71,6 +73,10 @@ pub struct Request {
     pub database: PathBuf,
     /// So many of the newest rows of an activity feed are compared.
     pub feed_rows: u32,
+    #[serde(default)]
+    pub limits: Limits,
+    /// Whether this run removes the workers' earlier tokens, which takes a password.
+    pub retires: bool,
     pub hook: Hook,
 }
 
@@ -148,17 +154,23 @@ pub struct Api<'a> {
     sys: &'a dyn System,
     base: &'a str,
     admin: Admin,
+    limits: Limits,
 }
 
 impl<'a> Api<'a> {
     /// As the user of `token`.
-    pub fn of(sys: &'a dyn System, base: &'a str, token: &str) -> Self {
+    pub fn of(sys: &'a dyn System, base: &'a str, token: &str, limits: Limits) -> Self {
         let admin = Admin {
             name: String::new(),
             token: token.to_owned(),
             password: String::new(),
         };
-        Self { sys, base, admin }
+        Self {
+            sys,
+            base,
+            admin,
+            limits,
+        }
     }
 
     /// Every repository that this user sees and what it may do there, or `None`
@@ -250,11 +262,23 @@ impl<'a> Api<'a> {
 
     fn ask(&self, text: String) -> Result<(u16, Value)> {
         let cmd = Cmd::new("curl")
-            .args(["-q", "-sS", "--noproxy", "*", "--max-time", "30"])
+            .args(["-q", "-sS", "--noproxy", "*", "--max-time"])
+            .arg(self.limits.call_seconds.to_string())
             .args(["--write-out", "\\n%{http_code}", "--config", "-"])
-            .bounded_output(4 << 20)
+            .bounded_output(self.limits.answer())
+            .time_limit(Some(self.limits.call()))
             .secret(text);
-        let out = self.sys.run(&cmd)?;
+        let out = self
+            .sys
+            .run(&cmd)
+            .with_context(|| format!("no answer of the forge at {}", self.base))?;
+        // curl's own words for its limit.
+        ensure!(
+            out.code != Some(28) && !out.timed_out,
+            "the forge at {} did not answer within {} s (call_seconds)",
+            self.base,
+            self.limits.call_seconds
+        );
         ensure!(out.ok(), "cannot reach the forge at {}", self.base);
         let (body, status) = out.stdout.rsplit_once('\n').context("no forge answer")?;
         let value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -317,8 +341,9 @@ pub fn may_merge(
     text: &str,
     repo: &str,
     main: &str,
+    limits: Limits,
 ) -> Result<Option<bool>> {
-    let api = Api::of(sys, base, token(text)?);
+    let api = Api::of(sys, base, token(text)?, limits);
     let branch = api
         .get(&format!("/repos/{repo}/branches/{main}"))?
         .with_context(|| format!("the forge shows no {main} of {repo}"))?;
@@ -345,8 +370,15 @@ impl Request {
     }
 
     fn token_file(&self) -> Result<Option<Admin>> {
-        use std::io::ErrorKind::NotFound;
-        if matches!(self.admin_token.symlink_metadata(), Err(e) if e.kind() == NotFound) {
+        use std::{io::ErrorKind::NotFound, os::unix::fs::MetadataExt};
+        let m = match self.admin_token.symlink_metadata() {
+            Err(e) if e.kind() == NotFound => return Ok(None),
+            m => m?,
+        };
+        // Of a run that ended before it wrote a name, so the forge has no administrator of it.
+        let own = m.is_file() && m.uid() == unsafe { libc::geteuid() };
+        if own && m.mode() & 0o777 == 0o600 && m.len() == 0 {
+            std::fs::remove_file(&self.admin_token)?;
             return Ok(None);
         }
         let dir = std::fs::File::open(self.admin_token.parent().context("bad path")?)?;
@@ -418,10 +450,10 @@ impl Request {
             "--must-change-password=false",
         ])?)?;
         ensure!(out.ok(), "the forge did not make the administrator {name}");
-        let old = self.earlier(sys)?;
+        let old = self.retires && !self.earlier(sys)?.is_empty();
         let token = self.generate(sys, name, "run", ADMIN_SCOPES)?;
         writeln!(file, "{token}")?;
-        if !old.is_empty() {
+        if old {
             let mut lines = out.stdout.lines();
             let password = lines
                 .find_map(|l| l.strip_prefix("generated random password is '"))
@@ -460,6 +492,7 @@ impl Request {
                 sys,
                 base: &self.api,
                 admin,
+                limits: self.limits,
             };
             if let Ok((status, _)) = api.call("GET", "/user", None) {
                 ensure!(
@@ -478,6 +511,10 @@ impl Request {
         [&self.lander, &self.adaptor, &self.worker]
     }
 
+    fn sql(&self, sys: &dyn System, query: &str) -> Result<Vec<Vec<String>>> {
+        crate::receiver::sql(sys, &self.database, query, self.limits.answer())
+    }
+
     /// The workers' tokens of another user than their own.
     fn earlier(&self, sys: &dyn System) -> Result<Vec<Old>> {
         let query = format!(
@@ -485,7 +522,7 @@ impl Request {
              where t.name glob '{EARLIER}*' and u.lower_name <> '{}' order by t.id",
             self.worker.name.to_lowercase()
         );
-        let rows = crate::receiver::sql(sys, &self.database, &query)?;
+        let rows = self.sql(sys, &query)?;
         rows.into_iter()
             .map(|row| match &row[..] {
                 [id, user, name] => Ok(Old {
@@ -518,6 +555,45 @@ impl Request {
             self.earlier(api.sys)?.is_empty(),
             "the forge still has an earlier token of the workers"
         );
+        self.forget_password(&api.admin)?;
+        self.unused(api.sys)
+    }
+
+    /// Nothing needs the administrator's password any more.
+    fn forget_password(&self, admin: &Admin) -> Result<()> {
+        if admin.password.is_empty() {
+            return Ok(());
+        }
+        use std::io::Write;
+        // In place, so that no moment has no file: the name comes first, and stays.
+        let mut file = std::fs::File::options()
+            .write(true)
+            .open(&self.admin_token)?;
+        let kept = format!("{}\n{}\n", admin.name, admin.token);
+        file.write_all(kept.as_bytes())?;
+        file.set_len(kept.len() as u64)?;
+        Ok(file.sync_all()?)
+    }
+
+    /// The forge takes every token of the workers' user, and its login uses one. Which one,
+    /// this step cannot tell, so it removes none.
+    fn unused(&self, sys: &dyn System) -> Result<()> {
+        let query = format!(
+            "select t.name from access_token t join user u on u.id = t.uid \
+             where u.lower_name = '{}' order by t.id",
+            self.worker.name.to_lowercase()
+        );
+        let rows = self.sql(sys, &query)?;
+        let names: Vec<_> = rows.into_iter().flatten().collect();
+        if names.len() > 1 {
+            report!(
+                "{WARNING}the forge takes {} tokens of {} ({}), and its login uses one. To have one \
+                 alone, remove them all there and run this command again",
+                names.len(),
+                self.worker.name,
+                names.join(", ")
+            );
+        }
         Ok(())
     }
 
@@ -541,6 +617,7 @@ impl Request {
             sys,
             base: &self.api,
             admin,
+            limits: self.limits,
         };
         let me = api.get("/user")?.context("no forge user")?;
         ensure!(
@@ -552,15 +629,17 @@ impl Request {
     }
 
     fn answers(&self, sys: &dyn System) -> Result<()> {
-        let wait = self.wait.to_string();
+        let (wait, limits) = (self.wait.to_string(), self.limits);
+        let [between, call] = [limits.retry_seconds, limits.call_seconds].map(|n| n.to_string());
         // Without a login, also where the forge asks for one to read.
         let url = format!("{}/api/healthz", site(&self.api)?);
         let cmd = Cmd::new("curl")
             .args(["-q", "-sS", "--fail", "--noproxy", "*"])
-            .args(["--retry", &wait, "--retry-delay", "1"])
+            .args(["--retry", &wait, "--retry-delay", &between])
             .args(["--retry-connrefused", "--retry-max-time", &wait])
-            .args(["--max-time", "30", "--output", "/dev/null", "--url", &url])
-            .time_limit(Some(std::time::Duration::from_secs(self.wait + 60)));
+            .args(["--max-time", &call, "--output", "/dev/null", "--url", &url])
+            // The last try may start at the end of the wait.
+            .time_limit(Some(Duration::from_secs(self.wait) + limits.call()));
         ensure!(
             sys.run(&cmd)?.ok(),
             "the forge does not answer at {}",
@@ -596,8 +675,10 @@ impl Request {
             let text =
                 line("url", &url)? + &line("header", &format!("Authorization: Basic {login}"))?;
             let cmd = Cmd::new("curl")
-                .args(["-q", "-sS", "--fail", "--noproxy", "*", "--max-time", "30"])
+                .args(["-q", "-sS", "--fail", "--noproxy", "*", "--max-time"])
+                .arg(self.limits.call_seconds.to_string())
                 .args(["--output", "/dev/null", "--config", "-"])
+                .time_limit(Some(self.limits.call()))
                 .secret(text);
             ensure!(sys_ok(api.sys, &cmd)?, "the forge takes no push to {repo}");
             report!(
@@ -622,6 +703,12 @@ impl Request {
         ensure!(
             found["email"] == format!("{name}@{MAIL}") && found["is_admin"] != true,
             "the forge user {name} was not made by this command. v3 needs users of its own"
+        );
+        // Not at `--undo`, which only takes rights away.
+        ensure!(
+            self.step == Step::Undo || found["restricted"] == true,
+            "the forge user {name} is not restricted any more, so it sees more than it is \
+             given. Restrict it again on the forge"
         );
         Ok(true)
     }
@@ -668,22 +755,46 @@ impl Request {
         Ok(())
     }
 
-    fn hooks(&self, api: &Api, repo: &str) -> Result<Option<u64>> {
-        let mut found = None;
+    /// Who may write may approve too, unless the rule names those who may.
+    fn approvals(&self, repo: &str, rule: &Value) {
+        if rule["required_approvals"].as_u64().unwrap_or_default() == 0 {
+            return;
+        }
+        let named = listed(rule, "approvals_whitelist_username");
+        let open = rule["enable_approvals_whitelist"] != true;
+        let all = [&self.adaptor.name, &self.worker.name];
+        let may: Vec<_> = all
+            .into_iter()
+            .filter(|user| open || named.iter().any(|n| same(n, user)))
+            .map(String::as_str)
+            .collect();
+        if !may.is_empty() {
+            report!(
+                "{WARNING}an approval by {} would count for {} of {repo}. Name those who may \
+                 approve in its protection, without them",
+                may.join(" or "),
+                self.main
+            );
+        }
+    }
+
+    /// The webhooks for v3's adaptor, the newest last.
+    fn hooks(&self, api: &Api, repo: &str) -> Result<Vec<u64>> {
+        let mut found = Vec::new();
         for page in 1.. {
             let path = format!("/repos/{repo}/hooks?limit=50&page={page}");
             let all = api.get(&path)?.context("the forge lists no webhooks")?;
             let all = all.as_array().context("the forge lists no webhooks")?;
             for hook in all {
                 if hook["config"]["url"] == self.hook.url {
-                    ensure!(found.is_none(), "{repo} has two webhooks for v3's adaptor");
-                    found = hook["id"].as_u64();
+                    found.push(hook["id"].as_u64().context("a webhook has no id")?);
                 }
             }
             if all.is_empty() {
                 break;
             }
         }
+        found.sort();
         Ok(found)
     }
 
@@ -749,6 +860,7 @@ impl Request {
         for repo in &self.lander.repositories {
             let (_, rule) = self.rule(api, repo)?;
             self.merges(repo, &rule)?;
+            self.approvals(repo, &rule);
             let users = names(&rule);
             if users.iter().any(|n| same(n, &self.lander.name)) {
                 report!(
@@ -768,7 +880,9 @@ impl Request {
         // The adaptor and the workers may write where v3 does not land yet.
         for repo in &self.worker.writes {
             if !self.lander.repositories.contains(repo) {
-                self.merges(repo, &self.rule(api, repo)?.1)?;
+                let (_, rule) = self.rule(api, repo)?;
+                self.merges(repo, &rule)?;
+                self.approvals(repo, &rule);
             }
         }
         for repo in &self.worker.repositories {
@@ -786,7 +900,7 @@ impl Request {
             );
         }
         for repo in &self.adaptor.repositories {
-            let there = self.hooks(api, repo)?.is_some();
+            let there = !self.hooks(api, repo)?.is_empty();
             let state = if there { "is there" } else { "will be made" };
             report!("webhook of {repo} for v3's adaptor: {state}");
         }
@@ -943,14 +1057,33 @@ impl Request {
                 "config": {"url": self.hook.url, "content_type": "json", "secret": secret},
             });
             let path = format!("/repos/{repo}/hooks");
-            // The forge does not show a hook's secret, so give it again.
-            if let Some(id) = self.hooks(api, repo)? {
+            // Forgejo answers 200 to a new secret for a webhook that is there, and keeps the
+            // old one. So one with another secret gives way, after the new one is made.
+            let mut old = self.hooks(api, repo)?;
+            let mut good = None;
+            for id in &old {
+                let query = format!("select secret from webhook where id = {id}");
+                if self.sql(api.sys, &query)? == [[secret.as_str()]] {
+                    good = Some(*id);
+                }
+            }
+            if let Some(id) = good {
                 api.send("PATCH", &format!("{path}/{id}"), &body)?;
                 report!("webhook of {repo} for v3's adaptor is there");
             } else {
                 body["type"] = "forgejo".into();
                 api.send("POST", &path, &body)?;
                 report!("made the webhook of {repo} for v3's adaptor");
+            }
+            old.retain(|id| Some(*id) != good);
+            for id in old {
+                let path = format!("{path}/{id}");
+                let (status, _) = api.call("DELETE", &path, None)?;
+                ensure!(
+                    status == 204,
+                    "the forge answered {status} to DELETE {path}"
+                );
+                report!("removed its earlier webhook with another secret");
             }
         }
         Ok(())
@@ -1002,7 +1135,7 @@ impl Request {
         let again = "Remove the file, then run the same command again";
         let token = token(text)
             .map_err(|_| anyhow!("the file of {} holds no token. {again}", user.name))?;
-        let api = Api::of(sys, &self.api, token);
+        let api = Api::of(sys, &self.api, token, self.limits);
         let scopes: Vec<_> = user.scopes.split(',').collect();
         let (own, found) = api.call("GET", "/user", None)?;
         match own {
@@ -1043,6 +1176,20 @@ impl Request {
             if status == 403 {
                 lacks.push(scope);
             }
+        }
+        // A token that may not read users still shows its owner's own right, and to nobody
+        // but an administrator that of another.
+        if own == 403
+            && lacks.is_empty()
+            && let Some(repo) = user.repositories.first()
+        {
+            let path = format!("/repos/{repo}/collaborators/{}/permission", user.name);
+            let (status, _) = api.call("GET", &path, None)?;
+            ensure!(
+                status == 200,
+                "the file of {} holds another user's token. {again}",
+                user.name
+            );
         }
         Ok(lacks)
     }
@@ -1101,6 +1248,8 @@ mod tests {
         refuse: std::cell::Cell<&'static str>,
         /// The tokens with the name of the go-live's: number, user and name.
         tokens: RefCell<Vec<(u64, &'static str, &'static str)>>,
+        /// The names of those of the workers' own user.
+        own: RefCell<Vec<&'static str>>,
     }
 
     const TEMP: &str = "hgl-v3-tmp-1";
@@ -1146,6 +1295,7 @@ mod tests {
             }
             let mut rule = self.rule.borrow_mut();
             let mut hooks = self.hooks.borrow_mut();
+            let id = |hook: &Value| hook["id"].as_u64().unwrap();
             match (method, rest) {
                 (_, "branch_protections/main") if rule.is_null() => gone,
                 ("GET", "branch_protections/main") => (200, rule.clone()),
@@ -1159,12 +1309,31 @@ mod tests {
                 ("GET", "hooks") => (200, json!([])),
                 ("POST", "hooks") => {
                     let mut hook = body;
-                    hook["id"] = 5.into();
-                    hooks.push(hook);
+                    hook["id"] = hooks
+                        .iter()
+                        .map(id)
+                        .max()
+                        .map_or(5, |n| n.max(4) + 1)
+                        .into();
+                    // The newest first: nothing rests on their order.
+                    hooks.insert(0, hook);
                     (201, Value::Null)
                 }
-                ("PATCH", "hooks/5") => (200, Value::Null),
-                _ => gone,
+                (_, path) => {
+                    let known = |h: &Value| path == format!("hooks/{}", id(h));
+                    if !hooks.iter().any(known) {
+                        return gone;
+                    }
+                    match method {
+                        "DELETE" => {
+                            hooks.retain(|h| !known(h));
+                            (204, Value::Null)
+                        }
+                        // Forgejo says so also to a new secret, and keeps the old one.
+                        "PATCH" => (200, Value::Null),
+                        _ => gone,
+                    }
+                }
             }
         }
     }
@@ -1187,6 +1356,15 @@ mod tests {
                     out += &format!("4    {name} {name}@v3.invalid true\n");
                 }
                 return Ok(Output::success(out));
+            }
+            if cmd.program == "sqlite3" && line.contains(" from webhook ") {
+                let hooks = self.hooks.borrow();
+                let known = |h: &&Value| line.ends_with(&format!(" where id = {}", h["id"]));
+                let secret = &hooks.iter().find(known).unwrap()["config"]["secret"];
+                return Ok(Output::success(format!("{}\n", secret.as_str().unwrap())));
+            }
+            if cmd.program == "sqlite3" && line.contains("u.lower_name = 'v3-worker'") {
+                return Ok(Output::success(self.own.borrow().join("\n")));
             }
             if cmd.program == "sqlite3" {
                 assert!(line.contains("glob 'hgl-v3-worker-*'") && line.contains("<> 'v3-worker'"));
@@ -1216,7 +1394,8 @@ mod tests {
                     return Ok(Output::success("admintoken\n"));
                 }
                 assert!(line.contains(" --restricted") && !line.contains(" --admin"));
-                let user = json!({"email": word("--email"), "is_admin": false});
+                let user = json!({"email": word("--email"), "is_admin": false,
+                    "restricted": true});
                 self.users.borrow_mut().insert(word("--username"), user);
                 return Ok(Output::success("generated random password is 'pw'\n"));
             }
@@ -1224,7 +1403,7 @@ mod tests {
                 panic!("no request")
             };
             let text = std::str::from_utf8(text).unwrap();
-            if text.contains("request = \"DELETE\"") {
+            if text.contains("request = \"DELETE\"") && text.contains("/tokens/") {
                 // The forge takes no token here.
                 assert!(text.contains("user = \"hgl-v3-tmp-1:pw\"") && !text.contains("token adm"));
                 let mut tokens = self.tokens.borrow_mut();
@@ -1268,6 +1447,7 @@ mod tests {
             admins: RefCell::new(vec!["root1".into()]),
             refuse: Default::default(),
             tokens: Default::default(),
+            own: Default::default(),
             rule: RefCell::new(json!({
                 "enable_push": true, "enable_push_whitelist": true,
                 "push_whitelist_usernames": ["v2"], "required_approvals": 1,
@@ -1304,6 +1484,8 @@ mod tests {
             },
             database,
             feed_rows: 100,
+            limits: Limits::default(),
+            retires: true,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
                 events: vec!["issues".into()],
@@ -1341,6 +1523,22 @@ mod tests {
         assert_eq!(go(Step::Hook), ["POST /repos/o/one/hooks"]);
         assert_eq!(go(Step::Hook), ["PATCH /repos/o/one/hooks/5"]);
         assert_eq!(forge.hooks.borrow().len(), 2);
+        // Another secret takes a new webhook, and the earlier ones go after it is there.
+        forge.hooks.borrow_mut()[0]["config"]["secret"] = "other".into();
+        let new = ["POST /repos/o/one/hooks", "DELETE /repos/o/one/hooks/5"];
+        assert_eq!(go(Step::Hook), new);
+        // As a run leaves it that ends between the two.
+        let left = json!({"id": 4, "config": {"url": "http://127.0.0.1:9/h", "secret": "other"}});
+        forge.hooks.borrow_mut().push(left);
+        let new = ["PATCH /repos/o/one/hooks/6", "DELETE /repos/o/one/hooks/4"];
+        assert_eq!(go(Step::Hook), new);
+        let left: Vec<_> = forge
+            .hooks
+            .borrow()
+            .iter()
+            .map(|h| h["id"].clone())
+            .collect();
+        assert_eq!(left, [6, 1]);
 
         // The others who may push main, and the rest of its rule, stay.
         let rule = "PATCH /repos/o/one/branch_protections/main";
@@ -1441,9 +1639,28 @@ mod tests {
             assert!(said.contains(&format!("removed the token {name} of {user}")));
         }
         assert!(forge.tokens.borrow().is_empty());
+        // Nothing needs the password after that.
+        assert_eq!(file(), "hgl-v3-tmp-1\nadmintoken\n");
         assert_eq!(at(Step::Retire).unwrap(), "");
+        // One token of the workers' own user is the one in use. More are named.
+        forge.own.borrow_mut().push("hgl-v3-1");
+        assert_eq!(at(Step::Retire).unwrap(), "");
+        forge.own.borrow_mut().push("hgl-v3-2");
+        let said = at(Step::Retire).unwrap();
+        assert!(said.contains("takes 2 tokens of v3-worker (hgl-v3-1, hgl-v3-2)"));
         at(Step::Close).unwrap();
         assert!(!r.admin_token.exists());
+
+        // An undo removes none, so it keeps no password.
+        forge.tokens.borrow_mut().extend(old);
+        let (step, retires) = (Step::Open, false);
+        let undo = Request {
+            step,
+            retires,
+            ..r.clone()
+        };
+        undo.run(&forge).unwrap();
+        assert_eq!(file(), "hgl-v3-tmp-1\nadmintoken\n");
     }
 
     #[test]
@@ -1463,7 +1680,8 @@ mod tests {
         }
         let ask = |value: Value, status| {
             let forge = Branch(value, status);
-            may_merge(&forge, "http://f/api/v1", "tok9\n", "o/one", "main")
+            let limits = Limits::default();
+            may_merge(&forge, "http://f/api/v1", "tok9\n", "o/one", "main", limits)
         };
         let says = |may: bool| json!({"protected": true, "user_can_merge": may});
         assert_eq!(ask(says(true), 200).unwrap(), Some(true));
@@ -1473,6 +1691,59 @@ mod tests {
         assert!(ask(json!({"protected": true}), 200).is_err());
         assert!(ask(Value::Null, 404).is_err());
         assert!(ask(Value::Null, 401).is_err());
+    }
+
+    #[test]
+    fn an_approval_by_v3s_own_users_that_counts_is_named() {
+        let (_dir, forge, r) = setup();
+        let said = || {
+            crate::MESSAGES.set(Some(vec![]));
+            r.run(&forge).unwrap();
+            let said = crate::MESSAGES.take().unwrap();
+            said.into_iter().find(|l| l.contains("an approval by"))
+        };
+        let all = said().unwrap();
+        assert!(all.contains("by v3-forge or v3-worker would count for main of o/one"));
+        let set = |key: &str, value: Value| forge.rule.borrow_mut()[key] = value;
+        set("enable_approvals_whitelist", true.into());
+        set("approvals_whitelist_username", json!(["v2", "V3-Worker"]));
+        assert!(said().unwrap().contains("by v3-worker would count"));
+        set("approvals_whitelist_username", json!(["v2"]));
+        assert_eq!(said(), None);
+        set("enable_approvals_whitelist", false.into());
+        set("required_approvals", 0.into());
+        assert_eq!(said(), None);
+    }
+
+    #[test]
+    fn a_call_has_the_figures_of_the_landing_file() {
+        type Asked = (String, (Option<Duration>, u64));
+        struct Slow(RefCell<Vec<Asked>>);
+        impl System for Slow {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                self.0.borrow_mut().push((cmd.line(), cmd.limits()));
+                // curl's own end of a call that takes too long.
+                Ok(Output::failure(28, ""))
+            }
+        }
+        let (_dir, _forge, mut r) = setup();
+        r.limits = Limits {
+            call_seconds: 5,
+            retry_seconds: 2,
+            answer_mib: 1,
+            ..Limits::default()
+        };
+        let slow = Slow(Default::default());
+        let why = Api::of(&slow, "http://f/api/v1", "tok9", r.limits);
+        let why = why.get("/user").unwrap_err().to_string();
+        assert!(why.contains("within 5 s (call_seconds)"), "{why}");
+        r.answers(&slow).unwrap_err();
+        let asked = slow.0.take();
+        assert!(asked[0].0.contains(" --max-time 5 "), "{asked:?}");
+        assert_eq!(asked[0].1, (Some(Duration::from_secs(10)), 1 << 20));
+        assert!(asked[1].0.contains(" --retry-delay 2 "), "{asked:?}");
+        assert!(asked[1].0.contains(" --max-time 5 "), "{asked:?}");
+        assert_eq!(asked[1].1.0, Some(Duration::from_secs(7 + 10)));
     }
 
     #[test]
@@ -1561,14 +1832,23 @@ mod tests {
             ["read:repository"]
         );
 
-        // The workers' token may not even ask who it is.
+        // The workers' token may not even ask who it is. Its owner's own right shows it.
         r.worker.scopes = "write:repository".into();
+        let owner = "GET /repos/o/one/collaborators/v3-worker/permission";
+        let says = [("GET /user", 403), (branch, 422), (owner, 403)];
+        let why = r.lacks(&Token(says.into(), ""), &r.worker, "tok9");
+        let why = why.unwrap_err().to_string();
+        assert!(
+            why.contains("v3-worker holds another user's token"),
+            "{why}"
+        );
         for (own, branch_, wants) in [
             (403, 422, &[][..]),
             (403, 403, &["write:repository"]),
             (401, 500, &["write:repository"]),
         ] {
-            let says = Token([("GET /user", own), (branch, branch_)].into(), "");
+            let says = [("GET /user", own), (branch, branch_), (owner, 200)];
+            let says = Token(says.into(), "");
             assert_eq!(r.lacks(&says, &r.worker, "tok9").unwrap(), wants, "{own}");
         }
     }
@@ -1736,6 +2016,14 @@ mod tests {
             assert_eq!(admins(), ["root1", TEMP]);
             go(Step::Close).unwrap();
         }
+        // Killed before it wrote the name: the forge has no administrator of this run.
+        for step in [Step::Close, Step::Open] {
+            std::fs::write(file, "").unwrap();
+            std::fs::set_permissions(file, PermissionsExt::from_mode(0o600)).unwrap();
+            go(step).unwrap();
+            assert_eq!(file.exists(), step == Step::Open);
+        }
+        go(Step::Close).unwrap();
         // The forge makes the user or the token not: nothing stays either.
         for refuse in ["user create", "generate-access-token"] {
             forge.refuse.set(refuse);
@@ -1773,6 +2061,14 @@ mod tests {
             let r = Request { step, ..r.clone() };
             assert!(refused(&r).contains("was not made by this command"));
         }
+        // One that somebody gave the sight of every repository. An undo still works.
+        let mail = "v3-lander@v3.invalid";
+        let open = json!({"email": mail, "is_admin": false, "restricted": false});
+        forge.users.borrow_mut().insert("v3-lander".into(), open);
+        assert!(refused(&r).contains("v3-lander is not restricted any more"));
+        let step = Step::Undo;
+        Request { step, ..r.clone() }.run(&forge).unwrap();
+        forge.writes.take();
         forge.users.borrow_mut().clear();
         let mut one = r.clone();
         one.adaptor.name = "V3-Lander".into();

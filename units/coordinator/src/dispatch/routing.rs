@@ -18,6 +18,7 @@ use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod ask_again;
 mod contract_read;
 mod report;
 mod rerun;
@@ -125,6 +126,9 @@ struct Intent {
     rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    // The `main` that the head conflicts with, for a send-back's note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict: Option<String>,
     stamp: Option<Value>,
     answered: Option<u64>,
 }
@@ -147,6 +151,9 @@ pub(super) struct Order {
     supersedes: Option<String>,
     bind: bool,
     sent: bool,
+    // It repeats the request that it supersedes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    again: Option<ask_again::Again>,
 }
 
 fn control(rules: &Rules, role: &str) -> Option<Seat> {
@@ -192,6 +199,7 @@ impl Intent {
             reviewer: None,
             rule: None,
             text: None,
+            conflict: None,
             stamp: None,
             answered: None,
         }
@@ -265,6 +273,9 @@ impl Order {
         if let Some(old) = &self.supersedes {
             body["supersedes"] = json!(old)
         }
+        if let Some(again) = &self.again {
+            again.mark(&mut body);
+        }
         Draft::new("evt.coordinator.decision", body)
             .v(2)
             .id(&self.id)
@@ -277,8 +288,11 @@ impl Order {
             return Some(self.addressed(t, note));
         }
         if i.action == "sendback" {
-            let note = Draft::new("note.sendback", json!({"text":i.text}));
-            return Some(self.addressed(t, note));
+            let mut body = json!({"text":i.text});
+            if let Some(base) = &i.conflict {
+                body["conflict"] = json!({"base":base});
+            }
+            return Some(self.addressed(t, Draft::new("note.sendback", body)));
         }
         let title = match i.action.as_str() {
             "review" => "Review",
@@ -286,8 +300,9 @@ impl Order {
             "escalate" => "Review routing needs attention for",
             _ => return None,
         };
-        let mut body =
-            json!({"text":format!("[coord] {title} {}#{} at {}. {}",t.repo,i.pr,i.head,i.reason)});
+        let again = self.again.as_ref().map(ask_again::Again::text);
+        let mut body = json!({"text":format!("[coord] {title} {}#{} at {}. {}{}",
+            t.repo,i.pr,i.head,i.reason,again.unwrap_or_default())});
         if let Some(stamp) = &i.stamp {
             body["review"] = stamp.clone()
         }
@@ -561,6 +576,8 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
         let mut rev = rev.context("missing task pool")?;
+        // A repeated request takes its place before anything is judged by it.
+        rev = Box::pin(self.finish_review(hub, &mut j, rev, trigger)).await?;
         // The NOTE write can have succeeded just before a lost reply or
         // failed pool save. Recover its request even when today's policy
         // would choose a different reviewer, or the PR has moved on.
@@ -966,6 +983,7 @@ impl Dispatch {
                         supersedes,
                         bind,
                         sent: false,
+                        again: None,
                     }
                 });
                 *j.row.routing.slot(slot) = next.clone();

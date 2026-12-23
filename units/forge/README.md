@@ -14,6 +14,7 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
 - `forgejo.rs` closing references, `tier_issue`, `issue_labels` and
   `label_history`, and the owner rule of `crates/gh/src/tier.rs`
+- `forgejo.rs` `owner_reviews` and `latest_owner_review` of `forge.rs`
 - `forgejo.rs` commit statuses and their summary, `crates/gh/src/bot.rs`
   and the owner's request of `bot_request.rs`, as `table.rs::pr_info`
   puts them together
@@ -309,7 +310,7 @@ last, with the issue once the binding is verified:
 - after any other delivery about the PR, a Ready, the scan at the start and
   every `every_s`, if a field changed. Forgejo sends no webhook for a commit
   status, so a change of the hosted checks shows only after that time.
-- once for each explicit `read`.
+- once for each explicit `read`, also if several wait at the same time.
 
 One worker makes the reads, so the read comes shortly after the event that led to
 it. The reviews, threads, comments and commit statuses are read first. Then,
@@ -321,7 +322,8 @@ the read is made again after `retry_s`. It is published like the other events, s
 a stop at any point publishes it once.
 
 `unresolved` counts every conversation, also one that does not block. `bot` is by
-the configured login, as in v2. The read begins no attempt at the risk evidence.
+the configured login, as in v2. The read begins no attempt at the risk evidence
+or at the owner's review.
 
 ```toml
 [forge.read]
@@ -535,6 +537,34 @@ A document that is larger than a new `result_bytes` can still be marked
 changes nothing: the last good ones stay in force. The health check `risk`
 shows them, with what is wrong and the first PR without evidence.
 
+## Owner's review
+
+The adaptor keeps `doc.forge.owner-review.<repo>.<pr>` for each open PR
+(`contracts/forge/doc.forge.owner-review.v1`), and `req.forge.refresh-owner-review`
+asks for a fresh read. It works as the risk document does: the same attempt, fences,
+start, kept answers and deletion, and the figures of `[forge.risk]`. It has its own
+queue and worker, so neither waits for the other. The health check `owner-review`
+names the first PR whose read failed.
+
+These begin an attempt: an event of the PR other than `pull-request-read`; a review
+event, but not `review-threads`; a webhook of a changed inline comment, or of a review
+that was dismissed, edited or deleted, which publishes nothing; a new binding; a
+request; an explicit `read`; and the start. An event of an issue begins none, but for
+the task of a closed PR, whose document goes when the task is over.
+
+The decision is the owner's review with the greatest ID across the whole PR, also if it
+is dismissed or of another commit. Only a reader compares its commit with the head. The
+PR is read before and after the list. If its head, latest push or base moved, nothing is
+committed and the attempt begins again.
+
+The decision is `unknown`, never `none`, if the list could not be read, a row is
+malformed, an ID repeats, or the owner's login and account ID do not agree. As for the
+risk, such a result is not read again by itself.
+
+`withdrawn` says what became of the decision before. It stays while the decision does,
+with the attempt that found it. An `unknown` result has no room for the decision before
+it. That is then in memory alone, so a stop at that point loses it.
+
 ## Receiver
 
 `hgl-ai-forge receive` is the forge's side of a landing (#2962). Git runs it as
@@ -570,7 +600,8 @@ comes first and refuses both refs, or follows both.
   like a named one, in whichever repository of the forge it is. The question need
   not name it. Of each of these the length of the timeline and its last record
   count too. So anything new on one of them, of whatever kind, refuses an attempt
-  from before it, and the lander asks again.
+  from before it, and the lander asks again. The order in which the question names
+  the issues does not count, nor does a repeat.
 - **Hub places:** stream, its creation time, subject and sequence for each
   document, set of documents and event subject that the lander read. The receiver
   reads the hub last, under the locks, and refuses if anything is stored there
@@ -611,7 +642,13 @@ comes first and refuses both refs, or follows both.
   otherwise. So `renew` waits until that push has ended, and says which process
   it waits for. After `renew` no older attempt moves a ref. Run it where the
   forge's own process numbers are visible, not from outside its container.
-- **Mark:** only the lander can move it, always forward from the last one.
+- **Mark:** only the lander can move it, always forward from the last one. Nobody
+  else can push any ref at or below `refs/lander`: one could keep Git from making the
+  first mark. A ref left there from before the set-up goes with
+  `git -c core.hooksPath=/dev/null update-ref -d REF` in the repository.
+- **Packing:** `git gc` and `git pack-refs` pass, because they move no ref. If the
+  mark or `main` moves, or a ref is deleted, at the same moment, the hook can refuse
+  the pack. The next `gc` does it.
 - **Question** (`receiver-question.v1`): the lander pushes any object to
   `refs/lander/probe/<new id>` with the options `hgl-pr=N` and `hgl-issues=N,N`.
   The push is always refused. Its `hgl-receiver` line (`receiver-answer.v1`) gives
@@ -677,18 +714,25 @@ for:
 - settings that were refused, once until another line comes;
 - a guarded ref that was moved outside the forge.
 
-The first two are also sent as the event `evt.receiver.report`, if the hub answers
-in `hub_wait`. If it does not, the log says so. No unit reads that event yet, so
-the operator has to look at the log or the stream.
+The first two are also sent as the event `evt.receiver.report`, which the notifier
+passes on to a person. Each waits in `STATE/<time>-<id>.report` until the hub has
+taken it. If the hub does not answer in `hub_wait`, the log says so. The lander's next
+push of the mark, or its next question, sends it again when that push ends, with the
+same ID and the time of the first report. Other pushes do not. All that wait share one
+`hub_wait`, and the first failure ends the round.
 
 The file is read once for each hook that Git runs. A bad one keeps the last good
-settings, and `show` prints those in force. With neither, only pushes to the mark
+settings, and `show` prints those in force. With neither, only pushes to `refs/lander`
 and to the branch in `STATE/receiver.main` are refused. `init` and each new good
 file write that name. If it is gone too, every push to a branch is refused.
 The reason for a refusal reaches the lander from `pre-receive`. If a change comes
 after that check, it is certain only in the forge's log.
 
 Limits:
+- The identity holds over a restart only if the file system's number (`f_fsid`) does.
+  On ext4 it comes from the UUID. On XFS it is the device number, which can change
+  at a restart: every older attempt then "names another receiver", and the lander
+  has to ask again.
 - `contracts/receiver/hub.toml` defines the `receiver` identity and its rights. Each
   hub must also have its key deployed (`units/install/README.md`). Live landing stays
   closed until then.

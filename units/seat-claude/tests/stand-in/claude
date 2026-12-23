@@ -14,6 +14,9 @@
 # With `$HOME/vendor/refresh`, the one refresh token that the vendor takes, it renews a
 # sign-in as 2.1.354 does (hgl-ai#3797): from 5 minutes before its end, by a new file
 # renamed over the old one. A refused renewal clears the tokens in the same way.
+# `auth login` and `/usage` note the account that the vendor names, as 2.1.354 does
+# (hgl-ai#3835): the one in `$HOME/vendor/account` (`none`: it names none), else `ours`.
+# `auth status` asks for no name.
 # A run keeps its session as the real CLI does:
 #   $CLAUDE_CONFIG_DIR/projects/<cwd, each character not a letter or digit as ->/<id>.jsonl
 # and `--resume ID` continues one there, or fails as the CLI does.
@@ -60,6 +63,13 @@ renew() {
   fi
   (umask 077 && echo "$text" >"$new")
   mv -f "$new" "$CLAUDE_CONFIG_DIR/.credentials.json"
+}
+
+named() {
+  account=$(cat "$home/vendor/account" 2>/dev/null || echo ours)
+  [ "$account" != none ] || return 0
+  echo "{\"oauthAccount\":{\"accountUuid\":\"$account\",\"emailAddress\":\"$account@example.com\",\"organizationUuid\":\"org\"}}" \
+    >"$CLAUDE_CONFIG_DIR/.claude.json"
 }
 
 # hgl-ai#3661: no start of the CLI may load the account's claude.ai connectors.
@@ -119,6 +129,7 @@ case "${1:-}" in
         umask 077
         echo '{"claudeAiOauth":{"accessToken":"stand-in-access","refreshToken":"stand-in-refresh"}}' \
           >"$CLAUDE_CONFIG_DIR/.credentials.json"
+        named
         echo "Login successful."
         ;;
       *) die "auth: ${2:-}" ;;
@@ -132,6 +143,7 @@ if [ "${2:-}" = /usage ]; then
   [ "${3:-}" = --strict-mcp-config ] || die "MCP servers of other scopes are on"
   renew
   signed_in || die "not signed in"
+  named
   cat "$fixtures/claude-usage.txt"
   exit 0
 fi

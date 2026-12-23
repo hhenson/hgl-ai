@@ -1,4 +1,5 @@
 import * as model from "./model.js";
+import { change, holding, pace, released } from "./smooth.js";
 import { canSignIn, onSession, send, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
@@ -42,13 +43,13 @@ function connect() {
       if (doc === null) delete state.docs[name];
       else state.docs[name] = doc;
     }
-    draw();
+    drawing.soon();
   };
   // The browser connects again by itself, unless the answer was no stream at all.
   source.onerror = () => {
     state.lost ??= state.heard || Date.now();
     if (source.readyState === EventSource.CLOSED) setTimeout(connect, 5_000);
-    draw();
+    drawing.soon();
   };
 }
 
@@ -56,7 +57,8 @@ function connect() {
 function listen() {
   const beat = (state.status?.beat_seconds ?? 10) * 1000;
   if (state.heard && Date.now() - state.heard > 3 * beat) state.lost ??= state.heard;
-  draw();
+  // The times count on. A change that waits for its turn brings them along.
+  if (!drawing.waits()) draw();
 }
 
 function alerts() {
@@ -93,6 +95,12 @@ const table = (heads, rows, kind) =>
     h("thead", null, h("tr", null, heads.map((t) => h("th", { scope: "col" }, t)))),
     h("tbody", null, rows)));
 
+/** Where a time counts in a column: it stays in its line. */
+const LEAST = "< 1 min";
+
+/** Its text gives way to a new one with a short transition. */
+const figure = (tag, ...text) => h(tag, { class: "figure" }, ...text);
+
 const workers = (row) =>
   row.workers.map((w) => h("div", null, w.who, h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", "))));
 
@@ -117,12 +125,12 @@ const way = (row) =>
     model.WAY.map((_, i) => h("i", { class: row.part === null || i > row.part ? null : i < row.part ? "done" : "on" })));
 
 const taskRow = (row) =>
-  h("li", { class: row.person ? "person" : null },
+  h("li", { class: row.person ? "person" : null, "data-row": row.key },
     h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
     h("div", null, way(row),
-      h("b", null, row.person ? "● " : "", row.step, row.says),
+      figure("b", row.person ? "● " : "", row.step, row.says),
       row.detail ? h("small", { title: row.detail }, row.detail) : null),
-    h("span", { title: clock(row.since) }, model.ago(row.since, now())));
+    h("span", { title: clock(row.since) }, model.ago(row.since, now(), LEAST)));
 
 const activeList = (rows, kind) =>
   rows.length
@@ -135,9 +143,10 @@ const activeList = (rows, kind) =>
 const landedNote = () => h("p", { class: "quiet" }, h("small", null, "Each line is the title of its issue. “Fixed” stands before a fault that is mended, where its title has a priority."));
 
 const landedList = (day, most = Infinity) =>
-  h("div", { class: "card landed" }, day.projects.map((p) =>
-    h("div", null, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
-      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}` }, a(r.pr?.url ?? r.issue, prose(r.title)))),
+  // It has columns: a row more in one project can move the others across.
+  h("div", { class: "card landed", "data-still": "" }, day.projects.map((p) =>
+    h("div", { "data-row": p.repo }, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
+      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}`, "data-row": r.name }, a(r.pr?.url ?? r.issue, prose(r.title)))),
         p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
 
 const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ");
@@ -145,7 +154,7 @@ const queued = (r) => [r.area || r.repo, r.priority && "priority", r.waits && r.
 /** `one` or `many` with their number: `1 task`, `2 tasks`. */
 const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const list = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(""));
-const links = (rows) => rows.map((r) => h("div", null, h("a", { href: `#task/${r.key}` }, prose(r.title))));
+const links = (rows) => rows.map((r) => h("div", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title))));
 
 /** What the landings of the day were about, the parts with the most of them first. */
 function landedSays(day, most = 5) {
@@ -171,8 +180,10 @@ function statusView({ active, queue }, day, open) {
       fact("Moving", `${some(working, "task")} in work, ${some(runs, "build or test run", "builds and test runs")} going. `, day ? landedSays(day) : "Nothing has landed lately."),
       waiting.length ? fact("Waiting", `${some(waiting.length, "task")}: ${list(model.waits(waiting).map(([what, n]) => `${n} ${what}`))}.`) : null,
       fact("Next", queue.length ? [links(queue.slice(0, 1)), queue.length > 1 ? `Then ${queue.length - 1} more in the queue.` : ""] : "The queue is empty."),
-      open.length ? fact("You", `${some(open.length, "question")}, the oldest asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`,
-        open.some((q) => q.holds) ? ` ${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task.` : "") : null,
+      open.length ? fact("You", `${some(open.length, "question")}. `,
+        open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
+        // Last, so that nothing stands behind a time that counts.
+        `The oldest was asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`) : null,
       persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null));
 }
 
@@ -218,7 +229,7 @@ async function reply(id) {
   const q = model.questions(state.docs, state.status).open.find((x) => x.id === id);
   if (!q || tries.get(id)?.busy) return;
   const { send: said, why } = model.reply(q, drafts[id]);
-  const ended = (what) => { tries.set(id, what); draw(); };
+  const ended = (what) => { tries.set(id, what); draw(true); };
   if (why) return ended({ why });
   const out = { why: "You are no longer signed in. What you wrote is kept in this tab." };
   if (!signedIn()) return ended(out);
@@ -228,7 +239,7 @@ async function reply(id) {
     // The button stays off until the question's own record says that it is answered.
     drafted(id);
     state.answered = { id, asks: q.asks };
-    draw();
+    draw(true);
   } catch (e) {
     if (e.status === 401) ended(out);
     else if (e.status) ended({ why: e.message });
@@ -242,8 +253,8 @@ function questionCard(q) {
   const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
     o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
     o.best && q.reason ? h("span", { class: "more quiet" }, "Why: ", prose(q.reason)) : null];
-  const tags = [q.priority && q.priority.toUpperCase(), `asked ${model.when(q.since, now())}`, `by ${q.seat}`].filter(Boolean).join(", ");
-  return h("article", { class: `card ask${q.open ? " open" : ""}` },
+  const tags = [q.priority && q.priority.toUpperCase(), `by ${q.seat}`, `asked ${model.when(q.since, now())}`].filter(Boolean).join(", ");
+  return h("article", { class: `card ask${q.open ? " open" : ""}`, "data-row": q.id },
     h("p", { class: "tags" }, q.open ? h("b", null, "● Question for you") : null, " ", h("small", null, tags)),
     q.holds ? h("p", { class: "tags" }, h("b", null, "▲ A task waits for the answer")) : null,
     h("h3", null, prose(q.asks)),
@@ -279,8 +290,8 @@ function questionsView() {
 }
 
 const allowance = (x) =>
-  h("li", { class: "card" },
-    h("div", { class: "ends" }, h("b", null, x.name), h("strong", null, x.main ? `${Math.round(x.main.used)}%` : "")),
+  h("li", { class: "card", "data-row": x.id },
+    h("div", { class: "ends" }, h("b", null, x.name), figure("strong", x.main ? `${Math.round(x.main.used)}%` : "")),
     x.main ? [
       bar(x.main.used, x.pace, x.spent),
       h("small", null, [x.main.name, x.pace !== null && `${Math.round(x.pace)}% would last`].filter(Boolean).join(", ")),
@@ -293,7 +304,7 @@ const allowance = (x) =>
 
 function allowancesView() {
   const all = model.allowances(state.docs, now());
-  return h("section", { class: "late" }, h("h2", null, "AI accounts ", h("small", null, "the line marks the use that lasts until the reset ", h("a", { href: "#accounts" }, "all windows"))),
+  return h("section", { class: "late", "data-part": "accounts" }, h("h2", null, "AI accounts ", h("small", null, "the line marks the use that lasts until the reset ", h("a", { href: "#accounts" }, "all windows"))),
     all.length ? h("ul", { class: "strip" }, all.map(allowance)) : h("p", { class: "empty card" }, "No account has been read."));
 }
 
@@ -315,8 +326,9 @@ function line(host, { id, name, pieces, points, most }) {
   return h("div", { class: "past" }, h("div", { class: "ends" }, h("b", null, name), h("small", { "data-says": says }, says)), e,
     h("div", { class: "ends" }, h("small", null, clock(from)), h("small", null, clock(to))));
 }
-document.addEventListener("pointermove", (e) => {
-  const on = e.target.closest?.(".line");
+/** What the pointer is on, also after the page was drawn under it. */
+function read({ x, y } = { x: -1, y: -1 }) {
+  const on = document.elementFromPoint(x, y)?.closest(".line");
   for (const says of document.querySelectorAll("[data-says]")) {
     if (!on?.parentElement.contains(says) && says.textContent !== says.dataset.says) says.textContent = says.dataset.says;
   }
@@ -325,40 +337,53 @@ document.addEventListener("pointermove", (e) => {
   const found = model.machines(state.docs, now()).find((m) => m.host === host)?.past.find((p) => p.id === id);
   if (!found) return;
   const { left, width } = on.getBoundingClientRect();
-  on.parentElement.querySelector("[data-says]").textContent = at(model.nearest(found.points, (e.clientX - left) / width));
-});
+  on.parentElement.querySelector("[data-says]").textContent = at(model.nearest(found.points, (x - left) / width));
+}
 
 const silence = (m) => h("small", { class: "warn" }, `▲ Silent since ${clock(m.at)}`);
 
+/** Below the figure of the hub's store: its level, and its time where it is old. */
+const storeSays = (s) => [h("small", { class: s.mark || null }, s.level), s.old ? h("small", { class: "warn" }, `▲ Old, read ${clock(s.old)}`) : null];
+
 const machine = (m) => {
-  const figure = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), h("span", null, share(x.share))), bar(x.share, null, false)) : null;
-  const figures = [figure("CPU", m.cpu), figure("Memory", m.memory), figure("Disk", m.disk)].filter(Boolean);
-  return h("li", { class: "card" }, h("b", null, m.host),
-    m.silent ? silence(m) : figures.length ? figures : h("small", null, "It states no figure."));
+  const used = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), figure("span", share(x.share))), bar(x.share, null, false)) : null;
+  const figures = [used("CPU", m.cpu), used("Memory", m.memory), ...m.disks.map((d) => used(d.name, d.used))].filter(Boolean);
+  return h("li", { class: "card", "data-row": m.host }, h("b", null, m.host),
+    m.silent ? silence(m) : figures.length || m.store ? figures : h("small", null, "It states no figure."),
+    m.store ? [h("div", { class: "ends" }, h("small", null, `Hub's store ${m.store.says}`), figure("span", share(m.store.share))),
+      bar(m.store.share, null, m.store.mark === "bad"), storeSays(m.store)] : null);
 };
 
 function machinesView() {
   const all = model.machines(state.docs, now());
-  return h("section", { class: "late" }, h("h2", null, "Machines ", h("small", null, all.length ? h("a", { href: "#health" }, "all figures, and the past") : "")),
+  return h("section", { class: "late", "data-part": "machines" }, h("h2", null, "Machines ", h("small", null, all.length ? h("a", { href: "#health" }, "all figures, and the past") : "")),
     all.length ? h("ul", { class: "strip" }, all.map(machine)) : h("p", { class: "empty card" }, "No machine has stated its load."));
 }
 
-const machineRow = (m) => {
-  const figure = (label, x) => cell(label, null, x ? [share(x.share), x.says ? h("small", null, x.says) : null] : m.silent ? "" : h("span", { class: "quiet" }, "not stated"));
-  return h("tr", null,
+const machineRow = (m, stores) => {
+  const quiet = () => h("span", { class: "quiet" }, "not stated");
+  const says = (x) => [share(x.share), x.says ? h("small", null, x.says) : null];
+  const used = (label, x) => cell(label, null, x ? says(x) : m.silent ? "" : quiet());
+  // Each volume under its name, in the same order in both cells.
+  const each = (label, of) => cell(label, null, m.named ? m.disks.map((d) => h("div", { class: "volume" }, h("b", null, d.name), of(d))) : m.disks.map(of));
+  return h("tr", { "data-row": m.host },
     cell("", null, m.host, m.silent ? silence(m) : null),
-    figure("CPU", m.cpu), figure("memory", m.memory), figure("disk", m.disk),
-    cell("disk busy", null, m.busy ? share(m.busy.share) : "", m.rate ? h("small", null, m.rate) : null),
+    used("CPU", m.cpu), used("memory", m.memory),
+    each("disk", (d) => d.used ? [says(d.used), m.named ? bar(d.used.share, null, false) : null] : quiet()),
+    each("disk busy", (d) => [d.busy === null ? "" : share(d.busy), d.rate ? h("small", null, d.rate) : null]),
+    stores ? cell("hub's store", null, m.store ? [share(m.store.share), h("small", null, m.store.says), storeSays(m.store)] : "") : null,
     cell("load of 1, 5, 15 min", null, m.loads),
     cell("read", { class: "nowrap" }, clock(m.at)));
 };
 
 function loadView() {
   const all = model.machines(state.docs, now());
+  // Only the hub's machine has it: no column where none states it.
+  const stores = all.some((m) => m.store);
   return h("section", null, h("h2", null, "Machines"),
-    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", "Load of 1, 5, 15 min", "Read"], all.map(machineRow), "machines")
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", ...(stores ? ["Hub's store"] : []), "Load of 1, 5, 15 min", "Read"], all.map((m) => machineRow(m, stores)), "machines")
       : h("p", { class: "empty card" }, "No machine has stated its load."),
-    all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts" }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
+    all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts", "data-part": m.host }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
       h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
 }
 
@@ -369,9 +394,9 @@ const runItem = (r) => {
   const ms = Math.max(0, now() - (model.time(r.since) ?? now()));
   const what = r.title ? prose(r.title) : r.of;
   const kind = `${r.kind === "Build" ? "Build" : "Tests"} ${r.why}`.trim();
-  return h("li", null,
+  return h("li", { "data-row": r.id },
     h("div", { class: "ends" }, h("span", null, r.key ? h("a", { href: `#task/${r.key}` }, what) : h("b", null, what), " ", h("small", null, r.title ? r.area : "")),
-      h("span", { title: clock(r.since) }, model.length(ms))),
+      h("span", { class: "count", title: clock(r.since) }, model.length(ms, LEAST))),
     r.usualMs ? h("progress", { max: Math.max(r.usualMs, ms), value: ms, "aria-label": "Time so far against the usual time" }) : null,
     h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", "), r.done].filter(Boolean).join(", ")),
       r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
@@ -383,7 +408,7 @@ function runsView() {
   const says = [going.length && `${going.length} going`, waiting.length && `${waiting.length} waiting`].filter(Boolean);
   return h("section", null, h("h2", null, "Builds and tests ", h("small", null, says.join(", "))),
     runs.length ? h("ul", { class: "card list runs" }, going.map(runItem),
-      waiting.map((r) => h("li", null, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
+      waiting.map((r) => h("li", { "data-row": r.id }, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
         h("small", null, [r.status.toLowerCase(), r.place && `number ${r.place} on ${r.host}`, r.why, r.place ? "" : r.host, r.reason].filter(Boolean).join(", ")))))
       : h("p", { class: "empty card" }, "No build and no test run is going."));
 }
@@ -396,22 +421,22 @@ function tasksView() {
   const status = statusView(all, day, open);
   return [
     answeredNote(),
-    open.length ? h("div", { class: "beside even" }, status, h("section", null, questionCard(open[0]),
-      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null)) : status,
-    h("div", { class: "beside" },
+    h("div", { class: open.length ? "beside even" : null, "data-part": "status" }, status, open.length ? h("section", null, questionCard(open[0]),
+      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null) : null),
+    h("div", { class: "beside", "data-part": "work" },
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
         active.length > MOST ? h("p", { class: "narrow" }, h("a", { href: "#active" }, `Show all ${active.length}`)) : null),
       h("div", null, runsView(), h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
         queue.length
-          ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
+          ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
             h("small", { title: r.detail || null }, queued(r)))),
           queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
     allowancesView(),
     machinesView(),
-    h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
+    h("section", { "data-part": "landed" }, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
       day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];
 }
@@ -426,13 +451,13 @@ function activeView() {
 function queueView() {
   const { queue } = model.tasks(state.docs, state.status, now());
   return [back(), h("h2", null, "Queue"), h("ol", { class: "card list queue" }, queue.map((r) =>
-    h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, queued(r)), r.detail ? h("div", { class: "quiet" }, h("small", null, r.detail)) : null)))];
+    h("li", { "data-row": r.key }, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, queued(r)), r.detail ? h("div", { class: "quiet" }, h("small", null, r.detail)) : null)))];
 }
 
 function landedView() {
   const days = model.days(model.tasks(state.docs, state.status, now()).landed, now());
   return [back(), days.length
-    ? days.map((d) => h("section", null, h("h2", null, `Landed ${d.day} `, h("small", null, String(d.rows.length))), landedList(d))).concat(landedNote())
+    ? days.map((d) => h("section", { "data-part": d.day }, h("h2", null, `Landed ${d.day} `, h("small", null, String(d.rows.length))), landedList(d))).concat(landedNote())
     : h("p", { class: "empty card" }, "Nothing has landed lately.")];
 }
 
@@ -475,7 +500,7 @@ const stepView = (s) => {
 
 const eventsTable = (rows) =>
   table(["When", "Event", "What it says", "Step after it", "From"], model.timeline(rows).map((r) =>
-    h("tr", null,
+    h("tr", { "data-row": r.place },
       cell("", { class: "nowrap" }, clock(r.at)),
       cell("", { title: r.kind }, r.event),
       cell("", null, r.says),
@@ -523,18 +548,18 @@ function taskView(key) {
 const names = (label, list) => (list.length ? h("small", null, `${label}: ${list.join(", ")}`) : null);
 
 const runRow = (r) =>
-  h("tr", null,
+  h("tr", { "data-row": r.id },
     cell("", null, r.kind, h("small", null, r.id)),
     cell("of", null, r.of, h("small", null, r.why)),
     cell("task", null, r.issue ? a(r.issue.url, r.issue.name) : ""),
     cell("", null, badge(r.live ? "work" : "", r.status), r.place ? h("small", null, `number ${r.place} on ${r.host}`) : null, r.reason ? h("small", null, r.reason) : null),
-    cell("for", { class: "nowrap", title: clock(r.since) }, model.ago(r.since, now()), r.usual ? h("small", null, `usually ${r.usual}`) : null),
+    cell("for", { class: "nowrap", title: clock(r.since) }, h("span", { class: "count" }, model.ago(r.since, now(), LEAST)), r.usual ? h("small", null, `usually ${r.usual}`) : null),
     cell("now", null, r.now.join(", ") || (r.live ? h("span", { class: "quiet" }, "not stated") : ""), r.done ? h("small", null, r.done) : null,
       names("Left out, not needed", r.unneeded), names("Tests left out, not needed", r.untested)),
     cell("on", null, r.host, h("small", null, r.platform)));
 
 const serviceRow = (s) =>
-  h("tr", null,
+  h("tr", { "data-row": `${s.unit} ${s.host}` },
     cell("", null, s.unit),
     cell("on", null, s.host),
     cell("", null, badge(s.mark, s.says), s.reason ? h("small", null, s.reason) : null),
@@ -556,7 +581,7 @@ function healthView() {
 }
 
 const windowRow = (w) =>
-  h("tr", null,
+  h("tr", { "data-row": w.name },
     cell("", null, w.name),
     cell("used", null, h("progress", { max: 100, value: w.used, class: w.used >= 100 ? "full" : null, "aria-label": `${w.name} used` }), ` ${Math.round(w.used)}%`),
     cell("resets", { class: "nowrap", title: clock(w.resets) }, w.resets ? model.when(w.resets, now()) : "not stated"),
@@ -566,7 +591,7 @@ function accountsView() {
   const accounts = model.accounts(state.docs);
   if (!accounts.length) return [h("p", { class: "empty card" }, "No account has been read.")];
   return accounts.map((x) =>
-    h("section", null,
+    h("section", { "data-part": x.id },
       h("h2", null, x.name, " ", h("small", { class: "quiet" }, [x.runtime, x.login, x.plan, `on ${x.host}`, `read ${model.when(x.read, now())}`].filter(Boolean).join(", "))),
       x.limit ? h("p", null, badge("bad", `Limit reached: ${x.limit}`)) : null,
       x.windows.length ? table(["Window", "Used", "Resets", "Forecast to be spent"], x.windows.map(windowRow), "windows")
@@ -589,69 +614,101 @@ function view(hash) {
 
 // ---- Drawing --------------------------------------------------------------------------
 
-let drawn = "";
-let pending = false;
+/** The address whose view is drawn; `null` before the first. */
+let drawn = null;
 let composing = false;
+let pointer = null;
+/** What the reader was at when the last change left something for later. */
+let held = null;
 
-/** Draw once for a burst of changes, and only what is not there already. */
-function draw() {
+const drawing = pace(draw, () => state.status?.draw_ms ?? 1000);
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+const glide = () => (still.matches ? 0 : state.status?.glide_ms ?? 300);
+
+/** Draw at once, and only what is not there already. `own`: the reader did it, and waits for it. */
+function draw(own = false) {
   // What is being composed with an input method would be lost.
-  if (pending || composing) return;
-  pending = true;
-  requestAnimationFrame(() => {
-    pending = false;
-    const wrong = alerts();
-    const live = document.getElementById("live");
-    const ok = !wrong.length && !reading();
-    live.dataset.ok = ok ? "yes" : wrong.length ? "no" : "wait";
-    const said = ok ? "Live" : wrong.length ? "Not live" : "Reading the hub…";
-    if (live.textContent !== said) live.textContent = said;
-    const list = wrong.map((text) => h("p", null, text));
-    if (document.getElementById("alerts").textContent !== wrong.join("")) {
-      document.getElementById("alerts").replaceChildren(...list);
+  if (composing) return;
+  const main = document.getElementById("main");
+  const wrong = alerts();
+  const first = !state.status || (reading() && drawn === null);
+  const next = first ? null : h("main", null, view(location.hash));
+  const said = !next || (main.childNodes.length === next.childNodes.length && [...next.childNodes].every((n, i) => n.isEqualNode(main.childNodes[i])));
+  const above = document.getElementById("alerts");
+  const warned = above.textContent === wrong.join("");
+  const warn = () => { if (!warned) above.replaceChildren(...wrong.map((text) => h("p", null, text))); };
+  const page = ["#questions", "#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
+  for (const link of document.querySelectorAll("nav a")) {
+    if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  if (!next || drawn !== location.hash) {
+    warn();
+    if (next) {
+      main.replaceChildren(...next.childNodes);
+      [drawn, held] = [location.hash, null];
     }
-    if (!state.status || (reading() && !drawn)) return;
+  } else if (said && warned) held = null;
+  else {
+    document.documentElement.style.setProperty("--glide", `${glide()}ms`);
+    const focus = document.activeElement;
+    const hold = own ? null : holding(main, pointer);
+    held = change(main, next, hold, glide(), warn) ? hold : null;
+    // An element that had to be moved lost it.
+    if (focus !== document.activeElement && focus?.isConnected) focus.focus({ preventScroll: true });
+    if (pointer) read(pointer);
+  }
+  connection(wrong);
+  document.dispatchEvent(new CustomEvent("drawn"));
+}
 
-    const page = ["#questions", "#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
-    for (const link of document.querySelectorAll("nav a")) {
-      if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
-      else link.removeAttribute("aria-current");
-    }
-    const next = h("main", { id: "main" }, view(location.hash));
-    if (next.outerHTML === drawn) return;
-    drawn = next.outerHTML;
-    // The link that has the focus keeps it.
-    const focus = document.activeElement?.getAttribute("href");
-    const { id: at, selectionStart: from, selectionEnd: to } = document.activeElement ?? {};
-    const main = document.getElementById("main");
-    main.replaceChildren(...next.childNodes);
-    const same = at ? main.querySelector(`#${CSS.escape(at)}`) : null;
-    same?.focus({ preventScroll: true });
-    if (typeof from === "number") same?.setSelectionRange(from, to);
-    if (focus) main.querySelector(`a[href="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
+/** In the header: whether what is shown is what is. */
+function connection(wrong) {
+  const live = document.getElementById("live");
+  const ok = !wrong.length && !reading();
+  live.dataset.ok = ok ? "yes" : wrong.length ? "no" : "wait";
+  const said = !ok ? (wrong.length ? "Not live" : "Reading the hub…") : held ? "Live, but where you are waits until you leave it" : "Live";
+  if (live.textContent !== said) live.textContent = said;
+  live.title = `Changes are drawn at most every ${(state.status?.draw_ms ?? 1000) / 1000} s`;
+}
+
+/** Draw what had to wait, once the reader has left it. */
+function left() {
+  if (held && released(held, holding(document.getElementById("main"), pointer))) drawing.now();
+}
+for (const kind of ["pointermove", "pointerdown", "pointerup", "pointercancel"]) {
+  document.addEventListener(kind, (e) => {
+    // A finger is somewhere only while it touches.
+    const away = e.pointerType !== "mouse" && kind !== "pointermove" && kind !== "pointerdown";
+    pointer = away ? null : { x: e.clientX, y: e.clientY };
+    read(pointer ?? undefined);
+    left();
   });
 }
+document.documentElement.addEventListener("pointerleave", () => { pointer = null; left(); });
+document.addEventListener("selectionchange", left);
+document.addEventListener("focusout", () => setTimeout(left));
 
 document.addEventListener("input", (e) => {
   const { draft, field } = e.target.dataset;
   if (draft) {
     drafted(draft, { [field]: e.target.value });
-    if (field === "choice") { tries.delete(draft); draw(); }
+    if (field === "choice") { tries.delete(draft); draw(true); }
   }
   if (e.target.id !== "words") return;
   state.words = e.target.value;
-  draw();
+  draw(true);
 });
 document.addEventListener("click", (e) => {
   const id = e.target.dataset?.send;
   if (id) reply(id);
 });
-onSession(draw);
+onSession(() => draw(true));
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
 }
 window.addEventListener("hashchange", () => {
-  draw();
+  draw(true);
   if ((!location.hash || VIEWS[location.hash] || location.hash.startsWith("#task/"))) window.scrollTo(0, 0);
 });
 setInterval(listen, 1000);

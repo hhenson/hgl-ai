@@ -279,6 +279,38 @@ async fn the_examples_of_a_units_ways_out_are_asked() {
     assert_eq!(report.findings.len(), 2, "{all}");
 }
 
+/// Puts off each override of its way.
+struct Later;
+
+#[async_trait]
+impl Unit for Later {
+    async fn way_or_later(&self, _: &Ctx, _: &Message, _: &Override) -> Option<WayOutcome> {
+        None
+    }
+}
+
+/// A way that answers not yet does not hold the contract test: its `ok` example is taken,
+/// and each `bad` one that it puts off, in place of refusing it, is found.
+#[tokio::test]
+async fn a_way_that_is_put_off_is_taken_only_for_an_ok_example() {
+    let toml = unit_toml(MARKER);
+    let report = contract::service(&contracts(), &toml, |hub| {
+        Service::new("marker", "v1", hub)
+            .boot(chrono::DateTime::UNIX_EPOCH, None)
+            .started(chrono::DateTime::UNIX_EPOCH)
+            .ways(&["mark"])
+            .start(Later)
+    })
+    .await;
+    let all = report.findings.join("\n");
+    assert!(report.played.iter().any(|p| p.ends_with("ok/mark.json")));
+    for bad in ["bad/mark-item-y.json", "bad/mark-item-z.json"] {
+        let found = format!("{bad}: not refused, but put off");
+        assert!(all.contains(&found), "{bad}: {all}");
+    }
+    assert_eq!(report.findings.len(), 2, "{all}");
+}
+
 /// A service that refuses every valid example of its ways out is found.
 #[tokio::test]
 async fn a_service_that_refuses_its_ways_out_is_found() {
@@ -2363,4 +2395,41 @@ fn another_version_of_the_envelope_reads_no_note() {
     use hgl_ai_kit::testing::player::reads_of;
     assert_eq!(reads_of(&manifest("\"envelope.v1\"")), ["note.>"]);
     assert!(reads_of(&manifest("\"envelope.v2\"")).is_empty());
+}
+
+/// A unit that consumes `alive.v1` is given its examples under the names that their
+/// values have, reads those of every unit, and no other document of theirs.
+#[tokio::test]
+async fn the_signs_of_life_of_every_unit_are_read() {
+    let toml = unit_toml("name = \"page\"\nconsumes = [\"alive.v1\"]\n");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&seen);
+    let report = contract::documents(&contracts(), &toml, move |hub, name| {
+        record.lock().unwrap().push(name.clone());
+        async move {
+            let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+            let value = doc.ok_or("none")?.value;
+            let sign: hgl_ai_kit::Alive =
+                serde_json::from_value(value).map_err(|e| e.to_string())?;
+            let at = hgl_ai_kit::clock::parse_stamp(&sign.at).is_some();
+            (at && sign.every_s > 0).then_some(()).ok_or("bad".into())
+        }
+    })
+    .await;
+    report.assert_clean();
+    let seen = seen.lock().unwrap().clone();
+    for name in [
+        "doc.rules.alive.host-a",
+        "doc.bridge.alive.host-b",
+        "doc.played.alive.bad-no-unit",
+    ] {
+        assert!(seen.iter().any(|s| s == name), "{name}: {seen:?}");
+    }
+    let roots = contracts();
+    let other = contract::documents(&roots, &toml, |hub, _| async move {
+        let read = hub.doc_get("doc.rules.rules").await;
+        read.map(drop).map_err(|e| e.to_string())
+    });
+    let all = other.await.findings.join("\n");
+    assert!(all.contains("page reads doc.rules.rules"), "{all}");
 }

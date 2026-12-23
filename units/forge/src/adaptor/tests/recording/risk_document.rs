@@ -14,6 +14,7 @@ mod labels;
 mod limits;
 mod memory;
 mod orders;
+mod owner_review;
 mod refresh;
 mod review;
 mod sightings;
@@ -48,6 +49,8 @@ struct World {
     missing: Vec<&'static str>,
     /// Each review of the pull request with its inline comments.
     reviews: Vec<Vec<Value>>,
+    /// The whole review list as the forge gives it, in place of `reviews`.
+    listed: Option<Vec<Value>>,
     /// The review that is a draft which the token sees.
     draft: Option<usize>,
     /// Drafts of others: in the count of the reviews, and not in the rows.
@@ -122,6 +125,7 @@ impl World {
             down: vec![],
             missing: vec![],
             reviews: vec![],
+            listed: None,
             draft: None,
             hidden: 0,
             calls: vec![],
@@ -202,6 +206,9 @@ impl World {
         let rest = parts.next().unwrap();
         match rest {
             "pulls/40" => return Reply::new(200, self.pull.to_string()),
+            "pulls/40/reviews?page=0" if self.listed.is_some() => {
+                return Reply::new(200, json!(self.listed).to_string());
+            }
             "pulls/40/reviews?page=0" => {
                 let row = |(i, rows): (usize, &Vec<Value>)| {
                     let id = i + 1;
@@ -365,7 +372,7 @@ impl Rig {
     async fn limited(self, figures: Figures) -> Self {
         let mut ingress = service(&self.bus, &self.world);
         let service = Arc::get_mut(&mut ingress).unwrap();
-        service.risk = risk::Risk::new(&service.repos, figures.valid().unwrap(), None);
+        service.docs = risk::Documents::new(&service.repos, figures.valid().unwrap(), None);
         self.restarted_as(ingress).await
     }
 
@@ -375,7 +382,7 @@ impl Rig {
         risk::load(&self.ingress).await.unwrap();
         self.ingress.reconcile().await.unwrap();
         risk::start(&self.ingress).await.unwrap();
-        self.work = tokio::spawn(risk::work(self.ingress.clone()));
+        self.work = tokio::spawn(risk::work(self.ingress.clone(), risk::Kind::Risk));
         self
     }
 
@@ -398,7 +405,7 @@ impl Rig {
     async fn paused(&self) -> hgl_ai_kit::hub::memory::Gate {
         self.idle().await;
         let begin = self.bus.gate(&format!("put:{DOC}"));
-        self.ingress.risk.read_asked("alpha", 40, "paused");
+        self.ingress.docs.risk.read_asked("alpha", 40, "paused");
         begin.reached().await;
         let commit = self.bus.gate(&format!("put:{DOC}"));
         begin.open();
@@ -408,7 +415,7 @@ impl Rig {
 
     /// Every attempt that is due has ended.
     async fn idle(&self) {
-        self.ingress.risk.idle(self.ingress.hub.as_ref()).await;
+        self.ingress.docs.risk.idle(self.ingress.hub.as_ref()).await;
     }
 
     async fn doc(&self) -> Option<Doc> {
@@ -450,7 +457,7 @@ impl Rig {
             head: Some(head.into()),
             ..Default::default()
         };
-        let (env, body) = Draft::new(risk::REQUEST, json!({"visit":visit}))
+        let (env, body) = Draft::new(risk::Kind::Risk.request(), json!({"visit":visit}))
             .about(about)
             .id(id)
             .stamp("lander", &self.clock);

@@ -443,8 +443,8 @@ test("a machine has its last figures, and none once it is silent", () => {
   ]);
   const [a, b, c] = model.machines(all, NOW);
   assert.deepEqual([a.host, a.silent, a.cpu, a.loads], ["a", true, null, ""]);
-  assert.deepEqual([b.silent, b.cpu, b.memory.says, b.disk.says, b.busy, b.rate, b.loads],
-    [false, { share: 37.5, says: "of 128 cores" }, "70 of 196 GB", "1.5 of 3.9 TB", null, "73 MB/s", "51.3, 48.0, 40.0"]);
+  assert.deepEqual([b.silent, b.cpu, b.memory.says, b.disks, b.named, b.loads],
+    [false, { share: 37.5, says: "of 128 cores" }, "70 of 196 GB", [{ name: "Disk", used: { share: (100 * 1500) / 3900, says: "1.5 of 3.9 TB" }, busy: null, rate: "73 MB/s" }], false, "51.3, 48.0, 40.0"]);
   assert.deepEqual([c.silent, c.cpu, c.memory, c.past], [false, null, null, []]);
   // A row without the figure and a row that is not there both break the line.
   const [cpu, memory] = b.past;
@@ -452,4 +452,52 @@ test("a machine has its last figures, and none once it is silent", () => {
   assert.deepEqual([cpu.most.share, memory.points.map((p) => p.share)], [80, [50, 25]]);
   assert.equal(model.nearest(cpu.points, 0.2).share, 80);
   assert.deepEqual([model.bytes(0), model.bytes(0, 5 * GB), model.bytes(999)], ["0 B", "0.0 of 5.0 GB", "999 B"]);
+});
+
+test("each volume that a machine names has its own figures and its own past", () => {
+  const volume = (name, used_bytes, busy_pct, more) => ({ name, used_bytes, busy_pct, bytes_per_s: 2e6, ...more });
+  const load = (at, volumes) => ({ "doc.bridge.load.a": {
+    host: "a", at, every_s: 30, now: { disk_used_bytes: 1, disk_total_bytes: 2, disk_busy_pct: 3, volumes }, history_every_s: 600,
+    history: [
+      { at: "20261223T113000Z", disk_busy_pct: 50 },
+      { at: "20261223T114000Z", disk_busy_pct: 50, volumes: [volume("system", 10e9, 1), volume("builds", 400e9, 60)] },
+      { at: "20261223T115000Z", disk_busy_pct: 50, volumes: [volume("builds", 600e9, 80), volume("system", 10e9, 2)] },
+    ],
+  } });
+  const named = [volume("system", 10e9, 4, { total_bytes: 100e9 }), { name: "builds", used_bytes: 700e9, total_bytes: 1000e9 }];
+  const [m] = model.machines(load("20261223T120000Z", named), NOW);
+  assert.equal(m.named, true);
+  assert.deepEqual(m.disks, [
+    { name: "system", used: { share: 10, says: "10 of 100 GB" }, busy: 4, rate: "2.0 MB/s" },
+    { name: "builds", used: { share: 70, says: "0.7 of 1.0 TB" }, busy: null, rate: "" },
+  ]);
+  assert.deepEqual(m.past.map((line) => [line.id, line.name, line.points.map((p) => p.share)]), [
+    ["used-system", "system, in use", [10, 10]], ["busy-system", "system, busy", [1, 2]],
+    ["used-builds", "builds, in use", [40, 60]], ["busy-builds", "builds, busy", [60, 80]],
+  ]);
+  // One that names none, as before there were names, has the work root's.
+  for (const none of [undefined, []]) {
+    const [old] = model.machines(load("20261223T120000Z", none), NOW);
+    assert.deepEqual([old.named, old.disks.map((d) => [d.name, d.used.share, d.busy]), old.past.map((line) => line.name)],
+      [false, [["Disk", 50, 3]], ["Disk busy"]]);
+  }
+  const [silent] = model.machines(load("20261223T110000Z", named), NOW);
+  assert.deepEqual([silent.silent, silent.named, silent.disks], [true, false, []]);
+});
+
+test("the hub's store has the level that its machine states, and stays, as old, once that is silent", () => {
+  const NEW = "20261223T120000Z";
+  const OLD = "20261223T115829Z";
+  const store = (hub_store, at = NEW) => model.machines({ "doc.bridge.load.a": { host: "a", at, every_s: 30, hub_store } }, NOW)[0].store;
+  const of = (level, used_bytes = 14_700_000_000) => ({ used_bytes, limit_bytes: 68_719_476_736, level });
+  assert.deepEqual(store(of("ok")), { share: 21, says: "15 of 69 GB", mark: "", level: "ok", old: null });
+  // Not by the figures: with other limits in force the same use has another level.
+  assert.deepEqual(["ok", "warn", "fail"].map((level) => store(of(level))).map((s) => [s.share, s.mark, s.level]),
+    [[21, "", "ok"], [21, "warn", "▲ Getting full"], [21, "bad", "✕ Too full: a full hub refuses every write"]]);
+  // Under a limit is not shown as at it, and more than all is said.
+  assert.deepEqual([store(of("warn", 58_400_000_000)).share, store(of("fail", 70_000_000_000)).share], [84, 101]);
+  assert.equal(store(undefined), null);
+  assert.equal(store(undefined, OLD), null);
+  const [silent] = model.machines({ "doc.bridge.load.a": { host: "a", at: OLD, every_s: 30, now: { cpu_pct: 9 }, hub_store: of("fail") } }, NOW);
+  assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
 });

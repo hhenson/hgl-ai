@@ -1,6 +1,6 @@
 //! A drain answer binds a restart to a boot, not to the lifetime of a hold.
 use super::*;
-use hgl_ai_kit::{Time, clock::parse_stamp};
+use hgl_ai_kit::Time;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Restart {
@@ -173,6 +173,13 @@ pub async fn step(
 #[derive(Default, Serialize, Deserialize)]
 pub struct FleetHealth {
     behind: Map<String, (String, i64)>,
+    // Host to the revision of its report and the first round that found it. Each round
+    // saves the set, which wakes the agent. So this counts only the time in which it
+    // had a round to answer, and not one in which the service was away.
+    #[serde(default)]
+    unanswered: Map<String, (u64, i64)>,
+    #[serde(default, skip_serializing_if = "Set::is_empty")]
+    missing: Set<String>,
     pub active: Map<String, Set<String>>,
 }
 impl FleetHealth {
@@ -183,16 +190,22 @@ impl FleetHealth {
         main: &str,
         wanted: &Map<String, String>,
         now: Time,
+        limits: &limits::Limits,
     ) {
         let mut issues = Set::new();
         let units = host.map(|h| &h.units);
         let records = units.into_iter().flat_map(|u| u.values());
-        if units.is_none_or(|u| u.is_empty())
-            || records.clone().any(|r| {
-                parse_stamp(&r.last_round).is_none_or(|t| now - t > chrono::Duration::minutes(15))
-            })
-        {
+        let at = (host.map_or(0, |h| h.revision), now.timestamp());
+        let first = self.unanswered.entry(name.into()).or_insert(at);
+        if first.0 != at.0 {
+            *first = at;
+        }
+        let silent = u64::try_from(at.1 - first.1).unwrap_or_default();
+        if units.is_none_or(|u| u.is_empty()) || silent > limits.missing_round_seconds {
             issues.insert(format!("missing-round-{main}"));
+            self.missing.insert(name.into());
+        } else {
+            self.missing.remove(name);
         }
         if records.clone().any(|r| r.state == State::Broken) {
             issues.insert(format!("broken-{main}"));
@@ -221,8 +234,15 @@ impl FleetHealth {
         self.active.insert(name.into(), issues);
     }
 
+    /// The one meaning of a host that is gone: health has `missing-round` for it.
+    pub fn missing(&self, name: &str) -> bool {
+        self.missing.contains(name)
+    }
+
     /// Forget hosts whose report was deleted.
     pub fn retain(&mut self, known: impl Fn(&str) -> bool) {
+        self.unanswered.retain(|name, _| known(name));
+        self.missing.retain(|name| known(name));
         self.active.retain(|name, _| known(name));
         self.behind.retain(|name, _| known(name));
     }
@@ -231,6 +251,7 @@ impl FleetHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::clock::parse_stamp;
     #[tokio::test(start_paused = true)]
     async fn each_cleared_hold_uses_the_latest_rules_revision() {
         use futures::StreamExt;
@@ -356,6 +377,7 @@ mod tests {
                 "main",
                 &desired,
                 now + chrono::Duration::seconds(seconds),
+                &limits::Limits::default(),
             );
             assert_eq!(
                 h.active["demo"],
@@ -367,7 +389,7 @@ mod tests {
         check(&mut health, Some(&host), 901, &["missing-round"]);
         let mut health: FleetHealth = serde_json::from_value(json!(health)).unwrap();
         check(&mut health, Some(&host), 3600, &["missing-round"]);
-        host.units.get_mut("unit").unwrap().last_round = B.into();
+        host.revision += 1;
         check(&mut health, Some(&host), 3601, &["behind"]);
         let r = host.units.get_mut("unit").unwrap();
         r.state = State::Broken;

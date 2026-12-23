@@ -7,9 +7,11 @@ use super::*;
 use kit::{Check, clock::parse_stamp};
 use serde_json::Map;
 use std::path::Path;
+use store::{Monitor, Port};
 use system::{Here, Machine, Reading};
 use tokio::sync::watch;
 
+mod store;
 mod system;
 pub(super) use system::free;
 
@@ -190,32 +192,50 @@ impl History {
     }
 }
 
-/// For health: when the document was last written, and what is wrong.
+#[derive(Default)]
+struct State {
+    /// When the document was last written.
+    written: Option<String>,
+    wrong: Option<String>,
+    /// The figures in force for the hub's store, on the hub's host.
+    store: Option<store::Set>,
+}
+
+/// For health.
 #[derive(Clone, Default)]
-pub(super) struct Shown(Arc<watch::Sender<(Option<String>, Option<String>)>>);
+pub(super) struct Shown(Arc<watch::Sender<State>>);
 
 impl Shown {
-    fn set(&self, written: Option<String>, wrong: Option<String>) {
+    fn set(&self, written: Option<String>, wrong: Vec<String>, store: Option<&store::Set>) {
+        let wrong = (!wrong.is_empty()).then(|| wrong.join("; "));
         self.0.send_modify(|shown| {
-            if let Some(why) = wrong.as_ref().filter(|why| shown.1.as_ref() != Some(why)) {
+            if let Some(why) = wrong
+                .as_ref()
+                .filter(|why| shown.wrong.as_ref() != Some(why))
+            {
                 tracing::warn!("the load of this machine: {why}");
             }
             if written.is_some() {
-                shown.0 = written;
+                shown.written = written;
             }
-            shown.1 = wrong;
+            shown.wrong = wrong;
+            shown.store = store.cloned();
         });
     }
 
     pub fn check(&self) -> Check {
-        let (written, wrong) = &*self.0.borrow();
-        let written = written.as_deref().unwrap_or("nothing yet");
-        match wrong {
-            None => Check::ok("load", format!("last written: {written}")),
+        let shown = self.0.borrow();
+        let written = shown.written.as_deref().unwrap_or("nothing yet");
+        let mut detail = format!("last written: {written}");
+        if let Some(store) = &shown.store {
+            detail = format!("{detail}; {store}");
+        }
+        match &shown.wrong {
+            None => Check::ok("load", detail),
             Some(why) => Check::warn(
                 "load",
-                format!("{why}; last written: {written}"),
-                "check the hub, and [tree] work_root in the host file",
+                format!("{why}; {detail}"),
+                "check the hub, and [tree] work_root and [hub_store] in the host file",
             ),
         }
     }
@@ -235,7 +255,8 @@ impl Drop for Load {
 
 impl Load {
     pub fn start(bus: &Bus, host: &str, file: Option<PathBuf>, tuning: &tuning::Shown) -> Self {
-        Self::of(bus, host, file, tuning, Arc::new(Here::new()))
+        let machine = Arc::new(Here::new());
+        Self::of(bus, host, file, tuning, machine, Arc::new(Monitor))
     }
 
     fn of(
@@ -244,6 +265,7 @@ impl Load {
         file: Option<PathBuf>,
         tuning: &tuning::Shown,
         machine: Arc<dyn Machine>,
+        port: Arc<dyn Port>,
     ) -> Self {
         let shown = Shown::default();
         let keeper = Keeper {
@@ -251,8 +273,10 @@ impl Load {
             host: host.into(),
             file,
             machine,
+            port,
             shown: shown.clone(),
             work: None,
+            store: None,
             last: None,
             history: History::default(),
             read: false,
@@ -286,9 +310,12 @@ struct Keeper {
     host: String,
     file: Option<PathBuf>,
     machine: Arc<dyn Machine>,
+    port: Arc<dyn Port>,
     shown: Shown,
     /// The work root, as the host file last had it.
     work: Option<PathBuf>,
+    /// The last good `[hub_store]` of the host file, or that it has none.
+    store: Option<store::Set>,
     last: Option<Reading>,
     history: History,
     /// The document is as this task last read or wrote it, at `revision`.
@@ -322,34 +349,77 @@ impl Keeper {
         if let Some(work) = self.file.as_deref().and_then(|f| work_root(f).ok()) {
             self.work = work;
         }
-        // A volume that does not answer holds up this task alone.
-        let (machine, work) = (self.machine.clone(), self.work.clone());
-        let read = tokio::task::spawn_blocking(move || machine.read(work.as_deref())).await;
-        let Ok(reading) = read else {
-            return self.shown.set(None, Some("the reading failed".into()));
+        let mut wrong = Vec::new();
+        match self.file.as_deref().map(store::Set::read) {
+            Some(Ok(set)) => self.store = set,
+            Some(Err(error)) => wrong.push(format!("not taken: {error:#}")),
+            None => {}
+        }
+        let (read, hub_store) = tokio::join!(self.machine(), self.hub_store(tuning));
+        let hub_store = hub_store.unwrap_or_else(|error| {
+            wrong.push(format!("the hub's monitor port: {error:#}"));
+            None
+        });
+        let Some((at, reading)) = read else {
+            wrong.insert(0, "the reading failed".into());
+            return self.shown.set(None, wrong, self.store.as_ref());
         };
-        // To the second, as the stamp has it.
-        let at = self.bus.hub.clock().now().timestamp();
-        let at = Time::from_timestamp(at, 0).unwrap_or_default();
         let now = figures(self.last.as_ref(), &reading);
         self.last = Some(reading);
         self.history.take(at, &now, tuning);
-        match self.write(at, now, tuning).await {
+        let written = match self.write(at, now, hub_store, tuning).await {
             Ok(()) => {
-                let none = "no [tree] work_root in the host file, so no disk is reported";
-                let wrong = self.work.is_none().then(|| none.to_owned());
-                self.shown.set(Some(utc_stamp(at)), wrong);
+                if self.work.is_none() {
+                    let none = "no [tree] work_root in the host file, so no disk is reported";
+                    wrong.insert(0, none.into());
+                }
+                Some(utc_stamp(at))
             }
             Err(error) => {
                 // Whether it was written is not known: read it again first.
                 self.read = false;
-                self.shown
-                    .set(None, Some(format!("not written: {error:#}")));
+                wrong.insert(0, format!("not written: {error:#}"));
+                None
             }
-        }
+        };
+        self.shown.set(written, wrong, self.store.as_ref());
     }
 
-    async fn write(&mut self, at: Time, now: Figures, tuning: &Tuning) -> Result<()> {
+    /// The machine's reading, and when it was taken.
+    async fn machine(&self) -> Option<(Time, Reading)> {
+        // A volume that does not answer holds up this task alone.
+        let (machine, work) = (self.machine.clone(), self.work.clone());
+        let read = tokio::task::spawn_blocking(move || machine.read(work.as_deref())).await;
+        // To the second, as the stamp has it.
+        let at = self.bus.hub.clock().now().timestamp();
+        Some((Time::from_timestamp(at, 0).unwrap_or_default(), read.ok()?))
+    }
+
+    /// `hub_store`, on the hub's host. A port that does not answer has at most
+    /// the time to the next sample.
+    async fn hub_store(&self, tuning: &Tuning) -> Result<Option<Value>> {
+        let Some(set) = &self.store else {
+            return Ok(None);
+        };
+        let clock = self.bus.hub.clock();
+        let wait = tuning.hub_store_wait_s.min(tuning.load_every_s);
+        let until = clock.now() + chrono::Duration::seconds(wait.into());
+        let varz = self.port.varz(set.monitor, tuning.hub_store_answer_bytes);
+        let varz = tokio::select! {
+            biased;
+            varz = varz => varz?,
+            () = clock.until(until) => anyhow::bail!("no answer in {wait} s"),
+        };
+        set.stated(&varz).map(Some)
+    }
+
+    async fn write(
+        &mut self,
+        at: Time,
+        now: Figures,
+        hub_store: Option<Value>,
+        tuning: &Tuning,
+    ) -> Result<()> {
         const CONTRACT: &str = "doc.bridge.load.v1";
         let name = format!("doc.bridge.load.{}", self.host);
         if !self.read {
@@ -362,8 +432,11 @@ impl Keeper {
             }
             self.read = true;
         }
-        let value = json!({"host":self.host,"at":utc_stamp(at),"every_s":tuning.load_every_s,
+        let mut value = json!({"host":self.host,"at":utc_stamp(at),"every_s":tuning.load_every_s,
             "now":now,"history_every_s":tuning.load_history_every_s,"history":self.history.rows});
+        if let Some(store) = hub_store {
+            value["hub_store"] = store;
+        }
         self.bus.check(CONTRACT, &value)?;
         self.revision = Some(self.bus.put(&name, value, self.revision).await?);
         Ok(())

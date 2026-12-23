@@ -9,10 +9,10 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-use hgl_ai_kit::{Check, settings};
+use hgl_ai_kit::{Check, hub::nats::MAX_MESSAGE_BYTES, settings};
 use toml::{Table, Value};
 
-use crate::model::Limits;
+use crate::{find::Bounds, model::Limits, store::ENVELOPE_ROOM};
 
 const FIX: &str = "correct [owner.tuning] in the host file, no restart is needed";
 
@@ -21,6 +21,9 @@ const FIX: &str = "correct [owner.tuning] in the host file, no restart is needed
 pub struct Tuning {
     /// The newest messages that a thread's record keeps.
     pub messages_kept: u32,
+    /// The decisions, and the changes, that a thread's record keeps: those written last.
+    pub decisions_kept: u32,
+    pub changes_kept: u32,
     /// KiB of one text in a record: a message, the context, the question.
     pub text_kib: u32,
     /// KiB of a whole record.
@@ -29,16 +32,40 @@ pub struct Tuning {
     pub quote_kib: u32,
     /// Seconds for which a command waits for the unit's answer.
     pub answer_wait_seconds: u32,
+    /// KiB of the terminal's words that the operator's machine keeps while they are not
+    /// recorded.
+    pub waiting_kib: u32,
+    /// The rows of one answer to a search, where it names no number, and at most.
+    pub find_rows: u32,
+    /// The hits of one thread in it.
+    pub find_hits: u32,
+    /// Characters of a hit's sentence on each side of it.
+    pub find_side_chars: u32,
+    /// The messages on each side of a place in a thread, as `find_rows`.
+    pub find_messages: u32,
+    /// Milliseconds of a search from which the health check warns.
+    pub find_slow_ms: u32,
+    /// Seconds until the lines of the day are followed again, where the hub ended that.
+    pub days_again_seconds: u32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
             messages_kept: 50,
+            decisions_kept: 50,
+            changes_kept: 50,
             text_kib: 16,
             record_kib: 256,
             quote_kib: 256,
             answer_wait_seconds: 300,
+            waiting_kib: 4096,
+            find_rows: 50,
+            find_hits: 10,
+            find_side_chars: 200,
+            find_messages: 20,
+            find_slow_ms: 500,
+            days_again_seconds: 30,
         }
     }
 }
@@ -49,11 +76,21 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 5] = [
+const KEYS: [Key; 14] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
         slot: |t| &mut t.messages_kept,
+    },
+    Key {
+        name: "decisions_kept",
+        range: 1..=500,
+        slot: |t| &mut t.decisions_kept,
+    },
+    Key {
+        name: "changes_kept",
+        range: 1..=500,
+        slot: |t| &mut t.changes_kept,
     },
     Key {
         name: "text_kib",
@@ -76,6 +113,42 @@ const KEYS: [Key; 5] = [
         name: "answer_wait_seconds",
         range: 5..=3600,
         slot: |t| &mut t.answer_wait_seconds,
+    },
+    Key {
+        name: "waiting_kib",
+        // One message is up to 1 MiB.
+        range: 1024..=65536,
+        slot: |t| &mut t.waiting_kib,
+    },
+    Key {
+        name: "find_rows",
+        range: 1..=1000,
+        slot: |t| &mut t.find_rows,
+    },
+    Key {
+        name: "find_hits",
+        range: 1..=100,
+        slot: |t| &mut t.find_hits,
+    },
+    Key {
+        name: "find_side_chars",
+        range: 1..=2000,
+        slot: |t| &mut t.find_side_chars,
+    },
+    Key {
+        name: "find_messages",
+        range: 1..=1000,
+        slot: |t| &mut t.find_messages,
+    },
+    Key {
+        name: "find_slow_ms",
+        range: 1..=60000,
+        slot: |t| &mut t.find_slow_ms,
+    },
+    Key {
+        name: "days_again_seconds",
+        range: 1..=3600,
+        slot: |t| &mut t.days_again_seconds,
     },
 ];
 
@@ -129,6 +202,8 @@ impl Tuning {
         let kib = |n: u32| (n as usize) << 10;
         Limits {
             messages: self.messages_kept as usize,
+            decisions: self.decisions_kept as usize,
+            changes: self.changes_kept as usize,
             text: kib(self.text_kib),
             record: kib(self.record_kib),
             quote: kib(self.quote_kib),
@@ -137,6 +212,30 @@ impl Tuning {
 
     pub fn answer_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.answer_wait_seconds.into())
+    }
+
+    /// Bytes of the terminal's words that wait on the operator's machine at most.
+    pub fn waiting(&self) -> usize {
+        (self.waiting_kib as usize) << 10
+    }
+
+    /// The bounds of an answer to `req.owner.find`.
+    pub fn found(&self) -> Bounds {
+        Bounds {
+            rows: self.find_rows as usize,
+            hits: self.find_hits as usize,
+            side: self.find_side_chars as usize,
+            around: self.find_messages as usize,
+            size: MAX_MESSAGE_BYTES - ENVELOPE_ROOM,
+        }
+    }
+
+    pub fn slow(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.find_slow_ms.into())
+    }
+
+    pub fn days_again(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.days_again_seconds.into())
     }
 
     fn shown(mut self) -> String {

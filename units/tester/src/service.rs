@@ -8,7 +8,10 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 type Bus = Arc<dyn Hub>;
 const PREFIX: &str = "doc.tester.run.";
@@ -382,7 +385,7 @@ fn unreachable(e: &anyhow::Error) -> bool {
 
 // A delivery can resume after a write took effect but before the
 // kit recorded its answer. Retry reads and idempotent operations only.
-async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
+pub(crate) async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     h: &dyn Hub,
     id: &str,
     operation: impl Fn() -> F,
@@ -462,6 +465,8 @@ pub struct Worker {
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
     stop: tokio::sync::watch::Sender<bool>,
+    // Set by a stop: no run begins, and those that have begun go on.
+    quiet: tokio::sync::watch::Sender<bool>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
@@ -485,6 +490,7 @@ impl Worker {
             binding_retries: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
+            quiet: tokio::sync::watch::channel(false).0,
         }
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
@@ -589,6 +595,41 @@ impl Worker {
         }
     }
 
+    /// Begin no run from now on (hgl-ai#4091). One that waits leaves its place
+    /// and stays `queued` in its record, for the next start to take up.
+    pub fn quiesce(&self) {
+        self.quiet.send_replace(true);
+    }
+    async fn quieted(&self) {
+        let mut quiet = self.quiet.subscribe();
+        let _ = quiet.wait_for(|q| *q).await;
+    }
+    /// The outcome of a run's `work`, or `None` if a stop came before it had
+    /// `begun`.
+    async fn unless_quiet<T>(
+        &self,
+        begun: &AtomicBool,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = self.quieted() => {}
+            done = &mut work => return Some(done),
+        }
+        // This task alone polls the work, so it cannot begin in between.
+        match begun.load(Ordering::Relaxed) {
+            true => Some(work.await),
+            false => None,
+        }
+    }
+    /// The work that a stop waits for.
+    pub(crate) fn at_work(&self) -> Vec<String> {
+        let active = self.active.lock().unwrap();
+        let mut ids: Vec<_> = active.keys().cloned().collect();
+        ids.sort_unstable();
+        ids
+    }
     pub async fn drained(&self) {
         loop {
             let next = self.active.lock().unwrap().values().next().cloned();
@@ -604,6 +645,7 @@ impl Worker {
             tracing::error!(%e, "request discovery failed");
         }
     }
+    /// End what is left, as not run.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         *self.serving.lock().unwrap() = None;
@@ -731,7 +773,9 @@ impl Worker {
     }
     fn dispatch(&self, id: String) {
         self.activate(id, |worker, h, id, cancel| async move {
-            if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
+            let begun = AtomicBool::new(false);
+            let job = worker.run_job(h.clone(), &id, &cancel, &begun);
+            if let Some(Err(e)) = worker.unless_quiet(&begun, job).await {
                 tracing::warn!(%id,%e,"test run needs recovery");
                 worker.finish_job(h, &id, Err(e)).await;
             }
@@ -761,7 +805,8 @@ impl Worker {
             tx.send_replace(true);
         });
     }
-    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
+    /// `begun` is set before the record says that the run runs.
+    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
         if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
@@ -798,6 +843,7 @@ impl Worker {
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?
             {
                 // Only the answer starts it: until then it waited for the leader.
+                begun.store(true, Ordering::Relaxed);
                 let Some(d) = self.begin(h.as_ref(), id).await? else {
                     return Ok(());
                 };
@@ -821,6 +867,7 @@ impl Worker {
         let _slot = self.wait_for(h.as_ref(), id, &self.slots, cancel).await?;
         turn.step(line::At::Runs);
         ensure!(!cancel.is_cancelled(), "ended");
+        begun.store(true, Ordering::Relaxed);
         let Some(d) = self.begin(h.as_ref(), id).await? else {
             return Ok(());
         };
@@ -938,6 +985,8 @@ impl Worker {
                 let bounded = crate::summary::bounded(summary);
                 r["tests"] = json!(bounded.tests);
                 r["steps"] = json!(bounded.steps);
+                r["errors"] = json!(bounded.errors);
+                r["errors_total"] = json!(bounded.errors_total);
             }
             Err(&ended)
         } else {

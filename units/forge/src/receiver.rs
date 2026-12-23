@@ -8,6 +8,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     io::Read,
     os::fd::AsRawFd,
@@ -24,9 +25,12 @@ pub mod hub;
 mod record;
 mod report;
 
+use report::What;
+
 pub use attempt::{Answer, Attempt, By, Evidence, Land, Refusal, Source};
 
 pub const MARK: &str = "refs/lander/mark";
+const LANDER: &str = "refs/lander";
 const PROBE: &str = "refs/lander/probe/";
 
 /// `[receiver]` of the hook's file, read on every run. A file that does not
@@ -303,6 +307,73 @@ fn output(cmd: &mut Command) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+/// The ref `under` and every ref below it, with their objects.
+fn refs(under: &str) -> Result<HashMap<String, String>> {
+    let text = git(&["for-each-ref", "--format=%(objectname) %(refname)", under])?;
+    Ok(listed(&text))
+}
+
+/// Lines of an object and a ref. Git's own file has others too, for a comment
+/// or the object of a tag.
+fn listed(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter(|line| !line.starts_with(['#', '^']))
+        .filter_map(|line| line.split_once(' '))
+        .map(|(oid, name)| (name.to_owned(), oid.to_owned()))
+        .collect()
+}
+
+/// What tells a step of Git's `pack-refs` from a move.
+struct Refs {
+    now: HashMap<String, String>,
+    packed: HashMap<String, String>,
+    /// Someone holds Git's lock on `packed-refs`.
+    locked: bool,
+    committed: bool,
+}
+
+impl Refs {
+    fn read(committed: bool) -> Result<Self> {
+        let dir = PathBuf::from(std::env::var_os("GIT_DIR").context("not run by Git")?);
+        let packed = match std::fs::read_to_string(dir.join("packed-refs")) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            text => text?,
+        };
+        Ok(Self {
+            now: refs("refs")?,
+            packed: listed(&packed),
+            locked: dir.join("packed-refs.lock").try_exists()?,
+            committed,
+        })
+    }
+
+    /// `pack-refs` first writes each ref to `packed-refs`, which looks like a
+    /// creation. It keeps that file locked until its `committed` hook has ended,
+    /// which a creation does not. Then it removes the ref's own file, which looks
+    /// like a deletion. A real deletion keeps `packed-refs` locked until it has
+    /// committed.
+    fn stands(&self, u: &Update) -> bool {
+        let is = |refs: &HashMap<String, String>, oid: &String| refs.get(&u.name) == Some(oid);
+        match (none(&u.old), none(&u.new), self.committed) {
+            (true, false, false) => is(&self.now, &u.new),
+            (true, false, true) => self.locked && is(&self.packed, &u.new),
+            (false, true, false) => !self.locked && is(&self.packed, &u.old),
+            (false, true, true) => is(&self.now, &u.old),
+            _ => false,
+        }
+    }
+}
+
+/// `all` without the refs that Git only packs. `gc` after a push does that, with
+/// the environment of the push.
+fn moves(mut all: Vec<Update>, committed: bool) -> Result<Vec<Update>> {
+    if all.iter().any(|u| none(&u.old) != none(&u.new)) {
+        let refs = Refs::read(committed)?;
+        all.retain(|u| !refs.stands(u));
+    }
+    Ok(all)
+}
+
 fn parents(commit: &str) -> Result<Vec<String>> {
     let line = git(&["rev-list", "--no-walk", "--parents", commit, "--"])?;
     Ok(line.split_whitespace().skip(1).map(Into::into).collect())
@@ -365,7 +436,10 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
     let lander = env_id("GITEA_PUSHER_ID").is_ok_and(|id| id == cfg.lander);
     if !lander {
         // The owner's own merge. Branch protection decides on main.
-        ensure!(to_mark.is_none(), "only the lander moves its mark");
+        ensure!(
+            !landers(all),
+            "only the lander moves its mark and the refs beside it"
+        );
         return Ok(None);
     }
     let mark = to_mark.context("the lander moves main only with its mark")?;
@@ -420,6 +494,16 @@ fn admit(place: &Place, cfg: &Config, all: &[Update]) -> Result<Option<hold::Req
     }))
 }
 
+/// A ref at or below `refs/lander`. Any of them could keep Git from making the
+/// mark.
+fn landers(all: &[Update]) -> bool {
+    all.iter().any(|u| {
+        u.name
+            .strip_prefix(LANDER)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 fn branches(all: &[Update]) -> bool {
     all.iter().any(|u| u.name.starts_with("refs/heads/"))
 }
@@ -432,14 +516,15 @@ fn concerns(
     known: impl FnOnce() -> Option<String>,
 ) -> Result<Option<Config>> {
     let has = |name: &str| all.iter().any(|u| u.name == name);
-    if !has(MARK) && !branches(all) {
+    let lander = landers(all);
+    if !lander && !branches(all) {
         return Ok(None);
     }
     match read() {
-        Ok(cfg) => Ok((has(MARK) || has(&cfg.main())).then_some(cfg)),
+        Ok(cfg) => Ok((lander || has(&cfg.main())).then_some(cfg)),
         Err(err) => {
             // Without a name every branch could be main.
-            if has(MARK) || known().is_none_or(|name| has(&name)) {
+            if lander || known().is_none_or(|name| has(&name)) {
                 return Err(err);
             }
             Ok(None)
@@ -450,12 +535,13 @@ fn concerns(
 /// Git holds its locks on the pushed refs from before `from` until this ends,
 /// so `check_limit` counts from there.
 fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
-    if !all.iter().any(|u| u.name == MARK) && !branches(&all) {
+    if !landers(&all) && !branches(&all) {
         return Ok(());
     }
     let end = from + place.check_limit()?;
     let at = place.clone();
     let ask = within(end, move || {
+        let all = moves(all, false)?;
         let Some(cfg) = concerns(&all, || at.config(), || at.known())? else {
             return Ok(None);
         };
@@ -483,6 +569,12 @@ fn prepared(place: &Place, all: Vec<Update>, from: Instant) -> Result<()> {
 
 /// Git has decided, so nothing here can fail the push. What went wrong is told.
 fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
+    let all = if committed && (landers(&all) || branches(&all)) {
+        // Unread, each counts as a move: at worst that is one report too many.
+        moves(all.clone(), true).unwrap_or(all)
+    } else {
+        all
+    };
     let mark = all.iter().find(|u| u.name == MARK).cloned();
     // Only a landing has a holder, and another transaction must not end it.
     let kept = mark.is_some() && hold::release(place);
@@ -497,6 +589,8 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
         }
         _ => Ok(()),
     };
+    let landing = mark.is_some();
+    let mut told = Vec::new();
     if let Some(mark) = mark
         && committed
         && !kept
@@ -509,17 +603,20 @@ fn ended(place: &Place, all: Vec<Update>, committed: bool) -> Result<()> {
                      Check that its source branch and its reviews did not change first",
                     l.pr, l.head
                 );
-                report::tell(place, Some((l.pr, &l.head)), &text);
+                let land = Some((l.pr, l.head.as_str()));
+                told.push(report::tell(place, What::LocksLost, land, &text));
             }
             Err(err) => {
                 let text = format!("locks may be lost, mark {} is not read: {err:#}", mark.new);
-                report::tell(place, None, &text);
+                told.push(report::tell(place, What::LocksLost, None, &text));
             }
         }
     }
     if let Err(err) = settled {
-        report::tell(place, None, &format!("{err:#}"));
+        let text = format!("{err:#}");
+        told.push(report::tell(place, What::EndUnrecorded, None, &text));
     }
+    report::send(place, told, landing);
     Ok(())
 }
 
@@ -661,7 +758,13 @@ pub fn run(args: &[impl AsRef<OsStr>]) -> Result<()> {
         (Some("hold"), []) => hold::serve(&place, &stdin()?),
         (Some("pre-receive"), []) => {
             let all = updates(&stdin()?);
-            state_refusal(&place, &all, pre_receive(&place, &all))
+            let result = state_refusal(&place, &all, pre_receive(&place, &all));
+            // Such a push ends here: a question always, a landing if it is refused.
+            let lander = |u: &Update| u.name == MARK || u.name.starts_with(PROBE);
+            if result.is_err() && all.iter().any(lander) {
+                report::send(&place, Vec::new(), true);
+            }
+            result
         }
         (Some("prepared"), []) => {
             let all = updates(&stdin()?);

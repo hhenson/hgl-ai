@@ -673,7 +673,7 @@ async fn a_binding_whose_answer_is_lost_is_the_task_of_the_risk_document() {
         let seen = hub.doc_get(DOC).await.unwrap().unwrap().revision;
         let task = risk::Subject::Issue(12);
         let names = [json!("risk-high")];
-        let fence = service.risk.before(&hub, "demo", task, &names).await;
+        let fence = service.docs.risk.before(&hub, "demo", task, &names).await;
         assert!(fence.unwrap().is_some());
         let doc = hub.doc_get(DOC).await.unwrap().unwrap();
         assert!(doc.revision > seen);

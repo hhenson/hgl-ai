@@ -3,7 +3,9 @@
 //! by a passkey that is already known. Nothing that the network says about a request lets
 //! anyone in (hgl-ai#3857). Only `[console.sign_in] users` get in. Sessions are random ids
 //! in HMAC-signed cookies (HttpOnly, Secure, SameSite=Strict) kept in memory and, less the
-//! id, on the hub; each carries a CSRF token for its forms.
+//! id, on the hub. A browser sends a cookie to every port of the host name, so the cookie
+//! alone is no session: a request also carries the page key ([`Auth::page_key`]), which the
+//! page keeps by its origin, port included (hgl-ai#4030).
 //!
 //! The OAuth flows bind the browser that started them with a short-lived cookie that is
 //! `SameSite=None`, because Apple returns with a cross-site form POST; that cookie only
@@ -36,8 +38,10 @@ use crate::settings::{Live, Settings};
 // would overwrite the other's.
 pub const SESSION_COOKIE: &str = "hgl_v3_session";
 pub const FLOW_COOKIE: &str = "hgl_v3_flow";
-pub const ENROL_COOKIE: &str = "hgl_v3_enrol";
 pub const LOGIN_COOKIE: &str = "hgl_v3_login";
+
+/// The name under which [`Auth::page_key`] is computed. No cookie has it.
+const PAGE_KEY_MAC: &str = "hgl_v3_page_key";
 
 /// [`Session::via`] of a sign-in by a passkey.
 const PASSKEY: &str = "passkey";
@@ -74,12 +78,18 @@ pub fn random_hex() -> String {
     hex::encode(b)
 }
 
+/// Whether two texts are the same, in constant time over equal lengths.
+fn same(a: &str, b: &str) -> bool {
+    let differ = |acc, (a, b)| acc | (a ^ b);
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, differ) == 0
+}
+
 fn b64(data: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
 }
 
 /// A signed-in user: the user's key (their email, `[console.sign_in] users`), how they
-/// signed in, the form token, and when it began and ends (UTC seconds).
+/// signed in, and when it began and ends (UTC seconds).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     /// The id in the cookie; never stored on the hub, where a session is keyed by its
@@ -92,7 +102,6 @@ pub struct Session {
     /// The passkey that it began with, by its short name. The session ends with it.
     #[serde(default)]
     pub passkey: String,
-    pub csrf: String,
     pub began_at: i64,
     pub expires_at: i64,
 }
@@ -346,14 +355,7 @@ impl Auth {
     pub fn verify(&self, name: &str, signed: &str) -> Option<String> {
         let (v, mac) = signed.rsplit_once('.')?;
         let want = self.mac(name, v).ok()?;
-        // Constant time over equal lengths.
-        let ok = want.len() == mac.len()
-            && want
-                .bytes()
-                .zip(mac.bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0;
-        ok.then(|| v.to_string())
+        same(&want, mac).then(|| v.to_string())
     }
 
     fn set_cookie(&self, name: &str, value: &str, max_age: Duration) -> Result<String, AuthError> {
@@ -369,7 +371,7 @@ impl Auth {
         ))
     }
 
-    /// A cookie for a flow, an enrolment or a passkey challenge.
+    /// A cookie for a flow or a passkey challenge.
     pub fn pending_cookie(&self, name: &str, value: &str) -> Result<String, AuthError> {
         self.set_cookie(name, value, self.set().figures.pending())
     }
@@ -383,13 +385,20 @@ impl Auth {
         format!("{name}=; Path={path}; HttpOnly; Secure; SameSite=Strict; Max-Age=0")
     }
 
-    /// The verified value of cookie `name` in a `Cookie` header.
+    /// The first verified value of cookie `name` in a `Cookie` header.
     pub fn cookie(&self, header: Option<&str>, name: &str) -> Option<String> {
-        header?
+        self.cookies(header, name).next()
+    }
+
+    /// Every verified value of cookie `name`. A browser sends several of one name if their
+    /// paths differ, and a service on another port of the host name can have set one again.
+    fn cookies(&self, header: Option<&str>, name: &str) -> impl Iterator<Item = String> {
+        header
+            .unwrap_or_default()
             .split(';')
             .filter_map(|c| c.trim().split_once('='))
-            .filter(|(k, _)| *k == name)
-            .find_map(|(_, v)| self.verify(name, v))
+            .filter(move |(k, _)| *k == name)
+            .filter_map(move |(_, v)| self.verify(name, v))
     }
 
     // ---- sessions ----
@@ -401,7 +410,6 @@ impl Auth {
             user,
             via,
             passkey,
-            csrf: random_hex(),
             began_at: now.timestamp(),
             expires_at: (now + self.set().figures.session()).timestamp(),
         };
@@ -457,10 +465,29 @@ impl Auth {
         self.set_cookie(SESSION_COOKIE, &s.id, self.set().figures.session())
     }
 
-    /// The live session a `Cookie` header names; an identity no longer on the allow-list
-    /// has none, nor has a passkey that was removed.
-    pub fn session(&self, cookie_header: Option<&str>) -> Option<Session> {
-        let id = self.cookie(cookie_header, SESSION_COOKIE)?;
+    /// The page key of a session: what the console's own page knows and no other port of its
+    /// host name is sent. It is computed, not stored, since agents read the hub.
+    pub fn page_key(&self, s: &Session) -> Result<String, AuthError> {
+        self.mac(PAGE_KEY_MAC, &s.id)
+    }
+
+    /// Whether `page_key` is that of the session `id`.
+    fn is_page_key(&self, id: &str, page_key: Option<&str>) -> bool {
+        let own = self.mac(PAGE_KEY_MAC, id);
+        page_key.is_some_and(|given| own.is_ok_and(|own| same(&own, given)))
+    }
+
+    /// The live session a `Cookie` header names, if `page_key` is its own; an identity no
+    /// longer on the allow-list has none, nor has a passkey that was removed.
+    pub fn session(&self, cookie_header: Option<&str>, page_key: Option<&str>) -> Option<Session> {
+        let id = self
+            .cookies(cookie_header, SESSION_COOKIE)
+            .find(|id| self.is_page_key(id, page_key))?;
+        self.live_session(id)
+    }
+
+    /// The session `id`, unless it is over.
+    fn live_session(&self, id: String) -> Option<Session> {
         let key = session_key(&id);
         let mut all = self.sessions.lock().expect("sessions");
         let mut s = all.get(&key)?.clone();
@@ -473,6 +500,26 @@ impl Auth {
         }
         s.id = id;
         Some(s)
+    }
+
+    /// End what the browser of the new sign-in `s` was signed in with, since its cookie is
+    /// about to be replaced and no sign-out would reach it: each session of the same user
+    /// that its cookies name, and another user's only with the page key.
+    pub fn end_earlier(
+        &self,
+        s: &Session,
+        cookie_header: Option<&str>,
+        page_key: Option<&str>,
+    ) -> Result<(), AuthError> {
+        for id in self.cookies(cookie_header, SESSION_COOKIE) {
+            let with_key = self.is_page_key(&id, page_key);
+            if let Some(old) = self.live_session(id)
+                && (old.user == s.user || with_key)
+            {
+                self.sign_out(&old)?;
+            }
+        }
+        Ok(())
     }
 
     /// End a session. It stays ended after a restart that comes before the hub hears of it.
@@ -806,13 +853,14 @@ impl Auth {
 
     // ---- passkeys ----
 
-    /// After a provider vouched for `user`: an enrolment ticket (the enrol cookie).
+    /// After a provider vouched for `user`: an enrolment ticket. Who holds it registers a
+    /// passkey, so it goes to the page and never into a cookie.
     pub fn enrol_ticket(&self, user: String, via: &Identity) -> String {
         self.ticket(user, via.to_string(), None)
     }
 
     /// Whether `s` may add a passkey: it was itself begun by one just now. An older
-    /// session may not, so that a stolen cookie does not become a way in for good.
+    /// session may not, so that a stolen one does not become a way in for good.
     pub fn may_enrol(&self, s: &Session) -> bool {
         let began = Time::from_timestamp(s.began_at, 0);
         s.via == PASSKEY && began.is_some_and(|at| self.pending(at))
@@ -850,15 +898,15 @@ impl Auth {
             })
     }
 
-    /// Whom an enrolment is for and by what they proved it, while its ticket is good.
-    pub fn enrolling(&self, ticket: &str) -> Option<(String, String)> {
+    /// Whom an enrolment is for, while its ticket is good.
+    fn enrolling(&self, ticket: &str) -> Option<String> {
         let all = self.enrolments.lock().expect("enrolments");
         let e = all.get(ticket).filter(|e| self.good(e))?;
-        Some((e.user.clone(), e.via.clone()))
+        Some(e.user.clone())
     }
 
     pub fn register_start(&self, ticket: &str) -> Result<CreationChallengeResponse, AuthError> {
-        let (user, _) = self
+        let user = self
             .enrolling(ticket)
             .ok_or_else(|| bad("this enrolment expired; sign in with a provider again"))?;
         let (uuid, exclude) = {
@@ -940,12 +988,14 @@ impl Auth {
         Ok(own)
     }
 
-    /// Take a passkey off the user of `s`: a lost device. Not the one that `s` began with,
-    /// so that one that works is left.
+    /// Take a passkey off the user of `s`: a lost device. It may be the one that `s` began
+    /// with, since a lost device can hold that one too; `s` then ends with it. But not the
+    /// user's last one while no provider could let them in again.
     pub fn remove_own(&self, s: &Session, id: &str) -> Result<(), AuthError> {
-        if id == s.passkey {
+        let provider = self.has_github() || self.has_apple() || self.has_google();
+        if !provider && self.own_passkeys(s)?.iter().all(|p| p.id == id) {
             return Err(bad(
-                "you are signed in with this passkey: remove it from another device",
+                "this is your only passkey, and no provider is set up to let you in again",
             ));
         }
         self.files()?.remove(id, |user| user == s.user)?;
@@ -1213,6 +1263,11 @@ mod tests {
         format!("{SESSION_COOKIE}={signed}")
     }
 
+    /// The session of a request with the cookie and the page key of `s`.
+    fn session(a: &Auth, s: &Session) -> Option<Session> {
+        a.session(Some(&header(a, s)), a.page_key(s).ok().as_deref())
+    }
+
     const OWNER: &str = "owner@example.com";
 
     fn origin() -> Url {
@@ -1247,7 +1302,7 @@ mod tests {
         let (_, a) = console(d.path());
         let v = a.sign(SESSION_COOKIE, "abc").unwrap();
         assert_eq!(a.verify(SESSION_COOKIE, &v).as_deref(), Some("abc"));
-        assert_eq!(a.verify(ENROL_COOKIE, &v), None, "bound to its name");
+        assert_eq!(a.verify(LOGIN_COOKIE, &v), None, "bound to its name");
         assert_eq!(a.verify(SESSION_COOKIE, &v.replace("abc", "abd")), None);
         let set = a
             .set_cookie(SESSION_COOKIE, "abc", Duration::seconds(60))
@@ -1285,25 +1340,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let (clock, a) = console(d.path());
         let (mut own, s) = device(&a);
-        assert!(a.session(Some(&header(&a, &s))).is_some());
+        assert!(session(&a, &s).is_some());
         a.sign_out(&s).unwrap();
-        assert!(a.session(Some(&header(&a, &s))).is_none());
+        assert!(session(&a, &s).is_none());
 
         // It ends after `session_days`.
         let s = sign_in(&a, &mut own).unwrap();
         clock.advance(Duration::days(30) - Duration::seconds(1));
-        assert!(a.session(Some(&header(&a, &s))).is_some());
+        assert!(session(&a, &s).is_some());
         clock.advance(Duration::seconds(1));
-        assert!(a.session(Some(&header(&a, &s))).is_none(), "expired");
+        assert!(session(&a, &s).is_none(), "expired");
 
         let mut other = settings(d.path());
         other.sign_in.users[0].email = "other@example.com".into();
         let (_, b) = with(other);
         let s = b.new_session(OWNER.into(), PASSKEY.into(), s.passkey);
-        assert!(
-            b.session(Some(&header(&b, &s))).is_none(),
-            "removed from users"
-        );
+        assert!(session(&b, &s).is_none(), "removed from users");
     }
 
     #[test]
@@ -1318,12 +1370,14 @@ mod tests {
         old.expires_at = 0;
         let mut gone = live.clone();
         gone.user = "gone@example.com".into();
-        // The hub is given no id, which is what the cookie holds.
+        // The hub is given neither the id, which the cookie holds, nor the page key.
         let doc = serde_json::to_value(&live).unwrap();
         assert!(!doc.to_string().contains(&live.id), "{doc}");
+        let page_key = a.page_key(&live).unwrap();
+        assert!(!doc.to_string().contains(&page_key), "{doc}");
 
         let (_, b) = console(d.path());
-        assert!(b.session(Some(&header(&b, &live))).is_none());
+        assert!(session(&b, &live).is_none());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let key = session_key(&live.id);
         let stored = vec![
@@ -1333,8 +1387,9 @@ mod tests {
             (session_key(&out.id), out.clone()),
         ];
         b.attach(stored, tx);
-        assert_eq!(b.session(Some(&header(&b, &live))), Some(live));
-        assert_eq!(b.session(Some(&header(&b, &out))), None, "signed out");
+        assert_eq!(b.page_key(&live).unwrap(), page_key, "it goes on too");
+        assert_eq!(session(&b, &live), Some(live));
+        assert_eq!(session(&b, &out), None, "signed out");
         let mut sent = Vec::new();
         while let Ok(p) = rx.try_recv() {
             sent.push(match p {
@@ -1383,7 +1438,7 @@ mod tests {
         assert!(a.enrol_known(&s).is_err(), "not by a passkey");
         let s = sign_in(&a, &mut own).unwrap();
         let t = a.enrol_known(&s).unwrap();
-        assert_eq!(a.enrolling(&t), Some((OWNER.into(), PASSKEY.into())));
+        assert_eq!(a.enrolling(&t), Some(OWNER.into()));
         clock.advance(Duration::minutes(10));
         assert_eq!(a.enrolling(&t), None);
         assert!(a.enrol_known(&s).is_err(), "no longer fresh");
@@ -1436,10 +1491,10 @@ mod tests {
 
         assert!(a.login_finish(&login, &answer).is_err());
         for s in [&by_github, &again] {
-            assert_eq!(a.session(Some(&header(&a, s))), None);
+            assert_eq!(session(&a, s), None);
         }
         assert_eq!(a.enrolling(&ticket), None);
-        assert!(a.session(Some(&header(&a, &here))).is_some());
+        assert!(session(&a, &here).is_some());
         // The next write of the service does not bring it back.
         sign_in(&a, &mut kept).unwrap();
         assert_eq!(
@@ -1451,7 +1506,7 @@ mod tests {
         let file = own.join("passkeys.json");
         let text = std::fs::read(&file).unwrap();
         std::fs::write(&file, "{").unwrap();
-        assert_eq!(a.session(Some(&header(&a, &here))), None);
+        assert_eq!(session(&a, &here), None);
         assert!(
             a.check().detail.contains("passkeys.json"),
             "{:?}",
@@ -1459,7 +1514,23 @@ mod tests {
         );
         assert!(sign_in(&a, &mut kept).is_err());
         std::fs::write(&file, text).unwrap();
-        assert!(a.session(Some(&header(&a, &here))).is_some());
+        assert!(session(&a, &here).is_some());
+    }
+
+    #[test]
+    fn the_last_passkey_stays_while_no_provider_lets_its_user_in() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let (_, first) = device(&a);
+        let refused = a.remove_own(&first, &first.passkey).unwrap_err();
+        assert!(refused.to_string().contains("only passkey"), "{refused}");
+        assert!(session(&a, &first).is_some());
+
+        // Once there is another, the one in use can go, and the session with it.
+        let (_, second) = device(&a);
+        a.remove_own(&first, &first.passkey).unwrap();
+        assert_eq!(session(&a, &first), None);
+        assert!(session(&a, &second).is_some());
     }
 
     #[test]
@@ -1498,10 +1569,12 @@ mod tests {
         let live = Arc::new(Live::at(file.clone()));
         let a = Auth::new(live, Arc::new(ScriptedClock::at_epoch())).unwrap();
         let (_, s) = device(&a);
-        let cookie = header(&a, &s);
-        assert!(a.session(Some(&cookie)).is_some());
+        // As the browser has them since the sign-in.
+        let (cookie, key) = (header(&a, &s), a.page_key(&s).unwrap());
+        let held = |a: &Auth| a.session(Some(&cookie), Some(&key));
+        assert!(held(&a).is_some());
         chmod(0o664);
-        assert_eq!(a.session(Some(&cookie)), None);
+        assert_eq!(held(&a), None);
         assert!(a.oauth_start(Provider::Github).is_err());
         assert!(a.check().detail.contains("host.toml"), "{:?}", a.check());
         // What others wrote while they could is not taken, and is named.
@@ -1512,7 +1585,7 @@ mod tests {
         std::fs::write(&file, &text).unwrap();
         chmod(0o644);
         a.live.refresh();
-        assert!(a.session(Some(&cookie)).is_some());
+        assert!(held(&a).is_some());
     }
 
     #[test]

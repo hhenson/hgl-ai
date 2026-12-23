@@ -1,7 +1,7 @@
 //! Where each guarded ref last went, kept outside the repository. A backup put
 //! back in place has the same directory and so the same identity, but its refs
 //! are not where this receiver left them.
-use super::{MARK, Place, Update, git, hold, none};
+use super::{MARK, Place, Update, hold, none, refs};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, os::fd::OwnedFd, path::PathBuf};
@@ -28,8 +28,7 @@ pub(super) struct Record {
 }
 
 fn at(name: &str) -> Result<String> {
-    let oid = git(&["for-each-ref", "--format=%(objectname)", name])?;
-    Ok(oid.trim().to_owned())
+    Ok(refs(name)?.remove(name).unwrap_or_default())
 }
 
 fn value(oid: &str) -> String {

@@ -1,9 +1,12 @@
 //! The service: v2's fold loop (`crates/console/src/service.rs`, `fold_batch`), with the
 //! owner's input as a request.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -11,46 +14,102 @@ use hgl_ai_kit::{
     Changed, Check, Ctx, Handled, Hub, HubError, Message, Override, Reply, Running, Service, Unit,
     WayOutcome, clock::utc_stamp, hub,
 };
-use serde_json::{json, to_value};
+use serde_json::{Value, json, to_value};
 
 use crate::{
     event::{Body, Event, Sender},
+    find, import,
+    index::{Index, Noted},
+    model::OPERATOR,
     schema,
     settings::Live,
-    store::{self, ANSWER, Error, Outcome, SAID},
+    store::{self, ANSWER, Error, Outcome, SAID, Taken},
     way::CLOSE,
 };
 
 const QUESTION: &str = "evt.roles.question";
 /// What became of a note, the unit's own among them.
 const NOTE: &str = "evt.bridge.note";
+/// A change of the rules, which can name the thread that it comes from.
+const RULES_CHANGED: &str = "evt.rules.changed";
+const READ: [&str; 5] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED];
 const INPUT: &str = "req.owner.answer";
+const FIND: &str = "req.owner.find";
+const IMPORT: &str = "req.owner.import";
 
 struct Owner {
     live: Arc<Live>,
     /// An input may be between its steps: [`store::resume`] before anything else.
     unfinished: AtomicBool,
+    index: Arc<Index>,
+    /// It ends with the service.
+    _days: Following,
+}
+
+/// The reply to what is recorded.
+fn done(taken: Taken) -> Reply {
+    let mut value = json!({ "id": taken.thread });
+    if let Some(decision) = taken.decision {
+        value["decision"] = json!(decision);
+    }
+    let reply = Reply::value(value);
+    match taken.repeated {
+        true => reply.repeated(),
+        false => reply,
+    }
+}
+
+/// The task that follows the lines of the day.
+struct Following(tokio::task::JoinHandle<()>);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
-    match store::resume(hub.as_ref(), &live.refresh().limits()).await {
+    let index = Arc::new(Index::new(hub.clock().now()));
+    let ready = async {
+        store::resume(hub.as_ref(), &live.refresh().limits()).await?;
+        store::find_projects(hub.as_ref()).await?;
+        index.load(hub.as_ref()).await
+    };
+    match ready.await {
         Ok(()) => {}
         Err(Error::Hub(e)) => return Err(e),
         Err(Error::Refused(why)) => return Err(HubError::Invalid(why.0)),
     }
+    // Without them a search has no lines, and the task below tries again.
+    if let Err(e) = index.read_days(hub.as_ref()).await {
+        tracing::warn!("the lines of the day are not read: {e}");
+    }
+    let days = {
+        let (hub, live, index) = (hub.clone(), live.clone(), index.clone());
+        tokio::spawn(async move { index.follow_days(hub.as_ref(), &live).await })
+    };
     let unit = Owner {
         live,
         unfinished: AtomicBool::new(false),
+        index,
+        _days: Following(days),
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
-        .consume(&[QUESTION, ANSWER, SAID, NOTE])
+        .consume(&READ)
         .ways(&[CLOSE])
         .start(unit)
         .await
 }
 
 impl Owner {
+    fn noted<'a>(&'a self, ctx: &'a Ctx) -> Noted<'a> {
+        Noted {
+            hub: ctx.hub.as_ref(),
+            index: &self.index,
+        }
+    }
+
     async fn resume(&self, hub: &dyn Hub) -> store::Result<()> {
         if self.unfinished.load(Ordering::Relaxed) {
             store::resume(hub, &self.live.refresh().limits()).await?;
@@ -58,12 +117,49 @@ impl Owner {
         }
         Ok(())
     }
+
+    /// An old thread or decision. It is known by what it wrote, so it is asked again as it is.
+    async fn import(&self, hub: &dyn Hub, msg: &Message) -> Reply {
+        if msg.env.sender != OPERATOR {
+            return Reply::refused("only the operator brings in what is old");
+        }
+        let limits = self.live.refresh().limits();
+        let done = async {
+            // The texts say which thread has a decision.
+            self.index.catch_up(hub).await?;
+            let has = |id: &str| self.index.held().decided_in(id);
+            import::take(hub, &msg.body, has, &limits).await
+        };
+        match done.await {
+            Ok(taken) => self::done(taken),
+            Err(Error::Refused(why)) => Reply::refused(why.0),
+            Err(Error::Hub(e)) => Reply::refused(format!(
+                "the hub did not confirm it, bring it in again: {e}"
+            )),
+        }
+    }
+
+    /// Answered from memory. The hub is asked only for the threads that the unit has
+    /// written since the last search.
+    async fn find(&self, hub: &dyn Hub, body: &Value) -> Reply {
+        let began = Instant::now();
+        let reply = match self.index.catch_up(hub).await {
+            Ok(()) => {
+                let bounds = self.live.refresh().found();
+                find::find(&self.index.held(), &self.index.boot, body, &bounds)
+                    .map_or_else(|why| Reply::refused(why.0), Reply::value)
+            }
+            Err(e) => Reply::refused(format!("a changed thread cannot be read, ask again: {e}")),
+        };
+        self.index.took(began.elapsed());
+        reply
+    }
 }
 
 #[async_trait]
 impl Unit for Owner {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        let hub = ctx.hub.as_ref();
+        let hub = &self.noted(ctx);
         let resumed = self.resume(hub).await;
         let waiting = store::pending(hub).await;
         let inputs = match (resumed, waiting) {
@@ -89,18 +185,19 @@ impl Unit for Owner {
             ),
             Err(e) => Check::warn("controller", e.to_string(), "see hgl-ai rules show"),
         };
-        vec![self.live.check(), inputs, seat]
+        let [search, texts] = self.index.checks(self.live.refresh().slow());
+        vec![self.live.check(), inputs, seat, search, texts]
     }
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
         let kind = msg.env.kind.as_str();
-        if ![QUESTION, ANSWER, SAID, NOTE].contains(&kind) {
+        if !READ.contains(&kind) {
             return Handled::Refused(format!("{kind} is not read here"));
         }
         if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
             return Handled::Refused(format!("not {kind}.v1"));
         }
-        let hub = ctx.hub.as_ref();
+        let hub = &self.noted(ctx);
         if let Err(e) = self.resume(hub).await {
             return Handled::Stuck(e.to_string());
         }
@@ -108,6 +205,7 @@ impl Unit for Owner {
         let done = match kind {
             QUESTION => store::question(hub, msg, &limits).await,
             NOTE => store::ended(hub, msg).await,
+            RULES_CHANGED => store::rules_changed(hub, msg, &limits).await,
             _ => store::deliver(hub, msg, &limits).await,
         };
         match done {
@@ -118,26 +216,26 @@ impl Unit for Owner {
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
-        if msg.env.kind != INPUT
-            || msg.env.v != 1
-            || !schema::accepts("req.owner.answer.v1", &msg.body)
-        {
-            return Reply::refused(format!("not {INPUT}.v1"));
+        let kind = msg.env.kind.as_str();
+        if ![INPUT, FIND, IMPORT].contains(&kind) {
+            return Reply::refused(format!("{kind} is not a request of this unit"));
         }
-        let hub = ctx.hub.as_ref();
+        if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
+            return Reply::refused(format!("not {kind}.v1"));
+        }
+        let hub = &self.noted(ctx);
+        if kind == FIND {
+            return self.find(hub, &msg.body).await;
+        }
+        if kind == IMPORT {
+            return self.import(hub, msg).await;
+        }
         let again = "ask again under the same id";
         if let Err(e) = self.resume(hub).await {
             return Reply::refused(format!("the hub does not answer, {again}: {e}"));
         }
         match store::take(hub, msg, &self.live.refresh().limits()).await {
-            Ok(Outcome::Taken(taken)) => {
-                let reply = Reply::value(json!({ "id": taken.thread }));
-                if taken.repeated {
-                    reply.repeated()
-                } else {
-                    reply
-                }
-            }
+            Ok(Outcome::Taken(taken)) => done(taken),
             Ok(Outcome::Unfinished(e)) => {
                 tracing::warn!(request = msg.env.id, "an input is not finished: {e}");
                 self.unfinished.store(true, Ordering::Relaxed);
@@ -168,7 +266,7 @@ impl Unit for Owner {
             },
         };
         let limits = self.live.refresh().limits();
-        match store::record(ctx.hub.as_ref(), &ev, &limits).await {
+        match store::record(&self.noted(ctx), &ev, &limits).await {
             Ok(r) => WayOutcome::Done(Changed {
                 before: r.before,
                 after: to_value(&r.after).ok(),

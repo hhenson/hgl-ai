@@ -1,0 +1,13 @@
+{
+  "args": [
+    "c-39470001",
+    "--body",
+    "For demo only, or for example-repo too?",
+    "--asks-back",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "c-39470001"
+  }
+}

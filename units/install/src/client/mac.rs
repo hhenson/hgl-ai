@@ -472,7 +472,7 @@ pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
                 "running without a staged program",
                 "stop its launchd job",
             ),
-            (Local::Unsure, _) => {
+            (Local::Unsure | Local::Failed, _) => {
                 let why = match (job, asked) {
                     (_, None) => "its queue cannot be read",
                     (Job::Active, _) => "running without a request in its queue",
@@ -520,7 +520,7 @@ fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
 }
 
 #[cfg(test)]
-mod home {
+pub(super) mod home {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 
@@ -741,15 +741,6 @@ mod fixtures {
     use hgl_ai_kit::testing::layout::Layout;
     use std::process::Command;
 
-    /// The contracts of #2680, where each worker has an identity on each host.
-    fn per_host() -> Result<Layout> {
-        let mut layout = crate::hub::contracts()?;
-        for unit in &mut layout.units {
-            unit.per_host |= WORKERS.contains(&unit.unit.as_str());
-        }
-        Ok(layout)
-    }
-
     const BUILDER: &str = r#"#!/bin/sh
 set -eu
 [ "$*" = "builder serve" ]
@@ -902,10 +893,10 @@ echo confined
     #[test]
     fn both_workers_are_staged_in_the_bootstrap_home_and_find_their_tools() -> Result<()> {
         let f = Fixture::new(BUILD_DIRS)?;
-        let layout = per_host()?;
+        let layout = crate::hub::workers(true)?;
         let home = &f.home.path;
         let all = f.tools()? + &f.workers(FOUND, "")?;
-        f.refused(&crate::hub::contracts()?, &all, "hgl-ai#2680")?;
+        f.refused(&crate::hub::workers(false)?, &all, "hgl-ai#2680")?;
         assert!(!home.join("host.toml").exists() && !home.join("services").exists());
         f.stage(&layout, &all, false)?;
         let first = f.state()?;
@@ -921,7 +912,7 @@ echo confined
         }
         let text = fs::read_to_string(home.join("host.toml"))?;
         assert!(
-            !text.contains("[bridge") && !text.contains(".cred"),
+            !text.contains("[bridge") && !text.contains(".cred") && !text.contains("hub_store"),
             "{text}"
         );
         for (app, root) in [("builder", "build"), ("tester", "test")] {
@@ -993,7 +984,7 @@ echo confined
     #[test]
     fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
         let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
-        let layout = per_host()?;
+        let layout = crate::hub::workers(true)?;
         let code = "#!/bin/sh\nexit 0\n";
         for unit in ["bridge.one", "roles", "seat-claude", "deploy", "rules"] {
             let table = build.table(unit, code, "")? + "[tree]\nclone_url='https://e/{repo}'\n";
@@ -1045,7 +1036,7 @@ echo confined
     #[test]
     fn staging_starts_no_worker_and_replaces_only_a_stopped_one() -> Result<()> {
         let f = Fixture::new(BUILD_DIRS)?;
-        let layout = per_host()?;
+        let layout = crate::hub::workers(true)?;
         let ready = f.home.path.join("queue-tester/ready");
         let first = f.tools()? + &f.workers("", "")?;
         put(&ready, "", 0o600)?;

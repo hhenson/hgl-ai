@@ -1,10 +1,10 @@
 // Who is signed in, in the page's header. The page is read without a sign-in.
+import { dropPageKey, keepTicket, withPageKey } from "./key.js";
 
 let info = null;
 
-/** The signed-in user, or null: `user`, their handle, and `csrf`, which each request that
- *  acts for them carries. */
-export const signedIn = () => (info?.csrf ? info : null);
+/** The signed-in user, or null: `user` is their handle. */
+export const signedIn = () => (info?.user ? info : null);
 
 /** Whether someone could sign in: not where no sign-in is set up. */
 export const canSignIn = () => info?.sign_in === true;
@@ -25,25 +25,23 @@ export async function send(path, said) {
   try {
     const answer = await post(path, {
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...said, csrf: info.csrf }),
+      body: JSON.stringify(said),
     });
     return await answer.json();
   } catch (e) {
-    // The sign-in has ended, or another tab began a new one.
+    // The sign-in has ended.
     if (e.status === 401 || e.status === 403) await ask().catch(() => {});
     throw e;
   }
 }
 
-async function post(path, request) {
-  const answer = await fetch(path, { method: "POST", credentials: "same-origin", ...request });
+async function post(path, { headers, body } = {}) {
+  const request = { method: "POST", credentials: "same-origin", headers: withPageKey(headers), body };
+  const answer = await fetch(path, request);
   if (answer.ok) return answer;
   const { error } = await answer.json().catch(() => ({}));
   throw Object.assign(new Error(error || `HTTP ${answer.status}`), { status: answer.status });
 }
-
-/** What the header's own buttons send. */
-const form = (path) => post(path, { body: new URLSearchParams({ csrf: info.csrf }) });
 
 function button(label, act) {
   const b = document.createElement("button");
@@ -69,12 +67,17 @@ function show() {
     who.replaceChildren(info.user, " ");
     if (info.may_enrol) {
       who.append(button("Add a passkey for this device", async () => {
-        const { redirect } = await (await form("auth/passkey/enrol")).json();
+        const { redirect, ticket } = await (await post("auth/passkey/enrol")).json();
+        keepTicket(ticket);
         location.assign(redirect);
       }), " ");
     }
     who.append(link("Passkeys", "auth/passkeys"), " ");
-    who.append(button("Sign out", async () => { await form("auth/signout"); await ask(); }));
+    who.append(button("Sign out", async () => {
+      await post("auth/signout");
+      dropPageKey();
+      await ask();
+    }));
   } else if (info?.sign_in) {
     who.replaceChildren(link("Sign in", "signin"));
   } else {
@@ -83,7 +86,7 @@ function show() {
 }
 
 async function ask() {
-  const answer = await fetch("api/session", { credentials: "same-origin" });
+  const answer = await fetch("api/session", { credentials: "same-origin", headers: withPageKey() });
   info = await answer.json();
   show();
   for (const act of watchers) act();

@@ -23,6 +23,7 @@ pub mod forge;
 mod further;
 mod hub;
 mod isolation;
+mod limits;
 mod linux;
 mod login;
 mod managed;
@@ -65,6 +66,11 @@ struct Profile {
     /// How long the hub may take to read its configuration again.
     #[serde(default = "reload_seconds")]
     reload_seconds: u32,
+    /// How long the hub keeps a reply, and knows a request that is asked again. Without it
+    /// a hub that is there keeps its own, so no command that applies the hub's own profile
+    /// changes it, and a new one gets [`hub::REPLY_AGE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_age_seconds: Option<u32>,
     /// How often it is asked in that time whether it has.
     #[serde(default = "reload_check_ms")]
     reload_check_ms: u32,
@@ -98,6 +104,10 @@ impl Profile {
     }
     fn file_bytes(&self) -> u64 {
         u64::from(self.file_mib) << 20
+    }
+    fn reply_age(&self) -> Option<std::time::Duration> {
+        let age = self.reply_age_seconds?;
+        Some(std::time::Duration::from_secs(age.into()))
     }
     fn ports(&self) -> [u16; 3] {
         [self.client, self.local, self.monitor]
@@ -152,6 +162,13 @@ impl Profile {
         ensure!(
             (1..=3600).contains(&self.reload_seconds),
             "reload_seconds must be 1 to 3600"
+        );
+        ensure!(
+            self.reply_age_seconds
+                .is_none_or(|age| hub::REPLY_AGES.contains(&age)),
+            "reply_age_seconds must be {} to {}",
+            hub::REPLY_AGES.start(),
+            hub::REPLY_AGES.end()
         );
         ensure!(
             (10..=10_000).contains(&self.reload_check_ms),
@@ -315,9 +332,9 @@ async fn install(args: &[&str]) -> Result<()> {
             };
             owner::stop_by_signals();
             if rest == ["--policy"] {
-                return owner.replace_policy(file.as_ref());
+                return whole(owner.replace_policy(file.as_ref()));
             }
-            return owner.landing(file.as_ref(), !rest.is_empty());
+            return whole(owner.landing(file.as_ref(), !rest.is_empty()));
         }
         ["install", "console", file] => {
             let owner = owner::Owner {
@@ -383,17 +400,17 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "receiver"] => return whole(receiver::run(&request()?).await),
         ["install", "access"] => {
             let request: access::Request = request()?;
-            return whole(request.run(&sys::RealSystem));
+            return whole(request.run(&request.limits.system()));
         }
         ["install", "token", user, label] => {
             let request: access::Request = request()?;
-            print!("{}", request.issue(&sys::RealSystem, user, label)?);
-            return Ok(());
+            let made = request.issue(&request.limits.system(), user, label);
+            return whole(made.map(|token| print!("{token}")));
         }
         ["install", "token-lacks", path] => {
             let request: access::Request = request()?;
             let token = client::secret(&home()?, path.as_ref())?;
-            for scope in request.lacks(&sys::RealSystem, &request.adaptor, &token)? {
+            for scope in request.lacks(&request.limits.system(), &request.adaptor, &token)? {
                 report!("{scope}");
             }
             return Ok(());
@@ -402,7 +419,7 @@ async fn install(args: &[&str]) -> Result<()> {
             let request: access::Request = request()?;
             let user = &request.worker;
             let token = worker::token(&home()?, path.as_ref(), &request.api, &user.name)?;
-            for scope in request.lacks(&sys::RealSystem, user, &token)? {
+            for scope in request.lacks(&request.limits.system(), user, &token)? {
                 report!("{scope}");
             }
             return Ok(());
@@ -453,6 +470,17 @@ async fn install(args: &[&str]) -> Result<()> {
             let control = |args: &[&str]| linux::control(&host.home, args);
             return whole(start::run(&host, names, wait, control).await);
         }
+        ["install", "migrate-workers"] => {
+            return client::Host::open()?.migrate_workers(false).await;
+        }
+        [
+            "install",
+            "migrate-workers",
+            "--quiesced",
+            "--effects-settled",
+        ] => {
+            return client::Host::open()?.migrate_workers(true).await;
+        }
         ["install", "stage"] => {
             let mut host = client::Host::open()?;
             let stage = input()?;
@@ -486,7 +514,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

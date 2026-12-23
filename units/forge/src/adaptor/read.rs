@@ -20,7 +20,8 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
-        checks.push(self.0.risk.check());
+        checks.push(self.0.docs.risk.check());
+        checks.push(self.0.docs.review.check());
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
@@ -39,7 +40,7 @@ impl Unit for Reader {
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
-        if msg.env.kind != risk::REQUEST {
+        if risk::Kind::of(&msg.env.kind).is_none() {
             return Reply::refused(format!("{} is not a request of this unit", msg.env.kind));
         }
         risk::answer(&self.0, ctx.hub.as_ref(), msg).await
@@ -173,7 +174,7 @@ impl Ingress {
         loop {
             let outcome = {
                 let _guard = self.lock(key).await;
-                record::completed(hub, &self.risk, key, id).await
+                record::completed(hub, &self.docs, key, id).await
             };
             match outcome {
                 Err(StatusCode::SERVICE_UNAVAILABLE) => backoff(hub).await,
@@ -194,7 +195,7 @@ impl Ingress {
             let _guard = self.lock(&key).await;
             // Start the kit even if a prior unskip lost its lease. Its
             // redelivered override must finish that PR on a fenced hub.
-            match record::resume(hub, &self.risk, &key).await {
+            match record::resume(hub, &self.docs, &key).await {
                 Ok(_) | Err(StatusCode::LOCKED) => (),
                 Err(_) => return Err(invalid("could not replay pending forge records")),
             }
@@ -229,7 +230,7 @@ impl Ingress {
                 if item["pull_request"].is_object()
                     && let Some(number) = item["number"].as_u64()
                 {
-                    self.risk.found_open(&repo.repo, number);
+                    self.docs.found_open(&repo.repo, number);
                 }
             }
             let mut missed = tracked
@@ -383,7 +384,7 @@ impl Ingress {
         };
         let _guard = self.lock(&key).await;
         if let Some(id) = request
-            && record::completed(hub, &self.risk, &key, id).await?
+            && record::completed(hub, &self.docs, &key, id).await?
         {
             return self.asked(hub, repo, number, id).await;
         }
@@ -410,9 +411,9 @@ impl Ingress {
         {
             facts.retain(|fact| !opened(fact));
         }
-        record::publish(hub, &self.risk, repo, facts, &payload, request).await?;
+        record::publish(hub, &self.docs, repo, facts, &payload, request).await?;
         if pull && let Some(id) = request {
-            self.risk.read_asked(&repo.repo, number, id);
+            self.docs.read_asked(&repo.repo, number, id);
             self.pulls.asked(&repo.repo, number, id, hub.clock().now());
         }
         Ok(())
@@ -437,7 +438,7 @@ impl Ingress {
             }
         };
         if pull {
-            self.risk.read_asked(&repo.repo, number, id);
+            self.docs.read_asked(&repo.repo, number, id);
             // It is published once for this request.
             self.pulls.asked(&repo.repo, number, id, hub.clock().now());
         }
@@ -570,7 +571,7 @@ impl Ingress {
         repo: &ForgejoForge,
         number: u64,
     ) -> std::result::Result<(Value, Origin), StatusCode> {
-        record::resume(hub, &self.risk, &record::key(&repo.repo, number)).await?;
+        record::resume(hub, &self.docs, &record::key(&repo.repo, number)).await?;
         let item = repo
             .pr_value(&repo.repo, number, MAX_JSON)
             .await

@@ -290,6 +290,10 @@ pub(super) async fn correct(
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
         intent.text = Some(text(hub, &row.task, c, &what, objections, &faults, tuning).await?);
+        let mut newest = faults.iter().rev();
+        intent.conflict = newest
+            .find(|(_, fault)| *fault == Fault::Conflict)
+            .and_then(|(r, _)| r.main.clone());
     }
     Ok(Some(intent))
 }
@@ -342,10 +346,11 @@ impl Unbound {
         }
     }
 
-    // The note's text says nothing of the bind, and can be long.
+    // What the note says is nothing of the bind, and can be long.
     fn plain(intent: &Intent) -> Intent {
         Intent {
             text: None,
+            conflict: None,
             ..intent.clone()
         }
     }
@@ -488,7 +493,8 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Record a send-back or a contract read whose note is out. False if it is not.
+    /// Record a send-back, a contract read or a repeated review request whose
+    /// note is out. False if it is not.
     pub(in crate::dispatch) async fn record_told(
         &self,
         hub: &dyn Hub,
@@ -505,7 +511,8 @@ impl Dispatch {
         Ok(true)
     }
 
-    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {
+    /// Send an order's note, then its decision. Gives the note's place.
+    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<u64> {
         let to = order
             .intent
             .recipient
@@ -518,7 +525,8 @@ impl Dispatch {
             Some(seq) => seq,
             None => self.notes.send(hub, to, note).await?,
         };
-        self.decide(hub, task, order, seq).await
+        self.decide(hub, task, order, seq).await?;
+        Ok(seq)
     }
 
     async fn decide(&self, hub: &dyn Hub, task: &Task, order: &Order, seq: u64) -> Result<()> {

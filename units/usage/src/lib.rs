@@ -1,11 +1,14 @@
-//! The v3 usage unit (account availability slice for hgl-ai#2398 / #2636).
+//! The v3 usage unit (hgl-ai#2398): account availability (#2636) and what each task has
+//! cost so far (#2979).
 pub mod command;
 pub mod display;
 pub mod fold;
 pub mod record;
+pub mod run;
 pub mod schema;
 pub mod service;
 pub mod store;
+pub mod task;
 pub mod way;
 
 pub use display::{Stale, hours_to, stale, table, window_minutes};

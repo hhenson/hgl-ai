@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 
 use crate::clock::{parse_stamp, utc_stamp};
 use crate::hub::memory::MemoryHub;
-use crate::hub::{Hub, Message, Place, Seat, check_name, host_subject, is_host, matches, unit_of};
+use crate::hub::{
+    Hub, Message, Place, Seat, check_name, host_subject, is_host, key_token, matches, unit_of,
+};
 use crate::testing::schema::Schemas;
 use crate::way::Reply;
 use crate::{Clock, ScriptedClock, Time};
@@ -30,6 +32,9 @@ pub const PLAYED_HOST: &str = "played-host";
 /// In a unit's `consumes`: it takes notes of any kind and reads their envelopes alone, by
 /// inboxes that it may open as it runs, one for each seat it serves.
 pub const ENVELOPE: &str = "envelope.v1";
+
+/// In a unit's `consumes`: it reads `doc.<unit>.alive.<host>` of every unit.
+pub const ALIVE: &str = "alive.v1";
 
 /// The field that the player adds to an `ok` example: one a reader does not know.
 pub const UNKNOWN: &str = "x-kit-unknown";
@@ -300,6 +305,18 @@ fn is_whole(v: &Value) -> Option<(&Value, &Value)> {
     Some((o.get("env")?, o.get("body")?))
 }
 
+/// Whether the contract `id` is of a document that a unit may read.
+fn is_document(id: &str) -> bool {
+    id == ALIVE || id.starts_with("doc.")
+}
+
+/// `<unit>.<host>` of an `alive.v1`, the host as a key token.
+fn alive_key(value: &Value) -> String {
+    let text = |field: &str| value[field].as_str().unwrap_or_default();
+    let host = key_token(text("host")).unwrap_or_default();
+    format!("{}.{host}", text("unit"))
+}
+
 /// Of the `doc.` ids, the one with the longest stem that `name` is or falls under:
 /// `doc.rules.v1` names every key of the unit, `doc.tester.run.v1` those of a run.
 fn longest_stem<'a>(ids: impl Iterator<Item = &'a str>, name: &str) -> Option<String> {
@@ -450,6 +467,7 @@ pub fn reads_of(unit: &UnitToml) -> Vec<String> {
         reads.extend(own.then(|| stem.to_owned()));
         reads.extend(match stem {
             "up" => Some("evt.*.up".to_owned()),
+            _ if id == ALIVE => Some("doc.*.alive.>".to_owned()),
             "override-record" => Some("evt.*.override".to_owned()),
             // The envelope alone: notes, whose bodies it leaves to another.
             _ if id == ENVELOPE => Some("note.>".to_owned()),
@@ -796,7 +814,7 @@ impl Player {
         let consumed = |id: &String| unit.consumes.contains(id);
         for d in &fixtures.docs {
             let at = format!("fixture {} at {}", d.id, d.key);
-            if !consumed(&d.id) || !d.id.starts_with("doc.") {
+            if !consumed(&d.id) || !is_document(&d.id) {
                 findings.push(format!(
                     "{at}: unit.toml does not consume a document {}",
                     d.id
@@ -811,7 +829,7 @@ impl Player {
             }
         }
         for id in fixtures.keys.keys() {
-            if !consumed(id) || !id.starts_with("doc.") {
+            if !consumed(id) || !is_document(id) {
                 findings.push(format!(
                     "fixture key of {id}: unit.toml does not consume a document {id}"
                 ));
@@ -842,7 +860,7 @@ impl Player {
     /// names that are not a document's.
     pub fn doc_cases(&mut self, unit: &UnitToml) -> (Vec<DocCase>, Vec<String>) {
         let (mut cases, mut findings) = (Vec::new(), Vec::new());
-        for id in unit.consumes.iter().filter(|id| id.starts_with("doc.")) {
+        for id in unit.consumes.iter().filter(|id| is_document(id)) {
             let Some((stem, _)) = split_version(id) else {
                 continue;
             };
@@ -853,9 +871,10 @@ impl Player {
                     continue;
                 }
             };
-            let named = |key: &str| match key.is_empty() {
-                true => stem.to_owned(),
-                false => format!("{stem}.{key}"),
+            let named = |key: &str| match key.split_once('.') {
+                Some((unit, host)) if id == ALIVE => format!("doc.{unit}.alive.{host}"),
+                _ if key.is_empty() => stem.to_owned(),
+                _ => format!("{stem}.{key}"),
             };
             let keying = self.fixtures.keys.get(id).cloned().unwrap_or(Keying::Files);
             let fixtures: Vec<&DocFixture> =
@@ -868,12 +887,15 @@ impl Player {
             for (examples, good, prefix) in [(&ok, true, ""), (&bad, false, "bad-")] {
                 for ex in examples {
                     let key = match &keying {
+                        // Its value says whose it is; a bad one may not.
+                        Keying::Files if id == ALIVE && good => alive_key(&ex.value),
                         Keying::Files => {
                             let file = ex.file.file_stem().and_then(|s| s.to_str());
                             let key = file
                                 .unwrap_or("example")
                                 .replace(|c: char| !(c.is_ascii_alphanumeric() || c == '_'), "-");
-                            format!("{prefix}{key}")
+                            let of = if id == ALIVE { "played." } else { "" };
+                            format!("{of}{prefix}{key}")
                         }
                         Keying::Fixed(key) => key.clone(),
                         Keying::Of(key) => key(&ex.value),
@@ -1149,7 +1171,14 @@ impl Player {
             }) {
                 continue;
             }
-            match doc_contract_of(unit, &w.name) {
+            // Under this name a unit may have a document of its own, which the kit leaves.
+            let beat =
+                key.is_some_and(|k| k.starts_with("alive.")) && w.value.get("every_s").is_some();
+            let contract = match beat {
+                true => Some(ALIVE.to_owned()),
+                false => doc_contract_of(unit, &w.name),
+            };
+            match contract {
                 Some(id) => {
                     for e in self.contracts.check_value(&id, &w.value) {
                         findings.push(format!("{} at {}: {id}: {e}", w.name, w.revision));
@@ -1273,6 +1302,7 @@ mod tests {
                 "note.assign.v1",
                 "note.review.v1",
                 "up.v1",
+                "alive.v1",
                 "override-record.v1",
                 "req.keeper.count.v1",
                 "file.u.limits.v1",
@@ -1285,6 +1315,7 @@ mod tests {
         assert_eq!(
             reads_of(&unit),
             [
+                "doc.*.alive.>",
                 "doc.deploy.set",
                 "doc.deploy.set.>",
                 "doc.rules.>",

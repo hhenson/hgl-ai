@@ -84,29 +84,28 @@ async fn only_a_signed_in_owner_on_our_own_page_answers() {
     let mut desk = Desk::new().await;
     desk.hub.only("req.owner.answer", &["console"]);
     let (mut b, _) = signed_in(&desk.base).await;
-    let csrf = b.csrf().await;
-    let said =
-        |csrf: &str, option: &str| json!({ "csrf": csrf, "choice": "option", "option": option });
+    let said = |option: &str| json!({ "choice": "option", "option": option });
 
     let mut reader = Browser::new(&desk.base);
-    let nobody = reader.post_json(PATH, &said(&csrf, "a")).await;
+    let nobody = reader.post_json(PATH, &said("a")).await;
     assert_eq!(nobody.status(), 401);
     // A proxy of the network names a login in a header. It is nobody here.
     let named = (reader.http.post(format!("{}{PATH}", desk.base)))
         .header("origin", ORIGIN)
         .header("tailscale-user-login", "owner@example.com")
-        .json(&said(&csrf, "b"))
+        .json(&said("b"))
         .send();
     assert_eq!(named.await.unwrap().status(), 401);
-    let sent = said(&csrf, "c");
+    let sent = said("c");
     let other = b.post_json_from(PATH, &sent, "https://other.example").await;
     assert_eq!(other.status(), 403);
-    assert_eq!(b.post_json(PATH, &said("", "d")).await.status(), 403);
-    let half = json!({ "csrf": csrf, "choice": "maybe" });
+    let r = b.cookies_alone().post_json(PATH, &said("d")).await;
+    assert_eq!(r.status(), 401, "a cookie goes to every port of the name");
+    let half = json!({ "choice": "maybe" });
     assert_eq!(b.post_json(PATH, &half).await.status(), 400);
 
     // The first request that unit owner gets is the one that was let through.
-    let good = json!({ "csrf": csrf, "choice": "option", "option": "e", "note": "but slowly", "text": " " });
+    let good = json!({ "choice": "option", "option": "e", "note": "but slowly", "text": " " });
     let done = json!({ "state": "done", "value": { "id": "q-0123abcd" } });
     let (status, why, ask) = desk.asks(b.post_json(PATH, &good), Some(done)).await;
     assert_eq!((status, why.as_str()), (200, ""));
@@ -124,7 +123,7 @@ async fn only_a_signed_in_owner_on_our_own_page_answers() {
 async fn the_page_is_told_when_an_answer_is_refused_or_not_replied_to() {
     let mut desk = Desk::new().await;
     let (mut b, _) = signed_in(&desk.base).await;
-    let said = json!({ "csrf": b.csrf().await, "choice": "reject" });
+    let said = json!({ "choice": "reject" });
 
     // Until its key has the right (units/install), nothing goes out.
     let (status, why) = told(b.post_json(PATH, &said).await).await;

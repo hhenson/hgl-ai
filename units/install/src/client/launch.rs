@@ -130,8 +130,8 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
     Ok(units.keys().cloned().collect())
 }
 
-fn reviewed(policy: &Policy, what: &str) -> Result<String> {
-    let bytes = image(&policy.path, false)?;
+fn reviewed(host: &Host, policy: &Policy, what: &str) -> Result<String> {
+    let bytes = image(&policy.path, Some(host.limits().program_mib))?;
     ensure!(
         bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
         "{what} digest mismatch"
@@ -264,6 +264,16 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         )
     }
 
+    /// Other text for settings that are staged already.
+    pub(super) fn settings(files: impl Iterator<Item = (PathBuf, String)>) -> Result<Self> {
+        let mut bundle = Self::default();
+        bundle.replacing(true);
+        for (path, text) in files {
+            bundle.add(path, Input::Text(text))?;
+        }
+        Ok(bundle)
+    }
+
     pub(super) fn holds(&self, path: &Path) -> bool {
         self.0.contains_key(path)
     }
@@ -336,7 +346,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         ensure!(is_host(name), "invalid skill name");
         self.add(
             host.commands().join("skills").join(name).join("SKILL.md"),
-            Input::Text(reviewed(policy, "skill")?),
+            Input::Text(reviewed(host, policy, "skill")?),
         )
     }
 
@@ -357,7 +367,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                 "stage the release manifest and list together"
             );
             for (name, policy) in files {
-                let text = reviewed(policy, "manifest")?;
+                let text = reviewed(host, policy, "manifest")?;
                 if name == RELEASE_LIST {
                     let list: toml::Table = toml::from_str(&text)
                         .map_err(|_| anyhow::anyhow!("invalid release list"))?;
@@ -645,7 +655,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             let sha = match &input {
                 Input::Program(src, sha) => {
                     ensure!(
-                        digest(&image(src, false)?) == *sha,
+                        digest(&image(src, Some(s.limits.program_mib))?) == *sha,
                         "reviewed digest mismatch"
                     );
                     sha.clone()
@@ -693,7 +703,11 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             }
             host.managed.release_below(&archive);
         }
-        Ok(Ready { pending, moved })
+        Ok(Ready {
+            pending,
+            moved,
+            program_mib: s.limits.program_mib,
+        })
     }
 }
 
@@ -727,6 +741,8 @@ thread_local! {
 pub(super) struct Ready {
     pending: Vec<(PathBuf, Input)>,
     moved: BTreeMap<String, String>,
+    /// The largest program that the stage takes.
+    program_mib: u32,
 }
 
 impl Ready {
@@ -789,7 +805,7 @@ impl Ready {
                     continue;
                 }
                 Input::Program(src, sha) => {
-                    let bytes = image(&src, false)?;
+                    let bytes = image(&src, Some(self.program_mib))?;
                     ensure!(digest(&bytes) == sha, "input changed during staging");
                     bytes
                 }
@@ -827,7 +843,7 @@ impl Pin {
     fn current(&self, managed: &Managed, path: &Path) -> Result<String> {
         managed.dir(path.parent().context("missing parent")?)?;
         Ok(if self.executable {
-            digest(&image(path, true)?)
+            digest(&image(path, None)?)
         } else {
             digest(
                 managed
@@ -856,6 +872,29 @@ pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<Vec<PathBuf
             pin.sha = pin.current(&host.managed, &host.home.join(key))?;
             pin.next = None;
         }
+    }
+    Ok(open)
+}
+
+/// Whether one of the `known` changes, a file with its digest before and after, was cut
+/// off. Refuse any other: only its own stage may go on with it.
+pub(super) fn interrupted(
+    host: &Host,
+    settings: &Settings,
+    known: &[(&Path, [String; 2])],
+) -> Result<bool> {
+    let mut open = false;
+    for (key, pin) in &settings.files {
+        let Some(next) = &pin.next else { continue };
+        let path = host.home.join(key);
+        let sides = [&pin.sha, next];
+        ensure!(
+            known
+                .iter()
+                .any(|(file, both)| *file == path && both.iter().all(|sha| sides.contains(&sha))),
+            "a replacement was interrupted. Repeat its stage first"
+        );
+        open = true;
     }
     Ok(open)
 }
@@ -1399,9 +1438,12 @@ pub(crate) mod fixtures {
         let home = dir.path().canonicalize()?;
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
         let base = home.join("service");
-        for p in ["", "build", "test", "bin"] {
+        for p in ["", "build", "test", "bin", "nats"] {
             files::directory(&base.join(p), true)?;
         }
+        let conf = base.join("nats/nats.conf");
+        fs::write(&conf, "http: \"127.0.0.1:8323\"\n")?;
+        fs::set_permissions(&conf, fs::Permissions::from_mode(0o600))?;
         let host = Host {
             file: base.join("host.toml"),
             base: base.clone(),
@@ -1412,6 +1454,7 @@ pub(crate) mod fixtures {
             previous: None,
             tables: toml::Table::new(),
             record_limit: crate::managed::READ_LIMIT,
+            expired: Default::default(),
         };
         let settings = install_workers(host, layout)?;
         let file = base.join("host.toml");

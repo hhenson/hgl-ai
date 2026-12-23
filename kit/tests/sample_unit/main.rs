@@ -1807,6 +1807,84 @@ async fn loosening(player: &Player) -> Running {
         .unwrap()
 }
 
+/// A unit whose way `loosen` waits for `doc.sample.ready`, which says how it ends.
+struct Patient;
+
+#[async_trait::async_trait]
+impl Unit for Patient {
+    async fn way_or_later(
+        &self,
+        ctx: &Ctx,
+        _: &Message,
+        _: &hgl_ai_kit::Override,
+    ) -> Option<hgl_ai_kit::WayOutcome> {
+        let ready = ctx.hub.doc_get("doc.sample.ready").await.unwrap()?;
+        Some(match ready.value.as_str() {
+            Some(why) => hgl_ai_kit::WayOutcome::Refused(why.into()),
+            None => hgl_ai_kit::WayOutcome::Done(hgl_ai_kit::Changed::default()),
+        })
+    }
+}
+
+async fn patient(player: &Player) -> Running {
+    Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .ways(&["loosen"])
+        .start(Patient)
+        .await
+        .unwrap()
+}
+
+/// PC-10: a unit's way that answers not yet has its claim, and no record and no reply; the
+/// requests after it are answered. It is asked again, also after a restart and once its
+/// `until` is over, until it is done or refused, which is recorded and answered once.
+#[tokio::test]
+async fn a_way_of_the_unit_that_answers_not_yet_is_asked_again() {
+    for refusal in [None, Some("too late now")] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let hub = player.connect("sample");
+        let put_off = |s: &hgl_ai_kit::service::Status| s.deferred.iter().any(|d| d == "p1");
+        let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+        let request = override_request("p1", "20261218T010000Z", body.clone());
+        let mut first = patient(&player).await;
+        player.hub.inject("req.sample.override", request);
+        first.wait(put_off).await;
+        let health = player.ask("sample", "health", json!({})).unwrap();
+        first.wait(|s| s.answered.contains(&health)).await;
+        let undecided = async |player: &Player| {
+            assert!(player.reply_last("p1").is_none());
+            assert!(records(player).is_empty());
+            let record = hub.doc_get("doc.sample.override.p1").await.unwrap();
+            assert!(record.is_none(), "{record:?}");
+            let claim = hub.doc_get("doc.sample.override-claim.p1").await.unwrap();
+            assert_eq!(claim.unwrap().value.get("refusal"), None);
+        };
+        undecided(&player).await;
+        first.stop().await.unwrap();
+        // Another process has it, two hours after its `until`: still not yet.
+        let mut second = patient(&player).await;
+        player.clock.advance(chrono::Duration::hours(3));
+        second.wait(put_off).await;
+        undecided(&player).await;
+        hub.doc_create("doc.sample.ready", json!(refusal))
+            .await
+            .unwrap();
+        player.clock.advance(chrono::Duration::seconds(31));
+        second.wait(|s| s.answered.iter().any(|a| a == "p1")).await;
+        let answer = refusal.map_or_else(Reply::done, Reply::refused);
+        assert_eq!(reply_of(&player.reply_last("p1").unwrap().body), answer);
+        let again = override_reply(&player, &mut second, "p1", body).await;
+        assert_eq!(again, answer.repeated());
+        let records = records(&player);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0].get("refusal"),
+            refusal.map(|r| json!(r)).as_ref()
+        );
+    }
+}
+
 /// PC-10: a run of an override that read no claim, held while another instance claims,
 /// does and records the same id, finds the record: it reads the claim again and answers
 /// what was done where the claim binds its request, and refuses it where the claim is of
@@ -1987,4 +2065,295 @@ async fn an_override_due_inside_a_second_is_read_in_time() {
     let late = reply_of(&player.reply("at-1").unwrap().body);
     assert_eq!(late, Reply::refused(LATE_REASON).with_reason());
     running.stop().await.unwrap();
+}
+
+/// Does nothing but run.
+struct Runs;
+impl Unit for Runs {}
+
+const SIGN: &str = "doc.sample.alive.host-a";
+
+async fn runs(player: &Player, host: &str, file: &Path) -> Running {
+    Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, Some(host))
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .host_file(file)
+        .start(Runs)
+        .await
+        .unwrap()
+}
+
+fn up_id(player: &Player) -> Value {
+    let stored = player.hub.stored();
+    let up = stored.iter().rfind(|s| s.subject == "evt.sample.up");
+    up.unwrap().decode().unwrap().body["id"].clone()
+}
+
+async fn next_sign(signs: &mut hgl_ai_kit::Revisions) -> Value {
+    use futures::StreamExt as _;
+    signs.next().await.unwrap().unwrap().value
+}
+
+/// Each service states that it runs, as it starts and then by the setting in force, which
+/// it reads again at each beat. The record ends with the service (hgl-ai#3889).
+#[tokio::test]
+async fn it_states_that_it_runs_by_the_setting_in_force() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let mut signs = hub.doc_watch(SIGN).await.unwrap();
+    let file = host_file("[sample]\n");
+    let mut running = runs(&player, "host-a", &file).await;
+    let first = next_sign(&mut signs).await;
+    let id = up_id(&player);
+    assert_eq!(
+        first,
+        json!({ "unit": "sample", "host": "host-a", "version": "v1", "id": id,
+                "started_at": "19700101T000000Z", "at": "20261218T000000Z", "every_s": 60 })
+    );
+    assert!(player.contracts.check("alive.v1", &first).is_empty());
+
+    std::fs::write(&*file, "[kit]\nalive_every = \"10s\"\n").unwrap();
+    player.clock.advance(chrono::Duration::seconds(60));
+    let next = next_sign(&mut signs).await;
+    assert_eq!(
+        (&next["at"], &next["every_s"], &next["id"]),
+        (&json!("20261218T000100Z"), &json!(10), &id)
+    );
+    // A bad value keeps the last good one, and health says so.
+    std::fs::write(&*file, "[kit]\nalive_every = \"often\"\n").unwrap();
+    player.clock.advance(chrono::Duration::seconds(10));
+    let next = next_sign(&mut signs).await;
+    assert_eq!(
+        (&next["at"], &next["every_s"]),
+        (&json!("20261218T000110Z"), &json!(10))
+    );
+    // The beat after it has the last one's trouble behind it.
+    let gate = player.hub.gate(&format!("put:{SIGN}"));
+    player.clock.advance(chrono::Duration::seconds(10));
+    gate.reached().await;
+    let health = ask_health(&mut player, &mut running).await;
+    assert_eq!(health["checks"][1]["level"], "warn", "{health}");
+    let detail = health["checks"][1]["detail"].as_str().unwrap();
+    assert!(detail.ends_with("in force: 10s"), "{detail}");
+    gate.open();
+    next_sign(&mut signs).await;
+
+    running.stop().await.unwrap();
+    let writes = player.hub.writes().len();
+    player.clock.advance(chrono::Duration::seconds(3600));
+    tokio::task::yield_now().await;
+    assert_eq!(player.hub.writes().len(), writes);
+}
+
+/// A write that fails is tried at the next beat, and the unit goes on meanwhile.
+#[tokio::test]
+async fn a_sign_of_life_that_is_not_written_stops_nothing() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let mut signs = hub.doc_watch(SIGN).await.unwrap();
+    player.hub.cut(SIGN, 0);
+    let file = host_file("");
+    let gate = player.hub.gate(&format!("create:{SIGN}"));
+    let mut running = runs(&player, "host-a", &file).await;
+    gate.reached().await;
+    gate.open();
+    // The next beat is held, so the first one is over: it failed.
+    let gate = player.hub.gate(&format!("create:{SIGN}"));
+    player.clock.advance(chrono::Duration::seconds(60));
+    gate.reached().await;
+    let health = ask_health(&mut player, &mut running).await;
+    let detail = health["checks"][1]["detail"].as_str().unwrap();
+    assert!(detail.contains(SIGN), "{detail}");
+    gate.open();
+    assert_eq!(next_sign(&mut signs).await["at"], "20261218T000100Z");
+    running.stop().await.unwrap();
+}
+
+/// Of two processes of a unit on one host both write, and the last one is read.
+#[tokio::test]
+async fn two_processes_write_one_sign_and_their_ids_tell_them_apart() {
+    let player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let name = "doc.sample.alive.host_2ea";
+    let mut signs = hub.doc_watch(name).await.unwrap();
+    let file = host_file("");
+    let old = runs(&player, "host.a", &file).await;
+    let old_id = next_sign(&mut signs).await["id"].clone();
+    let new = runs(&player, "host.a", &file).await;
+    let sign = next_sign(&mut signs).await;
+    assert_eq!(
+        (&sign["id"], &sign["host"]),
+        (&up_id(&player), &json!("host.a"))
+    );
+    assert_ne!(sign["id"], old_id);
+    player.clock.advance(chrono::Duration::seconds(60));
+    let (a, b) = (next_sign(&mut signs).await, next_sign(&mut signs).await);
+    assert!([&a["id"], &b["id"]].contains(&&old_id) && a["id"] != b["id"]);
+    old.stop().await.unwrap();
+    player.clock.advance(chrono::Duration::seconds(60));
+    assert_eq!(next_sign(&mut signs).await["id"], sign["id"]);
+    new.stop().await.unwrap();
+}
+
+/// A document of the unit's own under that name, as the builder keeps, stays as it is.
+#[tokio::test]
+async fn a_document_of_the_units_own_is_not_written_over() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let hub = player.connect("sample");
+    let own = json!({ "host": "host-a", "owner": 1, "holds_secs": 120, "runs": true });
+    let revision = hub.doc_create(SIGN, own.clone()).await.unwrap();
+    let file = host_file("");
+    let gate = player.hub.gate(&format!("get:{SIGN}"));
+    let mut running = runs(&player, "host-a", &file).await;
+    gate.reached().await;
+    gate.open();
+    let gate = player.hub.gate(&format!("get:{SIGN}"));
+    player.clock.advance(chrono::Duration::seconds(60));
+    gate.reached().await;
+    let health = ask_health(&mut player, &mut running).await;
+    assert_eq!(health["checks"][1]["name"], "alive");
+    gate.open();
+    running.stop().await.unwrap();
+    let doc = hub.doc_get(SIGN).await.unwrap().unwrap();
+    assert_eq!((doc.revision, doc.value), (revision, own));
+}
+
+/// Its own check fails until it is well.
+#[derive(Clone, Default)]
+struct Warming {
+    well: Arc<std::sync::atomic::AtomicBool>,
+    /// How often its checks were asked, for a test to wait on.
+    asked: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+#[async_trait::async_trait]
+impl Unit for Warming {
+    async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        self.asked.send_modify(|n| *n += 1);
+        vec![match self.well.load(Ordering::SeqCst) {
+            true => hgl_ai_kit::Check::ok("warm", "it is"),
+            false => hgl_ai_kit::Check::fail("warm", "not yet", "wait"),
+        }]
+    }
+}
+
+fn warming(player: &Player, file: &Path) -> Service {
+    Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .host_file(file)
+}
+
+/// The detail of the check `ready`, which is there only while the notice is not sent.
+fn not_ready(health: &Value) -> Option<&str> {
+    let checks = health["checks"].as_array().unwrap();
+    let ready = checks.iter().find(|c| c["name"] == "ready")?;
+    assert_eq!(ready["level"], "warn");
+    ready["detail"].as_str()
+}
+
+/// Under `Type=exec` and on macOS there is no socket: health is not asked, nor changed.
+#[tokio::test]
+async fn without_a_service_manager_it_tells_no_one() {
+    let mut player = Player::new(&contracts()).unwrap();
+    let (file, unit) = (host_file(""), Warming::default());
+    let service = warming(&player, &file);
+    let mut running = service.start(unit.clone()).await.unwrap();
+    let health = ask_health(&mut player, &mut running).await;
+    assert_eq!(not_ready(&health), None);
+    assert_eq!(*unit.asked.borrow(), 1, "by the request alone");
+    running.stop().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+mod ready {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    use super::*;
+
+    /// A name for the socket of a service manager, which leaves no file.
+    fn name() -> String {
+        format!("@kit-ready-{}", hgl_ai_kit::hub::new_id())
+    }
+
+    fn manager(name: &str) -> tokio::net::UnixDatagram {
+        let at = SocketAddr::from_abstract_name(&name[1..]).unwrap();
+        let socket = UnixDatagram::bind_addr(&at).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        tokio::net::UnixDatagram::from_std(socket).unwrap()
+    }
+
+    async fn told(manager: &tokio::net::UnixDatagram) {
+        let mut buf = [0; 64];
+        let n = manager.recv(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+    }
+
+    fn silent(manager: &tokio::net::UnixDatagram) {
+        let got = manager.try_recv(&mut [0; 64]);
+        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// Not at the start of the process: once no check fails, and once only. Meanwhile it
+    /// answers, and health says why and the wait in force (hgl-ai#4068).
+    #[tokio::test]
+    async fn systemd_is_told_once_the_unit_is_healthy() {
+        let mut player = Player::new(&contracts()).unwrap();
+        let (name, unit) = (name(), Warming::default());
+        let manager = manager(&name);
+        let file = host_file("");
+        let service = warming(&player, &file).notify_socket(name.as_ref());
+        let mut running = service.start(unit.clone()).await.unwrap();
+        // The notice is tried before the first request is taken.
+        let health = ask_health(&mut player, &mut running).await;
+        assert_eq!(
+            not_ready(&health),
+            Some("not ready, as these fail: warm; tried again every 5s")
+        );
+        // The setting is read at each try; a bad one keeps the last good one.
+        for (text, says) in [
+            ("[kit]\nready_every = \"2s\"\n", "; tried again every 2s"),
+            ("[kit]\nready_every = \"61s\"\n", "; in force: 2s"),
+        ] {
+            std::fs::write(&*file, text).unwrap();
+            let mut asked = unit.asked.subscribe();
+            player.clock.advance(chrono::Duration::seconds(5));
+            // By the try: the request, which could be taken before it, comes after.
+            asked.changed().await.unwrap();
+            let health = ask_health(&mut player, &mut running).await;
+            let detail = not_ready(&health).unwrap();
+            assert!(detail.ends_with(says), "{detail}");
+        }
+        silent(&manager);
+
+        unit.well.store(true, Ordering::SeqCst);
+        player.clock.advance(chrono::Duration::seconds(2));
+        told(&manager).await;
+        let health = ask_health(&mut player, &mut running).await;
+        assert_eq!(not_ready(&health), None);
+        let asked = *unit.asked.borrow();
+        player.clock.advance(chrono::Duration::seconds(3600));
+        ask_health(&mut player, &mut running).await;
+        assert_eq!(*unit.asked.borrow(), asked + 1);
+        silent(&manager);
+        running.stop().await.unwrap();
+    }
+
+    /// A notice that does not arrive stops nothing and is sent again.
+    #[tokio::test]
+    async fn a_notice_that_cannot_be_sent_is_tried_again() {
+        let mut player = Player::new(&contracts()).unwrap();
+        let (name, unit, file) = (name(), Warming::default(), host_file(""));
+        unit.well.store(true, Ordering::SeqCst);
+        let service = warming(&player, &file).notify_socket(name.as_ref());
+        let mut running = service.start(unit).await.unwrap();
+        let health = ask_health(&mut player, &mut running).await;
+        let detail = not_ready(&health).unwrap();
+        assert!(detail.contains("cannot be told"), "{detail}");
+        let manager = manager(&name);
+        player.clock.advance(chrono::Duration::seconds(5));
+        told(&manager).await;
+        running.stop().await.unwrap();
+    }
 }

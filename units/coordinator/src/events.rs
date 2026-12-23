@@ -684,7 +684,7 @@ pub(crate) struct Step {
     pub choice: Result<Recommendation, String>,
 }
 
-/// The request of an operator's step, `override step TASK assign`.
+/// The request of an operator's step, `override step TASK assign` or `review`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AskedBy {
     pub request: String,
@@ -693,6 +693,10 @@ pub(crate) struct AskedBy {
     /// The decision that bound the worker before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
+    /// The conflict that an `assign` sends back to the worker. Saved with the
+    /// step, so that a note which may be out never changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<Box<crate::refusal::Conflicted>>,
 }
 
 impl AskedBy {
@@ -713,22 +717,40 @@ impl AskedBy {
         }
     }
 
+    /// An assignment, or a send-back where the change conflicts with `main`:
+    /// the role merges the named `main` for a send-back alone.
     pub fn note(&self, task: &Task, class: Option<Complexity>) -> Draft {
         let id = format!("route-{}", self.key());
-        let text = format!(
-            "[coord] Assign {}#{}, by the operator's word: {}",
-            task.repo, task.issue, self.reason
-        );
-        let mut body = json!({"text":text});
+        let conflict = self.conflict.as_deref();
+        let (kind, mut body) = match conflict {
+            Some(c) => {
+                let text = format!(
+                    "[coord] Sendback {}#{} at {}, by the operator's word: {}\n\n\
+                     This head has a merge conflict with {}.",
+                    task.repo, c.pr, c.head, self.reason, c.base
+                );
+                let body = json!({"text":text,"conflict":{"base":c.base}});
+                ("note.sendback", body)
+            }
+            None => {
+                let text = format!(
+                    "[coord] Assign {}#{}, by the operator's word: {}",
+                    task.repo, task.issue, self.reason
+                );
+                ("note.assign", json!({"text":text}))
+            }
+        };
         if let Some(class) = class {
             body["class"] = json!(class);
         }
-        Draft::new("note.assign", body)
+        Draft::new(kind, body)
             .id(format!("assign-{}", self.key()))
             .about(About {
                 step: Some(id),
                 repo: Some(task.repo.clone()),
                 issue: Some(task.issue),
+                pr: conflict.map(|c| c.pr),
+                head: conflict.map(|c| c.head.clone()),
                 ..About::default()
             })
     }

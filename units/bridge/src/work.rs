@@ -235,9 +235,13 @@ fn join(text: &mut Value, more: &Value) -> Result<()> {
 }
 
 /// The notes of the seat's earlier turns that the hub still holds, each whole.
+/// A task that was opened again starts from its own state: no turn of the life
+/// before counts.
 async fn history(bus: &Bus, value: &Value) -> Result<Vec<Value>> {
     let mut notes = Vec::new();
-    for turn in list(value, "turns") {
+    let life = bindings::life(value);
+    let turns = list(value, "turns").iter();
+    for turn in turns.filter(|t| bindings::of_life(t, life)) {
         for id in list(&turn["body"], "notes")
             .iter()
             .filter_map(|n| n["id"].as_str())
@@ -265,11 +269,15 @@ impl Order<'_> {
         // The clearing turn of a worker runs no model.
         let models = cfg.binding["model"].is_string() && self.note.is_some() && !(worker && last);
         // Roles decides whether a reviewer resumes: its first round starts
-        // anew, a retry too, so its text goes beside a saved session.
-        let reviews = matches!(&seat,
-            kit::hub::Seat::Worker { role, .. } if seat::role(role) == "reviewer");
-        let fresh = session.is_none() || reviews;
-        let text = if models && fresh {
+        // anew, a retry too, so the thread and the notes before go beside a
+        // saved session. An author's saved session is given the thread too,
+        // for the comments made since its last turn.
+        let role = match &seat {
+            kit::hub::Seat::Worker { role, .. } => seat::role(role),
+            _ => "",
+        };
+        let fresh = session.is_none() || role == "reviewer";
+        let text = if models && (fresh || role == "implementor") {
             let Some(text) = thread(bus, &task).await? else {
                 return Ok(None);
             };
@@ -350,7 +358,11 @@ impl Order<'_> {
         }
         if let Some(text) = text {
             request["thread"] = text;
-            let notes = history(bus, value).await?;
+            let notes = if fresh {
+                history(bus, value).await?
+            } else {
+                Vec::new()
+            };
             if !notes.is_empty() {
                 request["history"] = json!(notes);
             }
@@ -1153,7 +1165,7 @@ fn done(owing: &Value, head: &Value) -> Result<Value> {
 /// item 9). A push of another head is no proof of it. Where nothing was
 /// committed, the debt is of the head it started at. A result that names
 /// another head than the fixed one is of other work, and changes nothing.
-pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()> {
+pub(super) fn pay(turns: &mut [Value], life: u64, host: &Value, paid: &Value) -> Result<()> {
     let Some(named) = turns
         .iter_mut()
         .find(|t| t["id"] == paid["turn"] && t["owed"].is_object())
@@ -1195,10 +1207,14 @@ pub(super) fn pay(turns: &mut [Value], host: &Value, paid: &Value) -> Result<()>
         }
         named["owed"]["committed"] = paid["head"].clone();
     }
-    // The push was of the host's tree, which stands on every debt before.
+    // The push was of the host's tree, which stands on every debt before of
+    // this life of the task.
     let mut held = Vec::new();
     for turn in turns.iter_mut() {
-        if turn["owed"]["host"] != *host || turn["owed"].get("done").is_some() {
+        if turn["owed"]["host"] != *host
+            || turn["owed"].get("done").is_some()
+            || !bindings::of_life(turn, life)
+        {
             continue;
         }
         if turn["body"]["can_write"] != true {
@@ -1302,6 +1318,7 @@ fn idle(value: &Value, turn: &Value, out: &TurnOut, waits: bool) -> Option<Value
 /// Decide one turn's end into `turns`.
 fn close(
     turns: &mut Vec<Value>,
+    life: u64,
     turn: &Value,
     out: &TurnOut,
     idle: Option<Value>,
@@ -1322,7 +1339,7 @@ fn close(
         .get("owed_end")
         .filter(|o| o["turn"] == turn["owed"])
     {
-        pay(turns, &end["body"]["host"], paid)?;
+        pay(turns, life, &end["body"]["host"], paid)?;
     }
     add(turns, end)
 }
@@ -1343,15 +1360,16 @@ pub(super) fn ended(
         fields.insert("turns".into(), json!([]));
     }
     let first = turn.as_object_mut().unwrap().remove("first");
+    let life = bindings::life(value);
     let turns = next["turns"].as_array_mut().context("invalid turns")?;
     let ran = match &first {
         Some(alone) => {
-            close(turns, &turn, &TurnOut::failed("restart"), None, now)?;
+            close(turns, life, &turn, &TurnOut::failed("restart"), None, now)?;
             alone
         }
         None => &turn,
     };
-    close(turns, ran, out, idle(value, ran, out, waits), now)?;
+    close(turns, life, ran, out, idle(value, ran, out, waits), now)?;
     let end_id = &ran["end_id"];
     let result = &out.result;
     if let Some(revision) = handoff {
@@ -1706,7 +1724,7 @@ mod tests {
         // The first real commit is fixed, though its push is refused.
         let refused = json!({"turn":"b","pushed":false,"commits":["x"],"head":H3,
             "committed":H3,"refusal":"protected"});
-        pay(&mut turns, &one, &refused).unwrap();
+        pay(&mut turns, 0, &one, &refused).unwrap();
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "protected");
         assert!(turns.iter().all(|t| t["owed"].get("done").is_none()));
@@ -1719,16 +1737,16 @@ mod tests {
             json!({"turn":"b","pushed":true,"head":H4,"committed":H4}),
             json!({"turn":"b","pushed":true,"head":H4}),
         ] {
-            pay(&mut turns, &one, &other).unwrap();
+            pay(&mut turns, 0, &one, &other).unwrap();
             assert_eq!(turns, fixed);
         }
         let again = json!({"turn":"b","pushed":false,"commits":[],"head":H1,"refusal":"again"});
-        pay(&mut turns, &one, &again).unwrap();
+        pay(&mut turns, 0, &one, &again).unwrap();
         assert_eq!(turns[1]["owed"]["committed"], H3);
         assert_eq!(turns[1]["owed"]["refusal"], "again");
 
         let pushed = json!({"turn":"b","pushed":true,"head":H3,"commits":[]});
-        pay(&mut turns, &one, &pushed).unwrap();
+        pay(&mut turns, 0, &one, &pushed).unwrap();
         let heads: Vec<_> = turns
             .iter()
             .map(|t| t["owed"]["done"]["body"]["end_head"].clone())
@@ -1751,11 +1769,11 @@ mod tests {
             json!({"turn":"a","pushed":true,"head":H1,"committed":H2}),
             json!({"turn":"a","pushed":false,"head":H2,"committed":H2,"refusal":"no"}),
         ] {
-            pay(&mut turns, &one, &wrong).unwrap();
+            pay(&mut turns, 0, &one, &wrong).unwrap();
             assert_eq!(turns, before, "{wrong}");
         }
         let pushed = json!({"turn":"a","pushed":true,"head":H1,"committed":H1});
-        pay(&mut turns, &one, &pushed).unwrap();
+        pay(&mut turns, 0, &one, &pushed).unwrap();
         for (turn, head) in turns.iter().zip([H1, H2]) {
             assert_eq!(turn["owed"]["done"]["body"]["end_head"], head);
         }
@@ -1767,15 +1785,15 @@ mod tests {
         let mut turns = vec![debt("a", None)];
         turns[0]["body"]["start_head"] = json!(H1);
         let fallback = |head: &str| json!({"turn":"a","pushed":true,"head":head,"commits":[]});
-        pay(&mut turns, &one, &fallback(H2)).unwrap();
+        pay(&mut turns, 0, &one, &fallback(H2)).unwrap();
         assert_eq!(turns[0]["owed"], json!({"host":"one"}));
-        pay(&mut turns, &one, &fallback(H1)).unwrap();
+        pay(&mut turns, 0, &one, &fallback(H1)).unwrap();
         assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H1);
         assert_eq!(turns[0]["owed"]["done"]["body"]["from_turn"], "a");
         // Named committed, it is a checkpoint though the list is empty.
         let mut turns = vec![debt("a", None)];
         let named = json!({"turn":"a","pushed":true,"head":H2,"commits":[],"committed":H2});
-        pay(&mut turns, &one, &named).unwrap();
+        pay(&mut turns, 0, &one, &named).unwrap();
         assert_eq!(turns[0]["owed"]["done"]["body"]["end_head"], H2);
     }
 
@@ -1809,20 +1827,29 @@ mod tests {
         let mut probe = turn();
         probe["start"]["can_write"] = json!(false);
         let mut turns = Vec::new();
-        close(&mut turns, &probe, &TurnOut::failed("restart"), None, now()).unwrap();
+        close(
+            &mut turns,
+            0,
+            &probe,
+            &TurnOut::failed("restart"),
+            None,
+            now(),
+        )
+        .unwrap();
         assert_eq!(turns[0]["owed"], json!({"host":"one"}));
         let body = &turns[0]["body"];
         assert!(body.get("forge_has").is_none() && body.get("owed_host").is_none());
         let refused = json!({"turn":"t2-end","pushed":false,"commits":[],"refusal":"hook"});
-        pay(&mut turns, &json!("one"), &refused).unwrap();
+        pay(&mut turns, 0, &json!("one"), &refused).unwrap();
         assert_eq!(turns[0]["owed"]["refusal"], "hook");
         let pushed = json!({"turn":"t2-end","pushed":true,"head":H4});
-        pay(&mut turns, &json!("one"), &pushed).unwrap();
+        pay(&mut turns, 0, &json!("one"), &pushed).unwrap();
         assert!(turns[0].get("owed").is_none());
         // A writer's is stated, and stated done.
         let mut turns = Vec::new();
         close(
             &mut turns,
+            0,
             &turn(),
             &TurnOut::failed("restart"),
             None,
@@ -1832,8 +1859,28 @@ mod tests {
         assert_eq!(turns[0]["body"]["forge_has"], false);
         assert_eq!(turns[0]["body"]["owed_host"], "one");
         let pushed = json!({"turn":"t2-end","pushed":true,"head":H4,"committed":H4});
-        pay(&mut turns, &json!("one"), &pushed).unwrap();
+        pay(&mut turns, 0, &json!("one"), &pushed).unwrap();
         assert_eq!(turns[0]["owed"]["done"]["published"], false);
+    }
+
+    /// What `--over` left on this host in a life that is over was never on
+    /// the tree that the next life pushes (hgl-ai#3785).
+    #[test]
+    fn a_push_pays_no_debt_of_the_life_before() {
+        let owes = |id: &str, binding: u64, start: &str, head: &str| {
+            json!({"id":id,"owed":{"host":"one","committed":head},
+                "body":{"id":format!("{id}-turn"),"binding":binding,"host":"one",
+                    "can_write":true,"start_head":start,"end_head":head,"forge_has":false,
+                    "phase":"failed","started_at":"20261218T000000Z","notes":[]}})
+        };
+        let turns = || vec![owes("old", 1, H1, H2), owes("new", 3, H3, H4)];
+        let pushed = json!({"turn":"new","pushed":true,"head":H4,"committed":H4});
+        for (life, paid) in [(0, true), (3, false)] {
+            let mut turns = turns();
+            pay(&mut turns, life, &json!("one"), &pushed).unwrap();
+            assert!(turns[1]["owed"]["done"].is_object());
+            assert_eq!(turns[0]["owed"].get("done").is_some(), paid);
+        }
     }
 
     /// The bridge's bus, and the state unit that writes threads.

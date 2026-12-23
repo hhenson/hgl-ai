@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "up.v1: the body of `evt.<unit>.up`, which a service publishes when it starts. The kit publishes it. It ports v2's `BridgeInstance` (crates/proto/src/records.rs) with v2's names: `running_version`, `running_commit`, `started_at`, `id`, `pid`. Added: `boot`, `host`. Left out: `upgrading`, `draining_since`, the bridge's drain.",
+  "description": "up.v1: the body of `evt.<unit>.up`, which a service publishes when it starts. The kit publishes it. It ports v2's `BridgeInstance` (crates/proto/src/records.rs) with v2's names: `running_version`, `running_commit`, `started_at`, `id`, `pid`. Added: `boot`, `boot_id`, `host`. Left out: `upgrading`, `draining_since`, the bridge's drain.",
   "type": "object",
   "required": [
     "running_version",
@@ -13,9 +13,15 @@
       "minLength": 1
     },
     "boot": {
-      "description": "When its host last started, UTC, in the envelope's `time` shape. Deploy compares two boots.",
+      "description": "When its host last started, UTC, in the envelope's `time` shape. It is the time to show: setting the clock changes it, so two boots are compared by it only where a side has no `boot_id`.",
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "boot_id": {
+      "description": "Which boot of the host this is: an id that the kernel makes as it starts and that setting the clock does not change, as the platform writes it. It is opaque: a reader compares two for equality only. Absent where the platform gives none.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
     },
     "host": {
       "description": "The host it runs on.",

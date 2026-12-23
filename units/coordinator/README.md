@@ -399,6 +399,10 @@ task row once EVT has dropped it. Text is redacted and bounded, first each
 part and then the whole note. What is cut keeps its EVT place. `branch`
 and `class` are left out, since no event here names them.
 
+For a merge conflict the note's `conflict.base` is the `main` of the newest such
+refusal, which the role merges (#3086). Any other send-back has no `conflict`.
+If the next head conflicts with a newer `main`, its own send-back names that one.
+
 ### A Ready that the forge refused
 
 The forge adaptor states each Ready that it does not act on, with the reason
@@ -712,12 +716,14 @@ closed PR is not followed: the task needs a new PR.
 `hgl-ai coordinator override step REPO#N assign --reason TEXT [--account
 ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
 (#3644). `hgl-ai coordinator override step REPO#N land --reason TEXT` asks for
-its landing again (#3908). Each sends `override.coordinator.v2` as the operator, the one identity
-whose step is taken. `--id` names the request: the same one twice is one step.
+its landing again (#3908), and `review` asks its reviewer again (#3722, below).
+Each sends `override.coordinator.v2` as the operator, the one identity whose
+step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer (300 seconds).
 
-`assign` and `land` are served. Every other step, the way `unblock`, and an
-`assign` with `to`, `over`, `carried` or `wrote` are refused as not served yet.
+`assign`, `land` and `review` are served. Every other step, the way `unblock`,
+and an `assign` with `to`, `over`, `carried` or `wrote` are refused as not
+served yet.
 So `unit.toml` does not list the contract in `provides`.
 
 | The task | The step |
@@ -742,6 +748,12 @@ of the mix. The task counts toward N from then on. A step that binds needs a
 class, and an account and model that the mix offers: for that class, or for
 any class if `--model` names the model.
 
+If the newest fault that the lander found at the current head is a merge
+conflict, the note of an `assign` is a `note.sendback` with `conflict.base`, in
+each of the three cases (#3086). The base is the `main` of that refusal, also
+where `main` has moved on since. A conflict that only the forge knows of is not
+named: no refusal gives its commit.
+
 A hold is set aside for the bind alone. The bridge starts no turn under it, so
 the note waits until the hold ends, also for a worker that is bound already.
 
@@ -765,6 +777,33 @@ the step waits for the next time. If the bridge refuses the bind, one `park`
 decision says so, and the task waits on as before. Then the tasks that wait are
 offered the room. The health check `open-steps` warns while a step has no
 answer, and `why` shows each new try.
+
+### Ask a reviewer again
+
+`hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason
+TEXT` sends the review request that stands once more (#3722), for a reviewer
+that ended its turn with no receipt, failed or is blocked. The same worker gets
+a new `note.review` in the binding it has, for the same head and with the same
+stamp. The text adds the operator's reason. A receipt for either note answers
+the request.
+
+It is refused, with the reason, if
+
+- the open pull request or its head is another, or the newest Ready is;
+- no review request stands for it, or it is not out yet;
+- the bridge does not show the reviewer in the binding that was asked;
+- a turn of the reviewer runs, or its last note is not over;
+- the task is over;
+- it has `--account`, `--model`, `to`, `over`, `carried` or `wrote`, which are
+  not served yet.
+
+A hold is set aside as for `assign`: the note waits until it ends. The order is
+saved first, then the note goes out, then the decision, which has the rule
+`override`, names the request, the worker and the note, and supersedes the
+order before it. A cut one is finished by the same request, the task's next
+event or the timer. If the note is not out by then, and the request it repeats
+is gone, or a receipt for any of its notes has come since, nothing is sent, and
+one `park` decision says so.
 
 ## Why a task stands where it does
 

@@ -1,8 +1,9 @@
 //! An operator's step (#3644). `override step TASK assign` starts a named task
 //! now, or gives the worker that a task has one more turn. `override step TASK
-//! land` asks for the landing once more at the same head (#3908). The step is
-//! saved in the task's row before anything goes out, under IDs made from its
-//! request, so a cut one is finished and never taken twice.
+//! land` asks for the landing once more at the same head (#3908). `override step
+//! TASK review` asks the reviewer of a change again (#3722). The step is saved in
+//! the task's row before anything goes out, under IDs made from its request, so a
+//! cut one is finished and never taken twice.
 use super::*;
 use crate::{
     again::{self, Later, STEP},
@@ -21,8 +22,18 @@ pub(super) struct Stepped {
     asked: AskedBy,
     class: Option<Complexity>,
     set_aside: Vec<String>,
+    /// The order that asks a reviewer again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review: Option<routing::Order>,
     /// Its note and its decision are out.
     done: bool,
+}
+
+impl Stepped {
+    /// The repeated review request that is not on record yet.
+    pub(super) fn open_review(&self) -> Option<&routing::Order> {
+        self.review.as_ref().filter(|_| !self.done)
+    }
 }
 
 /// What the request asks for.
@@ -33,6 +44,8 @@ struct Ask {
     reason: String,
     /// The change to land, as the operator read it: its PR and head.
     land: Option<(u64, String)>,
+    /// The change whose reviewer is asked again: its PR and head.
+    review: Option<(u64, String)>,
 }
 
 fn read(req: &Message) -> Result<Ask, String> {
@@ -50,7 +63,7 @@ fn read(req: &Message) -> Result<Ask, String> {
     let step = value["step"].as_str().unwrap_or_default();
     let others = match step {
         "assign" => &["to", "over", "carried", "wrote"][..],
-        "land" => &["to", "over", "carried", "wrote", "account", "model"],
+        "land" | "review" => &["to", "over", "carried", "wrote", "account", "model"],
         _ => return Err(format!("the step {step:?} is not served yet")),
     };
     for part in others {
@@ -61,12 +74,19 @@ fn read(req: &Message) -> Result<Ask, String> {
     let item = &b["item"];
     let text = |v: &Value| v.as_str().map(str::to_owned);
     let change = item["pr"].as_u64().zip(text(&item["head"]));
-    let land = match step {
-        "land" => Some(change.ok_or("a landing names its pull request and its head")?),
+    let (land, review) = match step {
+        "land" => {
+            let change = change.ok_or("a landing names its pull request and its head")?;
+            (Some(change), None)
+        }
+        "review" => {
+            let change = change.ok_or("a review names its pull request and its head")?;
+            (None, Some(change))
+        }
         _ if item.get("pr").is_some() || item.get("head").is_some() => {
             return Err("an assign acts on no change: name no pull request and no head".into());
         }
-        _ => None,
+        _ => (None, None),
     };
     Ok(Ask {
         task: serde_json::from_value(json!({"repo":item["repo"],"issue":item["issue"]}))
@@ -75,6 +95,7 @@ fn read(req: &Message) -> Result<Ask, String> {
         model: text(&value["model"]),
         reason: text(&b["reason"]).unwrap_or_default(),
         land,
+        review,
     })
 }
 
@@ -116,13 +137,25 @@ impl Row {
         let Some(id) = self.last_note.clone().or_else(bound) else {
             return Ok(None);
         };
-        let ended = hub
-            .doc_get(&format!("doc.bridge.note.{id}"))
-            .await?
-            .is_some_and(|d| d.value["end"].is_object());
-        let open = !ended && hub.fetch(&id).await?.is_some();
-        Ok(open.then_some(id))
+        Ok(note_open(hub, &id).await?.then_some(id))
     }
+}
+
+/// Whether a note is out and its end is not on the bridge's record.
+pub(super) async fn note_open(hub: &dyn Hub, id: &str) -> Result<bool> {
+    let ended = hub
+        .doc_get(&format!("doc.bridge.note.{id}"))
+        .await?
+        .is_some_and(|d| d.value["end"].is_object());
+    Ok(!ended && hub.fetch(id).await?.is_some())
+}
+
+/// What a step sets aside if a hold covers the worker in its binding. The
+/// bridge reads the same hold, and starts no turn under it.
+pub(super) async fn held(hub: &dyn Hub, w: &Worker, b: &Binding) -> Result<Option<String>> {
+    let holds = &rules(hub).await?.dispatch_hold;
+    let covered = holds.covers(w, &b.host, b.account.as_deref());
+    Ok(covered.then(|| "dispatch hold: the note waits until it ends".into()))
 }
 
 /// The decision of the binding in force.
@@ -172,9 +205,9 @@ impl Dispatch {
         }
         let Task { repo, issue } = &ask.task;
         WayOutcome::Refused(format!(
-            "no outcome after {} tries: {}. If a bind is still open, it keeps its place and is \
-             tried again each {} seconds. The health check `{}` shows it until then, and \
-             `hgl-ai coordinator why {repo}#{issue}` each new try",
+            "no outcome after {} tries: {}. If the step is still open, it is tried again each \
+             {} seconds, and an open bind keeps its place. The health check `{}` shows it until \
+             then, and `hgl-ai coordinator why {repo}#{issue}` each new try",
             tuning.step_tries,
             single_line(&last, tuning.escalation_bytes),
             tuning.step_retry_seconds,
@@ -216,6 +249,7 @@ impl Dispatch {
                 request: request.into(),
                 reason: single_line(&ask.reason, tuning.step_reason_bytes),
                 supersedes: None,
+                conflict: None,
             };
             let dropped = !j.row.refusals.drops(&now, task.issue).is_empty();
             if let Err(why) = j.row.routing.want_landing(&now, dropped, asked) {
@@ -270,6 +304,31 @@ impl Dispatch {
         Box::pin(self.fill_room(hub, trigger)).await
     }
 
+    /// Finish an open repeat of a review request before the task is routed on.
+    pub(super) async fn finish_review(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: Revision,
+        trigger: u64,
+    ) -> Result<Revision> {
+        let step = j.row.stepped.as_ref();
+        let open = step.is_some_and(|s| s.open_review().is_some());
+        // A cut can have come between its refusal and the park.
+        let refused = j.row.unassigned.as_ref();
+        let owed = refused.is_some_and(|u| u.review && !u.told);
+        if j.row.work.ended || !(open || owed) {
+            return Ok(rev);
+        }
+        // The row keeps one refusal, so an older one goes on record first.
+        let rev = self.park(hub, j, rev).await?;
+        if !open {
+            return Ok(rev);
+        }
+        let (_, rev) = self.resume(hub, j, rev, Some(trigger)).await?;
+        self.park(hub, j, rev).await
+    }
+
     /// What it set aside, or why it is refused.
     async fn step(
         &self,
@@ -309,7 +368,7 @@ impl Dispatch {
                 (Some(_), Handled::Refused(why) | Handled::Stuck(why)) => return refused(why),
                 (None, Handled::Done) if assigns => {
                     return refused(
-                        "an earlier assignment of this task was open, and is finished now: \
+                        "an earlier step of this task was open, and is finished now: \
                          its worker has the note"
                             .into(),
                     );
@@ -317,6 +376,8 @@ impl Dispatch {
                 (None, _) => (),
             }
         }
+        // The next try finishes it.
+        ensure!(j.row.pending.is_none(), "an assignment is still open");
         if j.row.work.ended {
             return refused("the task is over".into());
         }
@@ -325,7 +386,9 @@ impl Dispatch {
                 "the issue was opened again and its events are still being read".into(),
             );
         }
-        if let Some(seat) = &j.row.work.control {
+        if let Some(seat) = &j.row.work.control
+            && ask.review.is_none()
+        {
             return refused(format!("the control seat {seat} works this task"));
         }
         let mut s = j.snapshot(hub).await?;
@@ -336,6 +399,32 @@ impl Dispatch {
         if state.get("closed_at").is_some() || state.get("landed").is_some() {
             return refused("the task is over".into());
         }
+        let mut asked = AskedBy {
+            request: request.into(),
+            reason: single_line(&ask.reason, tuning.step_reason_bytes),
+            supersedes: None,
+            conflict: None,
+        };
+        if let Some((pr, head)) = &ask.review {
+            let change = (*pr, head.as_str());
+            let order = Box::pin(self.again(hub, &j.row, &s, change, asked.clone())).await?;
+            let order = match order {
+                Ok(order) => order,
+                Err(why) => return refused(why),
+            };
+            let step = Stepped {
+                asked,
+                class: None,
+                set_aside: order.set_aside().to_vec(),
+                review: Some(order),
+                done: false,
+            };
+            return Box::pin(self.take_up(hub, j, rev, step)).await;
+        }
+        let visit = j.row.review.visit();
+        asked.conflict = visit
+            .and_then(|now| j.row.refusals.conflicted(&now, task.issue))
+            .map(Box::new);
         let worker = task.worker("impl");
         if s.pending.contains_key(&worker) {
             return refused("a bind of its worker is still open".into());
@@ -345,11 +434,6 @@ impl Dispatch {
             return refused("the bridge cleared its worker, or has yet to".into());
         }
         let bound = history.is_some_and(|h| h.current.is_some());
-        let mut asked = AskedBy {
-            request: request.into(),
-            reason: single_line(&ask.reason, tuning.step_reason_bytes),
-            supersedes: None,
-        };
         if bound {
             // Read the note before the turn: one that starts in between is
             // then seen by either.
@@ -372,14 +456,10 @@ impl Dispatch {
         }
         let class = j.row.work.class;
         let mut set_aside = Vec::new();
-        // The bridge reads the same hold, and starts no turn under it.
         if ask.account.is_none()
             && let Some(b) = history.and_then(|h| h.current.as_ref())
         {
-            let holds = &rules(hub).await?.dispatch_hold;
-            if holds.covers(&worker, &b.host, b.account.as_deref()) {
-                set_aside.push("dispatch hold: the note waits until it ends".into());
-            }
+            set_aside.extend(held(hub, &worker, b).await?);
         }
         // A worker that stays as it is gets a note alone.
         if !bound || ask.account.is_some() {
@@ -433,17 +513,31 @@ impl Dispatch {
                 choice: Ok(pick),
             });
         }
-        j.row.stepped = Some(Stepped {
+        let step = Stepped {
             asked,
             class,
-            set_aside: set_aside.clone(),
+            set_aside,
+            review: None,
             done: false,
-        });
+        };
+        Box::pin(self.take_up(hub, j, rev, step)).await
+    }
+
+    /// Save a new step, then carry it out.
+    async fn take_up(
+        &self,
+        hub: &dyn Hub,
+        mut j: Journal,
+        rev: Revision,
+        step: Stepped,
+    ) -> Result<Result<Vec<String>, String>> {
+        let set_aside = step.set_aside.clone();
+        j.row.stepped = Some(step);
         // Listed before anything goes out, so that no stop leaves it open for good.
         let tail = hub.events_tail().await?.seq;
         let later = Later::Record(self.step_due(hub));
-        again::set(&STEP, hub, task, tail, Some(later)).await?;
-        rev = j.save(hub, Some(rev)).await?;
+        again::set(&STEP, hub, &j.row.task, tail, Some(later)).await?;
+        let rev = j.save(hub, Some(rev)).await?;
         let (outcome, _) = self.carry_out(hub, &mut j, rev, false, None).await?;
         Ok(match outcome {
             Handled::Done => Ok(set_aside),
@@ -471,7 +565,11 @@ impl Dispatch {
         retry: bool,
         park: Option<u64>,
     ) -> Result<(Handled, Revision)> {
-        let outcome = if j.row.pending.is_some() {
+        let open = j.row.stepped.as_ref().and_then(|s| s.open_review());
+        let order = open.cloned();
+        let outcome = if let Some(order) = &order {
+            Box::pin(self.ask_again(hub, j, order)).await?
+        } else if j.row.pending.is_some() {
             let outcome = self.resolve(hub, j, &mut rev, retry).await?;
             // The wake for the task's document can have come while this step
             // was open, and it comes once. Before the save, so that a stop
@@ -489,12 +587,16 @@ impl Dispatch {
         if let Some(step) = j.row.stepped.as_mut().filter(|s| !s.done) {
             if outcome == Handled::Done {
                 step.done = true;
+                step.review = None;
             } else {
                 j.row.stepped = None;
             }
         }
         if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
-            j.row.unassigned = Some(self.unassigned(at, why, false));
+            j.row.unassigned = Some(Unassigned {
+                review: order.is_some(),
+                ..self.unassigned(at, why, false)
+            });
         }
         rev = j.save(hub, Some(rev)).await?;
         again::set(&STEP, hub, &j.row.task, 0, None).await?;

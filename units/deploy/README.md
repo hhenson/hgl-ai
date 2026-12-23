@@ -68,7 +68,9 @@ The service checks installation permission and the underlying work, including
 reuse and replacement, before signing. The agent verifies the order, confirms
 delivery through `req.deploy.roll` and rechecks the target manifest.
 The host report journals each transition
-and the event still owed. The service waits for completion before signing
+and the event still owed. The agent also saves it between any two waits: a
+helper's call, at most 600 seconds, an inspection or an ask. So a host at work
+never looks gone. The service waits for completion before signing
 the next order. Rollback pins the prior build.
 
 Deploy reads both versions of the builder's event and of the tester's record,
@@ -116,7 +118,25 @@ the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest. An override stays queued until each
 host has the build. It ends when a host joins on a platform that it has no
-build for.
+build for, and when only hosts that get no order now are left.
+
+Deploy has one order under way for all hosts. One that can no longer end by
+itself is ended with `hgl-ai deploy override end FLIGHT --reason TEXT`, FLIGHT
+the order's ID in `flight` of deploy status. There are two such cases:
+
+- Its unit is `broken`. Repair it by hand first: the version of the order or the
+  one before it must be installed, healthy and, for a service, started since the
+  switch. The agent only looks. An unrepaired unit is refused with what is wrong.
+  A build that failed stays failed, and its roll-back is still pinned.
+- Its host is gone: it has no report, or health has `missing-round` for it. The
+  others go on. A gone host gets no order. If it returns, its agent does not
+  install the ended order, and takes it back if it was installed but not handed
+  over. Until then, or while the unit is still broken, the flight is in `ended`
+  and that host gets no other order.
+
+Any other flight is refused. The request is in `ends` of deploy status until a
+tick decides it, at the latest after `wait`. The command shows `pending` and the
+request's ID after 30 seconds. Give the same `--id` again for the outcome.
 
 A restart or a failed read before the install does not end an override or a
 rollback, unless `interruptions` orders in a row end so. A refusal or a
@@ -130,7 +150,7 @@ in `closed`, unless the rules pin the unit at the order's version.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. All but the last three of these
+The hub refuses a document above 1 MiB + 64 KiB. All but the last five of these
 figures keep both documents below that. Each is a setting in `[deploy.limits]`
 of the host file:
 
@@ -147,12 +167,15 @@ of the host file:
 | `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
+| `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. |
+| `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
 
 The service and each agent read their own host's file again at each use, so a
 change needs no restart. It counts from the next event or tick. A health check
 under way ends with the figures that it began with. All the figures are
 checked together: `0 < rest < retire < warn < pressure <= 0.926`,
-`0 < health_every_seconds <= health_restored_seconds <= 300`, each count is at
+`0 < health_every_seconds <= health_restored_seconds <= 300`,
+`720 + fetch_save_seconds <= missing_round_seconds <= 86400`, each count is at
 least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
@@ -217,7 +240,7 @@ service reads them again on each tick:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `wait` | `"24h"` | How long a request can wait, above 0: a number with `s`, `m`, `h` or `d`. |
+| `wait` | `"24h"` | How long a request, also one to end a flight, can wait, above 0: a number with `s`, `m`, `h` or `d`. |
 | `closed` | `32` | How many ended requests deploy status lists. The oldest go sooner if the set comes to `pressure`. |
 
 `requests` in deploy status shows the values in force. If the file or a value
@@ -228,7 +251,8 @@ its default.
 
 Nothing is dropped while a host report is unreadable, as its versions are
 unknown. To retire a host, stop its agent, let its order finish and delete its
-`doc.deploy.host.HOST`. Its versions and health conditions then go too.
+`doc.deploy.host.HOST`. If its order cannot finish, delete the report and end
+the flight. Its versions and health conditions then go too.
 
 ## Host boundary
 
@@ -240,9 +264,9 @@ helpers and narrow sudo grants. The agent never takes a path from an order.
 
 The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
-`deploy_user`, `binary`, `stage` and optionally `manager`, one key and value
-per line. `systemd-pair` expects a protected `labels` file with the two
-notify service names. The service manager must drain on stop. A drain can be
+`deploy_user`, `binary`, `stage` and optionally `manager` and `hands_over`, one key and value
+per line. A service names its pair program as `manager`, see Service pairs.
+The service manager must drain on stop. A drain can be
 cut off after it chose the new slot. A later roll-back then finishes that
 switch and starts the new slot on the version put back. If the helper cannot
 do so within 300 seconds, the unit is broken, with the reason. A macOS
@@ -260,12 +284,92 @@ event. A version that is rolled out must name its commit. Command checks
 receive the agent's selected host file and only the lookup variables `HOME`,
 `XDG_CONFIG_HOME` and `PATH`.
 
+### Service pairs
+
+A pair is two services that start one `binary`, of which one runs. Its manager
+is fixed at installation, and nothing looks a label up in another one:
+
+| `manager` in `profile` | Services of | More files |
+| --- | --- | --- |
+| `systemd-pair` | the system manager | `labels` |
+| `systemd-user-pair` | one login's user manager | `labels`, `service-user`, optionally `manager_seconds` |
+
+What install supplies for each unit, all owned by root and with no write
+permission for others. This holds for every parent directory, so a login's home
+cannot hold them:
+
+| Path | Mode | Holds |
+| --- | --- | --- |
+| `DIR/hgl-ai-deploy`, `DIR/systemd-pair` or `DIR/systemd-user-pair` | 0755 | copies from `helper/` |
+| `DIR/common.sh`, `DIR/pair.sh` | 0644 | copies from `helper/` |
+| `DIR/profile` | 0644 | the keys above, each path absolute |
+| `DIR/labels` | 0644 | `A.service B.service`, slot `a` first |
+| `DIR/service-user` | 0644 | `LOGIN UID` of the user pair. It is refused beside `systemd-pair`. |
+| `DIR/manager_seconds` | 0644 | seconds that one step can take in the user manager, 1 to 99999, default 540 |
+| `DIR/private` | 0700 | `a/new/BINARY` (0755) and `a/new/digests`, `a/journal` with `bootstrap COMMIT.BUILD over none`, `a/phase` with `complete`, `live` as a link to `a`, `slot` with `a` |
+| `binary` | 0755 | the initial image, the same bytes as `private/a/new/BINARY` |
+
+`a/new/digests` has the `sha256sum` line of `profile`, then `HASH  BINARY`.
+`stage` is the one directory of the deploy login: mode 0700, its parents root's.
+
+Both services must be `Type=notify`, start `binary` itself in `ExecStart`, and
+be loaded in that manager. Slot `a` is enabled and runs, `b` is disabled and
+idle. A user pair also needs a login that lingers. The program must report
+`READY=1` once it serves, and drain when it is stopped. A service that does not
+is not supported: each start and install refuses it and says why.
+
+`sudo DIR/hgl-ai-deploy verify` checks all of this, changes no service, and ends
+with `ready to roll` or the reason. It shows the manager, the limit in force and
+which service runs. It takes the helper's lock, so not during a roll.
+
+A user pair's `systemctl` and `busctl` run as the login itself, with no
+capability, group, environment, terminal or open file of root's. Root reads only
+their exit status. The system manager says whether the login's manager runs. The
+login can still change or stop its own services, as before, but no other login's
+and no system service. `manager_seconds` is read at each use. A bad value leaves
+the last good one in force, and `verify` and each time-out show both.
+
+The line `hands_over yes` in `profile` is for a unit whose old process works on
+beside the new one, for hours if need be:
+
+- `drain` tells the old slot to stop and does not wait for its end. The next
+  install and start are refused until it has ended, also if it ended with an
+  error.
+- `abandon` of a start ends the new slot and leaves the old process alone. It
+  starts the old slot only if that has ended by itself.
+- `abandon` after the switch ends the new slot and starts it again from the
+  version put back. The old process works on.
+- An old process that crashed while the new file was in place came back as the
+  new version. `abandon` ends it too and starts it from the version put back.
+
+`abandon` ends a process with SIGKILL to its whole service, so the work of the
+version that is taken back is lost. It knows that version by the start of the
+process: `from` and `until` beside the journal hold the boot and the uptime
+when the new file came and went. A repeated `abandon` therefore does nothing.
+
+Both services need a `TimeoutStopSec` as long as their work can take, as
+systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else
+the stop signal also goes to what they started. The helper checks neither. The program must take SIGTERM as "finish, then end", and
+must start as a standby beside the old one.
+
+A failed service is set back to idle after it is retired or abandoned, so that
+the next roll can use its slot. Its log stays.
+
 ## Verification
 
 Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
 exercise interruption, replacement, pins and reboot decisions. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
-users. This helper test is independent of release selection.
+users, with real user managers that see only the test's own units, and with
+scripted managers. This helper test is independent of release selection.
+
+`tests.toml` leaves out `tests/helper.rs` and `tests/deploy_deadline.rs`. They
+need rootless Podman, which cannot start in the profile that the tester gives
+each step (hgl-ai#3921). They run from a checkout on Linux, by `sh ci/v3-gate.sh
+--integration deploy`, or for one head by `hgl-ai build run --platform linux
+--steps v3-integration --head SHA`. A pull request that changes `helper/` gives
+that command's result.
+
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).

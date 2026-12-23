@@ -83,10 +83,10 @@ sequenceDiagram
   (`req.forge.find`, new), and the repositories at `main`, without write. A bridge gives a
   role fewer documents than the console reads, so its list grows for the deputy
   ([page 3](3-contracts.md#bridge)).
-- **It writes** a message in a thread, a proposal, and a note to the architect or a
-  designer. It holds no credential. The bridge lets every role write to the forge and ask for
-  a build or a test (`note_send.rs`): for the deputy it refuses all three, and the run gets no
-  checkout that can be written.
+- **It writes** a message in a thread and a proposal, and sends no note. A question for the
+  architect or a designer is a proposal too. It holds no credential. The bridge lets every
+  role write to the forge and ask for a build or a test (`note_send.rs`): for the deputy it
+  refuses all three, and the run gets no checkout that can be written.
 - **It reads text that others wrote,** and any of it can try to give it orders. So the
   worst that it can be talked into is what the table lets it do at once: today, a task too
   many. The table limits those by day.
@@ -126,7 +126,7 @@ The deputy's command `hgl-ai act ...` checks the act in its turn and publishes
 | Act | Request | The owner asked | On its own |
 | --- | --- | --- | --- |
 | File a task, or add words to one | `req.forge.write` | at once, 20 a day | tap |
-| Pass a question to the architect or a designer | a note | at once | at once |
+| Pass a question to the architect or a designer | `note.said`, sent by unit **owner** | at once | at once |
 | Record a decision of the owner in one line | none: the thread, then its issue | at once, shown for correction | never |
 | Set a priority | `req.forge.write` | tap | tap |
 | Change a rule or a hold | `req.rules.set` | tap | tap |
@@ -143,6 +143,12 @@ label that lowers its risk. Its text says that the deputy wrote it, and links th
 forge adaptor checks what unit **owner** asks for. It takes a new issue without such a label,
 a comment, and `priority` set on an issue or taken off. It refuses everything else, `ready`
 and each label that lowers a risk among them.
+
+**A question passed on is the owner's own message.** The proposal names the seat and one of
+the owner's messages in that thread. Unit **owner** takes the text from its own record. The
+deputy's sentence stands apart, marked as the deputy's. With no such message the act is
+refused, in both columns: otherwise the deputy's words would go out as the owner's. The seat
+then answers in the same thread. What became of the note is shown on the proposal.
 
 **Which column holds is never the model's word.** Unit **owner** takes a proposal only from
 the bridge of the deputy's host, sent for that role. The bridge writes into the proposal the
@@ -223,7 +229,7 @@ them, since most cannot be found out later.
 | `proposals`, `changes` | The gate, from the replies. Never from a model's sentence. | By what it changed. The measure below. |
 | `decisions` | An answered question; an accepted card; or a line by the deputy that the owner can correct. Each has its id, its time, its message, its issue, and the decision that it replaces. | Decisions only. "Changed later". |
 | `model` | The owner's choice for the thread. | The menu |
-| `via`, on a message | The page, Slack or the terminal. | Both peers. How much still goes to the terminal. |
+| `via`, on a message | Unit **owner**, from who sent the request: the page, Slack or the terminal. | Both peers. How much still goes to the terminal. |
 | `links`, `unknown`, `model`, on a message | The deputy's turn. | Links; which model said it |
 
 - **A decision is also written on its issue,** by the forge adaptor from unit **owner**'s
@@ -434,8 +440,8 @@ All these figures are settings, and are proposals until there are real ones.
 | `state/doc.state.day.v1` | New |
 | `owner/req.owner.find.v1` | New, in two forms: a search; and a thread with a place in it, for the messages around it. Asked by console, slack, the operator's command line and a bridge for its roles |
 | `owner/evt.owner.decided.v1` | New: a decision, with its id, its issue or none, the owner's message, the line and who wrote it, and what it replaces; or its correction, by that id. **forge adaptor** records it. An answer to a question keeps `evt.owner.answer` |
-| `owner/req.owner.answer.v1` | `model`, `via`; the passkey session and a new touch, from the page only; accept or decline a proposal; an act by a plain button; correct or strike a decision; a message for the record only, the owner's or the operator's, which sends no note |
-| `roles/evt.roles.proposed.v1` | New: the act, its request, its sentence, and the note that started the turn, which only the bridge writes |
+| `owner/req.owner.answer.v1` | `model`; the passkey session and a new touch, from the page only; accept or decline a proposal; an act by a plain button; correct or strike a decision; a message for the record only, the owner's or the operator's, which sends no note |
+| `roles/evt.roles.proposed.v1` | New: the act, its request, its sentence, and the note that started the turn, which only the bridge writes. A question passed on has the seat and the message in place of a request, a decision the line and the message |
 | `roles/evt.roles.question.v1` | On a message: `links`, `unknown`; that it is for the thread only; the note that started the turn, which only the bridge writes. A message may name a `c-` thread (hgl-ai#3867) |
 | `roles/note.said.v1`, `roles/note.wake.v1` | `model`; new |
 | `rules/doc.rules.v2` | New sections, each optional: `deputy` (its name, its models, its limits), `powers`, `ways`, `wakes` |

@@ -17,6 +17,9 @@ use hgl_ai_usage::{
 };
 use serde_json::{Value, json};
 
+#[path = "unit/tasks.rs"]
+mod tasks;
+
 fn reading(host: &str, id: &str, observed_at: &str) -> AccountReading {
     AccountReading {
         runtime: Runtime::Codex,

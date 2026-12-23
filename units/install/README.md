@@ -19,7 +19,14 @@ the command line.
 
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
-   `client`, `local`, `monitor`, `memory_mib` and `file_mib`. Keep the
+   `client`, `local`, `monitor`, `memory_mib` and `file_mib`.
+   `reply_age_seconds` (600 to 86400) is how long the hub keeps a reply and
+   knows a request that is asked again. A new hub gets 7200. Without the field
+   a hub that is there keeps its own age, so the commands that apply its own
+   profile (`install profile` names none) do not change it. Apply sets it on
+   the running hub without a restart, also while v3 services run; a bad value
+   is refused before anything is written. `prepare` names a change, and
+   `doctor` shows the age in force. Keep the
    running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
@@ -64,10 +71,28 @@ the command line.
    adaptor's own default limits together, since the adaptor must end its
    CLI itself. It can be staged alone and acts from the next command. A
    refused value leaves the last one in force, which doctor shows.
+   The other figures of `[limits]` work the same way:
+
+   | Figure | Default | Acts on |
+   | --- | --- | --- |
+   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
+   | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
+   | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
+   | `program_mib` | 512 | The largest program that stage takes. It counts in the stage that names it. |
+
+   What ends at one names it. Two sizes are no settings: 16 MiB for a managed
+   file, since the host file has to be read before any setting in it is known, and
+   64 MiB for a backup's manifest, on which the host that writes it and the one
+   that restores it must agree.
    `store_warn_percent` (60) and `store_fail_percent` (85) are from how full
    the hub's store is doctor warns and fails, see "Health". They go to the
    hub's host alone, are 1 to 100, and the first is below the second. A
    figure that `[limits]` does not name stays as it is.
+   Each save on the hub's host also writes them, with the hub's monitor
+   address, to `[hub_store]` of the host file. The bridge takes them from
+   there (#4021). Set them in `[limits]` alone. A host that was staged
+   before this has the table from its next stage on: `[limits]` with one
+   figure is enough.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -157,7 +182,17 @@ the command line.
    file write also generates `[bridge.logins.<account>]` for discovery.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
-   user and runtime. The host file is
+   user and runtime. AGY needs `--pasted`, and its one account selected before
+   the sign-in, by a stage of `seat-agy` with this:
+
+   ```toml
+   [program.seat-agy.settings]
+   account = "agy-a"
+   ```
+
+   No seat program takes another setting. The selection registers nothing, and
+   later stages keep it with or without the table. Another account is refused.
+   The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
@@ -265,10 +300,11 @@ For each component, one at a time:
 4. Run `doctor` once more. The service row says `running` and the health rows
    are ok.
 
-Doctor sends no health ask to a service that is stopped, or whose state is
-unknown or changed during the check, for the ask would wait in `REQ`. The
-latter two fail. It cannot see a bridge on another host, reports it as
-unverified and does not ask it: check it there.
+Doctor sends no health ask to a service that is stopped or failed, or whose state
+is unknown or changed during the check, for the ask would wait in `REQ`. All but
+the first fail. It asks a bridge on another host if the hub shows that it waits
+for requests. If not, it warns and does not ask: check the service there. Only
+doctor on the hub's host can ask, since the operator's key is there alone.
 
 | Component | Before its first start on a live hub | `includes` |
 | --- | --- | --- |
@@ -415,8 +451,19 @@ tailscale serve --bg --https=HTTPS PORT
 hgl-ai-install install console FILE
 ```
 
+FILE is a plain file of root's, no link, that no other user can change.
+
 The proxy goes first: the command stops an earlier console of the hub's login for good, and
-its port, which any program can then take, must no longer be served.
+its port, which any program can then take, must no longer be served. Two conditions of the
+proxy are yours to check before the command, which cannot see them (#4030):
+
+- **The console's HTTPS port serves the console alone**, at `/` and with no second path:
+  `tailscale serve status`. Paths of one port share what the page keeps in the browser. So
+  never put the console on v2's port while another path, such as `/forge`, is on it.
+- **No login with agents may change the proxy**, or it could point this port elsewhere:
+  `tailscale debug prefs | grep OperatorUser`. No line, or an empty name, is right: then root
+  alone may. Else take it away with `tailscale set --operator=`. A sudo rule for `tailscale`
+  is among the commands as root that the command prints.
 
 - **It checks first.** The login has no further group and its home is its own. sudo lets none
   of the logins with agents run commands as it: the hub's, those in `agents`, and each user
@@ -425,8 +472,11 @@ its port, which any program can then take, must no longer be served.
   of sudo that is not clear. It prints each command that one of them may run as root: judge
   those yourself. A refusal has changed nothing.
 - **The key** is made by the console's login and never leaves it. Root keeps the public half
-  in `/etc/hgl-v3/console.pub`, and the installer takes the console's key from there alone,
-  so no file of the hub's login says whose it is. The hub's login gives up its earlier key.
+  in `/etc/hgl-v3/console-key.toml`, with the hub's login and its home. The installer takes
+  the console's key from there alone, so no file of the hub's login says whose it is, and
+  only for that home: another v3 home of this host keeps its own console. The host has one
+  `hgl-v3-console.service`, so the command refuses to take it over for another hub: to
+  move it, remove that file first. The hub's login gives up its earlier key.
   The hub takes the change by a reload, so no v3 service stops.
 - **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
   `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
@@ -434,8 +484,8 @@ its port, which any program can then take, must no longer be served.
   `sign_in`. One that the hub's login holds only reads.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
-  HTTPS port of the same name, and an agent behind one of those gets it (#4030). So does one
-  whose login may change the proxy.
+  HTTPS port of the same name, and an agent behind one of those gets it. #4030 makes the
+  cookie alone worth nothing.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
@@ -565,11 +615,13 @@ noticed.
 - A guard's stops and age count for its `model` alone, so a login that runs two
   models has two guards.
 - After a change of account the login takes no turn until its guard has the new
-  fingerprint.
+  fingerprint. That counts from the bridge's next reading of the login. Until then
+  it can still take one, so hold the login first.
 
 ### Later: Codex and AGY
 
-Once their logins are signed in, add them the same way, from a second file.
+Before its sign-in AGY needs its account selected, see step 5. Once their logins
+are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
 reviewer is of another family. Wait until no review is open: one that is moves
 to a reviewer of the new rules:
@@ -663,8 +715,8 @@ disposable files under the cap profiles. For a local Claude login with a
 login directory, doctor creates a disposable binding and sibling under
 `sessions`. It checks the selected credential grant and sibling isolation.
 The separate bridge usage probe runs as the login user outside the turn
-sandbox. It requires available buckets and observations no older than five
-minutes. Other confined login profiles and further-user bindings report
+sandbox. It requires available buckets and observations no older than
+`limits.usage_age_seconds`. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
 
 More rows name what would stop or harm a task later:
@@ -712,7 +764,8 @@ Then, in this order:
 3. If the forge sends no webhook to its own host: `loopback` joins
    `[webhook] ALLOWED_HOST_LIST` in its settings, beside what is there, after a
    copy to `/etc/hgl-v3/app.ini.before`. Then one restart, once the forge runs
-   no push or merge. The forge must answer, take a push, and still let everyone
+   no push or merge, and no `forgejo serv` of the host's own sshd. The forge must
+   answer, take a push, and still let everyone
    write who may push `main`. If not, the earlier settings come back.
 4. On the forge: a user for the lander, one for the adaptor and one for the
    workers, what each may do in the named repositories, their tokens, the webhook
@@ -731,8 +784,9 @@ service user or as the forge's user, and secrets pass between them on pipes.
 
 `install landing FILE --undo` first takes the lander's right to push `main`
 away, then the hooks. Then it puts the copy of the forge's settings back, with one
-restart, unless they have changed since: then they stay, and it says so. Users,
-tokens, webhook and services stay. If the forge
+restart, unless they have changed since: then they stay, and it says so. Without
+`loopback` the forge sends v3's adaptor nothing any more, so stop
+`hgl-v3-forge.service` then. Users, tokens, webhook and services stay. If the forge
 does not answer, the hooks stay too. To take them off by hand, stop the v3
 lander, remove `hooks/reference-transaction` in the repository's directory and
 then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
@@ -741,11 +795,19 @@ then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
 account = "v3"                      # the v3 service login
 policy = "/etc/hgl-v3/landing.toml" # the default
 health_wait = "60s"                 # the default, for each service and the forge
-step_wait = "10m"                   # the default, for each step
+step_wait = "10m"                   # the default, for each step; one that starts services
+                                    # has health_wait for each of them besides
 
 [landing]                           # the reviewed landing rules
 path = "/reviewed/landing.toml"
 sha256 = "..."
+
+[limits]                            # the defaults, shown at the start of each run
+command_seconds = 60                # each command that has no wait of its own
+call_seconds = 30                   # each call to the forge
+retry_seconds = 1                   # between two looks at the forge
+lock_seconds = 30                   # how long the snapshot waits for the forge's database
+answer_mib = 4                      # the largest answer of the forge or its database
 
 [snapshot]                          # made if missing, better on another disk
 dir = "/var/backups/hgl-v3"         # the default
@@ -819,9 +881,16 @@ service = "forgejo.service"         # the default
   pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
-- **Needed first.** The v3 user can read `landing.path` and each program,
-  manifest and credential that the file names. `main` protected with named users who may push it and a merge whitelist, and any other credential that
-  the settings name, such as the mirror's. What is missing is named.
+- **The webhook's secret.** Forgejo 15.0.12 answers 200 to a new secret for a webhook
+  and keeps the old one. So a webhook with another secret than the adaptor's file gives
+  way to a new one.
+- **Approvals.** An approval by a user who may write counts, unless the rule of `main`
+  names those who may approve. If one by the adaptor's or the workers' user would count, a
+  `WARNING` line says so.
+- **Needed first.** FILE is a plain file of root's, no link, that no other user can
+  change. The v3 user can read each program, manifest and credential that it names, and
+  root `landing.path`. `main` protected with named users who may push it and a merge
+  whitelist, and any other credential that the settings name, such as the mirror's. What is missing is named.
 - **v2.** The list of users who may push `main` gets one more name. v2's own checks
   of that list expect its lander alone and report the difference, and its
   `forge provision` takes the name away again. v2 needs a setting for it first.
@@ -849,7 +918,17 @@ tester.
 - **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the
   forge, once the new login is in place and the forge has taken its token. The forge
   removes another user's token only for a password. So in a run that finds such a
-  token, the file of the temporary administrator also holds its password until the end.
+  token, the file of the temporary administrator also holds its password until the
+  tokens are gone. A run with `--undo` removes none.
+  **This is for the whole forge:** every token of that name goes, whichever home uses it.
+  Confirm first that no other home does. It would get 401.
+- **Further tokens of its own.** The forge takes each until it is removed there. If it
+  takes more than one, a `WARNING` line names them.
+- **Another login for the forge** is looked for as an `extraHeader` in the Git files of the
+  system and of the account alone. One in a repository's own settings, the environment,
+  `.netrc` or a credential helper is not seen.
+- **Restricted.** If somebody ends that for one of the three users, the command refuses.
+  `--undo` still works.
 - **A new repository** gets the right at the next run with it in the file. One that
   leaves the file keeps its right: doctor names it, take the user off there.
 - **Doctor** has a `worker login` row, one `worker OWNER/NAME` row for each repository,
@@ -929,18 +1008,37 @@ health ask requires both a waiting pull on that route and an active local
 service. Doctor reports remote worker liveness as unverified and skips
 those asks. During a per-host switch it requires the complete reader set
 for both workers before sending asks.
-A staged singleton pins its credential in the private service file. Changing
-its scope needs a separate reviewed migration. This installer refuses the
-change before withdrawing grants or retiring readers.
+A staged singleton pins its credential in the private service file. `prepare`
+and `apply` refuse grants that this file does not fit, before they withdraw a
+grant or retire a reader.
 
-Before a future switch, quiesce asks and automatic work, settle effects
-and replies, drain and disable both workers and prevent restarts. Apply
-the reviewed per-host layout and keys for both hosts first. Only then run
-`install switch --quiesced --effects-settled` with the profile. It refuses
-singleton contracts, ambiguous ownership, outstanding pulls or work.
-Run it again after interruption before starting any new reader. Preserve
-the shared consumers. Verify addressed filters and grants and require the
-worker replay proofs (#2677, #2678, #2680) before admission.
+### One builder and tester for each host
+
+This applies once the contracts give each host's builder and tester an identity of
+its own (`per_host`). On the hub's host, with the installer that has those contracts:
+
+1. Quiesce asks and automatic work. Settle effects and replies and drain both
+   workers. Then `systemctl --user disable --now hgl-v3-builder.service
+   hgl-v3-tester.service`.
+2. `install migrate-workers` states the change and makes none: for each staged
+   worker the path of its key and the SHA-256 of its settings, before and after.
+3. `install migrate-workers --quiesced --effects-settled` makes it. It changes just
+   that path and the recorded digest. It refuses if a worker runs or can restart, if
+   work or a pull is outstanding, if a reader is unknown, if the hub does not run the
+   recorded generation, or if the settings name any other key.
+4. `install prepare`, then `install apply`, with the profile that lists both hosts.
+   Prepare names the services that must stop first. Apply makes the new keys and
+   changes the grants.
+5. `install switch --quiesced --effects-settled` with the same profile. It proves
+   that the hub refuses each old key, then removes the old addressed readers. The
+   shared readers and the requests stay.
+6. Start the new workers. Verify addressed filters and grants, and require the worker
+   replay proofs (#2677, #2678, #2680) before admission.
+
+After an interruption repeat the same step. Start no worker before step 6. To give up
+before step 4, stage both workers again with the earlier installer and
+`replace = true`. The old key files stay, without access. Workers that were staged but
+never ran go the same way.
 
 ## Offline checks and validation
 

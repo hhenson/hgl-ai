@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Answer, Choice, Fate, Message, OPERATOR, OWNER, Priority, QOption, Thread, ThreadKind,
-    ThreadState, check_id, clipped, quote_date, valid_label,
+    Answer, Choice, Decision, DecisionRef, Fate, Message, OPERATOR, OWNER, Priority, QOption,
+    Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title, decision_id,
+    decision_line, issue_ref, quote_date, valid_label,
 };
 
 /// Characters of a title at most, as `evt.roles.question.v1` has it.
@@ -65,7 +66,8 @@ fn check_title(title: &str) -> Result<(), String> {
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
-/// `answer`, `owner_message`, `start`, `close`. The operator's way out: `Closed`.
+/// `answer`, `owner_message`, `start`, `close`, `decide`, `correct`, `strike`. The operator's way
+/// out: `Closed`. `record` has the words of either.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Body {
@@ -102,6 +104,38 @@ pub enum Body {
         body: String,
     },
     Close,
+    /// A decision of the owner in one line.
+    Decide {
+        line: String,
+        #[serde(default)]
+        issue: Option<String>,
+        /// The owner's message that it rests on.
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        replaces: Option<DecisionRef>,
+    },
+    /// Another line or another issue for a decision, or both.
+    Correct {
+        decision: String,
+        #[serde(default)]
+        line: Option<String>,
+        #[serde(default)]
+        issue: Option<String>,
+    },
+    /// A decision does not hold.
+    Strike {
+        decision: String,
+    },
+    /// Words of the terminal, for the record of their day only.
+    Record {
+        day: String,
+        of: Speaker,
+        body: String,
+        /// Pasted text was left out of them.
+        #[serde(default)]
+        left_out: bool,
+    },
     /// Never read from a message: the operator closes the thread and states nothing.
     #[serde(skip)]
     Closed {
@@ -118,10 +152,23 @@ pub enum Origin {
 }
 
 impl Body {
+    /// The decision that the message `id` with these words makes or is about.
+    pub fn decision(&self, id: &str) -> Option<String> {
+        match self {
+            Body::Answer { .. } | Body::Decide { .. } => Some(decision_id(id)),
+            Body::Correct { decision, .. } | Body::Strike { decision } => Some(decision.clone()),
+            _ => None,
+        }
+    }
+
     pub fn origin(&self) -> Origin {
         match self {
             Body::Ask(_) | Body::Message { .. } | Body::Withdraw { .. } => Origin::Agent,
-            Body::Closed { .. } => Origin::Operator,
+            Body::Closed { .. }
+            | Body::Record {
+                of: Speaker::Operator,
+                ..
+            } => Origin::Operator,
             _ => Origin::Owner,
         }
     }
@@ -146,6 +193,9 @@ pub struct Signed {
     /// The operator relayed the words.
     #[serde(default)]
     pub relayed: bool,
+    /// Never read from a body: the hub's sender says it.
+    #[serde(skip)]
+    pub via: Option<Via>,
 }
 
 impl Signed {
@@ -233,8 +283,42 @@ pub fn validate_event(ev: &Event) -> Result<(), Refused> {
 
 /// Fold `ev` into `rec` (absent before the thread's first event); `seat` is the one that a
 /// conversation starts with. The new record, or why the event is refused. Pure: no I/O.
-/// The caller has seen that the record does not have the event yet ([`Thread::has`]).
+/// The caller has seen that the record does not have the event yet ([`Thread::has`]), and has
+/// put the decision that the event is about into `rec`.
 pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refused> {
+    let mut t = folded(rec, ev, seat)?;
+    t.find_projects();
+    Ok(t)
+}
+
+/// The line of the decision that an answer makes: the question's title with the option
+/// taken, or with the owner's own words.
+pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
+    let taken = match (a.choice, a.option.as_deref()) {
+        (Choice::Accept | Choice::Option, Some(l)) => t.option(l).map_or(l, |o| o.line.as_str()),
+        (Choice::Other, _) => a.text.as_str(),
+        _ => "rejected",
+    };
+    let title = t.title.trim();
+    let mark = if title.ends_with('?') { "" } else { ":" };
+    decision_line(&format!("{title}{mark} {taken}"))
+}
+
+/// Stands in the place of what is missing of a message of the terminal.
+const LEFT_OUT: &str = "pasted text, left out";
+
+/// The words of the terminal as the record has them: they say where something is missing.
+fn recorded(body: &str, left_out: bool) -> Result<String, Refused> {
+    let body = body.trim_end();
+    match (body.trim().is_empty(), left_out) {
+        (true, false) => Err(refuse("an empty message")),
+        (true, true) => Ok(format!("[{LEFT_OUT}]")),
+        (false, true) if !body.contains(LEFT_OUT) => Ok(format!("{body} [{LEFT_OUT}]")),
+        _ => Ok(body.to_owned()),
+    }
+}
+
+fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refused> {
     validate_event(ev)?;
     let message = |body: String| {
         let (sender, signed) = match &ev.sender {
@@ -252,7 +336,18 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
             relayed: signed.is_some_and(|s| s.relayed),
             outcome: false,
             fate: Fate::default(),
+            via: signed.and_then(|s| s.via),
+            links: Vec::new(),
+            unknown: false,
+            asks_back: false,
+            model: None,
+            left_out: false,
         }
+    };
+    // Who writes the line of a decision: the operator, where they relay it.
+    let writer = match &ev.sender {
+        Sender::Owner(Signed { relayed: false, .. }) => OWNER,
+        _ => OPERATOR,
     };
     let opened = |kind: ThreadKind, seat: &str, title: &str, issue: &Option<String>| Thread {
         id: ev.thread.clone(),
@@ -272,6 +367,11 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
         example: String::new(),
         answer: None,
         messages: Vec::new(),
+        projects: Default::default(),
+        model: None,
+        day: None,
+        decisions: Vec::new(),
+        changes: Vec::new(),
         seq: ev.seq.unwrap_or(0),
         older: 0,
         cut: false,
@@ -313,10 +413,25 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
+            (Body::Record { day, .. }, _) => {
+                let title = day_title(day).ok_or_else(|| refuse(format!("no day {day:?}")))?;
+                let new = Thread {
+                    day: Some(day.clone()),
+                    ..opened(ThreadKind::Conversation, seat, &title, &None)
+                };
+                folded(Some(&new), ev, seat)
+            }
             _ => Err(refuse(format!("no thread {}", ev.thread))),
         };
     };
 
+    if old.is_v2s() && !matches!(ev.body, Body::Closed { .. }) {
+        return Err(refuse(format!(
+            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
+             with the next import",
+            old.id
+        )));
+    }
     let mut t = old.clone();
     // An event that an `unskip` gives comes after later ones, and sets nothing back.
     t.seq = t.seq.max(ev.seq.unwrap_or(0));
@@ -401,11 +516,30 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
                 fate: Fate::default(),
             };
             let said = t.answer_text(&a, usize::MAX);
+            t.decisions.push(Decision {
+                id: decision_id(&ev.id),
+                at: ev.at.clone(),
+                line: answer_line(&t, &a),
+                by: OWNER.into(),
+                message: Some(ev.id.clone()),
+                issue: t.issue.as_deref().and_then(issue_ref),
+                replaces: None,
+                replaced_by: None,
+                struck_at: None,
+            });
             t.state = ThreadState::Answered;
             t.answer = Some(a);
             t.messages.push(message(format!("Answer: {said}")));
         }
         Body::OwnerMessage { body } => {
+            // Its seat is the operator's, which no bridge serves: a note would wait for ever.
+            if let Some(day) = &t.day {
+                return Err(refuse(format!(
+                    "{} is a record of the terminal on {day}, and nobody is told of a message in \
+                     it: start a new conversation",
+                    t.id
+                )));
+            }
             if body.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
@@ -418,6 +552,74 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
             t.state = ThreadState::Closed;
             t.messages.push(message("closed".into()));
         }
+        Body::Decide {
+            line,
+            issue,
+            message: rests_on,
+            replaces,
+        } => {
+            let d = Decision {
+                id: decision_id(&ev.id),
+                at: ev.at.clone(),
+                line: decision_line(line),
+                by: writer.into(),
+                message: rests_on.clone(),
+                // Without one it is about the thread's.
+                issue: issue
+                    .clone()
+                    .or_else(|| t.issue.as_deref().and_then(issue_ref)),
+                replaces: replaces.clone(),
+                replaced_by: None,
+                struck_at: None,
+            };
+            if d.line.is_empty() {
+                return Err(refuse("an empty decision"));
+            }
+            t.messages
+                .push(message(format!("Decision {}: {}", d.id, d.line)));
+            t.decisions.push(d);
+        }
+        Body::Correct {
+            decision,
+            line,
+            issue,
+        } => {
+            let d = standing(&mut t, decision)?;
+            let before = d.clone();
+            if let Some(line) = line {
+                d.line = decision_line(line);
+                d.by = writer.into();
+            }
+            if issue.is_some() {
+                d.issue.clone_from(issue);
+            }
+            if d.line.is_empty() {
+                return Err(refuse("an empty decision"));
+            }
+            if *d == before {
+                return Err(refuse(format!("decision {decision} says that already")));
+            }
+            let about = d.issue.as_ref().map(|i| format!(" ({i})"));
+            let said = format!(
+                "Decision {decision} corrected: {}{}",
+                d.line,
+                about.unwrap_or_default()
+            );
+            t.messages.push(message(said));
+        }
+        Body::Strike { decision } => {
+            let d = standing(&mut t, decision)?;
+            d.struck_at = Some(ev.at.clone());
+            let said = format!("Decision {decision} struck: {}", d.line);
+            t.messages.push(message(said));
+        }
+        Body::Record { body, left_out, .. } => {
+            t.messages.push(Message {
+                via: Some(Via::Terminal),
+                left_out: *left_out,
+                ..message(recorded(body, *left_out)?)
+            });
+        }
         Body::Closed { reason } => {
             if !t.is_open() {
                 return Err(refuse(format!("{} is not open: it is {}", t.id, t.state)));
@@ -428,6 +630,18 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
         }
     }
     Ok(t)
+}
+
+/// The decision `id` to be changed: one that is there and is not struck.
+fn standing<'a>(t: &'a mut Thread, id: &str) -> Result<&'a mut Decision, Refused> {
+    let thread = t.id.clone();
+    let d = t
+        .touch_decision(id)
+        .ok_or_else(|| refuse(format!("no decision {id} in {thread}")))?;
+    match d.struck_at {
+        Some(_) => Err(refuse(format!("decision {id} is struck"))),
+        None => Ok(d),
+    }
 }
 
 /// The text of the note that carries the owner's words of `body` to the thread's seat; `t`
@@ -526,6 +740,7 @@ mod tests {
             user: Some("github:owner-login".into()),
             handle: Some("HPH".into()),
             relayed: false,
+            via: None,
         }
     }
 

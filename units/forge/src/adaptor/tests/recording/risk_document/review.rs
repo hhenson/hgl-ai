@@ -15,7 +15,7 @@ fn set(rig: &Rig, number: u64, labels: &[&str]) {
 // An attempt that no event began.
 pub(super) async fn asked(rig: &Rig, id: &str) -> Value {
     rig.idle().await;
-    rig.ingress.risk.read_asked("alpha", 40, id);
+    rig.ingress.docs.risk.read_asked("alpha", 40, id);
     let asks = json!([id]);
     let doc = rig.when(|v| v["state"] == "read" && v["read"]["refresh"]["asks"] == asks);
     doc.await.value
@@ -82,7 +82,7 @@ async fn a_label_that_only_the_issue_or_the_pull_request_itself_shows_is_remembe
                     }
                 });
             });
-            rig.ingress.risk.read_asked("alpha", 40, "a");
+            rig.ingress.docs.risk.read_asked("alpha", 40, "a");
             rig.idle().await;
             let doc = rig.doc().await.unwrap().value;
             // One more than the last id in its history.
@@ -185,7 +185,13 @@ async fn a_binding_during_a_read_that_was_asked_for_is_in_its_answer() {
 
 async fn bound(rig: &Rig) {
     let hub = rig.bus.connect(ROLE);
-    let binding = rig.ingress.risk.bind(&hub, "alpha", 40, 12).await.unwrap();
+    let binding = rig
+        .ingress
+        .docs
+        .risk
+        .bind(&hub, "alpha", 40, 12)
+        .await
+        .unwrap();
     assert!(binding.is_some());
     bind(&rig.bus, 40, 12).await;
 }
@@ -466,8 +472,8 @@ async fn the_attempt_after_a_push_begins_once_its_place_is_saved() {
             let reads = rig.world(|w| w.calls.len());
             let begun = rig.doc().await.unwrap();
             assert_eq!(begun.value["state"], "refreshing");
-            let mut waits = rig.ingress.risk.waits.subscribe();
-            rig.ingress.risk.read_asked("alpha", 40, "early");
+            let mut waits = rig.ingress.docs.risk.waits.subscribe();
+            rig.ingress.docs.risk.read_asked("alpha", 40, "early");
             // The worker looks, and the document is held.
             waits.changed().await.unwrap();
             assert_eq!(rig.world(|w| w.calls.len()), reads);
@@ -523,11 +529,16 @@ async fn an_event_of_an_issue_that_an_attempt_is_about_to_find_is_waited_for() {
     let hub = rig.bus.connect(ROLE);
     let issue = risk::Subject::Issue(41);
     let names = [json!("risk-high")];
-    let event = rig.ingress.risk.before(&hub, "alpha", issue, &names).await;
+    let event = rig
+        .ingress
+        .docs
+        .risk
+        .before(&hub, "alpha", issue, &names)
+        .await;
     assert_eq!(rig.doc().await.unwrap().revision, before);
     rig.world(|w| w.comments = vec![json!({"id":9,"body":"closes #41"})]);
     let mut reads = rig.world(|w| w.reads.subscribe());
-    rig.ingress.risk.read_asked("alpha", 40, "a");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "a");
     let found = reads.wait_for(|path| path.ends_with("alpha/issues/41"));
     drop(found.await.unwrap());
     let doc = rig.doc().await.unwrap();
@@ -547,10 +558,16 @@ async fn a_binding_that_could_not_hold_the_document_is_not_the_task() {
     rig.idle().await;
     let hub = rig.bus.connect(ROLE);
     rig.bus.cut(DOC, 0);
-    let failed = rig.ingress.risk.bind(&hub, "alpha", 40, 12).await;
+    let failed = rig.ingress.docs.risk.bind(&hub, "alpha", 40, 12).await;
     assert!(failed.is_err());
     drop(failed);
-    let again = rig.ingress.risk.bind(&hub, "alpha", 40, 12).await.unwrap();
+    let again = rig
+        .ingress
+        .docs
+        .risk
+        .bind(&hub, "alpha", 40, 12)
+        .await
+        .unwrap();
     assert!(again.is_some());
     bind(&rig.bus, 40, 12).await;
     again.unwrap().saved();

@@ -1,0 +1,19 @@
+{
+  "seat": "deputy",
+  "turns": 1,
+  "outcomes": {
+    "clean": 1
+  },
+  "input_tokens": 310000000,
+  "output_tokens": 9100000,
+  "last": {
+    "id": "20261223T160000Z-host-a-deputy-1-1",
+    "seat": "deputy",
+    "role": "operator",
+    "outcome": "clean"
+  },
+  "folded": {
+    "place": 121201,
+    "id": "evt-3953-0002"
+  }
+}

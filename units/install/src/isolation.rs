@@ -1,7 +1,7 @@
 //! v2 doctor/macos role_check and separation checks. Probe the configured
 //! cap separately from bridge-side allowance probes under the login user.
 use crate::{
-    client::{Host, Role, Settings},
+    client::{Host, Limits, Role, Settings},
     files,
     sys::{Cmd, RealSystem, System},
 };
@@ -41,10 +41,11 @@ for skill do cat "$skill" >/dev/null; done
 echo confined
 "#;
 
-fn capped(cap: &Cmd, profile: &str, tree: &Path, binding: &Path) -> Cmd {
+fn capped(cap: &Cmd, limits: &Limits, profile: &str, tree: &Path, binding: &Path) -> Cmd {
+    let time = limits.cap_time();
     let mut cmd = cap
         .clone()
-        .args(["cap", "2G", "--time", "45s", "--profile", profile]);
+        .args(["cap", "2G", "--time", &time, "--profile", profile]);
     if profile == "implementor" {
         cmd = cmd.arg("--writable").arg(tree.display().to_string());
     }
@@ -53,12 +54,20 @@ fn capped(cap: &Cmd, profile: &str, tree: &Path, binding: &Path) -> Cmd {
         .arg("--")
 }
 
-fn allowance(v: &Value, host: &str, account: &str, runtime: &str, now: hgl_ai_kit::Time) -> bool {
+/// Whether the login has room now. A reading older than `age` seconds does not say so.
+fn allowance(
+    v: &Value,
+    host: &str,
+    account: &str,
+    runtime: &str,
+    now: hgl_ai_kit::Time,
+    age: u32,
+) -> bool {
     let recent = |stamp: &Value| {
         stamp
             .as_str()
             .and_then(parse_stamp)
-            .is_some_and(|t| (0..=300).contains(&(now - t).num_seconds()))
+            .is_some_and(|t| (0..=age.into()).contains(&(now - t).num_seconds()))
     };
     crate::reader::success("cmd.seat.usage.v1", v)
         && v.get("replaced_by").is_none()
@@ -70,7 +79,9 @@ fn allowance(v: &Value, host: &str, account: &str, runtime: &str, now: hgl_ai_ki
             .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         && recent(&v["observed_at"])
         && recent(&v["collected_at"])
-        && v["source_age_s"].as_u64().is_some_and(|age| age <= 300)
+        && v["source_age_s"]
+            .as_u64()
+            .is_some_and(|old| old <= age.into())
         && v.get("limit_reached").is_none()
         && v.get("exhaustion")
             .is_none_or(|a| a.as_array().is_some_and(Vec::is_empty))
@@ -158,11 +169,11 @@ fn role_check(host: &Host, s: &Settings, profile: &str, account: Option<&str>) -
     }
     host.managed.write(&program, PROBE, None)?;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
-    let cmd = capped(&cap, profile, &tree, &binding);
+    let cmd = capped(&cap, &s.limits, profile, &tree, &binding);
     let commands = host.commands();
     let credential = host.credentials().join(format!("bridge.{}.cred", s.host));
     host.credential(&format!("bridge.{}", s.host), &format!("bridge.{}", s.host))?;
-    let out = RealSystem.run(
+    let out = host.system().run(
         &cmd.args([
             program.to_str().context("program")?,
             "--cwd",
@@ -213,17 +224,17 @@ fn usage_check(host: &Host, s: &Settings, account: &str) -> Result<()> {
         s.limits,
         &["usage", "--account", account, "--json"],
     )?;
+    let read: Value = serde_json::from_str(&usage.stdout).unwrap_or_default();
+    let now = UtcClock.now();
+    let allows = |age| allowance(&read, &s.host, account, &login.runtime, now, age);
     ensure!(
-        usage.ok()
-            && !usage.stdout_invalid
-            && allowance(
-                &serde_json::from_str(&usage.stdout).unwrap_or_default(),
-                &s.host,
-                account,
-                &login.runtime,
-                UtcClock.now()
-            ),
+        usage.ok() && !usage.stdout_invalid && allows(u32::MAX),
         "allowance unavailable"
+    );
+    let age = s.limits.usage_age_seconds;
+    ensure!(
+        allows(age),
+        "the usage reading is older than {age} s (limits.usage_age_seconds)"
     );
     Ok(())
 }
@@ -252,11 +263,12 @@ fn worker_check(host: &Host, s: &Settings, unit: &str) -> Result<()> {
         host.credential(&role, &role)?;
         let credential = host.credentials().join(format!("{role}.cred"));
         let cmd = host.command(s, "cap")?;
-        let output = RealSystem.run(&cmd.args([
+        let time = s.limits.cap_time();
+        let output = host.system().run(&cmd.args([
             "cap",
             "2G",
             "--time",
-            "45s",
+            &time,
             "--profile",
             profile,
             "--writable",
@@ -385,8 +397,13 @@ mod tests {
         .unwrap();
         let mut usage = v["result"].clone();
         let now = parse_stamp("20261218T160005Z").unwrap();
-        let ok = |u: &Value| allowance(u, "host-a", "codex-a", "codex", now);
+        let within = |u: &Value, age| allowance(u, "host-a", "codex-a", "codex", now, age);
+        let ok = |u: &Value| within(u, 300);
         assert!(ok(&usage));
+        // The age in force decides, not five minutes.
+        let mut old = usage.clone();
+        old["observed_at"] = "20261218T155000Z".into();
+        assert!(!ok(&old) && within(&old, 605) && !within(&old, 604));
         for (key, bad) in [
             ("login", "other"),
             ("account", ""),
@@ -435,7 +452,13 @@ mod fixtures {
             assert_eq!(sibling.parent().unwrap().parent(), Some(sessions.as_path()));
             assert!(!sibling.starts_with(&binding));
             assert_eq!(binding.join(".credentials.json").read_link()?, credential);
-            let cmd = capped(&Cmd::new("cap"), profile, &home, &binding);
+            let cmd = capped(
+                &Cmd::new("cap"),
+                &Limits::default(),
+                profile,
+                &home,
+                &binding,
+            );
             let grants = cmd
                 .args
                 .windows(2)
@@ -495,10 +518,15 @@ mod fixtures {
         );
         let write = |name: &str, text: &str| host.managed.write(&home.join(name), text, None);
         write("logins/selected/.credentials.json", "fixture")?;
-        for name in ["bridge.one", "builder", "tester"] {
+        let layout = crate::hub::contracts()?;
+        let own = |name: &str| match layout.units.iter().any(|u| u.unit == name && u.per_host) {
+            true => format!("{name}.one"),
+            false => name.to_owned(),
+        };
+        for name in ["bridge.one".into(), own("builder"), own("tester")] {
             write(
                 &format!("credentials/{name}.cred"),
-                &Credential::generate(name)?.render(),
+                &Credential::generate(&name)?.render(),
             )?;
         }
         for name in ["builder", "tester"] {
@@ -578,7 +606,7 @@ echo confined
         for worker in crate::requests::WORKERS {
             worker_check(&host, &s, worker)?;
         }
-        fs::remove_file(home.join("credentials/builder.cred"))?;
+        fs::remove_file(home.join(format!("credentials/{}.cred", own("builder"))))?;
         assert!(worker_check(&host, &s, "builder").is_err());
         fs::remove_file(home.join("credentials/bridge.one.cred"))?;
         assert!(role_check(&host, &s, "reviewer", Some("selected")).is_err());

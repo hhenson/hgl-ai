@@ -16,6 +16,11 @@
     "bytes": {
       "description": "v2 `byte_range`: `START-END`, half-open (byte END is not included), cut to the file's length and to 64 KiB; the last 64 KiB where null or absent.",
       "oneOf": [{"type": "string", "pattern": "^\\+?[0-9]+-\\+?[0-9]+$"}, {"type": "null"}]
+    },
+    "taken": {
+      "description": "The `env.id` of this sender's earlier request whose bytes it has: their reply is no longer needed, and the builder removes the bytes from the hub (hgl-ai#3940). One that names another sender's request, or none that the builder knows, changes nothing. Without it the bytes go once that request's `until` has passed.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
     }
   },
   "required": ["id", "step"]

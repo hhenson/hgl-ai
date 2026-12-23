@@ -247,6 +247,27 @@ async fn a_failure_on_an_overtaken_main_waits_for_a_fresh_gate() {
 }
 
 #[tokio::test]
+async fn the_next_head_that_conflicts_is_sent_back_with_the_newer_main() {
+    let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &m).await;
+    play(&ctx, &asked(refused(9, "CONFLICT", "blocked"), "req-first")).await;
+    push(&ctx, 10, NEXT).await;
+    play(&ctx, &next_turn(13)).await;
+    play(&ctx, &ready(14, NEXT, Some(40))).await;
+    let mut again = asked(refused(15, "CONFLICT", "blocked"), "req-next");
+    again.env.about.as_mut().unwrap().head = Some(NEXT.into());
+    again.body["main"] = json!(LATER);
+    play(&ctx, &again).await;
+    let notes = all(&p, "note.sendback");
+    let bases: Vec<_> = notes.iter().map(|n| &n.body["conflict"]["base"]).collect();
+    assert_eq!(bases, [MAIN, LATER]);
+    assert_eq!(told(&p), (2, 2));
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn a_conflict_that_names_another_failure_is_refused() {
     let (p, unit, ctx, m) = setup_route(19, true, false).await;
     let answering = p.answer_requests(&unit).await;

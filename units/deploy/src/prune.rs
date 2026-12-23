@@ -721,7 +721,7 @@ impl Plan {
                 add(&roll.unit, before);
             }
         }
-        if let Some(f) = &self.flight {
+        for f in self.flight.iter().chain(self.ended.values()) {
             add(&f.op().unit, &f.op().version);
             add(&f.op().unit, &f.op().prior);
         }
@@ -861,7 +861,7 @@ impl Proof<'_> {
                 walk.build(p, id);
             }
         }
-        if let Some(f) = &p.flight {
+        for f in p.flight.iter().chain(p.ended.values()) {
             walk.build(p, &f.op().build);
             walk.build(p, &f.prior_build);
         }

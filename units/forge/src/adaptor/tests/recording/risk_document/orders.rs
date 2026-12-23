@@ -346,7 +346,7 @@ async fn settled(rig: &Rig) -> Value {
 }
 
 async fn asked(rig: &Rig, id: &str) -> Value {
-    rig.ingress.risk.read_asked("alpha", 40, id);
+    rig.ingress.docs.risk.read_asked("alpha", 40, id);
     let doc = settled(rig).await;
     assert_eq!(doc["read"]["refresh"]["asks"], json!([id]));
     doc

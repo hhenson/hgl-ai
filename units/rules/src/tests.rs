@@ -1,4 +1,5 @@
 //! v2's command and store cases at the new request boundary.
+mod lifecycle;
 mod review;
 
 use super::*;
@@ -337,6 +338,49 @@ async fn the_step_peaks_kept_are_set_by_host_up_to_their_bound() {
 }
 
 #[tokio::test]
+async fn a_builder_figure_is_set_only_for_a_host_name() {
+    let (_, ctx) = fixture();
+    let figure = "builder.step_backfill_seconds";
+    ok(&ctx, &set("host", &format!("{figure}.build-1"), json!(60))).await;
+    for host in ["build_1", "Build-1", "-build", "build.1"] {
+        let one = set("one", &format!("{figure}.{host}"), json!(60));
+        let refused = Rules.request(&ctx, &one).await;
+        assert!(
+            format!("{refused:?}").contains("builder.step_backfill_seconds needs a host name"),
+            "{host}: {refused:?}"
+        );
+        refuse(&ctx, &one).await;
+        let section = json!({"step_backfill_seconds":{"build-1":60,host:60}});
+        refuse(&ctx, &set("section", "builder", section)).await;
+    }
+    // A figure of a later version keeps its own keys.
+    let section = json!({"step_backfill_seconds":{"build-2":60},"step_later":{"build_1":1}});
+    ok(&ctx, &set("later", "builder", section.clone())).await;
+    assert_eq!(current(&ctx).await["builder"], section);
+}
+
+/// Earlier versions stored such keys.
+#[tokio::test]
+async fn a_stored_bad_builder_host_can_be_removed_and_blocks_no_other_edit() {
+    let (_, ctx) = fixture();
+    let stored =
+        json!({"builder":{"step_backfill_seconds":{"build-1":60,"build_1":60,"build_2":60}}});
+    ctx.hub.doc_create(RULES, stored).await.unwrap();
+    let bad = "builder.step_backfill_seconds.build_1";
+    ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    refuse(&ctx, &set("change", bad, json!(90))).await;
+    ok(&ctx, &set("remove", bad, Value::Null)).await;
+    assert_eq!(
+        current(&ctx).await["builder"],
+        json!({"step_backfill_seconds":{"build-1":60,"build_2":60}})
+    );
+    refuse(&ctx, &set("again", bad, json!(60))).await;
+    let good = json!({"step_backfill_seconds":{"build-1":60}});
+    ok(&ctx, &set("section", "builder", good.clone())).await;
+    assert_eq!(current(&ctx).await["builder"], good);
+}
+
+#[tokio::test]
 async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     let (_, ctx) = fixture();
     let first = ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
@@ -524,6 +568,107 @@ async fn controller_topics_are_distinct_request_senders() {
     refuse(&ctx, &m).await;
 }
 
+/// The last change's actor, and each hold's id and author.
+async fn actors(ctx: &Ctx) -> (Value, Value) {
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    let doc = current(ctx).await;
+    let holds = doc["dispatch_hold"]["holds"].as_array();
+    let by = holds
+        .into_iter()
+        .flatten()
+        .map(|h| json!([h["id"], h["by"]]))
+        .collect();
+    (event["by"].clone(), by)
+}
+
+#[tokio::test]
+async fn a_controllers_change_and_its_holds_carry_its_seats_name() {
+    let (_, ctx) = fixture();
+    let by = |name: &str, mut m: Message| {
+        m.body["by"] = json!(name);
+        m
+    };
+    let hold = |id: u64, by: &str| json!({"id":id,"host":"build-1","reason":"disk","by":by,"at":"20261218T160000Z"});
+
+    let cap = controller(set("cap", "tasks_in_hand", json!(2)));
+    ok(&ctx, &by("owner", cap)).await;
+    assert_eq!(actors(&ctx).await, (json!("control"), json!([])));
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert!(
+        !event["line"].as_str().unwrap().contains("owner"),
+        "{event}"
+    );
+
+    // The operator's request keeps its own names.
+    ok(&ctx, &set("h1", "dispatch_hold.1", hold(1, "lead"))).await;
+    assert_eq!(actors(&ctx).await, (json!("op"), json!([[1, "lead"]])));
+
+    let one = controller(set("h2", "dispatch_hold.2", hold(2, "deploy")));
+    let added = ok(&ctx, &by("deploy", one)).await;
+    let both = json!([[1, "lead"], [2, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), both.clone()));
+
+    // In a whole section no `by` of the body counts, for a hold in force or an added one.
+    let mut section = json!({"next":3,"holds":[hold(1, "owner"), hold(2, "deploy")]});
+    let same = controller(set("same", "dispatch_hold", section.clone()));
+    assert_eq!(ok(&ctx, &same).await["state"], "unchanged");
+    assert_eq!(actors(&ctx).await.1, both);
+    section["holds"]
+        .as_array_mut()
+        .unwrap()
+        .push(hold(3, "deploy"));
+    ok(&ctx, &controller(set("more", "dispatch_hold", section))).await;
+    let three = json!([[1, "lead"], [2, "control"], [3, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), three));
+
+    // A clear leaves the other holds as they were.
+    let before = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    let clear = controller(set("clear", "dispatch_hold.2", Value::Null));
+    ok(&ctx, &by("owner", clear)).await;
+    assert_eq!(actors(&ctx).await.0, json!("control"));
+    let left = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(left, json!([before[0], before[2]]));
+
+    // A revert adds the holds that it restores. The one in force keeps its author.
+    ok(&ctx, &set("lift", "dispatch_hold.3", Value::Null)).await;
+    let undo = controller(revert("undo", &added["revision"]));
+    ok(&ctx, &by("owner", undo)).await;
+    let restored = json!([[1, "lead"], [4, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), restored));
+    ok(&ctx, &set("gone", "dispatch_hold.1", Value::Null)).await;
+    let undo = controller(revert("again", &added["revision"]));
+    ok(&ctx, &undo).await;
+    let holds = actors(&ctx).await.1;
+    let holds = holds.as_array().unwrap();
+    assert_eq!(holds.len(), 2);
+    assert!(holds.iter().all(|h| h[1] == "control"), "{holds:?}");
+
+    // A topic's name has its task, in at most 64 bytes.
+    for (n, repo, name) in [
+        (5, "demo".to_string(), "control-demo#7".to_string()),
+        (6, "r".repeat(100), format!("control-{}…", "r".repeat(53))),
+    ] {
+        let mut m = controller(set(&format!("topic{n}"), "tasks_in_hand", json!(n)));
+        m.env.seat = None;
+        m.env.seat_parts = Some(
+            hub::Seat::Topic {
+                name: "control".into(),
+                repo,
+                issue: 7,
+            }
+            .into(),
+        );
+        ok(&ctx, &m).await;
+        assert_eq!(actors(&ctx).await.0, json!(name));
+    }
+
+    let review = controller(set("review", "review", json!({})));
+    let refused = Rules.request(&ctx, &by("owner", review)).await;
+    assert_eq!(refused.state, State::Refused);
+    let why = "only the owner and the operator may set review";
+    assert!(format!("{refused:?}").contains(why), "{refused:?}");
+}
+
 #[tokio::test]
 async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     let (_, ctx) = fixture();
@@ -537,6 +682,8 @@ async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     let mut hold = fleet()["dispatch_hold"]["holds"][1].clone();
     hold["id"] = json!(1);
     ok(&ctx, &deploy("restart", "dispatch_hold.1", hold.clone())).await;
+    let own = (json!("deploy"), json!([[1, "deploy"]]));
+    assert_eq!(actors(&ctx).await, own);
     let pin = fleet()["pins"]["bridge"].clone();
     ok(&ctx, &deploy("pin", "pins.bridge", pin.clone())).await;
     refuse(&ctx, &deploy("lift", "pins.bridge", Value::Null)).await;
@@ -548,6 +695,179 @@ async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     refuse(&ctx, &deploy("ordinary", "dispatch_hold.2", hold.clone())).await;
     ok(&ctx, &set("regular", "dispatch_hold.2", hold)).await;
     refuse(&ctx, &deploy("clear", "dispatch_hold.2", Value::Null)).await;
+}
+
+async fn hold_command(h: &dyn Hub, args: &[&str]) -> anyhow::Result<Value> {
+    let args: Vec<String> = std::iter::once("hold")
+        .chain(args.iter().copied())
+        .map(String::from)
+        .collect();
+    Ok(command::run(h, &args, None).await?.value)
+}
+
+/// The last change's key, actor and reason, which must be an unset, and the holds left.
+async fn last_unset(ctx: &Ctx) -> (Value, Vec<u64>) {
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    let rev = &event["revision"];
+    let sent = ctx.hub.fetch(&format!("rules-rev-{rev}")).await.unwrap();
+    assert_eq!(sent.unwrap().body, event);
+    let key = event["keys"][0].as_str().unwrap();
+    let verb = format!(" rules unset {key} (revision {rev}): ");
+    assert!(event["line"].as_str().unwrap().contains(&verb), "{event}");
+    let left = current(ctx).await["dispatch_hold"]["holds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_u64().unwrap())
+        .collect();
+    (json!([key, event["by"], event["reason"]]), left)
+}
+
+#[tokio::test]
+async fn hold_clears_are_recorded_as_an_unset_of_what_they_clear() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator", "deploy"]);
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let (operator, deploy) = (bus.connect("operator"), bus.connect("deploy"));
+    for seat in ["w1", "w2", "w2", "w3", "w4"] {
+        let set = ["set", "--seat", seat, "--reason", "disk", "--by", "lead"];
+        hold_command(&operator, &set).await.unwrap();
+    }
+
+    // One hold by its id, under its own key and the caller's name and reason.
+    let one = ["clear", "1", "--by", " lead ", "--reason", "disk\nchecked"];
+    let gone = hold_command(&operator, &one).await.unwrap();
+    assert_eq!(gone[0]["id"], 1);
+    let (said, left) = last_unset(&ctx).await;
+    assert_eq!(said[0], "dispatch_hold.1");
+    assert_eq!(said[1], "lead");
+    assert!(!said[2].as_str().unwrap().contains('\n'));
+    assert_eq!(left, [2, 3, 4, 5]);
+
+    // Each hold of a scope has an event of its own.
+    let before = store::log(ctx.hub.as_ref()).await.unwrap().len();
+    let scope = ["clear", "--seat", "w2", "--by", "lead"];
+    let gone = hold_command(&operator, &scope).await.unwrap();
+    assert_eq!(gone.as_array().unwrap().len(), 2);
+    let log = store::log(ctx.hub.as_ref()).await.unwrap();
+    let keys: Vec<_> = log[before..].iter().map(|e| e["keys"].clone()).collect();
+    assert_eq!(
+        keys,
+        [json!(["dispatch_hold.2"]), json!(["dispatch_hold.3"])]
+    );
+    assert_eq!(last_unset(&ctx).await.1, [4, 5]);
+
+    // An unknown id clears nothing, not even the known one beside it.
+    assert!(hold_command(&operator, &["clear", "4", "9"]).await.is_err());
+    for empty in ["--by", "--reason"] {
+        let clear = ["clear", "4", empty, " "];
+        assert!(hold_command(&operator, &clear).await.is_err());
+    }
+    assert_eq!(last_unset(&ctx).await.1, [4, 5]);
+
+    // Deploy clears its own restart hold, and no other.
+    let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+    row["id"] = json!(6);
+    let body = json!({"key":"dispatch_hold.6","value":row,"by":"deploy","reason":"reboot"});
+    command::ask(&deploy, body).await.unwrap();
+    let mine = ["clear", "6", "--by", "deploy", "--reason", "services up"];
+    hold_command(&deploy, &mine).await.unwrap();
+    let (said, left) = last_unset(&ctx).await;
+    assert_eq!(said, json!(["dispatch_hold.6", "deploy", "services up"]));
+    assert_eq!(left, [4, 5]);
+    let other = ["clear", "4", "--by", "deploy"];
+    assert!(hold_command(&deploy, &other).await.is_err());
+
+    // All of them are one unset of the section. A second one changes nothing.
+    let all = ["clear", "--all", "--by", "lead"];
+    let gone = hold_command(&operator, &all).await.unwrap();
+    assert_eq!(gone.as_array().unwrap().len(), 2);
+    let (said, left) = last_unset(&ctx).await;
+    assert_eq!(said, json!(["dispatch_hold", "lead", "hold cleared"]));
+    assert!(left.is_empty());
+    let before = ctx.hub.doc_get(RULES).await.unwrap();
+    assert_eq!(hold_command(&operator, &all).await.unwrap(), json!([]));
+    assert_eq!(ctx.hub.doc_get(RULES).await.unwrap(), before);
+    service.stop().await.unwrap();
+}
+
+/// Rules, where each request comes from the controller's seat.
+struct FromController;
+#[async_trait::async_trait]
+impl Unit for FromController {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        Rules.request(ctx, &controller(m.clone())).await
+    }
+}
+
+#[tokio::test]
+async fn hold_set_answers_with_the_hold_as_recorded() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let hub = Arc::new(bus.connect("rules"));
+    store::apply(hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let service = Service::new("rules", "0", hub)
+        .start(FromController)
+        .await
+        .unwrap();
+    let args = ["hold", "set", "--all", "--reason", "disk", "--by", "deploy"].map(String::from);
+    let done = command::run(&bus.connect("operator"), &args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["by"], "control");
+    assert!(done.text.contains("(by control at "), "{}", done.text);
+    let holds = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(holds, json!([done.value]));
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_clear_goes_on_past_another_writers_change() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let service = start(Arc::new(bus.connect("rules"))).await.unwrap();
+    let operator = bus.connect("operator");
+    for by in ["one", "two"] {
+        let set = ["set", "--all", "--reason", "disk", "--by", by];
+        hold_command(&operator, &set).await.unwrap();
+    }
+    // The service has the clear in hand when the other change lands.
+    let gate = bus.gate("put:doc.rules.journal");
+    let clear = ["clear", "1", "2", "--by", "lead"];
+    let (gone, ()) = tokio::join!(hold_command(&operator, &clear), async {
+        gate.reached().await;
+        ok(&ctx, &set("between", "tasks_in_hand", json!(4))).await;
+        gate.open();
+    });
+    assert_eq!(gone.unwrap().as_array().unwrap().len(), 2);
+    let now = current(&ctx).await;
+    assert_eq!(now["tasks_in_hand"], 4);
+    assert_eq!(now["dispatch_hold"], json!({"next":3,"holds":[]}));
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn clearing_no_holds_is_unchanged_in_every_form_of_the_section() {
+    for section in [
+        None,
+        Some(json!({})),
+        Some(json!({"holds":[]})),
+        Some(json!({"next":0,"holds":[]})),
+        Some(json!({"next":7,"holds":[]})),
+    ] {
+        let (_, ctx) = fixture();
+        let mut doc = json!({"tasks_in_hand":2});
+        if let Some(section) = &section {
+            doc["dispatch_hold"] = section.clone();
+        }
+        ctx.hub.doc_create(RULES, doc.clone()).await.unwrap();
+        let clear = set("clear", "dispatch_hold", Value::Null);
+        assert_eq!(ok(&ctx, &clear).await["state"], "unchanged", "{section:?}");
+        assert_eq!(current(&ctx).await, doc);
+        assert!(store::log(ctx.hub.as_ref()).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -740,7 +1060,6 @@ fn waiver_is_task_and_account_scoped() {
 #[test]
 fn dispatch_holds_can_overlap_and_clear_independently() {
     let seat = Seat::new("w1").unwrap();
-    let controller = Seat::new("controller").unwrap();
     let hold = |id, host, seats| dispatch_hold::Hold {
         id,
         host,
@@ -762,23 +1081,30 @@ fn dispatch_holds_can_overlap_and_clear_independently() {
             hold(4, Some("host-b".into()), vec![seat.clone()]),
         ],
     };
-    let inspect = |holds: &dispatch_hold::Holds, seat| {
+    let inspect = |holds: &dispatch_hold::Holds, name: &str, role: &str| {
+        let seat = hub::Seat::Control { name: name.into() };
+        let at = dispatch_hold::Served {
+            host: "host-a",
+            account: None,
+            role,
+            seat: &seat,
+        };
         holds
             .holds
             .iter()
-            .filter(|h| h.covers("host-a", seat, &controller))
+            .filter(|h| h.covers(&at))
             .map(|h| format!("dispatch.hold #{}", h.id))
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        inspect(&holds, &seat),
+        inspect(&holds, "w1", "designer"),
         ["dispatch.hold #1", "dispatch.hold #2", "dispatch.hold #3"]
     );
-    assert!(inspect(&holds, &controller).is_empty());
+    assert!(inspect(&holds, "controller", "controller").is_empty());
     holds.remove(|hold| hold.id <= 2);
-    assert_eq!(inspect(&holds, &seat), ["dispatch.hold #3"]);
+    assert_eq!(inspect(&holds, "w1", "designer"), ["dispatch.hold #3"]);
     holds.remove(|hold| hold.id == 3);
-    assert!(inspect(&holds, &seat).is_empty());
+    assert!(inspect(&holds, "w1", "designer").is_empty());
 }
 
 #[test]
@@ -849,18 +1175,184 @@ async fn login_belongs_to_its_bridge_runtime_and_user_and_must_still_be_signed_i
         assert_eq!(Rules.handle(&ctx, &reading).await, Handled::Done);
     }
     refuse(&ctx, &set("again", "accounts.a", row)).await;
-    refuse(
-        &ctx,
-        &message(
-            "slack",
-            "revert",
-            json!({"revert":rev["revision"],"reason":"test","by":"owner"}),
-        ),
-    )
-    .await;
-    // A signed-out login cannot prevent unrelated edits or its removal.
+    // A signed-out login cannot prevent another account's removal by revert,
+    // unrelated edits or its own removal.
+    ok(&ctx, &from("slack", revert("undo", &rev["revision"]))).await;
+    assert!(current(&ctx).await["accounts"].get("b").is_none());
     ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+}
+
+fn signed_out(name: &str, seq: u64) -> Message {
+    let mut m = login(name, seq, true);
+    m.body["signed_in"] = json!(false);
+    m.body.as_object_mut().unwrap().remove("host");
+    m
+}
+
+#[tokio::test]
+async fn an_unrelated_revert_succeeds_with_a_signed_out_login() {
+    let ctx = with_model().await;
+    let first = ok(&ctx, &set("one", "tasks_in_hand", json!(1))).await;
+    ok(&ctx, &set("two", "tasks_in_hand", json!(2))).await;
+    assert_eq!(Rules.handle(&ctx, &signed_out("a", 2)).await, Handled::Done);
+    let accounts = current(&ctx).await["accounts"].clone();
+    // Naming the accounts still asserts them.
+    refuse(&ctx, &set("section", "accounts", accounts.clone())).await;
+    refuse(&ctx, &set("row", "accounts.a", accounts["a"].clone())).await;
+    let done = ok(&ctx, &revert("undo", &first["revision"])).await;
+    assert_eq!(done["state"], "changed");
+    let doc = current(&ctx).await;
+    assert_eq!(doc["tasks_in_hand"], 1);
+    assert_eq!(doc["accounts"], accounts);
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert_eq!(event["revision"], done["revision"]);
+    assert_eq!(event["keys"], json!(["tasks_in_hand"]));
+    assert_eq!(event["request"], "undo");
+    assert_eq!(event["reverted_to"], first["revision"]);
+    assert_eq!(event["by"], "op");
+    assert_eq!(event["reason"], "undo");
+}
+
+#[tokio::test]
+async fn a_revert_that_changes_an_account_needs_its_live_login() {
+    let ctx = with_model().await;
+    let row = current(&ctx).await["accounts"]["a"].clone();
+    let first = ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
+    let undo = revert("undo", &first["revision"]);
+    // The login moved to another user: its old placement is no longer valid.
+    let mut report = login("a", 2, true);
+    report.body["user"] = json!("other");
+    assert_eq!(Rules.handle(&ctx, &report).await, Handled::Done);
+    let mut moved = row.clone();
+    moved["user"] = json!("other");
+    ok(&ctx, &set("move", "accounts.a", moved)).await;
+    refuse(&ctx, &undo).await;
+    // Bringing back a removed account needs its login too.
+    ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
+    assert_eq!(Rules.handle(&ctx, &signed_out("a", 3)).await, Handled::Done);
+    refuse(&ctx, &undo).await;
+    assert_eq!(
+        Rules.handle(&ctx, &login("a", 4, true)).await,
+        Handled::Done
+    );
+    assert_eq!(ok(&ctx, &undo).await["state"], "changed");
+    assert_eq!(current(&ctx).await["accounts"]["a"], row);
+}
+
+#[tokio::test]
+async fn an_effective_no_op_revert_leaves_history_and_events_unchanged() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let hold = |id: u64| {
+        let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+        row["id"] = json!(id);
+        row
+    };
+    let first = ok(&ctx, &set("one", "dispatch_hold.1", hold(1))).await;
+    ok(&ctx, &set("two", "dispatch_hold.2", hold(2))).await;
+    ok(&ctx, &set("clear", "dispatch_hold.2", Value::Null)).await;
+    let before = h.doc_get(RULES).await.unwrap().unwrap();
+    // The documents differ only in the next hold id, which never goes back.
+    let old = store::at(h, first["revision"].as_u64().unwrap())
+        .await
+        .unwrap();
+    assert_ne!(old, before.value);
+    let log = store::log(h).await.unwrap();
+    let events = bus.stored().len();
+    let undo = revert("undo", &first["revision"]);
+    let mut stale = revert("stale", &first["revision"]);
+    stale.body["if_revision"] = first["revision"].clone();
+    let same = json!({"state":"unchanged","revision":before.revision});
+    for m in [&undo, &stale, &revert("now", &json!(before.revision))] {
+        assert_eq!(ok(&ctx, m).await, same);
+    }
+    assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+    assert_eq!(store::log(h).await.unwrap(), log);
+    assert_eq!(bus.stored().len(), events);
+    // Its redelivery does not undo a later change. A new request does, unless
+    // it is conditional on an older revision.
+    ok(&ctx, &set("later", "tasks_in_hand", json!(5))).await;
+    assert_eq!(ok(&ctx, &undo).await, same);
+    stale.env.id = "stale-again".into();
+    assert_eq!(ok(&ctx, &stale).await["state"], "stale");
+    assert_eq!(current(&ctx).await["tasks_in_hand"], 5);
+    let again = ok(&ctx, &revert("again", &first["revision"])).await;
+    assert_eq!(again["state"], "changed");
+    assert_eq!(current(&ctx).await, before.value);
+}
+
+fn hold_ids(doc: &Value) -> Vec<u64> {
+    let holds = doc["dispatch_hold"]["holds"].as_array().unwrap();
+    holds.iter().map(|h| h["id"].as_u64().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_revert_to_renumbered_holds_in_force_is_unchanged() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let mut both = Value::Null;
+    for id in [1, 2] {
+        let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+        row["id"] = json!(id);
+        both = ok(
+            &ctx,
+            &set(&format!("add{id}"), &format!("dispatch_hold.{id}"), row),
+        )
+        .await;
+    }
+    ok(&ctx, &set("clear", "dispatch_hold.1", Value::Null)).await;
+    let back = ok(&ctx, &revert("back", &both["revision"])).await;
+    assert_eq!(back["state"], "changed");
+    let before = h.doc_get(RULES).await.unwrap().unwrap();
+    assert_eq!(hold_ids(&before.value), [2, 3]);
+    let log = store::log(h).await.unwrap();
+    assert_eq!(log.last().unwrap()["renumbered"], json!([{"was":1,"id":3}]));
+    let events = bus.stored().len();
+    let mut stale = revert("stale", &back["revision"]);
+    stale.body["if_revision"] = both["revision"].clone();
+    for m in [&revert("now", &back["revision"]), &stale] {
+        assert_eq!(
+            ok(&ctx, m).await,
+            json!({"state":"unchanged","revision":before.revision})
+        );
+    }
+    assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+    assert_eq!(store::log(h).await.unwrap(), log);
+    assert_eq!(bus.stored().len(), events);
+}
+
+/// Earlier versions stored a renumbered hold before those with lower ids.
+#[tokio::test]
+async fn holds_stored_out_of_order_are_no_change_in_a_revert() {
+    let (bus, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let rows: Vec<_> = [3, 2]
+        .into_iter()
+        .map(|id| {
+            let mut row = fleet()["dispatch_hold"]["holds"][1].clone();
+            row["id"] = json!(id);
+            row
+        })
+        .collect();
+    let stored = json!({"tasks_in_hand":1,"dispatch_hold":{"next":4,"holds":rows}});
+    let n = h.doc_create(RULES, stored.clone()).await.unwrap();
+    let before = h.doc_get(RULES).await.unwrap().unwrap();
+    let mut stale = revert("stale", &json!(n));
+    stale.body["if_revision"] = json!(0);
+    for m in [&revert("now", &json!(n)), &stale] {
+        assert_eq!(ok(&ctx, m).await, json!({"state":"unchanged","revision":n}));
+    }
+    assert_eq!(h.doc_get(RULES).await.unwrap().unwrap(), before);
+    assert!(store::log(h).await.unwrap().is_empty());
+    assert!(bus.stored().is_empty());
+    // An effective revert names only what changed.
+    ok(&ctx, &set("cap", "tasks_in_hand", json!(2))).await;
+    let undo = ok(&ctx, &revert("undo", &json!(n))).await;
+    assert_eq!(undo["state"], "changed");
+    assert_eq!(current(&ctx).await, stored);
+    let log = store::log(h).await.unwrap();
+    assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
 }
 
 async fn with_model() -> Ctx {
@@ -989,6 +1481,212 @@ async fn rejects_invalid_scheduler_entries() {
     row["spec"]["not_after"] = json!(0);
     refuse(&ctx, &set("bad", "schedules.watch", row)).await;
 }
+#[tokio::test]
+async fn a_schedule_refuses_unknown_fields_at_every_level() {
+    let (_, ctx) = fixture();
+    let forms = [
+        json!({"every":{"period":300,"offset":0}}),
+        json!({"cron":{"expr":"0 2 * * *","tz":"UTC"}}),
+        json!({"at":{"at":24}}),
+        json!({"window":{"tz":"UTC","spans":[{"days":127,"start":50,"end":100}],"except":["2026-12-25"]}}),
+    ];
+    for (i, form) in forms.into_iter().enumerate() {
+        let mut row = fleet()["schedules"]["watch"].clone();
+        row["spec"]["schedule"] = form.clone();
+        ok(&ctx, &set(&format!("s{i}"), "schedules.watch", row.clone())).await;
+        let kind = form.as_object().unwrap().keys().next().unwrap();
+        let mut places = vec![
+            String::new(),
+            "/spec".into(),
+            "/spec/schedule".into(),
+            format!("/spec/schedule/{kind}"),
+        ];
+        if kind == "window" {
+            places.push("/spec/schedule/window/spans/0".into());
+        }
+        for place in places {
+            let mut extra = row.clone();
+            extra.pointer_mut(&place).unwrap()["extra"] = json!(1);
+            refuse(&ctx, &set("extra", "schedules.watch", extra)).await;
+        }
+    }
+}
+#[tokio::test]
+async fn schedule_authors_are_one_bounded_line() {
+    let (_, ctx) = fixture();
+    let mut row = fleet()["schedules"]["watch"].clone();
+    for (i, by) in ["a".repeat(64), "é".repeat(32)].into_iter().enumerate() {
+        row["by"] = json!(by);
+        ok(
+            &ctx,
+            &set(&format!("by{i}"), "schedules.watch", row.clone()),
+        )
+        .await;
+    }
+    for by in bad_lines(64) {
+        row["by"] = json!(by);
+        refuse(&ctx, &set("bad", "schedules.watch", row.clone())).await;
+    }
+}
+/// Texts that are not one line of 1 to `max` bytes; `max` is even.
+fn bad_lines(max: usize) -> Vec<String> {
+    let mut bad = ["", " ", "\t", "a\nb", "a\u{7f}", "a\u{85}b"]
+        .map(String::from)
+        .to_vec();
+    // The bound counts bytes, not characters.
+    bad.extend(["a".repeat(max + 1), "é".repeat(max / 2 + 1)]);
+    bad
+}
+#[tokio::test]
+async fn pins_name_units_and_freezes_name_repositories() {
+    let (_, ctx) = fixture();
+    let pin = fleet()["pins"]["bridge"].clone();
+    let freeze = fleet()["freezes"]["other-repo"].clone();
+    let long = "a".repeat(32);
+    for (section, row, good, bad) in [
+        (
+            "pins",
+            pin,
+            ["bridge", "seat-claude", long.as_str()],
+            vec!["Bridge", "seat_claude", "a.b", "1a", "-a", "", "a/b"],
+        ),
+        (
+            "freezes",
+            freeze,
+            ["other-repo", "Demo_1", "demo.one"],
+            vec![".demo", "o/demo", "", "a b", "é"],
+        ),
+    ] {
+        for (i, name) in good.into_iter().enumerate() {
+            let id = format!("{section}-{i}");
+            ok(&ctx, &set(&id, section, json!({name:row}))).await;
+        }
+        let over = "a".repeat(if section == "pins" { 33 } else { 101 });
+        for name in bad.into_iter().chain([over.as_str()]) {
+            refuse(&ctx, &set("bad", section, json!({name:row}))).await;
+        }
+    }
+}
+#[tokio::test]
+async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
+    let (_, ctx) = fixture();
+    for (key, row) in [
+        ("pins.bridge", fleet()["pins"]["bridge"].clone()),
+        ("freezes.demo", fleet()["freezes"]["other-repo"].clone()),
+    ] {
+        for (field, max) in [("reason", 200), ("by", 64)] {
+            let mut edge = row.clone();
+            edge[field] = json!("a".repeat(max));
+            let id = format!("{}-{field}", key.replace('.', "-"));
+            ok(&ctx, &set(&id, key, edge.clone())).await;
+            for text in bad_lines(max) {
+                edge[field] = json!(text);
+                refuse(&ctx, &set("bad", key, edge.clone())).await;
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn context_layers_are_for_defined_roles() {
+    let (_, ctx) = fixture();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    for role in [
+        "controller",
+        "designer",
+        "implementor",
+        "impl",
+        "review",
+        "pin",
+        "review-final",
+    ] {
+        let key = format!("context.layers.{role}");
+        ok(&ctx, &set(role, &key, place.clone())).await;
+    }
+    for role in [
+        "deputy",
+        "Impl",
+        "review-",
+        "review-Final",
+        "impl-1",
+        "core",
+        "",
+    ] {
+        refuse(&ctx, &set("bad", "context", json!({"layers":{role:place}}))).await;
+    }
+}
+/// Earlier versions stored such rows.
+#[tokio::test]
+async fn stored_rows_that_break_a_later_check_block_nothing_else() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let pin = fleet()["pins"]["bridge"].clone();
+    let freeze = fleet()["freezes"]["other-repo"].clone();
+    let watch = fleet()["schedules"]["watch"].clone();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    let with = |row: &Value, field: &str, v: Value| {
+        let mut row = row.clone();
+        row[field] = v;
+        row
+    };
+    let stored = json!({
+        "pins":{"Bridge":pin, "deploy":with(&pin, "reason", json!("a".repeat(300)))},
+        "freezes":{"demo":with(&freeze, "by", json!("a".repeat(65)))},
+        "context":{"layers":{"deputy":place}},
+        "schedules":{"watch":with(&watch, "extra", json!(1))},
+        "dispatch_hold":fleet()["dispatch_hold"],
+    });
+    h.doc_create(RULES, stored.clone()).await.unwrap();
+    validate::typed(&stored).unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let end = hgl_ai_kit::clock::parse_stamp("20261218T180000Z").unwrap();
+    store::expire(h, end).await.unwrap();
+    let now = current(&ctx).await;
+    assert_eq!(now["dispatch_hold"]["holds"].as_array().unwrap().len(), 1);
+    for section in ["pins", "freezes", "context", "schedules"] {
+        assert_eq!(now[section], stored[section], "{section}");
+    }
+    recover_latest(&ctx).await;
+
+    // Another bad value is refused by the row's key. Each row is then settled
+    // while the rows after it are still bad.
+    let moved = json!({"repo":"hgl-ai","path":"context/other"});
+    for (i, (key, bad, good)) in [
+        (
+            "pins.Bridge",
+            with(&pin, "reason", json!("again")),
+            Value::Null,
+        ),
+        (
+            "pins.deploy",
+            with(&pin, "reason", json!("b".repeat(300))),
+            pin.clone(),
+        ),
+        (
+            "freezes.demo",
+            with(&freeze, "by", json!("b".repeat(65))),
+            freeze.clone(),
+        ),
+        ("context.layers.deputy", moved, Value::Null),
+        (
+            "schedules.watch",
+            with(&watch, "extra", json!(2)),
+            watch.clone(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = Rules.request(&ctx, &set("bad", key, bad)).await;
+        assert_eq!(reply.state, State::Refused, "{key}");
+        let reason = reply.reason.unwrap();
+        assert!(reason.contains(key), "{reason}");
+        let done = ok(&ctx, &set(&format!("settle{i}"), key, good)).await;
+        assert_eq!(done["state"], "changed", "{key}");
+    }
+    // A revert may not bring the settled rows back.
+    refuse(&ctx, &revert("back", &kept["revision"])).await;
+}
 #[test]
 fn reasons_are_one_bounded_line() {
     assert!(edit::check_reason("scarcity").is_ok());
@@ -1036,24 +1734,6 @@ async fn no_op_redelivery_does_not_undo_a_later_change() {
     assert_eq!(current(&ctx).await["dispatch_hold"]["next"], 2);
 }
 
-#[tokio::test]
-async fn act_is_refused_for_a_retired_or_expired_rule() {
-    let (_, ctx) = fixture();
-    let mut row = fleet()["screen_rules"]["r1"].clone();
-    row["mode"] = json!("act");
-    row["act_thread"] = json!("q-1234abcd");
-    let mut m = set("authorize", "screen_rules.r1", row.clone());
-    refuse(&ctx, &m).await;
-    m.body["thread"] = row["act_thread"].clone();
-    m.body["value"]["expires"] = json!("20260101T000000Z");
-    refuse(&ctx, &m).await;
-    m.body["value"] = row.clone();
-    ok(&ctx, &m).await;
-    row["retired_at"] = json!("20261218T010000Z");
-    ok(&ctx, &set("retire", "screen_rules.r1", row)).await;
-    m.env.id = "revive".into();
-    refuse(&ctx, &m).await;
-}
 #[tokio::test]
 async fn mixed_case_repository_names_are_rejected() {
     let (_, ctx) = fixture();
@@ -1135,6 +1815,15 @@ async fn recover_latest(ctx: &Ctx) {
 }
 
 #[tokio::test]
+async fn recovery_of_an_empty_document_is_a_new_revision() {
+    let (_, ctx) = fixture();
+    ok(&ctx, &set("add", "tasks_in_hand", json!(2))).await;
+    ok(&ctx, &set("remove", "tasks_in_hand", Value::Null)).await;
+    assert_eq!(current(&ctx).await, json!({}));
+    recover_latest(&ctx).await;
+}
+
+#[tokio::test]
 async fn recovery_still_refuses_a_malformed_archive() {
     let (_, ctx) = fixture();
     let h = ctx.hub.as_ref();
@@ -1167,25 +1856,4 @@ async fn recovery_keeps_an_account_even_without_a_live_login() {
     recover_latest(&ctx).await;
     refuse(&ctx, &set("again", "accounts.a", row)).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
-}
-
-#[tokio::test]
-async fn recovery_keeps_an_expired_act_rule_but_a_requested_revert_cannot_reactivate_it() {
-    let (bus, clock) = MemoryHub::scripted();
-    let ctx = context(&bus);
-    let mut row = fleet()["screen_rules"]["r1"].clone();
-    row["mode"] = json!("act");
-    row["act_thread"] = json!("q-1234abcd");
-    let mut m = set("authorize", "screen_rules.r1", row.clone());
-    m.body["thread"] = row["act_thread"].clone();
-    let active = ok(&ctx, &m).await;
-    clock.set(hgl_ai_kit::clock::parse_stamp(row["expires"].as_str().unwrap()).unwrap());
-    recover_latest(&ctx).await;
-    ok(&ctx, &set("clear", "screen_rules.r1", Value::Null)).await;
-    let undo = message(
-        "operator",
-        "undo",
-        json!({"by":"owner","reason":"undo","revert":active["revision"]}),
-    );
-    refuse(&ctx, &undo).await;
 }

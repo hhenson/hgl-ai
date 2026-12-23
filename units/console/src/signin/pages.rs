@@ -10,13 +10,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
-use super::auth::{
-    Auth, AuthError, ENROL_COOKIE, FLOW_COOKIE, LOGIN_COOKIE, Provider, SESSION_COOKIE, Session,
-};
+use super::auth::{AuthError, FLOW_COOKIE, LOGIN_COOKIE, Provider, SESSION_COOKIE, Session};
 use super::settings::Identity;
+use super::store::Known;
 use crate::web::App;
 
 type AppState = State<Arc<App>>;
+
+/// The header in which the page sends its key ([`super::Auth::page_key`]).
+pub const PAGE_KEY_HEADER: &str = "x-hgl-page-key";
 
 fn cookies(h: &HeaderMap) -> Option<&str> {
     h.get(header::COOKIE).and_then(|v| v.to_str().ok())
@@ -38,7 +40,7 @@ fn page(title: &str, body: &str) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title} · hgl-ai v3</title>\
          <link rel=\"stylesheet\" href=\"/app.css\"><link rel=\"stylesheet\" href=\"/signin.css\">\
-         <script src=\"/passkey.js\" defer></script></head><body class=\"signin\">\
+         <script type=\"module\" src=\"/passkey.js\"></script></head><body class=\"signin\">\
          <header><h1><a href=\"/\">hgl-ai <span>v3</span></a></h1></header>\
          <main id=\"main\"><h2>{title}</h2>{body}</main></body></html>"
     )
@@ -56,9 +58,13 @@ fn same_origin(app: &App, h: &HeaderMap) -> bool {
     }
 }
 
-/// The signed-in user of a request.
+fn page_key(h: &HeaderMap) -> Option<&str> {
+    h.get(PAGE_KEY_HEADER).and_then(|v| v.to_str().ok())
+}
+
+/// The signed-in user of a request: it has the session's cookie and its page key.
 pub fn session(app: &App, h: &HeaderMap) -> Option<Session> {
-    app.auth.session(cookies(h))
+    app.auth.session(cookies(h), page_key(h))
 }
 
 /// Why [`poster`] takes a request for nobody's.
@@ -71,26 +77,25 @@ impl IntoResponse for Refused {
     }
 }
 
-/// The user behind a request that acts for them: signed in, from the console's own page and
-/// with the session's token. Every route that writes asks this first.
-pub fn poster(app: &App, h: &HeaderMap, token: &str) -> Result<Session, Refused> {
+/// The user behind a request that acts for them: signed in, and from the console's own page.
+/// Every route that writes asks this first.
+pub fn poster(app: &App, h: &HeaderMap) -> Result<Session, Refused> {
     let s = session(app, h).ok_or(Refused(StatusCode::UNAUTHORIZED, "not signed in"))?;
-    if !same_origin(app, h) || token.is_empty() || token != s.csrf {
+    if !same_origin(app, h) {
         return Err(Refused(
             StatusCode::FORBIDDEN,
-            "Invalid origin or session token. Reload the page.",
+            "not from the console's page",
         ));
     }
     Ok(s)
 }
 
-/// `GET /api/session`: who is signed in, by the handle and never the email, with the token
-/// for [`poster`]. Without one, whether there is a sign-in at all.
+/// `GET /api/session`: who is signed in, by the handle and never the email. Without a
+/// session, whether there is a sign-in at all.
 pub async fn session_info(State(app): AppState, h: HeaderMap) -> Response {
     match session(&app, &h) {
         Some(s) => Json(json!({
             "user": app.auth.handle_only(&s.user),
-            "csrf": s.csrf,
             "may_enrol": app.auth.may_enrol(&s),
         }))
         .into_response(),
@@ -117,12 +122,10 @@ fn with_cookies<const N: usize>(
     r
 }
 
-pub async fn signin(State(app): AppState, h: HeaderMap) -> Response {
+/// The sign-in page, for a signed-in browser too: opening a page sends no page key.
+pub async fn signin(State(app): AppState) -> Response {
     if let Err(e) = app.auth.ready() {
         return auth_failure(e);
-    }
-    if session(&app, &h).is_some() {
-        return Redirect::to("/").into_response();
     }
     let mut body = String::from(
         "<p>Sign in with the passkey you registered on this device.</p>\
@@ -221,52 +224,43 @@ fn auth_failure(e: AuthError) -> Response {
 /// The page after a provider vouched: register this device's passkey.
 fn enrol_page(app: &App, (user, via): (String, Identity)) -> Response {
     let ticket = app.auth.enrol_ticket(user.clone(), &via);
+    let who = format!(
+        "Signed in as <strong>{}</strong> through {}.",
+        esc(&app.auth.display(&user)),
+        esc(&via.to_string())
+    );
     with_cookies(
-        register_page(&app.auth, &user, &via.to_string()),
-        [
-            app.auth.pending_cookie(ENROL_COOKIE, &ticket),
-            Ok(app.auth.clear_cookie(FLOW_COOKIE)),
-        ],
+        register_page(&who, &ticket),
+        [Ok(app.auth.clear_cookie(FLOW_COOKIE))],
     )
 }
 
-fn register_page(auth: &Auth, user: &str, via: &str) -> Response {
+/// `who` is HTML. The ticket is for the page's script.
+fn register_page(who: &str, ticket: &str) -> Response {
     let body = format!(
-        "<p>Signed in as <strong>{}</strong> through {}. Register a passkey for this device; you sign in with it from now on.</p>\
-         <p><button type=\"button\" id=\"passkey-register\">Register a passkey</button></p>\
+        "<p>{who} Register a passkey for this device; you sign in with it from now on.</p>\
+         <p><button type=\"button\" id=\"passkey-register\" data-ticket=\"{}\">Register a passkey</button></p>\
          <p id=\"auth-status\" role=\"status\" aria-live=\"polite\"></p>",
-        esc(&auth.display(user)),
-        esc(via)
+        esc(ticket)
     );
     Html(page("Register a passkey", &body)).into_response()
 }
 
-#[derive(Deserialize)]
-pub struct CsrfForm {
-    #[serde(default)]
-    csrf: String,
-}
-
 /// Signed in by a passkey that is already known, such as a phone's: one for this device.
-pub async fn enrol_known(State(app): AppState, h: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
-    let ticket = poster(&app, &h, &f.csrf).map(|s| app.auth.enrol_known(&s));
-    match ticket {
-        Ok(Ok(ticket)) => with_cookies(
-            Json(json!({ "redirect": "/auth/device" })).into_response(),
-            [app.auth.pending_cookie(ENROL_COOKIE, &ticket)],
-        ),
+/// The tab takes the ticket along to [`device`].
+pub async fn enrol_known(State(app): AppState, h: HeaderMap) -> Response {
+    match poster(&app, &h).map(|s| app.auth.enrol_known(&s)) {
+        Ok(Ok(ticket)) => {
+            Json(json!({ "redirect": "/auth/device", "ticket": ticket })).into_response()
+        }
         Ok(Err(e)) => json_auth_error(e),
         Err(r) => r.into_response(),
     }
 }
 
-/// The page to which [`enrol_known`] sends.
-pub async fn device(State(app): AppState, h: HeaderMap) -> Response {
-    let ticket = app.auth.cookie(cookies(&h), ENROL_COOKIE);
-    match ticket.and_then(|t| app.auth.enrolling(&t)) {
-        Some((user, via)) => register_page(&app.auth, &user, &via),
-        None => Redirect::to("/signin").into_response(),
-    }
+/// The page to which [`enrol_known`] sends. It is the same for everybody.
+pub async fn device() -> Response {
+    register_page("You signed in with a passkey of another device.", "")
 }
 
 #[derive(Deserialize)]
@@ -330,51 +324,56 @@ fn json_auth_error(e: AuthError) -> Response {
     json_error(status, &told(&e))
 }
 
-fn signed_in(app: &App, s: &Session, clear: &str) -> Response {
+/// The one answer that gives the page key. What the browser was signed in with before ends.
+fn signed_in(app: &App, h: &HeaderMap, s: &Session) -> Response {
+    if let Err(e) = app.auth.end_earlier(s, cookies(h), page_key(h)) {
+        return json_auth_error(e);
+    }
+    let key = match app.auth.page_key(s) {
+        Ok(key) => key,
+        Err(e) => return json_auth_error(e),
+    };
     with_cookies(
-        Json(json!({ "redirect": "/" })).into_response(),
-        [app.auth.session_cookie(s), Ok(app.auth.clear_cookie(clear))],
+        Json(json!({ "redirect": "/", "page_key": key })).into_response(),
+        [
+            app.auth.session_cookie(s),
+            Ok(app.auth.clear_cookie(LOGIN_COOKIE)),
+        ],
     )
 }
 
-pub async fn register_start(State(app): AppState, h: HeaderMap) -> Response {
+#[derive(Deserialize)]
+pub struct Start {
+    #[serde(default)]
+    ticket: String,
+}
+
+pub async fn register_start(State(app): AppState, h: HeaderMap, Json(r): Json<Start>) -> Response {
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
-    let Some(t) = app.auth.cookie(cookies(&h), ENROL_COOKIE) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "no enrolment: sign in with GitHub or Apple first",
-        );
-    };
-    match app.auth.register_start(&t) {
+    match app.auth.register_start(&r.ticket) {
         Ok(ccr) => Json(ccr).into_response(),
         Err(e) => json_auth_error(e),
     }
 }
 
+#[derive(Deserialize)]
+pub struct Finish {
+    ticket: String,
+    credential: RegisterPublicKeyCredential,
+}
+
 pub async fn register_finish(
     State(app): AppState,
     h: HeaderMap,
-    Json(cred): Json<RegisterPublicKeyCredential>,
+    Json(r): Json<Finish>,
 ) -> Response {
     if !same_origin(&app, &h) {
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
-    let Some(t) = app.auth.cookie(cookies(&h), ENROL_COOKIE) else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "no enrolment: sign in with GitHub or Apple first",
-        );
-    };
-    match app.auth.register_finish(&t, &cred) {
-        Ok(s) => {
-            // The session that asked for one more passkey ends with it.
-            if let Some(Err(e)) = session(&app, &h).map(|old| app.auth.sign_out(&old)) {
-                return json_auth_error(e);
-            }
-            signed_in(&app, &s, ENROL_COOKIE)
-        }
+    match app.auth.register_finish(&r.ticket, &r.credential) {
+        Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
 }
@@ -404,56 +403,50 @@ pub async fn login_finish(
         return json_error(StatusCode::BAD_REQUEST, "the sign-in expired; try again");
     };
     match app.auth.login_finish(&l, &cred) {
-        Ok(s) => signed_in(&app, &s, LOGIN_COOKIE),
+        Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
 }
 
-/// The user's passkeys, and a way to take a lost device's off.
-pub async fn passkeys(State(app): AppState, h: HeaderMap) -> Response {
-    let Some(s) = session(&app, &h) else {
-        return Redirect::to("/signin").into_response();
-    };
-    let own = match app.auth.own_passkeys(&s) {
-        Ok(own) => own,
-        Err(e) => return auth_failure(e),
-    };
-    let rows: String = (own.iter())
-        .map(|p| {
-            let act = if p.id == s.passkey {
-                "<strong>You are signed in with this one.</strong>".into()
-            } else {
-                format!(
-                    "<button type=\"button\" data-remove=\"{}\">Remove</button>",
-                    esc(&p.id)
-                )
-            };
-            format!(
-                "<li>Added {}, last used {} {act}</li>",
-                esc(&p.added_at),
-                esc(p.last_used.as_deref().unwrap_or("never"))
-            )
-        })
-        .collect();
-    let body = format!(
-        "<p>Each device that can sign in as you. Remove a lost one: it is signed out at once.</p>\
-         <ul class=\"passkeys\" data-csrf=\"{}\">{rows}</ul>\
+/// The page of the user's passkeys. Its script asks for the list ([`own_passkeys`]) with the
+/// page key, and sends whoever has none to the sign-in.
+pub async fn passkeys() -> Response {
+    let body = "<p>The passkeys that can sign in as you. Remove a lost device's: every device that signed in with it is signed out at once.</p>\
+         <p>One passkey can be on several devices, or have signed in another one. If the lost device has the one that you are signed in with, remove that one too.</p>\
+         <ul class=\"passkeys\"></ul>\
          <p id=\"auth-status\" role=\"status\" aria-live=\"polite\"></p>\
-         <p>Then sign the device out at GitHub, Apple and Google too, or it can register a new passkey through them.</p>",
-        esc(&s.csrf)
-    );
-    Html(page("Your passkeys", &body)).into_response()
+         <noscript><p>The list needs JavaScript.</p></noscript>\
+         <p>Then sign the device out at GitHub, Apple and Google too, before you add a passkey again. Else it can register one through them, or be given your new one.</p>";
+    Html(page("Your passkeys", body)).into_response()
+}
+
+/// `GET /api/passkeys`: the user's own, and which one this session began with.
+pub async fn own_passkeys(State(app): AppState, h: HeaderMap) -> Response {
+    let Some(s) = session(&app, &h) else {
+        return json_error(StatusCode::UNAUTHORIZED, "not signed in");
+    };
+    match app.auth.own_passkeys(&s) {
+        Ok(own) => {
+            let row = |p: &Known| {
+                json!({
+                    "id": p.id, "added_at": p.added_at, "last_used": p.last_used,
+                    "in_use": p.id == s.passkey,
+                })
+            };
+            let rows: Vec<Value> = own.iter().map(row).collect();
+            Json(json!({ "passkeys": rows })).into_response()
+        }
+        Err(e) => json_auth_error(e),
+    }
 }
 
 #[derive(Deserialize)]
 pub struct Removal {
-    #[serde(default)]
-    csrf: String,
     id: String,
 }
 
 pub async fn remove(State(app): AppState, h: HeaderMap, Json(r): Json<Removal>) -> Response {
-    let s = match poster(&app, &h, &r.csrf) {
+    let s = match poster(&app, &h) {
         Ok(s) => s,
         Err(refused) => return refused.into_response(),
     };
@@ -463,8 +456,8 @@ pub async fn remove(State(app): AppState, h: HeaderMap, Json(r): Json<Removal>) 
     }
 }
 
-pub async fn signout(State(app): AppState, h: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
-    let s = match poster(&app, &h, &f.csrf) {
+pub async fn signout(State(app): AppState, h: HeaderMap) -> Response {
+    let s = match poster(&app, &h) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };

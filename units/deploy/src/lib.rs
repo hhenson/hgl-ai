@@ -1,6 +1,7 @@
 //! Deploy service and host agent. The set revision selects at most one order
 //! for the fleet. The host revision fences every local state transition.
 pub mod agent;
+mod end;
 pub mod limits;
 pub mod local;
 mod proof;
@@ -83,12 +84,12 @@ fn passing(e: &anyhow::Error) -> bool {
     })
 }
 
+/// How long an ask waits for its answer.
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn request_reply(h: &dyn Hub, draft: Draft) -> Result<Reply> {
     let kind = draft.kind.clone();
-    let Answer::Reply(msg) = h
-        .request(draft, h.clock().now() + chrono::Duration::seconds(30))
-        .await?
-    else {
+    let Answer::Reply(msg) = h.request(draft, h.clock().now() + ASK_WAIT).await? else {
         return Err(NoAnswer(kind).into());
     };
     let (_, reply) = Reply::of(&msg.body).context("invalid reply")?;
@@ -172,6 +173,9 @@ pub struct Host {
     /// Hold to how often rules refused to clear it.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub refused_clears: Map<u64, u32>,
+    /// Of the document that it was read from.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -202,6 +206,13 @@ pub struct Record {
     /// How often rules refused the pin of the roll-back that is pending.
     #[serde(default, skip_serializing_if = "proof::is_zero")]
     pub refused_pins: u32,
+    /// The last look at this unit while it was broken. The next order clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<end::Repair>,
+    /// The roll-back under way takes back an order that was ended. Its build did
+    /// not fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
 }
 impl std::ops::Deref for Record {
     type Target = DeployRecord;

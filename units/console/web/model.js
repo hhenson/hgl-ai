@@ -77,17 +77,17 @@ export function time(stamp) {
 }
 
 /** A length of time in words, its two largest parts. */
-export function length(ms) {
+export function length(ms, least = "less than a minute") {
   const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return "less than a minute";
+  if (minutes < 1) return least;
   const [days, hours, rest] = [Math.floor(minutes / 1440), Math.floor((minutes % 1440) / 60), minutes % 60];
   const parts = [[days, "d"], [hours, "h"], [rest, "min"]].filter(([n]) => n > 0);
   return parts.slice(0, 2).map(([n, unit]) => `${n} ${unit}`).join(" ");
 }
 
-export const ago = (stamp, now) => {
+export const ago = (stamp, now, least = undefined) => {
   const at = time(stamp);
-  return at === null ? "" : length(Math.max(0, now - at));
+  return at === null ? "" : length(Math.max(0, now - at), least);
 };
 
 /** A state, or a change of a timeline, in words. `reason` is `state.for`. */
@@ -745,21 +745,32 @@ export function bytes(n, of = n) {
   return `${of === n ? "" : `${say(n)} of `}${say(of)} ${unit}`;
 }
 
-/** What the page draws of a machine's past, each with the figure of `now` that is its top. */
-export const PAST = {
-  cpu: { name: "CPU", of: "cpu_pct" },
-  memory: { name: "Memory", of: "mem_used_bytes", top: "mem_total_bytes" },
-  busy: { name: "Disk busy", of: "disk_busy_pct" },
-};
+/**
+ * What the page draws of a machine's past: `of` a row of it, and `all`, which is the top. Each
+ * volume that the bridge names has its own; without names there is the work root's as "Disk".
+ */
+function lines({ now = {} }) {
+  const volumes = now.volumes?.length ? now.volumes.flatMap(({ name, total_bytes }) => {
+    const its = (row) => row.volumes?.find((v) => v.name === name);
+    return [
+      { id: `used-${name}`, name: `${name}, in use`, of: (row) => its(row)?.used_bytes, all: total_bytes },
+      { id: `busy-${name}`, name: `${name}, busy`, of: (row) => its(row)?.busy_pct, all: 100 },
+    ];
+  }) : [{ id: "busy", name: "Disk busy", of: (row) => row.disk_busy_pct, all: 100 }];
+  return [
+    { id: "cpu", name: "CPU", of: (row) => row.cpu_pct, all: 100 },
+    { id: "memory", name: "Memory", of: (row) => row.mem_used_bytes, all: now.mem_total_bytes },
+    ...volumes,
+  ];
+}
 
 /** Pieces of one line, each a list of `{ at, share }`: none where a figure is not known. */
-function pieces(load, { of, top }) {
-  const all = top ? load.now?.[top] : 100;
+function pieces(load, { of, all }) {
   const rows = all ? (load.history ?? []) : [];
   const out = [];
   let last = null;
   for (const row of rows) {
-    const [at, n] = [time(row.at), row[of]];
+    const [at, n] = [time(row.at), of(row)];
     if (n === undefined) { last = null; continue; }
     // A row that is missing: the machine, or its bridge, did not run.
     if (last === null || at - last > 1500 * load.history_every_s) out.push([]);
@@ -769,15 +780,37 @@ function pieces(load, { of, top }) {
   return out;
 }
 
+/** `hub_store.level` in words, with the mark of its line. */
+const LEVELS = {
+  ok: ["", "ok"],
+  warn: ["warn", "▲ Getting full"],
+  fail: ["bad", "✕ Too full: a full hub refuses every write"],
+};
+
+/**
+ * How full the hub's store is, for the machine that states it. The level is the bridge's: none
+ * is worked out here. The percent is rounded down, as `doctor` does. `old` is the time of a
+ * figure that a silent machine left.
+ */
+function store(load, silent) {
+  const s = load.hub_store;
+  if (!s) return null;
+  const [mark, level] = LEVELS[s.level] ?? ["", s.level];
+  return { share: Math.floor((100 * s.used_bytes) / s.limit_bytes), says: bytes(s.used_bytes, s.limit_bytes), mark, level, old: silent ? load.at : null };
+}
+
 /**
  * Each machine with its load as its bridge last wrote it. One that is silent has no figures
- * of now: `silent` says since when.
+ * of now: `silent` says since when. Only the hub's store stays, marked as old: a full hub
+ * refuses the record that would tell of it.
  */
 export function machines(docs, now) {
   return under(docs, LOAD).map(([, load]) => {
     const n = load.now ?? {};
     const silent = now - time(load.at) > 3000 * load.every_s;
     const part = (used, all) => (used === undefined || !all ? null : { share: Math.min(100, (100 * used) / all), says: bytes(used, all) });
+    const volumes = n.volumes?.length ? n.volumes
+      : [{ name: "Disk", used_bytes: n.disk_used_bytes, total_bytes: n.disk_total_bytes, busy_pct: n.disk_busy_pct, bytes_per_s: n.disk_bytes_per_s }];
     const loads = [n.load_1, n.load_5, n.load_15];
     return {
       host: load.host,
@@ -785,14 +818,20 @@ export function machines(docs, now) {
       silent,
       cpu: silent || n.cpu_pct === undefined ? null : { share: n.cpu_pct, says: n.cores ? `of ${n.cores} cores` : "" },
       memory: silent ? null : part(n.mem_used_bytes, n.mem_total_bytes),
-      disk: silent ? null : part(n.disk_used_bytes, n.disk_total_bytes),
-      busy: silent || n.disk_busy_pct === undefined ? null : { share: n.disk_busy_pct, says: "" },
-      rate: silent || n.disk_bytes_per_s === undefined ? "" : `${bytes(n.disk_bytes_per_s)}/s`,
+      // `named`: by the bridge. Else it is the work root's volume alone.
+      named: !silent && Boolean(n.volumes?.length),
+      disks: silent ? [] : volumes.map((v) => ({
+        name: v.name,
+        used: part(v.used_bytes, v.total_bytes),
+        busy: v.busy_pct ?? null,
+        rate: v.bytes_per_s === undefined ? "" : `${bytes(v.bytes_per_s)}/s`,
+      })),
+      store: store(load, silent),
       loads: silent || loads.includes(undefined) ? "" : loads.map((x) => x.toFixed(1)).join(", "),
-      past: Object.entries(PAST).map(([id, line]) => {
+      past: lines(load).map((line) => {
         const all = pieces(load, line);
         const points = all.flat();
-        return { id, name: line.name, pieces: all, points, most: points.reduce((m, p) => (m && m.share >= p.share ? m : p), null) };
+        return { id: line.id, name: line.name, pieces: all, points, most: points.reduce((m, p) => (m && m.share >= p.share ? m : p), null) };
       }).filter((line) => line.points.length > 1),
     };
   }).sort((p, q) => text(p.host, q.host));

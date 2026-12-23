@@ -7,6 +7,8 @@ use std::{fs::File, io::Write, path::Path, time::Duration};
 use tokio::{process::Command, time::Instant};
 
 const LIMIT: u64 = 128 * 1024;
+/// The most time for one call of a helper: the longest single wait of an agent.
+pub(crate) const HELPER_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -98,16 +100,33 @@ fn parse(out: &str) -> Result<Inspection> {
     })
 }
 
+/// The report of the agent that calls a helper. At most one wait runs between two
+/// saves of it, so a host at work is never taken for one that is gone.
+#[async_trait::async_trait]
+pub trait Report: Send {
+    /// Save it, if a wait ran since the last save. For each wait that follows another.
+    async fn before_wait(&mut self) -> Result<()>;
+    /// Between the short steps of a long wait: save it once it is due.
+    async fn while_waiting(&mut self) -> Result<()>;
+}
+
 #[async_trait::async_trait]
 pub trait Helper: Send + Sync {
     async fn inspect(&self) -> Result<Inspection>;
     async fn inspect_before(&self, _deadline: Instant) -> Result<Inspection> {
         self.inspect().await
     }
-    async fn check(&self, h: &dyn Hub, build: &Value, main: &Image, base: &Image) -> Result<()>;
+    async fn check(
+        &self,
+        h: &dyn Hub,
+        build: &Value,
+        main: &Image,
+        base: &Image,
+        report: &mut dyn Report,
+    ) -> Result<()>;
     async fn install(&self) -> Result<()>;
     async fn rollback(&self) -> Result<()>;
-    async fn hand_over(&self) -> Result<()>;
+    async fn hand_over(&self, report: &mut dyn Report) -> Result<()>;
     async fn settle(&self, success: bool) -> Result<()>;
     async fn command_health(&self) -> Result<Value>;
     fn install_in_flight(&self) -> Result<bool> {
@@ -161,13 +180,7 @@ fn supervised(verb: &str, out: sys::Output) -> Result<String> {
 
 impl Local {
     async fn helper(&self, verb: &str) -> Result<String> {
-        invoke(
-            &self.helper,
-            verb,
-            None,
-            Instant::now() + Duration::from_secs(600),
-        )
-        .await
+        invoke(&self.helper, verb, None, Instant::now() + HELPER_WAIT).await
     }
     pub async fn verify_helper(&self) -> Result<()> {
         ensure!(
@@ -182,7 +195,13 @@ impl Local {
 
     // Fetch exactly the configured program from the artifact list. An
     // independent receipt below binds its private copy to the streamed bytes.
-    async fn snapshot(&self, h: &dyn Hub, build: &Value, main: &Image) -> Result<String> {
+    async fn snapshot(
+        &self,
+        h: &dyn Hub,
+        build: &Value,
+        main: &Image,
+        report: &mut dyn Report,
+    ) -> Result<String> {
         ensure!(
             build["steps"]
                 .as_array()
@@ -219,6 +238,7 @@ impl Local {
             if offset == n {
                 break;
             }
+            report.while_waiting().await?;
         }
         file.as_file().sync_all()?;
         file.persist(self.stage.join("program"))?;
@@ -245,14 +265,23 @@ impl Helper for Local {
         .await?;
         parse(&s)
     }
-    async fn check(&self, h: &dyn Hub, build: &Value, main: &Image, base: &Image) -> Result<()> {
+    async fn check(
+        &self,
+        h: &dyn Hub,
+        build: &Value,
+        main: &Image,
+        base: &Image,
+        report: &mut dyn Report,
+    ) -> Result<()> {
         if self.service {
             ensure!(
                 matches!(self.selection().await?, Selection::Active(_)),
                 "standby busy"
             );
+            report.before_wait().await?;
         }
-        let hash = self.snapshot(h, build, main).await?;
+        let hash = self.snapshot(h, build, main, report).await?;
+        report.before_wait().await?;
         let out = self.helper("check").await?;
         let mut lines = out.lines();
         ensure!(
@@ -271,7 +300,7 @@ impl Helper for Local {
             &self.helper,
             "install",
             Some(reservation),
-            Instant::now() + Duration::from_secs(600),
+            Instant::now() + HELPER_WAIT,
         )
         .await?;
         Ok(())
@@ -288,12 +317,13 @@ impl Helper for Local {
         self.helper("rollback").await?;
         Ok(())
     }
-    async fn hand_over(&self) -> Result<()> {
+    async fn hand_over(&self, report: &mut dyn Report) -> Result<()> {
         if !self.service {
             return Ok(());
         }
         match self.selection().await? {
             Selection::Active(slot) => {
+                report.before_wait().await?;
                 self.helper(match slot.other() {
                     Slot::A => "start-a",
                     Slot::B => "start-b",
@@ -359,6 +389,60 @@ mod tests {
             stderr: "deploy: supervised\n".into(),
             ..Default::default()
         }
+    }
+    #[derive(Default)]
+    struct Parts(usize);
+    #[async_trait::async_trait]
+    impl Report for Parts {
+        async fn before_wait(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        async fn while_waiting(&mut self) -> Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+    /// A fetch has no limit of its own, so the report can be saved between its parts.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_lets_the_agent_report_after_each_part_but_the_last() {
+        use futures::StreamExt;
+        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.only("req.builder.artifact", &["deploy"]);
+        let (deploy, builder) = (hub.connect("deploy"), hub.connect("builder"));
+        let stage = tempfile::tempdir().unwrap();
+        let local = Local {
+            helper: "/helper".into(),
+            stage: stage.path().into(),
+            binary: "/binary".into(),
+            artifact: "program".into(),
+            service: false,
+            host_file: PathBuf::new(),
+        };
+        let size = 3 * 65536 + 1;
+        let build = json!({"steps":[{"status":"pass","artifacts":["program"]}]});
+        let mut asks = builder.requests("builder").await.unwrap();
+        let play = async {
+            loop {
+                let ask = asks.next().await.unwrap().unwrap();
+                let m = ask.message.as_ref().unwrap();
+                let from = string(&m.body["bytes"]).split_once('-').unwrap().0;
+                let left = size - from.parse::<usize>().unwrap();
+                let data =
+                    base64::engine::general_purpose::STANDARD.encode(vec![7; left.min(65536)]);
+                let part = json!({"size":size,"mode":0o755,"data":data});
+                let reply = Reply::value(part).body(&m.env.id);
+                builder.answer(m, reply).await.unwrap();
+                ask.ack().await.unwrap();
+            }
+        };
+        let mut parts = Parts::default();
+        let main = Image::parse(A).unwrap();
+        let hash = tokio::select! {
+            hash = local.snapshot(&deploy, &build, &main, &mut parts) => hash.unwrap(),
+            () = play => unreachable!(),
+        };
+        assert_eq!(parts.0, 3);
+        assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
     }
     #[test]
     fn rollout_only_accepts_a_supervised_clean_status_and_never_repairs() {

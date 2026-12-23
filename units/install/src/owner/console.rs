@@ -60,8 +60,8 @@ struct User {
 }
 
 impl Plan {
-    fn read(path: &Path) -> Result<Self> {
-        let plan: Self = owners_file(path)?;
+    fn read(path: &Path, uid: u32) -> Result<Self> {
+        let plan: Self = owners_file(path, uid)?;
         ensure!(
             account_ok(&plan.account) && account_ok(&plan.login) && plan.account != plan.login,
             "account and login must be two users of this host, neither of them root"
@@ -212,11 +212,8 @@ impl Owner<'_> {
     }
 
     pub fn console(&self, file: &Path) -> Result<()> {
-        ensure!(
-            unsafe { libc::geteuid() } == self.uid,
-            "run this command as root: it works for two users of this host"
-        );
-        let plan = Plan::read(file)?;
+        self.as_root()?;
+        let plan = Plan::read(file, self.uid)?;
         let limit = wait(&plan.step_wait)?;
         let (account, login) = (plan.account.as_str(), plan.login.as_str());
         report!("Checking first. A refusal here has changed nothing.");
@@ -260,6 +257,22 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, _work, this) = self.begin(&mut made)?;
+        // Where only root writes: this file alone says which key is the console's, and whose
+        // hub it is for. The host has one console, so another hub's is not taken over.
+        let kept = Path::new(STATE).join(crate::hub::kept_file(NAME));
+        let before = self.there(&kept)?;
+        if let Some(bytes) = &before {
+            let of = crate::hub::kept(std::str::from_utf8(bytes)?)
+                .with_context(|| format!("cannot read {}", kept.display()))?;
+            ensure!(
+                of.account == account && of.home == hubs.home,
+                "the console of this host is for the hub of {} in {}, by {}",
+                of.account,
+                of.home.display(),
+                kept.display()
+            );
+        }
+
         let this = text(&this)?;
         let v3 = || Ok::<_, anyhow::Error>(self.as_user(account, None, text(&hubs.home)?));
         let page = || Ok::<_, anyhow::Error>(self.as_user(login, None, text(&own.home)?));
@@ -304,11 +317,13 @@ impl Owner<'_> {
                 login: login.into(),
                 key: crate::hub::public_key(key)?,
             };
-            // Where only root writes: this file alone says which key is the console's.
-            let kept = Path::new(STATE).join(crate::hub::public_file(NAME));
-            let text_of_key = format!("{}\n", given_key.key);
-            if self.there(&kept)?.as_deref() != Some(text_of_key.as_bytes()) {
-                self.place(&kept, text_of_key.as_bytes(), 0o644, RenameFlags::empty())?;
+            let wanted = toml::to_string(&crate::hub::Kept {
+                account: account.into(),
+                home: hubs.home.clone(),
+                key: given_key.key.clone(),
+            })?;
+            if before.as_deref() != Some(wanted.as_bytes()) {
+                self.place(&kept, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
             }
             let input = serde_json::to_string(&given_key)?;
             self.install(v3()?.arg(this), &["console-handover"], input, limit)?;
@@ -445,6 +460,7 @@ mod tests {
 
     const UNIT: &str = "base/etc/systemd/system/hgl-v3-console.service";
     const HOME: &str = "base/var/lib/page";
+    const KEPT: &str = "base/etc/hgl-v3/console-key.toml";
     const USERS: &str = "[settings.sign_in]\nusers = [{ email = 'o@example.com' }]\n";
 
     impl Host {
@@ -575,8 +591,10 @@ mod tests {
             assert!(unit.lines().any(|l| l == line), "{line}");
         }
         // Root keeps the public half where no agent can put another.
-        let kept = host.file("base/etc/hgl-v3/console.pub");
-        assert_eq!(fs::read_to_string(&kept).unwrap().trim(), host.key);
+        let kept = host.file(KEPT);
+        let of = crate::hub::kept(&fs::read_to_string(&kept).unwrap()).unwrap();
+        assert_eq!((of.account.as_str(), of.key), ("svc", host.key.clone()));
+        assert_eq!(of.home, Path::new("/home/svc"));
         assert_eq!(kept.metadata().unwrap().mode() & 0o7777, 0o644);
         assert!(unit.contains("\nRestartSec=10\n"));
         // The hub's login is told the public half, and the console's login the settings.
@@ -678,6 +696,25 @@ mod tests {
         fs::write(host.file(HOME).join("x"), "").unwrap();
         fs::set_permissions(host.file(HOME), fs::Permissions::from_mode(0o750)).unwrap();
         assert!(host.run().unwrap_err().contains("mode 0700"));
+    }
+
+    #[test]
+    fn the_console_of_another_hub_is_not_taken_over() {
+        let host = Host::new();
+        host.run().unwrap();
+        host.run().unwrap();
+        let mine = fs::read_to_string(host.file(KEPT)).unwrap();
+        for (from, to) in [("\"svc\"", "\"other\""), ("/home/svc", "/home/other")] {
+            let other = mine.replace(from, to);
+            assert_ne!(other, mine);
+            fs::write(host.file(KEPT), &other).unwrap();
+            let said = host.run().unwrap_err();
+            assert!(said.contains("is for the hub of"), "{said}");
+            assert_eq!(fs::read_to_string(host.file(KEPT)).unwrap(), other);
+            let ran = host.ran.borrow();
+            let changed = |l: &str| l.contains("console-") || l.starts_with("systemctl");
+            assert!(!ran.iter().any(|(l, _)| changed(l)));
+        }
     }
 
     #[test]

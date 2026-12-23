@@ -12,6 +12,7 @@ use hgl_ai_kit::{
 };
 use hgl_ai_owner::{
     command::{self, Cmd},
+    import::mark_id,
     model::Thread,
     schema, service,
     settings::Live,
@@ -24,31 +25,18 @@ use serde_json::{Value, json};
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 5] = ["common", "owner", "roles", "rules", "bridge"];
+const UNITS: [&str; 6] = ["common", "owner", "roles", "rules", "bridge", "state"];
 const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
-
-/// What hgl-ai#3947 adds to the owner's contracts and the unit does not have yet: the
-/// forms of `req.owner.answer.v1`, and the fields of a thread and of a message in it.
-/// hgl-ai#3949 builds them and removes these lists.
-const LATER_FORMS: [&str; 4] = ["decide", "correct", "strike", "record"];
-const LATER_FIELDS: [&str; 5] = ["projects", "model", "day", "decisions", "changes"];
-const LATER_MESSAGE_FIELDS: [&str; 6] =
-    ["via", "links", "unknown", "asks_back", "model", "left_out"];
-
-/// A good example of a form that the unit does not take yet. The bad ones are played.
-fn is_later(name: &str, text: &str) -> bool {
-    name.starts_with("owner/req.owner.answer.v1.examples/ok/") && {
-        let value: Value = serde_json::from_str(text).unwrap();
-        LATER_FORMS.contains(&value["body"]["type"].as_str().unwrap())
-    }
-}
+/// It goes on with a search: `after` is what this unit gave, and no example gives it. The unit
+/// tests go on with a search.
+const NEXT: &str = "owner/req.owner.find.v1.examples/ok/decisions-next.json";
 
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
-fn staged(without: Option<&str>, unit: &str) -> OwnedDir {
+fn staged(without: &[&str], unit: &str) -> OwnedDir {
     let dir = OwnedDir::new("owner-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let owner = name.split('/').next().unwrap();
-        if !UNITS.contains(&owner) || without == Some(name) || is_later(name, text) {
+        if !UNITS.contains(&owner) || without.contains(&name.as_str()) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -69,19 +57,49 @@ async fn seed(hub: &dyn Hub) {
         ("q-0badc0de", "question"),
         ("q-feedf00d", "question"),
         ("c-89ab4567", "conversation"),
+        // An example of `evt.rules.changed` names it.
+        ("q-48e3329e", "question"),
+        ("c-39470001", "conversation"),
+        // An example puts an old decision into it, and then another brings it in: so it is
+        // an open one of v2 until then.
+        ("q-39480001", "question"),
     ];
     for (id, kind) in threads {
-        let record = json!({
+        let mut record = json!({
             "id": id, "kind": kind, "title": "Of an example", "state": "open", "seat": "seat-a",
             "created_at": "20261127T100000Z", "updated_at": "20261127T100000Z", "seq": 0,
         });
+        let decision = |id: &str| {
+            json!({ "id": id, "at": "20261127T100000Z", "by": "operator",
+            "line": "Of an example" })
+        };
+        match id {
+            // The examples of a decision are of this one's, and replace that one's.
+            "c-39470001" => {
+                record["decisions"] = json!([decision("dec-3947-0002"), decision("dec-3947-0003")]);
+                record["messages"] = json!([{ "id": "req-3947-0003", "sender": "owner",
+                    "at": "20261127T100000Z", "body": "Every two weeks, please." }]);
+            }
+            "q-39480001" => {
+                record["title"] = json!("Keep the old log format?");
+                record["created_at"] = json!("20261130T080000Z");
+                record["messages"] = json!([{ "id": mark_id(id), "sender": "operator",
+                    "at": "20261127T100000Z", "body": "This is v2's." }]);
+            }
+            "q-0badc0de" => record["decisions"] = json!([decision("dec-3947-0001")]),
+            _ => {}
+        }
         let opened = Opened {
-            by: format!("opened-{id}"),
+            by: match id {
+                "q-39480001" => format!("import:{id}"),
+                _ => format!("opened-{id}"),
+            },
             seat: Seat::Control {
                 name: "seat-a".into(),
             },
             about: None,
             ask: None,
+            import: None,
         };
         let opened = serde_json::to_value(opened).unwrap();
         for (name, value) in [("opened", opened), ("thread", record)] {
@@ -112,14 +130,16 @@ async fn play(dir: &OwnedDir) {
 /// and every event is played before the requests: so it has a run of its own.
 #[tokio::test]
 async fn the_owners_words() {
-    play(&staged(Some(WITHDRAW), include_str!("../unit.toml"))).await;
+    play(&staged(&[WITHDRAW, NEXT], include_str!("../unit.toml"))).await;
 }
 
 #[tokio::test]
 async fn the_agents_words() {
-    let unit = include_str!("../unit.toml").replace("\"req.owner.answer.v1\",", "");
+    let requests = "\"req.owner.answer.v1\", \"req.owner.find.v1\",";
+    let unit = include_str!("../unit.toml").replace(requests, "");
+    let unit = unit.replace("\"req.owner.import.v1\",", "");
     assert_ne!(unit, include_str!("../unit.toml"));
-    play(&staged(None, &unit)).await;
+    play(&staged(&[], &unit)).await;
 }
 
 #[test]
@@ -137,15 +157,6 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
             // A field that it does not know is not written again.
             let fields = value.as_object_mut().unwrap();
             fields.remove("a_field_a_later_version_adds");
-            for field in LATER_FIELDS {
-                fields.remove(field);
-            }
-            let messages = fields.get_mut("messages").and_then(Value::as_array_mut);
-            for message in messages.into_iter().flatten() {
-                for field in LATER_MESSAGE_FIELDS {
-                    message.as_object_mut().unwrap().remove(field);
-                }
-            }
             assert_eq!(
                 serde_json::to_value(read.unwrap()).unwrap(),
                 value,
@@ -160,9 +171,119 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
     assert!(ok > 0 && bad > 0);
 }
 
+/// The kit and the unit read `find-result.v1` alike, with its references into other files.
+#[test]
+fn the_results_examples_are_read_as_the_contract_has_them() {
+    let id = "find-result.v1";
+    let dir = staged(&[], "");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir.path().join(format!("contracts/owner/{id}.schema.json"));
+    let mut seen = [0, 0];
+    for (name, text) in CONTRACTS.iter() {
+        let Some(rest) = name.strip_prefix("owner/find-result.v1.examples/") else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(text).unwrap();
+        let ok = rest.starts_with("ok/");
+        assert_eq!(schema::accepts(id, &value), ok, "{name}");
+        assert_eq!(schemas.validate(&schema, &value).is_empty(), ok, "{name}");
+        seen[usize::from(ok)] += 1;
+    }
+    assert!(seen[0] > 0 && seen[1] > 0);
+}
+
+/// The commands ask what `req.owner.find.v1` allows.
+#[test]
+fn the_search_commands_match_their_contract() {
+    let dir = staged(&[], "");
+    let mut schemas = Schemas::new(&roots(dir.path()));
+    let schema = dir
+        .path()
+        .join("contracts/owner/req.owner.find.v1.schema.json");
+    let c = "c-89ab4567";
+    let at = ["20261222T090000Z", "20261223T000000Z"];
+    for (args, expected) in [
+        (&["thread", "find"][..], json!({})),
+        (
+            &["find", "two weeks", "cadence", "\"a b\""],
+            json!({ "words": "\"two weeks\" cadence \"a b\"" }),
+        ),
+        (
+            &[
+                "find",
+                "--from",
+                at[0],
+                "--to",
+                at[1],
+                "--project",
+                "demo",
+                "zone",
+                "--project",
+                "other",
+                "--changed",
+                "end_run",
+                "--via",
+                "page",
+                "--decided",
+                "--limit",
+                "7",
+                "--after",
+                "n-1",
+            ],
+            json!({ "words": "zone", "from": at[0], "to": at[1], "projects": ["demo", "other"],
+                "changes": ["end_run"], "via": "page", "decided": true, "limit": 7,
+                "after": "n-1" }),
+        ),
+        (&["find", "--around", at[0]], json!({ "around": at[0] })),
+        (
+            &["thread", "show", c, "--at", "r-1"],
+            json!({ "thread": c, "message": "r-1" }),
+        ),
+        (
+            &["show", c, "--at", "r-1", "--before", "0", "--after", "3"],
+            json!({ "thread": c, "message": "r-1", "before": 0, "after": 3 }),
+        ),
+    ] {
+        let Cmd::Find(order) = command::parse(args).unwrap() else {
+            panic!("{args:?}")
+        };
+        assert_eq!(*order.body(), expected);
+        let errors = schemas.validate(&schema, order.body());
+        assert!(errors.is_empty(), "{args:?}: {errors:?}");
+    }
+    for bad in [
+        &["find", "--from", "yesterday"][..],
+        &["find", "--from", "2026-02-30"],
+        &["find", "--to", "2026-2-3"],
+        &["find", "--changed", "what"],
+        &["find", "--via", "email"],
+        &["find", "--limit", "0"],
+        &["find", "--limit", "some"],
+        &["find", "--after", ""],
+        &["find", "--from", at[0], "--from", at[0]],
+        &["find", "--project", "a/b"],
+        &["find", ""],
+        &["find", "--open"],
+        &["import"],
+        &["import", "--dry-run"],
+        &["import", "/dev/null", "/dev/null"],
+        &["import", "/dev/null", "--force"],
+        &["show", c, "r-1"],
+        &["show", c, "--before", "3"],
+        &["show", c, "--at", "r 1"],
+        &["show", "7", "--at", "r-1"],
+    ] {
+        let why = command::parse(bad).unwrap_err();
+        assert!(
+            why.downcast_ref::<hgl_ai_kit::command::Usage>().is_some(),
+            "{bad:?}: {why}"
+        );
+    }
+}
+
 #[test]
 fn the_ways_match_their_contract() {
-    let dir = staged(None, "");
+    let dir = staged(&[], "");
     let mut schemas = Schemas::new(&roots(dir.path()));
     let schema = dir
         .path()
@@ -201,7 +322,7 @@ fn the_commands_match_their_contract() {
         Cmd::Order(order) => order.body().clone(),
         other => panic!("{other:?}"),
     };
-    let dir = staged(None, "");
+    let dir = staged(&[], "");
     let mut schemas = Schemas::new(&roots(dir.path()));
     let schema = dir
         .path()
@@ -236,6 +357,33 @@ fn the_commands_match_their_contract() {
             &["close", "c-89ab4567"],
             json!({ "id": "c-89ab4567", "type": "close", "user": "owner", "relayed": true }),
         ),
+        (
+            &[
+                "decide",
+                q,
+                "--line",
+                "Weekly.",
+                "--issue",
+                "demo#1",
+                "--replaces",
+                "c-89ab4567/d-1",
+                "--message",
+                "r-1",
+            ],
+            json!({ "id": q, "type": "decide", "line": "Weekly.", "issue": "demo#1",
+                "replaces": { "thread": "c-89ab4567", "id": "d-1" }, "message": "r-1",
+                "user": "owner", "relayed": true }),
+        ),
+        (
+            &["thread", "correct", q, "d-1", "--issue", "demo#2"],
+            json!({ "id": q, "type": "correct", "decision": "d-1", "issue": "demo#2",
+                "user": "owner", "relayed": true }),
+        ),
+        (
+            &["strike", q, "d-1"],
+            json!({ "id": q, "type": "strike", "decision": "d-1", "user": "owner",
+                "relayed": true }),
+        ),
     ] {
         let body = body(args);
         assert_eq!(body, expected);
@@ -259,6 +407,61 @@ fn the_commands_match_their_contract() {
         &["list", "--kind", "note"],
         &["reply", q, "--body", "b"],
         &["withdraw", q],
+        &["decide", q],
+        &["decide", q, "--line", "a\nb"],
+        &["decide", q, "--line", "a", "--replaces", "d-1"],
+        &["decide", q, "--line", "a", "--issue", "demo"],
+        &["correct", q, "d-1"],
+        &["correct", q, "--line", "a"],
+        &["strike", q],
+        &["strike", q, "d-1", "--line", "a"],
+        &["record", "--of", "owner"],
+        &["record", "--body-file", "/dev/null", "--left-out"],
+        &["record", "--of", "owner", "--body-file", "/dev/null"],
+        &[
+            "record",
+            "--of",
+            "owner",
+            "--body",
+            "Words that others can read.",
+        ],
+        &[
+            "record",
+            "--of",
+            "seat-a",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+        ],
+        &[
+            "record",
+            "--of",
+            "owner",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+            "--day",
+            "2026-02-30",
+        ],
+        &[
+            "record",
+            "--of",
+            "owner",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+            "--day",
+            "2026-2-3",
+        ],
+        &[
+            "record",
+            q,
+            "--of",
+            "owner",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+        ],
     ] {
         let why = command::parse(bad).unwrap_err();
         assert!(
@@ -266,5 +469,15 @@ fn the_commands_match_their_contract() {
             "{bad:?}: {why}"
         );
     }
+    let record = [
+        "thread",
+        "record",
+        "--of",
+        "owner",
+        "--left-out",
+        "--body-file",
+        "/dev/null",
+    ];
+    assert!(matches!(command::parse(&record).unwrap(), Cmd::Record(w) if w.left_out));
     assert_eq!(command::parse(&[]).unwrap(), Cmd::Serve);
 }

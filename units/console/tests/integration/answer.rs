@@ -23,12 +23,11 @@ async fn a_signed_in_owners_answer_reaches_unit_owner_and_its_reply_the_page() {
     let h = Harness::on(&providers, &pem, &hub);
     let (_daemon, base) = start(&h);
     let (mut b, _) = signed_in(&base).await;
-    let csrf = b.csrf().await;
 
     let owner = live.connect("owner", Arc::new(UtcClock)).await.unwrap();
     let mut asked = owner.requests("owner").await.unwrap();
     let path = "/api/threads/q-0123abcd/answer";
-    let said = json!({ "csrf": csrf, "choice": "other", "text": "Ask me later" });
+    let said = json!({ "choice": "other", "text": "Ask me later" });
     let mut post = std::pin::pin!(b.post_json(path, &said));
     let given = tokio::select! {
         r = &mut post => panic!("nothing was asked: {:?}", r.text().await),

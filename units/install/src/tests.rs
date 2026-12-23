@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::ReplyAge;
 use futures::StreamExt as _;
 use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
 use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
@@ -12,6 +13,8 @@ use std::{
 mod beside;
 #[path = "tests/first.rs"]
 mod first;
+#[path = "tests/pins.rs"]
+mod pins;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -47,6 +50,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         memory_mib: 128,
         file_mib: 256,
         reload_seconds: 30,
+        reply_age_seconds: None,
         reload_check_ms: 100,
         other_hosts: vec![],
         remove_hosts: vec![],
@@ -94,7 +98,8 @@ async fn isolated_jetstream() -> Result<()> {
     p.monitor = 0;
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
-    hub::provision(&js, &layout, Missing::Create).await?;
+    let age = hub::REPLY_AGE;
+    hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
     // The streams of the common file, requests and replies, and a bucket for each
     // unit with an identity. A new contract changes the count, not this test.
     let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
@@ -140,8 +145,8 @@ async fn isolated_jetstream() -> Result<()> {
     kv.put("keep", "data".into()).await?;
     let again = Plan::build(&p, &paths, &server, &layout)?;
     assert!(again.files.is_empty() && !again.config_changed);
-    hub::provision(&js, &layout, Missing::Create).await?;
-    hub::provision(&js, &layout, Missing::Refuse).await?;
+    hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age)).await?;
     assert_eq!(kv.get("keep").await?, Some("data".into()));
     for name in ["EVT", "REQ", "KV_doc_builder"] {
         let original = js.get_stream(name).await?.cached_info().config.clone();
@@ -153,16 +158,61 @@ async fn isolated_jetstream() -> Result<()> {
         }
         js.update_stream(&drift).await?;
         assert!(
-            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age))
+                .await
+                .is_err(),
             "{name}"
         );
         assert!(
-            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age))
+                .await
+                .is_err(),
             "verify must not repair"
         );
         js.update_stream(&original).await?;
     }
-    hub::provision(&js, &layout, Missing::Refuse).await?;
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age)).await?;
+    Ok(())
+}
+
+/// hgl-ai#3940
+#[tokio::test]
+async fn the_age_of_a_reply_changes_while_the_hub_runs() -> Result<()> {
+    let (dir, mut p, _paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let paths = Paths::open(&p)?;
+    let layout = hub::contracts()?;
+    let keys = Plan::build(&p, &paths, &manager.server, &layout)?.keys;
+    let (_, js) = keys.admin(&manager.url()).await?;
+    let ages = async || -> Result<[u64; 3]> {
+        let reply = js.get_stream("REPLY").await?.cached_info().config.clone();
+        let req = js.get_stream("REQ").await?.cached_info().config.clone();
+        let ages = [reply.max_age, reply.duplicate_window, req.duplicate_window];
+        Ok(ages.map(|age| age.as_secs()))
+    };
+    assert_eq!(ages().await?, [7200; 3]);
+
+    // A hub from before the setting: only apply changes it, and restarts nothing.
+    let old = std::time::Duration::from_secs(86400);
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Set(old)).await?;
+    p.reply_age_seconds = Some(7200);
+    run(&p, &manager, Mode::Prepare).await?;
+    let error = run(&p, &manager, Mode::Verify).await.unwrap_err();
+    assert!(error.to_string().contains("run install apply"), "{error}");
+    assert_eq!(ages().await?, [86400; 3]);
+    for age in [7200, 14400, 600] {
+        p.reply_age_seconds = Some(age);
+        run(&p, &manager, Mode::Apply).await?;
+        run(&p, &manager, Mode::Verify).await?;
+        assert_eq!(ages().await?, [u64::from(age); 3]);
+    }
+    // A profile that names none, as other commands apply the hub's own, leaves it.
+    p.reply_age_seconds = None;
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(ages().await?, [600; 3]);
+    assert_eq!(manager.starts.get(), 1);
     Ok(())
 }
 
@@ -230,8 +280,8 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
     let mut layout = hub::contracts()?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server, None)?;
-    let builder = paths.root.join("credentials/builder.cred");
-    let original = fs::read(&builder)?;
+    let key = paths.root.join("credentials/state.cred");
+    let original = fs::read(&key)?;
     layout.requests.retain(|r| r.name != "req.builder.run");
     let next = Plan::build(&p, &paths, &server, &layout)?;
     assert!(next.config_changed);
@@ -250,9 +300,9 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
         hub::checked_name(&next.conf)?
     );
     next.install(&paths, &server, None)?;
-    assert!(fs::read(&builder)? == original);
+    assert!(fs::read(&key)? == original);
     assert!(!Plan::build(&p, &paths, &server, &layout)?.config_changed);
-    fs::write(&builder, Credential::generate("builder")?.render())?;
+    fs::write(&key, Credential::generate("state")?.render())?;
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
     Ok(())
 }
@@ -260,7 +310,7 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
 #[test]
 fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     let (_dir, mut p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
     let plan = Plan::build(&p, &paths, &server, &layout)?;
     let base = paths.root.parent().unwrap();
     assert!(!base.join("bin/bridge").exists());
@@ -900,7 +950,7 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
 #[test]
 fn installed_worker_pins_block_scope_change_before_grant_updates() -> Result<()> {
     let (_dir, p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server, None)?;
     let host = crate::client::Host::open_at(p.home.clone(), false)?;
@@ -956,13 +1006,13 @@ async fn dropped_hub_during_access_and_account_checks_exits_ten() -> Result<()> 
     let clock = Arc::new(hgl_ai_kit::UtcClock);
     let operator =
         NatsHub::connect_with(&manager.url(), &connect("operator")?, clock.clone()).await?;
-    let builder = NatsHub::connect_with(&manager.url(), &connect("builder")?, clock).await?;
+    let state = NatsHub::connect_with(&manager.url(), &connect("state")?, clock).await?;
     hub::check_access(&operator, &layout).await?;
-    hub::check_access(&builder, &layout).await?;
+    hub::check_access(&state, &layout).await?;
     manager.hub.take().unwrap().stop_graceful();
     let (denial, read, account) = tokio::join!(
         hub::check_access(&operator, &layout),
-        hub::check_access(&builder, &layout),
+        hub::check_access(&state, &layout),
         js.query_account()
     );
     for e in [
@@ -1022,9 +1072,9 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
         list.split(", ").map(str::to_owned).collect::<BTreeSet<_>>()
     };
     let old_conf = fs::read_to_string(paths.root.join("nats.conf"))?;
-    hub_of("builder")
+    hub_of("state")
         .await?
-        .doc_create("doc.builder.keep", serde_json::json!({"n": 1}))
+        .doc_create("doc.state.keep", serde_json::json!({"n": 1}))
         .await?;
 
     // A hub from before the record of buckets: its configuration names them.
@@ -1060,10 +1110,10 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
         assert!(js.get_stream("KV_doc_usage").await.is_err());
         // A hub that was stopped at the start meets this check first.
         let new = BTreeSet::from(["receiver".to_owned()]);
-        let late = hub::provision(&js, &layout, Missing::Add(&new)).await;
+        let late = hub::provision(&js, &layout, Missing::Add(&new), ReplyAge::Keep).await;
         assert!(late.is_err());
         assert!(js.get_stream("KV_doc_receiver").await.is_err());
-        hub::provision(&js, &before("receiver")?, Missing::Create).await?;
+        hub::provision(&js, &before("receiver")?, Missing::Create, ReplyAge::Keep).await?;
     }
 
     // Stopped after the config change, on a hub that had no record. The next run still knows what is new.
@@ -1092,7 +1142,7 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
             assert!(grants(&conf, &key.identity).is_superset(&grants(&old_conf, &key.identity)));
         }
     }
-    let kept = hub_of("builder").await?.doc_get("doc.builder.keep").await?;
+    let kept = hub_of("state").await?.doc_get("doc.state.keep").await?;
     assert_eq!(kept.context("lost document")?.value["n"], 1);
 
     // The bucket is as the layout makes it.
@@ -1220,8 +1270,8 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     manager.launch(&old);
     let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
     let name = hub::checked_name(&old)?;
-    manager.busy.replace(vec!["builder".into(), "rules".into()]);
-    enabled(&paths, "builder")?;
+    manager.busy.replace(vec!["state".into(), "rules".into()]);
+    enabled(&paths, "state")?;
     enabled(&paths, "rules")?;
 
     // Services that wait on the hub all the while, as they do.
@@ -1242,9 +1292,9 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
         connects.load(std::sync::atomic::Ordering::Relaxed)
     };
     assert_eq!(connects(), 1);
-    let builder = connect("builder").await?;
+    let state = connect("state").await?;
     let operator = connect("operator").await?;
-    let mut asks = builder.requests("builder").await?;
+    let mut asks = state.requests("state").await?;
     let waiting = tokio::spawn(async move { asks.next().await });
 
     // Another change still needs them stopped, also together with a new key.
@@ -1284,13 +1334,13 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
         .doc_create("doc.notifier.begun", serde_json::json!({}))
         .await?;
     let now = operator.clock().now();
-    let health = Draft::new("req.builder.health", serde_json::json!({}));
+    let health = Draft::new("req.state.health", serde_json::json!({}));
     let ask = operator.request(health, now + std::time::Duration::from_secs(60));
     let (answer, got) = tokio::join!(ask, async {
         let taken = waiting.await?.context("no request")??;
         let request = taken.message.as_ref().ok().context("malformed")?;
-        assert_eq!(request.env.kind, "req.builder.health");
-        builder
+        assert_eq!(request.env.kind, "req.state.health");
+        state
             .answer(
                 request,
                 serde_json::json!({"id": request.env.id, "state": "done"}),
@@ -1384,21 +1434,30 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     // What root keeps. A file of the hub's login says nothing.
     let by_root = p.home.join("by-root");
     DirBuilder::new().mode(0o755).create(&by_root)?;
-    let kept = by_root.join("console.pub");
-    let keep = |key: &str| -> Result<()> {
-        fs::write(&kept, format!("{key}\n"))?;
+    let kept = by_root.join("console-key.toml");
+    let keep_for = |home: &Path, key: &str| -> Result<()> {
+        let text = toml::to_string(&hub::Kept {
+            account: "svc".into(),
+            home: home.into(),
+            key: key.into(),
+        })?;
+        fs::write(&kept, text)?;
         Ok(fs::set_permissions(
             &kept,
             fs::Permissions::from_mode(0o644),
         )?)
     };
+    let keep = |key: &str| keep_for(&p.home, key);
     {
         let host = crate::client::Host::open_at(p.home.clone(), false)?;
         let seed = given.keypair().seed()?;
         assert!(console::hand_over(&host, &handover(&seed), control).is_err());
-        let own = creds.join("console.pub");
-        fs::write(&own, format!("{key}\n"))?;
+        // Neither does what root keeps for the hub of another home.
+        keep_for(&p.home.join("other"), &key)?;
+        let own = creds.join("console-key.toml");
+        fs::write(&own, fs::read_to_string(&kept)?.replace("/other", ""))?;
         assert_eq!(host.apart("console")?, None);
+        assert!(crate::components::apart(&host).is_empty());
         fs::remove_file(own)?;
         assert!(console::hand_over(&host, &handover(&key), control).is_err());
         let agents = Credential::generate("console")?.public_key();

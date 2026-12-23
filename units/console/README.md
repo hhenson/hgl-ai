@@ -25,7 +25,10 @@ who signed in with a passkey.
   - Each account in short: its longest window, with a mark at the use that lasts until the
     reset at an even pace, the other windows, how many workers of open tasks are bound to
     it, and whether it is spent or is forecast to be.
-  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use.
+  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use, with a bar for
+    each volume that the bridge names (`now.volumes`), else one for the work root's. The hub's
+    machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
+    states it, which is `doctor`'s.
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
@@ -44,9 +47,12 @@ who signed in with a passkey.
   that it runs, how many are done (`total_steps`). One that waits has its place in the line
   of its host and the reason. Then each service on each host, as it was last stated. Then
   each machine: all figures of its last sample, and CPU, memory and disk use over the time
-  that its document holds. A gap in a line is a time without a row. A machine whose last
+  that its document holds: of each named volume what is in use and how busy it was, else how
+  busy the work root's was. A gap in a line is a time without a row. A machine whose last
   sample is older than three times its `every_s` is silent: the page says since when, and
-  shows none of its figures of then as those of now.
+  shows none of its figures of then as those of now. Of the hub's machine the last state of
+  the hub's store stays, with its time and marked as old: a hub that is full refuses the
+  record that would say so. A machine that states no `hub_store` has none shown.
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -84,6 +90,12 @@ change. A slow page is given the last of several changes. A beat comes where not
 
 - **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
   when, and keeps what it had.
+- **A change moves the page smoothly** (`web/smooth.js`, hgl-ai#4072). A row is known by its
+  `data-row` and keeps its element; only what differs is written. Changes that come within
+  `draw_ms` are drawn as one, the first after a quiet time at once. What moved glides for
+  `glide_ms`; with `prefers-reduced-motion` nothing does. A reader further down stays where he
+  is. The list under the pointer, or with what he writes or has selected, keeps its rows and
+  their places until he leaves it; the header says that something waits.
 - **The console is lost:** no beat for three times `beat_seconds`, or the connection ended.
   The page says so and connects again by itself.
 
@@ -94,7 +106,15 @@ a certificate. **Who reaches the proxy reads the page, without a sign-in.** A re
 must name the console in `Host`, by `url` or its loopback address, so a page of another site
 cannot read it through a name of its own. All links in the page are relative, so the proxy
 may give it a path. A sign-in needs the root of an origin. The `port` is below 1024, or
-another login of the host could take it while the console is down and be given the cookies.
+another login of the host could take it while the console is down and be the page.
+
+**A sign-in also needs two things of the host that the console cannot check** (hgl-ai#4030):
+
+- **The proxy's HTTPS port serves the console alone,** with no second path. All paths of a
+  port share what the browser keeps for the page. So the console does not take over v2's port
+  while that serves anything else. Other ports of the same name may serve what they like.
+- **No login with agents may change the proxy:** it could point the console's own port
+  elsewhere.
 
 ## Sign-in
 
@@ -109,23 +129,42 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   mistake in it is not taken, and the list before stays: look at the health check `settings`.
 - **A lost device:**
   1. "Passkeys" in the page's header lists the user's own, each with when it was added and
-     last used. Remove the lost one, and any that was added since the loss. The one in use can
-     be removed only from another device.
+     last used. Remove the lost one, and any that was added since the loss.
+     **A session knows its passkey, not its device.** If the lost device has the one that is in
+     use here, since the platform syncs it or since the phone's signed that device in, remove
+     that one too. It signs this device out as well.
   2. The passkey and every sign-in that began with it are over at once, without a restart. So
      they are when it is taken out of `passkeys.json` by hand.
-  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them.
+  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them, or
+     be given a new one that is synced.
+  4. Then sign in with another passkey, or by a provider and add a new one. While no provider
+     is set up, the page does not remove the user's last passkey.
 
   Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
   the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
   `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
   v2's own code wrote and a passkey in software; not with the owner's.
+- **The cookie alone is no session** (hgl-ai#4030). A browser sends it to every port of the
+  host name, so to v2's console and to whatever else is served there. A request also carries
+  the **page key** in the header `X-HGL-Page-Key`. Only the answer to a passkey gives it, once.
+  The page keeps it in `localStorage`, which a browser keeps for each port by itself, and
+  deletes it at the sign-out. A browser that lost it signs in again; one that keeps no site
+  data for the page cannot sign in, and is told so. Of several session cookies the one that
+  belongs to the page key counts, since another port can set an old one again. The ticket that lets a new
+  device register a passkey is in no cookie either: it is in the page after a provider, and
+  after "Add a passkey for this device" in the tab's `sessionStorage`.
+- **A new sign-in ends the browser's earlier one** (hgl-ai#4067): each session of the same user
+  that its cookies name, and another user's if the page key came too. A session whose cookie
+  the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
+  `session_days`, or until its passkey is removed.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
-  refuses: not signed in, another page's request, or without the session's `csrf`. The page
-  sends with `send(path, said)` of `session.js`, which adds the token, and hears by
-  `onSession(act)` when a sign-in is known or has ended.
+  refuses: without the cookie and its page key, or another page's request. One that only reads
+  for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
+  which adds the key, and hears by `onSession(act)` when a sign-in is known or has ended.
 - **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
-  `doc.console.session.<hash>`, without what the cookie holds, so a restart keeps them. A
+  `doc.console.session.<hash>`, without what the cookie holds and without the page key, which
+  is computed from it with the cookie key. So a restart keeps them. A
   sign-out is written to `dir` first, so it holds after a restart that the hub does not hear
   of it before.
 - **The login:** who can read or write `dir` as the service, or change the host file, can sign
@@ -163,9 +202,13 @@ it. The card then shows the record.
   3. A sign-out holds after a restart.
   4. Nobody is let in while others can write the host file.
   5. No other login can take the console's port while it is down.
+  6. The session's cookie, which every port of the host name is sent, opens nothing alone
+     (hgl-ai#4030).
+  7. The host holds to the two points under "Reach": the console's HTTPS port serves it alone,
+     and no login with agents may change the proxy.
 
-  `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 ("Sign-in"). Until
-  then each answer fails as "not sent".
+  `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
+  and the operator sees to 7. Until then each answer fails as "not sent".
 
 ## Settings
 
@@ -222,6 +265,8 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+| `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
+| `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |
@@ -247,10 +292,10 @@ Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
 | The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
 | `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
 | `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
-| `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path |
+| `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path; a page key in place of `csrf`, and no ticket in a cookie |
 | `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |
 | The users and providers of `crates/config/src/console.rs` | `src/signin/settings.rs` | No address and no file has a default |
-| `web/public/passkey.js`, `signin.css` there | `web/` | |
+| `web/public/passkey.js`, `signin.css` there | `web/` | The page key and the ticket (`key.js`); the list of passkeys is made by the script |
 | `crates/console/tests/signin.rs`, `tests/common/mod.rs` | `tests/signin.rs`, `tests/support/signin.rs` | |
 
 **Not taken of the sign-in:** the two earlier forms of an entry in `users`, without an email,
@@ -268,3 +313,7 @@ From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
 on a live hub and the page's own tests, which need `node`.
+
+How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
+tests out and says so.

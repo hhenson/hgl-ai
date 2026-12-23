@@ -107,35 +107,85 @@ impl Order {
         &self.body
     }
 
-    /// Send it as `hub`'s identity, which has to be the operator's, and wait for the answer.
-    pub async fn send(&self, hub: &dyn Hub, wait: Duration) -> Result<Done> {
+    /// Ask it as `hub`'s identity, which has to be the operator's: its id, and the answer
+    /// where one came in time.
+    pub(crate) async fn ask(
+        &self,
+        hub: &dyn Hub,
+        wait: Duration,
+    ) -> Result<(String, Option<Reply>)> {
         let mut draft = Draft::new(self.kind, self.body.clone());
         if let Some(id) = &self.id {
             draft = draft.id(id);
         }
-        let (id, reply) = match hub.request(draft, hub.clock().now() + wait).await? {
-            Answer::Reply(m) => Reply::of(&m.body).context("invalid reply")?,
-            Answer::NoAnswer { id } => bail!(
+        match hub.request(draft, hub.clock().now() + wait).await? {
+            Answer::Reply(m) => {
+                let (id, reply) = Reply::of(&m.body).context("invalid reply")?;
+                Ok((id, Some(reply)))
+            }
+            Answer::NoAnswer { id } => Ok((id, None)),
+        }
+    }
+
+    /// [`Order::ask`], and what a person reads of the answer.
+    pub async fn send(&self, hub: &dyn Hub, wait: Duration) -> Result<Done> {
+        let (id, reply) = self.ask(hub, wait).await?;
+        let Some(reply) = reply else {
+            bail!(
                 "no answer to {id} in {} seconds ([owner.tuning] answer_wait_seconds), so its \
                  outcome is not known: ask again with --id {id}",
                 wait.num_seconds()
-            ),
+            );
         };
-        let (what, value) = (&self.what, reply.body(&id));
+        self.answered(&id, reply)
+    }
+
+    /// [`Order::ask`] of a search: its result is the value, and `printed` what a person
+    /// reads. It changes nothing, so it is asked anew where no answer came.
+    pub async fn find(
+        &self,
+        hub: &dyn Hub,
+        wait: Duration,
+        printed: fn(&Value) -> String,
+    ) -> Result<Done> {
+        let (id, reply) = self.ask(hub, wait).await?;
+        let Some(reply) = reply else {
+            bail!(
+                "no answer to {id} in {} seconds ([owner.tuning] answer_wait_seconds): see \
+                 hgl-ai thread health, and ask again",
+                wait.num_seconds()
+            );
+        };
+        if reply.state == State::Refused {
+            return Err(self.refused(&id, reply));
+        }
+        let value = reply.value.context("a search with no result")?;
+        let text = printed(&value);
+        Ok(Done::new(value, text))
+    }
+
+    fn refused(&self, id: &str, reply: Reply) -> anyhow::Error {
+        let value = reply.body(id);
+        let reason = reply.with_reason().reason.unwrap_or_default();
+        let why = anyhow!("{} refused: {reason} ({id})", self.what);
+        WithValue::new(why, value).into()
+    }
+
+    pub(crate) fn answered(&self, id: &str, reply: Reply) -> Result<Done> {
+        let (what, value) = (&self.what, reply.body(id));
         let state = match reply.state {
-            State::Refused => {
-                let reason = reply.with_reason().reason.unwrap_or_default();
-                let why = anyhow!("{what} refused: {reason} ({id})");
-                return Err(WithValue::new(why, value).into());
-            }
+            State::Refused => return Err(self.refused(id, reply)),
             State::Done => "done",
             State::Accepted => "accepted, its record follows",
         };
         let thread = value["value"]["id"].as_str();
         let thread = thread.map(|t| format!("{t}: ")).unwrap_or_default();
+        let decision = value["value"]["decision"].as_str();
+        let decision = decision.map(|d| format!(", decision {d}"));
+        let decision = decision.unwrap_or_default();
         Ok(Done::new(
             value.clone(),
-            format!("{thread}{what} {state} ({id})\n"),
+            format!("{thread}{what} {state}{decision} ({id})\n"),
         ))
     }
 }

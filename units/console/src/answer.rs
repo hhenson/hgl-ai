@@ -17,11 +17,10 @@ use crate::{redact::single_line, schema, signin, web::App};
 
 const REQUEST: &str = "req.owner.answer";
 
-/// What the page sends. `csrf` is the session's own, and goes no further.
+/// What the page sends.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Answer {
-    csrf: String,
     choice: String,
     #[serde(default)]
     option: String,
@@ -42,7 +41,7 @@ pub async fn answer(
     let fail = |status: StatusCode, why: &str| {
         (status, Json(json!({ "error": single_line(why, 500) }))).into_response()
     };
-    let session = match signin::poster(&app, &headers, &said.csrf) {
+    let session = match signin::poster(&app, &headers) {
         Ok(session) => session,
         Err(refused) => return refused.into_response(),
     };

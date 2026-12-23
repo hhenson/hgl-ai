@@ -50,19 +50,26 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
 
     let (daemon, base) = start(&h);
     let (mut b, mut passkey) = signed_in(&base).await;
-    // The session is a document of the console's own, without what the cookie holds.
+    // The session is a document of the console's own, without what the cookie holds and
+    // without the page key: agents read the hub.
     let own = live.connect("console", Arc::new(UtcClock)).await.unwrap();
     let sessions = "doc.console.session.";
     let mut watch = own.doc_watch_all(sessions).await.unwrap();
     let doc = futures::StreamExt::next(&mut watch).await.unwrap().unwrap();
     assert_eq!(doc.value["user"], "owner@example.com");
     let (id, _) = b.jar["hgl_v3_session"].split_once('.').unwrap();
-    assert!(!doc.name.contains(id) && !doc.value.to_string().contains(id));
+    let page_key = b.key.as_deref().unwrap();
+    for secret in [id, page_key] {
+        assert!(!doc.name.contains(secret) && !doc.value.to_string().contains(secret));
+    }
 
     drop(daemon);
     let (_daemon, base) = start(&h);
     b.base = base.clone();
-    let csrf = b.csrf().await;
+    // The cookie and the page key go on together, and neither alone.
+    assert_eq!(b.get("/api/session").await.status(), 200);
+    let alone = b.cookies_alone().get("/api/session").await;
+    assert_eq!(alone.status(), 401);
     // The passkey is known too.
     let mut fresh = Browser::new(&base);
     assert_eq!(sign_in(&mut fresh, &mut passkey).await.status(), 200);
@@ -86,9 +93,7 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
     assert_eq!(lost.get("/api/session").await.status(), 401);
     assert_eq!(b.get("/api/session").await.status(), 200);
 
-    let r = b
-        .post_form("/auth/signout", &[("csrf", &csrf)], Some(ORIGIN))
-        .await;
+    let r = b.post_form("/auth/signout", &[], Some(ORIGIN)).await;
     assert_eq!(r.status(), 303);
     while let Some(next) = futures::StreamExt::next(&mut watch).await {
         let next = next.unwrap();
@@ -99,11 +104,15 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
     panic!("the watch ended");
 }
 
-/// What the page's other parts get of the sign-in, in node, on the file as it is embedded.
+/// What the page's other parts get of the sign-in, and what the scripts keep of it, in node,
+/// on the files as they are embedded.
 #[test]
 fn the_sign_in_as_the_page_has_it() {
     let dir = OwnedDir::new("console-session").unwrap();
     for (name, text) in [
+        ("key.js", include_str!("../../web/key.js")),
+        ("passkey.js", include_str!("../../web/passkey.js")),
+        ("passkey.test.mjs", include_str!("../passkey.test.mjs")),
         ("session.js", include_str!("../../web/session.js")),
         ("session.test.mjs", include_str!("../session.test.mjs")),
         ("package.json", r#"{ "type": "module" }"#),
@@ -111,7 +120,7 @@ fn the_sign_in_as_the_page_has_it() {
         fs::write(dir.path().join(name), text).unwrap();
     }
     let run = Command::new("node")
-        .args(["--test", "session.test.mjs"])
+        .args(["--test", "session.test.mjs", "passkey.test.mjs"])
         .current_dir(dir.path())
         .output()
         .expect("node");

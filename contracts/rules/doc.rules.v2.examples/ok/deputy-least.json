@@ -1,0 +1,34 @@
+{
+  "accounts": {
+    "claude-a": {
+      "host": "host-a",
+      "user": "hgl",
+      "runtime": "claude"
+    },
+    "claude-b": {
+      "host": "host-a",
+      "user": "hgl2",
+      "runtime": "claude"
+    }
+  },
+  "models": {
+    "model-a": {
+      "family": "claude"
+    },
+    "model-b": {
+      "family": "claude"
+    }
+  },
+  "deputy": {
+    "host": "host-a",
+    "models": {
+      "quick": {
+        "model": "model-a",
+        "accounts": [
+          "claude-a"
+        ]
+      }
+    },
+    "default": "quick"
+  }
+}

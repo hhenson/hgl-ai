@@ -156,6 +156,24 @@ the reason names it. A file that a step leaves and the tester does not keep is
 in the tester's log with its size and the limit, and in the step's reason where
 it was a report that the verdict needs.
 
+The first SIGTERM or SIGINT stops the tester gently (hgl-ai#4091). It takes no
+more messages and starts no more tests. A run that has begun finishes and sends
+its result, and then the tester ends with exit 0. A run that waits for its task,
+its place or another run's result stays `queued`, and the next start takes it up,
+as it does a night's plan. The log names the runs that the exit waits for. No
+limit of the tester ends that wait: each step has its own time limit. A second
+signal ends the running tests as not run (`ended`). So does a failure of the
+service itself, also for the runs that wait.
+A service manager must send the signal to the tester alone and give it that
+time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
+default systemd also signals each cap, which ends its step, and kills after 90
+seconds.
+
+A step that fails is tried once more. If a stop cuts off that retry, the step
+keeps the exit, errors, tests and log of its first attempt, and its reason ends
+in `the retry was stopped`. It counts as failed if another step's failure
+stopped it, and as `stopped` if the whole run was stopped (hgl-ai#3856).
+
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
 readiness closes the permit pipe. Later cancellation signals cap.
@@ -244,14 +262,16 @@ no other takes them over. A request passed to it gets no answer until then.
 section with `host`, `root` and `contracts`.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
-artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
+artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
+one read is asked for before the run ends without a result. While the hub
+is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. The builder has its own
 `step_artifacts_mib` for what a build step leaves, so a build can be larger
 than a tester takes. The refusal then names the file, its size and this limit.
-The running service reads these four, and `peers`, again before each use, so a
+The running service reads these five, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` that it started
 with. A value out of range, or a file that does not load, keeps the last
 good ones.
@@ -266,6 +286,9 @@ A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
 cap refuses the flag elsewhere, so such a step names its `platforms`.
+A step cannot use rootless Podman or map users: `newuidmap` gains no privilege
+in cap's profile. Such a test stays out of `tests.toml` and belongs in the
+integration tier, `sh ci/v3-gate.sh --integration` from a checkout (hgl-ai#3921).
 A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
 not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
 is set for every configured SDK. A step is not given one that it does not need, and can
@@ -295,4 +318,5 @@ profile and the grants of a step. It needs a checkout, so `tests.toml` does not 
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
-program, and two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).
+program, stops it with a signal, and runs two of it as two hosts, on a
+`nats-server` from `PATH` (hgl-ai#3740).
