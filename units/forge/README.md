@@ -714,9 +714,12 @@ for:
 - settings that were refused, once until another line comes;
 - a guarded ref that was moved outside the forge.
 
-The first two are also sent as the event `evt.receiver.report`, if the hub answers
-in `hub_wait`. If it does not, the log says so. No unit reads that event yet, so
-the operator has to look at the log or the stream.
+The first two are also sent as the event `evt.receiver.report`, which the notifier
+passes on to a person. Each waits in `STATE/<time>-<id>.report` until the hub has
+taken it. If the hub does not answer in `hub_wait`, the log says so. The lander's next
+push of the mark, or its next question, sends it again when that push ends, with the
+same ID and the time of the first report. Other pushes do not. All that wait share one
+`hub_wait`, and the first failure ends the round.
 
 The file is read once for each hook that Git runs. A bad one keeps the last good
 settings, and `show` prints those in force. With neither, only pushes to `refs/lander`
