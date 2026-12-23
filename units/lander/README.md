@@ -310,7 +310,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   One of a writer's family must also have the stage's role (#3508), as in
   `units/coordinator/src/proof.rs`. Where only its `main` is too old, the ask
   waits for a new review and is not refused, and the status shows the receipt
-  as missing (#3551). A review missing at a stage that refuses
+  as missing. The coordinator does not request that review yet: it tells the
+  controller, who has to get one (#3551). A review missing at a stage that refuses
   such a receipt carries the writer list for `evt.lander.status.v1` in
   `review.wrote`.
   A checkout answer keeps its first EVT place across new event IDs.

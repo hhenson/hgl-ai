@@ -459,8 +459,9 @@ impl Gate<'_> {
                 let why = format!("review findings at EVT {}", open.at);
                 // An answer that saw an older main waits for its next review.
                 if names.is_some() && open.old_main {
-                    // The coordinator reads line 2: an earlier clean fills the
-                    // stage, and yet a later one is missing (#3551).
+                    // An earlier clean fills the stage, and yet a later one is
+                    // missing. This only states it: the coordinator tells the
+                    // controller, and requests no review yet (#3551).
                     let lacks = format!(
                         "missing: a clean review of the current main after the findings at EVT {}",
                         open.at
