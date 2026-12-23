@@ -20,7 +20,7 @@ mod email;
 mod http;
 mod secret;
 
-pub(crate) use http::shown_url;
+pub(crate) use http::{shown_server, shown_url};
 
 /// What a channel delivers: nothing more than this.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +82,13 @@ pub struct Notifier {
 }
 
 impl std::fmt::Debug for Notifier {
-    // An ntfy URL without its query, which may carry a token.
+    // An ntfy URL without its topic.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let channels: Vec<String> = self
             .channels
             .iter()
             .map(|c| match c {
-                Notify::Ntfy { url, .. } => format!("ntfy {}", http::shown_url(url)),
+                Notify::Ntfy { url, .. } => format!("ntfy {}", shown_server(url)),
                 Notify::Slack { webhook_file } => format!("slack {webhook_file}"),
                 Notify::Email { smtp, .. } => format!("email {smtp}"),
             })
@@ -150,7 +150,7 @@ impl Notifier {
             Notify::Ntfy { url, token_file } => {
                 http::ntfy(&self.http, url, token_file.as_deref(), n)
                     .await
-                    .map_err(|e| format!("{}: {e}", http::shown_url(url)))
+                    .map_err(|e| format!("{}: {e}", shown_server(url)))
             }
             Notify::Slack { webhook_file } => http::slack(&self.http, webhook_file, n).await,
             Notify::Email {
