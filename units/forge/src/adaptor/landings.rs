@@ -59,6 +59,9 @@ struct Landed {
     head: String,
     merge: String,
     settled: bool,
+    /// The task's issue was not known to be closed when this was settled.
+    #[serde(default)]
+    left_open: bool,
 }
 
 impl Landed {
@@ -95,6 +98,7 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
         head: head.ok_or_else(refuse)?.clone(),
         merge: merge.ok_or_else(refuse)?.to_owned(),
         settled: false,
+        left_open: false,
     })
 }
 
@@ -287,7 +291,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         && let Some((repo, writer)) = ours(ingress, &landed)
     {
         let closed = close(repo, writer, &ingress.main_branch, &landed).await;
-        closed.map_err(|why| (landed.name(), why))?;
+        landed.left_open = !closed.map_err(|why| (landed.name(), why))?;
     }
     landed.settled = true;
     match hub.doc_update(key, json!(landed), doc.revision).await {
@@ -298,26 +302,29 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     if let Some((repo, _)) = ours(ingress, &landed) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
-        if let Some(issue) = landed.issue {
+        // A read of an open issue can state it as opened, and after a landing the
+        // coordinator takes that for a reopening (#3707).
+        if let Some(issue) = landed.issue.filter(|_| !landed.left_open) {
             ingress.defer(repo, issue);
         }
     }
     Ok(())
 }
 
+/// Whether the task's issue is known to be closed now.
 async fn close(
     repo: &ForgejoForge,
     writer: u64,
     main: &str,
     landed: &Landed,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     const PULL: &str = "the pull request could not be read";
     let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
     let path = format!("{api}/pulls/{}", landed.pr);
     let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
     let Some(pull) = pull.map_err(|_| PULL)? else {
         tracing::warn!(pr=%landed.name(), "a landed pull request is gone from the forge");
-        return Ok(());
+        return Ok(false);
     };
     if pull["number"] != landed.pr {
         return Err("the forge answered with another pull request".into());
@@ -331,12 +338,8 @@ async fn close(
         shut(repo, &path, &format!("#{}", landed.pr)).await?;
     }
     let Some(issue) = landed.issue else {
-        return Ok(());
+        return Ok(false);
     };
-    let closes = risk::closes(repo, landed.pr, issue).await;
-    if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
-        return Ok(());
-    }
     const ISSUE: &str = "the issue could not be read";
     let path = format!("{api}/issues/{issue}");
     let row = repo.get("issue", &path, MAX_JSON).await;
@@ -345,9 +348,13 @@ async fn close(
         return Err("the forge answered with another issue".into());
     }
     if is_open(&row).ok_or(ISSUE)? {
+        let closes = risk::closes(repo, landed.pr, issue).await;
+        if !closes.map_err(|_| "the issue's record of the pull request could not be read")? {
+            return Ok(false);
+        }
         shut(repo, &path, &format!("issue #{issue}")).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn is_open(row: &Value) -> Option<bool> {
