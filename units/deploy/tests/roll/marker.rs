@@ -480,6 +480,16 @@ impl Cut {
     }
 }
 
+/// The new version starts or not, the starts, the version at the end, why it failed.
+type Row = (
+    Step,
+    Stop,
+    bool,
+    &'static [&'static str],
+    &'static str,
+    Option<&'static str>,
+);
+
 /// A stop after each step, and who goes on: what systemd starts, and how the order ends.
 #[tokio::test(start_paused = true)]
 async fn a_stop_after_any_step_leaves_an_agent_that_ends_the_order() {
@@ -487,8 +497,7 @@ async fn a_stop_after_any_step_leaves_an_agent_that_ends_the_order() {
     const NEW: &str = MAIN;
     const HALF: &str = "incomplete transaction";
     const FAILED: &str = "the new agent did not start";
-    // The new version starts or not, the starts, the version at the end, why it failed.
-    let table: &[(Step, Stop, bool, &[&str], &str, Option<&str>)] = &[
+    let table: &[Row] = &[
         (Marked, Kill, true, &[OLD], OLD, None),
         (Marked, Reboot, true, &[OLD], OLD, None),
         (Journaled, Kill, true, &[OLD], OLD, None),
