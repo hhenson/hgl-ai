@@ -1,0 +1,11 @@
+{
+  "wakes": {
+    "rows": [
+      {
+        "event": "evt.deploy.rolled_back",
+        "stage": "count",
+        "minutes": 10
+      }
+    ]
+  }
+}

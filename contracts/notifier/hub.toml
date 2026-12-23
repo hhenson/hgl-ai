@@ -2,3 +2,8 @@
 # req.notifier.health and req.notifier.override are in contracts/common/hub.toml.
 unit = "notifier"
 identity = "notifier"
+
+# The `wake` note to the deputy (hgl-ai#3983).
+[[access]]
+target = { kind = "subjects", subject = "note.>" }
+access = "w"

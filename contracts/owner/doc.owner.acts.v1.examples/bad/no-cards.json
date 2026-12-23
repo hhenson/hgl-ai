@@ -1,0 +1,12 @@
+{
+  "rows": [
+    {
+      "act": "task",
+      "unchanged": 20,
+      "declined": 0,
+      "replaced": 0,
+      "undone": 0,
+      "offer": true
+    }
+  ]
+}
