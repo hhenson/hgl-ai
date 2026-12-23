@@ -28,8 +28,8 @@ use closing::Lands;
 const KEY: &str = "doc.coordinator.pool";
 const RULES: &str = "doc.rules.rules";
 
-/// What others say of a task. The rules and the coordinator's own decisions
-/// are of none.
+/// What others say of a task. The rules, the readings of accounts and the
+/// coordinator's own decisions are of none.
 const TASK_EVENTS: [&str; 15] = [
     "evt.forge.issue",
     "evt.roles.ready",
@@ -531,7 +531,11 @@ impl Dispatch {
             .consume(
                 &[
                     &TASK_EVENTS[..],
-                    &["evt.rules.changed", "evt.coordinator.decision"],
+                    &[
+                        "evt.rules.changed",
+                        "evt.coordinator.decision",
+                        "evt.bridge.account",
+                    ],
                 ]
                 .concat(),
             )
@@ -986,16 +990,18 @@ impl Dispatch {
             return Ok(());
         };
         let rules = rules(hub).await?;
-        // The list is written once, at the end. A delivery that is cut before
-        // reads the rows again.
-        let mut short: allowance::Listed = rows
-            .iter()
-            .filter_map(|r| Some((r.task.clone(), r.waits_for_usage()?.clone())))
-            .collect();
-        let mut tried = |row: &Row| match row.waits_for_usage() {
-            Some(s) => drop(short.insert(row.task.clone(), s.clone())),
-            None => drop(short.remove(&row.task)),
+        // What the tasks tried here wait for. It is the whole list, written
+        // once at the end: every task that an allowance can help is tried,
+        // unless N is full.
+        let mut short = allowance::Listed::new();
+        let mut tried = |row: &Row| {
+            if let Some(s) = row.waits_for_usage() {
+                short.insert(row.task.clone(), s.clone());
+            }
         };
+        let mut full = false;
+        let listed = rows.iter().filter(|r| r.short.is_some());
+        let mut listed: BTreeSet<_> = listed.map(|r| r.task.clone()).collect();
         // A cut can have come between a refusal and its park.
         let untold = |r: &&Row| r.unassigned.as_ref().is_some_and(|u| !u.told);
         let open = rows.iter().filter(|r| !r.work.ended);
@@ -1048,6 +1054,7 @@ impl Dispatch {
                     }
                     tried(&j.row);
                     if rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit) {
+                        full = true;
                         break;
                     }
                     continue;
@@ -1063,6 +1070,17 @@ impl Dispatch {
             self.park(hub, &mut j, done.1).await?;
             tried(&j.row);
             crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
+        }
+        // Without a place no allowance helps. The end that makes one offers it
+        // to them all, so none of them waits for an account until then.
+        if full {
+            listed.extend(std::mem::take(&mut short).into_keys());
+            for task in listed {
+                let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+                if j.row.short.take().is_some() {
+                    j.save(hub, rev).await?;
+                }
+            }
         }
         allowance::replace(hub, &short).await
     }
@@ -1260,6 +1278,10 @@ impl Dispatch {
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
+            return Ok(Handled::Done);
+        }
+        if let Fact::Reading(account) = &fact {
+            allowance::heard(hub, account).await?;
             return Ok(Handled::Done);
         }
         if matches!(fact, Fact::Allowance) {
@@ -1705,6 +1727,7 @@ impl Dispatch {
             Fact::Again(_) => false,
             Fact::Rules
             | Fact::Allowance
+            | Fact::Reading(_)
             | Fact::Other
             | Fact::Landed(_)
             | Fact::Bound(..)

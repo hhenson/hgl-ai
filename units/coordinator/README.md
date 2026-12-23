@@ -65,8 +65,10 @@ follows `doc.usage.account.*`, and the times at which a spent window resets or a
 reservation ends. When a listed account can be used again it publishes one
 `allowance-reset` decision. The coordinator then routes the waiting reviews and
 offers the room. A task that is refused again is listed anew, so nothing repeats
-until the next reset. The first reading of an account that had none is seen when
-another reading or a change of the list makes the watcher look.
+until the next reset. While N is full nothing is listed, since the end that makes
+a place offers it to every task. `evt.bridge.account` names the document of an
+account before usage has written it. The list keeps that name, so the watcher
+sees the first reading of an account too.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label

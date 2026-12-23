@@ -243,3 +243,84 @@ async fn a_finished_ask_gives_its_place_on_the_account_to_a_waiting_task() {
         assert!(answering.findings().is_empty());
     }
 }
+
+/// With no usage document at all, no key of one can be listed.
+#[tokio::test]
+async fn the_first_reading_of_all_starts_the_waiting_task() {
+    // The bridges' events come before the label, or after usage has them.
+    for early in [true, false] {
+        let (p, unit, ctx, m) = setup().await;
+        roomy(&p, 2).await;
+        let answering = p.answer_requests(&unit).await;
+        let usage = p.connect("usage");
+        let mut docs = Vec::new();
+        let mut events = Vec::new();
+        for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
+            let doc = usage.doc_get(&key).await.unwrap().unwrap();
+            usage.doc_delete(&key, doc.revision).await.unwrap();
+            let mut e = example("bridge/evt.bridge.account.v1.examples/ok/claude.json");
+            let host = doc.value["host"].as_str().unwrap();
+            e["env"]["sender"] = json!(format!("bridge.{host}"));
+            e["env"]["id"] = json!(format!("reading-{}", docs.len()));
+            for field in ["host", "login", "user", "runtime", "account"] {
+                e["body"][field] = doc.value[field].clone();
+            }
+            let place = Place::new("EVT", 60 + docs.len() as u64);
+            events.push(Message::decode(&serde_json::to_vec(&e).unwrap(), place).unwrap());
+            docs.push((key, doc.value));
+        }
+        let hear = async || {
+            for e in &events {
+                assert_eq!(dispatch().handle(&ctx, e).await, Handled::Done);
+            }
+        };
+        if early {
+            hear().await;
+        }
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        assert_eq!(waiting(&ctx).await.len(), 1);
+        let wake = reset(&p, &ctx, async {
+            // The watcher has looked at what there is, which is nothing.
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            for (key, doc) in &docs {
+                usage.doc_create(key, doc.clone()).await.unwrap();
+            }
+            if !early {
+                hear().await;
+            }
+        })
+        .await;
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385], "{early}");
+        assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_full_n_leaves_no_task_waiting_for_an_allowance() {
+    let (p, unit, ctx, m) = spent(1, false).await;
+    let answering = p.answer_requests(&unit).await;
+    for (seq, issue) in [(3, 66), (4, 55)] {
+        let m = label(&p, &m, seq, ("hgl-ai", issue)).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    }
+    assert_eq!(waiting(&ctx).await.len(), 4);
+    let wake = reset(&p, &ctx, readings(&p, &ctx, clear)).await;
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385]);
+        // Also the two that the full N kept from being tried.
+        assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+    }
+    let before = resets(&p).len();
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    assert_eq!(resets(&p).len(), before);
+    let end = end(&m, 101, true);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+    assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+    assert!(answering.findings().is_empty());
+}

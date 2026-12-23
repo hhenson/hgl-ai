@@ -28,6 +28,7 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "bridge" / "seat-ref.v1",
         "bridge" / "seat-parts.v1",
         "bridge" / "evt.bridge.seat.v1",
+        "bridge" / "evt.bridge.account.v1",
         "bridge" / "evt.bridge.turn.v2",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
