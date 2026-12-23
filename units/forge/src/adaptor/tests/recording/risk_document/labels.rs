@@ -496,8 +496,10 @@ async fn a_closing_reference_that_fails_to_load_once_makes_the_set_unknown() {
         rig.world(|w| {
             w.down.clear();
             w.item(41).timeline[0] = closes(241);
+            // A change, so that there is an event to wait for.
+            w.edit("closes #12 and closes #41", "2026-12-18T17:00:01Z");
         });
-        rig.hook("issues", "label_updated", 12).await;
+        rig.hook("pull_request", "edited", 40).await;
         let read = rig.current().await["read"].clone();
         assert_eq!(read["complete"], true, "{read:#}");
         assert_eq!(read["closing"]["state"], "known");

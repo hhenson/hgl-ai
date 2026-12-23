@@ -129,6 +129,9 @@ struct Fence {
     task: u64,
     head: String,
     after: u64,
+    /// When the hub made the EVT of that place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<Time>,
 }
 
 /// How many spent requests, and how many fences, one write moves out of the
@@ -472,7 +475,8 @@ impl Journal {
             return Ok(());
         };
         let known: Fence = serde_json::from_value(old.value).context("invalid fence")?;
-        if known.after < fence.after {
+        // The places of two EVTs do not compare. The one made later is newer.
+        if (known.made, known.after) < (fence.made, fence.after) {
             hub.doc_update(&key, json!(fence), old.revision).await?;
         }
         Ok(())
@@ -556,12 +560,12 @@ impl Journal {
     /// [Self::withdraw] for the override `by`, whose answer is saved with it.
     /// `None`: there is no such entry. After an error the drop may be saved.
     /// Ask again under a new lease: that fences a write still on its way.
-    /// `tail`: the last EVT place that was given before this drop.
+    /// `tail`: EVT as it was before this drop.
     pub async fn drop_ask(
         &mut self,
         by: &str,
         item: &Value,
-        tail: u64,
+        tail: &hub::StreamState,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
         if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
             let action = match self.queue().asks().contains(&done.ask) {
@@ -586,7 +590,8 @@ impl Journal {
             pr: ask.pr,
             task: ask.task(),
             head: ask.head.clone(),
-            after: tail,
+            after: tail.last,
+            made: Some(tail.created),
         };
         let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
         kept.fences.retain(|f| !same(f));
@@ -595,19 +600,30 @@ impl Journal {
         Ok(Some((ask, action)))
     }
 
-    /// The EVT place of the newest drop for this task at this head.
-    pub async fn dropped_at(&self, pr: u64, task: u64, head: &str) -> Result<Option<u64>> {
+    /// The place of the newest drop for this task at this head, in the EVT made
+    /// at `made`. All of that one is later than a drop from before it.
+    pub async fn dropped_at(
+        &self,
+        pr: u64,
+        task: u64,
+        head: &str,
+        made: Time,
+    ) -> Result<Option<u64>> {
+        let after = |f: &Fence| match f.made {
+            Some(of) if of != made => 0,
+            _ => f.after,
+        };
         let mut fences = self.kept.fences.iter();
         let fence = fences.find(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
         if let Some(fence) = fence {
-            return Ok(Some(fence.after));
+            return Ok(Some(after(fence)));
         }
         let key = format!("{}{task}.{head}", fences_key(&self.repo, pr)?);
         let Some(doc) = self.hub.doc_get(&key).await? else {
             return Ok(None);
         };
         let fence: Fence = serde_json::from_value(doc.value).context("invalid fence")?;
-        Ok(Some(fence.after))
+        Ok(Some(after(&fence)))
     }
 
     /// End an ask. The decision is saved first, so after an interruption the
