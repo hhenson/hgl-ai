@@ -425,7 +425,7 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
         reload_seconds: crate::reload_seconds(),
-        reply_age_seconds: crate::reply_age_seconds(),
+        reply_age_seconds: None,
         reload_check_ms: crate::reload_check_ms(),
         other_hosts: text
             .lines()
@@ -942,11 +942,13 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         if !plan.initializing {
             let keep = hub::ReplyAge::Keep;
             let now = hub::provision(&js, &layout, Missing::Allow(&plan.adding), keep).await?;
-            if now != p.reply_age() {
+            if let Some(age) = p.reply_age()
+                && age != now
+            {
                 report!(
                     "the hub keeps a reply {} s now, apply sets {} s without a restart (reply_age_seconds)",
                     now.as_secs(),
-                    p.reply_age_seconds
+                    age.as_secs()
                 );
             }
         }
@@ -1104,9 +1106,10 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         Mode::Apply => Missing::Add(&plan.adding),
         _ => Missing::Refuse,
     };
-    let age = match mode {
-        Mode::Apply => hub::ReplyAge::Set(p.reply_age()),
-        Mode::Verify => hub::ReplyAge::Is(p.reply_age()),
+    let age = match (mode, p.reply_age()) {
+        (Mode::Apply, Some(age)) => hub::ReplyAge::Set(age),
+        (Mode::Apply, None) if plan.initializing => hub::ReplyAge::Set(hub::REPLY_AGE),
+        (Mode::Verify, Some(age)) => hub::ReplyAge::Is(age),
         _ => hub::ReplyAge::Keep,
     };
     let age = hub::provision(&js, &layout, missing, age).await?;

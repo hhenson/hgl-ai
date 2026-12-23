@@ -385,7 +385,7 @@ mod tests {
             memory_mib: 128,
             file_mib: 256,
             reload_seconds: 30,
-            reply_age_seconds: 7200,
+            reply_age_seconds: None,
             reload_check_ms: 100,
             other_hosts: vec![],
             remove_hosts: vec![],
@@ -469,12 +469,11 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
     #[test]
     fn a_reply_age_out_of_range_is_refused_with_the_profile() {
         let mut p = profile();
-        let mut text: toml::Table = toml::Table::try_from(&p).unwrap();
-        text.remove("reply_age_seconds").unwrap();
-        let old: Profile = text.try_into().unwrap();
-        assert_eq!(old.reply_age_seconds, 7200);
+        // The hub's own profile, as `install profile` prints it, names none.
+        assert!(!toml::to_string(&p).unwrap().contains("reply_age_seconds"));
+        p.validate().unwrap();
         for (age, good) in [(599, false), (600, true), (86400, true), (86401, false)] {
-            p.reply_age_seconds = age;
+            p.reply_age_seconds = Some(age);
             match p.validate() {
                 Ok(()) => assert!(good, "{age}"),
                 Err(e) => {

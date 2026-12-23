@@ -48,7 +48,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         memory_mib: 128,
         file_mib: 256,
         reload_seconds: 30,
-        reply_age_seconds: 7200,
+        reply_age_seconds: None,
         reload_check_ms: 100,
         other_hosts: vec![],
         remove_hosts: vec![],
@@ -96,7 +96,7 @@ async fn isolated_jetstream() -> Result<()> {
     p.monitor = 0;
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
-    let age = p.reply_age();
+    let age = hub::REPLY_AGE;
     hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
     // The streams of the common file, requests and replies, and a bucket for each
     // unit with an identity. A new contract changes the count, not this test.
@@ -194,16 +194,22 @@ async fn the_age_of_a_reply_changes_while_the_hub_runs() -> Result<()> {
     // A hub from before the setting: only apply changes it, and restarts nothing.
     let old = std::time::Duration::from_secs(86400);
     hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Set(old)).await?;
+    p.reply_age_seconds = Some(7200);
     run(&p, &manager, Mode::Prepare).await?;
     let error = run(&p, &manager, Mode::Verify).await.unwrap_err();
     assert!(error.to_string().contains("run install apply"), "{error}");
     assert_eq!(ages().await?, [86400; 3]);
     for age in [7200, 14400, 600] {
-        p.reply_age_seconds = age;
+        p.reply_age_seconds = Some(age);
         run(&p, &manager, Mode::Apply).await?;
         run(&p, &manager, Mode::Verify).await?;
         assert_eq!(ages().await?, [u64::from(age); 3]);
     }
+    // A profile that names none, as other commands apply the hub's own, leaves it.
+    p.reply_age_seconds = None;
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(ages().await?, [600; 3]);
     assert_eq!(manager.starts.get(), 1);
     Ok(())
 }

@@ -20,12 +20,13 @@ the command line.
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
    `client`, `local`, `monitor`, `memory_mib` and `file_mib`.
-   `reply_age_seconds` (600 to 86400, default 7200) is how long the hub
-   keeps a reply and knows a request that is asked again. Apply changes it on
-   the running hub without a restart, also while v3 services run; another value
+   `reply_age_seconds` (600 to 86400) is how long the hub keeps a reply and
+   knows a request that is asked again. A new hub gets 7200. Without the field
+   a hub that is there keeps its own age, so the commands that apply its own
+   profile (`install profile` names none) do not change it. Apply sets it on
+   the running hub without a restart, also while v3 services run; a bad value
    is refused before anything is written. `prepare` names a change, and
-   `doctor` shows the age in force. `install profile` prints the default,
-   not the hub's own value: put in yours again before an apply. Keep the
+   `doctor` shows the age in force. Keep the
    running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged

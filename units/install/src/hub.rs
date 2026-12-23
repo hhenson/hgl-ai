@@ -399,6 +399,9 @@ pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
 /// and what it knew a request for before this was a setting.
 pub const REPLY_AGES: std::ops::RangeInclusive<u32> = 600..=DUPLICATE_WINDOW.as_secs() as u32;
 
+/// What a new hub gets.
+pub const REPLY_AGE: Duration = Duration::from_secs(7200);
+
 /// How long `REPLY` keeps a reply. `REQ` knows a request asked again for the same time: one
 /// whose reply is gone is then a new request, and its unit answers what it did.
 #[derive(Clone, Copy)]
