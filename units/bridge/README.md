@@ -295,6 +295,17 @@ time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
 run nothing, or has stated held.
 
+A clean end of a worker's turn on a note, so of no round end alone and no probe,
+carries `idle` where the worker has nothing open (#3641): the turn sent no role
+event but `run` and `limit`, the document lists no ask, no note waits here, and
+the turn did not end the task. `idle.refused` has each build or test request that
+its service refused, by the relay or from the result, with the reason masked and
+cut (`redact.rs`, as in the other units). It is decided in the write that ends
+the turn, so a restart states the same end. A refused ask is not kept or sent
+again. No `idle` is stated where a role event may have gone out, or where the
+notes are not all known: the inbox is closed, or was just opened and has not
+given its earlier notes again.
+
 Private fields: in a running turn `round`, `owed`, `ends_task`, `start`,
 `first`, `notice`, `closing_note`, `answers`, `prepared` (what roles said, whole),
 `proved` (the forge has its start head) and `retained` (its start was found
