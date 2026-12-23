@@ -404,6 +404,11 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { work, .. } if work.uses(replaced)))
     }
+    pub fn waiting_on_ask(&self, ask: &str) -> bool {
+        self.waiting
+            .keys()
+            .any(|key| matches!(key, Wait::Owner { ask: Some(id), .. } if id == ask))
+    }
     pub fn waiting_on_pr(&self, number: u64) -> bool {
         self.waiting
             .keys()
@@ -719,6 +724,11 @@ impl Work {
                 self.decision(e, current && self.matches_head(t, table, e.head()), fleet)
             }
             "evt.owner.answer" => self.resolve_ask(text(&b["id"]), e.msg.place.seq),
+            "evt.owner.override" => {
+                if let Some(ask) = closed_ask(e) {
+                    self.resolve_ask(ask, e.msg.place.seq);
+                }
+            }
             "evt.bridge.turn" => self.turn(t, e, current, fleet, table),
             "evt.bridge.seat" => {
                 let seat = fleet::address(&b["seat"]);
@@ -1202,6 +1212,15 @@ impl Work {
         }
         out.insert(key, self.first.clone());
     }
+}
+
+// The question that the operator closed with no answer (hgl-ai#3853).
+pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
+    let b = e.b;
+    if e.kind != "evt.owner.override" || b["way"] != "close" || b["outcome"] != "done" {
+        return None;
+    }
+    b["item"]["id"].as_str()
 }
 
 // A binding can arrive before the decision that names its note. The role

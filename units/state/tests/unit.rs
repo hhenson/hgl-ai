@@ -927,6 +927,47 @@ async fn owner_wait_ends_only_on_recovery_for_this_task() {
     assert_eq!(get(&c, key).await["state"]["for"], "review");
 }
 
+/// The record of a close names no task, only the question.
+#[tokio::test]
+async fn owner_wait_ends_when_the_operator_closes_its_question() {
+    let close = |way: &str, item: &str, outcome: &str| {
+        let mut v = example("override-record.v1", "merge-done");
+        v["env"]["kind"] = json!("evt.owner.override");
+        v["env"]["sender"] = json!("owner");
+        v["body"] = json!({"request":"r-1","by":"operator","way":way,"item":{"id":item},
+            "reason":"asked again","outcome":outcome});
+        if outcome == "refused" {
+            v["body"]["refusal"] = json!("it is closed");
+        }
+        v
+    };
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+    apply(&p, &c, blocked, 1).await;
+    let others = [
+        close("close", "q-1234abcd", "done"),
+        close("close", "q-0123abcd", "refused"),
+        close("skip", "q-0123abcd", "done"),
+    ];
+    for (i, other) in others.into_iter().enumerate() {
+        apply(&p, &c, other, i as u64 + 2).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+    }
+    // The same from a warm fold and from a replay.
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, close("close", "q-0123abcd", "done"), 5).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["state"]["name"], "QUEUED");
+        assert!(task.get("waits").is_none());
+    }
+    let history = get(&c, "timeline.demo.12").await;
+    let last = history["rows"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["kind"], "evt.owner.override");
+    assert_eq!(last["change"]["to"], "QUEUED");
+}
+
 #[tokio::test]
 async fn owner_wait_keeps_the_blocked_question_through_turn_end() {
     for replacement in [None, Some("question"), Some("park")] {

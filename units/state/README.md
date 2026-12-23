@@ -18,6 +18,9 @@ A task is in the queue only with the label `ready`. `priority` only orders it
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 
+A task's wait on a question ends at its answer, or when the operator closes
+the question with `hgl-ai thread override close` (hgl-ai#3853).
+
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
 The rules contract lacks that order, so ties use repository name and issue
