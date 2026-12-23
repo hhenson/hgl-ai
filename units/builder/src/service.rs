@@ -1212,7 +1212,7 @@ impl Worker {
         let os = self.lane.exec.platform().as_str();
         let arch = self.lane.arch.as_str();
         for unit in release_units(&list, os, arch)? {
-            let version = self.lane.version(&job.ws.src, &format!("units/{unit}"))?;
+            let version = self.lane.version(&job.ws.src, &crate::unit::dir(unit))?;
             let found = rows
                 .iter()
                 .rev()
@@ -1546,20 +1546,23 @@ impl Worker {
                         "address recipe activation to a builder host"
                     );
                 }
-                let unit = field(item, "id")?;
+                let unit = field(item, "id")?.to_owned();
+                let repo = match item.get("repo") {
+                    Some(repo) => repo.as_str().context("invalid repository")?.to_owned(),
+                    None => crate::unit::HOME.into(),
+                };
                 let admin = self.admin.clone();
-                let unit = unit.to_owned();
-                let name = unit.clone();
+                let (of, name) = (repo.clone(), unit.clone());
                 // Wait for no build here: the service takes one request at a
                 // time, so the `end` of that build would wait behind this one.
                 let _guard = self.main_tree.try_acquire().context(
                     "a build has or waits for the main tree; activate again after it, or end it",
                 )?;
-                tokio::task::spawn_blocking(move || admin.refresh(&name)).await??;
+                tokio::task::spawn_blocking(move || admin.refresh(&of, &name)).await??;
                 if h.host().is_some() {
                     self.share_placements(h.as_ref(), Some(&unit)).await?;
                 }
-                change.after = Some(json!({"unit":unit}));
+                change.after = Some(json!({"repo":repo,"unit":unit}));
             }
             way => {
                 let id = field(item, "id")?;

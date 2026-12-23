@@ -616,7 +616,11 @@ async fn what_an_away_builder_cannot_run_is_not_blamed_on_its_absence() {
         let (memory, _) = fleet();
         let mac = Site::new(&memory, MAC).await;
         let placement = mac.worker.lane.cfg.root.join("placement");
-        fs::write(placement.join("demo"), recipe).unwrap();
+        fs::write(
+            mac.worker.lane.cfg.installed_recipes("demo").join("demo"),
+            recipe,
+        )
+        .unwrap();
         // An iterate build reads the recipe of its own commit.
         let exact = placement.join("a".repeat(40));
         fs::create_dir(&exact).unwrap();

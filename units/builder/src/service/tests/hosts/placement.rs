@@ -343,8 +343,8 @@ async fn only_confirmed_omissions_drop_the_sdk_and_path_filters_do_not() {
     up(&memory, MAC).await;
     let worker = pair(&site, "x86_64").await;
     let h = site.h.as_ref();
-    let dir = worker.lane.cfg.root.join("placement");
-    let exact = dir.join("a".repeat(40));
+    let dir = worker.lane.cfg.installed_recipes("demo");
+    let exact = worker.lane.cfg.root.join("placement").join("a".repeat(40));
     fs::create_dir(&exact).unwrap();
     let mut busy = record(SECOND, "running");
     busy["host"] = MAC.into();
@@ -401,7 +401,11 @@ async fn ready_defers_an_unconfirmed_omission_but_rejects_a_known_mismatch() {
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement");
     let (needs, approved) = target_recipes();
-    fs::write(dir.join("demo"), approved).unwrap();
+    fs::write(
+        worker.lane.cfg.installed_recipes("demo").join("demo"),
+        approved,
+    )
+    .unwrap();
     let mut ask = gate();
     ask.body = ready(FIRST).body;
     assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
@@ -558,7 +562,11 @@ mod git_cases {
             let site = Site::new(&memory, LINUX).await;
             site.checkout(repo, true);
             let worker = &site.worker;
-            fs::write(worker.lane.cfg.root.join("placement/demo"), &approved).unwrap();
+            fs::write(
+                worker.lane.cfg.installed_recipes("demo").join("demo"),
+                &approved,
+            )
+            .unwrap();
             let h = site.h.as_ref();
             let mut ask = gate();
             ask.body = ready(FIRST).body;
@@ -709,7 +717,7 @@ mod git_cases {
                 .unwrap();
             for site in [&mac, &linux] {
                 fs::write(
-                    site.worker.lane.cfg.root.join("placement/demo"),
+                    site.worker.lane.cfg.installed_recipes("demo").join("demo"),
                     target_recipes().1,
                 )
                 .unwrap();
@@ -861,7 +869,7 @@ mod git_cases {
         let site = Site::new(&memory, LINUX).await;
         site.checkout(repo, false);
         let worker = &site.worker;
-        worker.lane.refresh_recipe("release").unwrap();
+        worker.lane.refresh_recipe("demo", "release").unwrap();
         site.control("draining").await;
         let h = site.h.as_ref();
         let mut evt = landed(&head);

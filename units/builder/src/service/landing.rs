@@ -63,7 +63,7 @@ impl Worker {
             && crate::recipe::unit_ok(unit)
         {
             let lane = self.lane.clone();
-            let (src, dir, head) = (src.clone(), format!("units/{unit}"), head.to_owned());
+            let (src, dir, head) = (src.clone(), crate::unit::dir(unit), head.to_owned());
             if let Ok(actual) =
                 tokio::task::spawn_blocking(move || lane.version_at(&src, &dir, &head)).await?
             {

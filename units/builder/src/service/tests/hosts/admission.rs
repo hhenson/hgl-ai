@@ -302,8 +302,11 @@ impl Admin for Activation {
     fn remove_place(&self, _: &str) -> Result<Value> {
         unreachable!()
     }
-    fn refresh(&self, unit: &str) -> Result<()> {
-        assert_eq!(unit, "demo");
+    fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+        assert!(matches!(
+            (repo, unit),
+            ("hgl-ai", "demo") | ("hgl_std", "repository")
+        ));
         Ok(())
     }
 }
@@ -338,6 +341,14 @@ async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
             address == Some(LINUX) && item == Some(LINUX)
         );
     }
+    // Another repository's recipe is named with it.
+    ask.env.host = Some(LINUX.into());
+    let item = json!({"id":"repository","repo":"hgl_std","host":LINUX});
+    ask.body["item"] = item;
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    let change = worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    let after = json!({"repo":"hgl_std","unit":"repository"});
+    assert_eq!(change.after, Some(after));
     worker.share_placements(h, None).await.unwrap();
     let prefix = format!("doc.builder.placement.{head}.");
     assert_eq!(
