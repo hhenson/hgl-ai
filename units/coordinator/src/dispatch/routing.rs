@@ -12,15 +12,18 @@ use crate::{
     review_judge::{Outcome, alternatives_for, judge},
     review_policy::PolicyDoc,
     tuning::Tuning,
+    unrun::Limits,
 };
 use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod report;
+mod rerun;
 mod sendback;
 mod unserved;
 pub(super) use report::Report;
+pub(super) use rerun::Rerun;
 pub(super) use unserved::{HandBack, RefusedReady};
 
 enum Delivery {
@@ -53,7 +56,8 @@ pub(super) struct Routing {
     #[serde(default)]
     unbound: Option<sendback::Unbound>,
     #[serde(default)]
-    pub(super) land: Option<landing::Land>,
+    // Boxed: a row lies on the stack of each step that loads it.
+    pub(super) land: Option<Box<landing::Land>>,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -546,6 +550,7 @@ impl Dispatch {
         }
         self.settle(hub, &mut j, &mut rev).await?;
         self.hand_back(hub, &mut j, &mut rev).await?;
+        Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
         // later Ready, so that none vanishes.
@@ -763,15 +768,14 @@ impl Dispatch {
             rules: rules_doc.revision,
             main,
             known,
+            limits: Limits::new(&rules, &tuning),
+            now: hub.clock().now(),
         });
         if let (Some(ask), Some(now)) = (&ask, &visit)
             && let dropped = !j.row.refusals.drops(now, task.issue).is_empty()
-            && let unwatched = self.unwatched(hub, &j.row, now).await?
-            && let Some(why) =
-                j.row
-                    .routing
-                    .attention(ask, &j.row.refusals, visit.as_ref(), dropped, unwatched)
+            && let Some(why) = j.row.routing.attention(task, ask, visit.as_ref(), dropped)
         {
+            j.row.routing.told_controller();
             review = Some(Intent::escalate(
                 ask.change,
                 &rules,

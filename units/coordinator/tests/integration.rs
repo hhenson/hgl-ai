@@ -301,6 +301,7 @@ async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathB
         "usage",
         "bridge.host-a",
         "bridge.host-b",
+        "builder",
     ];
     let live = LaidOut::start(&layout, &units).await;
     let clock = || Arc::new(UtcClock);
@@ -664,6 +665,203 @@ async fn the_built_program_goes_on_while_the_lander_does_not_answer() {
     let hub = live.connect("coordinator", clock).await.unwrap();
     let mut waits = hub.doc_watch("doc.coordinator.asks").await.unwrap();
     while waits.next().await.unwrap().unwrap().value["asks"] != json!([]) {}
+}
+
+impl Played {
+    /// Take the next ask for the landing, by its own id.
+    async fn asked(&self, asks: &mut Deliveries) -> Message {
+        let (ask, d) = next(asks).await;
+        assert_eq!(ask.env.kind, "req.lander.land");
+        assert_eq!(ask.env.about.as_ref().unwrap().head.as_deref(), Some(HEAD));
+        let reply = Reply::done().body(&ask.env.id);
+        self.lander.answer(&ask, reply).await.unwrap();
+        d.ack().await.unwrap();
+        ask
+    }
+
+    /// The builder said that it did not run the gate of this ask.
+    async fn no_gate(&self, ask: &Message) {
+        let mut body = example("lander/evt.lander.refused.v1.examples/ok/not-run")["body"].clone();
+        body["request"] = json!(ask.env.id);
+        body["main"] = json!(MAIN);
+        let id = format!("refused-{}", ask.env.id);
+        let no = Draft::new("evt.lander.refused", body).id(id);
+        self.lander.publish(no.about(at(HEAD))).await.unwrap();
+    }
+
+    async fn landed(&self) {
+        let merge = example("lander/evt.lander.landed.v1.examples/ok/by-rules")["body"].clone();
+        let landed = Draft::new("evt.lander.landed", merge).id("landed");
+        self.lander.publish(landed.about(at(HEAD))).await.unwrap();
+    }
+}
+
+/// The coordinator's decisions of this action.
+async fn decided(live: &LaidOut, action: &str) -> Vec<Value> {
+    let stream = live.admin().get_stream(EVENTS).await.unwrap();
+    let last = stream.get_info().await.unwrap().state.last_sequence;
+    let mut found = Vec::new();
+    for seq in 1..=last {
+        let raw = stream.get_raw_message(seq).await.unwrap();
+        let m = Message::decode(&raw.payload, Place::new(EVENTS, seq)).unwrap();
+        if m.env.kind == "evt.coordinator.decision" && m.body["action"] == action {
+            found.push(m.body);
+        }
+    }
+    found
+}
+
+/// The builder does not run the gate once, and then it passes (#3908).
+#[tokio::test]
+async fn the_built_program_lands_a_change_whose_gate_was_not_run_once() {
+    let (live, played, _dir, settings) = rig(|rules| {
+        two_stages(rules);
+        rules["stall_limits"]["not_run_wait"] = json!("1s");
+    })
+    .await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    let mut asks = played.lander.requests("lander").await.unwrap();
+    played.label(FIRST).await;
+    let _program = Program::start(&settings);
+    played.reviewed(&mut binds).await;
+    let first = played.asked(&mut asks).await;
+    played.no_gate(&first).await;
+    // No other event comes. The coordinator asks by itself.
+    let second = played.asked(&mut asks).await;
+    assert_ne!(first.env.id, second.env.id);
+    played.landed().await;
+    let author = Seat::Worker {
+        role: "impl".into(),
+        repo: "hgl-ai".into(),
+        issue: FIRST,
+    };
+    played.notes(&author, &["note.landed"]).await;
+    assert!(decided(&live, "escalate").await.is_empty());
+    let reviews = stored(&live, NOTES).await;
+    let reviews = reviews.iter().filter(|kind| *kind == "note.review");
+    assert_eq!(reviews.count(), 2);
+}
+
+/// The gate never runs: one escalation, and then the operator's word (#3908).
+#[tokio::test]
+async fn the_built_program_tells_the_controller_once_of_a_gate_that_never_runs() {
+    let (live, played, dir, settings) = rig(|rules| {
+        two_stages(rules);
+        rules["tasks_in_hand"] = json!(2);
+        rules["stall_limits"]["not_run_wait"] = json!("0s");
+    })
+    .await;
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    let mut asks = played.lander.requests("lander").await.unwrap();
+    played.label(FIRST).await;
+    let _program = Program::start(&settings);
+    played.reviewed(&mut binds).await;
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let ask = played.asked(&mut asks).await;
+        played.no_gate(&ask).await;
+        ids.insert(ask.env.id);
+    }
+    assert_eq!(ids.len(), 4);
+    // The second task's worker comes after all of that.
+    played.label(SECOND).await;
+    let second = played.bind(&mut binds).await;
+    assert!(matches!(second, Seat::Worker { issue: SECOND, .. }));
+    let told = decided(&live, "escalate").await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["to"], "controller");
+    let reason = told[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("the gate was not run"), "{reason}");
+    assert!(reason.contains("no builder"), "{reason}");
+
+    let task = format!("doc.state.task.hgl-ai.{FIRST}");
+    let mut doc = played.state.doc_get(&task).await.unwrap().unwrap();
+    doc.value["pr"] = json!({"number":40,"head":HEAD});
+    let write = played.state.doc_update(&task, doc.value, doc.revision);
+    write.await.unwrap();
+    let common = dir.path().join("operator.toml");
+    let credential = dir.path().join("operator-key");
+    fs::write(&credential, live.credential("operator").render()).unwrap();
+    let url = live.url();
+    let table = format!("[hub]\nurl = {url:?}\ncredential = {credential:?}\n");
+    fs::write(&common, table).unwrap();
+    let step = async {
+        let mut c = program();
+        c.args(["coordinator", "override", "step", "hgl-ai#2385", "land"])
+            .args([
+                "--reason",
+                "the disk is free",
+                "--id",
+                "ov-1",
+                "--host-file",
+            ])
+            .arg(&common);
+        let out = tokio::task::spawn_blocking(move || c.output().unwrap());
+        let out = out.await.unwrap();
+        let error = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{error}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let (said, ask) = tokio::join!(step, played.asked(&mut asks));
+    assert_eq!(said, "done ov-1\n");
+    assert!(ids.insert(ask.env.id));
+    let steps = decided(&live, "land").await;
+    assert_eq!(steps.last().unwrap()["override"], json!({"request":"ov-1"}));
+}
+
+/// A builder that restarts leaves a worker's build not run (#3729).
+#[tokio::test]
+async fn the_built_program_asks_again_for_a_workers_build_that_was_not_run() {
+    let (live, played, _dir, settings) =
+        rig(|rules| rules["stall_limits"]["not_run_wait"] = json!("1s")).await;
+    let clock = Arc::new(UtcClock);
+    let builder = live.connect("builder", clock).await.unwrap();
+    let mut asks = builder.requests("builder").await.unwrap();
+    let mut binds = played.bridge.requests("bridge").await.unwrap();
+    played.label(FIRST).await;
+    let _program = Program::start(&settings);
+    let author = played.bind(&mut binds).await;
+    played.notes(&author, &["note.assign"]).await;
+
+    let e = example("builder/evt.builder.not_run.v1.examples/ok/ready-worker");
+    let mut body = e["body"].clone();
+    body["notify_parts"] = json!(author);
+    let about = About {
+        repo: Some("hgl-ai".into()),
+        issue: Some(FIRST),
+        ask: Some("ask-1".into()),
+        ..About::default()
+    };
+    let not_run = Draft::new("evt.builder.not_run", body.clone())
+        .id("not-run-1")
+        .about(about);
+    let place = builder.publish(not_run).await.unwrap().place.seq;
+    let mut seat = example("state/doc.state.seat.v2.examples/ok/v3-worker-bound");
+    seat["parts"] = json!(author);
+    seat["task"] = json!({"repo":"hgl-ai","issue":FIRST});
+    seat["folded"] = json!({"place":place,"id":"not-run-1"});
+    seat["waits"] = json!({"on":"build","since":"20261220T100100Z","ask":"ask-1",
+        "result":"not-run","reason":body["reason"],"build_id":body["id"]});
+    let key = format!("doc.state.seat.{}", author.key().unwrap());
+    played.state.doc_create(&key, seat).await.unwrap();
+
+    let (ask, d) = next(&mut asks).await;
+    assert_eq!(ask.env.kind, "req.builder.again");
+    assert_eq!(ask.body, json!({"id":body["id"]}));
+    let mut reply = Reply::accepted();
+    reply.value = Some(json!({"id":"20261220-100300-ab0008"}));
+    let reply = reply.body(&ask.env.id);
+    builder.answer(&ask, reply).await.unwrap();
+    d.ack().await.unwrap();
+    // It has the answer once nothing is listed any more.
+    let hub = live.connect("coordinator", Arc::new(UtcClock)).await;
+    let mut waits = hub
+        .unwrap()
+        .doc_watch("doc.coordinator.reruns")
+        .await
+        .unwrap();
+    while waits.next().await.unwrap().unwrap().value["asks"] != json!([]) {}
+    assert!(decided(&live, "escalate").await.is_empty());
 }
 
 /// State can be behind the coordinator. The label is done with all the same,

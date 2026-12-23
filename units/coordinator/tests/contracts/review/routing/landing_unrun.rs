@@ -1,0 +1,358 @@
+//! A gate that was not run is asked for again by the coordinator itself, by
+//! the operator's word, or by a new Ready of the same head (#3908).
+use super::*;
+use hgl_ai_kit::{
+    Level,
+    way::{Override, WayOutcome},
+};
+use std::collections::BTreeSet;
+
+fn told(p: &Player) -> Vec<String> {
+    let said = decisions(p, "escalate").into_iter();
+    said.map(|m| m.body["reason"].as_str().unwrap().to_owned())
+        .collect()
+}
+/// What `why` shows of each wait.
+fn waits(p: &Player) -> Vec<String> {
+    let mut said = decisions(p, "park");
+    said.retain(|m| m.body["rule"] == "not-run");
+    said.iter()
+        .map(|m| m.body["reason"].as_str().unwrap().to_owned())
+        .collect()
+}
+async fn health(ctx: &Ctx, d: &Dispatch) -> (Level, String) {
+    let mut checks = d.checks(ctx).await;
+    checks.retain(|c| c.name == "not-run");
+    let check = checks.pop().unwrap();
+    (check.level, check.detail)
+}
+fn seconds(n: i64) -> chrono::Duration {
+    chrono::Duration::seconds(n)
+}
+/// The lander ends the newest ask, since its gate was not run.
+async fn ends(p: &Player, ctx: &Ctx, seq: u64) {
+    let no = re(p, no_gate(seq));
+    queue(p, None).await;
+    // The second is the same event again, or one after a restart.
+    give(ctx, &no).await;
+    give(ctx, &no).await;
+}
+/// Run the watch until it wakes the change, and hand the wake over.
+async fn woken(p: &Player, ctx: &Ctx, n: usize) {
+    let all = || {
+        let mut found = decisions(p, "again");
+        found.retain(|m| m.body["rule"] == "land-again");
+        found
+    };
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    p.hub.until(|_| all().len() >= n).await;
+    watch.abort();
+    give(ctx, all().last().unwrap()).await;
+}
+/// Every try fails until none is left.
+async fn used_up(p: &Player, ctx: &Ctx) {
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        ends(p, ctx, 42 + 2 * n as u64).await;
+        p.clock.advance(seconds(wait));
+        give(ctx, &changed(43 + 2 * n as u64)).await;
+        assert_eq!(asked(p).len(), n + 2);
+        assert!(told(p).is_empty());
+    }
+    ends(p, ctx, 48).await;
+}
+
+#[tokio::test]
+async fn each_try_waits_twice_as_long_and_then_the_controller_is_told_once() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+        ends(&p, &ctx, 42 + 2 * n as u64).await;
+        assert_eq!(waits(&p).len(), n + 1);
+        let said = waits(&p).pop().unwrap();
+        assert!(
+            said.starts_with("nothing runs: the gate was not run"),
+            "{said}"
+        );
+        assert!(said.ends_with(&format!("try {} of 3", n + 1)), "{said}");
+        let (level, detail) = health(&ctx, &lands()).await;
+        assert_eq!(level, Level::Ok);
+        assert!(
+            detail.contains("nothing runs for demo#12 until"),
+            "{detail}"
+        );
+        // No event asks before the time.
+        p.clock.advance(seconds(wait - 1));
+        give(&ctx, &changed(43 + 2 * n as u64)).await;
+        assert_eq!(asked(&p).len(), n + 1);
+        p.clock.advance(seconds(1));
+        woken(&p, &ctx, n + 1).await;
+        assert_eq!(asked(&p).len(), n + 2);
+        assert!(!health(&ctx, &lands()).await.1.contains("nothing runs"));
+    }
+    ends(&p, &ctx, 48).await;
+    p.clock.advance(seconds(86_400));
+    for seq in [49, 50] {
+        give(&ctx, &changed(seq)).await;
+    }
+    let said = told(&p);
+    assert_eq!((said.len(), asked(&p).len()), (1, 4));
+    let hand = "hgl-ai coordinator override step demo#12 land --reason TEXT";
+    for part in [&build(48), "no builder", "again 3 times", hand] {
+        assert!(said[0].contains(part), "{part}: {}", said[0]);
+    }
+    // No review was asked for again, and each step took the last one's place.
+    assert_eq!(asks(&p).len(), 1);
+    let steps = decisions(&p, "land");
+    for pair in steps.windows(2) {
+        assert_eq!(pair[1].body["supersedes"], json!(pair[0].env.id));
+    }
+
+    // A moved `main` still asks at once, but nobody is told a second time.
+    give(&ctx, &status(51, LATER)).await;
+    assert_eq!(asked(&p).len(), 5);
+    ends(&p, &ctx, 52).await;
+    p.clock.advance(seconds(86_400));
+    give(&ctx, &changed(53)).await;
+    assert_eq!((told(&p).len(), asked(&p).len()), (1, 5));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_moved_main_asks_at_once_and_counts_as_a_try() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    ends(&p, &ctx, 42).await;
+    give(&ctx, &changed(43)).await;
+    assert_eq!(asked(&p).len(), 1);
+    give(&ctx, &status(44, LATER)).await;
+    assert_eq!(asked(&p).len(), 2);
+    let mut no = re(&p, no_gate(45));
+    no.body["main"] = json!(LATER);
+    queue(&p, None).await;
+    give(&ctx, &no).await;
+    assert!(waits(&p).pop().unwrap().ends_with("try 2 of 3"));
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The operator's second case in #3908: the review of this head is there from
+/// the round before.
+#[tokio::test]
+async fn a_new_ready_of_the_same_head_goes_straight_to_the_landing() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    used_up(&p, &ctx).await;
+    assert_eq!(told(&p).len(), 1);
+    let again = ready(50, HEAD, Some(40));
+    for _ in 0..2 {
+        give(&ctx, &again).await;
+        assert_eq!((asked(&p).len(), asks(&p).len()), (5, 1));
+        queue(&p, asked(&p).last()).await;
+    }
+    // It begins the count anew.
+    ends(&p, &ctx, 51).await;
+    assert!(waits(&p).pop().unwrap().ends_with("try 1 of 3"));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_gate_whose_request_the_builder_refused_is_asked_again_the_same_way() {
+    let file = HostFile::new("not-run-tries");
+    file.set("not_run_tries = 1");
+    let (mut p, unit, ctx, _a) = queued(|r| {
+        carries(r);
+        r["stall_limits"]["not_run_wait"] = json!("5m");
+    })
+    .await;
+    let d = file.start(lands());
+    let done = async |m: &Message| assert_eq!(d.handle(&ctx, m).await, Handled::Done);
+    let ends = async |seq| {
+        let mut no = re(&p, no_gate(seq));
+        no.body.as_object_mut().unwrap().remove("ids");
+        queue(&p, None).await;
+        done(&no).await;
+    };
+    ends(42).await;
+    p.clock.advance(seconds(299));
+    done(&changed(43)).await;
+    assert_eq!(asked(&p).len(), 1);
+    let shown = health(&ctx, &d).await.1;
+    assert!(shown.starts_with("asked again after 300 s"), "{shown}");
+    assert!(shown.contains("1 tries"), "{shown}");
+    p.clock.advance(seconds(1));
+    done(&changed(44)).await;
+    assert_eq!((asked(&p).len(), told(&p).len()), (2, 0));
+    ends(45).await;
+    let said = told(&p);
+    assert_eq!(said.len(), 1);
+    assert!(
+        said[0].contains("the builder refused its request"),
+        "{}",
+        said[0]
+    );
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_cut_at_each_write_of_a_wait_and_its_end_gives_one_ask() {
+    let mut cuts = 0;
+    for point in [
+        "doc.coordinator.pool",
+        "doc.coordinator.asks",
+        "evt.coordinator.decision",
+        "req.lander.land",
+    ] {
+        for due in [false, true] {
+            for after in 0.. {
+                let (mut p, unit, ctx, _a) = queued(carries).await;
+                let no = re(&p, no_gate(42));
+                queue(&p, None).await;
+                let mut m = no;
+                if due {
+                    give(&ctx, &m).await;
+                    p.clock.advance(seconds(60));
+                    m = changed(43);
+                }
+                p.hub.cut(point, after);
+                if lands().handle(&ctx, &m).await == Handled::Done {
+                    break;
+                }
+                cuts += 1;
+                give(&ctx, &m).await;
+                let last = usize::from(due) + 1;
+                let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
+                assert_eq!(ids.len(), last, "{point} {after}");
+                assert_eq!(decisions(&p, "land").len(), last, "{point} {after}");
+                assert_eq!((waits(&p).len(), told(&p).len()), (1, 0));
+                keeps_contracts(&mut p, &unit);
+            }
+        }
+    }
+    assert!(cuts >= 6, "{cuts}");
+}
+
+fn wants(id: &str, pr: u64, head: &str) -> Message {
+    let e = json!({
+        "env":{"id":id,"kind":"req.coordinator.override","v":2,"time":"20261218T170000Z",
+            "sender":"operator","until":"20261218T170500Z"},
+        "body":{"way":"step","item":{"repo":"demo","issue":12,"pr":pr,"head":head},
+            "value":{"step":"land"},"reason":"the disk is free again"}
+    });
+    Message::decode(&serde_json::to_vec(&e).unwrap(), Place::new("REQ", 1)).unwrap()
+}
+async fn take(ctx: &Ctx, m: &Message) -> Result<(), String> {
+    let ov: Override = serde_json::from_value(m.body.clone()).unwrap();
+    match lands().way(ctx, m, &ov).await {
+        WayOutcome::Done(done) => {
+            assert!(done.set_aside.is_empty());
+            Ok(())
+        }
+        WayOutcome::Refused(why) => Err(why),
+    }
+}
+
+#[tokio::test]
+async fn the_operator_asks_for_the_landing_again_without_a_new_review() {
+    let (mut p, unit, ctx, _a) = queued(carries).await;
+    let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
+    assert!(why.contains("in the queue of the lander"), "{why}");
+    used_up(&p, &ctx).await;
+    for (pr, head) in [(40, NEXT), (41, HEAD)] {
+        let why = take(&ctx, &wants("ov-2", pr, head)).await.unwrap_err();
+        assert!(why.contains(&format!("it is #40 at {HEAD}")), "{why}");
+    }
+    assert_eq!(asked(&p).len(), 4);
+
+    let ask = wants("ov-3", 40, HEAD);
+    take(&ctx, &ask).await.unwrap();
+    queue(&p, asked(&p).last()).await;
+    // The same request is the same step.
+    take(&ctx, &ask).await.unwrap();
+    assert_eq!((asked(&p).len(), asks(&p).len()), (5, 1));
+    let step = decisions(&p, "land").pop().unwrap();
+    assert_eq!(step.body["rule"], "override");
+    assert_eq!(step.body["override"], json!({"request":"ov-3"}));
+    let reason = step.body["reason"].as_str().unwrap();
+    assert!(
+        reason.ends_with("the operator: the disk is free again"),
+        "{reason}"
+    );
+    // Its tries are counted anew.
+    ends(&p, &ctx, 60).await;
+    assert!(waits(&p).pop().unwrap().ends_with("try 1 of 3"));
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_landing_is_not_asked_for_against_an_answer_that_stands() {
+    for (end, part) in [
+        (
+            refusal(42, "checks_failed", "BLOCKED", false),
+            "its gate failed",
+        ),
+        (dropped(42), "dropped this head"),
+        (landed(42), "the task is over"),
+    ] {
+        let (p, _, ctx, _a) = queued(carries).await;
+        let end = if end.env.kind == "evt.lander.landed" {
+            end
+        } else {
+            re(&p, end)
+        };
+        queue(&p, None).await;
+        give(&ctx, &end).await;
+        let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
+        assert!(why.contains(part), "{part}: {why}");
+        assert_eq!(asked(&p).len(), 1);
+    }
+    // No review holds, so no landing was ever asked for.
+    let (p, unit, ctx, m) = setup_route(14, true, false).await;
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
+    assert!(why.contains("no landing was asked for"), "{why}");
+
+    // The rules ask for another review meanwhile, and the request ends there.
+    let (p, _, ctx, _a) = queued(|_| ()).await;
+    ends(&p, &ctx, 42).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let paths = r["review"]["rule"][0]["path"].as_array_mut().unwrap();
+        paths.remove(0);
+        for path in paths {
+            path["stage"].as_array_mut().unwrap().truncate(1);
+        }
+    })
+    .await;
+    let why = take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap_err();
+    assert!(why.contains("no longer holds"), "{why}");
+    assert_eq!(asked(&p).len(), 1);
+    assert!(
+        standing(&ctx).await["routing"]["land"]
+            .get("wanted")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_cut_step_to_land_is_finished_once() {
+    let mut cuts = 0;
+    for point in [
+        "doc.coordinator.pool",
+        "evt.coordinator.decision",
+        "req.lander.land",
+    ] {
+        for after in 0.. {
+            let (p, _, ctx, _a) = queued(carries).await;
+            ends(&p, &ctx, 42).await;
+            let calls = p.hub.sent_calls().len();
+            p.hub.cut(point, after);
+            // The step tries again by itself.
+            take(&ctx, &wants("ov-1", 40, HEAD)).await.unwrap();
+            let ids: BTreeSet<_> = asked(&p).into_iter().map(|m| m.env.id).collect();
+            assert_eq!(ids.len(), 2, "{point} {after}");
+            assert_eq!(decisions(&p, "land").len(), 2, "{point} {after}");
+            assert!(p.hub.sent_calls().len() > calls);
+            cuts += 1;
+            if after == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(cuts, 12);
+}
