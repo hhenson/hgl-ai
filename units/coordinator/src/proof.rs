@@ -166,6 +166,8 @@ fn identity(m: &Message, t: &Task, signoff: bool) -> Result<Seat, &'static str> 
 pub(crate) struct Objection {
     pub seq: u64,
     pub reviewer: String,
+    /// The reviewer's role, which names its stage.
+    pub role: String,
     pub model: String,
     pub summary: String,
 }
@@ -179,8 +181,22 @@ impl Seen {
                 .as_ref()
                 .map(Seat::written)
                 .unwrap_or_default(),
+            role: self.role().unwrap_or_default().to_owned(),
             model: single_line(&self.model, model_bytes),
             summary: self.evidence.clone(),
+        }
+    }
+
+    /// Its EVT place.
+    pub fn place(&self) -> u64 {
+        self.seq
+    }
+
+    /// The role of the worker that gave it.
+    pub fn role(&self) -> Option<&str> {
+        match &self.reviewer {
+            Some(Seat::Worker { role, .. }) => Some(role),
+            _ => None,
         }
     }
 
@@ -838,6 +854,44 @@ impl Checked<'_> {
             .max()
     }
 
+    /// The keys of the reviewers with a receipt on this PR, at any head.
+    pub fn reviewers(&self) -> BTreeSet<String> {
+        let seats = self.past.iter().filter_map(|s| s.reviewer.as_ref());
+        seats.filter_map(|seat| seat.key().ok()).collect()
+    }
+
+    /// Whether this reviewer has a receipt of this visit after that EVT place.
+    pub fn answered_after(&self, reviewer: &Seat, at: u64) -> bool {
+        let key = reviewer.key().ok();
+        self.receipts
+            .iter()
+            .any(|r| r.carry == Carry::Exact && r.seq > at && Some(&r.seat) == key.as_ref())
+    }
+
+    /// The round in which this reviewer answers a dispute of these findings of
+    /// its own, at the head where it found them.
+    pub fn stamp_dispute(
+        &self,
+        reviewer: &Seat,
+        c: &Candidate,
+        task: &Task,
+        findings: &BTreeSet<u64>,
+    ) -> Value {
+        let mine = self
+            .past
+            .iter()
+            .filter(|s| s.reviewer.as_ref() == Some(reviewer));
+        let heads: BTreeSet<_> = mine.clone().map(|s| &s.head).collect();
+        let disputed: Vec<_> = mine
+            .filter(|s| s.head == c.head && findings.contains(&s.seq))
+            .copied()
+            .collect();
+        match disputed.iter().max_by_key(|s| s.seq) {
+            Some(latest) => round(heads.len() + 1, latest, disputed.clone(), c, task),
+            None => json!({"round":1}),
+        }
+    }
+
     pub fn stamp(&self, reviewer: &Seat, c: &Candidate, task: &Task) -> Value {
         let mine = self
             .past
@@ -847,20 +901,22 @@ impl Checked<'_> {
         let Some(latest) = mine.max_by_key(|s| s.seq) else {
             return json!({"round":1});
         };
-        let mut findings: Vec<_> = self
-            .past
-            .iter()
-            .filter(|s| s.head == latest.head && s.verdict == "findings")
-            .collect();
-        findings.sort_by_key(|s| s.seq);
-        let findings: Vec<_> = findings
-            .iter()
-            .take(6) // note.review.v2 holds at most six.
-            .map(|s| {
-                json!({"seq":s.seq,"reviewer":s.reviewer,
-            "link":format!("{}#{}",task.repo,c.pr),"text":s.evidence})
-            })
-            .collect();
-        json!({"round":heads.len()+1,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
+        let found = self.past.iter().copied();
+        let found = found.filter(|s| s.head == latest.head && s.verdict == "findings");
+        round(heads.len() + 1, latest, found.collect(), c, task)
     }
+}
+
+/// A round after the first, with the findings that it is to check.
+fn round(n: usize, latest: &Seen, mut findings: Vec<&Seen>, c: &Candidate, task: &Task) -> Value {
+    findings.sort_by_key(|s| s.seq);
+    let findings: Vec<_> = findings
+        .iter()
+        .take(6) // note.review.v2 holds at most six.
+        .map(|s| {
+            json!({"seq":s.seq,"reviewer":s.reviewer,
+            "link":format!("{}#{}",task.repo,c.pr),"text":s.evidence})
+        })
+        .collect();
+    json!({"round":n,"earlier":latest.head,"earlier_scope":[latest.main,latest.base],"findings":findings})
 }

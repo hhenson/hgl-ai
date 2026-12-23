@@ -33,7 +33,7 @@ pub struct Tuning {
     /// Bytes of the decoder's error for review rows it cannot read.
     pub policy_error_bytes: usize,
     /// Bytes of one review's evidence, or of its limitations, in a
-    /// send-back's note.
+    /// send-back's note, and of the author's text in a review's.
     pub sendback_evidence_bytes: usize,
     /// Bytes of a whole send-back text, as its note encodes it.
     pub sendback_note_bytes: usize,

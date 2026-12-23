@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 mod ask_again;
 mod contract_read;
+mod dispute;
 mod quota;
 mod report;
 mod rerun;
@@ -51,9 +52,12 @@ pub(super) struct Routing {
     #[serde(default)]
     sendback: Option<Order>,
     // Each Ready folded after its head was sent back, with that order, until
-    // its wait is on record.
+    // it opens a dispute or its wait is on record.
     #[serde(default)]
     pub(super) repeated: Vec<(u64, String)>,
+    // The findings that the author disputes or has disputed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disputes: Vec<dispute::Dispute>,
     waiting: Option<Waiting>,
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
@@ -136,6 +140,11 @@ struct Intent {
     conflict: Option<String>,
     stamp: Option<Value>,
     answered: Option<u64>,
+    // The author's words that go with a later round's request. A second Ready
+    // at the head does not make another request of it, so no plan has them and
+    // no comparison counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    words: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -207,6 +216,14 @@ impl Intent {
             conflict: None,
             stamp: None,
             answered: None,
+            words: None,
+        }
+    }
+    /// As it was planned, before the author's words were read for it.
+    fn planned(&self) -> Self {
+        Self {
+            words: None,
+            ..self.clone()
         }
     }
     fn escalate(c: &Candidate, rules: &Rules, why: Why, max_bytes: usize) -> Self {
@@ -231,7 +248,7 @@ impl Order {
             "park" => {
                 return old.action == want.action && old.pr == want.pr && old.head == want.head;
             }
-            _ => return old == want,
+            _ => return old.planned() == *want,
         }
         // The diagnostic may evolve as evidence arrives. Replay the
         // original decision and note until this missing step changes.
@@ -308,6 +325,12 @@ impl Order {
         let again = self.again.as_ref().map(ask_again::Again::text);
         let mut body = json!({"text":format!("[coord] {title} {}#{} at {}. {}{}",
             t.repo,i.pr,i.head,i.reason,again.unwrap_or_default())});
+        if let Some(words) = &i.words
+            && let Value::String(text) = &mut body["text"]
+        {
+            text.push('\n');
+            text.push_str(words);
+        }
         if let Some(stamp) = &i.stamp {
             body["review"] = stamp.clone()
         }
@@ -327,6 +350,34 @@ impl Order {
             ..self.about(t)
         })
     }
+}
+
+/// The clean receipt that this binding could give.
+fn prospect(
+    row: &Row,
+    pool: &Pool<'_>,
+    w: &Worker,
+    key: &str,
+    b: &Binding,
+) -> Result<Receipt, String> {
+    let model = b.model.as_deref().ok_or("no reviewer model")?;
+    let family = pool.rules.family(model)?;
+    b.account.as_ref().ok_or("no reviewer account")?;
+    Ok(Receipt {
+        seq: u64::MAX,
+        seat: key.into(),
+        family: family.into(),
+        model: model.into(),
+        effort: row.proofs.effort(w, b, family, pool.snapshot),
+        runtime: KnownFact::Unknown("not recorded by receipt".into()),
+        proof: ProofFact::Proven {
+            kind: Proof::Bridge,
+            note: None,
+        },
+        main: MainFact::Current,
+        carry: Carry::Exact,
+        verdict: "clean".into(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -399,24 +450,7 @@ fn plan_item(
             let seat = w.seat();
             let key = seat.key()?;
             let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
-                let model = b.model.as_deref().ok_or("no reviewer model")?;
-                let family = pool.rules.family(model)?;
-                b.account.as_ref().ok_or("no reviewer account")?;
-                let prospective = Receipt {
-                    seq: u64::MAX,
-                    seat: key.clone(),
-                    family: family.into(),
-                    model: model.into(),
-                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
-                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
-                    proof: ProofFact::Proven {
-                        kind: Proof::Bridge,
-                        note: None,
-                    },
-                    main: MainFact::Current,
-                    carry: Carry::Exact,
-                    verdict: "clean".into(),
-                };
+                let prospective = prospect(row, pool, &w, &key, b)?;
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
@@ -611,11 +645,17 @@ impl Dispatch {
         Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
         Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
-        // Only a new head goes on after a send-back. Say so once for each
-        // later Ready, so that none vanishes.
-        if !j.row.routing.repeated.is_empty() {
-            for (ready, order) in std::mem::take(&mut j.row.routing.repeated) {
-                crate::wake::sent_back(hub, task, ready, &order).await?;
+        // A Ready that can dispute the send-back is kept until its change is
+        // judged below. Any other waits for a new head. Say so once for each,
+        // so that none vanishes.
+        let later = std::mem::take(&mut j.row.routing.repeated);
+        let (kept, waits): (Vec<_>, Vec<_>) = later
+            .into_iter()
+            .partition(|(_, order)| j.row.disputable(order));
+        j.row.routing.repeated = kept;
+        if !waits.is_empty() {
+            for (ready, order) in &waits {
+                crate::wake::sent_back(hub, task, *ready, order).await?;
             }
             rev = j.save(hub, Some(rev)).await?;
         }
@@ -652,6 +692,10 @@ impl Dispatch {
         let mut early = false;
         // What usage holds back, while a request waits that ran out of it.
         let mut spent = BTreeSet::new();
+        // The reviewers that this is no first round for, and the place of the
+        // Ready that a review asked for now is for.
+        let mut known_reviewers = BTreeSet::new();
+        let mut said_at = 0;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
@@ -722,6 +766,31 @@ impl Dispatch {
             };
             let base = main.or(assumed.as_deref());
             let checked = check(base, None);
+            if !j.row.routing.repeated.is_empty() {
+                let found = j.row.disputes(c, checked.as_ref().ok(), (known, newer));
+                let later = std::mem::take(&mut j.row.routing.repeated);
+                if let Some(found) = found {
+                    // The send-back gives way to the reviewer's answer.
+                    if let Some(order) = j.row.routing.sendback.take()
+                        && !order.sent
+                    {
+                        j.row.sent_back(&order);
+                    }
+                    j.row.routing.disputes.extend(found);
+                } else {
+                    for (ready, order) in &later {
+                        crate::wake::sent_back(hub, task, *ready, order).await?;
+                    }
+                }
+                j.save(hub, Some(rev)).await?;
+                return Box::pin(self.routed(hub, task, trigger)).await;
+            }
+            let dispute = checked.as_ref().ok();
+            let dispute = dispute.and_then(|f| j.row.routing.dispute(visit.as_ref(), task, f));
+            said_at = dispute.map_or(c.ready_at, |d| d.ready);
+            if let Ok(facts) = &checked {
+                known_reviewers = facts.reviewers();
+            }
             if sendback.is_none() {
                 let objections: Vec<_> = checked
                     .as_ref()
@@ -729,6 +798,7 @@ impl Dispatch {
                     .filter(|facts| !facts.conflict)
                     .map(|facts| {
                         let found = facts.objections.iter();
+                        let found = found.filter(|s| !j.row.routing.in_dispute(s.place()));
                         found
                             .map(|s| s.objection(tuning.review_value_bytes))
                             .collect()
@@ -792,7 +862,7 @@ impl Dispatch {
             // Ask the lander before another review of what may still carry.
             let reviewed = [None, Some(denied)]
                 .into_iter()
-                .filter(|_| sendback.is_none())
+                .filter(|_| sendback.is_none() && dispute.is_none())
                 .filter_map(|carry| check(base, carry).ok())
                 .find(|facts| {
                     let held = contract_read::held(read, facts);
@@ -814,6 +884,9 @@ impl Dispatch {
                     // What goes back asks for no further review.
                     if sendback.is_some() && !facts.conflict {
                         return Ok(None);
+                    }
+                    if let Some(d) = dispute {
+                        return Ok(Some(dispute::ask(&j.row, c, d, &facts, &pool, &tuning)));
                     }
                     let open = facts.open_finding.then(|| facts.last_finding()).flatten();
                     let next = match &doc {
@@ -983,6 +1056,14 @@ impl Dispatch {
                     Some(o) if o.sent || hub.fetch(&o.id).await?.is_some() => Some(o.id.clone()),
                     _ => None,
                 };
+                let mut want = want;
+                if let Some(i) = &mut want
+                    && i.action == "review"
+                    && let Some(Ok(to)) = i.recipient.as_ref().map(Seat::key)
+                    && known_reviewers.contains(&to)
+                {
+                    i.words = Some(dispute::words(hub, said_at, &i.head, &tuning).await?);
+                }
                 let next = want.map(|intent| {
                     let bind = intent.reviewer.as_ref().is_some_and(|(w, b)| {
                         snapshot.workers.get(w).and_then(|h| h.current.as_ref()) != Some(b)
@@ -1045,7 +1126,7 @@ impl Dispatch {
                     *j.row.routing.slot(slot) = None;
                     let waits = j.row.routing.waiting.is_some();
                     if reviewing && waits {
-                        j.row.routing.blocked = Some((order.revision, order.intent));
+                        j.row.routing.blocked = Some((order.revision, order.intent.planned()));
                     } else if why == LATE || (!reviewing && !waits && why.is_empty()) {
                         // No later event tries this again. The next delivery
                         // makes a new pick under its own request.
