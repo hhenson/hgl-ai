@@ -62,6 +62,21 @@ impl OneMore {
         if m.env.kind != "evt.bridge.turn" {
             return;
         }
+        let implementor = b["seat"] == json!(task.worker("impl").seat());
+        if implementor && self.head_at < m.place.seq {
+            // Where the turn before it ended: the head of a turn that was given
+            // while that could not be read.
+            let known = match b["phase"].as_str() {
+                Some("round-end-done") => &b["end_head"],
+                _ => &b["start_head"],
+            };
+            if let Some(known) = known.as_str() {
+                let unread = |g: &&mut Given| g.role == "impl" && g.head.is_none();
+                for g in self.given.iter_mut().filter(unread) {
+                    g.head = Some(known.to_owned());
+                }
+            }
+        }
         match b["phase"].as_str() {
             // A round end that runs alone takes up no note, and the worker
             // still stands.
@@ -70,7 +85,7 @@ impl OneMore {
                     .retain(|s| s.trigger > m.place.seq || json!(s.worker.seat()) != b["seat"]);
             }
             Some("ended" | "failed" | "round-end-done")
-                if self.head_at < m.place.seq && b["seat"] == json!(task.worker("impl").seat()) =>
+                if implementor && self.head_at < m.place.seq =>
             {
                 self.head_at = m.place.seq;
                 self.head = b["end_head"].as_str().map(str::to_owned);
@@ -86,6 +101,13 @@ impl OneMore {
             let other = g.head.as_deref().zip(head).is_some_and(|(a, b)| a != b);
             g.role == role && !other
         })
+    }
+
+    /// Whether what a worker says at this place, in a turn that is not over, is
+    /// judged only once that turn's end gives its head.
+    pub(super) fn waits_for_head(&self, worker: &Worker, at: u64) -> bool {
+        let given = self.given.iter().any(|g| g.role == worker.role);
+        worker.role == "impl" && given && self.head_at < at
     }
 
     /// The decision of the first turn given that this picks.
@@ -120,12 +142,14 @@ impl Row {
     }
 
     /// Keep that this worker stands still, and say who decides what is next.
+    /// The controller gives no turn while the repository is not `served`.
     pub(super) fn stalled(
         &mut self,
         trigger: u64,
         worker: &Worker,
         (binding, turn): (u64, Option<String>),
         to: Option<Seat>,
+        served: bool,
     ) -> Decides {
         if self.one_more.used(&worker.role, self.head_of(worker)) {
             return Decides::Owner;
@@ -146,7 +170,11 @@ impl Row {
             turn,
             order,
         });
-        Decides::Again(to)
+        if served {
+            Decides::Again(to)
+        } else {
+            Decides::Control(Some(to))
+        }
     }
 }
 
@@ -229,6 +257,9 @@ impl Dispatch {
             Ok(ask) => ask,
             Err(why) => return Reply::refused(why),
         };
+        if let Some(why) = self.not_served(&ask.task) {
+            return Reply::refused(why);
+        }
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {

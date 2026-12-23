@@ -30,6 +30,16 @@ pub(in crate::dispatch) struct Report {
     /// nobody is sent a note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     owner: bool,
+    /// It is told once this turn's end gives the head that it is judged at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held: Option<Held>,
+}
+
+/// The turn in which a worker said that it is blocked.
+#[derive(Serialize, Deserialize)]
+struct Held {
+    turn: String,
+    binding: u64,
 }
 
 /// Who is to act on what is told.
@@ -147,6 +157,37 @@ impl Row {
             r.at >= at && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
         });
         !back && !refused
+    }
+
+    /// Judge what waits for the end of this turn, which gives the head. A later
+    /// turn does as well: the end was lost.
+    fn judge_held(&mut self, m: &Message, served: bool, tuning: &Tuning) {
+        let b = &m.body;
+        for i in 0..self.reports.len() {
+            let r = &self.reports[i];
+            let Some(held) = &r.held else {
+                continue;
+            };
+            let same = b["id"] == held.turn.as_str();
+            let over = match b["phase"].as_str() {
+                Some("ended" | "failed") => same,
+                Some("started") => {
+                    !same && r.trigger < m.place.seq && b["seat"] == json!(r.worker.seat())
+                }
+                _ => false,
+            };
+            if !over {
+                continue;
+            }
+            let (trigger, worker, to) = (r.trigger, r.worker.clone(), r.to.clone());
+            let of = (held.binding, Some(held.turn.clone()));
+            let decides = self.stalled(trigger, &worker, of, to, served);
+            let r = &mut self.reports[i];
+            r.held = None;
+            if let Decides::Owner = decides {
+                r.pass_to_owner(tuning);
+            }
+        }
     }
 
     /// What starts the work again that this worker's settled turn left. None if
@@ -319,16 +360,11 @@ impl Report {
                 .collect(),
         };
         let owner = matches!(decides, Decides::Owner);
-        // First, since a reader can cut the reason.
-        let mut reason = if owner {
-            format!("{USED}: {what}")
-        } else {
-            what
-        };
+        let mut reason = what;
         for (k, v) in &said {
             reason += &format!("; {k}: {v}");
         }
-        Self {
+        let mut report = Self {
             trigger,
             rule: rule.into(),
             head,
@@ -337,13 +373,26 @@ impl Report {
                 Decides::Control(to) => to,
                 Decides::Owner => None,
             },
-            owner,
+            owner: false,
+            held: None,
             // Masked above. Its escapes must not be escaped again.
             reason: crate::redact::bound(reason, tuning.escalation_bytes),
             text: fit(title, &[item], tuning.sendback_note_bytes.min(ESCALATION)),
             worker,
             decided: false,
+        };
+        if owner {
+            report.pass_to_owner(tuning);
         }
+        report
+    }
+
+    fn pass_to_owner(&mut self, tuning: &Tuning) {
+        self.to = None;
+        self.owner = true;
+        // First, since a reader can cut the reason.
+        let reason = format!("{USED}: {}", self.reason);
+        self.reason = crate::redact::bound(reason, tuning.escalation_bytes);
     }
 
     pub(super) fn id(&self) -> String {
@@ -398,13 +447,20 @@ impl Dispatch {
         m: &Message,
     ) -> Result<()> {
         let trigger = m.place.seq;
-        if m.body["phase"] == "started" {
+        let tuning = self.tuning.get();
+        let served = !self.landing.followed(&row.task.repo);
+        let started = m.body["phase"] == "started";
+        if started {
+            row.judge_held(m, served, &tuning);
             // It goes on, so a note that is still kept back says nothing new.
             row.reports.retain(|r| {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
         }
         row.one_more.observe(&row.task, m);
+        if !started {
+            row.judge_held(m, served, &tuning);
+        }
         row.ended_clean(m)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
             return Ok(());
@@ -466,6 +522,7 @@ impl Dispatch {
         {
             return Ok(());
         }
+        let mut held = None;
         let decides = if let Halt::Refused = halt {
             Decides::Control(None)
         } else {
@@ -474,11 +531,22 @@ impl Dispatch {
                 _ => m.body["id"].as_str().map(str::to_owned),
             };
             let to = control(&rules(hub).await?, "controller");
-            row.stalled(trigger, &worker, (binding, turn), to)
+            // The turn can still move the head.
+            let waits = matches!(halt, Halt::Blocked);
+            if waits && row.one_more.waits_for_head(&worker, trigger) {
+                held = turn.clone().map(|turn| Held { turn, binding });
+            }
+            match to {
+                Some(to) if held.is_some() && served => Decides::Again(to),
+                to if held.is_some() => Decides::Control(to),
+                to => row.stalled(trigger, &worker, (binding, turn), to, served),
+            }
         };
-        let tuning = self.tuning.get();
         let halted = Halted::read(m, worker, halt, &doc);
-        row.reports.push(Report::new(halted, decides, &tuning));
+        row.reports.push(Report {
+            held,
+            ..Report::new(halted, decides, &tuning)
+        });
         Ok(())
     }
 
@@ -493,6 +561,10 @@ impl Dispatch {
         while at < j.row.reports.len() {
             let report = &j.row.reports[at];
             let over = j.row.work.ended;
+            if report.held.is_some() && !over {
+                at += 1;
+                continue;
+            }
             if !report.decided {
                 let decision = report.decision();
                 if !over && published(hub, &decision, None).await?.is_none() {

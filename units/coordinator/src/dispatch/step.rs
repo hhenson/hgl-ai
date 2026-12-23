@@ -221,11 +221,8 @@ impl Dispatch {
             Ok(ask) => ask,
             Err(why) => return WayOutcome::Refused(why),
         };
-        if self.landing.followed(&ask.task.repo) {
-            return WayOutcome::Refused(format!(
-                "the landing settings say that {} is followed: v3 starts and lands nothing there",
-                ask.task.repo
-            ));
+        if let Some(why) = self.not_served(&ask.task) {
+            return WayOutcome::Refused(why);
         }
         let tuning = self.tuning.get();
         let mut last = String::new();
@@ -255,6 +252,16 @@ impl Dispatch {
             ));
         }
         WayOutcome::Refused(self.no_outcome(hub, &ask.task, last).await)
+    }
+
+    /// Why no step is taken for a task of this repository, if none is.
+    pub(super) fn not_served(&self, task: &Task) -> Option<String> {
+        self.landing.followed(&task.repo).then(|| {
+            format!(
+                "the landing settings say that {} is followed: v3 starts and lands nothing there",
+                task.repo
+            )
+        })
     }
 
     /// What is said of a step whose outcome is not known after its tries.

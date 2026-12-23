@@ -157,7 +157,8 @@ the lists in force. An operator's step is not held to them (see below).
 A repository whose row in the landing settings says `followed = true` is not
 served (#3110): another lander lands there. Its events are folded, and a landing
 ends its task, but no task starts, no review, signoff or landing is asked for,
-no review input is published and an operator's step is refused. Without the line
+no review input is published, and an operator's step and the controller's one
+more turn are refused. Without the line
 it is served. The health check `followed` names each repository of the settings
 as `followed` or `served`, so a mistyped line shows as `served`. The settings are
 read at the start of the service.
@@ -233,8 +234,8 @@ failures (hgl-ai#3833).
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
-| `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
-| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open, or a bind that got no answer, is tried again |
+| `step_tries` | 3 | 1 to 100 | Tries of one step of the operator or the controller while its outcome is not known. Each can wait `bind_seconds` |
+| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until such a step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
@@ -623,10 +624,15 @@ It is refused, with the reason, if
 - it was answered before, or a later turn of the worker for a note has started,
   the worker was bound again, or its review request was replaced;
 - the worker had such a turn at this head before;
-- a turn of the worker runs, its last note is not over, or the task is over.
+- a turn of the worker runs, its last note is not over, or the task is over;
+- the landing settings follow the repository. The controller is still told of a
+  worker there, and the text names no command.
 
 An implementor's head is where its last turn ended, a reviewer's the one that it
-is asked to review. One that cannot be read counts as the same.
+is asked to review. One that cannot be read counts as the same. If a turn was
+given at such a head, the next event that states where it started fills it in.
+An implementor that had such a turn and says that it is blocked can still move
+its head in that turn, so the escalation is judged and told at the turn's end.
 
 After such a turn the next escalation of the worker at that head is the owner's:
 it is `applied`, its `to` is null, its reason starts with that, and no note goes

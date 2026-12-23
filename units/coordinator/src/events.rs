@@ -142,7 +142,7 @@ pub(crate) enum Fact {
     Allowance,
     /// A bridge read an account. Usage keeps the reading in this document.
     Reading(String),
-    /// An operator's step is still open.
+    /// A step of the operator or the controller is still open.
     StepAgain(Task),
     /// A bind that no bridge answered is due again.
     BindAgain(Task),
