@@ -169,7 +169,13 @@ A reviewer takes the task by issue at the head of one `note.review.v2`.
 The PR number comes from the note. Only the binding's session directory
 is writable. A later round can resume that worker's session. It checks
 the delta only when the earlier commit is available, the head changed
-and both main and the stack predecessor match the earlier scope.
+and the stack predecessor is the same. Where nothing of `main` came between,
+that is the diff of the two heads. Where `main` moved, or the branch took it
+in, it is the diff between two merges with the `main` of this round, of the
+earlier head and of the new one (#3794): what the author changed, and
+nothing that only `main` changed. The prompt names both mains and the files
+of the change that `main` changed too, and says if the delta is empty. If
+either merge conflicts, the review is a full one.
 A round at the head that was already reviewed is a dispute (#3082): the
 reviewer answers each disputed finding and does not review the rest again.
 With a saved session a later round also gets each comment on the task that

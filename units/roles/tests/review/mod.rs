@@ -1,4 +1,5 @@
 use super::*;
+mod delta;
 pub mod signoff;
 
 impl Fixture {
@@ -488,7 +489,7 @@ fn a_checkout_changed_after_the_ack_loses_the_receipt_and_keeps_the_edit() {
 }
 
 #[test]
-fn a_moved_main_widens_the_scope_and_a_pinned_base_stays_pinned() {
+fn a_moved_main_keeps_the_delta_and_a_pinned_base_stays_pinned() {
     for detached in [false, true] {
         let f = Fixture::reviewer();
         let earlier = f.head();
@@ -523,9 +524,9 @@ fn a_moved_main_widens_the_scope_and_a_pinned_base_stays_pinned() {
         f.review_run(&req, "clean", 0);
         let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
         assert!(
-            prompt.contains("whole assigned diff")
+            prompt.contains(&format!("Main moved from {old} to {new}"))
                 && prompt.contains("+fixed")
-                && !prompt.contains("-first")
+                && prompt.contains("-first")
         );
 
         req["notes"][0]["note"]["body"]["base"] = json!(old);
