@@ -8,6 +8,7 @@ pub(super) const GATE_RUN: &str = "20261219-101502-3cb902";
 /// Packed tests that each wait for one line of the test.
 pub(super) struct Gate {
     line: std::fs::File,
+    up: std::fs::File,
     pub(super) program: Vec<u8>,
     _dir: tempfile::TempDir,
 }
@@ -15,22 +16,34 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let gate = dir.path().join("gate");
-        let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
-        // SAFETY: a valid path that ends in NUL.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        // Open at both ends, so that neither side waits for the other to open.
-        let mut both = std::fs::OpenOptions::new();
-        let line = both.read(true).write(true).open(&gate).unwrap();
+        let pipe = |name: &str| {
+            let pipe = dir.path().join(name);
+            let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+            // SAFETY: a valid path that ends in NUL.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            // Open at both ends, so that neither side waits for the other to open.
+            let mut both = std::fs::OpenOptions::new();
+            let file = both.read(true).write(true).open(&pipe).unwrap();
+            (file, pipe)
+        };
+        let ((line, gate), (up, at)) = (pipe("gate"), pipe("up"));
         let program = format!(
-            "#!/bin/sh\nread line <'{}'\necho 'test unit ... ok'\n",
-            gate.display()
+            "#!/bin/sh\nexec 3<'{}'\necho >'{}'\nread line <&3\necho 'test unit ... ok'\n",
+            gate.display(),
+            at.display()
         );
         Self {
             line,
+            up,
             program: program.into_bytes(),
             _dir: dir,
         }
+    }
+    /// One of the tests has the gate open to read: it ends with this gate.
+    pub(super) async fn reached(&self) {
+        let mut up = self.up.try_clone().unwrap();
+        let read = move || std::io::Read::read_exact(&mut up, &mut [0]).unwrap();
+        tokio::task::spawn_blocking(read).await.unwrap();
     }
     pub(super) fn open(&mut self) {
         std::io::Write::write_all(&mut self.line, b"go\n").unwrap();
