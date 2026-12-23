@@ -253,14 +253,48 @@ async fn an_issue_left_open_is_named_until_it_is_closed() {
                 let hook = signed("issues", payload);
                 delivery(&rig.ingress, hook).await.unwrap();
             }
-            _ => {
-                rig.restart().await;
-                assert_eq!(rig.trouble(), LEFT);
-                rig.ingress.reconcile().await.unwrap();
-            }
+            // Closed while the adaptor was away.
+            _ => (),
         }
-        assert_eq!(rig.trouble(), QUIET, "{how}");
+        let told = if how == "start" { LEFT } else { QUIET };
+        assert_eq!(rig.trouble(), told, "{how}");
+        // The document still says that it was left open. After a read or a webhook the
+        // issue is no longer tracked, so only the list of open items tells the start.
+        for _ in 0..2 {
+            rig.restart().await;
+            assert_eq!(rig.trouble(), LEFT, "{how}");
+            rig.ingress.reconcile().await.unwrap();
+            assert_eq!(rig.trouble(), QUIET, "{how}");
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_check_names_five_issues_left_open_and_only_in_repositories_of_ours() {
+    let mut rig = Rig::bound().await;
+    let hub = rig.ingress.hub.clone();
+    let left = async |repo: &str, issue: u64| {
+        let pr = issue + 30;
+        let key = crate::fact::digest(&(repo, pr, MERGE));
+        let doc = json!({"repo":repo,"issue":issue,"pr":pr,"head":HEAD,"merge":MERGE,
+            "settled":true,"left_open":true});
+        let key = format!("doc.forge.landed.{key}");
+        hub.doc_create(&key, doc).await.unwrap();
+    };
+    // One that v3 only follows has no row.
+    left("another", 20).await;
+    for issue in 21..=25 {
+        left("demo", issue).await;
+    }
+    rig.restart().await;
+    let five = "retry_s 30; issues left open: demo#21 by #51, demo#22 by #52, \
+                demo#23 by #53, demo#24 by #54, demo#25 by #55";
+    assert_eq!(rig.trouble(), five);
+    for issue in [26, 27] {
+        left("demo", issue).await;
+    }
+    rig.restart().await;
+    assert_eq!(rig.trouble(), format!("{five} and 2 more"));
 }
 
 #[tokio::test(start_paused = true)]
