@@ -503,23 +503,26 @@ impl Dispatch {
         Ok(true)
     }
 
-    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {
-        let to = order.intent.recipient.as_ref().context("missing author")?;
+    /// Send an order's note, then its decision. Gives the note's place.
+    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<u64> {
+        let to = order.intent.recipient.as_ref();
+        let to = to.context("missing recipient")?;
         let note = order
             .note(task, self.notes.as_ref())
-            .context("missing send-back note")?;
+            .context("missing note")?;
         let seq = match published(hub, &note, Some(to)).await? {
             Some(seq) => seq,
             None => self.notes.send(hub, to, note).await?,
         };
-        self.decide(hub, task, order, seq).await
+        self.decide(hub, task, order, seq).await?;
+        Ok(seq)
     }
 
     async fn decide(&self, hub: &dyn Hub, task: &Task, order: &Order, seq: u64) -> Result<()> {
         let note = hub
             .read_at(&Place::new(hub::NOTES, seq))
             .await?
-            .context("send-back note unavailable")?;
+            .context("the order's note is unavailable")?;
         let decision = order.told(task, &note);
         if published(hub, &decision, None).await?.is_none() {
             hub.publish(decision).await?;

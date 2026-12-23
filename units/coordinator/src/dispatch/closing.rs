@@ -370,7 +370,11 @@ impl Journal {
             decided: false,
             recipients: Vec::new(),
             binds,
-            told: row.routing.told().cloned(),
+            told: row
+                .routing
+                .told()
+                .or_else(|| row.stepped.as_ref()?.open_review())
+                .cloned(),
         };
         for (key, doc) in keyed(hub, SEATS).await? {
             if let Some(seat) = in_force(&key, &doc, &task)? {

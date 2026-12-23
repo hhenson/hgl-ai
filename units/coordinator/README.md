@@ -579,9 +579,9 @@ ACCOUNT [--model MODEL]]` starts one task, or gives its worker one more turn
 whose step is taken. `--id` names the request: the same one twice is one step.
 `--wait` is how long the command waits for the answer (300 seconds).
 
-`assign` is the one step served. Every other step, the way `unblock`, and an
-`assign` with `to`, `over`, `carried` or `wrote` are refused as not served yet.
-So `unit.toml` does not list the contract in `provides`.
+`assign` and `review` (below) are served. Every other step, the way `unblock`,
+and an `assign` with `to`, `over`, `carried` or `wrote` are refused as not
+served yet. So `unit.toml` does not list the contract in `provides`.
 
 | The task | The step |
 | --- | --- |
@@ -622,6 +622,32 @@ the step waits for the next time. If the bridge refuses the bind, one `park`
 decision says so, and the task waits on as before. Then the tasks that wait are
 offered the room. The health check `open-steps` warns while a step has no
 answer, and `why` shows each new try.
+
+### Ask a reviewer again
+
+`hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason
+TEXT` sends the review request that stands once more (#3722), for a reviewer
+that ended its turn with no receipt, failed or is blocked. The same worker gets
+a new `note.review` in the binding it has, for the same head and with the same
+stamp. The text adds the operator's reason. A receipt for either note answers
+the request.
+
+It is refused, with the reason, if
+
+- the open pull request or its head is another, or the newest Ready is;
+- no review request stands for it, or it is not out yet;
+- the bridge does not show the reviewer in the binding that was asked;
+- a turn of the reviewer runs, or its last note is not over;
+- the task is over;
+- it has `--account`, `--model`, `to`, `over`, `carried` or `wrote`, which are
+  not served yet.
+
+A hold is set aside as for `assign`: the note waits until it ends. The order is
+saved first, then the note goes out, then the decision, which has the rule
+`override`, names the request, the worker and the note, and supersedes the
+order before it. A cut one is finished by the same request, the task's next
+event or the timer. If the request it repeats is gone by then and the note is
+not out, nothing is sent, and one `park` decision says so.
 
 ## Why a task stands where it does
 
