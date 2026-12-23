@@ -83,6 +83,8 @@ pub struct Snapshot {
     pub pr_tasks: BTreeMap<String, BTreeMap<u64, Task>>,
     pub slots: BTreeSet<Task>,
     pub task_prs: BTreeMap<Task, u64>,
+    /// What usage held back at the last pick, if that alone could be short.
+    pub(crate) spent: BTreeSet<crate::allowance::Offered>,
 }
 
 pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {

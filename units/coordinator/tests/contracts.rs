@@ -1745,6 +1745,8 @@ impl Drop for HostFile {
     }
 }
 
+#[path = "contracts/allowance.rs"]
+mod allowance;
 #[path = "contracts/landing.rs"]
 mod landing;
 #[path = "contracts/late_state.rs"]

@@ -46,8 +46,9 @@ once state has folded that far. The coordinator then picks the worker. The
 health check `task-documents` names the tasks that wait, and does not fail.
 
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
-later event of its own. So the end of any task, and a change of the rules,
-offers the room to those that wait: by `queue_priority`, then by label place,
+later event of its own. Neither has one whose first bind the bridge refuses
+while no turn runs. So the end of any task, a helper's finished ask, a change of
+the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
 cap. A pull request that an end is known to have closed does not, even while
@@ -56,6 +57,18 @@ A bind that such an offer began holds its place, so a redelivery finishes it
 before it looks for more. A refusal is saved with the end of its step, and its
 `park` follows from there. The same event does not offer that task the room
 again: only a later one does.
+
+An allowance comes back with no event of a task (#2994). A task that is refused
+while N and its repository have room is listed in `doc.coordinator.allowances`
+with each account and model of the mix that usage holds back. The watcher
+follows `doc.usage.account.*`, and the times at which a spent window resets or a
+reservation ends. When a listed account can be used again it publishes one
+`allowance-reset` decision. The coordinator then routes the waiting reviews and
+offers the room. A task that is refused again is listed anew, so nothing repeats
+until the next reset. While N is full nothing is listed, since the end that makes
+a place offers it to every task. `evt.bridge.account` names the document of an
+account before usage has written it. The list keeps that name, so the watcher
+sees the first reading of an account too.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label

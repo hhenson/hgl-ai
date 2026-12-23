@@ -21,6 +21,9 @@ pub(super) struct Altered {
     pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
+    // Told each time a reader of this document's watch has all there is and
+    // waits for more.
+    pub idle: Option<(&'static str, Arc<tokio::sync::Notify>)>,
 }
 
 impl Altered {
@@ -32,6 +35,7 @@ impl Altered {
             expired: Default::default(),
             kept: Mutex::new(None),
             reads: Default::default(),
+            idle: None,
         }
     }
 
@@ -69,6 +73,17 @@ pub(super) fn keeping(ctx: &Ctx, reply: Message) -> Ctx {
         ..Altered::new(&ctx)
     });
     ctx
+}
+
+/// The same unit, and a signal that its watch of this document waits.
+pub(crate) fn idling(ctx: &Ctx, name: &'static str) -> (Ctx, Arc<tokio::sync::Notify>) {
+    let idle = Arc::new(tokio::sync::Notify::new());
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        idle: Some((name, idle.clone())),
+        ..Altered::new(&ctx)
+    });
+    (ctx, idle)
 }
 
 /// The same unit once EVT has lost these places.
@@ -202,6 +217,18 @@ impl hgl_ai_kit::Hub for Altered {
         Ok(saved)
     }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
+        if let Some((_, idle)) = self.idle.as_ref().filter(|(n, _)| *n == name) {
+            let idle = idle.clone();
+            let mut docs = self.hub.doc_watch(name).await?;
+            let told = futures::stream::poll_fn(move |cx| {
+                let next = futures::StreamExt::poll_next_unpin(&mut docs, cx);
+                if next.is_pending() {
+                    idle.notify_one();
+                }
+                next
+            });
+            return Ok(futures::StreamExt::boxed(told));
+        }
         let race = if name == "doc.coordinator.waits" {
             self.race.lock().unwrap().take()
         } else {
