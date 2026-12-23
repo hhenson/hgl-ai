@@ -370,9 +370,11 @@ impl Unbound {
 }
 
 impl Order {
-    /// A send-back that binds nobody. Its decision names the note.
+    /// A send-back that binds nobody, or a contract read. Its decision names
+    /// the note.
     pub(super) fn told_first(&self) -> bool {
-        self.intent.action == "sendback" && self.intent.reviewer.is_none()
+        matches!(self.intent.action.as_str(), "sendback" | "forward")
+            && self.intent.reviewer.is_none()
     }
 
     fn told(&self, t: &Task, note: &Message) -> Draft {
@@ -486,7 +488,7 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Record a send-back whose note is out. False if it is not.
+    /// Record a send-back or a contract read whose note is out. False if it is not.
     pub(in crate::dispatch) async fn record_told(
         &self,
         hub: &dyn Hub,
@@ -495,7 +497,7 @@ impl Dispatch {
     ) -> Result<bool> {
         let note = order
             .note(task, self.notes.as_ref())
-            .context("missing send-back note")?;
+            .context("missing note")?;
         let Some(seq) = published(hub, &note, order.intent.recipient.as_ref()).await? else {
             return Ok(false);
         };
@@ -504,10 +506,14 @@ impl Dispatch {
     }
 
     pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {
-        let to = order.intent.recipient.as_ref().context("missing author")?;
+        let to = order
+            .intent
+            .recipient
+            .as_ref()
+            .context("missing recipient")?;
         let note = order
             .note(task, self.notes.as_ref())
-            .context("missing send-back note")?;
+            .context("missing note")?;
         let seq = match published(hub, &note, Some(to)).await? {
             Some(seq) => seq,
             None => self.notes.send(hub, to, note).await?,
@@ -519,7 +525,7 @@ impl Dispatch {
         let note = hub
             .read_at(&Place::new(hub::NOTES, seq))
             .await?
-            .context("send-back note unavailable")?;
+            .context("note unavailable")?;
         let decision = order.told(task, &note);
         if published(hub, &decision, None).await?.is_none() {
             hub.publish(decision).await?;
