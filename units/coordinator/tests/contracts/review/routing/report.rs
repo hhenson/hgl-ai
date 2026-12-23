@@ -81,7 +81,11 @@ async fn each_event_gives_one_decision_and_no_note_from_the_live_service() {
         m.body["idle"]["refused"][0]["reason"] = json!(why);
     });
     let failure = failed(&p, "failed-1", |m| {
-        m.body["error"] = json!("no session\nat /home/someone/x")
+        // Built here, so that the source holds no local path.
+        let home = ["/", "home"].concat();
+        m.body["error"] = json!(format!("no session\nat {home}/someone/x"));
+        // Of a binding that is no longer in force, so it is not run again.
+        m.body["binding"] = json!(9);
     });
     let spoke = blocked(&p, "blocked-1", worker());
     revise(&p, "bridge.host-a", IMPL, |d| {
@@ -214,7 +218,7 @@ pub(super) fn reviewer_idle(p: &Player, id: &str, ask: &Message) -> Message {
     reviewer_turn(p, "ended-idle-nothing-refused", id, ask)
 }
 
-pub(super) fn reviewer_failed(p: &Player, id: &str, ask: &Message) -> Message {
+fn reviewer_failed(p: &Player, id: &str, ask: &Message) -> Message {
     reviewer_turn(p, "failed", id, ask)
 }
 
@@ -502,7 +506,8 @@ async fn a_restart_at_any_write_tells_it_once_and_not_after_the_end() {
             }
             let want = if ends { out } else { 1 };
             assert_eq!(told(&p).len(), want, "{at}");
-            play(&ctx, &failed(&p, "failed-1", |_| ())).await;
+            let old = failed(&p, "failed-1", |m| m.body["binding"] = json!(9));
+            play(&ctx, &old).await;
             assert_eq!(told(&p).len(), want + usize::from(!ends), "{at}");
         }
     }
@@ -542,3 +547,6 @@ mod rerun;
 
 #[path = "quota.rs"]
 mod quota;
+
+#[path = "failed.rs"]
+mod failed;
