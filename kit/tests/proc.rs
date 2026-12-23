@@ -288,3 +288,71 @@ mod unreadable {
         child.wait().unwrap();
     }
 }
+
+/// A service as its own process under a service manager (hgl-ai#4068).
+#[cfg(target_os = "linux")]
+mod ready {
+    use std::os::fd::AsRawFd as _;
+    use std::sync::Arc;
+
+    use hgl_ai_kit::command::{self, Command, Done};
+    use hgl_ai_kit::hub::memory::MemoryHub;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+    use hgl_ai_kit::{Service, Unit};
+
+    struct Runs;
+    impl Unit for Runs {}
+
+    struct Serve;
+    impl Command for Serve {
+        fn unit(&self) -> &str {
+            "sample"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn run(&self, ctx: &command::Ctx) -> anyhow::Result<Done> {
+            // Neither this process's children nor a turn's environment has the socket.
+            anyhow::ensure!(std::env::var_os("NOTIFY_SOCKET").is_none());
+            anyhow::ensure!(!ctx.env.contains_key(std::ffi::OsStr::new("NOTIFY_SOCKET")));
+            tokio::runtime::Runtime::new()?.block_on(async {
+                let hub = Arc::new(MemoryHub::scripted().0.connect("sample"));
+                let running = Service::new("sample", "v1", hub).start(Runs).await?;
+                running.join().await?;
+                Ok(Done::new(serde_json::json!({}), ""))
+            })
+        }
+    }
+
+    /// The child: with `KIT_READY` set, it is that service until it is killed.
+    #[test]
+    fn kit_ready_service() {
+        if std::env::var_os("KIT_READY").is_some() {
+            let code = command::main(&Serve);
+            panic!("the service ended: {code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_tells_the_socket_of_its_environment_and_hands_it_to_no_child() {
+        let dir = OwnedDir::new("kit-ready").unwrap();
+        // By a descriptor of the directory: a socket's address holds about 100 bytes.
+        let open = std::fs::File::open(dir.path()).unwrap();
+        let (pid, fd) = (std::process::id(), open.as_raw_fd());
+        let name = format!("/proc/{pid}/fd/{fd}/notify");
+        let manager = tokio::net::UnixDatagram::bind(&name).unwrap();
+        let mut service = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["ready::kit_ready_service", "--exact", "--nocapture"])
+            .env("KIT_READY", "1")
+            .env("NOTIFY_SOCKET", &name)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut buf = [0; 64];
+        tokio::select! {
+            n = manager.recv(&mut buf) => assert_eq!(&buf[..n.unwrap()], b"READY=1"),
+            ended = service.wait() => panic!("the service ended first: {ended:?}"),
+        }
+        service.kill().await.unwrap();
+    }
+}
