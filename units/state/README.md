@@ -7,6 +7,8 @@ settings. Read the fleet with `hgl-ai status`, a timeline with
 The key may omit `doc.state.`. Use `--json` for structured output.
 Status lists set-aside message IDs and places without their bodies.
 JSON output masks secrets and otherwise keeps every value whole.
+In a control seat's turn a command goes by the turn's relay and reads no host
+file (hgl-ai#3672). The bridge refuses `state override` there.
 
 `hgl-ai state override rebuild KEY --reason "..." [--thread ID] [--id ID]`
 folds one document again. `skip` and `unskip` take a message ID. Without
