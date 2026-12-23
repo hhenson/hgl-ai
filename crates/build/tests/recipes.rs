@@ -33,6 +33,11 @@ fn compiler_job_budgets_follow_the_platform() {
         ("test", 448, 5376, 8),
         ("test-full", 512, 6144, 8),
     ];
+    // Linux runs the list checks first (hgl-compiler#2694).
+    let early = [
+        ("check-lists", 448, 5376, 8),
+        ("check-lists-pins", 448, 5376, 8),
+    ];
     let linux = [
         ("runtime-plain", 1024, 10240, 14),
         ("runtime-plain-test", 128, 1024, 2),
@@ -64,8 +69,13 @@ fn compiler_job_budgets_follow_the_platform() {
         (Platform::Windows, &[]),
     ] {
         let plan = r.plan(platform, None).unwrap();
-        assert_eq!(plan.len(), shared.len() + native.len());
-        for (s, &(name, job, budget, cap)) in plan.iter().zip(shared.iter().chain(native)) {
+        let early: &[_] = match platform {
+            Platform::Linux => &early,
+            _ => &[],
+        };
+        let expected = shared[..1].iter().chain(early).chain(&shared[1..]);
+        assert_eq!(plan.len(), shared.len() + early.len() + native.len());
+        for (s, &(name, job, budget, cap)) in plan.iter().zip(expected.chain(native)) {
             assert_eq!(s.name, name);
             assert_eq!(s.memory_per_job_mib, Some(job), "{name}");
             assert_eq!(s.job_budget_mib, Some(budget), "{name}");
@@ -531,6 +541,33 @@ fn hgl_compiler_checks_layers_only_for_analyser_pull_requests() {
     }
 }
 
+/// hgl-compiler#2694: the list checks run first on every pull request, and
+/// those of the pins' lists when a pin under `spec/` moves.
+#[test]
+fn hgl_compiler_checks_lists_early_and_a_moved_pins_cases() {
+    use hgl_ai_proto::build::Platform;
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    for (path, pins) in [
+        ("spec/hgl_core", true),
+        ("crates/hgl_cli/src/main.rs", false),
+    ] {
+        let steps = selected(&recipe, Platform::Linux, &[path]);
+        assert!(steps.contains(&"check-lists".to_string()), "{path}");
+        assert_eq!(
+            steps.contains(&"check-lists-pins".to_string()),
+            pins,
+            "{path}"
+        );
+    }
+    for (name, flag) in [("check-lists", "--no-pins"), ("check-lists-pins", "--pins")] {
+        let run = step_of(&recipe, name).run_for(Platform::Linux).unwrap();
+        // A checkout from before the command passes.
+        assert!(run.contains("[ ! -f crates/hgl_build_tool/src/list_checks.rs ]"));
+        assert!(run.contains(&format!("check-lists {flag} -- --message-format=json")));
+    }
+}
+
 /// Windows PowerShell 5.1 can lose embedded quotes when passing a script
 /// to cmd.exe. Give the output path directly to PowerShell as one argument.
 #[test]
@@ -642,6 +679,8 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         linux.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
         [
             "fmt",
+            "check-lists",
+            "check-lists-pins",
             "clippy",
             "check-analyser-layers",
             "test",
@@ -3111,7 +3150,8 @@ fn release_toolchain() -> String {
 }
 
 /// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on native lanes.
-/// The compiler workspace test keeps the default group. A step that names
+/// The compiler workspace test keeps the default group, which the list checks
+/// share with it (hgl-compiler#2694). A step that names
 /// another's build-directory path needs its producer. Each Core check builds
 /// its own hgl so it can start independently (#2191).
 #[test]
@@ -3120,6 +3160,8 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     use hgl_ai_proto::build::Platform;
     let compiler_groups = [
         ("fmt", Some("lint")),
+        ("check-lists", None),
+        ("check-lists-pins", None),
         ("clippy", Some("lint")),
         ("check-analyser-layers", Some("core")),
         ("test", None),

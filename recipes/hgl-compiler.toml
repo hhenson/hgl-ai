@@ -87,6 +87,47 @@ time = "10m"
 parser = "lines"
 patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 
+# --- Every hand-kept count and list check, early (hgl-compiler#2694) ---
+# `test` runs these among all the tests; here a failure shows at once. Both have the Cargo
+# group of `test`: they run before it and it reuses what they built. The pins' checks run
+# the pinned cases, which `cargo test` leaves to `nightly`, so a change of a pin runs them
+# here; `test` waits for them then. A group of their own would take memory from the other
+# first steps. A checkout from before the command has none.
+[[step]]
+name = "check-lists"
+on = ["main", "pull-request", "workflow-dispatch"]
+run = '''
+set -e
+if [ ! -f crates/hgl_build_tool/src/list_checks.rs ]; then echo 'check-lists: this checkout has none'; exit 0; fi
+cargo run --locked -p hgl_build_tool -- check-lists --no-pins -- --message-format=json
+'''
+platforms = ["linux"]
+parallel_safe = true
+memory_per_job_mib = 448
+job_budget_mib = 5376
+memcap_gb = 8
+time = "60m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:git"]
+
+[[step]]
+name = "check-lists-pins"
+on = ["main", "pull-request", "workflow-dispatch"]
+paths = ["spec/**"]
+run = '''
+set -e
+if [ ! -f crates/hgl_build_tool/src/list_checks.rs ]; then echo 'check-lists: this checkout has none'; exit 0; fi
+cargo run --locked -p hgl_build_tool -- check-lists --pins -- --message-format=json
+'''
+platforms = ["linux"]
+parallel_safe = true
+memory_per_job_mib = 448
+job_budget_mib = 5376
+memcap_gb = 8
+time = "60m"
+parser = "cargo"
+needs = ["tool:cargo", "tool:git"]
+
 [[step]]
 name = "clippy"
 run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"

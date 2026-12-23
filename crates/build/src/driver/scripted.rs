@@ -2418,10 +2418,11 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         base: None,
         full: true,
     };
+    // `check-lists` has the group of `test` and goes first (hgl-compiler#2694).
     let initial = [
         "fmt",
+        "check-lists",
         "check-analyser-layers",
-        "test",
         "runtime-plain",
         "runtime-sanitize",
         "sdk-plain",
@@ -2446,7 +2447,9 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
         assert_eq!(n, jobs("RUST_TEST_THREADS"));
         match step.name.as_str() {
-            "test" | "clippy" => assert!((1..=12).contains(&n)),
+            "check-lists" | "check-lists-pins" | "test" | "clippy" => {
+                assert!((1..=12).contains(&n))
+            }
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
             "core-cases" => assert!((1..=9).contains(&n)),
             "core-doc-examples" => assert_eq!(n, 4),
@@ -2470,7 +2473,7 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         .summary;
     assert!(released);
     summary.steps.retain(|s| s.trigger_skip.is_none());
-    assert_eq!(statuses(&summary), [StepStatus::Pass; 13]);
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 15]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
     assert_eq!(
