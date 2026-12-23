@@ -593,6 +593,11 @@ impl Host {
                 .context("invalid bridge settings")?;
             bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
         }
+        // Not under `[bridge]`, which refuses a key that an older bridge does not know.
+        if self.role == Role::Hub {
+            let store = crate::store::table(self, &settings.limits)?;
+            tables.insert("hub_store".into(), store.into());
+        }
         tables.insert("install".into(), toml::Value::try_from(settings)?);
         let text = toml::to_string(tables)?;
         ensure!(
@@ -1222,6 +1227,38 @@ mod tests {
         let old = "adaptor_seconds = 600\n";
         assert_eq!(toml::to_string(&before).unwrap(), old);
         assert_eq!(toml::from_str::<Limits>(old).unwrap(), before);
+    }
+
+    // The store's figures for the bridge (hgl-ai#4021).
+    #[test]
+    fn each_save_on_the_hubs_host_alone_states_the_store_and_the_figures_in_force() {
+        let home = mac::home::Home::new(mac::home::SEAT_DIRS).unwrap();
+        let mut host = home.open().unwrap();
+        let mut settings = Settings::bootstrap("one", "svc", "nats://127.0.0.1:4322");
+        for role in [Role::Seat, Role::Build] {
+            host.role = role;
+            let text = host.record(&mut toml::Table::new(), &settings).unwrap();
+            assert!(!text.contains("hub_store"), "{text}");
+        }
+        host.role = Role::Hub;
+        let mut tables = toml::Table::new();
+        // No hub, no save: the bridge would take the host for another one.
+        assert!(host.record(&mut tables, &settings).is_err());
+        files::directory(&home.path.join("nats"), true).unwrap();
+        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
+        mac::home::put(&home.path.join("nats/nats.conf"), conf, 0o600).unwrap();
+        for (warn, fail) in [(60, 85), (70, 90), (60, 85)] {
+            settings.limits.store_warn_percent = warn;
+            settings.limits.store_fail_percent = fail;
+            let text = host.record(&mut tables, &settings).unwrap();
+            let saved: toml::Table = toml::from_str(&text).unwrap();
+            let wanted = format!(
+                "monitor = '127.0.0.1:8323'\nwarn_percent = {warn}\nfail_percent = {fail}\n"
+            );
+            let wanted: toml::Table = toml::from_str(&wanted).unwrap();
+            assert_eq!(saved["hub_store"], wanted.into());
+            assert!(saved["bridge"].get("hub_store").is_none());
+        }
     }
 
     #[test]

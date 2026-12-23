@@ -239,7 +239,7 @@ impl Fixture {
             };
             let accounts = full.replace(&own(&full), &own(&less));
             assert_ne!(accounts, full);
-            let body = format!("host: 127.0.0.1\nport: 0\n{accounts}");
+            let body = format!("host: 127.0.0.1\nport: 0\nhttp: \"127.0.0.1:8323\"\n{accounts}");
             write(
                 &base.join("nats/generation"),
                 &format!("hgl-v3-{:x}", Sha256::digest(&body)),
@@ -580,6 +580,27 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
             .unwrap()
             .contains("adaptor_seconds")
     );
+    // What the bridge reads of the hub's store follows each stage (hgl-ai#4021).
+    let store = || {
+        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
+        own.get("hub_store").map(|t| {
+            let figure = |key: &str| t[key].as_integer().unwrap();
+            let monitor = t["monitor"].as_str().unwrap().to_owned();
+            (monitor, figure("warn_percent"), figure("fail_percent"))
+        })
+    };
+    let figures = "[limits]\nstore_warn_percent=70\nstore_fail_percent=90\n";
+    if cfg!(target_os = "macos") {
+        assert!(!stage(figures).status.success());
+        assert_eq!(store(), None);
+        return;
+    }
+    let stated = |warn, fail| Some(("127.0.0.1:8323".to_owned(), warn, fail));
+    assert_eq!(store(), stated(60, 85));
+    ok(&stage(figures));
+    assert_eq!(store(), stated(70, 90));
+    assert!(!stage("[limits]\nstore_warn_percent=90\n").status.success());
+    assert_eq!(store(), stated(70, 90));
 }
 
 #[test]
