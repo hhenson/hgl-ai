@@ -140,14 +140,41 @@ impl Order {
         self.answered(&id, reply)
     }
 
+    /// [`Order::ask`] of a search: its result is the value, and `printed` what a person
+    /// reads. It changes nothing, so it is asked anew where no answer came.
+    pub async fn find(
+        &self,
+        hub: &dyn Hub,
+        wait: Duration,
+        printed: fn(&Value) -> String,
+    ) -> Result<Done> {
+        let (id, reply) = self.ask(hub, wait).await?;
+        let Some(reply) = reply else {
+            bail!(
+                "no answer to {id} in {} seconds ([owner.tuning] answer_wait_seconds): see \
+                 hgl-ai thread health, and ask again",
+                wait.num_seconds()
+            );
+        };
+        if reply.state == State::Refused {
+            return Err(self.refused(&id, reply));
+        }
+        let value = reply.value.context("a search with no result")?;
+        let text = printed(&value);
+        Ok(Done::new(value, text))
+    }
+
+    fn refused(&self, id: &str, reply: Reply) -> anyhow::Error {
+        let value = reply.body(id);
+        let reason = reply.with_reason().reason.unwrap_or_default();
+        let why = anyhow!("{} refused: {reason} ({id})", self.what);
+        WithValue::new(why, value).into()
+    }
+
     pub(crate) fn answered(&self, id: &str, reply: Reply) -> Result<Done> {
         let (what, value) = (&self.what, reply.body(id));
         let state = match reply.state {
-            State::Refused => {
-                let reason = reply.with_reason().reason.unwrap_or_default();
-                let why = anyhow!("{what} refused: {reason} ({id})");
-                return Err(WithValue::new(why, value).into());
-            }
+            State::Refused => return Err(self.refused(id, reply)),
             State::Done => "done",
             State::Accepted => "accepted, its record follows",
         };
