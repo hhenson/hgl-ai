@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt", "macros", "sync"] }
 regex = "1"
 chrono-tz = "0.10"
 thiserror = "2"
+tracing = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]

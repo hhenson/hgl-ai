@@ -7488,3 +7488,47 @@ async fn usual_times_keep_the_last_fifty() {
     assert_eq!(row["recent_s"], json!((2..52).collect::<Vec<_>>()));
     assert_eq!(row["usual_s"], 26);
 }
+
+// State can be down while events come. It then handles them together.
+#[tokio::test]
+async fn a_backlog_keeps_the_times_at_which_the_hub_took_its_events() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let first = c.hub.clock().now();
+    let taken = |v: Value, seq: u64, hours: i64| {
+        let mut m = msg(v, seq);
+        m.place = m
+            .place
+            .with_accepted_at(first + chrono::Duration::hours(hours));
+        m
+    };
+    let parked = taken(park_for("room"), 1, 0);
+    let asked = taken(park_for("owner"), 2, 1);
+    let parked_again = taken(park_for("room"), 3, 3);
+    clock.advance(chrono::Duration::hours(9));
+    let p = Projector::default();
+    assert_eq!(p.handle(&c, &parked).await, Handled::Done);
+    assert_eq!(p.handle(&c, &asked).await, Handled::Done);
+    let doc = get(&c, "usual.demo").await;
+    let room = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(room["recent_s"], json!([3600]));
+    let since = hgl_ai_kit::clock::utc_stamp(first + chrono::Duration::hours(1));
+    assert_eq!(get(&c, "task.demo.12").await["state"]["since"], since);
+    // An interrupted event keeps its time for the restart that finishes it.
+    bus.cut("doc.state.task.demo.12", 0);
+    assert!(matches!(
+        p.handle(&c, &parked_again).await,
+        Handled::Stuck(_)
+    ));
+    clock.advance(chrono::Duration::hours(9));
+    let restarted = Projector::default();
+    assert_eq!(restarted.handle(&c, &parked_again).await, Handled::Done);
+    let doc = get(&c, "usual.demo").await;
+    let owner = usual_row(&doc, "owner", None).unwrap();
+    assert_eq!(owner["recent_s"], json!([7200]));
+    let room = usual_row(&doc, "room", None).unwrap();
+    assert_eq!(room["recent_s"], json!([3600]));
+}

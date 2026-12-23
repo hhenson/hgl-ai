@@ -1269,10 +1269,13 @@ impl Projector {
             }
         }
         let key = format!("doc.state.event.{:020}", msg.place.seq);
-        let created = match hub
-            .doc_create(&key, json!({"message":msg.to_json(),"pending":true}))
-            .await
-        {
+        // Keep the time at which the hub took the event from the first write
+        // on. State can handle a backlog long after that.
+        let mut entry = json!({"message":msg.to_json(),"pending":true});
+        if let Some(taken) = msg.accepted_at() {
+            entry["at"] = json!(utc_stamp(taken));
+        }
+        let created = match hub.doc_create(&key, entry).await {
             Ok(_) => true,
             Err(HubError::Conflict { .. }) => false,
             Err(err) => return Err(err.into()),
@@ -1282,6 +1285,7 @@ impl Projector {
             *wire(&saved.value) == msg.to_json(),
             "EVT place reused by a different event"
         );
+        // An entry without it has the time of its index write, as on a replay.
         let mut e = Event::new(
             msg,
             saved.value["at"]

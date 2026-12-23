@@ -63,7 +63,10 @@ stamps the controller role. Holds expire on scheduler ticks.
 The document's revision is the bucket sequence. A journal reserves each
 change by compare-and-set. On restart or retry the writer finishes the
 pending document, immutable archive, event and request receipt before
-taking another edit. `doc.rules.archive.rN` retains the document and event
+taking another edit. A request whose hub call fails as unreachable, or that
+loses every race, is tried again under its id after 1 s, then at growing
+pauses of up to a minute, also past its `until`: the write may have landed.
+A refusal is final. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
 ## The deputy

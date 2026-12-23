@@ -1249,8 +1249,8 @@ impl Work {
                 if !on.is_empty() {
                     row["change"]["for"] = json!(on);
                 }
-                // Both by the hub's time. An event that was indexed late can
-                // be before the state's start: that is no duration.
+                // Both by the hub's time. An older index entry can have the
+                // later time of its write: an end before it is no duration.
                 ended = parse_stamp(text(&prev["since"]))
                     .zip(parse_stamp(&e.at))
                     .and_then(|(from, to)| u64::try_from((to - from).num_seconds()).ok())
