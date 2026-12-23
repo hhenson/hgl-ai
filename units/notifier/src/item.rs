@@ -1,0 +1,254 @@
+//! `doc.notifier.item.<id>`, one notification to the owner, and how an event becomes one:
+//! the rules' `urgent` rows and the title (v2's `on_new_question` and `on_status_from`,
+//! `crates/console/src/service.rs`).
+
+use std::collections::BTreeMap;
+
+use hgl_ai_kit::{About, Message, Time};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    notify::{Notification, Priority},
+    redact::redact,
+    settings::Settings,
+};
+
+pub const PREFIX: &str = "doc.notifier.item.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemState {
+    Pending,
+    Sent,
+    Unsent,
+    Dropped,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub kind: String,
+    pub id: String,
+    pub seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Failed {
+    pub kind: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub title: String,
+    pub priority: Priority,
+    pub link: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+    pub state: ItemState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<Failed>,
+    #[serde(default, with = "stamp", skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Time>,
+    #[serde(default, with = "stamp", skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Time>,
+    #[serde(default, with = "stamp", skip_serializing_if = "Option::is_none")]
+    pub next_at: Option<Time>,
+}
+
+use hgl_ai_kit::clock::compact::option as stamp;
+
+impl Item {
+    /// An urgent item of `msg`, to be sent now. Written so before the first attempt, it
+    /// shows as not delivered until a channel took it (PROTO-26, rule 12).
+    pub fn urgent(msg: &Message, settings: &Settings, now: Time) -> Self {
+        Self {
+            id: msg.env.id.clone(),
+            title: shown(&title(msg), settings.tuning.title_chars as usize),
+            priority: Priority::Urgent,
+            link: settings.link(msg.env.about.as_ref()),
+            source: Some(Source {
+                kind: msg.env.kind.clone(),
+                id: msg.env.id.clone(),
+                seq: msg.place.seq,
+            }),
+            state: ItemState::Unsent,
+            channel: None,
+            failures: Vec::new(),
+            created_at: Some(now),
+            sent_at: None,
+            next_at: Some(now),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        format!("{PREFIX}{}", self.id)
+    }
+
+    pub fn notification(&self) -> Notification {
+        Notification {
+            title: self.title.clone(),
+            priority: self.priority,
+            link: self.link.clone(),
+        }
+    }
+}
+
+/// A row of the rules' `urgent`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Row {
+    pub event: String,
+    #[serde(default)]
+    when: BTreeMap<String, Vec<String>>,
+}
+
+impl Row {
+    /// Whether the row makes this event urgent: each field that it names has one of its
+    /// values.
+    pub fn matches(&self, kind: &str, body: &Value) -> bool {
+        let has = |(field, values): (&String, &Vec<String>)| {
+            let given = match &body[field] {
+                Value::String(s) => s.clone(),
+                v @ (Value::Bool(_) | Value::Number(_)) => v.to_string(),
+                _ => return false,
+            };
+            values.contains(&given)
+        };
+        self.event == kind && self.when.iter().all(has)
+    }
+}
+
+/// The rows of `doc.rules`. One without `urgent` has none.
+pub fn rows(rules: &Value) -> Result<Vec<Row>, String> {
+    match rules.get("urgent") {
+        None => Ok(Vec::new()),
+        Some(rows) => {
+            Vec::<Row>::deserialize(rows).map_err(|e| format!("the rules' urgent rows: {e}"))
+        }
+    }
+}
+
+/// `demo#12`, with the pull request where there is one.
+fn about(about: Option<&About>) -> String {
+    let Some(a) = about else {
+        return "the fleet".into();
+    };
+    match (a.repo.as_deref(), a.issue, a.pr) {
+        (Some(repo), Some(issue), Some(pr)) if issue != pr => format!("{repo}#{issue} (#{pr})"),
+        (Some(repo), Some(n), _) | (Some(repo), None, Some(n)) => format!("{repo}#{n}"),
+        (Some(repo), None, None) => repo.into(),
+        (None, ..) => "the fleet".into(),
+    }
+}
+
+fn title(msg: &Message) -> String {
+    let b = &msg.body;
+    let text = |field: &str| b[field].as_str().unwrap_or_default();
+    let on = about(msg.env.about.as_ref());
+    match msg.env.kind.as_str() {
+        "evt.roles.question" => match text("type") {
+            "ask" => format!("{} question: {}", text("priority"), text("title")),
+            "message" => format!("{on}: a message to you: {}", text("text")),
+            _ => format!("{on}: a question withdrawn. {}", text("reason")),
+        },
+        "evt.coordinator.decision" => match text("action") {
+            "escalate" => format!("{on} needs a decision: {}", text("reason")),
+            action => format!("{on} {action}: {}", text("reason")),
+        },
+        "evt.deploy.rolled_back" => format!(
+            "{} {:.12} rolled back on {}: {}",
+            text("unit"),
+            text("version"),
+            text("host"),
+            text("reason")
+        ),
+        "evt.receiver.report" => format!("landing on {on}: {}", text("text")),
+        // `evt.<unit>.override`.
+        kind => {
+            let unit = kind.split('.').nth(1).unwrap_or_default();
+            let item = &b["item"];
+            let item = match (&item["id"], &item["repo"], &item["pr"]) {
+                (Value::String(id), ..) => format!(" {id}"),
+                (_, Value::String(repo), Value::Number(pr)) => format!(" {repo}#{pr}"),
+                _ => String::new(),
+            };
+            let end = match text("outcome") {
+                "refused" => format!("refused, {}", text("refusal")),
+                end => end.into(),
+            };
+            let (way, reason) = (text("way"), text("reason"));
+            format!("override {unit} {way}{item} {end}: {reason}")
+        }
+    }
+}
+
+/// Fit to leave the fleet: known secrets and home paths masked, on one line, and at most
+/// `max` characters. The parts of a title are written by agents.
+fn shown(title: &str, max: usize) -> String {
+    let masked = redact(title);
+    let words = masked.split(|c: char| c.is_whitespace() || c.is_control());
+    let line = words
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let mut cut: String = line.chars().take(max - 1).collect();
+    cut.push('…');
+    cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_row_matches_by_kind_and_every_field() {
+        let rules = json!({ "urgent": [
+            { "event": "evt.coordinator.decision",
+              "when": { "action": ["escalate", "alert"], "state": ["applied"] } },
+            { "event": "evt.receiver.report" },
+            { "event": "evt.x.y", "when": { "n": ["3"], "on": ["true"] } },
+        ]});
+        let rows = rows(&rules).unwrap();
+        let any = |kind: &str, body: Value| rows.iter().any(|r| r.matches(kind, &body));
+        let decision = "evt.coordinator.decision";
+        assert!(any(
+            decision,
+            json!({"action": "escalate", "state": "applied"})
+        ));
+        assert!(!any(
+            decision,
+            json!({"action": "escalate", "state": "not-acted"})
+        ));
+        assert!(!any(decision, json!({"action": "escalate"})));
+        assert!(!any(
+            decision,
+            json!({"action": ["escalate"], "state": "applied"})
+        ));
+        assert!(!any(
+            "evt.coordinator.decisions",
+            json!({"action": "alert", "state": "applied"})
+        ));
+        assert!(any("evt.receiver.report", json!({})));
+        assert!(any("evt.x.y", json!({"n": 3, "on": true})));
+        assert_eq!(super::rows(&json!({})), Ok(vec![]));
+        assert!(super::rows(&json!({ "urgent": ["evt.x.y"] })).is_err());
+    }
+
+    /// v2's `on_status_from`: bounded, one line. And masked, since it leaves the fleet.
+    #[test]
+    fn a_title_is_one_masked_line() {
+        let path = ["", "home", "someone", "key"].join("/");
+        let raw = format!("a\r\n\tb\u{7} token=SECRET {path} é");
+        let line = shown(&raw, 200);
+        assert_eq!(line, "a b [redacted] [redacted] é");
+        assert_eq!(shown("ééééé", 5), "ééééé");
+        assert_eq!(shown("éééééé", 5), "éééé…");
+    }
+}

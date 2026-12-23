@@ -1,0 +1,40 @@
+[package]
+name = "hgl-ai-notifier"
+description = "The v3 notifier: tells the owner what happened"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[features]
+integration = []
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = "0.4"
+hgl-ai-kit = { path = "../../kit" }
+lettre = { version = "0.11.24", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
+regex = "1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+toml = "0.8"
+tracing = "0.1"
+
+[dev-dependencies]
+futures = "0.3"
+base64 = "0.22"
+tempfile = "3"
+tokio = { version = "1", features = ["net", "test-util"] }
+tracing-subscriber = "0.3"
+
+[build-dependencies]
+serde_json = "1"
+toml = "0.8"
