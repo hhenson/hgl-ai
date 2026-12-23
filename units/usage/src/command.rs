@@ -17,6 +17,17 @@ use crate::way;
 const USAGE_TEXT: &str =
     "usage: hgl-ai usage <serve|show [--all]|label ACCOUNT LABEL|forget ACCOUNT|override ...>";
 
+/// Whether `args` start the service: no words at all, or `serve`. The front passes its
+/// group word on, and that word alone is a usage error.
+pub fn serves(args: &[String]) -> Result<bool> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] | ["serve"] | ["usage", "serve"] => Ok(true),
+        ["usage"] => Err(Usage(USAGE_TEXT.into()).into()),
+        _ => Ok(false),
+    }
+}
+
 pub async fn run(hub: &dyn Hub, args: &[String]) -> Result<Done> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let args = args.strip_prefix(&["usage"]).unwrap_or(&args);
