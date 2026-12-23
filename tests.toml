@@ -1,0 +1,19 @@
+# The release tests of the unit `repository` of hgl-ai (file.tester.tests.v1), run whole on
+# a build's artifacts. The test of the ci/v3-* scripts is a step of recipe.toml.
+repo = "hgl-ai"
+unit = "repository"
+
+# The real lander with the real receiver (integration/landing/README.md).
+[[step]]
+name = "landing"
+run = """
+tar -xf artifacts/compile/contracts.tar &&
+LANDING_LANDER="$PWD/bin/hgl-ai-lander" LANDING_FORGE="$PWD/bin/hgl-ai-forge" tests/landing --nocapture
+"""
+parser = "cargo"
+platforms = ["linux"]
+needs = ["tool:tar", "tool:git", "tool:sqlite3", "tool:forgejo", "tool:nats-server"]
+# Longer than LANDING_GUARD, so that a hung run still prints the programs' logs.
+time = "15m"
+# Forgejo says that it is ready on one.
+sockets = true

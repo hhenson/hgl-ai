@@ -199,7 +199,7 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
     std::os::unix::fs::symlink(program("LANDING_FORGE"), on_path).unwrap();
 
     // The hub, with the rights that the contracts give.
-    let contracts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts");
+    let contracts = hgl_ai_kit::testing::contract::root().join("contracts");
     let layout = Layout::read(&contracts).unwrap();
     let identities = [
         "lander",
