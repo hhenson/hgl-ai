@@ -19,7 +19,13 @@
     "boot": {
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$",
-      "description": "Added (card): the boot the answer protects: when the host last started, UTC, in the envelope's `time` shape, as up.v1 `boot` has it. Deploy compares it with the host's boot and later `up` records."
+      "description": "Added (card): the boot the answer protects: when the host last started, UTC, in the envelope's `time` shape, as up.v1 `boot` has it. It is the time to show. Deploy compares it with the host's boot and later `up` records only where a side has no `boot_id`."
+    },
+    "boot_id": {
+      "description": "Added (hgl-ai#2983): the boot that the answer protects, as up.v1 `boot_id` has it: opaque, compared for equality only. Absent where the platform gives none.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
     },
     "outcome": {
       "enum": [

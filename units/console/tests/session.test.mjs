@@ -94,6 +94,16 @@ test("when the sign-in has ended the watcher hears it, and nothing more is sent"
   assert.equal(asked.length, before);
 });
 
+test("a browser that keeps no site data is still offered the sign-in", async () => {
+  const kept = globalThis.localStorage;
+  globalThis.localStorage = { getItem() { throw new Error("The operation is insecure."); } };
+  answers.push(OUT);
+  const page = await import("./session.js?refusing");
+  await new Promise((heard) => page.onSession(heard));
+  assert.deepEqual([page.signedIn(), header(), keyOf()], [null, "Sign in", undefined]);
+  globalThis.localStorage = kept;
+});
+
 /** Press the header's button of this name, and let its requests end. */
 async function press(label) {
   who.parts.find((p) => p.textContent === label).click();

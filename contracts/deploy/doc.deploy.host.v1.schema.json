@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, and `build`, `prior_build` and `without` for each unit. Left out: none. A unit's version (`installed`, `prior`, `work`, the keys of `failed`, `status.installed` and `previous`) is the commit of `main` that last changed it (page 5); v2's were release versions. A unit's record requires what v2's `DeployRecord` decodes without a default: `last_round`, `state`, `failed`, `seconds`, `since_us`. Key: the host.",
+  "description": "doc.deploy.host.<host>: what is installed on one host, for each unit. Each unit's value is v2's `DeployRecord` and `DeployState` (crates/proto/src/host.rs) with its wire names, and that unit's `Status` and `Daemon` (crates/install/src/host/agent.rs). Beside them, the running facts of v2's host report, `report_body` and `put` (crates/install/src/host.rs) under `record`: `running_version`, `running_commit`, `pid`, `started_at`, `updated_at`, `active` and `blocked`. In v2 these are the deploy agent's own process, so they stay at the top. Added: `platform`, `boot`, `boot_id`, and `build`, `prior_build` and `without` for each unit. Left out: none. A unit's version (`installed`, `prior`, `work`, the keys of `failed`, `status.installed` and `previous`) is the commit of `main` that last changed it (page 5); v2's were release versions. A unit's record requires what v2's `DeployRecord` decodes without a default: `last_round`, `state`, `failed`, `seconds`, `since_us`. Key: the host.",
   "type": "object",
   "required": [
     "running_version",
@@ -216,9 +216,15 @@
       "pattern": "^(linux|macos|windows)-(x86_64|arm64)$"
     },
     "boot": {
-      "description": "Added: when the host last started, UTC, as `up.v1`'s `boot` (#2420).",
+      "description": "Added: when the host last started, UTC, as `up.v1`'s `boot` (#2420). It is the time to show, and is compared only where a side has no `boot_id`.",
       "type": "string",
       "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    },
+    "boot_id": {
+      "description": "Added (hgl-ai#2983): the boot of the host's agent, as `up.v1`'s `boot_id`: opaque, compared for equality only. Absent where the platform gives none.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
     }
   }
 }
