@@ -73,6 +73,136 @@ fn stamp() -> Stamp {
     }
 }
 
+/// Each rule by its name, and the advice breaks none of them.
+#[test]
+fn every_hygiene_rule_has_a_name_and_the_advice_breaks_none() {
+    let rules = Rules::new().unwrap();
+    let name = |all: &[Rule], text: &str| {
+        let rule = all.iter().find(|r| r.finds.is_match(text));
+        rule.map(|r| r.name)
+    };
+    // Built at run time so this source holds no local path.
+    for (path, rule) in [
+        (["/", "home/someone"].concat(), "home-path"),
+        (["/", "Users/someone"].concat(), "home-path"),
+        (["/", "tmp/claude-1"].concat(), "session-path"),
+    ] {
+        assert_eq!(
+            name(&rules.lines, &format!("let p = \"{path}\";")),
+            Some(rule)
+        );
+    }
+    for (file, rule) in [
+        ("a/__pycache__/b", "cache-file"),
+        ("a.pyc", "cache-file"),
+        ("target/debug/a", "build-output"),
+        ("a.keep/b", "leftover-file"),
+        ("a.orig", "leftover-file"),
+        ("a.rej", "leftover-file"),
+        (".venv/bin/a", "virtual-env"),
+        ("a.log", "log-file"),
+    ] {
+        assert_eq!(name(&rules.files, file), Some(rule), "{file}");
+    }
+    assert_eq!(name(&rules.lines, HYGIENE), None);
+    assert!(!HYGIENE.contains('\n'));
+}
+
+#[test]
+fn a_refused_commit_is_told_by_rule_file_and_line() {
+    let rules = Rules::new().unwrap();
+    let mut hits = Hits::default();
+    hits.push(&rules.lines[0], "src/report.rs", Some(84));
+    hits.push(&rules.files[4], "a.orig", None);
+    let event = hits.event("turn-1");
+    assert_eq!(event["kind"], "evt.roles.blocked");
+    assert_eq!(
+        event["body"]["commit_refused"],
+        json!({"turn":"turn-1","at":[
+            {"rule":"home-path","path":"src/report.rs","line":84},
+            {"rule":"leftover-file","path":"a.orig"}]})
+    );
+    let text = event["body"]["text"].as_str().unwrap();
+    assert!(
+        text.contains("home-path at src/report.rs:84, leftover-file at a.orig."),
+        "{text}"
+    );
+    assert!(text.contains(HYGIENE), "{text}");
+    for _ in 0..MAX_NAMED {
+        hits.push(&rules.files[4], "b.orig", None);
+    }
+    let refused = &hits.event("turn-1")["body"]["commit_refused"];
+    assert_eq!(refused["at"].as_array().unwrap().len(), MAX_NAMED);
+    assert_eq!(refused["omitted"], 2);
+}
+
+/// hgl-ai#4242: `[roles]` with this text, for a step that another git keeps waiting.
+fn busy_stop(dir: &std::path::Path, set: &str) -> Stop {
+    let file = dir.join("host.toml");
+    std::fs::write(&file, format!("[roles]\n{set}\n")).unwrap();
+    Stop::new(
+        &[
+            ("HGL_AI_HOST_FILE".into(), file.into()),
+            ("XDG_STATE_HOME".into(), dir.into()),
+        ]
+        .into(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_step_is_tried_again_until_the_other_git_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = busy_stop(dir.path(), "checkout_git_retry = \"7s\"");
+    let start = tokio::time::Instant::now();
+    let mut tries = 0;
+    let out = while_busy(&stop, async || {
+        tries += 1;
+        match tries {
+            1 => Ok(Err(Refused::Busy("a git is running".into()))),
+            2 => Err(TreeError::Busy("the journal is kept".into())),
+            _ => Ok(Ok(tries)),
+        }
+    });
+    assert_eq!(out.await.unwrap(), Ok(3));
+    assert_eq!(start.elapsed(), Duration::from_secs(14));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_step_ends_with_its_limit_or_with_the_turn_and_no_other_refusal_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let stop = busy_stop(
+        dir.path(),
+        "checkout_git = \"5s\"\ncheckout_git_retry = \"2s\"",
+    );
+    let busy = || Ok(Err::<(), _>(Refused::Busy("a git is running".into())));
+    let start = tokio::time::Instant::now();
+    let mut tries = 0;
+    let out = while_busy(&stop, async || {
+        tries += 1;
+        busy()
+    });
+    let why = out.await.unwrap().unwrap_err().to_string();
+    assert!(why.contains("[roles] checkout_git is 5s"), "{why}");
+    assert_eq!((tries, start.elapsed()), (4, Duration::from_secs(5)));
+
+    // A controller's end does not wait for the limit.
+    let out = while_busy(&stop, async || {
+        stop.set(true);
+        busy()
+    });
+    let why = out.await.unwrap().unwrap_err().to_string();
+    assert_eq!(why, "no commit: a git is running");
+    stop.set(false);
+
+    let mut tries = 0;
+    let out = while_busy(&stop, async || {
+        tries += 1;
+        Ok(Err::<(), _>(Refused::Blocked("detached".into())))
+    });
+    assert_eq!(out.await.unwrap(), Err(Refused::Blocked("detached".into())));
+    assert_eq!((tries, start.elapsed()), (1, Duration::from_secs(5)));
+}
+
 /// A task tree of `demo#7` on a new branch, its turn stamped.
 #[cfg(feature = "integration")]
 fn env() -> Env {
@@ -279,7 +409,7 @@ fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
     let staged = e.status();
     let before = e.head();
     match e.checkpoint("Add lib").unwrap_err() {
-        Refused::Hygiene(n) => assert_eq!(n.items, vec!["src/lib.rs:2".to_string()]),
+        Refused::Hygiene(n) => assert_eq!(n.to_string(), "home-path at src/lib.rs:2"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.status(), staged, "the index is put back");
@@ -287,7 +417,7 @@ fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
     std::fs::remove_file(e.src().join("src/lib.rs")).unwrap();
     e.write("x.orig", "left over\n");
     match e.turn_end().unwrap_err() {
-        Refused::Hygiene(n) => assert_eq!(n.items, vec!["x.orig".to_string()]),
+        Refused::Hygiene(n) => assert_eq!(n.to_string(), "leftover-file at x.orig"),
         other => panic!("{other:?}"),
     }
     let held = e.record().held.unwrap();
@@ -321,7 +451,7 @@ fn many_hits_are_bounded_and_escaped() {
     match e.turn_end().unwrap_err() {
         Refused::Hygiene(n) => {
             assert_eq!((n.items.len(), n.omitted), (10, 3));
-            assert!(n.items.iter().all(|i| !i.contains('\u{1b}')), "{n:?}");
+            assert!(n.items.iter().all(|i| !i.path.contains('\u{1b}')), "{n:?}");
             assert!(n.to_string().ends_with(", and 3 more"));
         }
         other => panic!("{other:?}"),
@@ -1385,7 +1515,7 @@ fn the_index_is_installed_only_under_its_lock() {
     owned("another writer");
     let head = e.head();
     match e.checkpoint("B").unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("locked by a running git"), "{why}"),
+        Refused::Busy(why) => assert!(why.contains("locked by a running git"), "{why}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.head(), head, "not committed");
@@ -1790,7 +1920,7 @@ fn a_steps_own_abandoned_index_lock_is_recovered() {
         std::fs::write(l, text).unwrap();
         e.write("b.txt", "two\n");
         match e.checkpoint("B").unwrap_err() {
-            Refused::Blocked(why) => assert!(why.contains("locked by a running git"), "{why}"),
+            Refused::Busy(why) => assert!(why.contains("locked by a running git"), "{why}"),
             other => panic!("{other:?}"),
         }
         assert_eq!(std::fs::read_to_string(l).unwrap(), text, "git's lock kept");
@@ -2133,7 +2263,7 @@ fn a_checkout_still_running_through_the_step_is_deferred() {
         .unwrap();
     let writer = Writer::start(&e);
     match e.turn_end().unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("running in the checkout"), "{why}"),
+        Refused::Busy(why) => assert!(why.contains("running in the checkout"), "{why}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.branch_tip(), tip);
@@ -2191,7 +2321,7 @@ fn an_abort_still_running_through_the_step_is_deferred() {
         .unwrap();
     let writer = Writer::start(&e);
     match e.turn_end().unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("running in the checkout"), "{why}"),
+        Refused::Busy(why) => assert!(why.contains("running in the checkout"), "{why}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.branch_tip(), parent);

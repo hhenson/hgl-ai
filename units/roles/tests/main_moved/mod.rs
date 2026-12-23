@@ -53,20 +53,20 @@ impl Fixture {
     fn told(&self) -> String {
         fs::read_to_string(self.root.join("prompt")).unwrap()
     }
-    fn settings(&self, text: &str) {
+    pub fn settings(&self, text: &str) {
         let dir = self.root.join("config/hgl-ai");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("host.toml"), text).unwrap();
     }
     /// The turn's result, with `settings` as the host file.
-    fn set_turn(&self, req: &Value) -> Value {
+    pub fn set_turn(&self, req: &Value) -> Value {
         let file = self.root.join("config/hgl-ai/host.toml");
         let mut cmd = self.command(req);
         let output = cmd.env("HGL_AI_HOST_FILE", file).output().unwrap();
         self.checked(req, &["--request", "request", "--json"], output)
     }
     /// `git` that does `instead`, in shell, at the `nth` command with the word `at`.
-    fn git_at(&self, at: &str, nth: usize, instead: &str) {
+    pub fn git_at(&self, at: &str, nth: usize, instead: &str) {
         let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("git"))
             .find(|git| git.is_file())
