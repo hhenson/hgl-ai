@@ -1,5 +1,7 @@
 //! Package the event contracts with the executable. The kit's test reader
 //! looks up files in a checkout, which a deployed service does not have.
+//! The test programs also run without one, from a build's pack. They embed
+//! every contract and example, as the kit's player reads the whole directory.
 use serde_json::Value;
 use std::{collections::BTreeMap, env, fs, path::Path};
 
@@ -46,8 +48,37 @@ fn references(v: &Value, refs: &mut Vec<String>) {
     }
 }
 
+fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            collect(root, &path, files);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "toml")
+        {
+            assert!(kind.is_file(), "{}: not a regular file", path.display());
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            files.insert(name.into(), fs::read_to_string(&path).unwrap());
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=unit.toml");
+    let root = Path::new("../../contracts");
+    println!("cargo:rerun-if-changed={}", root.display());
+    let mut files = BTreeMap::new();
+    collect(root, root, &mut files);
+    let out = env::var_os("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+    fs::write(
+        out.join("contracts.json"),
+        serde_json::to_vec(&files).unwrap(),
+    )
+    .unwrap();
     let mut schemas = BTreeMap::new();
     let unit: toml::Table = toml::from_str(include_str!("unit.toml")).unwrap();
     for id in ["provides", "consumes"]
@@ -57,14 +88,12 @@ fn main() {
     {
         let owner = id.split('.').nth(1).unwrap();
         include_schema(
-            &Path::new("../../contracts")
-                .join(owner)
-                .join(format!("{id}.schema.json")),
+            &root.join(owner).join(format!("{id}.schema.json")),
             &mut schemas,
         );
     }
     fs::write(
-        Path::new(&env::var_os("OUT_DIR").unwrap()).join("schemas.json"),
+        out.join("schemas.json"),
         serde_json::to_vec(&schemas).unwrap(),
     )
     .unwrap();
