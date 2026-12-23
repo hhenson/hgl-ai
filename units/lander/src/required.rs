@@ -141,6 +141,78 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
     names.map(|name| platform(name).to_owned()).collect()
 }
 
+/// The `unit.toml` of each of these units, as it is. `None`: there is no such
+/// file. An error is git's alone, never one of what another lander let in.
+async fn manifests(
+    ws: &GitWorkspace,
+    commit: &str,
+    units: &[String],
+) -> Result<Vec<Option<Vec<u8>>>> {
+    let mut found = Vec::new();
+    for unit in units {
+        let path = format!("units/{unit}/unit.toml");
+        let args = ["ls-tree", "-z", "--full-tree", commit, "--", &path];
+        let entry = ws.run_checked(&args, None, None).await?;
+        let mut fields = entry.split(['\t', ' ']);
+        let (kind, object) = (fields.nth(1), fields.next());
+        let Some(object) = object.filter(|_| kind == Some("blob")) else {
+            found.push(None);
+            continue;
+        };
+        let args = ["cat-file", "blob", object];
+        let out = ws.run_raw(&args, None, None).await?;
+        ensure!(out.status.success(), "git cat-file failed");
+        found.push(Some(out.stdout));
+    }
+    Ok(found)
+}
+
+/// The units that a merge by another lander touched and left in the tree, each
+/// with the platforms of its gate: those of the owner's row. A followed
+/// repository needs no rows. Then they are those of the manifest, and of them only
+/// the ones that the repository's own `verdicts` name, where it has any.
+pub(crate) async fn touched(
+    ws: &GitWorkspace,
+    file: &Value,
+    repo: &str,
+    merge: &str,
+    paths: &BTreeSet<String>,
+) -> Result<Vec<GateUnit>> {
+    let units: Vec<String> = plan::units(paths).into_iter().collect();
+    let texts = manifests(ws, merge, &units).await?;
+    let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
+    let mut found = Vec::new();
+    for (unit, text) in units.into_iter().zip(texts) {
+        let Some(text) = text else { continue };
+        let Ok(text) = String::from_utf8(text) else {
+            tracing::warn!(repo, %unit, "a unit of a merge has an unreadable unit.toml");
+            continue;
+        };
+        let platforms: BTreeSet<String> = match rows[unit.as_str()]["verdicts"].as_array() {
+            Some(row) => row
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            None => match manifest(&unit, Some(&text)) {
+                Ok(named) => named
+                    .into_iter()
+                    .filter(|p| defaults.is_empty() || defaults.contains(p))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(repo, why = %e, "a unit of a merge is not recorded");
+                    continue;
+                }
+            },
+        };
+        if !platforms.is_empty() {
+            let platforms = platforms.into_iter().collect();
+            found.push(GateUnit { unit, platforms });
+        }
+    }
+    Ok(found)
+}
+
 /// A row too short for its target would prove less than the change needs.
 fn covers<'a>(row: &GateUnit, needed: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let lacks = |platform: &&str| !row.platforms.iter().any(|p| p == platform);
