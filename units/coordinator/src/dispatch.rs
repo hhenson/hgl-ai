@@ -30,7 +30,7 @@ const RULES: &str = "doc.rules.rules";
 
 /// What others say of a task. The rules, the readings of accounts and the
 /// coordinator's own decisions are of none.
-const TASK_EVENTS: [&str; 15] = [
+const TASK_EVENTS: [&str; 16] = [
     "evt.forge.issue",
     "evt.roles.ready",
     "evt.roles.receipt",
@@ -39,7 +39,8 @@ const TASK_EVENTS: [&str; 15] = [
     "evt.lander.status",
     "evt.lander.refused",
     "evt.lander.override",
-    "evt.watcher.stall",
+    "evt.builder.not_run",
+    "evt.tester.not_run",
     "evt.forge.pr",
     "evt.forge.refused",
     "evt.bridge.turn",
@@ -128,7 +129,9 @@ struct Row {
     #[serde(default)]
     proofs: crate::proof::Proofs,
     #[serde(default)]
-    routing: routing::Routing,
+    // On the heap: its orders are large, and a debug build copies the row in
+    // the frame of each step that takes it.
+    routing: Box<routing::Routing>,
     #[serde(default)]
     refusals: crate::refusal::Refusals,
     #[serde(default)]
@@ -169,6 +172,9 @@ struct Row {
     // Workers that stand still, until the controller is told of each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reports: Vec<routing::Report>,
+    // Workers' builds and test runs that were not run, by the first ask.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reruns: Vec<routing::Rerun>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -231,6 +237,7 @@ impl Row {
             refused_ready: None,
             unassigned: None,
             reports: Vec::new(),
+            reruns: Vec::new(),
         }
     }
 
@@ -1229,7 +1236,7 @@ impl Dispatch {
                     let request = a.request.as_ref().filter(|_| status);
                     let asked = request.is_some_and(|id| r.asked(id, a.seq));
                     // What it says of the review counts once a step stands.
-                    r.hear(a, None) | asked | r.dropped(a, None) | r.report(a, None)
+                    r.hear(a, None) | asked | r.dropped(a, None)
                 };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
@@ -1610,6 +1617,7 @@ impl Dispatch {
             }
             Fact::Turn(task) => {
                 row.routing.complete_turn(m);
+                row.routing.read_ended(m);
                 changed = row.review.writers.record(m)?;
                 let mut snapshot = Snapshot::default();
                 snapshot.record_turn(&m.body)?;
@@ -1635,7 +1643,6 @@ impl Dispatch {
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
-                row.refusals.report(&a, now.as_ref());
                 row.refusals.hear(&a, now.as_ref());
                 row.routing.answered(&a);
                 false
@@ -1672,6 +1679,14 @@ impl Dispatch {
             }
             Fact::Blocked(_) => {
                 self.halted(hub, row, m).await?;
+                false
+            }
+            Fact::NotRun(work) => {
+                Box::pin(self.not_run(hub, row, trigger, *work)).await?;
+                false
+            }
+            Fact::Said(_, said) => {
+                row.routing.said(*said, tuning.escalation_bytes);
                 false
             }
             Fact::Done(w, ask) => {
@@ -1814,6 +1829,8 @@ impl Unit for Dispatch {
                 .join("; "),
             Err(_) => "unknown: no readable rules".into(),
         };
+        let hub = ctx.hub.as_ref();
+        let not_run = crate::unrun::check(hub, rules.as_ref().ok(), &self.tuning.get()).await;
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -1842,6 +1859,8 @@ impl Unit for Dispatch {
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
+            crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
+            not_run,
         ]
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {

@@ -28,14 +28,7 @@ fn linux() -> Peer {
 impl Two {
     fn new() -> Self {
         let e = Examples::new();
-        let rights = e.roots()[0].join("tester/hub.toml");
-        let text = std::fs::read_to_string(&rights).unwrap();
-        let own = "identity = \"tester\"\n";
-        std::fs::write(
-            &rights,
-            text.replace(own, &format!("{own}per_host = true\n")),
-        )
-        .unwrap();
+        Examples::per_host(&e.roots()[0], "tester", true);
         let p = Player::new(&e.roots()).unwrap();
         Self {
             e,

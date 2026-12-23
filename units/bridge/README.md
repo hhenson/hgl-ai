@@ -6,7 +6,7 @@ Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748
 
 `hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
 other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
-and of it `[bridge]` alone, which install writes (#2412):
+and of it `[bridge]`, which install writes (#2412), and `[tree] work_root`:
 
 - `host`, `roles`, `data_dir` and `contracts`, as below;
 - `[bridge.hub]`: `url`, and `credential`, the path of the key file of
@@ -29,7 +29,7 @@ the hub cannot be reached (exit 10).
 
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
-`req.bridge.health` with `seats`, `settings`, `programs` and one check for each
+`req.bridge.health` with `seats`, `settings`, `programs`, `load` and one check for each
 login. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
@@ -105,6 +105,35 @@ v2's source is `UsageCollector` of `crates/seats/src/usage.rs` and
 `crates/gh/src/sequence/dispatch/usage.rs`, at `9266812bb`. Not carried: `FallbackAccounts`
 and the refusal worker (#2407).
 
+## The load of the machine
+
+`src/load.rs` writes `doc.bridge.load.<host>` at the start and then every
+`load_every_s` (#3879). No event tells of it. It has a task of its own, so held or
+drained seats do not stop it.
+
+- Shares and rates are of the time since the sample before, so the first one
+  after a start has none. What the system does not state is left out.
+- A row of `history` is the mean of the samples of one stretch of
+  `load_history_every_s`, which ends at a whole multiple of it (12:10:00). A
+  start goes on from the rows of the document. The samples of a stretch that a
+  stop cuts short are lost: its row is of those after the start.
+- A write that fails is made again with the next sample, and no sample is lost.
+  Health's `load` warns with the reason, and where the host file has no
+  `[tree] work_root`: then no disk is reported.
+
+| Figure | Linux | macOS |
+| --- | --- | --- |
+| CPU | `/proc/stat`: all but idle and waiting for a disk | the Mach host's ticks |
+| memory used | the total less `MemAvailable` | as Activity Monitor: what programs hold, wired and compressed |
+| disk used | the volume of the work root, by `statfs` | the same, which for APFS is its container |
+| bytes each second | `/proc/diskstats`, of the volume's device | the drivers of its disks, in the I/O registry |
+| disk busy | the same | not stated, left out |
+
+A ZFS volume has the devices of its pool, by the pool's id in udev's records:
+their bytes are added, and busy is that of the busiest. Another file system with
+no device of its own (btrfs, overlay, a network's) has neither figure. Windows
+has no bridge.
+
 ## The library
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
@@ -117,7 +146,9 @@ of that program.
 `[bridge.tuning]` sets these figures, none of them 0:
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
-`usage_min_s` (60), `usage_limit_s` (300) and `usage_age_s` (3600). The file is
+`usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
+most `load_history_every_s`), `load_history_every_s` (600) and `load_history_s` (86400, at
+most 288 times `load_history_every_s`). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -146,7 +177,8 @@ fails alone and is tried again as before.
 When the seat loop ends, for whatever reason, the service ends in its error,
 so `Bridge::start(..).await?.join().await?` returns it. `Bridge::serve`, and so
 the program, ends at once in that error, for its manager to start it again: exit
-10 where the hub was away for longer than the lease. An outage
+10 where the hub was away for longer than the lease. The error names the loop's
+own call that waited, not one of the service's beside it. An outage
 while the bridge still starts ends it in the same way.
 
 ## Notes that wait

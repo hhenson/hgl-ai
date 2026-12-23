@@ -539,20 +539,22 @@ async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
     assert!(matches!(changed, Err(HubError::Invalid(_))), "{changed:?}");
 }
 
+/// The hub identity of a unit of the tree, on `host-a` where each host has one.
+fn identity(u: &UnitRights) -> Option<String> {
+    let id = u.identity.clone()?;
+    Some(if u.per_host {
+        format!("{id}.host-a")
+    } else {
+        id
+    })
+}
+
 /// The tree's own layout on a real server: each unit publishes and writes its own names,
 /// and the hub refuses what the layout does not grant.
 #[tokio::test]
 async fn a_publish_that_the_layout_does_not_grant_is_refused() {
     let layout = Layout::read(&data::contracts()).expect("the tree's layout");
-    let mut ids: Vec<String> = layout
-        .units
-        .iter()
-        .filter_map(|u| match (&u.identity, u.per_host) {
-            (Some(id), true) => Some(format!("{id}.host-a")),
-            (Some(id), false) => Some(id.clone()),
-            (None, _) => None,
-        })
-        .collect();
+    let mut ids: Vec<String> = layout.units.iter().filter_map(identity).collect();
     ids.push(layout.operator.clone());
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let hub = LaidOut::start(&layout, &ids).await;
@@ -586,7 +588,9 @@ async fn a_publish_that_the_layout_does_not_grant_is_refused() {
     assert!(denied(rules.request(land.clone(), until).await));
     assert!(denied(rules.requests("lander").await.map(drop)));
     // Those the rows name may: a note from the tester, a landing asked by the coordinator.
-    let tester = connect("tester").await;
+    let of = |u: &&UnitRights| u.unit == "tester";
+    let tester = layout.units.iter().find(of).and_then(identity).unwrap();
+    let tester = connect(&tester).await;
     let note = Draft::new("note.test", json!({}));
     tester.send_note("w1", note).await.unwrap();
     let coordinator = connect("coordinator").await;
@@ -886,16 +890,24 @@ async fn the_receiver_reads_the_streams_of_its_rows_and_no_other() {
         .iter()
         .filter_map(|s| s.strip_prefix("KV_doc_"))
         .collect();
-    let mut ids = vec!["receiver", "state"];
-    ids.extend(&docs);
+    let owners: Vec<(&str, String)> = docs
+        .iter()
+        .chain(&["state"])
+        .map(|unit| {
+            let own = layout.units.iter().find(|u| u.unit == *unit).unwrap();
+            (*unit, identity(own).unwrap())
+        })
+        .collect();
+    let mut ids = vec!["receiver"];
+    ids.extend(owners.iter().map(|(_, id)| id.as_str()));
     let hub = LaidOut::start(&layout, &ids).await;
     let clock = ScriptedClock::at_epoch();
     let connect = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         hub.connect(id, c).await.unwrap()
     };
-    for unit in docs.iter().chain(&["state"]) {
-        let made = connect(unit).await;
+    for (unit, id) in &owners {
+        let made = connect(id).await;
         let name = format!("doc.{unit}.k");
         made.doc_create(&name, json!(1)).await.unwrap();
     }

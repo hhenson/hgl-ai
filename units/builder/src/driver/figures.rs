@@ -1,12 +1,12 @@
 //! Every figure of the step admission rules is a setting (hgl-ai#3128): `resources` of
 //! the host file at the start, then `builder.<figure>.<host>` of the rules document,
 //! which applies to waiting steps while the builder runs. 0 switches a rule off.
-use crate::config::Builder;
+use crate::{config::Builder, exec::ARTIFACT_LIMIT};
 use serde_json::{Value, json};
 use std::time::Duration;
 
 /// Each figure with its lowest and highest value in the rules document.
-pub(crate) const FIGURES: [(&str, u32, u32); 17] = [
+pub(crate) const FIGURES: [(&str, u32, u32); 18] = [
     ("step_pool_gib", 0, 65_536),
     ("step_reserve_gib", 0, 65_536),
     ("step_backfill_seconds", 0, u32::MAX),
@@ -25,6 +25,7 @@ pub(crate) const FIGURES: [(&str, u32, u32); 17] = [
     ("step_cpu_burst_ms", 10, 60_000),
     ("step_poll_ms", 100, 60_000),
     ("step_reprobe_heartbeats", 0, 1024),
+    ("step_artifacts_mib", 0, 1 << 20),
 ];
 
 /// How idle cores are sampled, and how often a waiting build looks again.
@@ -86,6 +87,8 @@ pub(super) struct Rules {
     /// The longest wait, in heartbeats, between two probes of a serial macOS pool.
     /// 0: no probe.
     pub reprobe: u32,
+    /// See [`artifacts`]. Admission does not use it.
+    pub artifacts: u64,
 }
 
 impl Rules {
@@ -108,6 +111,7 @@ impl Rules {
             parallel: 8,
             times: Times::default(),
             reprobe: 32,
+            artifacts: ARTIFACT_LIMIT,
         }
     }
 
@@ -158,6 +162,7 @@ impl Rules {
                 poll: ms(cfg.step_poll_ms, was.times.poll),
             },
             reprobe: cfg.step_reprobe_heartbeats.unwrap_or(was.reprobe),
+            artifacts: artifacts(cfg)?,
         })
     }
 
@@ -190,8 +195,25 @@ impl Rules {
             "step_cpu_burst_ms": self.times.recent.as_millis() as u64,
             "step_poll_ms": self.times.poll.as_millis() as u64,
             "step_reprobe_heartbeats": self.reprobe,
+            "step_artifacts_mib": artifacts_mib(self.artifacts),
         })
     }
+}
+
+/// What the artifacts of one step may take together, in bytes (hgl-ai#3897). `MAX`: no
+/// limit. A lane without a step pool has this figure too.
+pub(crate) fn artifacts(cfg: &Builder) -> Result<u64, String> {
+    check(cfg)?;
+    Ok(match cfg.step_artifacts_mib {
+        None => ARTIFACT_LIMIT,
+        Some(0) => u64::MAX,
+        Some(mib) => u64::from(mib) << 20,
+    })
+}
+
+/// That limit as its setting has it.
+pub(crate) fn artifacts_mib(bytes: u64) -> u64 {
+    if bytes == u64::MAX { 0 } else { bytes >> 20 }
 }
 
 /// Memory the host keeps outside the step pool: `step_reserve_gib` where set, so a
@@ -310,7 +332,7 @@ mod tests {
                 "step_growth_largest_percent":100,"step_reprobe_heartbeats":32,
                 "step_peak_margin_percent":10,"step_peak_runs":10,"step_peaks_kept":50,"step_min_jobs":2,
                 "step_sdk_jobs":4,"step_max_parallel":8,"step_cpu_sample_ms":average,
-                "step_cpu_burst_ms":250,"step_poll_ms":1000})
+                "step_cpu_burst_ms":250,"step_poll_ms":1000,"step_artifacts_mib":256})
         );
     }
 
@@ -341,6 +363,7 @@ mod tests {
         assert_eq!(rules.backfill, Duration::MAX);
         assert_eq!((rules.small, rules.passed, rules.margin), (0, 0, 0));
         assert_eq!((rules.sdk_jobs, rules.parallel), (usize::MAX, usize::MAX));
+        assert_eq!(rules.artifacts, u64::MAX);
         let more = Builder {
             step_peak_runs: Some(80),
             ..Default::default()

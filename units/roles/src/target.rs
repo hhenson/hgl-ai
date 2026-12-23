@@ -337,7 +337,9 @@ impl Ask {
     }
 
     pub fn text(&self) -> String {
-        let send = |args: &str| format!("`hgl-ai note send --kind ready{args} --body-file -`");
+        let send = |args: &str| {
+            format!("`hgl-ai note send --kind ready --headline \"TEXT\"{args} --body-file -`")
+        };
         match self {
             Self::Plain => format!("Ask with {}, the body on stdin.", send("")),
             Self::Units(local) => format!(
@@ -536,7 +538,7 @@ mod tests {
         let text = Ask::Unit("coordinator".into(), at("linux-x86_64")).text();
         assert!(
             text.contains(
-                "`hgl-ai note send --kind ready --unit coordinator --platform linux --body-file -`"
+                "`hgl-ai note send --kind ready --headline \"TEXT\" --unit coordinator --platform linux --body-file -`"
             ) && text.contains("on linux-x86_64"),
             "{text}"
         );
@@ -549,7 +551,7 @@ mod tests {
         );
         let text = Ask::Repository.text();
         assert!(
-            text.contains("--kind ready --unit repository --body-file -`"),
+            text.contains("--headline \"TEXT\" --unit repository --body-file -`"),
             "{text}"
         );
         assert!(!Ask::Plain.text().contains("--unit"));

@@ -1,6 +1,6 @@
 //! Only the run and report half of the local executor.
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Executor, HostError, StepRun, StepSpec, Workspace,
+    ARTIFACT_FILES, ArtifactLimit, Cancel, Executor, HostError, StepRun, StepSpec, Workspace,
     expand_vars, launch::Launcher, wildcard,
 };
 use crate::{build::Platform, cap::CapSpec};
@@ -277,6 +277,7 @@ impl Executor for Local {
         let base = Path::new(&ws.src).join(cwd);
         let mut out = super::Collected::default();
         let mut total = 0u64;
+        let limit = target.limit;
         // A glob matches files in a single directory. Use its ordinal
         // instead of copying absolute or child-controlled parent paths.
         for (index, p) in patterns.iter().enumerate() {
@@ -333,7 +334,7 @@ impl Executor for Local {
                     &dest,
                     &mut target,
                     out.files.len(),
-                    ARTIFACT_LIMIT - total,
+                    (limit, total),
                 );
                 match copy {
                     Ok(Some((path, len))) => {
@@ -341,7 +342,11 @@ impl Executor for Local {
                         out.files.push((path, len));
                     }
                     Ok(None) => {}
-                    Err(_) => out.reports_incomplete |= name.ends_with(".xml"),
+                    Err(e) => {
+                        out.reports_incomplete |= name.ends_with(".xml");
+                        let name = crate::redact::single_line(&name, 200);
+                        out.left_out.push(format!("{name} {e}"));
+                    }
                 }
             }
         }
@@ -422,6 +427,35 @@ fn a_copy_is_hashed_as_its_destination_took_it() {
     assert_eq!(hash, <[u8; 32]>::from(sha2::Sha256::digest(&from)));
 }
 
+/// Why a file is not kept, with its size and the limit.
+fn refusal(
+    meta: &std::fs::Metadata,
+    count: usize,
+    ArtifactLimit(limit): ArtifactLimit,
+    used: u64,
+) -> Option<String> {
+    let show = crate::cap::format_size;
+    let size = show(meta.len());
+    if !meta.is_file() {
+        Some("is not a regular file".into())
+    } else if count >= ARTIFACT_FILES {
+        Some(format!(
+            "({size}): a step keeps at most {ARTIFACT_FILES} files"
+        ))
+    } else if meta.len() > limit.saturating_sub(used) {
+        let used = match used {
+            0 => String::new(),
+            used => format!(", {} used", show(used)),
+        };
+        let limit = show(limit);
+        Some(format!(
+            "({size}): a step keeps {limit} of artifacts (tester.step_artifacts_mib){used}"
+        ))
+    } else {
+        None
+    }
+}
+
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
     directory: &std::os::fd::OwnedFd,
@@ -430,7 +464,7 @@ fn copy_artifact(
     dest: &Path,
     target: &mut super::ArtifactTarget<'_>,
     count: usize,
-    budget: u64,
+    (limit, used): (ArtifactLimit, u64),
 ) -> std::io::Result<Option<(PathBuf, u64)>> {
     use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read;
@@ -442,6 +476,7 @@ fn copy_artifact(
         Mode::empty(),
     )?);
     let meta = file.metadata()?;
+    let refused = refusal(&meta, count, limit, used).map(std::io::Error::other);
     let version = (
         meta.dev(),
         meta.ino(),
@@ -461,7 +496,8 @@ fn copy_artifact(
                 return Ok(None);
             }
             let Some(before) = entry.get().digest else {
-                return Err(std::io::Error::other("earlier artifact was not read"));
+                let unread = || std::io::Error::other("was not read before the test");
+                return Err(refused.unwrap_or_else(unread));
             };
             let limit = meta.len() + 1;
             if copy_hashed(&mut file.by_ref().take(limit), std::io::sink())?.1 == before {
@@ -472,17 +508,17 @@ fn copy_artifact(
             std::io::Seek::rewind(&mut file)?;
         }
         std::collections::btree_map::Entry::Occupied(_) => {
-            return Err(std::io::Error::other("artifact version moved or aliased"));
+            return Err(std::io::Error::other("moved, or has two names"));
         }
     }
-    if count >= ARTIFACT_FILES || !meta.is_file() || meta.len() > budget {
-        return Err(std::io::Error::other("artifact unavailable or over limit"));
+    if let Some(e) = refused {
+        return Err(e);
     }
     std::fs::create_dir_all(dest)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
     let (bytes, digest) = copy_hashed(&mut file.take(meta.len() + 1), &mut tmp)?;
     if bytes != meta.len() {
-        return Err(std::io::Error::other("artifact changed during collection"));
+        return Err(std::io::Error::other("changed while it was copied"));
     }
     if let Some(seen) = target.seen.get_mut(&version) {
         seen.digest = Some(digest);

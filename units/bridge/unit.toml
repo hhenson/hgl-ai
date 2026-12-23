@@ -2,7 +2,7 @@ name = "bridge"
 job = "Delivers a note to one turn of a control seat or a bound worker on this host."
 platforms = ["linux-x86_64", "linux-arm64", "macos-arm64"]
 provides = [
-  "doc.bridge.seat.v2", "doc.bridge.note.v1", "evt.bridge.turn.v2",
+  "doc.bridge.seat.v2", "doc.bridge.note.v1", "doc.bridge.load.v1", "evt.bridge.turn.v2",
   "evt.bridge.account.v1", "evt.bridge.seat.v1", "evt.bridge.note.v1", "evt.bridge.drain.v2",
   "req.bridge.run.v1", "req.bridge.bind.v1", "doc.bridge.handoff.v1",
   "cmd.bridge.relay.v2", "cmd.bridge.prepared.v1", "note.distil.v1", "note.report.v1",

@@ -28,7 +28,8 @@ pub(super) struct Link {
     seats: Arc<watch::Sender<SeatLoop>>,
     /// Set by a stop: no call is made again from then on.
     stopping: Arc<AtomicBool>,
-    /// Why the call that waits now was not answered.
+    /// Why the call that waits now was not answered: of the seat loop, or in
+    /// [`Link::beside`] of the service.
     fault: Arc<Mutex<Option<HubError>>>,
 }
 
@@ -87,6 +88,15 @@ impl Link {
             seats: Arc::new(watch::Sender::new(SeatLoop::Starts)),
             stopping: Default::default(),
             fault: Default::default(),
+        }
+    }
+
+    /// The same link for the service, whose calls wait beside the loop's: why
+    /// one of them does is not why the loop's refresh is overdue.
+    pub fn beside(&self) -> Self {
+        Self {
+            fault: Default::default(),
+            ..self.clone()
         }
     }
 

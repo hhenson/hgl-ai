@@ -6,12 +6,11 @@ use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
-use std::fs::{self, File, Permissions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, IoSlice, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,15 +18,29 @@ use std::time::{Duration, Instant};
 const CASE: &str = "expiry_releases_privileged_lock_and_pipes";
 const ROLE: &str = "HGL_TEST_DEADLINE_ROLE";
 const BINARY: &str = "usr/local/bin/hgl-ai";
+/// The number of the inherited control socket. A sandboxed run has no named
+/// Unix socket, only pairs (hgl-ai#3113).
+const CONTROL: &str = "HGL_TEST_CONTROL_FD";
+
+fn control() -> UnixStream {
+    let fd = std::env::var(CONTROL).unwrap().parse().unwrap();
+    // SAFETY: `expires` left this descriptor open across exec for this
+    // process, which takes it once.
+    unsafe { OwnedFd::from_raw_fd(fd) }.into()
+}
 
 fn launcher() {
-    let mut conn = UnixStream::connect("control").unwrap();
+    // The credentials of a pair name the process that made it. Making it here
+    // lets mapped root read this launcher's user and process group from it.
+    let (mut conn, peer) = UnixStream::pair().unwrap();
     let input = io::stdin();
-    let fds = [input.as_fd()];
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let fds = [input.as_fd(), peer.as_fd()];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut msg = SendAncillaryBuffer::new(&mut space);
     assert!(msg.push(SendAncillaryMessage::ScmRights(&fds)));
-    sendmsg(&conn, &[IoSlice::new(b"s")], &mut msg, SendFlags::empty()).unwrap();
+    let iov = [IoSlice::new(b"s")];
+    sendmsg(control(), &iov, &mut msg, SendFlags::empty()).unwrap();
+    drop(peer);
     // Drop the launcher's copy before signalling readiness. Control socket
     // EOF alone doesn't order the close of other descriptors on exit.
     rustix::stdio::dup2_stdin(File::open("/dev/null").unwrap()).unwrap();
@@ -41,6 +54,7 @@ fn launcher() {
 fn deploy() {
     // SAFETY: getuid takes no arguments.
     assert_eq!(unsafe { libc::getuid() }, 1);
+    let mut control = control();
     let cmd = Cmd::new("./fixture")
         .args(["--exact", CASE, "--nocapture"])
         .env(ROLE, "launcher");
@@ -66,16 +80,17 @@ fn deploy() {
     assert!(out.timed_out && !out.ok());
     eprintln!("UID 1 timed out after the UID 0 helper acquired the lock and retained both pipes");
     // Keep the process alive while its native worker reaps the launcher.
-    let mut complete = UnixStream::connect("control").unwrap();
-    assert_eq!(complete.read(&mut [0]).unwrap(), 0);
+    control.write_all(b"c").unwrap();
+    assert_eq!(control.read(&mut [0]).unwrap(), 0);
 }
 
-fn receive_input(conn: &UnixStream) -> OwnedFd {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+/// The launcher's stdin and the other end of the pair that the launcher made.
+fn receive_launcher(control: &UnixStream) -> (OwnedFd, UnixStream) {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut msg = RecvAncillaryBuffer::new(&mut space);
     let mut byte = [0];
     recvmsg(
-        conn,
+        control,
         &mut [IoSliceMut::new(&mut byte)],
         &mut msg,
         RecvFlags::CMSG_CLOEXEC,
@@ -83,9 +98,9 @@ fn receive_input(conn: &UnixStream) -> OwnedFd {
     .unwrap();
     assert_eq!(byte, *b"s");
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = msg.drain().next() else {
-        panic!("missing helper stdin");
+        panic!("missing launcher descriptors");
     };
-    fds.next().unwrap()
+    (fds.next().unwrap(), fds.next().unwrap().into())
 }
 
 const HELPER: &str = "./usr/local/sbin/hgl-ai-deploy";
@@ -147,8 +162,6 @@ fn check_dispatch() {
 fn mapped_root() {
     // SAFETY: getuid takes no arguments.
     assert_eq!(unsafe { libc::getuid() }, 0);
-    let listener = UnixListener::bind("control").unwrap();
-    fs::set_permissions("control", Permissions::from_mode(0o666)).unwrap();
     // The caller keeps its peer open until the supervisor reports the
     // actual helper result. Neither success nor refusal needs cancellation.
     check_dispatch();
@@ -165,11 +178,14 @@ fn mapped_root() {
     }
     fs::remove_file("quick").unwrap();
     for verb in ["status", "check", "install"] {
-        expires(&listener, verb);
+        expires(verb);
     }
 }
 
-fn expires(listener: &UnixListener, verb: &str) {
+fn expires(verb: &str) {
+    let (mut control, theirs) = UnixStream::pair().unwrap();
+    // The duplicate stays open across exec, in the caller and its launcher.
+    let theirs = rustix::io::dup(theirs).unwrap();
     let mut caller = Command::new("setpriv")
         .args([
             "--reuid=1",
@@ -182,12 +198,14 @@ fn expires(listener: &UnixListener, verb: &str) {
         ])
         .env(ROLE, "deploy")
         .env("HGL_TEST_VERB", verb)
+        .env(CONTROL, theirs.as_raw_fd().to_string())
         .spawn()
         .unwrap();
-    let (mut conn, _) = listener.accept().unwrap();
+    // Only the caller's side holds the other end now: its exit is an EOF here.
+    drop(theirs);
+    let (input, mut conn) = receive_launcher(&control);
     let peer = rustix::net::sockopt::socket_peercred(&conn).unwrap();
     assert_eq!(peer.uid.as_raw(), 1);
-    let input = receive_input(&conn);
     let reserved = verb == "install";
     let mode = if reserved {
         "--reserved"
@@ -217,7 +235,9 @@ fn expires(listener: &UnixListener, verb: &str) {
     assert!(matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
     assert!(!std::path::Path::new("result/ready").exists());
     conn.write_all(b"r").unwrap();
-    let (complete, _) = listener.accept().unwrap();
+    let mut expired = [0];
+    control.read_exact(&mut expired).unwrap();
+    assert_eq!(expired, *b"c");
     assert_eq!(conn.read(&mut [0]).unwrap(), 0);
     // Exit of the unprivileged launcher alone is insufficient.
     if reserved {
@@ -239,7 +259,7 @@ fn expires(listener: &UnixListener, verb: &str) {
     assert_eq!(out.read_to_string(&mut line).unwrap(), 0);
     assert_eq!(err.read_to_string(&mut line).unwrap(), 0);
     lock.try_lock().unwrap();
-    drop(complete);
+    drop(control);
     assert!(caller.wait().unwrap().success());
     fs::remove_file("result/ready").unwrap();
     eprintln!("{verb}: both privileged pipes reached EOF and the deployment lock was reacquired");

@@ -148,6 +148,7 @@ pub fn install(
     reauth: bool,
 ) -> Result<()> {
     ensure!(account_ok(account), "invalid account");
+    crate::console::no_agent(user)?;
     let mut settings = host.settings()?;
     let cmd = adaptor(host, &settings, user, runtime)?;
     if user != settings.user {
@@ -240,6 +241,7 @@ pub fn root_script(bridge: &str, user: &str) -> Result<()> {
         valid_user(bridge) && valid_user(user) && bridge != user,
         "invalid service accounts"
     );
+    crate::console::no_agent(user)?;
     let digest = crate::client::digest(&std::fs::read(std::env::current_exe()?)?);
     report!(
         "{}",
@@ -273,7 +275,10 @@ mod tests {
         }
         let adaptor = Cmd::new("seat-x");
         let args = ["usage", "--account", "one", "--json"];
-        let set = Limits { adaptor_seconds: 7 };
+        let set = Limits {
+            adaptor_seconds: 7,
+            ..Limits::default()
+        };
         for (limits, seconds) in [(Limits::default(), 300), (set, 7)] {
             let answered = Record(RefCell::default(), Output::success("{}"));
             assert_eq!(

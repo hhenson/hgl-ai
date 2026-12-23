@@ -83,9 +83,9 @@ fn main() {
         .flat_map(|k| unit[*k].as_array().unwrap())
         .map(|v| v.as_str().unwrap())
     {
-        // `evt.<unit>.<name>` and `doc.<unit>.<name>` are the unit's, the rest common.
+        // `evt`, `doc` and `req.<unit>.<name>` are the unit's, the rest common.
         let owner = match id.split('.').collect::<Vec<_>>()[..] {
-            ["evt" | "doc", unit, ..] => unit,
+            ["evt" | "doc" | "req", unit, ..] => unit,
             _ => "common",
         };
         include_schema(

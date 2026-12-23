@@ -198,15 +198,7 @@ async fn two_testers_test_each_build_once_and_answer_each_request_once() {
     guarded(async {
         let contracts = examples::Examples::new();
         let [root] = contracts.roots();
-        let rights = root.join("tester/hub.toml");
-        let text = fs::read_to_string(&rights).unwrap();
-        let own = "identity = \"tester\"\n";
-        assert!(text.contains(own));
-        fs::write(
-            &rights,
-            text.replace(own, &format!("{own}per_host = true\n")),
-        )
-        .unwrap();
+        examples::Examples::per_host(&root, "tester", true);
         let layout = Layout::read(&root).unwrap();
         let testers = ["tester.test-a", "tester.test-b"];
         let identities = [testers[0], testers[1], "builder", "operator"];

@@ -1111,3 +1111,6 @@ mod closing;
 
 #[path = "routing/text_edits.rs"]
 mod text_edits;
+
+#[path = "routing/contract_read.rs"]
+mod contract_read;

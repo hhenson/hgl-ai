@@ -1,0 +1,308 @@
+//! A scripted machine, the memory hub and scripted time: nothing is measured.
+use super::{
+    system::{Device, Room, Ticks},
+    *,
+};
+use kit::testing::player::{PLAYED_HOST, Player};
+use std::time::Duration;
+
+const NAME: &str = "doc.bridge.load.played-host";
+
+/// `n` steps of 30 s after its start: a machine whose cores are half in use and
+/// whose two disks had work for 3 s and 6 s of each step.
+fn reading(n: u64) -> Reading {
+    let device = |busy_ms: u64| Device {
+        busy_ms: Some(busy_ms * n),
+        bytes: 3_000_000 * n,
+    };
+    Reading {
+        taken: Duration::from_secs(30 * n),
+        cpu: Some(Ticks {
+            busy: 1500 * n,
+            total: 3000 * n,
+        }),
+        cores: Some(8),
+        load: Some([n as f64, 2.0, 1.234]),
+        memory: Some(Room {
+            used: 40,
+            total: 100,
+        }),
+        disk: Some(Room {
+            used: 70,
+            total: 200,
+        }),
+        devices: [("a", 3000), ("b", 6000)]
+            .map(|(name, busy)| (name.to_owned(), device(busy)))
+            .into(),
+    }
+}
+
+#[test]
+fn shares_and_rates_are_of_the_time_since_the_reading_before() {
+    let first = figures(None, &reading(1));
+    assert_eq!(
+        Value::Object(first),
+        json!({"cores":8,"load_1":1.0,"load_5":2.0,"load_15":1.23,
+            "mem_used_bytes":40,"mem_total_bytes":100,"disk_used_bytes":70,"disk_total_bytes":200})
+    );
+    let next = figures(Some(&reading(1)), &reading(2));
+    assert_eq!(next["cpu_pct"], 50.0);
+    assert_eq!(next["disk_bytes_per_s"], 200_000);
+    // The device that had work for longest, not the sum.
+    assert_eq!(next["disk_busy_pct"], 20.0);
+}
+
+#[test]
+fn what_is_not_known_is_left_out_and_not_guessed() {
+    assert!(figures(None, &Reading::default()).is_empty());
+    let (one, two) = (reading(1), reading(2));
+    let lacks = |was: &Reading, is: &Reading, names: &[&str]| {
+        let all = figures(Some(was), is);
+        for name in ["cpu_pct", "disk_bytes_per_s", "disk_busy_pct"] {
+            assert_eq!(all.contains_key(name), !names.contains(&name), "{name}");
+        }
+    };
+    // Counters that began anew.
+    lacks(
+        &two,
+        &Reading {
+            taken: Duration::from_secs(90),
+            ..one.clone()
+        },
+        &["cpu_pct", "disk_bytes_per_s", "disk_busy_pct"],
+    );
+    // Two looks at one instant.
+    lacks(
+        &two,
+        &two,
+        &["cpu_pct", "disk_bytes_per_s", "disk_busy_pct"],
+    );
+    let mut fewer = two.clone();
+    fewer.devices.remove("b");
+    lacks(&one, &fewer, &["disk_bytes_per_s", "disk_busy_pct"]);
+    let mut silent = two.clone();
+    silent.devices.get_mut("b").unwrap().busy_ms = None;
+    lacks(&one, &silent, &["disk_busy_pct"]);
+    // A tick over the interval is still a full share.
+    let mut full = two.clone();
+    full.devices.get_mut("b").unwrap().busy_ms = Some(6000 + 30_010);
+    assert_eq!(figures(Some(&one), &full)["disk_busy_pct"], 100.0);
+}
+
+fn time(stamp: &str) -> Time {
+    parse_stamp(stamp).unwrap()
+}
+
+fn load_of(value: f64) -> Figures {
+    [("load_1".to_owned(), json!(value))].into_iter().collect()
+}
+
+#[test]
+fn a_row_is_the_mean_of_its_stretch_and_the_oldest_go() {
+    let tuning = Tuning {
+        load_history_s: 1200,
+        ..Default::default()
+    };
+    let mut history = History::default();
+    let mut take = |stamp: &str, load: f64| {
+        history.take(time(stamp), &load_of(load), &tuning);
+        history.rows.clone()
+    };
+    assert!(take("20261218T120430Z", 1.0).is_empty());
+    assert!(take("20261218T120930Z", 2.0).is_empty());
+    // The sample at the end is of the stretch that ends there.
+    let first = json!({"at":"20261218T121000Z","load_1":3.0});
+    assert_eq!(take("20261218T121000Z", 6.0), std::slice::from_ref(&first));
+    assert_eq!(take("20261218T121959Z", 5.0), std::slice::from_ref(&first));
+    // None came at the end itself, and none in the stretch after.
+    let second = json!({"at":"20261218T122000Z","load_1":5.0});
+    assert_eq!(take("20261218T122950Z", 9.0), [first, second.clone()]);
+    let third = json!({"at":"20261218T123000Z","load_1":9.0});
+    assert_eq!(take("20261218T123010Z", 7.0), [second, third]);
+    // A clock that was set back takes the rows from later with it.
+    assert!(
+        take("20261218T100000Z", 4.0)
+            .iter()
+            .all(|r| r["at"] == "20261218T100000Z")
+    );
+}
+
+#[test]
+fn a_new_step_keeps_the_samples_and_never_more_rows_than_the_contract_takes() {
+    let mut tuning = Tuning {
+        load_history_every_s: 60,
+        load_history_s: 60 * MOST_ROWS,
+        ..Default::default()
+    };
+    let mut history = History::default();
+    let start = time("20261218T000000Z");
+    let at = |s: i64| start + chrono::Duration::seconds(s);
+    for minute in 0..300 {
+        history.take(at(minute * 60), &load_of(1.0), &tuning);
+    }
+    assert_eq!(history.rows.len(), 288);
+    history.take(at(300 * 60 - 30), &load_of(1.0), &tuning);
+    tuning.load_history_every_s = 600;
+    tuning.load_history_s = 86400;
+    history.take(at(300 * 60), &load_of(3.0), &tuning);
+    assert_eq!(history.rows.len(), 288);
+    let last = json!({"at":"20261218T050000Z","load_1":2.0});
+    assert_eq!(history.rows.last(), Some(&last));
+}
+
+/// Gives the next reading at each look.
+#[derive(Default)]
+struct Play(Mutex<(u64, Vec<Option<PathBuf>>)>);
+
+impl Machine for Play {
+    fn read(&self, work: Option<&Path>) -> Reading {
+        let mut play = self.0.lock().unwrap();
+        play.0 += 1;
+        play.1.push(work.map(Into::into));
+        reading(play.0)
+    }
+}
+
+struct T {
+    p: Player,
+    bus: Bus,
+    dir: tempfile::TempDir,
+    tuning: tuning::Shown,
+    machine: Arc<Play>,
+}
+
+impl T {
+    fn new(tree: &str) -> Self {
+        let paths = [PathBuf::from("../../contracts")];
+        let p = Player::new(&paths).unwrap();
+        p.clock.set(time("20261218T120910Z"));
+        let bus = Bus {
+            hub: p.connect(&p.identity("bridge")),
+            contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
+            publications: Default::default(),
+            bound: Default::default(),
+            senders: Default::default(),
+            link: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("host.toml"), tree).unwrap();
+        Self {
+            p,
+            bus,
+            dir,
+            tuning: Default::default(),
+            machine: Default::default(),
+        }
+    }
+
+    fn start(&self) -> Load {
+        let file = Some(self.dir.path().join("host.toml"));
+        let machine = self.machine.clone();
+        Load::of(&self.bus, PLAYED_HOST, file, &self.tuning, machine)
+    }
+
+    /// The document, once it is of `stamp`.
+    async fn written(&self, stamp: &str) -> Value {
+        let find = |hub: &kit::hub::memory::MemoryHub| {
+            let writes = hub.writes().into_iter();
+            writes
+                .rev()
+                .find(|w| w.name == NAME && w.value["at"] == stamp)
+        };
+        self.p.hub.until(|hub| find(hub).is_some()).await;
+        find(&self.p.hub).unwrap().value
+    }
+
+    fn advance(&self, seconds: i64) {
+        self.p.clock.advance(chrono::Duration::seconds(seconds));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_document_goes_on_from_its_history_after_a_restart() {
+    let t = T::new("[tree]\nhost = 'one'\nwork_root = '/work'\nclone_url = '{repo}'\n");
+    let load = t.start();
+    // The first look has no share yet, and is written at once.
+    let first = t.written("20261218T120910Z").await;
+    assert_eq!(first["host"], PLAYED_HOST);
+    assert_eq!(
+        (&first["every_s"], &first["history_every_s"]),
+        (&json!(30), &json!(600))
+    );
+    assert_eq!(first["now"]["load_1"], 1.0);
+    assert!(first["now"].get("cpu_pct").is_none(), "{first}");
+    assert_eq!(first["history"], json!([]));
+
+    t.advance(30);
+    let next = t.written("20261218T120940Z").await;
+    assert_eq!(next["now"]["cpu_pct"], 50.0);
+    t.advance(30);
+    let third = t.written("20261218T121010Z").await;
+    let row = json!({"at":"20261218T121000Z","cpu_pct":50.0,"load_1":1.5,"mem_used_bytes":40,
+        "disk_used_bytes":70,"disk_busy_pct":20.0,"disk_bytes_per_s":200_000});
+    assert_eq!(third["history"], json!([row]));
+    let check = load.check().line();
+    assert!(check.starts_with("ok"), "{check}");
+    drop(load);
+
+    t.advance(600);
+    let _load = t.start();
+    let again = t.written("20261218T122010Z").await;
+    assert_eq!(again["history"], json!([row]));
+    t.advance(600);
+    let later = t.written("20261218T123010Z").await;
+    assert_eq!(later["history"][0], row);
+    assert_eq!(later["history"][1]["at"], "20261218T123000Z");
+    let asked = &t.machine.0.lock().unwrap().1;
+    assert!(
+        asked
+            .iter()
+            .all(|w| w.as_deref() == Some(Path::new("/work")))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_interval_holds_from_the_last_sample_without_a_restart() {
+    let t = T::new("[tree]\nwork_root = '/work'\n");
+    let _load = t.start();
+    t.written("20261218T120910Z").await;
+    let tuning = Tuning {
+        load_every_s: 5,
+        ..Default::default()
+    };
+    t.tuning.set(tuning, None);
+    t.advance(5);
+    let next = t.written("20261218T120915Z").await;
+    assert_eq!(next["every_s"], 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_that_fails_loses_no_sample_and_health_says_why() {
+    let t = T::new("");
+    let load = t.start();
+    t.written("20261218T120910Z").await;
+    let mut shown = load.shown.0.subscribe();
+    let mut check = async |written: &str, failed: bool| {
+        let wanted = |(at, wrong): &(Option<String>, Option<String>)| {
+            let not = wrong.as_ref().is_some_and(|w| w.starts_with("not written"));
+            at.as_deref() == Some(written) && not == failed
+        };
+        shown.wait_for(wanted).await.unwrap();
+        load.check().line()
+    };
+    let line = check("20261218T120910Z", false).await;
+    assert!(
+        line.starts_with("warn") && line.contains("no [tree] work_root"),
+        "{line}"
+    );
+
+    t.p.hub.cut(NAME, 0);
+    t.advance(30);
+    let line = check("20261218T120910Z", true).await;
+    assert!(line.contains("last written: 20261218T120910Z"), "{line}");
+    t.advance(30);
+    let doc = t.written("20261218T121010Z").await;
+    // 1 and 2: the sample that was not written counts.
+    assert_eq!(doc["history"][0]["load_1"], 1.5);
+    check("20261218T121010Z", false).await;
+}
