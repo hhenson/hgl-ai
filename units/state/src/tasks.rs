@@ -818,12 +818,14 @@ impl Work {
                 self.landing = b["outcome"] == "ready";
                 self.waiting.remove(&Wait::Landing);
                 if !self.landing {
-                    let on = if b["queue"]["place"].is_number() {
-                        "queue"
+                    let (on, detail) = if let Some(line) = pipeline::landing_hold(b) {
+                        ("hold", &line["record"])
+                    } else if b["queue"]["place"].is_number() {
+                        ("queue", &b["summary"])
                     } else {
-                        "change"
+                        ("change", &b["summary"])
                     };
-                    self.wait(Wait::Landing, on, text(&b["summary"]));
+                    self.wait(Wait::Landing, on, text(detail));
                 }
             }
             "evt.lander.refused" => {
@@ -947,10 +949,11 @@ impl Work {
             .waiting
             .values()
             .min_by_key(|(on, _)| match on.as_str() {
-                "allowance" | "push" => 0,
-                "review" | "signoff" => 1,
-                "turn" => 3,
-                _ => 2,
+                "hold" => 0,
+                "allowance" | "push" => 1,
+                "review" | "signoff" => 2,
+                "turn" => 4,
+                _ => 3,
             })
         {
             return ("WAITING", on, detail);
