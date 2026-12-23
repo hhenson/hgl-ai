@@ -63,9 +63,13 @@ pub fn check(m: &Message) -> Result<()> {
     let about = env.about.as_ref();
     let same_repo = about.is_some_and(|a| a.repo.as_deref() == b["repo"].as_str());
     let same_head = about.is_some_and(|a| a.head.as_deref() == b["head"].as_str());
+    ensure!(
+        b["notify_parts"].is_null(),
+        "only the bridge names a worker or topic"
+    );
     if matches!(b["purpose"].as_str(), Some("gate" | "release" | "artifact")) {
         ensure!(
-            b["notify"].is_null() && env.seat.is_none(),
+            b["notify"].is_null() && env.from_seat().is_none(),
             "only role builds notify a seat"
         );
     }
@@ -89,10 +93,7 @@ pub fn check(m: &Message) -> Result<()> {
             );
         }
         Some("ready" | "custom" | "iterate") => {
-            let seat = env
-                .seat
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("no asking seat"))?;
+            ensure!(env.from_seat().is_some(), "no asking seat");
             ensure!(
                 env.sender.starts_with("bridge.")
                     && env.role.is_some()
@@ -100,8 +101,9 @@ pub fn check(m: &Message) -> Result<()> {
                     && about.and_then(|a| a.issue) == b["issue"].as_u64(),
                 "role does not match task"
             );
+            // Only a control seat may repeat its stamped name.
             ensure!(
-                b["notify"].is_null() || b["notify"] == seat,
+                b["notify"].is_null() || b["notify"].as_str() == env.seat.as_deref(),
                 "foreign notification seat"
             );
             ensure!(

@@ -1,0 +1,141 @@
+[
+  {
+    "body": {
+      "head": "1111111111111111111111111111111111111111",
+      "id": "20261219-085000-4c2a10",
+      "issue": 7,
+      "purpose": "ready",
+      "repo": "demo",
+      "test": {
+        "release": true
+      },
+      "unit": "demo"
+    },
+    "env": {
+      "about": {
+        "ask": "2fbc4170a70e46b1afbb62fb6af948e1",
+        "head": "1111111111111111111111111111111111111111",
+        "issue": 7,
+        "repo": "demo"
+      },
+      "account": "account-a",
+      "id": "2fbc4170a70e46b1afbb62fb6af948e1",
+      "kind": "req.builder.run",
+      "model": "model-a",
+      "reply": "_INBOX.bridge.played-host.1",
+      "role": "implementor",
+      "seat_parts": {
+        "issue": 7,
+        "kind": "worker",
+        "repo": "demo",
+        "role": "impl"
+      },
+      "sender": "bridge.played-host",
+      "time": "20261218T000000Z",
+      "until": "20261218T000100Z",
+      "v": 2
+    }
+  },
+  {
+    "body": {
+      "head": "1111111111111111111111111111111111111111",
+      "id": "20261219-085000-4c2a11",
+      "issue": 7,
+      "purpose": "iterate",
+      "repo": "final-x",
+      "unit": "demo"
+    },
+    "env": {
+      "about": {
+        "ask": "c034221eb07f4f7e9eb620239b8da87a",
+        "head": "1111111111111111111111111111111111111111",
+        "issue": 7,
+        "repo": "final-x"
+      },
+      "account": "account-a",
+      "id": "c034221eb07f4f7e9eb620239b8da87a",
+      "kind": "req.builder.run",
+      "model": "model-a",
+      "reply": "_INBOX.bridge.played-host.1",
+      "role": "reviewer",
+      "seat_parts": {
+        "issue": 7,
+        "kind": "worker",
+        "repo": "final-x",
+        "role": "review"
+      },
+      "sender": "bridge.played-host",
+      "time": "20261218T000000Z",
+      "until": "20261218T000100Z",
+      "v": 2
+    }
+  },
+  {
+    "body": {
+      "head": "1111111111111111111111111111111111111111",
+      "id": "20261219-085000-4c2a12",
+      "issue": 7,
+      "purpose": "iterate",
+      "repo": "x",
+      "unit": "demo"
+    },
+    "env": {
+      "about": {
+        "ask": "5a8574377b874db2882d8c90b482d587",
+        "head": "1111111111111111111111111111111111111111",
+        "issue": 7,
+        "repo": "x"
+      },
+      "account": "account-a",
+      "id": "5a8574377b874db2882d8c90b482d587",
+      "kind": "req.builder.run",
+      "model": "model-a",
+      "reply": "_INBOX.bridge.played-host.1",
+      "role": "reviewer",
+      "seat_parts": {
+        "issue": 7,
+        "kind": "worker",
+        "repo": "x",
+        "role": "review-final"
+      },
+      "sender": "bridge.played-host",
+      "time": "20261218T000000Z",
+      "until": "20261218T000100Z",
+      "v": 2
+    }
+  },
+  {
+    "body": {
+      "head": "1111111111111111111111111111111111111111",
+      "id": "20261219-085000-4c2a13",
+      "issue": 7,
+      "purpose": "iterate",
+      "repo": "demo",
+      "unit": "demo"
+    },
+    "env": {
+      "about": {
+        "ask": "a9923d1280da419aa8fd019dfb46fc1e",
+        "head": "1111111111111111111111111111111111111111",
+        "issue": 7,
+        "repo": "demo"
+      },
+      "account": "account-a",
+      "id": "a9923d1280da419aa8fd019dfb46fc1e",
+      "kind": "req.builder.run",
+      "model": "model-a",
+      "reply": "_INBOX.bridge.played-host.1",
+      "role": "designer",
+      "seat_parts": {
+        "issue": 7,
+        "kind": "topic",
+        "name": "desk",
+        "repo": "demo"
+      },
+      "sender": "bridge.played-host",
+      "time": "20261218T000000Z",
+      "until": "20261218T000100Z",
+      "v": 2
+    }
+  }
+]
