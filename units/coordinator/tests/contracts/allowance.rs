@@ -58,6 +58,7 @@ async fn spent(n: u64, timed: bool) -> (Player, UnitToml, Ctx, Message) {
     }
     assert_eq!(assigned(&p), Vec::<u64>::new());
     assert_eq!(waiting(&ctx).await.len(), 2);
+    assert_eq!(super::room::waits_for(&p), ["allowance", "allowance"]);
     (p, unit, ctx, m)
 }
 

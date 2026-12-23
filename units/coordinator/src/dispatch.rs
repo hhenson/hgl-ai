@@ -2,7 +2,8 @@
 //! admission across tasks. Write the reservation before asking, then keep
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
-    Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
+    Binding, Complexity, For, Pool, Refusal, Request, Requirement, Rules, Snapshot, Task, Work,
+    Worker,
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
     wake::On,
@@ -154,6 +155,9 @@ struct Row {
     // tries the task again (allowance.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     short: Option<Short>,
+    // What the last refusal on record says that the task waits for (#3886).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<For>,
     // The last note that this unit sent to the implementor. Older rows go by
     // the decision that bound it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +242,7 @@ impl Row {
             wants_room: false,
             awaits: None,
             short: None,
+            parked: None,
             last_note: None,
             stepped: None,
             unserved: Vec::new(),
@@ -724,6 +729,7 @@ impl Dispatch {
         if published.is_none() {
             hub.publish(decision).await?;
         }
+        journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
@@ -830,7 +836,7 @@ impl Dispatch {
         worker: &Worker,
         class: Complexity,
         s: &mut Snapshot,
-    ) -> Result<Result<crate::Recommendation, String>> {
+    ) -> Result<Result<crate::Recommendation, Refusal>> {
         let rules = rules(hub).await?;
         Self::restore(hub, &worker.task, s).await?;
         let usage = Self::usage(hub).await?;
@@ -1103,8 +1109,15 @@ impl Dispatch {
                 let before = j.row.short.is_some();
                 let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
+                let at_limit = rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit);
+                // One that waits for something else now says so, or the owner
+                // would not see that it needs them. While N is full it waits
+                // for a place in any case.
+                let word = refused.and_then(|s| s.choice.as_ref().err()?.word());
+                let told = at_limit || word == j.row.parked;
                 if let Some(step) = refused
-                    && (j.row.closing.replayed != trigger || hub.fetch(&step.id()).await?.is_some())
+                    && ((j.row.closing.replayed != trigger && told)
+                        || hub.fetch(&step.id()).await?.is_some())
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.
@@ -1113,7 +1126,7 @@ impl Dispatch {
                         j.save(hub, Some(rev)).await?;
                     }
                     tried(&j.row);
-                    if rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit) {
+                    if at_limit {
                         full = true;
                         break;
                     }

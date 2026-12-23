@@ -1,6 +1,6 @@
 //! Facts for admission. Unknown fields are ignored. Refuse an incomplete
 //! writer stamp before it can change review eligibility.
-use crate::{Complexity, Recommendation, Requirement, Task, Worker};
+use crate::{Complexity, Recommendation, Refusal, Requirement, Task, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message, Seat,
@@ -697,7 +697,7 @@ pub(crate) struct Step {
     pub resent: Option<Box<Resent>>,
     pub worker: Worker,
     pub class: Complexity,
-    pub choice: Result<Recommendation, String>,
+    pub choice: Result<Recommendation, Refusal>,
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
@@ -861,7 +861,10 @@ impl Step {
             }
             Err(why) => {
                 event["action"] = json!("park");
-                event["reason"] = json!(why);
+                event["reason"] = json!(why.why);
+                if let Some(word) = why.word() {
+                    event["for"] = json!(word);
+                }
             }
         }
         if let Some(asked) = &self.asked {
