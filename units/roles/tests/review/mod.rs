@@ -217,7 +217,11 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     f.change("corrected");
     let mut second = f.review("review", "clean");
     second["turn_id"] = json!("20261219T110000Z-host-a-review-demo-12-1-2");
-    second.as_object_mut().unwrap().remove("thread");
+    // The bridge gives a reviewer the thread and its notes in every round.
+    second["thread"]["text"]["comments"] = json!([
+        {"id":7,"author":"alex","body":"said before","at":"2026-12-01T10:00:00Z"},
+        {"id":8,"author":"alex","body":"a later ruling","at":"2026-12-31T10:00:00Z"}]);
+    second["history"] = json!([first["notes"][0]["note"]]);
     second["binding"]["session"] = result["run"]["session"].clone();
     second["notes"][0]["seq"] = json!(116030);
     let note = &mut second["notes"][0]["note"];
@@ -228,11 +232,26 @@ fn full_findings_then_same_worker_delta_then_a_fresh_final() {
     assert!(prompt().contains(&format!("git diff {earlier} {}", f.head())));
     assert!(prompt().contains("-first") && prompt().contains("+corrected"));
     assert!(prompt().contains("drain answers early") && !prompt().contains("Task thread"));
+    assert!(prompt().contains("a later ruling") && !prompt().contains("said before"));
+
+    // A dispute: the same head once more.
+    let mut third = f.review("review", "clean");
+    third["turn_id"] = json!("20261219T120000Z-host-a-review-demo-12-1-3");
+    third["binding"]["session"] = result["run"]["session"].clone();
+    let note = &mut third["notes"][0]["note"];
+    note["env"]["id"] = json!("note-round-three");
+    note["body"]["text"] = json!("Review demo#40. The author's Ready:\n> Finding 1 is ruled on.");
+    note["body"]["review"] = json!({"round":3,"earlier":f.head(),"earlier_scope":[main,null],
+        "findings":[{"seq":116031,"reviewer":first["seat"],"link":"pulls/40","text":"drain leaks"}]});
+    f.review_run(&third, "clean", 2);
+    let told = prompt();
+    assert!(told.contains("Answer each disputed finding") && told.contains("is ruled on"));
+    assert!(told.contains("drain leaks") && !told.contains("whole assigned diff"));
     let mut last = f.review("review-final", "clean");
     last["binding"]["session"] = result["run"]["session"].clone();
     assert!(!f.command(&last).output().unwrap().status.success());
     last["binding"].as_object_mut().unwrap().remove("session");
-    f.review_run(&last, "clean", 2);
+    f.review_run(&last, "clean", 3);
     assert!(prompt().contains("Read the whole diff") && !prompt().contains("drain answers early"));
 }
 

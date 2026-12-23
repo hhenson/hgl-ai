@@ -97,6 +97,9 @@ pub struct WorkRecord {
     /// When `held` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at: Option<String>,
+    /// The last Ready build that was asked for: its head, and the author's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<(String, String)>,
 }
 
 impl WorkRecord {

@@ -159,6 +159,10 @@ v2's skill is not needed. Where the branch has changed one unit since
 Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
 
+After a send-back that can hold a reviewer's findings, the prompt also says
+how to dispute one (#3108): a Ready whose body names the finding and says why,
+once for each head.
+
 ## Replies
 
 The handoff's `asked` holds envelope IDs that the bridge supplied, less
@@ -179,7 +183,8 @@ states. A note without a match is news and ends nothing.
 Ready needs the matched release pass of a Ready build at the clean pushed
 head of the last round end, with nothing owed. It runs no model. It names
 the remote branch that was checked, and a pull request only where the
-tester's note has one. A failure ends its wait and goes to the model.
+tester's note has one. It ends with the author's text from the ask at that
+head, which the journal keeps, since a later turn makes the Ready. A failure ends its wait and goes to the model.
 
 ## Review
 
@@ -188,6 +193,12 @@ The PR number comes from the note. Only the binding's session directory
 is writable. A later round can resume that worker's session. It checks
 the delta only when the earlier commit is available, the head changed
 and both main and the stack predecessor match the earlier scope.
+A round at the head that was already reviewed is a dispute (#3082): the
+reviewer answers each disputed finding and does not review the rest again.
+With a saved session a later round also gets each comment on the task that
+was made or edited since the note of that reviewer's round before, or all of
+them where `history` has no such note. The prompt says that the author's text
+is a claim, and that a ruling is a comment on the issue or a text on `main`.
 Roles returns run proof even when the receipt fails. Round one always
 starts fresh with the task thread, including a retry with that binding.
 

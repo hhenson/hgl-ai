@@ -101,6 +101,13 @@ pub fn build(c: Context<'_>) -> String {
         merging(&mut s, merge);
     }
     skills(&mut s, c.ready);
+    if j.findings() {
+        let _ = write!(
+            s,
+            "Dispute a finding\n{}",
+            include_str!("../skills/dispute.md")
+        );
+    }
     context(j, &mut s);
     s
 }
@@ -189,8 +196,52 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
+    if r.stamp.round > 1 && j.resume().is_some() {
+        comments(j, &mut s);
+    }
     context(j, &mut s);
     s
+}
+
+/// What was said on the task since the note of the reviewer's round before (hgl-ai#3108).
+/// Its session has the rest.
+fn comments(j: &Job, s: &mut String) {
+    // `20261219T113425Z` of a note, and `2026-12-19T11:34:25.123Z` of the forge.
+    let seconds = |t: &Value| -> Option<String> {
+        let digits = t.as_str()?.chars().filter(|c| !matches!(c, '-' | ':'));
+        Some(digits.take("20261219T113425".len()).collect())
+    };
+    let Some(thread) = &j.thread else {
+        s.push_str("The comments on the task since your last round are not at hand.\n");
+        return;
+    };
+    let this = &j.items()[0].note["env"]["id"];
+    let before = j
+        .history
+        .iter()
+        .flatten()
+        .map(|n| &n["env"])
+        .filter(|e| e["kind"] == "note.review" && e["id"] != *this)
+        .filter_map(|e| seconds(&e["time"]))
+        .max();
+    let new = |c: &&Value| {
+        let last = seconds(&c["at"]).max(seconds(&c["revision"]["updated_at"]));
+        last.is_none() || last >= before
+    };
+    let all = thread["text"]["comments"].as_array();
+    let mut said = all.into_iter().flatten().filter(new).peekable();
+    if said.peek().is_none() {
+        s.push_str("No comment on the task was made or edited since your last round.\n");
+        return;
+    }
+    s.push_str(if before.is_some() {
+        "Comments on the task, made or edited since your last round\n"
+    } else {
+        "Every comment on the task, since the note of your last round is not at hand\n"
+    });
+    for comment in said {
+        let _ = writeln!(s, "{comment}");
+    }
 }
 
 pub fn signoff(j: &Job, r: &Review, scope: &Scope) -> String {
@@ -240,7 +291,10 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
         stamp.round,
         single_line(&prior.to_string(), 128)
     );
-    if scope.focused(review) {
+    s.push_str("Text of the author in the note below, such as the Ready, is the author's claim and no proof. A ruling counts only where it is a comment on the issue or a text on main. Where the author disputes a finding, say in the evidence whether it stands and why. If the finding has a rule id, give the receipt `disputes` too: an object from the rule id to `upheld` where the finding stands, else to `false-positive`.\n");
+    if review.dispute() {
+        s.push_str("The head is the one you reviewed. The author changed nothing and disputes findings. Answer each disputed finding. One that the author does not dispute stands. Report clean only if no finding stands. Do not review the rest again: the diff is repeated for reference.\n");
+    } else if scope.focused(review) {
         let _ = writeln!(
             s,
             "Check each finding listed below against the supplied `git diff {earlier} {head}`, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
@@ -251,10 +305,12 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
         }
         s.push_str("Review the whole assigned diff and check each finding below. The prior review does not establish the same scope.\n");
     }
-    if stamp.round >= 3 {
+    if stamp.round >= 3 && !review.dispute() {
         s.push_str("After round 2 a P2 outside the fix's diff is a follow-up issue, by the owner's rule.\n");
     }
-    s.push_str("If the fix went beyond the findings, say so in the receipt and review what was added in full (hgl-ai#118).\n");
+    if !review.dispute() {
+        s.push_str("If the fix went beyond the findings, say so in the receipt and review what was added in full (hgl-ai#118).\n");
+    }
     for f in &stamp.findings {
         let _ = writeln!(
             s,
@@ -377,6 +433,32 @@ mod tests {
         let s = render(&v);
         assert!(s.contains("Flag added.") && !s.contains("Drain flag"));
         assert!(!s.contains("Earlier note"));
+    }
+    #[test]
+    fn only_a_send_back_with_findings_says_how_to_dispute() {
+        let mut v = example("assign");
+        let told = |v: &Value| {
+            build(Context {
+                job: &Job::parse(v).unwrap(),
+                file: &json!({}),
+                held: None,
+                merge: None,
+                ready: &Ask::Plain,
+            })
+            .contains("Dispute a finding\n- If a reviewer's finding")
+        };
+        assert!(!told(&v));
+        v["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
+        v["notes"][0]["note"]["body"] = json!({"text":"Findings."});
+        assert!(told(&v));
+        for (key, value) in [
+            ("sendback_class", json!("precheck")),
+            ("conflict", json!({"base":"a".repeat(40)})),
+        ] {
+            let mut other = v.clone();
+            other["notes"][0]["note"]["body"][key] = value;
+            assert!(!told(&other), "{key}");
+        }
     }
     #[test]
     fn assign_sets_the_class_and_a_sendback_only_moves_it_up() {
