@@ -1492,6 +1492,26 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
     assert_eq!(r.at(TASK), next);
 }
 
+/// Another writer that has the forge's database until its input closes. It does
+/// not wait for the lock: if anything else has it, the test fails here.
+fn holds_database(forge: &Forge) -> Child {
+    let mut writer = Command::new("sqlite3")
+        .args(["-batch", "-bail", "-init", "/dev/null"])
+        .arg(forge.path("forge.db"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ask = writer.stdin.as_mut().unwrap();
+    ask.write_all(b"BEGIN IMMEDIATE;\n.print held\n").unwrap();
+    let mut said = [0; 5];
+    let say = writer.stdout.as_mut().unwrap();
+    say.read_exact(&mut said)
+        .expect("something else has the forge's database");
+    assert_eq!(&said, b"held\n");
+    writer
+}
+
 /// Time runs out only while Git can still abort both refs.
 #[tokio::test]
 async fn a_check_that_takes_too_long_moves_nothing() {
@@ -1503,28 +1523,12 @@ async fn a_check_that_takes_too_long_moves_nothing() {
     r.arm("before");
     let mut push = Repo::spawn(&mut r.landing(&mark));
     r.reached("before", &mut push);
-    let mut writer = Command::new("sqlite3")
-        .args(["-batch", "-bail", "-init", "/dev/null"])
-        .arg(forge.path("forge.db"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ask = writer.stdin.take().unwrap();
-    // It ends at once if anything else has the lock.
-    writeln!(ask, "BEGIN IMMEDIATE;\n.print held").unwrap();
-    let mut said = [0; 5];
-    writer
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut said)
-        .unwrap();
+    let mut writer = holds_database(&forge);
     r.open("before");
     assert!(!push.wait_with_output().unwrap().status.success());
     r.assert_unmoved("slow");
     assert!(r.refusals().contains("took too long"), "{}", r.refusals());
-    drop(ask);
+    // `wait` closes its input first, and that ends the transaction.
     assert!(writer.wait().unwrap().success());
     r.settings("");
     ok(&mut r.landing(&mark));
@@ -1618,35 +1622,37 @@ async fn a_restart_of_the_forge_keeps_both_locks_until_git_commits() {
         let waiting = u64::from_str_radix(waiting.unwrap().trim(), 16).unwrap();
         assert_ne!(waiting & 1 << (libc::SIGTERM - 1), 0, "{status}");
     }
-    let source = |wait: &str| {
+    // Neither waits for its lock.
+    let source = || {
         let mut git = Command::new("git");
         git.arg("--git-dir").arg(r.bare("owner"));
-        git.args(["-c", &format!("core.filesRefLockTimeout={wait}")]);
+        git.args(["-c", "core.filesRefLockTimeout=0"]);
         git.args(["update-ref", TASK, &next, &r.head]);
         git
     };
-    let dismiss = |wait: &str| {
+    let dismiss = || {
         let mut db = Command::new("sqlite3");
-        db.args(["-batch", "-init", "/dev/null", "-cmd"]);
-        db.arg(format!(".timeout {wait}"));
+        db.args(["-batch", "-init", "/dev/null"]);
         db.arg(forge.path("forge.db"));
         db.arg("UPDATE review SET dismissed = 1; SELECT changes();");
         db
     };
-    assert!(!source("0").output().unwrap().status.success());
-    assert!(text(&dismiss("0").output().unwrap()).contains("locked"));
-    let mover = Repo::spawn(&mut source("-1"));
-    let dismisser = Repo::spawn(&mut dismiss("2000000000"));
+    let out = source().output().unwrap();
+    assert!(!out.status.success(), "the source moved");
+    assert!(text(&out).contains("task.lock"), "{}", text(&out));
+    let out = dismiss().output().unwrap();
+    assert!(!out.status.success(), "the review changed");
+    assert!(text(&out).contains("locked"), "{}", text(&out));
     r.assert_unmoved("not committed yet");
     signal(server, libc::SIGCONT);
     let out = push.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
     r.assert_landed(&mark);
-    let out = mover.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", text(&out));
+    // The forge's own work after the push may still write to the database.
+    end(forge.server.id(), libc::SIGTERM);
+    ok(&mut source());
     assert_eq!(r.at(TASK), next);
-    let out = dismisser.wait_with_output().unwrap();
-    assert_eq!(text(&out).trim(), "1");
+    assert_eq!(ok(&mut dismiss()), "1");
     assert_eq!(r.reports(), "");
 }
 
