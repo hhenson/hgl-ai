@@ -11,6 +11,7 @@ mod dispatch;
 mod dispatch_hold;
 mod events;
 mod held;
+mod load;
 mod lock;
 mod note_send;
 mod outage;
