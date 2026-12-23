@@ -71,7 +71,9 @@ async fn a_reload_has_each_fact_once_at_its_place_over_several_pages() {
 #[tokio::test]
 async fn only_the_requests_for_a_read_or_a_review_are_facts_of_the_coordinator() {
     let (hub, _) = MemoryHub::scripted();
-    let mut m = event(&hub, DECISION, 1).await;
+    // Only the coordinator may publish one, and this is not about the sender.
+    let mut m = event(&hub, "evt.forge.pr", 1).await;
+    m.env.kind = DECISION.into();
     for (rule, action, fact) in [
         (READ_RULE, "forward", true),
         ("ready-review", "review", true),
