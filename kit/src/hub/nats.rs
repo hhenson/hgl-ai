@@ -24,6 +24,12 @@
 //! own rights ([`USER_INFO`]), and a credential whose `user` names another is refused. A
 //! reply carries the binding of its request ([`REQUEST_HEADER`]), so an ask again under the
 //! id with other content is not given that reply.
+//!
+//! What a unit reads is its `unit.toml`'s `consumes`, where the layout was given it. The
+//! hub itself refuses a bucket, a key of one, and the notes. It does not see the filters
+//! of a durable that has several, nor the subject behind a sequence, so of the events it
+//! gives a unit the stream, and this client refuses the subjects that the hub's marks on
+//! the key ([`READ_MARK`]) do not name.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -54,7 +60,7 @@ use crate::hub::{
     HubError, Malformed, Message, NOTES, NoteInbox, NoteTarget, Place, Result, Revision, Revisions,
     Seat, SendReceipt, StreamState, binding, bucket_made_again, check_durable, check_event_filters,
     check_inbox_filters, check_kv_key, check_message_stream, check_name, control_inbox_filters,
-    event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
+    covers, event_step, first_after, gap_before, is_host, is_sender, is_token, matches, reply_kind,
     stream_and_subject, unit_of,
 };
 
@@ -83,6 +89,10 @@ pub const MAX_DOC_BYTES: usize = MAX_MESSAGE_BYTES + (64 << 10);
 pub const IDENTITY_MARK: &str = "_identity";
 /// The layout marks per-host keys separately. A fixed identity may also contain dots.
 pub(crate) const HOST_MARK: &str = "_host";
+/// The marks of what a key reads, `_read.<filter>` for each event, note and document
+/// filter, as [`IDENTITY_MARK`] grants nothing. A key with none is of a layout that was
+/// given no `unit.toml`: it reads all that the hub lets it.
+pub(crate) const READ_MARK: &str = "_read";
 /// Where an identity asks the hub what it knows of its own key: account and rights.
 pub const USER_INFO: &str = "$SYS.REQ.USER.INFO";
 /// The header of a reply that binds it to what its request fixed: the hex SHA-256 of
@@ -168,6 +178,10 @@ struct Conn {
     identity: String,
     url: String,
     denials: Arc<Denials>,
+    /// What the key reads by its marks, as the hub said on connecting; `None`: no limit.
+    reads: Option<Vec<String>>,
+    /// The key may write notes.
+    writes_notes: bool,
 }
 
 /// The hub's permissions violations on one connection, newest last (a few kept).
@@ -221,6 +235,19 @@ impl Conn {
         }
     }
 
+    /// Refuse a read of the name or filter `wanted` that the key's marks do not cover.
+    fn check_read(&self, wanted: &str) -> Result<()> {
+        match &self.reads {
+            Some(reads) if !reads.iter().any(|f| covers(f, wanted)) => Err(self.denial(wanted)),
+            _ => Ok(()),
+        }
+    }
+
+    fn reads_notes(&self) -> bool {
+        let reads = self.reads.as_ref();
+        reads.is_none_or(|r| r.iter().any(|f| f.starts_with("note.")))
+    }
+
     fn connected(&self) -> bool {
         self.client.connection_state() == async_nats::connection::State::Connected
     }
@@ -229,19 +256,9 @@ impl Conn {
     /// Ask for the current grants only on that path, including any layout reload.
     async fn check_publish(&self, subject: &str) -> Result<()> {
         let info = user_info(&self.client, &self.url).await?;
-        let matches = |path| {
-            info.pointer(path)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .any(|filter| crate::hub::matches(filter, subject))
-        };
-        if matches("/data/permissions/publish/allow") && !matches("/data/permissions/publish/deny")
-        {
-            Ok(())
-        } else {
-            Err(self.denial(subject))
+        match may_publish(&info, subject) {
+            true => Ok(()),
+            false => Err(self.denial(subject)),
         }
     }
 
@@ -461,7 +478,8 @@ impl NatsHub {
                 reason: e.to_string(),
             })?;
         // The sender is the identity the hub knows the key as, not the file's word for it.
-        let (known, host) = identity_of(&user_info(&client, url).await?)?;
+        let info = user_info(&client, url).await?;
+        let (known, host) = identity_of(&info)?;
         if known != cred.identity {
             let why = format!(
                 "the hub knows this key as {known}, not as {}: the credential's `user` is wrong",
@@ -475,6 +493,8 @@ impl NatsHub {
             identity: known,
             url: url.to_owned(),
             denials,
+            reads: read_marks(&info),
+            writes_notes: may_publish(&info, "note.x"),
         };
         Ok(Self {
             host,
@@ -636,6 +656,19 @@ impl NatsHub {
         Ok(store)
     }
 
+    /// The last entry of `key` in `bucket`, for the document `name`. Guarded: the layout
+    /// may give an identity some keys of a bucket and not others.
+    async fn entry(&self, bucket: &str, key: &str, name: &str) -> Result<Option<kv::Entry>> {
+        let store = self.store(bucket).await?;
+        let subject = format!("{API_PREFIX}.DIRECT.GET.KV_{bucket}.$KV.{bucket}.{key}");
+        let conn = &self.conn;
+        let entry = conn.guarded(&subject, async {
+            let entry = store.entry(key).await;
+            entry.map_err(|e| conn.failed(&format!("reading {name}"), e))
+        });
+        entry.await
+    }
+
     /// Read the reader `reader` of `stream` to the end it had when it was made, until
     /// `visit` says it has what it wants: a read that writers keep adding to still ends,
     /// and each batch is bounded in time, so a hub that stops answering does not hold it
@@ -682,7 +715,8 @@ impl NatsHub {
     }
 
     /// The message of `stream` whose `Nats-Msg-Id` is `id`: every header read, the first
-    /// that matches fetched whole (`event_find`).
+    /// that matches fetched whole (`event_find`). One whose subject the key does not read is
+    /// refused.
     async fn find(&self, stream: &str, id: &str) -> Result<Option<Message>> {
         let config = pull::Config {
             deliver_policy: DeliverPolicy::All,
@@ -707,6 +741,7 @@ impl NatsHub {
         };
         let raw = self.conn.stream(stream).await?.get_raw_message(seq).await;
         let raw = raw.map_err(|e| self.conn.failed(&format!("reading {stream}/{seq}"), e))?;
+        self.conn.check_read(raw.subject.as_str())?;
         let place = stored_place(stream, seq, raw.time)?;
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
     }
@@ -1119,6 +1154,34 @@ fn parse_user_info(answer: &[u8]) -> Result<Value> {
     Ok(v)
 }
 
+/// Whether the hub's answer to [`USER_INFO`] lets the key publish on `subject`.
+fn may_publish(info: &Value, subject: &str) -> bool {
+    let any = |path| {
+        info.pointer(path)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|filter| matches(filter, subject))
+    };
+    any("/data/permissions/publish/allow") && !any("/data/permissions/publish/deny")
+}
+
+/// The filters of the key's [`READ_MARK`]s in the hub's answer to [`USER_INFO`], or `None`
+/// where it has none.
+fn read_marks(info: &Value) -> Option<Vec<String>> {
+    let denied = info.pointer("/data/permissions/subscribe/deny");
+    let reads: Vec<String> = denied
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| s.strip_prefix(READ_MARK)?.strip_prefix('.'))
+        .map(str::to_owned)
+        .collect();
+    (!reads.is_empty()).then_some(reads)
+}
+
 /// The identity named by the mark in the hub's answer to [`USER_INFO`]: exactly one.
 fn identity_of(v: &Value) -> Result<(String, Option<String>)> {
     let invalid = |why: &str| HubError::Invalid(format!("the hub's answer on this key: {why}"));
@@ -1441,6 +1504,9 @@ impl Hub for NatsHub {
             let why = format!("{f:?} is not a filter of evt. or note.");
             return Err(HubError::Invalid(why));
         }
+        for f in filters {
+            self.conn.check_read(f)?;
+        }
         let mut all = Vec::new();
         for stream in [EVENTS, NOTES] {
             let of = |f: &&String| stream_of_filter(f) == Some(stream);
@@ -1467,8 +1533,16 @@ impl Hub for NatsHub {
         self.inbox(durable, control_inbox_filters(name)?).await
     }
 
+    /// An identity that reads no note is not told of one. Where it writes notes, the id may
+    /// be of one that it sent, so it is refused and not told that there is none.
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         for stream in [EVENTS, NOTES] {
+            if stream == NOTES && !self.conn.reads_notes() {
+                return match self.conn.writes_notes {
+                    true => Err(self.conn.denial("note.>")),
+                    false => Ok(None),
+                };
+            }
             if let Some(m) = self.find(stream, id).await? {
                 return Ok(Some(m));
             }
@@ -1483,13 +1557,22 @@ impl Hub for NatsHub {
         if seq == 0 {
             return Ok(None);
         }
-        let raw = match self.conn.stream(stream).await?.get_raw_message(seq).await {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
-                return Ok(None);
+        let conn = &self.conn;
+        let from = conn.stream(stream).await?;
+        let subject = format!("{API_PREFIX}.STREAM.MSG.GET.{stream}");
+        let raw = conn.guarded(&subject, async {
+            match from.get_raw_message(seq).await {
+                Ok(raw) => Ok(Some(raw)),
+                Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => {
+                    Ok(None)
+                }
+                Err(e) => Err(conn.failed(&format!("reading {stream}/{seq}"), e)),
             }
-            Err(e) => return Err(self.conn.failed(&format!("reading {stream}/{seq}"), e)),
+        });
+        let Some(raw) = raw.await? else {
+            return Ok(None);
         };
+        conn.check_read(raw.subject.as_str())?;
         // The caller's place names the record. Its time is the stored one.
         let place = stored_place(stream, seq, raw.time)?;
         Ok(Message::decode_on(raw.subject.as_str(), &raw.payload, place).ok())
@@ -1502,6 +1585,7 @@ impl Hub for NatsHub {
 
     async fn stream_state(&self, of: &str) -> Result<StreamState> {
         let (stream, subject) = stream_and_subject(of)?;
+        self.conn.check_read(of)?;
         let info = self.conn.stream_info(&stream).await?;
         let created = hub_time(info.created).ok_or_else(|| {
             HubError::Invalid(format!(
@@ -1524,6 +1608,9 @@ impl Hub for NatsHub {
         through: &Place,
     ) -> Result<EventStep> {
         check_event_filters(filters)?;
+        for f in filters {
+            self.conn.check_read(f)?;
+        }
         let Some(first) = first_after(after, through)? else {
             return Ok(EventStep::End);
         };
@@ -1572,8 +1659,7 @@ impl Hub for NatsHub {
 
     async fn doc_get(&self, name: &str) -> Result<Option<Doc>> {
         let (unit, key) = check_doc(name)?;
-        let entry = self.store(&bucket(unit)).await?.entry(key).await;
-        match entry.map_err(|e| self.conn.failed(&format!("reading {name}"), e))? {
+        match self.entry(&bucket(unit), key, name).await? {
             Some(e) if e.operation == kv::Operation::Put => {
                 doc_of(name, &e.value, e.revision, e.created).map(Some)
             }
@@ -1589,19 +1675,49 @@ impl Hub for NatsHub {
         if revision == Revision(0) {
             return Ok(None);
         }
+        let (conn, stream) = (&self.conn, format!("KV_{bucket}"));
+        let what = format!("reading {name} at {revision}");
+        // A get by sequence is of any key. An identity that reads some keys only has a
+        // reader of this one, from that sequence, in its place.
+        if conn.check_read(&format!("doc.{unit}.>")).is_err() {
+            let config = pull::Config {
+                deliver_policy: DeliverPolicy::ByStartSequence {
+                    start_sequence: revision.0,
+                },
+                filter_subject: format!("$KV.{bucket}.{key}"),
+                ..Default::default()
+            };
+            let reader = conn.open(&stream, config).await?;
+            let mut found = None;
+            self.read_to_end(&reader, &stream, &what, |m| {
+                let at = m.info().ok().filter(|i| i.stream_sequence == revision.0);
+                if let Some(i) = at
+                    && is_put(m.headers.as_ref())
+                {
+                    found = Some(doc_of(name, &m.payload, revision.0, i.published));
+                }
+                true
+            })
+            .await?;
+            return found.transpose();
+        }
         // Not the store's own get by revision, which prints where the subject differs.
-        match store.stream.direct_get(revision.0).await {
-            Ok(m)
+        let subject = format!("{API_PREFIX}.DIRECT.GET.{stream}");
+        let got = conn.guarded(&subject, async {
+            match store.stream.direct_get(revision.0).await {
+                Ok(m) => Ok(Some(m)),
+                Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
+                Err(e) => Err(conn.failed(&what, e)),
+            }
+        });
+        match got.await? {
+            Some(m)
                 if m.subject.as_str() == format!("$KV.{bucket}.{key}")
                     && is_put(Some(&m.headers)) =>
             {
                 doc_of(name, &m.payload, m.sequence, m.time).map(Some)
             }
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == jetstream::stream::DirectGetErrorKind::NotFound => Ok(None),
-            Err(e) => Err(self
-                .conn
-                .failed(&format!("reading {name} at {revision}"), e)),
+            _ => Ok(None),
         }
     }
 
@@ -1627,8 +1743,7 @@ impl Hub for NatsHub {
         // The bucket is asked first, and not its kept handle, which says what it was once.
         let stream = format!("KV_{bucket}");
         let info = self.conn.stream_info(&stream).await?;
-        let current = self.store(&bucket).await?.entry(key).await;
-        let current = current.map_err(|e| self.conn.failed(&format!("reading {name}"), e))?;
+        let current = self.entry(&bucket, key, name).await?;
         let start_sequence = match current {
             Some(e) if e.operation == kv::Operation::Put => e.revision,
             Some(e) => e.revision + 1,
@@ -1671,9 +1786,14 @@ impl Hub for NatsHub {
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let (unit, keys) = check_prefix(prefix)?;
         let bucket = bucket(unit);
+        // Of the keys under the whole tokens of the prefix: an identity may read no others.
+        let under = match keys.rsplit_once('.') {
+            Some((under, _)) if check_kv_key(under).is_ok() => format!("{under}."),
+            _ => String::new(),
+        };
         let config = pull::Config {
             deliver_policy: DeliverPolicy::LastPerSubject,
-            filter_subject: format!("$KV.{bucket}.>"),
+            filter_subject: format!("$KV.{bucket}.{under}>"),
             headers_only: true,
             ..Default::default()
         };
@@ -2107,6 +2227,19 @@ mod tests {
         ] {
             assert!(matches!(answer(bad), Err(HubError::Invalid(_))));
         }
+        let marked = serde_json::json!({ "data": { "permissions": {
+            "publish": { "allow": ["note.>"] },
+            "subscribe": { "deny": ["_identity.a", "_read.evt.*.up", "_read.doc.b.c.>"] }
+        } } });
+        assert_eq!(
+            read_marks(&marked).unwrap(),
+            ["evt.*.up".to_owned(), "doc.b.c.>".to_owned()]
+        );
+        assert!(may_publish(&marked, "note.x") && !may_publish(&marked, "evt.a.x"));
+        let open = serde_json::json!({ "data": { "permissions": {
+            "subscribe": { "deny": ["_identity.a"] }
+        } } });
+        assert_eq!(read_marks(&open), None);
         let refused = br#"{"error":{"code":403,"description":"not allowed"}}"#;
         assert!(parse_user_info(refused).is_err());
     }
