@@ -16,7 +16,7 @@ use base64::Engine as _;
 use hgl_ai_console::{
     feed::Feed,
     settings::Live,
-    signin::Auth,
+    signin::{Auth, PAGE_KEY},
     web::{self, App},
 };
 use hgl_ai_kit::{Hub, UtcClock, hub::memory::MemoryHub};
@@ -372,11 +372,17 @@ jwks_url = "{base}/keys/google"
     }
 }
 
-/// A browser: cookies by hand (the console's are `Secure`, the test talks plain HTTP).
+/// A browser: cookies by hand (the console's are `Secure`, the test talks plain HTTP), and
+/// what the page's scripts keep.
+#[derive(Clone)]
 pub struct Browser {
     pub base: String,
     pub http: reqwest::Client,
     pub jar: BTreeMap<String, String>,
+    /// The page key, which goes with each request.
+    pub key: Option<String>,
+    /// The ticket to register a passkey with.
+    pub ticket: String,
 }
 
 impl Browser {
@@ -389,7 +395,27 @@ impl Browser {
                 .build()
                 .unwrap(),
             jar: BTreeMap::new(),
+            key: None,
+            ticket: String::new(),
         }
+    }
+
+    /// What another port of the host name has of this browser: the cookies alone.
+    pub fn cookies_alone(&self) -> Browser {
+        let jar = self.jar.clone();
+        Browser {
+            jar,
+            ..Browser::new(&self.base)
+        }
+    }
+
+    /// `request` with the cookies and the page key, and the answer once it is kept.
+    async fn ask(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
+        let mut request = request.header("cookie", self.cookie_header());
+        if let Some(key) = &self.key {
+            request = request.header(PAGE_KEY, key);
+        }
+        self.keep(request.send().await.unwrap()).await
     }
 
     fn cookie_header(&self) -> String {
@@ -400,7 +426,9 @@ impl Browser {
             .join("; ")
     }
 
-    pub fn keep(&mut self, r: &reqwest::Response) {
+    /// Keep the cookies, and of the body what the scripts keep: the page key, and the ticket
+    /// of an answer or of a page.
+    async fn keep(&mut self, r: reqwest::Response) -> reqwest::Response {
         for v in r.headers().get_all("set-cookie") {
             let v = v.to_str().unwrap();
             assert!(v.contains("HttpOnly; Secure;"), "{v}");
@@ -412,6 +440,23 @@ impl Browser {
                 self.jar.insert(k.to_string(), val.to_string());
             }
         }
+        let mut again = axum::http::Response::builder().status(r.status());
+        *again.headers_mut().unwrap() = r.headers().clone();
+        let body = r.bytes().await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if let Some(key) = json["page_key"].as_str() {
+            self.key = Some(key.to_owned());
+        }
+        let in_page = (text.split_once("data-ticket=\"")).and_then(|(_, t)| t.split('"').next());
+        if let Some(ticket) = json["ticket"]
+            .as_str()
+            .or(in_page)
+            .filter(|t| !t.is_empty())
+        {
+            self.ticket = ticket.to_owned();
+        }
+        again.body(body).unwrap().into()
     }
 
     pub async fn get(&mut self, path: &str) -> reqwest::Response {
@@ -420,15 +465,7 @@ impl Browser {
         } else {
             format!("{}{path}", self.base)
         };
-        let r = self
-            .http
-            .get(url)
-            .header("cookie", self.cookie_header())
-            .send()
-            .await
-            .unwrap();
-        self.keep(&r);
-        r
+        self.ask(self.http.get(url)).await
     }
 
     /// A POST from the console's own page (its `Origin`).
@@ -442,17 +479,9 @@ impl Browser {
         body: &serde_json::Value,
         origin: &str,
     ) -> reqwest::Response {
-        let r = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .header("cookie", self.cookie_header())
-            .header("origin", origin)
-            .json(body)
-            .send()
+        let to = format!("{}{path}", self.base);
+        self.ask(self.http.post(to).header("origin", origin).json(body))
             .await
-            .unwrap();
-        self.keep(&r);
-        r
     }
 
     pub async fn post_form(
@@ -461,22 +490,11 @@ impl Browser {
         form: &[(&str, &str)],
         origin: Option<&str>,
     ) -> reqwest::Response {
-        let mut req = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .header("cookie", self.cookie_header())
-            .form(form);
+        let mut req = self.http.post(format!("{}{path}", self.base)).form(form);
         if let Some(o) = origin {
             req = req.header("origin", o);
         }
-        let r = req.send().await.unwrap();
-        self.keep(&r);
-        r
-    }
-
-    pub async fn csrf(&mut self) -> String {
-        let info: serde_json::Value = self.get("/api/session").await.json().await.unwrap();
-        info["csrf"].as_str().unwrap().to_string()
+        self.ask(req).await
     }
 }
 
@@ -491,19 +509,15 @@ pub fn state(loc: &str) -> String {
     state.unwrap().1.to_string()
 }
 
-/// Register a passkey after an OAuth callback left the enrol cookie.
+/// Register a passkey with the ticket that the browser was given last.
 pub async fn register(b: &mut Browser, key: &mut SoftPasskey) -> reqwest::Response {
-    let r = b
-        .post_json("/auth/passkey/register/start", &serde_json::json!({}))
-        .await;
+    let ticket = serde_json::json!({ "ticket": b.ticket });
+    let r = b.post_json("/auth/passkey/register/start", &ticket).await;
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
     let ccr: CreationChallengeResponse = r.json().await.unwrap();
     let cred = key.do_registration(origin_url(), ccr).unwrap();
-    b.post_json(
-        "/auth/passkey/register/finish",
-        &serde_json::to_value(&cred).unwrap(),
-    )
-    .await
+    let made = serde_json::json!({ "ticket": b.ticket, "credential": cred });
+    b.post_json("/auth/passkey/register/finish", &made).await
 }
 
 /// Sign in with a registered passkey.

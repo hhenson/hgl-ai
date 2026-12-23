@@ -29,6 +29,14 @@ async fn github_then_passkey_then_sign_out_and_in() {
     assert_eq!(info["sign_in"], true);
     let page = b.get("/signin").await.text().await.unwrap();
     assert!(page.contains("Continue with GitHub") && page.contains("Sign in with Apple"));
+    // With the scripts that it and the first page load.
+    assert!(page.contains("type=\"module\" src=\"/passkey.js\""));
+    for script in ["/passkey.js", "/session.js", "/key.js"] {
+        let r = b.get(script).await;
+        assert_eq!(r.status(), 200, "{script}");
+        let kind = r.headers()["content-type"].to_str().unwrap();
+        assert!(kind.starts_with("text/javascript"), "{script}: {kind}");
+    }
 
     // GitHub vouches; the flow cookie binds the browser; then a passkey.
     let r = b.get("/auth/github").await;
@@ -97,23 +105,12 @@ async fn github_then_passkey_then_sign_out_and_in() {
         );
     }
 
-    // Sign-out needs the session's CSRF token and the console's origin.
-    let token = b.csrf().await;
-    let r = b
-        .post_form("/auth/signout", &[("csrf", "wrong")], Some(ORIGIN))
-        .await;
-    assert_eq!(r.status(), 403);
-    let r = b
-        .post_form(
-            "/auth/signout",
-            &[("csrf", &token)],
-            Some("https://evil.example.com"),
-        )
-        .await;
-    assert_eq!(r.status(), 403);
-    let r = b
-        .post_form("/auth/signout", &[("csrf", &token)], Some(ORIGIN))
-        .await;
+    // Sign-out needs the console's origin.
+    for origin in [None, Some("https://evil.example.com")] {
+        let r = b.post_form("/auth/signout", &[], origin).await;
+        assert_eq!(r.status(), 403);
+    }
+    let r = b.post_form("/auth/signout", &[], Some(ORIGIN)).await;
     assert_eq!(r.status(), 303);
     assert_eq!(b.get("/api/session").await.status(), 401, "signed out");
 
@@ -156,32 +153,28 @@ async fn a_known_passkey_lets_a_new_device_in() {
     assert_eq!(sign_in(&mut b, &mut phone).await.status(), 200);
     let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
     assert_eq!(info["may_enrol"], true);
-    let first = b.jar.clone();
-    let csrf = b.csrf().await;
+    let mut old = b.clone();
     let enrol = "/auth/passkey/enrol";
-    for (token, origin) in [("wrong", ORIGIN), (&csrf, "https://console.example.com")] {
-        let r = b.post_form(enrol, &[("csrf", token)], Some(origin)).await;
-        assert_eq!(r.status(), 403);
-    }
-    let r = b.post_form(enrol, &[("csrf", &csrf)], Some(ORIGIN)).await;
+    let other = Some("https://console.example.com");
+    assert_eq!(b.post_form(enrol, &[], other).await.status(), 403);
+    let r = b.post_form(enrol, &[], Some(ORIGIN)).await;
+    assert!(r.headers().get("set-cookie").is_none(), "no ticket in one");
     let to: serde_json::Value = r.json().await.unwrap();
     let page = b.get(to["redirect"].as_str().unwrap()).await;
     let page = page.text().await.unwrap();
-    assert!(page.contains("This Dude (owner@example.com)</strong> through passkey"));
+    assert!(page.contains("passkey-register") && !page.contains(&b.ticket));
     let mut own = SoftPasskey::new(true);
     assert_eq!(register(&mut b, &mut own).await.status(), 200);
 
     // The session that asked is over, and the new passkey signs in alone.
-    let mut old = Browser::new(&base);
-    old.jar = first;
     assert_eq!(old.get("/api/session").await.status(), 401);
     let mut b = Browser::new(&base);
     assert_eq!(sign_in(&mut b, &mut own).await.status(), 200);
 
-    // Nobody else gets as far as the page for it.
-    let mut b = Browser::new(&base);
-    assert_eq!(b.get("/auth/device").await.headers()["location"], "/signin");
-    let r = b.post_form(enrol, &[("csrf", &csrf)], Some(ORIGIN)).await;
+    // Nobody else gets a ticket for it.
+    let r = Browser::new(&base)
+        .post_form(enrol, &[], Some(ORIGIN))
+        .await;
     assert_eq!(r.status(), 401);
 }
 
@@ -195,38 +188,41 @@ async fn a_lost_device_is_taken_off_on_the_page() {
     let r = register(&mut other, &mut SoftPasskey::new(true)).await;
     assert_eq!(r.status(), 200);
 
-    // The own two, of which the one in use has no button.
-    let page = b.get("/auth/passkeys").await.text().await.unwrap();
-    assert_eq!(page.matches("<li>").count(), 2, "{page}");
-    assert_eq!(page.matches("data-remove").count(), 1);
-    let (_, id) = page.split_once("data-remove=\"").unwrap();
-    let id = id.split('"').next().unwrap().to_owned();
-    let page = lost.get("/auth/passkeys").await.text().await.unwrap();
-    let (_, in_use) = page.split_once("data-remove=\"").unwrap();
-    let in_use = in_use.split('"').next().unwrap().to_owned();
+    // The own two, and which one is in use.
+    let of = |own: serde_json::Value| -> Vec<(String, bool)> {
+        let row = |p: &serde_json::Value| {
+            let id = p["id"].as_str().unwrap().to_owned();
+            (id, p["in_use"].as_bool().unwrap())
+        };
+        own["passkeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(row)
+            .collect()
+    };
+    let own = of(b.get("/api/passkeys").await.json().await.unwrap());
+    let [(id, false), (in_use, true)] = &own[..] else {
+        panic!("{own:?}")
+    };
+    let theirs = of(other.get("/api/passkeys").await.json().await.unwrap());
+    assert!(matches!(&theirs[..], [(theirs, true)] if theirs != id && theirs != in_use));
 
     let remove = "/auth/passkey/remove";
-    let said = |csrf: &str, id: &str| serde_json::json!({ "csrf": csrf, "id": id });
-    let csrf = b.csrf().await;
-    // Neither without the token, nor from another site, nor another user's.
-    assert_eq!(b.post_json(remove, &said("", &id)).await.status(), 403);
-    let good = said(&csrf, &id);
+    let said = |id: &str| serde_json::json!({ "id": id });
+    // Neither from another site, nor another user's.
+    let good = said(id);
     let r = b.post_json_from(remove, &good, "https://evil.example.com");
     assert_eq!(r.await.status(), 403);
-    let theirs = other.csrf().await;
-    let r = other.post_json(remove, &said(&theirs, &id)).await;
-    assert_eq!(r.status(), 400);
+    assert_eq!(other.post_json(remove, &good).await.status(), 400);
     // Nor the one in use: one that works is left.
-    let r = b.post_json(remove, &said(&csrf, &in_use)).await;
-    assert_eq!(r.status(), 400);
+    assert_eq!(b.post_json(remove, &said(in_use)).await.status(), 400);
     assert_eq!(lost.get("/api/session").await.status(), 200);
 
     assert_eq!(b.post_json(remove, &good).await.status(), 200);
-    assert_eq!(lost.get("/api/session").await.status(), 401);
-    assert_eq!(
-        lost.get("/auth/passkeys").await.headers()["location"],
-        "/signin"
-    );
+    for path in ["/api/session", "/api/passkeys"] {
+        assert_eq!(lost.get(path).await.status(), 401, "{path}");
+    }
     let mut again = Browser::new(&base);
     let start = serde_json::json!({});
     let r = again.post_json("/auth/passkey/login/start", &start).await;
@@ -234,6 +230,132 @@ async fn a_lost_device_is_taken_off_on_the_page() {
     use webauthn_authenticator_rs::WebauthnAuthenticator as _;
     assert!(lost_key.do_authentication(origin_url(), ask).is_err());
     assert_eq!(b.get("/api/session").await.status(), 200);
+}
+
+/// A browser sends the cookies to every port of the console's host name (hgl-ai#4030). What
+/// has them there is a program, which can write any `Origin`.
+#[tokio::test]
+async fn the_cookies_alone_open_nothing() {
+    let (_p, _h, base) = setup().await;
+    let (first, mut device) = signed_in(&base).await;
+    let mut b = Browser::new(&base);
+    assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+    let key = b.key.clone().unwrap();
+    let own = b.get("/api/passkeys").await.text().await.unwrap();
+    let own: serde_json::Value = serde_json::from_str(&own).unwrap();
+    let id = own["passkeys"][0]["id"].as_str().unwrap().to_owned();
+
+    // Without the key, with another session's, and with what the cookie itself has.
+    let of_cookie = b.jar["hgl_v3_session"].split_once('.').unwrap();
+    let of_cookie = [of_cookie.0, of_cookie.1].map(|part| Some(part.to_owned()));
+    let mut thief = b.cookies_alone();
+    let keys = [None, Some(String::new()), first.key.clone()];
+    for wrong in keys.into_iter().chain(of_cookie) {
+        thief.key = wrong.clone();
+        for path in ["/api/session", "/api/passkeys"] {
+            let r = thief.get(path).await;
+            assert_eq!(r.status(), 401, "{path} {wrong:?}");
+            let text = r.text().await.unwrap();
+            assert!(!text.contains(&key) && !text.contains(&id), "{text}");
+        }
+        let answer = serde_json::json!({ "choice": "option", "option": "a" });
+        for (path, body) in [
+            ("/api/threads/q-0123abcd/answer", answer),
+            ("/auth/passkey/enrol", serde_json::json!({})),
+            ("/auth/passkey/remove", serde_json::json!({ "id": id })),
+            ("/auth/signout", serde_json::json!({})),
+        ] {
+            for origin in [ORIGIN, "https://console.example.com:9443"] {
+                let r = thief.post_json_from(path, &body, origin).await;
+                assert_eq!(r.status(), 401, "{path} {origin} {wrong:?}");
+                assert!(r.headers().get("set-cookie").is_none());
+                assert!(!r.text().await.unwrap().contains(&key), "{path}");
+            }
+        }
+    }
+    // Nor does a page give it, to the console's own browser either.
+    for path in [
+        "/",
+        "/signin",
+        "/auth/device",
+        "/auth/passkeys",
+        "/api/session",
+    ] {
+        let r = b.get(path).await;
+        assert_eq!(r.status(), 200, "{path}");
+        let text = r.text().await.unwrap();
+        assert!(!text.contains(&key) && !text.contains(&id), "{path}");
+    }
+
+    // A browser that lost the key is shown the sign-in, and signs in again.
+    let mut again = b.cookies_alone();
+    let page = again.get("/signin").await;
+    assert_eq!(page.status(), 200);
+    assert!(page.text().await.unwrap().contains("passkey-signin"));
+    assert_eq!(sign_in(&mut again, &mut device).await.status(), 200);
+    assert_eq!(again.get("/api/session").await.status(), 200);
+}
+
+/// Whoever has the ticket registers a passkey, so no cookie holds it or stands for it.
+#[tokio::test]
+async fn an_enrolments_cookies_alone_register_nothing() {
+    let (_p, _h, base) = setup().await;
+    let (mut b, mut device) = signed_in(&base).await;
+    assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+    let r = b.post_form("/auth/passkey/enrol", &[], Some(ORIGIN)).await;
+    assert_eq!(r.status(), 200);
+    let mut new = Browser::new(&base);
+    assert_eq!(github(&mut new, "good-hhenson").await.status(), 200);
+    for b in [&mut b, &mut new] {
+        assert!(!b.ticket.is_empty());
+        assert!(b.jar.values().all(|v| !v.contains(&b.ticket)));
+        let start = "/auth/passkey/register/start";
+        let cookies = b
+            .jar
+            .values()
+            .map(|v| v.split('.').next().unwrap().to_owned());
+        for ticket in cookies.chain([String::new()]).collect::<Vec<_>>() {
+            let ticket = serde_json::json!({ "ticket": ticket });
+            let r = b.cookies_alone().post_json(start, &ticket).await;
+            assert_eq!(r.status(), 400);
+        }
+        let r = register(b, &mut SoftPasskey::new(true)).await;
+        assert_eq!(r.status(), 200);
+    }
+}
+
+/// Another port of the name can ask the console for a challenge and hold it out to the
+/// owner's browser, since a passkey is bound to the name alone. The browser puts the address
+/// of the page into the answer, and there the port counts.
+#[tokio::test]
+async fn a_passkeys_answer_made_on_another_port_is_refused() {
+    use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+    let (_p, _h, base) = setup().await;
+    let (_, mut device) = signed_in(&base).await;
+    let there = || webauthn_rs::prelude::Url::parse("https://console.example.com:9443").unwrap();
+
+    let mut b = Browser::new(&base);
+    let start = "/auth/passkey/login/start";
+    let r = b.post_json(start, &serde_json::json!({})).await;
+    let ask: webauthn_rs::prelude::RequestChallengeResponse = r.json().await.unwrap();
+    let answer = serde_json::to_value(device.do_authentication(there(), ask).unwrap()).unwrap();
+    let r = b.post_json("/auth/passkey/login/finish", &answer).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("not accepted"));
+
+    // Nor does it register one.
+    assert_eq!(github(&mut b, "good-hhenson").await.status(), 200);
+    let ticket = serde_json::json!({ "ticket": b.ticket });
+    let r = b.post_json("/auth/passkey/register/start", &ticket).await;
+    let ask: webauthn_rs::prelude::CreationChallengeResponse = r.json().await.unwrap();
+    let made = SoftPasskey::new(true)
+        .do_registration(there(), ask)
+        .unwrap();
+    let made = serde_json::json!({ "ticket": b.ticket, "credential": made });
+    let r = b.post_json("/auth/passkey/register/finish", &made).await;
+    assert_eq!(r.status(), 400);
+    assert!(r.text().await.unwrap().contains("did not register"));
+    assert_eq!(b.key, None);
 }
 
 /// v2 serves the same host name on another port. A passkey is bound to the name alone, so
@@ -290,8 +412,7 @@ async fn a_sign_in_that_is_not_set_up_says_so_without_a_path() {
 #[tokio::test]
 async fn the_networks_headers_let_nobody_in() {
     let (_p, _h, base) = setup().await;
-    let (mut known, _) = signed_in(&base).await;
-    let csrf = known.csrf().await;
+    let (known, _) = signed_in(&base).await;
     let claims = |r: reqwest::RequestBuilder| {
         r.header("tailscale-user-login", "owner@example.com")
             .header("x-forwarded-user", "owner@example.com")
@@ -303,12 +424,13 @@ async fn the_networks_headers_let_nobody_in() {
     assert_eq!(r.unwrap().status(), 401);
     for path in ["/auth/passkey/enrol", "/auth/signout"] {
         let r = claims(http.post(format!("{base}{path}")))
-            .form(&[("csrf", &csrf)])
+            .header("x-hgl-page-key", known.key.as_ref().unwrap())
             .send()
             .await;
         assert_eq!(r.unwrap().status(), 401, "{path}");
     }
     let r = claims(http.post(format!("{base}/auth/passkey/register/start")))
+        .json(&serde_json::json!({}))
         .send()
         .await;
     assert_eq!(r.unwrap().status(), 400);
@@ -374,9 +496,7 @@ async fn refusals() {
     assert_eq!(r.status(), 400);
     assert!(r.text().await.unwrap().contains("GitHub or Apple first"));
 
-    let r = b
-        .post_form("/auth/signout", &[("csrf", "x")], Some(ORIGIN))
-        .await;
+    let r = b.post_form("/auth/signout", &[], Some(ORIGIN)).await;
     assert_eq!(r.status(), 401);
     assert_eq!(b.get("/api/session").await.status(), 401);
 }

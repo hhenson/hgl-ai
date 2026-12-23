@@ -94,7 +94,15 @@ a certificate. **Who reaches the proxy reads the page, without a sign-in.** A re
 must name the console in `Host`, by `url` or its loopback address, so a page of another site
 cannot read it through a name of its own. All links in the page are relative, so the proxy
 may give it a path. A sign-in needs the root of an origin. The `port` is below 1024, or
-another login of the host could take it while the console is down and be given the cookies.
+another login of the host could take it while the console is down and be the page.
+
+**A sign-in also needs two things of the host that the console cannot check** (hgl-ai#4030):
+
+- **The proxy's HTTPS port serves the console alone,** with no second path. All paths of a
+  port share what the browser keeps for the page. So the console does not take over v2's port
+  while that serves anything else. Other ports of the same name may serve what they like.
+- **No login with agents may change the proxy:** it could point the console's own port
+  elsewhere.
 
 ## Sign-in
 
@@ -120,12 +128,20 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
   `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
   v2's own code wrote and a passkey in software; not with the owner's.
+- **The cookie alone is no session** (hgl-ai#4030). A browser sends it to every port of the
+  host name, so to v2's console and to whatever else is served there. A request also carries
+  the **page key** in the header `X-HGL-Page-Key`. Only the answer to a passkey gives it, once.
+  The page keeps it in `localStorage`, which a browser keeps for each port by itself, and
+  deletes it at the sign-out. A browser that lost it signs in again. The ticket that lets a new
+  device register a passkey is in no cookie either: it is in the page after a provider, and
+  after "Add a passkey for this device" in the tab's `sessionStorage`.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
-  refuses: not signed in, another page's request, or without the session's `csrf`. The page
-  sends with `send(path, said)` of `session.js`, which adds the token, and hears by
-  `onSession(act)` when a sign-in is known or has ended.
+  refuses: without the cookie and its page key, or another page's request. One that only reads
+  for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
+  which adds the key, and hears by `onSession(act)` when a sign-in is known or has ended.
 - **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
-  `doc.console.session.<hash>`, without what the cookie holds, so a restart keeps them. A
+  `doc.console.session.<hash>`, without what the cookie holds and without the page key, which
+  is computed from it with the cookie key. So a restart keeps them. A
   sign-out is written to `dir` first, so it holds after a restart that the hub does not hear
   of it before.
 - **The login:** who can read or write `dir` as the service, or change the host file, can sign
@@ -163,9 +179,13 @@ it. The card then shows the record.
   3. A sign-out holds after a restart.
   4. Nobody is let in while others can write the host file.
   5. No other login can take the console's port while it is down.
+  6. The session's cookie, which every port of the host name is sent, opens nothing alone
+     (hgl-ai#4030).
+  7. The host holds to the two points under "Reach": the console's HTTPS port serves it alone,
+     and no login with agents may change the proxy.
 
-  `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 ("Sign-in"). Until
-  then each answer fails as "not sent".
+  `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
+  and the operator sees to 7. Until then each answer fails as "not sent".
 
 ## Settings
 
@@ -247,10 +267,10 @@ Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
 | The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
 | `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
 | `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
-| `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path |
+| `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path; a page key in place of `csrf`, and no ticket in a cookie |
 | `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |
 | The users and providers of `crates/config/src/console.rs` | `src/signin/settings.rs` | No address and no file has a default |
-| `web/public/passkey.js`, `signin.css` there | `web/` | |
+| `web/public/passkey.js`, `signin.css` there | `web/` | The page key and the ticket (`key.js`); the list of passkeys is made by the script |
 | `crates/console/tests/signin.rs`, `tests/common/mod.rs` | `tests/signin.rs`, `tests/support/signin.rs` | |
 
 **Not taken of the sign-in:** the two earlier forms of an entry in `users`, without an email,
