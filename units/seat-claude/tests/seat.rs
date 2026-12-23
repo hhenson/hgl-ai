@@ -91,6 +91,8 @@ impl Host {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env("HOME", &self.root)
             .envs(ENV)
+            // The stand-in refuses a start where this gets through (hgl-ai#3661).
+            .env("ENABLE_CLAUDEAI_MCP_SERVERS", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

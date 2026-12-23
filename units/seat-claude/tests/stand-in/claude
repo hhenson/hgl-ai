@@ -33,6 +33,9 @@ signed_in() {
   [ -n "${CLAUDE_CONFIG_DIR:-}" ] && grep -q accessToken "$CLAUDE_CONFIG_DIR/.credentials.json" 2>/dev/null
 }
 
+# hgl-ai#3661: no start of the CLI may load the account's claude.ai connectors.
+[ "${ENABLE_CLAUDEAI_MCP_SERVERS:-}" = false ] || die "the account's connectors are on"
+
 home=${HOME:-/nonexistent}
 # A helper that keeps our output open, in our group, until the test's FIFO closes.
 if [ -p "$home/helper" ]; then
@@ -104,15 +107,19 @@ fi
 
 model=
 resume=
+strict=
 while [ $# -gt 0 ]; do
   case $1 in
     --model) model=$2; shift ;;
     --resume) resume=$2; shift ;;
+    --strict-mcp-config) strict=1 ;;
     --effort | --output-format | --permission-mode | --add-dir) shift ;;
   esac
   shift
 done
 [ -n "$model" ] || die "no --model"
+# Nor may a run load the MCP servers of the user or the project.
+[ -n "$strict" ] || die "MCP servers of other scopes are on"
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
 prompt=$(cat)
 # `hang`: the run never ends by itself, as one that cap ends from outside; its process

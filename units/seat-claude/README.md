@@ -33,6 +33,20 @@ A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<numb
 It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and links the login's saved
 credentials, so a binding signs in as its login and holds no other binding's session.
 
+## MCP servers
+
+A run has none (hgl-ai#3661). A worker reads text that others wrote and runs with no
+prompts, and the account's connectors can send mail.
+
+- `ENABLE_CLAUDEAI_MCP_SERVERS=false` (`UNATTENDED`) turns the connectors off at every
+  start of the CLI. The CLI connects them late, so its start event does not list them.
+- `--strict-mcp-config` keeps out the servers of the user, the project and plugins too.
+  Servers in an `--mcp-config` would stay, but no role's profile can name one yet.
+- The CLI's own tools that reach the account's cloud sessions (`RemoteTrigger`,
+  `SendMessage`, `ListAgents`) are not MCP servers and stay.
+
+The stand-in refuses a start without the first, and a run without the second.
+
 ## Frame for the next adaptors
 
 For #2484, #2485 and #2486, copy these files and change the vendor hooks.
