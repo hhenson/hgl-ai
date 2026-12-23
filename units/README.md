@@ -72,17 +72,33 @@ directories out: `checks` takes the second over (`literals`) and the first stays
 ## The rest of the repository
 
 In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
-and `contracts/`. The root `recipe.toml` lints and builds `integration/landing` and
-proves the `ci/v3-*` scripts; the root `tests.toml` runs the landing test. v2 reads
-neither file. The owner's landing settings, `units.repository.paths`, list what it covers,
-and v3 refuses every other path (hgl-ai#3546):
+and `contracts/`. The root `recipe.toml` lints and builds `integration/landing`, checks its
+launcher and runs v2's `deployment-literals`; the root `tests.toml` runs the landing test.
+The owner's landing settings, `units.repository.paths`, list what it covers, and v3
+refuses every other path (hgl-ai#3546, hgl-ai#3591):
 
 | Path | Until v2 is retired | After |
 | --- | --- | --- |
-| `integration/`, `ci/v3-*`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
+| `integration/`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
+| `recipe.toml`, `tests.toml` | v2 lands them | added to the list |
+| `ci/v3-*` | v2 lands them | they go with v2 |
 | `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
 | `.cargo/`, `clippy.toml` | v2 lands them | **never in the list** |
 | the rest, such as `crates/`, `recipes/`, `packaging/`, the root `Cargo.toml` | v2 lands them | they go with v2, or the change that keeps one names its gate |
+
+- **An entry is a prefix** (`file.lander.landing.v1`), also one that names a file:
+  `README.md` covers `README.md.old` too. No build reads such a file.
+- **The two recipe files.** v3 builds a change by the `recipe.toml` that is on `main`, and
+  tests it by the change's own `tests.toml`. So a change repairs a broken `tests.toml` by its
+  own gate, but no gate of v3 passes while the `recipe.toml` on `main` is broken. Until v2
+  is retired v2 lands both files, and that is the repair. After it the repair is the
+  operator's `override merge`, so v2 is not retired before the lander has it
+  (hgl-ai#2962). A new `recipe.toml` first runs with the change after it.
+- **`ci/v3-*`** are steps of v2. Their proof, `ci/v3-gate-test.sh`, compiles its fixtures,
+  which v3's tester never does, so it is v2's nightly step `v3-gate-integration`.
+- **`literals`** needs v2's `ci/deployment-literals.tsv`: a change that must edit that list
+  is v2's to land. The change that retires v2 first extends the rule of `units/checks` to
+  the paths of this list.
 
 Cargo and Clippy search the parent directories, so `.cargo/` and `clippy.toml` reach the
 build of every unit, and the gate of `repository` builds no unit's change. The change that

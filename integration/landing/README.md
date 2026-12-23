@@ -1,15 +1,18 @@
 # Landing integration test
 
-`sh integration/landing/run.sh` builds the lander and the forge programs and
-runs one test (hgl-ai#3358): the two land a change on a live Forgejo and hub.
-It needs cargo, git, sqlite3, forgejo and nats-server on `PATH`, and Linux. It
-starts its own servers and needs no credential.
+`sh integration/landing/run.sh` builds the lander, the forge and the tester
+programs and runs one test (hgl-ai#3358): the first two land a change on a live
+Forgejo and hub. It needs cargo, git, tar, sqlite3, forgejo and nats-server on
+`PATH`, and Linux. It starts its own servers and needs no credential.
 
 It is an integration test of two units, so it is in neither unit's suite and
 not in the `v3` step of every build. The periodic tier runs it (hgl-ai#3362).
 In v3 it is the release test of the unit `repository`: the root `recipe.toml`
 packs the test, the two programs and each `contracts/*/hub.toml`, and
-`tests.toml` runs them without a checkout.
+`tests.toml` runs them without a checkout. `run.sh` runs that same step: the test lays
+out such a pack, below a long path with a space and a quote, and the tester's own
+launcher starts it (hgl-ai#3591). The hub's side of the tester and the confinement by
+`cap` are not in it.
 
 **Real:** `hgl-ai-lander serve`, `hgl-ai-forge` as the adaptor and as the hook of
 Forgejo's repository, installed as `units/forge/README.md` says, Forgejo with

@@ -2463,25 +2463,30 @@ fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
         step_of(&r, "v3-hub").platforms.as_deref(),
         Some(&[Platform::Linux][..])
     );
-    for (name, args, platforms) in [
+    let tier = "sh ci/v3-gate.sh --integration";
+    let proof =
+        "cargo fetch --locked --manifest-path units/checks/Cargo.toml && sh ci/v3-gate-test.sh";
+    for (name, run, platforms) in [
         (
             "v3-integration",
-            "",
+            tier.to_owned(),
             &[Platform::Linux, Platform::Macos][..],
         ),
-        ("v3-hub-integration", " --hub", &[Platform::Linux]),
         (
-            "v3-landing-integration",
-            " --hub landing",
+            "v3-hub-integration",
+            format!("{tier} --hub"),
             &[Platform::Linux],
         ),
+        (
+            "v3-landing-integration",
+            format!("{tier} --hub landing"),
+            &[Platform::Linux],
+        ),
+        ("v3-gate-integration", proof.to_owned(), &[Platform::Linux]),
     ] {
         let step = step_of(&r, name);
         assert_eq!(step.platforms.as_deref(), Some(platforms), "{name}");
-        assert_eq!(
-            step.run_for(Platform::Linux).unwrap(),
-            format!("sh ci/v3-gate.sh --integration{args}")
-        );
+        assert_eq!(step.run_for(Platform::Linux).unwrap(), run, "{name}");
         for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
             assert!(step.trigger_skip(&trigger).is_none(), "{name}");
         }
@@ -2965,8 +2970,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        78,
-        "78 Linux steps in recipes/hgl-ai.toml"
+        79,
+        "79 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
