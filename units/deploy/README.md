@@ -339,5 +339,13 @@ starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
 users, with real user managers that see only the test's own units, and with
 scripted managers. This helper test is independent of release selection.
+
+`tests.toml` leaves out `tests/helper.rs` and `tests/deploy_deadline.rs`. They
+need rootless Podman, which cannot start in the profile that the tester gives
+each step (hgl-ai#3921). They run from a checkout on Linux, by `sh ci/v3-gate.sh
+--integration deploy`, or for one head by `hgl-ai build run --platform linux
+--steps v3-integration --head SHA`. A pull request that changes `helper/` gives
+that command's result.
+
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).
