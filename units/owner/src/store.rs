@@ -37,7 +37,7 @@ pub const RULES: &str = "doc.rules.rules";
 pub const ANSWER: &str = "evt.owner.answer";
 pub const SAID: &str = "evt.owner.said";
 const DECIDED: &str = "evt.owner.decided";
-const THREAD: &str = "doc.owner.thread.";
+pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
 const OPENED: &str = "doc.owner.opened.";
 /// `<thread>.<message id>`: a message that the record has shortened or dropped ([`Whole`]).
@@ -52,7 +52,7 @@ const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 const NOTE: &str = "doc.owner.note.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
-const ENVELOPE_ROOM: usize = 4096;
+pub const ENVELOPE_ROOM: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1226,7 +1226,12 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         let Some(whole) = read::<Whole>(hub, &name).await? else {
             continue;
         };
-        let kept = t.messages.iter_mut().find(|m| m.id == whole.message.id);
+        // One with no id is beside the record only once it is dropped.
+        let id = whole.message.id.as_ref();
+        let kept = t
+            .messages
+            .iter_mut()
+            .find(|m| id.is_some() && m.id.as_ref() == id);
         match (kept, whole.n) {
             (Some(m), _) => m.body = whole.message.body,
             (None, Some(n)) if n < t.older => dropped.push((n, whole.message)),

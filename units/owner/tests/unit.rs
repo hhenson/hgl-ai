@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    About, Answer, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock, Seat,
-    State,
+    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock,
+    Seat, State,
     hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES, relay::RelayHub},
     testing::relay::PlayedRelay,
 };
 use hgl_ai_owner::{
     command, service,
-    settings::Live,
+    settings::{Live, Tuning},
     store::{self, RULES},
     terminal::{Outbox, Words, check_caller},
 };
@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "support/search.rs"]
+mod search;
 
 const Q: &str = "q-0123abcd";
 
@@ -91,7 +93,7 @@ impl Fleet {
     /// The owner may not write a note yet.
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
-        for unit in ["common", "owner", "bridge", "rules"] {
+        for unit in ["common", "owner", "bridge", "rules", "state"] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
             if unit == "owner" {

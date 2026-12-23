@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Output},
     sync::Arc,
 };
@@ -125,12 +125,8 @@ fn text(out: &Output) -> String {
     String::from_utf8(out.stdout.clone()).unwrap()
 }
 
-#[tokio::test]
-async fn a_question_is_answered_once_and_its_seat_is_told() {
-    let bridge_id = "bridge.host-a";
-    let who = ["owner", bridge_id, "rules", "console", "slack", "operator"];
-    let live = LaidOut::start(&layout(), &who).await;
-    let dir = OwnedDir::new("owner").unwrap();
+/// The host file of a machine that runs the unit and the operator's commands.
+fn host_file(live: &LaidOut, dir: &OwnedDir) -> PathBuf {
     let key = |who: &str| {
         let path = dir.path().join(who);
         fs::write(&path, live.credential(who).render()).unwrap();
@@ -145,12 +141,24 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
         own = key("owner"),
     );
     fs::write(&settings, host).unwrap();
-    let command = |args: &[&str]| {
-        let mut c = Command::new(program());
-        c.env("HGL_AI_HOST_FILE", &settings).args(args);
-        c.env("XDG_STATE_HOME", dir.path().join("state"));
-        c
-    };
+    settings
+}
+
+fn command(dir: &OwnedDir, settings: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(program());
+    c.env("HGL_AI_HOST_FILE", settings).args(args);
+    c.env("XDG_STATE_HOME", dir.path().join("state"));
+    c
+}
+
+#[tokio::test]
+async fn a_question_is_answered_once_and_its_seat_is_told() {
+    let bridge_id = "bridge.host-a";
+    let who = ["owner", bridge_id, "rules", "console", "slack", "operator"];
+    let live = LaidOut::start(&layout(), &who).await;
+    let dir = OwnedDir::new("owner").unwrap();
+    let settings = host_file(&live, &dir);
+    let command = |args: &[&str]| command(&dir, &settings, args);
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
     let (bridge, console) = (connect(bridge_id).await, connect("console").await);
     let (bridge, console) = (bridge.unwrap(), console.unwrap());
@@ -339,6 +347,100 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     let checks = checks.as_array().unwrap().iter();
     let bad: Vec<_> = checks.filter(|c| c["level"] != "ok").collect();
     assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// As many threads as v2 has, and more text: found by the real program, right after a write
+/// too, with the lines of a day. The time of a search is printed, and nothing is asserted
+/// of it.
+#[tokio::test]
+async fn a_search_of_300_threads() {
+    let live = LaidOut::start(&layout(), &["owner", "state", "console", "operator"]).await;
+    let dir = OwnedDir::new("owner-find").unwrap();
+    let settings = host_file(&live, &dir);
+    let command = |args: &[&str]| command(&dir, &settings, args);
+    let connect = async |who| live.connect(who, Arc::new(UtcClock)).await.unwrap();
+    let (owner, state) = (connect("owner").await, connect("state").await);
+    let (console, operator) = (connect("console").await, connect("operator").await);
+    let mut bytes = 0;
+    for n in 0..300 {
+        let at = format!("20261201T{:02}{:02}00Z", n / 60, n % 60);
+        let text = format!("Déjà said of thread {n}: the landing waits. ").repeat(20);
+        let said = |m| {
+            json!({ "id": format!("m-{n}-{m}"), "sender": "owner", "at": at,
+            "body": text })
+        };
+        let thread = json!({ "id": format!("c-{n:08x}"), "kind": "conversation",
+            "title": format!("Thread {n}"), "state": "open", "seat": "seat-ctl",
+            "created_at": at, "updated_at": at, "seq": 0,
+            "messages": (0..10).map(said).collect::<Vec<_>>() });
+        bytes += thread.to_string().len();
+        let name = format!("doc.owner.thread.c-{n:08x}");
+        owner.doc_create(&name, thread).await.unwrap();
+    }
+    let opened = json!({ "by": "m-7-0", "seat": { "kind": "control", "name": "seat-ctl" } });
+    let name = "doc.owner.opened.c-00000007";
+    owner.doc_create(name, opened).await.unwrap();
+    let line = json!({ "at": "20261222T090000Z", "kind": "release", "text": "demo v1.4.0",
+        "repo": "demo", "version": "v1.4.0" });
+    let day = json!({ "day": "2026-12-22", "folded": { "place": 1, "id": "evt-1" },
+        "lines": [line] });
+    state
+        .doc_create("doc.state.day.2026-12-22", day)
+        .await
+        .unwrap();
+    let _daemon = Daemon(command(&["serve"]).spawn().unwrap());
+
+    let find = async |body: Value| {
+        let reply = ask(&console, Draft::new("req.owner.find", body)).await;
+        assert_eq!(reply.state, State::Done, "{reply:?}");
+        reply.value.unwrap()
+    };
+    // Every thread has these words, one alone has the number, and no thread the last.
+    let all = find(json!({ "words": "landing deja \"the landing\"" })).await;
+    assert_eq!(all["threads"].as_array().unwrap().len(), 50);
+    let one = find(json!({ "words": "\"thread 299:\" waits" })).await;
+    assert_eq!(one["threads"][0]["id"], "c-0000012b");
+    assert!(one["next"].is_null());
+    find(json!({ "words": "nowhere landing" })).await;
+    let health = async || {
+        let health = ask(&operator, Draft::new("req.owner.health", json!({}))).await;
+        let checks = health.value.unwrap()["checks"].clone();
+        let check = |name: &str| {
+            let mut all = checks.as_array().unwrap().iter();
+            all.find(|c| c["name"] == name).unwrap()["detail"].to_string()
+        };
+        (check("search"), check("texts"))
+    };
+    let (search, texts) = health().await;
+    println!("{} KiB: {search}, {texts}", bytes >> 10);
+    assert!(
+        texts.contains("300 threads and 1 lines of 1 days"),
+        "{texts}"
+    );
+
+    let said = json!({ "id": "c-00000007", "type": "owner_message", "user": "github:o",
+        "body": "A zoned_datetime." });
+    ask(&console, Draft::new("req.owner.answer", said).id("said-1")).await;
+    let found = text(&command(&["thread", "find", "zone"]).output().unwrap());
+    assert!(found.contains("said-1: A [zone]d_datetime."), "{found}");
+    println!("after a write: {}", health().await.0);
+    let at = [
+        "thread",
+        "show",
+        "c-00000007",
+        "--at",
+        "said-1",
+        "--before",
+        "1",
+    ];
+    let at = text(&command(&at).output().unwrap());
+    assert!(
+        at.starts_with("(9 older: ") && at.contains("[m-7-9] "),
+        "{at}"
+    );
+    let released = command(&["thread", "find", "v1.4.0", "--json"]).output();
+    let released: Value = serde_json::from_str(&text(&released.unwrap())).unwrap();
+    assert_eq!(released["days"][0]["day"], "2026-12-22");
 }
 
 /// The mod of the operator's session (`terminal/`) in a played session, in node.

@@ -30,7 +30,9 @@ fn references(v: &Value, refs: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
             if let Some(r) = v["$ref"].as_str() {
-                refs.push(r.split('#').next().unwrap().into());
+                // One of the same file has no path.
+                let file = r.split('#').next().filter(|file| !file.is_empty());
+                refs.extend(file.map(String::from));
             }
             for x in m.values() {
                 references(x, refs);
@@ -83,10 +85,12 @@ fn main() {
         .flat_map(|k| unit[*k].as_array().unwrap())
         .map(|v| v.as_str().unwrap())
     {
-        // `<kind>.<unit>.<name>` is the unit's, a note the roles', the rest common.
+        // `<kind>.<unit>.<name>` is the unit's, a note the roles', the rest common
+        // but for the unit's own part.
         let owner = match id.split('.').collect::<Vec<_>>()[..] {
             ["evt" | "doc" | "req" | "override", unit, ..] => unit,
             ["note", ..] => "roles",
+            ["find-result", ..] => "owner",
             _ => "common",
         };
         include_schema(
