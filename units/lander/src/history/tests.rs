@@ -91,10 +91,10 @@ async fn the_events_of_a_named_issue_are_kept_in_view_in_any_repository() {
             .unwrap();
         h.take(&m, BIG).await.unwrap();
     }
-    let cases: [(&[(&str, u64)], &[u64]); 3] = [
-        (&[], &[]),
-        (&[("demo", 41)], &[1]),
-        (&[("tools", 41), ("demo", 42)], &[2, 3]),
+    let cases = [
+        (vec![], vec![]),
+        (vec![("demo", 41)], vec![1]),
+        (vec![("tools", 41), ("demo", 42)], vec![2, 3]),
     ];
     for (issues, want) in cases {
         let issues = issues.iter().map(|(r, n)| (r.to_string(), *n)).collect();
