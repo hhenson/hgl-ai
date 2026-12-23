@@ -512,7 +512,7 @@ async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
         .await
         .unwrap();
     play(&ctx, &pinned(7)).await;
-    (p, unit, ctx, ready(9, HEAD, Some(40)))
+    (p, unit, ctx, pin_updater_ready(9, HEAD, Some(40)))
 }
 
 const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";
