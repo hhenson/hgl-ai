@@ -341,6 +341,8 @@ pub(super) async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, aft
         "inbox-ack" => Some(("note.sendback", true)),
         "review-inbox" => Some(("note.review", false)),
         "review-inbox-ack" => Some(("note.review", true)),
+        "assign-inbox" => Some(("note.assign", false)),
+        "assign-inbox-ack" => Some(("note.assign", true)),
         _ => None,
     };
     match lost {

@@ -85,7 +85,8 @@ keeps the time by login (`ran_out`). The request then goes out again, once:
   the picker waits for `round-end-done` there.
 
 If no account has room, the task is listed as above and the `allowance-reset`
-decision sends the request. A full N does not matter: the task has its place. An
+decision sends the request. The same if the bridge refuses the implementor's
+bind: the refusal is on record as a `park`, and the task stays listed. A full N does not matter: the task has its place. An
 implementor's next turn, or a later note to it, ends the wait. The helpers'
 turns (`debug`, `test`) are not asked again.
 

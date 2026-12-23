@@ -313,6 +313,96 @@ async fn an_implementor_with_one_account_keeps_its_binding_until_the_reset() {
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
+/// The first try is whole, or cut at each write of the pool.
+#[tokio::test]
+async fn a_refused_bind_leaves_the_implementor_listed_for_the_reset() {
+    let mut cuts = 0;
+    for cut in std::iter::once(None).chain((0..).map(Some)) {
+        let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let refused = Reply::refused("tree in use");
+        p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+        let answering = p.answer_requests(&unit).await;
+        let end = author_ran_out(&p);
+        if let Some(after) = cut {
+            p.hub.cut("doc.coordinator.pool", after);
+        }
+        let first = service().handle(&ctx, &end).await;
+        if first == Handled::Done {
+            if cut.is_some() {
+                break;
+            }
+        } else {
+            assert!(matches!(first, Handled::Stuck(_)), "{cut:?}: {first:?}");
+            cuts += 1;
+            if !binds(&p).is_empty() {
+                // The bridge voided the bind whose outcome was lost.
+                revise(&p, "bridge.host-a", IMPL, |d| d["voided"] = json!([2])).await;
+            }
+            play(&ctx, &end).await;
+        }
+        assert!(!binds(&p).is_empty(), "{cut:?}");
+        assert!(all(&p, "note.assign").is_empty(), "{cut:?}");
+        let mut parks = decisions(&p, "park");
+        parks.retain(|m| reason(m) == "bind refused: tree in use");
+        assert_eq!((parks.len(), waiting(&ctx).await), (1, 1), "{cut:?}");
+
+        read_again(&p, &ctx, "claude-a").await;
+        let reset = resets(&p, &ctx).await;
+        assert_eq!(reset.len(), 1, "{cut:?}");
+        for _ in 0..2 {
+            play(&ctx, &reset[0]).await;
+            assert_eq!(all(&p, "note.assign").len(), 1, "{cut:?}");
+            assert_eq!(waiting(&ctx).await, 0, "{cut:?}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+    assert!(cuts >= 3, "{cuts}");
+}
+
+/// The repeated note starts a turn at once, before its decision is out.
+#[tokio::test]
+async fn a_cut_repeat_to_the_implementor_is_finished_once_whatever_turn_runs() {
+    for (point, out) in [
+        ("assign-inbox", false),
+        ("assign-inbox-ack", true),
+        ("evt.coordinator.decision", true),
+    ] {
+        for started in [false, true] {
+            let (p, unit, ctx) = writing(&["claude-a"]).await;
+            let answering = p.answer_requests(&unit).await;
+            play(&ctx, &author_ran_out(&p)).await;
+            read_again(&p, &ctx, "claude-a").await;
+            let reset = resets(&p, &ctx).await.remove(0);
+            stopped(&p, &ctx, &reset, point, 0).await;
+            assert_eq!(all(&p, "note.assign").len(), usize::from(out), "{point}");
+            assert!(decisions(&p, "assign").is_empty(), "{point}");
+            if out {
+                let turn = json!({"id":"20261220T100000Z-host-a-started-1"});
+                revise(&p, "bridge.host-a", IMPL, |d| d["turn"] = turn).await;
+                if started {
+                    play(&ctx, &turn_started(&p)).await;
+                }
+            }
+            for _ in 0..2 {
+                play(&ctx, &reset).await;
+            }
+            let at = format!("{point} {started}");
+            let notes = all(&p, "note.assign");
+            let steps = decisions(&p, "assign");
+            assert_eq!((notes.len(), steps.len()), (1, 1), "{at}");
+            let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
+            assert_eq!(step, Some(&steps[0].env.id), "{at}");
+            assert_eq!(waiting(&ctx).await, 0, "{at}");
+            assert!(binds(&p).is_empty(), "{at}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+fn turn_started(p: &Player) -> Message {
+    turn(p, "started", "started-1", |_| ())
+}
+
 /// Another note started a turn, so the session goes on without this one.
 #[tokio::test]
 async fn an_implementor_that_went_on_is_not_asked_again() {
@@ -320,7 +410,7 @@ async fn an_implementor_that_went_on_is_not_asked_again() {
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &author_ran_out(&p)).await;
     assert_eq!(waiting(&ctx).await, 1);
-    play(&ctx, &turn(&p, "started", "started-1", |_| ())).await;
+    play(&ctx, &turn_started(&p)).await;
     assert_eq!(waiting(&ctx).await, 0);
     read_again(&p, &ctx, "claude-a").await;
     assert!(resets(&p, &ctx).await.is_empty());

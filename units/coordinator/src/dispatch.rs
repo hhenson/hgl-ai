@@ -594,7 +594,9 @@ impl Dispatch {
         let labels = journal.row.work.labels_at;
         let retry_at = step
             .completed
-            .max((labels > step.trigger).then_some(labels));
+            .max((labels > step.trigger).then_some(labels))
+            // The row keeps a repeated request, and no label makes it anew.
+            .filter(|_| step.resent.is_none());
         let held_class = journal.row.work.class;
         let mut outcome = Box::pin(self.resolve(hub, journal, &mut revision, retry)).await?;
         if matches!(outcome, Handled::Refused(_))
@@ -1513,7 +1515,10 @@ impl Dispatch {
                 .as_ref()
                 .is_some_and(|p| p.scope.is_some());
             let woken = matches!(fact, Fact::Wake(_)) && journal.row.closing.replayed != trigger;
-            let offer = (scoped && !woken).then_some(trigger);
+            // The bind of a repeated request is not the event's own either.
+            let resent = journal.row.pending.as_ref();
+            let resent = resent.is_some_and(|p| p.resent.is_some());
+            let offer = (resent || scoped && !woken).then_some(trigger);
             let (outcome, revision) = self
                 .finish(hub, &mut journal, revision, true, offer)
                 .await?;

@@ -1063,7 +1063,7 @@ on them: the single service ends its work with systemd's own limit.
    helper = "/opt/hgl-v3/units/lander/hgl-ai-deploy"
    stage = "/opt/hgl-v3/units/lander/stage"
    binary = "/opt/hgl-v3/units/lander/bin/lander"
-   artifact = "compile/hgl-ai-lander"
+   artifact = "artifacts/pack/bin/hgl-ai-lander"   # as the build lists it
    service = true                    # false for deploy itself
    ```
 

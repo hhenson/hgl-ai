@@ -210,6 +210,27 @@ ready_every = "5s"   # the default; from 1s to 60s
   `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
   that cannot be sent is logged and tried again every `ready_every`.
 
+## What a reader gives back as it stops
+
+A reader of requests, events or notes that stops does not end its last pull. It hears it
+to its end and gives back what came, so that the next process of the unit has it at once
+and not after `ACK_WAIT` (300 s). A service says that it has stopped once that is done, so
+a stop takes up to `pull_for` longer.
+
+```toml
+[kit]
+pull_for = "2s"   # how long the hub keeps one pull: the default; from 1s to 30s
+```
+
+- The table is read again at each pull, so a change needs no restart. A bad value keeps the
+  last good one. The value in force is logged as it changes.
+- Where the hub does not answer, a stop goes on 5 s after the pull's end, and 10 s more where
+  it does not confirm what is given back.
+- A service waits for the readers that its own task holds, through a hub that a unit puts
+  around the kit's too. A reader in another task, as a bridge's inboxes, gives back in the
+  background: keep the runtime for it.
+- A process that is killed gives nothing back.
+
 ## Tests from a pack
 
 The kit's test programs run from a pack with no checkout, which may be read-only:

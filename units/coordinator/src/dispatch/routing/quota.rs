@@ -95,6 +95,9 @@ impl Dispatch {
             return Ok(());
         }
         let author = worker.role == "impl";
+        if author {
+            self.finish_repeat(hub, row).await?;
+        }
         if b["phase"] == "started" {
             // Its session goes on by itself.
             let over = |s: &Spent| s.request.at < m.place.seq;
@@ -196,6 +199,10 @@ impl Dispatch {
             }
             return Ok(());
         }
+        if self.finish_repeat(hub, &mut j.row).await? {
+            *rev = j.save(hub, Some(*rev)).await?;
+            return Ok(());
+        }
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };
@@ -208,10 +215,7 @@ impl Dispatch {
         if doc["cleared"] == true || doc.get("ended").is_some() || doc["turn"]["id"].is_string() {
             return Ok(());
         }
-        let to = worker.seat();
-        let out = published(hub, &spent.request.note(&task), Some(&to)).await?;
-        if out.is_none()
-            && let Some(id) = j.row.open_note(hub, &doc).await?
+        if let Some(id) = j.row.open_note(hub, &doc).await?
             && !spent.notes.contains(&id)
         {
             // A later note starts the next turn.
@@ -232,8 +236,12 @@ impl Dispatch {
         let own = current.account.clone().zip(current.model.clone());
         let own = own.map(|(account, model)| Offered { account, model });
         // Its session is there, so the account it has goes first.
-        if out.is_some() || own.is_some_and(|o| rules.usable(&o, &usage, now)) {
-            return self.same_binding(hub, j, rev, &spent.request, out).await;
+        if own.is_some_and(|o| rules.usable(&o, &usage, now)) {
+            let note = spent.request.note(&task);
+            let seq = self.notes.send(hub, &worker.seat(), note).await?;
+            self.repeated(hub, &mut j.row, seq).await?;
+            *rev = j.save(hub, Some(*rev)).await?;
+            return Ok(());
         }
         let Some(class) = j.row.work.class else {
             return Ok(());
@@ -246,9 +254,10 @@ impl Dispatch {
         };
         let first = spent.tried == 0;
         spent.tried = trigger;
+        // Also for a pick: the bridge can refuse its bind.
+        spent.short = listed(trigger, rules.spent(&usage, now));
         match pool.recommend(&worker, class, Request::Failover, None) {
             Ok(pick) => {
-                spent.short = None;
                 j.reservations.push((worker.clone(), pick.binding.clone()));
                 j.row.pending = Some(Step {
                     trigger,
@@ -273,7 +282,6 @@ impl Dispatch {
                     let why = format!("the implementor's allowance ran out: {why}");
                     j.row.unassigned = Some(self.unassigned(spent.request.at, &why, false));
                 }
-                spent.short = listed(trigger, rules.spent(&usage, now));
                 j.row.spent = Some(spent);
                 *rev = j.save(hub, Some(*rev)).await?;
                 *rev = self.park(hub, j, *rev).await?;
@@ -283,7 +291,7 @@ impl Dispatch {
     }
 
     /// The bind, its decision, then the note. A refusal leaves the request for
-    /// the next event.
+    /// the next event, and the task listed for the reset.
     async fn bind_next(
         &self,
         hub: &dyn Hub,
@@ -301,36 +309,42 @@ impl Dispatch {
         Ok(())
     }
 
-    /// The note first, then the decision that names it, as for a send-back.
-    async fn same_binding(
-        &self,
-        hub: &dyn Hub,
-        j: &mut Journal,
-        rev: &mut Revision,
-        request: &Resent,
-        out: Option<u64>,
-    ) -> Result<()> {
-        let task = j.row.task.clone();
-        let to = task.worker("impl").seat();
-        let note = request.note(&task);
-        let id = note.id.clone();
-        let seq = match out {
-            Some(seq) => seq,
-            None => self.notes.send(hub, &to, note).await?,
+    /// Finish a repeat to the same binding whose note is out: that note starts
+    /// a turn at once, whatever cut its decision. Whether there was one. The
+    /// caller saves the row.
+    async fn finish_repeat(&self, hub: &dyn Hub, row: &mut Row) -> Result<bool> {
+        // A step to another account has its own decision.
+        let binds = row.pending.as_ref().is_some_and(|p| p.resent.is_some());
+        let Some(spent) = row.spent.as_ref().filter(|_| !binds) else {
+            return Ok(false);
         };
+        let to = row.task.worker("impl").seat();
+        let note = spent.request.note(&row.task);
+        let Some(seq) = published(hub, &note, Some(&to)).await? else {
+            return Ok(false);
+        };
+        self.repeated(hub, row, seq).await?;
+        Ok(true)
+    }
+
+    /// The decision that names the repeated note.
+    async fn repeated(&self, hub: &dyn Hub, row: &mut Row, seq: u64) -> Result<()> {
+        let task = &row.task;
+        let request = &row.spent.as_ref().context("no spent turn")?.request;
         let note = hub
             .read_at(&Place::new(NOTES, seq))
             .await?
             .context("the repeated note is unavailable")?;
         let mut body = json!({"trigger":request.at,"rule":Resent::RULE,"action":"assign",
-            "state":"applied","to":null,"candidates":[],"worker":to,"note":noted(&note),
+            "state":"applied","to":null,"candidates":[],"worker":task.worker("impl").seat(),
+            "note":noted(&note),
             "reason":"its allowance is back: the same request to the worker it has"});
         if let Some(class) = request.body.get("class") {
             body["note"]["class"] = class.clone();
         }
         let decision = Draft::new("evt.coordinator.decision", body)
             .v(2)
-            .id(request.id(&task))
+            .id(request.id(task))
             .about(About {
                 repo: Some(task.repo.clone()),
                 issue: Some(task.issue),
@@ -339,9 +353,8 @@ impl Dispatch {
         if published(hub, &decision, None).await?.is_none() {
             hub.publish(decision).await?;
         }
-        j.row.last_note = id;
-        j.row.spent = None;
-        *rev = j.save(hub, Some(*rev)).await?;
+        row.last_note = request.note(task).id;
+        row.spent = None;
         Ok(())
     }
 }
