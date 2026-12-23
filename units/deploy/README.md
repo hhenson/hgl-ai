@@ -313,10 +313,12 @@ order stays open until the new agent runs:
 3. The new agent ends the order. If the old one still runs after `health_seconds`,
    at least 120, it rolls back.
 
-If the new agent does not start, a service that systemd starts by `OnFailure`
-(hgl-ai#4069) rolls the helper back and starts the old agent, which records a
-failed roll with its pin. It acts only while the helper has the version in the
-file. The file is removed before the report says that the order is over, so a
+If the new agent fails, systemd runs the way back before it starts the agent
+again: `ExecStopPost` of the agent's own service (hgl-ai#4069). It rolls the
+helper back, and the old agent then records a failed roll with its pin. If the
+way back is cut off or refused, the agent starts all the same, and its next
+failure repeats it. It acts only while the helper has the version in the file.
+The file is removed before the report says that the order is over, so a
 later crash puts nothing back. If it cannot be removed, the order stays open and
 the agent tries again in each round. A `broken` order is open too: what is
 installed can be a version that does not start, so its way back stays until the
