@@ -260,7 +260,7 @@ async fn a_dropped_head_comes_back_by_a_push_in_an_evt_made_again() -> Result<()
     fleet.publish(&facts).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet
-        .ask("console", fleet.landing().id("console-1"))
+        .ask("operator", fleet.landing().id("console-1"))
         .await?;
     dropped(&fleet, "console-1", "drop-1").await?;
     running.stop().await?;

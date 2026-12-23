@@ -116,8 +116,8 @@ No old fact is judged and no old place is compared with a new one. A saved push 
 from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
 out too much: remove or renew the row. So does a drop that a lander from before #3257
 saved, which does not say of which EVT its place is: the coordinator's asks for that head
-stay refused until the new EVT is past that place. An ask from the console, Slack or the
-operator admits the head. Do not reset the copy by hand.
+stay refused until the new EVT is past that place. An ask from the operator admits
+the head. Do not reset the copy by hand.
 
 ### Which gate
 
