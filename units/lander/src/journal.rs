@@ -688,15 +688,20 @@ impl Journal {
             .context("no landed record to finish")?
             .clone();
         state_once(self.hub.as_ref(), record.landed()?).await?;
-        // It only takes room there. The landing is over without it.
-        if let Err(e) = remote.unstage(&record.staged).await {
-            tracing::warn!(pr = record.staged.pr, why = %e, "staged ref not deleted");
-        }
         let mut kept = self.kept.clone();
         kept.queue.settle(&record.ask, true)?;
         kept.fences.retain(|f| f.pr != record.ask.pr);
         record.state = State::Finished;
+        let staged = record.staged.clone();
         kept.attempt = Some(record);
-        self.save(kept).await
+        let saved = self.save(kept).await;
+        // The ref only takes room there. A second host that hangs can outlast the
+        // lease, so the landing is saved first, though its public view may be owed.
+        if self.record().is_some_and(|r| r.state == State::Finished)
+            && let Err(e) = remote.unstage(&staged).await
+        {
+            tracing::warn!(pr = staged.pr, why = %e, "staged ref not deleted");
+        }
+        saved
     }
 }

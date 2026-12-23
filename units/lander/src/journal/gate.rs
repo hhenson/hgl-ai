@@ -10,7 +10,7 @@ use crate::{
     git::full_head,
     history,
     review_facts::MainFact,
-    review_judge::{Judgement, judge},
+    review_judge::{Judgement, Outcome, judge},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -446,7 +446,12 @@ impl Gate<'_> {
             let judged = names.map(|_| judged(rules, facts));
             let open = facts.unanswered_finding(rules, judged.as_ref());
             if let Some(judged) = judged {
+                let unread = matches!(judged.outcome, Outcome::Unreadable(_))
+                    .then(|| format!("the review is not judged: {judged}"));
                 review = st.take(2, facts.require_review(rules, judged));
+                if let Some(why) = unread {
+                    st.take::<()>(1, Err(anyhow::Error::msg(why)));
+                }
             }
             // Whatever the policy asks after findings, an open one stops the
             // landing, also where an earlier clean fills every stage (#3388).
@@ -553,7 +558,11 @@ impl Gate<'_> {
             holds,
         };
         st.take(5, decision.verify_work(hub).await);
-        st.take(2, decision.verify_rules(hub, &facts).await);
+        let ruled = decision.verify_rules(hub, &facts).await;
+        if st.take(2, ruled).is_none() {
+            let why = "the review is not judged by the rules of now";
+            st.take::<()>(1, Err(anyhow::anyhow!(why)));
+        }
         if st.first.is_some() {
             return (st, None);
         }

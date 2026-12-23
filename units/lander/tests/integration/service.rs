@@ -680,9 +680,6 @@ async fn stopped_at(point: &str) -> Result<usize> {
         let merge = &events[0].body["merge"];
         assert_eq!(fleet.on(MAIN).await?, merge["merge_commit"], "{after}");
         assert_eq!(merge["previous_main"], fleet.rig.staged.main);
-        let remote = &fleet.rig.remote;
-        let staged = remote.ws.remote_ref(&remote.mirror, "refs/landing/34");
-        assert_eq!(staged.await?, None, "{point} {after}");
         // Each push that reached the forge is counted, and only one landed.
         let counted = attempt::counted(&hub);
         assert_eq!(counted.last(), Some(&json!("landed")), "{point} {after}");
@@ -948,6 +945,74 @@ async fn a_gate_that_the_builder_did_not_take_is_asked_for_again() -> Result<()>
         assert_ne!(gates[0].body["id"], gates[1].body["id"]);
         running.stop().await?;
     }
+    Ok(())
+}
+
+/// A fact of the change wakes the lander while the builder's fault can last.
+#[tokio::test]
+async fn news_does_not_shorten_the_wait_after_a_refusal() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Once("hub unreachable at x: y")).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let sent = || fleet.gates.lock().unwrap().len();
+    let act = async {
+        hub.until(|hub| !stated(hub, GATE).is_empty()).await;
+        idle.notified().await;
+        fleet.publish(&[threads(&facts, "news", 0)]).await?;
+        idle.notified().await;
+        assert_eq!(sent(), 1);
+        let shown = health(&fleet).await?;
+        assert!(shown.contains("did not take the gate request"), "{shown}");
+        loop {
+            fleet.clock.advance(seconds(RETRY));
+            tokio::select! {
+                biased;
+                () = hub.until(|hub| ended(hub) || landed(hub)) => return Ok::<_, anyhow::Error>(()),
+                () = idle.notified() => {}
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, REFUSED).is_empty());
+    assert_eq!(sent(), 2);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_landed_change_leaves_no_staged_ref_on_the_second_host() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    // The wait after a look without an error is a third of the lease.
+    let lease = 3 * RETRY;
+    fleet.figures(&format!("retry_seconds={RETRY}\nlease_seconds={lease}"))?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let remote = &fleet.rig.remote;
+    let staged = async || {
+        let name = "refs/landing/34";
+        remote.ws.remote_ref(&remote.mirror, name).await
+    };
+    assert!(staged().await?.is_some());
+    let act = async {
+        hub.until(landed).await;
+        // The end of the next look, which comes after the landing is done with.
+        let _ = futures::FutureExt::now_or_never(idle.notified());
+        idle.notified().await;
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(staged().await?, None);
+    running.stop().await?;
     Ok(())
 }
 
@@ -1904,6 +1969,29 @@ async fn a_review_that_cannot_be_judged_is_not_shown_as_a_missing_one() -> Resul
     let last = stated(&hub, STATUS).pop().unwrap();
     let unjudged = format!("the review is not judged: {why}");
     assert_eq!(row(&last, 1), ("missing", unjudged.as_str()));
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_review_under_unusable_rules_is_not_shown_as_a_missing_one() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let rules = fleet.hub("rules");
+    let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+    rules.doc_update("doc.rules.rules", json!({}), old).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 4).0 == "holds")
+    })
+    .await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 2).0, "missing", "{}", last.body);
+    let (status, why) = row(&last, 1);
+    assert_eq!(status, "missing");
+    assert!(why.starts_with("the review is not judged: "), "{why}");
     running.stop().await?;
     Ok(())
 }

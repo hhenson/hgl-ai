@@ -34,11 +34,11 @@ One loop for each repository of the landing settings, beside the kit's service:
    reuses says so. The entry and the lease are checked again before a request. A standing pass at the same head and `main`
    is used again. A failed gate ends the ask, and so does one that the builder
    refuses twice. The hub keeps the first answer to an ID, so after a late answer or
-   one refusal the request goes again under a new ID, `retry_seconds` later.
+   one refusal the request goes again under a new ID, not before `retry_seconds` are over.
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
-   and the mark together, mirror, publish `evt.lander.landed`, delete the staged ref
-   on the second host, clear the entry.
+   and the mark together, mirror, publish `evt.lander.landed`, clear the entry, delete
+   the staged ref on the second host.
    The mark commit states the attempt (`landing-attempt.v1`), and the receiver
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
@@ -439,8 +439,9 @@ both refs before the next holder reconciles the missed push.
   ask waits with `no packed inputs for the release unit`.
 - v2 refuses the ordinary landing of a pull request that the owner's account wrote
   (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
-  lander lands it like any other (#3325).
-- The staged ref of a change that was refused or closed stays on the second host.
+  lander lands it like any other. #2410 asks for v2's prerequisites.
+- The staged ref of a change that was refused or closed stays on the second host. So
+  does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
 - Not done: `land check`, `evt.lander.landed` for a merge made by hand

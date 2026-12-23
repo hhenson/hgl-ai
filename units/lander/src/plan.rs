@@ -10,7 +10,7 @@ use crate::{
     standing::{self, Status, Unmet, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
-use hgl_ai_kit::{Draft, Hub, HubError, Message};
+use hgl_ai_kit::{Draft, Hub, HubError, Message, Time};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,15 +103,25 @@ pub fn recipe_rev(text: &[u8]) -> u64 {
     u64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) >> 1
 }
 
+/// The kit's answer for a unit that a request reached after its `until`
+/// (kit/src/service.rs).
+pub const LATE: &str = "late: received after its until";
+
 /// The builder's answer to a gate request. The hub keeps it for the request's
-/// id, so a request that was not taken is sent again under another.
+/// id, so a request that was not taken is sent again under another, from `again`
+/// on: whatever wakes the lander before that, a short fault can still last.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Told {
     Accepted,
     /// It was too late for the builder, which never saw it.
-    Late,
+    Late {
+        again: Time,
+    },
     /// The builder can also say this for a short fault of its own.
-    Refused(String),
+    Refused {
+        why: String,
+        again: Time,
+    },
 }
 
 /// By the id of the gate request, with the ask that it is for.
@@ -135,6 +145,9 @@ pub enum State {
     Pass(Work),
     /// Send this request.
     Open(Box<Draft>),
+    /// The builder did not take the last request, for this reason. The next is
+    /// not due yet.
+    Held(String),
     /// The builder took this build, and has not answered.
     Building(String),
     /// Built, and the tests have not answered.
@@ -282,6 +295,7 @@ impl Gate<'_> {
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
+        let mut held = None;
         loop {
             let request = self.request(platform, &after)?;
             let id = request.body["id"].as_str().expect("build id").to_owned();
@@ -298,14 +312,23 @@ impl Gate<'_> {
             else {
                 let sent = request.id.as_ref().and_then(|id| self.asked.get(id));
                 match sent.map(|(_, told)| told) {
-                    None => return Ok(State::Open(Box::new(request))),
+                    None => {
+                        let now = hub.clock().now();
+                        return Ok(match held {
+                            Some((again, why)) if now < again => State::Held(why),
+                            _ => State::Open(Box::new(request)),
+                        });
+                    }
                     Some(Told::Accepted) => return Ok(State::Building(id)),
-                    Some(Told::Late) => {}
+                    Some(Told::Late { again }) => held = Some((*again, LATE.to_owned())),
                     // Said twice, it is about the request.
-                    Some(Told::Refused(why)) if refused => {
+                    Some(Told::Refused { why, .. }) if refused => {
                         return Err(unasked(platform, "build", why));
                     }
-                    Some(Told::Refused(_)) => refused = true,
+                    Some(Told::Refused { why, again }) => {
+                        refused = true;
+                        held = Some((*again, why.clone()));
+                    }
                 }
                 after = id;
                 continue;
@@ -412,7 +435,6 @@ fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_kit::Time;
 
     fn paths(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -657,7 +679,7 @@ mod tests {
     /// hgl-ai#3325: the hub keeps the first answer to an id for a day.
     #[tokio::test]
     async fn a_request_that_the_builder_did_not_take_is_sent_under_another_id() -> Result<()> {
-        let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
         let hub = hub.connect("lander");
         let ask: LandAsk = serde_json::from_value(json!({"repo":"demo","pr":34,"issue":12,
             "head":"a".repeat(40),"asked_at":"20261218T000000Z","request":"land-1",
@@ -683,14 +705,24 @@ mod tests {
             gate.state(&hub, "linux-x86_64").await
         };
         let mut asked = Asked::new();
-        let refused = || Told::Refused("hub unreachable".into());
         // However often it is late. One refusal is not the last word.
-        for told in [Told::Late, refused(), Told::Late, refused()] {
+        for late in [true, false, true, false] {
+            let again = hub.clock().now() + chrono::Duration::seconds(30);
+            let why = "hub unreachable".to_owned();
+            let told = match late {
+                true => Told::Late { again },
+                false => Told::Refused { why, again },
+            };
             let State::Open(request) = state(&asked).await? else {
                 panic!("no request after {asked:?}");
             };
             let id = request.id.clone().unwrap();
             assert_eq!(asked.insert(id, ("land-1".into(), told)), None);
+            if asked.len() < 4 {
+                clock.advance(chrono::Duration::seconds(29));
+                assert!(matches!(state(&asked).await?, State::Held(_)));
+                clock.advance(chrono::Duration::seconds(1));
+            }
         }
         let e = state(&asked).await.err().unwrap();
         assert!(e.to_string().contains("not run: hub unreachable"), "{e}");

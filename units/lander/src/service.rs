@@ -99,9 +99,6 @@ struct Lane {
     unproven: BTreeMap<String, String>,
 }
 
-/// The kit's answer for a unit that a request reached after its `until`
-/// (kit/src/service.rs).
-const LATE: &str = "late: received after its until";
 /// Line 1 until the forge has read the risk again for the attempt.
 const UNPROVEN: &str = "the forge is to read the risk again for the landing";
 /// Line 1 while no attempt can start. The health check has the reason.
@@ -119,6 +116,8 @@ struct Judged {
     work: BTreeMap<String, Work>,
     /// Gate requests still to send, by platform.
     open: Vec<Draft>,
+    /// Why the builder did not take the last one, while the next is not due.
+    held: Option<String>,
     /// A build is to be asked for or under way. A gate that cannot be
     /// planned is neither, and leaves the turn to a later ask.
     gating: bool,
@@ -794,8 +793,9 @@ impl Lander {
         let news = lane.told.get(&ask.request) != Some(&body);
         let gates = waits && judged.gating && judged.standing.only_gate_open() && !*gating;
         *gating |= gates;
+        let held = judged.held.take().filter(|_| gates);
         if waits && !news && !(gates && !judged.open.is_empty()) {
-            return Ok(Next::Waits);
+            return not_taken(held);
         }
         // Judging took a while. A drop or a newer ask can have come since.
         if !self.still(r, s, ask).await? {
@@ -807,7 +807,7 @@ impl Lander {
                 lane.told.insert(ask.request.clone(), body);
             }
             return match gates {
-                true => self.ask_gate(lane, s, ask, judged.open).await,
+                true => self.ask_gate(lane, s, ask, judged.open, held).await,
                 false => Ok(Next::Waits),
             };
         }
@@ -1078,6 +1078,11 @@ impl Lander {
                     j.gating = true;
                     waits.push(format!("{platform}: build {id} asked{}", past(platform)));
                 }
+                State::Held(why) => {
+                    j.gating = true;
+                    j.held = Some(why);
+                    waits.push(format!("{platform}: no build yet{}", past(platform)));
+                }
                 State::Open(request) => {
                     j.gating = true;
                     j.open.push(*request);
@@ -1098,6 +1103,7 @@ impl Lander {
         s: &Settings,
         ask: &LandAsk,
         open: Vec<Draft>,
+        held: Option<String>,
     ) -> Result<Next> {
         let sent = !open.is_empty();
         let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
@@ -1110,9 +1116,13 @@ impl Lander {
             let (_, reply) = Reply::of(&m.body)
                 .filter(|(of, _)| *of == id && m.env.sender == "builder")
                 .context("invalid reply to a gate request")?;
+            let again = self.now() + seconds(s.figures.retry_seconds);
             let told = match (reply.state, reply.reason) {
-                (Said::Refused, Some(why)) if why == LATE => Told::Late,
-                (Said::Refused, why) => Told::Refused(why.unwrap_or_else(|| "refused".into())),
+                (Said::Refused, Some(why)) if why == plan::LATE => Told::Late { again },
+                (Said::Refused, why) => Told::Refused {
+                    why: why.unwrap_or_else(|| "refused".into()),
+                    again,
+                },
                 _ => Told::Accepted,
             };
             Ok::<_, anyhow::Error>((id, told))
@@ -1124,12 +1134,11 @@ impl Lander {
                 Ok((id, told)) => {
                     let why = match &told {
                         Told::Accepted => None,
-                        Told::Late => Some(LATE),
-                        Told::Refused(why) => Some(why.as_str()),
+                        Told::Late { .. } => Some(plan::LATE.to_owned()),
+                        Told::Refused { why, .. } => Some(why.clone()),
                     };
-                    if let Some(why) = why {
-                        let why = format!("the builder did not take gate request {id}: {why}");
-                        failed = Some(anyhow::Error::msg(why));
+                    if why.is_some() {
+                        failed = not_taken(why).err();
                     }
                     lane.asked.insert(id, (ask.request.clone(), told));
                 }
@@ -1139,7 +1148,7 @@ impl Lander {
         match failed {
             Some(e) => Err(e),
             None if sent => Ok(Next::Again),
-            None => Ok(Next::Waits),
+            None => not_taken(held),
         }
     }
 
@@ -1266,6 +1275,14 @@ impl Lander {
             return Err(e);
         }
         Ok(Next::Again)
+    }
+}
+
+/// An error, so that health shows it and the round looks again after its wait.
+fn not_taken(held: Option<String>) -> Result<Next> {
+    match held {
+        Some(why) => anyhow::bail!("the builder did not take the gate request: {why}"),
+        None => Ok(Next::Waits),
     }
 }
 
