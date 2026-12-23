@@ -457,22 +457,24 @@ mod tests {
         }
     }
 
-    /// The row that hgl-ai#3546 proposes to the owner for hgl-ai. `.cargo/` and
-    /// `clippy.toml` reach the build of every unit, and the gate `repository` builds none.
+    /// The row that hgl-ai#3591 proposes to the owner for hgl-ai (units/README.md).
+    /// `.cargo/` and `clippy.toml` reach the build of every unit, and the gate
+    /// `repository` builds none. It cannot run the proof of `ci/v3-*` either.
     #[test]
     fn the_row_proposed_for_hgl_ai_refuses_what_reaches_every_unit() {
         let rows = json!({"lander":{"verdicts":["linux-x86_64"]},
-            "repository":{"verdicts":["linux-x86_64"],"paths":["integration/","ci/v3-",
+            "repository":{"verdicts":["linux-x86_64"],"paths":["integration/",
                 "design/","docs/","units/README.md","README.md","AGENTS.md"]}});
         let unit = |names: &[&str]| unit_of("hgl-ai", &rows, &paths(names));
         let covered = [
             "integration/landing/run.sh",
-            "ci/v3-gate.sh",
             "design/v3/README.md",
             "docs/build.md",
             "units/README.md",
             "README.md",
             "AGENTS.md",
+            // An entry is a prefix, also one that names a file.
+            "README.md.old",
         ];
         assert_eq!(unit(&covered).unwrap(), REPOSITORY);
         for path in [
@@ -484,6 +486,11 @@ mod tests {
             "Cargo.toml",
             "Cargo.lock",
             "ci/release-plan.sh",
+            "ci/v3-gate.sh",
+            "recipe.toml",
+            "tests.toml",
+            "docs.md",
+            "crates/README.md",
         ] {
             // Alone, and beside a path that the row covers.
             for names in [&[path][..], &["docs/build.md", path]] {
