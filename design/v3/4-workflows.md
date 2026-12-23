@@ -4,8 +4,8 @@ Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in pl
 standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 15).
 Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13 are new.
 Workflow 14, the fleet seen by task, was asked by the owner on 2026-12-19 (hgl-ai#2449).
-Workflow 15, the chat, is proposed (2026-12-23, hgl-ai#3857), and so is the last point of
-workflow 8.
+Workflow 15, the chat, and the last point of workflow 8 were agreed by the owner on 2026-12-23
+(hgl-ai#3857).
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -653,7 +653,7 @@ sequenceDiagram
   and gate settings stay in a root-owned file that the lander and the coordinator read and
   no agent can write, and changing them
   is an owner step with sudo.
-- Proposed, with the chat: what the owner changes on a page goes to unit **owner**, which asks
+- With the chat, what the owner changes on a page goes to unit **owner**, which asks
   **rules** for it. So `console` and `slack` in the picture become **owner**, and the
   operator's command stays as drawn ([workflow 15](#15-the-owner-asks-in-the-chat)).
 
@@ -1154,7 +1154,7 @@ sequenceDiagram
 
 ## 15. The owner asks in the chat
 
-Proposed. [Page 9](9-chat.md#one-message-from-the-owner-to-the-change) follows one message.
+[Page 9](9-chat.md#one-message-from-the-owner-to-the-change) follows one message.
 This picture has every way that an act can go.
 
 ```mermaid

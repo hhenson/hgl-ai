@@ -2,8 +2,8 @@
 
 Status: agreed by the owner, 2026-12-18. The owner's decision of 2026-12-19 on workers
 (hgl-ai#2445) is written in: one more matter, and nine more features drawn again in part.
-What the chat would change is proposed, and stands [apart](#the-chat-proposed): no count on
-this page has it.
+The chat, agreed by the owner on 2026-12-23 (hgl-ai#3857), is written in as well: the tenth
+matter, and two more features ([below](#the-chat)).
 
 The owner, 2026-12-18: "the existing design is a good starting point, though we still have
 not converged on that". So v3 starts from `design/`, not from the code. This page reads
@@ -20,8 +20,8 @@ feature is cited as its page and number, such as "bridge 5".
 - **Kept as `design/` writes them:** the mission, all 8 objectives, all 7 lines (the
   third with the tester named, the fourth with the operator's override and the sixth with
   one gap, all stated), all 13 boxes of the system diagram (ten with their job as
-  written), and 103 of the 133 numbered features and requirements.
-- **Drawn again:** 30 features, which are nine matters. They are listed
+  written), and 101 of the 133 numbered features and requirements.
+- **Drawn again:** 32 features, which are ten matters. They are listed
   [below](#the-features-v3-draws-again), each with its reason and what it gives up.
 - **Added by the owner on 2026-12-18** (hgl-ai#2362): the operator's override, a builder
   that only builds, the tester, a task's tree that is also its build tree, debugging and
@@ -31,6 +31,9 @@ feature is cited as its page and number, such as "bridge 5".
 - **Changed by the owner on 2026-12-19** (hgl-ai#2445): a worker is bound to its task,
   and no seat stands for the working roles. It is the ninth matter
   [below](#the-features-v3-draws-again).
+- **Changed by the owner on 2026-12-23** (hgl-ai#3857): a role answers the owner in a chat, and
+  unit **owner** carries out what the owner allows. It is the tenth matter
+  [below](#the-chat).
 - **Added:** what `design/` does not have. A unit is also the unit of build, test and
   deploy. A boundary is a schema with examples. One change touches one unit. The whole is
   proven at a rehearsal.
@@ -152,11 +155,11 @@ silent change.
 | Builder | 13 | 6 | 1, 6, 7, 10 and 12 in part; 2, 9 | **builder**, **tester**, **tree**, **cap**, **checks**, **roles** (11) |
 | Forge | 12 | 11 | 3, in part | The forge, **forge adaptor**, **install**, **release** |
 | Landing | 10 | 6 | 1, 2, 3; 10 in part | **lander**, **coordinator**, **roles**, **builder**, **release** |
-| Owner channel | 16 | 13 | 6 and 12 in part; 11 | **owner**, **notifier**, **console**, **slack**, **cli** |
+| Owner channel | 16 | 11 | 4, 6, 8 and 12 in part; 11 | **owner**, **notifier**, **console**, **slack**, **cli** |
 | Usage | 4 | 3 | 4, in part | **usage**, **bridge** |
 | Install | 9 | 8 | 1 | **install**, **deploy**, **cli**, **rules** |
 | Requirements | 7 | 6 | 3 | Every unit's two recipes |
-| Total | 133 | 103 | 30 | |
+| Total | 133 | 101 | 32 | |
 
 A kept feature that lies inside one unit, such as a warm copy for a custom test (builder
 13) or the commit and the push at a turn's end (roles 4), is stated in a few words on
@@ -206,7 +209,8 @@ author. A test run that was not run goes the same road.
 
 ## The features v3 draws again
 
-Thirty features, in nine matters.
+Thirty-two features, in ten matters. The tenth, the chat, has a section of its own
+([below](#the-chat)).
 
 **One program (install 1).** `design/`: "One `hgl-ai` binary is the services, the bridge
 with its roles and seats, the builder, the console and the command agents use."
@@ -384,12 +388,11 @@ up: for that moment the hub holds a rule that the forge does not. The rest of ow
 channel 6 holds: an owner's answer is recorded once, in the owner's words, and is not
 asked again.
 
-## The chat, proposed
+## The chat
 
 [Page 9](9-chat.md) adds the deputy, a role that answers the owner, and the gate in unit
-**owner** that carries out what the owner allows (hgl-ai#3857). It would be the tenth matter,
-and draws again two more features, each in part. With it 101 of the 133 are kept and 32 are
-drawn again.
+**owner** that carries out what the owner allows (hgl-ai#3857). It is the tenth matter, and
+draws again two features, each in part.
 
 | `design/` | With the chat | Why |
 | --- | --- | --- |
@@ -518,6 +521,10 @@ v3 keeps the words of `design/README.md`. These change or are new.
   owner channel 5 and hub 3 and 5. The row and the timeline are added. A feature that only
   names a seat, such as bridge 1, 3 and 4 or review 9, is counted as kept: a worker is a
   seat.
+- The chat, which the owner agreed on 2026-12-23 (hgl-ai#3857), was written in after that. It
+  moved two features from kept to drawn again in part: owner channel 4 and 8. The stage
+  `instead` of `wakes` is not counted against owner channel 16, since the owner sets it event by
+  event.
 - The code column rests on page 1 and on the review of 2026-12-18 (hgl-ai#2356). I checked
   again that the adaptor has no service, that the projector's name is reserved with nothing
   behind it, and the three landing switches.

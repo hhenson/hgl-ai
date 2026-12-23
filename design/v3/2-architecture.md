@@ -6,9 +6,9 @@ drawn [below](#seats-and-workers), with the two levels of a task's state, the ha
 and the layers of context. The fleet seen by task: asked by the owner, 2026-12-19
 (hgl-ai#2449), and drawn [there](#the-fleet-seen-by-task) too. What the decisions left open is read on the
 [README](README.md#workers-in-place-of-standing-seats).
-**Proposed, 2026-12-23:** what this page says of the **deputy**, the role that answers the
-owner in the chat, and of unit **owner** carrying out an act ([page 9](9-chat.md),
-hgl-ai#3857).
+The chat, agreed by the owner on 2026-12-23 (hgl-ai#3857), is written in: the **deputy**, the
+role that answers the owner, unit **owner** carrying out an act, and the owner's preferences in
+the rules document in place of the layers ([page 9](9-chat.md)).
 
 v3 starts from [`design/`](../README.md). The picture below is the system diagram of
 `design/3-architecture.md` drawn again. Its thirteen boxes of ours are all here, each as a
@@ -169,7 +169,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **scheduler** | Says when each timed job is due, by a tick. It does none of the work. | Ticks. | Hub host. |
 | **watcher** | Looks for what is stuck and says so. | Stalls. | Hub host. |
 | **usage** | Counts what each account has left and what work costs, by task, model, account and host. | The usage record. | Hub host. |
-| **owner** | Holds the owner's words: questions, answers and threads. Carries out what they allow, by one table (proposed). | Threads and answers. Decisions, and what became of each proposal (proposed). | Hub host. |
+| **owner** | Holds the owner's words: questions, answers and threads. Carries out what they allow, by one table. | Threads and answers. Decisions, and what became of each proposal. | Hub host. |
 | **notifier** | Tells the owner what happened: what is urgent at once, the rest in a digest and a report. | What was sent, and whether it arrived. | Hub host. |
 | **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it reads documents and sends requests. | Hub host. |
 | **slack** | The same, in Slack. | Nothing. | Hub host. |
@@ -427,9 +427,9 @@ task has less to find out again.
 
 | Layer | Holds | Bound to | Lives |
 | --- | --- | --- | --- |
-| **Core** | What holds for all work: the owner's preferences, the working rules, the principles of the foundation. | The fleet. | The wrapper repository. Its working rules and its foundation page are the start. |
+| **Core** | What holds for all work: the working rules, the principles of the foundation. | The fleet. | The wrapper repository. Its working rules and its foundation page are the start. |
 | **Project** | One project's conventions, architecture, rulings and pitfalls. | A repository. | That repository, so that a member project can be used alone. Its `AGENTS.md` and its docs are the start. |
-| **Role** | A role's standing knowledge: rulings, the owner's preferences for it, past decisions with their reasons. | The role. The designer is a role of its own, so its layer is not the architect's. | One file for each role, in the place that a row of the rules document names. |
+| **Role** | A role's standing knowledge: rulings, past decisions with their reasons. | The role. The designer is a role of its own, so its layer is not the architect's. | One file for each role, in the place that a row of the rules document names. |
 | **Topic** | One issue: its thread, the handoff record, the findings. | The issue and the seat: `designer-hgl-ai#2445`, `impl-hgl-ai#2734`. | The forge and the hub, where it is held in documents, which do not expire as notes do. The bridge gives it to a new session with the turn request. It is of the task's level, and it ends when the issue closes. |
 | **Session** | The live session for that topic. | The model: `<model>-[designer-hgl-ai#2445]`. | With the vendor's CLI, under a login. It is of the model's level. |
 
@@ -479,11 +479,12 @@ task has less to find out again.
    ends. It has no topic, no handoff record and no handover. So the owner can pick another
    model for any message, and a restart loses nothing.
 
-**Open with the owner** (hgl-ai#3857, comment 142802). The core holds the owner's preferences,
-and a role's layer those for that role (decision 13). The chat proposes that both move to
-`ways`, lines in the rules document that the owner sees on one page and corrects himself. They
-would load after the three base layers and before the topic, at a named revision, and the layers
-would point to them. Until the owner has answered, the table above holds.
+**The owner's preferences are in no layer.** They are `ways`, lines in the rules document that
+the owner sees on one page and corrects himself (the owner, 2026-12-23, hgl-ai#3857, in place
+of that part of decision 13). They load after the three base layers and before the topic, at a
+named revision, and the layers point to them. A running session gets a change with its next
+turn. Until `ways` are built ([page 9](9-chat.md#order-of-the-work), step 8), the preferences
+stay where they are now.
 
 **In the pool.** A base layer is bound to no task, no worker, no account and no model.
 It needs no place on a host and counts against nothing: the role reads it from its
@@ -621,13 +622,13 @@ until it is back.
   stated on page 7. Among them: an agent holds no forge credential, only a builder states
   a build result and only the tester a test result, `main` moves only through the lander
   or by the owner's own hand, and nothing that decides a matter lives only on the hub.
-- 103 of the 133 numbered features and requirements of `design/`. The thirty that
+- 101 of the 133 numbered features and requirements of `design/`. The thirty-two that
   v3 draws again are listed, each with its reason, on [page 7](7-from-design.md).
 - The established tools: NATS JetStream, Forgejo, git, systemd and launchd, the vendors'
   agent CLIs.
 - The roles, and the commands the agents and the operator type. `hgl-ai note send` stays
-  `hgl-ai note send`. The control seats keep their names. One role is added, the deputy
-  (proposed).
+  `hgl-ai note send`. The control seats keep their names. One role is added, the
+  deputy.
 
 ## What changes, against today's code
 

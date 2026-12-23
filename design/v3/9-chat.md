@@ -1,11 +1,11 @@
 # 9. The chat with the system
 
-**Status: proposed, 2026-12-23.** The owner has answered five choices, set the goal and
-settled the two questions on search (hgl-ai#3857, comments 142553, 142555 and 142653). The
-architect has agreed the page and what it changes on the others (hgl-ai#3900, comments
-142861 and 143061), and the corrections are in. One point waits for the owner: that his
-preferences move out of the core layer ([below](#what-it-remembers)). What changes on pages
-2, 3, 4 and 7 is written there and marked as proposed ([below](#on-the-other-pages)).
+**Status: agreed by the owner, 2026-12-23** (hgl-ai#3857): "all as suggested". Before that
+the owner had answered five choices, set the goal and settled the two questions on search
+(comments 142553, 142555 and 142653 there). The architect has agreed the page and what it
+changes on the others (hgl-ai#3900, comments 142861 and 143061). What changes on pages 2, 3,
+4 and 7 is written there ([below](#on-the-other-pages)). It is built in the order
+[below](#order-of-the-work).
 
 The owner, 2026-12-23: "ultimately a clean interface to chat with the system", and "If we
 could get the interface to a high enough quality it would become the operator."
@@ -376,10 +376,10 @@ deputy must be able to.
 - `ways` go whole into each turn of the deputy, and to every other role that writes to the
   owner. They have a cap, as a layer has. They load after the three base layers and before
   the topic, at a named revision. A running session gets a change with its next turn.
-- **Open with the owner.** His decision 13 (hgl-ai#2445) puts his preferences into the core
-  layer, and page 2 puts those for one role into its role layer. A correction there waits for
-  a review and a landing. Proposed: both move to `ways`, where it holds at once, and the
-  layers point to them.
+- **The layers hold no preferences of the owner any more,** neither the core nor a role's.
+  They point to `ways`. A correction in a layer waits for a review and a landing; here it holds
+  at once. The owner decided this on 2026-12-23, in place of that part of his decision 13
+  (hgl-ai#2445).
 - The operator's private notes are read once into `ways` and decisions, and are put to the
   owner as one list. After that no note about the owner is private.
 
@@ -466,21 +466,21 @@ the question cards are under way (hgl-ai#3825, point 8) and come first.
 7. The terminal's words, after a message with both typed and pasted text is tried in the
    owner's terminal, and the old decisions. Both need step 1 only, so they can come earlier.
    Then `req.forge.find`.
-8. `ways` and their page, if the owner agrees. Then `wakes`, stage by stage, with the right of
+8. `ways` and their page. Then `wakes`, stage by stage, with the right of
    **notifier** to send the deputy a note. Then the acts, one at a time.
 
 ## On the other pages
 
-Each of them says at its top that this part is proposed. A card of page 3 has it in a row of
-its own, "With the chat".
+A card of page 3 has it in a row of its own, "With the chat", which holds once the chat is
+built.
 
 - **[Page 2](2-architecture.md#seats-and-workers):** the deputy among the control seats; the
-  rule that its turns keep no session; where **owner**'s job grows. The move of the owner's
-  preferences to `ways` is marked there as open.
+  rule that its turns keep no session; where **owner**'s job grows; and the owner's
+  preferences, which move from the layers to `ways`.
 - **[Page 3](3-contracts.md#owner):** the cards **rules**, **state**, **forge adaptor**,
   **owner**, **notifier**, **console and slack**, **bridge** and **roles**, and "Who may ask
   what".
 - **[Page 4](4-workflows.md#15-the-owner-asks-in-the-chat):** workflow 15, and the owner's way
   into workflow 8.
-- **[Page 7](7-from-design.md#the-chat-proposed):** the two features of `design/` that the chat
+- **[Page 7](7-from-design.md#the-chat):** the two features of `design/` that the chat
   draws again, and the lines that hold.
