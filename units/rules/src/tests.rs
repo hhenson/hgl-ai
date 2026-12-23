@@ -1,4 +1,5 @@
 //! v2's command and store cases at the new request boundary.
+mod lifecycle;
 mod review;
 
 use super::*;
@@ -1037,24 +1038,6 @@ async fn no_op_redelivery_does_not_undo_a_later_change() {
 }
 
 #[tokio::test]
-async fn act_is_refused_for_a_retired_or_expired_rule() {
-    let (_, ctx) = fixture();
-    let mut row = fleet()["screen_rules"]["r1"].clone();
-    row["mode"] = json!("act");
-    row["act_thread"] = json!("q-1234abcd");
-    let mut m = set("authorize", "screen_rules.r1", row.clone());
-    refuse(&ctx, &m).await;
-    m.body["thread"] = row["act_thread"].clone();
-    m.body["value"]["expires"] = json!("20260101T000000Z");
-    refuse(&ctx, &m).await;
-    m.body["value"] = row.clone();
-    ok(&ctx, &m).await;
-    row["retired_at"] = json!("20261218T010000Z");
-    ok(&ctx, &set("retire", "screen_rules.r1", row)).await;
-    m.env.id = "revive".into();
-    refuse(&ctx, &m).await;
-}
-#[tokio::test]
 async fn mixed_case_repository_names_are_rejected() {
     let (_, ctx) = fixture();
     for v in [json!(["Demo"]), json!(["demo", "demo"])] {
@@ -1167,25 +1150,4 @@ async fn recovery_keeps_an_account_even_without_a_live_login() {
     recover_latest(&ctx).await;
     refuse(&ctx, &set("again", "accounts.a", row)).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
-}
-
-#[tokio::test]
-async fn recovery_keeps_an_expired_act_rule_but_a_requested_revert_cannot_reactivate_it() {
-    let (bus, clock) = MemoryHub::scripted();
-    let ctx = context(&bus);
-    let mut row = fleet()["screen_rules"]["r1"].clone();
-    row["mode"] = json!("act");
-    row["act_thread"] = json!("q-1234abcd");
-    let mut m = set("authorize", "screen_rules.r1", row.clone());
-    m.body["thread"] = row["act_thread"].clone();
-    let active = ok(&ctx, &m).await;
-    clock.set(hgl_ai_kit::clock::parse_stamp(row["expires"].as_str().unwrap()).unwrap());
-    recover_latest(&ctx).await;
-    ok(&ctx, &set("clear", "screen_rules.r1", Value::Null)).await;
-    let undo = message(
-        "operator",
-        "undo",
-        json!({"by":"owner","reason":"undo","revert":active["revision"]}),
-    );
-    refuse(&ctx, &undo).await;
 }

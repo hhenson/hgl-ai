@@ -37,6 +37,24 @@ pending document, immutable archive, event and request receipt before
 taking another edit. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
 
+## Screen rules
+
+A rule starts in shadow. `validate::document` holds each edit, replacement and
+requested revert to these steps:
+
+- To act, the row in force must be in shadow, not retired or expired, and have
+  the same definition: every field but `mode`, `act_thread`, `shadow_reason` and
+  `retired_at`. The request's `--thread` and the row's `act_thread` name one
+  answered question. The answer must name the rule's id and be no older than
+  the definition, by the stamps in the archive. A revert needs `--thread` too.
+- An acting rule keeps its definition and thread. It can be retired, moved to
+  shadow or removed. Change its definition in shadow, then ask the owner again.
+- A retired row never acts. A rule set in shadow again needs a new answer.
+
+Recovery at start restores the newest archive without these checks. v2 also
+asked for 200 shadow decisions or 7 days. No v3 document counts decisions, so
+that is not checked.
+
 ## Urgent events
 
 The first document sends the owner v2's urgent events, and three that v3 adds: the
