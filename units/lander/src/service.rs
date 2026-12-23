@@ -182,6 +182,20 @@ fn lease_lost(e: &anyhow::Error) -> bool {
     e.is::<LeaseError>() || e.is::<HubError>()
 }
 
+/// Whether waiting can end this fault. A missing right or a document that
+/// cannot be read stays as it is.
+fn passes(e: &anyhow::Error) -> bool {
+    let hub = match e.downcast_ref::<LeaseError>() {
+        Some(LeaseError::Hub(hub)) => Some(hub),
+        Some(_) => return true,
+        None => e.downcast_ref::<HubError>(),
+    };
+    matches!(
+        hub,
+        Some(HubError::Unreachable { .. } | HubError::Conflict { .. })
+    )
+}
+
 /// A fault of this lander. It says nothing of the change, so the refusal is
 /// marked, and the asker asks again under a new id (#3407): the hub keeps the
 /// answer to this one.
@@ -408,7 +422,8 @@ impl Lander {
             Err(e) => e,
         };
         let about = msg.env.about.as_ref();
-        let Some(repo) = about.and_then(|a| a.repo.as_deref()) else {
+        let repo = about.and_then(|a| a.repo.as_deref());
+        let Some(repo) = repo.filter(|r| hub::is_repo(r)) else {
             return no(&e);
         };
         loop {
@@ -417,11 +432,15 @@ impl Lander {
                     self.poke(Some(repo));
                     return taken(&queue, &msg.env.id).unwrap_or_else(|e| no(&e));
                 }
-                Err(unread) if unread.is::<HubError>() => {
+                Ok(_) => return no(&e),
+                Err(unread) => {
                     let why = redact(&unread.to_string());
                     tracing::warn!(repo, id = %msg.env.id, %why, "the saved queue is unread");
+                    // Every other request waits behind this one.
+                    if !passes(&unread) {
+                        return no(&unread.context(NotNow("the lander cannot read its queue")));
+                    }
                 }
-                _ => return no(&e),
             }
             let retry = self.settings.current().figures.retry_seconds;
             self.hub.clock().until(self.now() + seconds(retry)).await;
@@ -478,9 +497,10 @@ impl Lander {
                             return taken(&queue, &msg.env.id);
                         }
                         Ok(Some(_)) => return Err(e),
-                        Err(e) if !lease_lost(&e) => {
+                        Err(e) if !passes(&e) => {
                             return Err(e.context(NotNow("the lander cannot read its queue")));
                         }
+                        Ok(None) if !passes(&e) => return Err(e),
                         Ok(None) | Err(_) => {}
                     }
                     self.note(repo, Some(format!("ask {}: {e:#}", msg.env.id)));
