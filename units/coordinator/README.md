@@ -720,7 +720,10 @@ worker that the bridge has yet to clear takes no place in it.
 Events of the earlier one, and its PRs, then change nothing. An old PR that
 never merged is the task's again once it is opened after the issue was (#2970):
 open the issue first, then the PR. One that was opened before the issue has to
-be closed and opened again. It then needs the same fresh evidence as any PR
+be closed and opened again: the opening that the forge states for a Ready of an
+open PR is no reopening. To know that, the new row also reads from EVT when the
+old PRs opened and closed since the end. A landing that comes before the PR's
+opening is kept until that is known. The PR then needs the same fresh evidence as any PR
 that opens again. A PR that merged or landed stays with its lifetime.
 
 ## An operator's step

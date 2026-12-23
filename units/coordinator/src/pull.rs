@@ -442,23 +442,34 @@ impl Pull {
         states.find(|(_, open)| !**open).map(|(&at, _)| at)
     }
 
-    /// A PR of an earlier lifetime, as closed at the place where this one
-    /// began. Nothing from before counts.
-    pub fn former(number: u64, began: u64) -> Self {
+    /// A PR of an earlier lifetime. Only when it was open and closed is taken
+    /// over from `old`. One of which nothing is known counts as closed.
+    pub fn former(number: u64, old: Option<&Self>) -> Self {
+        let mut states = old.map_or_else(BTreeMap::new, |p| p.states.clone());
+        if states.is_empty() {
+            states.insert(0, old.is_some_and(|p| !p.closed));
+        }
         Self {
             number,
             closed: true,
-            states: [(began, false)].into(),
+            states,
             ..Self::default()
         }
     }
 
-    /// Whether a former PR was opened in this lifetime. An opening stated
-    /// after its merge is none.
-    pub fn returned(&self) -> bool {
+    /// Where a former PR was opened again after `began`. The forge states a
+    /// Ready's supplement as an opening, too, so only one that finds the PR
+    /// closed is a reopening. One stated after the merge is none.
+    pub fn returned(&self, began: u64) -> Option<u64> {
         let last = self.states.values().next_back();
-        self.states.values().any(|open| *open)
-            && (self.merged.is_none() || last.is_some_and(|open| !open))
+        if self.merged.is_some() && last.is_some_and(|open| *open) {
+            return None;
+        }
+        let mut was_open = false;
+        self.states.iter().find_map(|(&at, &open)| {
+            let before = std::mem::replace(&mut was_open, open);
+            (open && !before && at > began).then_some(at)
+        })
     }
 
     /// Record whether this shows the PR open, and the head that merged. That

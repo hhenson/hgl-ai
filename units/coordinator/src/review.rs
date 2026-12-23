@@ -23,6 +23,9 @@ pub(crate) struct History {
     // as is known. They count for nothing yet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     former: BTreeMap<u64, Pull>,
+    // Landings of those, by EVT place, until the PR's opening is known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    former_landings: BTreeMap<u64, Landing>,
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
@@ -236,10 +239,19 @@ impl History {
         old.map(|p| p.number)
     }
 
-    /// The PRs that merged.
+    /// The PRs that merged, also those of earlier lifetimes.
     pub fn merged(&self) -> impl Iterator<Item = u64> {
-        let merged = self.pulls().filter(|p| p.merged.is_some());
-        merged.map(|p| p.number)
+        let all = self.pulls().chain(self.former.values());
+        all.filter(|p| p.merged.is_some()).map(|p| p.number)
+    }
+
+    /// These PRs, as the next lifetime starts with them.
+    pub fn retire<'a>(&mut self, old: &Self, numbers: impl Iterator<Item = &'a u64>) {
+        for &n in numbers {
+            let mut known = old.pulls().chain(old.former.values());
+            let known = known.find(|p| p.number == n);
+            self.former.insert(n, Pull::former(n, known));
+        }
     }
 
     pub fn knows(&self, pr: u64) -> bool {
@@ -305,20 +317,33 @@ impl History {
         pull.is_some_and(|p| p.after_close(o))
     }
 
-    /// Take in an event of a PR of an earlier lifetime. Once an opening from
-    /// after `began` is known, the PR is the task's again, with all that this
-    /// lifetime has on it.
+    /// Keep the landing of a PR of an earlier lifetime. Its opening in this
+    /// one can come later.
+    pub fn hold_former(&mut self, at: u64, l: Landing) {
+        self.former_landings.insert(at, l);
+    }
+
+    /// Take in an event of a PR of an earlier lifetime. Once it is known to
+    /// have opened again after `began`, the PR is the task's again, with all
+    /// that this lifetime has on it.
     pub async fn returns(
         &mut self,
         hub: &dyn Hub,
         o: &Observation,
         began: u64,
     ) -> anyhow::Result<Option<Pull>> {
-        let new = || Pull::former(o.number, began);
+        let new = || Pull::former(o.number, None);
         let pull = self.former.entry(o.number).or_insert_with(new);
         pull.apply(hub, o).await?;
-        if !pull.returned() {
+        let Some(opened) = pull.returned(began) else {
             return Ok(None);
+        };
+        for (at, l) in std::mem::take(&mut self.former_landings) {
+            if l.pr != Some(o.number) {
+                self.former_landings.insert(at, l);
+            } else if at > opened {
+                self.landings.insert(at, l);
+            }
         }
         Ok(self.former.remove(&o.number))
     }

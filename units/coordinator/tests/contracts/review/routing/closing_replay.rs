@@ -430,23 +430,64 @@ async fn what_comes_before_an_old_prs_opening_is_kept_for_it() {
 
 #[tokio::test]
 async fn an_old_pr_opened_before_its_issue_must_open_after_it() {
-    let (p, unit, ctx, _) = setup_route(19, true, false).await;
-    let answering = p.answer_requests(&unit).await;
-    let events = same_pr(&p, closure(), false);
-    fold(&p, &events[6]).await;
-    for m in &events {
-        play(&ctx, m).await;
+    // In order, or with the PR's opening or the issue's delivered last.
+    for late in [None, Some(2), Some(3)] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let events = same_pr(&p, closure(), false);
+        fold(&p, &events[6]).await;
+        let order = late.map_or_else(|| events.iter().collect(), |n| delayed(&events, n));
+        for m in order {
+            play(&ctx, m).await;
+        }
+        // The forge states a Ready's supplement as an opening. The PR was
+        // open already, so it is none.
+        play(&ctx, &pr(190, "opened-with-files", HEAD, Some(12))).await;
+        let row = one(&ctx).await;
+        assert_eq!(row.pr, None, "{late:?}");
+        assert!(row.choice.is_err(), "{late:?}");
+        play(&ctx, &pull(200, 40, "pull-request-closed")).await;
+        play(&ctx, &pr(201, "opened", HEAD, None)).await;
+        let row = one(&ctx).await;
+        assert_eq!(row.pr, Some(40), "{late:?}");
+        // The Ready came before this opening.
+        let why = row.choice.unwrap_err();
+        assert!(why.contains("waiting for Ready"), "{late:?}: {why}");
+        // The next one counts, though its supplement comes after it.
+        for m in [
+            ready(202, HEAD, Some(40)),
+            pr(203, "opened-with-files", HEAD, Some(12)),
+            pr(204, "read", HEAD, Some(12)),
+            pr(205, "unlabelled", HEAD, None),
+        ] {
+            play(&ctx, &m).await;
+        }
+        let ready_at = one(&ctx).await.choice.map(|c| c.ready_at);
+        assert_eq!(ready_at, Ok(202), "{late:?}");
+        assert!(answering.findings().is_empty());
     }
-    let row = one(&ctx).await;
-    assert_eq!(row.pr, None);
-    assert!(row.choice.is_err());
-    play(&ctx, &pull(200, 40, "pull-request-closed")).await;
-    play(&ctx, &pr(201, "opened-with-files", HEAD, Some(12))).await;
-    let row = one(&ctx).await;
-    assert_eq!(row.pr, Some(40));
-    // The Ready came before this opening.
-    assert!(row.choice.unwrap_err().contains("waiting for Ready"));
-    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_landing_before_an_old_prs_opening_is_kept_for_it() {
+    for merge in [true, false] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        play(&ctx, &landed(40, Some(12), Some(40))).await;
+        if merge {
+            play(&ctx, &pull(39, 40, "pull-request-merged")).await;
+        }
+        assert!(!ended(&ctx).await, "{merge}");
+        assert!(told(&p, "note.landed").is_empty(), "{merge}");
+        play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+        assert!(ended(&ctx).await, "{merge}");
+        let end = decisions(&p, "landed");
+        assert_eq!((end.len(), &end[0].body["trigger"]), (1, &json!(40)));
+        assert!(answering.findings().is_empty());
+    }
 }
 
 #[tokio::test]

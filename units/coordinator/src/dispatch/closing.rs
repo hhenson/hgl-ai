@@ -220,11 +220,16 @@ fn owns(seat: &Seat, task: &Task) -> bool {
 }
 
 impl Closing {
-    /// Events of an earlier lifetime, delivered late.
+    /// Events of an earlier lifetime, delivered late, and those of a PR that
+    /// ended with it. When another old PR opened and closed still counts.
     pub(super) fn stale(&self, trigger: u64, fact: &Fact) -> bool {
-        trigger < self.started
-            || matches!(fact, Fact::Closed(_, Some(l)) if self.retires(l.pr))
-            || matches!(fact, Fact::Pull(o) if self.merged.contains(&o.number))
+        let (pr, pull) = match fact {
+            Fact::Closed(_, Some(l)) => (l.pr, false),
+            Fact::Pull(o) => (Some(o.number), true),
+            _ => (None, false),
+        };
+        pr.is_some_and(|n| self.merged.contains(&n))
+            || (trigger < self.started && !(pull && self.retires(pr)))
     }
 
     pub(super) fn retires(&self, pr: Option<u64>) -> bool {
@@ -243,9 +248,10 @@ impl Closing {
     }
 
     pub(super) fn ended_at(&self, trigger: u64) -> bool {
-        self.end
-            .as_ref()
-            .is_some_and(|e| e.trigger.max(e.by) == trigger)
+        // A landing that was kept can have a later place than what let it end
+        // the task. A row from before `by` has only the trigger.
+        let end = self.end.as_ref();
+        end.is_some_and(|e| trigger == if e.by > 0 { e.by } else { e.trigger })
     }
 }
 
@@ -313,7 +319,12 @@ impl Row {
         next.closing.merged.extend(merged);
         next.closing.gone = std::mem::take(&mut self.closing.gone);
         next.closing.started = next.review.issue_state.opened;
-        next.closing.replay = Some(next.closing.started);
+        let old = next.closing.retired.difference(&next.closing.merged);
+        next.review.retire(&self.review, old);
+        // An old PR can have opened or closed between the end and the opening.
+        let end = self.closing.end.as_ref().map(|e| e.trigger);
+        let started = next.closing.started;
+        next.closing.replay = Some(end.map_or(started, |at| at.min(started)));
         *self = next;
         Ok(())
     }
@@ -652,6 +663,9 @@ impl Dispatch {
                     Err(_) => continue,
                 };
                 for (m, fact) in facts {
+                    if at <= started && !matches!(fact, Fact::Pull(_)) {
+                        continue;
+                    }
                     let Ok(found) = self.locate(hub, &m, fact).await? else {
                         continue;
                     };

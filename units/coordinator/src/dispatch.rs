@@ -1663,6 +1663,10 @@ impl Dispatch {
                 row.routing.answered(&a);
                 false
             }
+            Fact::Closed(_, Some(landing)) if row.closing.retires(landing.pr) => {
+                row.review.hold_former(trigger, landing);
+                false
+            }
             Fact::Closed(_, Some(landing)) => {
                 match row.lands(hub, &landing).await? {
                     Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
