@@ -8,7 +8,10 @@ use hgl_ai_forge::receiver::{
 };
 use hgl_ai_kit::{
     Draft, Hub, UtcClock,
-    testing::layout::{LaidOut, Layout},
+    testing::{
+        layout::{LaidOut, Layout},
+        schema::Schemas,
+    },
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -801,6 +804,23 @@ impl<'a> Repo<'a> {
         std::fs::read_to_string(self.state().join("receiver.log")).unwrap_or_default()
     }
 
+    /// The files of the reports that the hub has not taken.
+    fn waiting(&self) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(self.state()).unwrap();
+        files
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|end| end == "report"))
+            .collect()
+    }
+
+    /// The hub's address in the settings, for one where nothing listens or back.
+    fn move_hub(&self, from: &str, to: &str) {
+        let file = self.state().join("receiver.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains(from), "{text}");
+        write(&file, &text.replace(from, to), 0o600);
+    }
+
     fn refusals(&self) -> String {
         std::fs::read_to_string(self.state().join("refusals")).unwrap_or_default()
     }
@@ -821,6 +841,38 @@ impl<'a> Repo<'a> {
         let out = self.local(&self.source, &args);
         assert!(out.status.success(), "{}", text(&out));
     }
+}
+
+const REPORT: &str = "evt.receiver.report";
+
+/// The only report of repository `name` on the hub, checked against the contract.
+async fn reported(hub: &LaidOut, name: &str) -> Value {
+    let mut all = reports_of(hub, name).await;
+    assert_eq!(all.len(), 1, "{name}: {all:?}");
+    let event = all.remove(0);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("evt.receiver.report.v1.schema.json");
+    let schema = include_str!("../../../../contracts/receiver/evt.receiver.report.v1.schema.json");
+    write(&file, schema, 0o600);
+    let wrong = Schemas::new(&[dir.path().into()]).validate(&file, &event["body"]);
+    assert!(wrong.is_empty(), "{event}: {wrong:?}");
+    event
+}
+
+/// Every report of repository `name` that the hub has, in order.
+async fn reports_of(hub: &LaidOut, name: &str) -> Vec<Value> {
+    let events = hub.admin().get_stream("EVT").await.unwrap();
+    let mut found = Vec::new();
+    for seq in 1..=events.cached_info().state.last_sequence {
+        let raw = events.get_raw_message(seq).await.unwrap();
+        if raw.subject.as_str() == REPORT {
+            let event: Value = serde_json::from_slice(&raw.payload).unwrap();
+            if event["env"]["about"]["repo"] == name {
+                found.push(event);
+            }
+        }
+    }
+    found
 }
 
 /// Every change here finishes after the lander's last read and after Git has
@@ -1479,6 +1531,10 @@ async fn a_killed_push_lets_go_and_leaves_its_end_to_the_operator() {
         r.head
     );
     assert!(said.contains(&line) && said.contains("`renew "), "{said}");
+    let event = reported(&forge.hub, "killed").await;
+    assert_eq!(event["body"]["what"], "end_unknown");
+    assert_eq!(event["env"]["about"]["pr"], 1);
+    assert_eq!(event["env"]["about"]["head"], r.head);
     // Both refs are where they were. A backup put back looks the same.
     r.assert_unrecorded(&mark);
     let next = r.commit("writer", &[&r.head]);
@@ -1678,10 +1734,85 @@ async fn a_landing_that_lost_a_lock_is_reported() {
             r.head
         );
         assert!(said.contains(&line), "{name}: {said}");
+        let event = reported(&forge.hub, name).await;
+        assert_eq!(event["body"]["what"], "locks_lost", "{name}");
+        assert_eq!(event["env"]["about"]["head"], r.head, "{name}");
+        assert_eq!(r.waiting(), [] as [PathBuf; 0], "{name}");
         if name == "source" {
             // As the README says: a killed Git leaves its lock behind.
             assert!(r.bare("owner").join(format!("{TASK}.lock")).exists());
         }
+    }
+}
+
+/// The locks were kept, and the record cannot be read when the push has ended.
+#[tokio::test]
+async fn an_end_that_cannot_be_recorded_is_reported() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "unrecorded", false).await;
+    let mark = r.mark_after(&r.mark, Some(r.land().await));
+    r.arm("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let server = r.past_the_hook(&mut push);
+    write(&r.state().join(format!("{}.refs", r.id)), "{", 0o600);
+    signal(server, libc::SIGCONT);
+    let out = push.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    r.assert_landed(&mark);
+    let event = reported(&forge.hub, "unrecorded").await;
+    assert_eq!(event["body"]["what"], "end_unrecorded");
+    let said = event["body"]["text"].as_str().unwrap();
+    assert!(
+        said.contains("the end of this push is not recorded"),
+        "{said}"
+    );
+    assert!(r.reports().contains(said), "{}", r.reports());
+}
+
+/// The hub is away when a landing loses a lock, and at the next question. Once it
+/// is back an ordinary push sends nothing, and a question sends the report once.
+#[tokio::test]
+async fn a_report_that_the_hub_did_not_take_is_sent_again() {
+    let forge = Forge::start().await;
+    let r = Repo::new(&forge, "again", false).await;
+    let mut land = r.land().await;
+    (land.by, land.evidence) = (By::Override, None);
+    // Bound to the end of the test, so that nobody else gets the port, and not listening.
+    let away = tokio::net::TcpSocket::new_v4().unwrap();
+    away.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let away = (away.local_addr().unwrap(), away);
+    let gone = format!("nats://{}", away.0);
+    r.move_hub(forge.hub.url(), &gone);
+    let mark = r.mark_after(&r.mark, Some(land));
+    r.arm("held");
+    let mut push = Repo::spawn(&mut r.landing(&mark));
+    let server = r.past_the_hook(&mut push);
+    end(lockers(server)[0], libc::SIGKILL);
+    signal(server, libc::SIGCONT);
+    let out = push.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    r.assert_landed(&mark);
+    let [file] = <[PathBuf; 1]>::try_from(r.waiting()).unwrap();
+    let kept = std::fs::read_to_string(&file).unwrap();
+    // Still away: the question is answered, and the report stays as it is.
+    assert_eq!(r.probe(None).receiver, r.receiver);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), kept);
+    assert!(r.reports().contains("did not take a report that waits"));
+
+    r.move_hub(&gone, forge.hub.url());
+    let next = r.commit("writer", &[&r.head]);
+    ok(r.push("writer", "owner", &format!("{next}:{TASK}")));
+    assert_eq!(r.waiting(), [file]);
+    assert_eq!(reports_of(&forge.hub, "again").await, [] as [Value; 0]);
+    for _ in 0..2 {
+        assert_eq!(r.probe(None).receiver, r.receiver);
+        assert_eq!(r.waiting(), [] as [PathBuf; 0]);
+        let event = reported(&forge.hub, "again").await;
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(event["env"]["id"], kept["id"]);
+        assert_eq!(event["body"]["at"], kept["at"]);
+        assert_eq!(event["body"]["what"], "locks_lost");
+        assert_eq!(event["env"]["about"]["head"], r.head);
     }
 }
 
