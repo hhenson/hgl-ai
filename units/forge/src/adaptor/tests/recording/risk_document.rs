@@ -8,6 +8,7 @@ use hgl_ai_kit::{About, Doc, Draft, Message, Place, State as ReplyState};
 use std::sync::{LazyLock, Mutex as StdMutex};
 use tokio::task::JoinHandle;
 
+mod answers;
 mod labels;
 mod memory;
 mod orders;

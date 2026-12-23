@@ -20,7 +20,7 @@ mod figures;
 mod memory;
 mod request;
 pub use figures::Figures;
-pub(super) use request::{REQUEST, answer};
+pub(super) use request::{REFRESHED, REQUEST, Waiting, answer};
 
 const HUB: &str = "the hub could not be read or written";
 const PREFIX: &str = "doc.forge.risk.";
@@ -398,6 +398,12 @@ impl Risk {
         state.entry(target).known.extend(issues.iter().cloned());
     }
 
+    /// Whether an event of it, or its binding, is on its way to the hub.
+    fn held(&self, target: &Target) -> bool {
+        let state = self.state.lock().unwrap();
+        state.entries.get(target).is_some_and(|e| e.held > 0)
+    }
+
     /// Once none of these has an event on its way that began before the attempt
     /// found it. Later ones hold the document. Only the worker waits here.
     async fn came(&self, issues: &BTreeSet<IssueRef>) {
@@ -519,6 +525,11 @@ impl Risk {
             outcome = Outcome::Again;
         }
         let entry = state.entry(target);
+        // An event is on its way: the attempt after it answers. A failure already
+        // means another attempt.
+        if entry.held > 0 && !matches!(outcome, Outcome::Failed(_)) {
+            outcome = Outcome::Again;
+        }
         entry.running = false;
         entry.trouble = None;
         // Known is what this attempt read. Until one ends well, any issue counts.
@@ -834,6 +845,11 @@ async fn result(
     begun.memory.commit(&mut value);
     if value.to_string().len() > LIMIT {
         return Outcome::TooLarge(evidence);
+    }
+    // This attempt can have begun after the fence wrote its `refreshing`. A fence that
+    // comes after this look has yet to write, so it replaces the result or prevents it.
+    if ingress.risk.held(target) {
+        return Outcome::Again;
     }
     // Where an event or a new task came meanwhile, the document has moved.
     match commit(hub, &begun.name, value, begun.revision).await {
