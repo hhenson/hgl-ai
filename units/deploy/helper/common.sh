@@ -131,31 +131,35 @@ select_slot() {
     fsync "$state"
 }
 
-# For a unit that hands over: the slot and image of the last start. After a
-# finished switch the selected slot runs the new image, and only a restart
-# puts the old one back. In every other case it has the right one, with work
-# under way, and is left alone. A lost reply repeats `abandon` in either case.
-note_start() {
-    printf '%s %s\n' "$1" "$installed" > "$state/started.tmp"
-    fsync "$state/started.tmp"
-    /usr/bin/mv -Tf "$state/started.tmp" "$state/started"
-    fsync "$state"
+# The boot and the hundredths of a second since it, the clock that a process's
+# start in /proc has too.
+note_uptime() {
+    read -r now rest < /proc/uptime
+    printf '%s %s\n' "$(/usr/bin/cat /proc/sys/kernel/random/boot_id)" "${now%.*}${now#*.}" > "$1"
+    fsync "$1"
 }
+
+# For a unit that hands over. The version just rolled back was in place from
+# the one noted uptime to the other. A process that started between them runs
+# it, whether the switch or a crash of the old one started it, and has to go.
+# Any other process has the right version, with work under way, and is left
+# alone. So a repeated `abandon` does nothing more.
 put_back() {
     if [ -z "$hands_over" ]; then "$manager" restore "$1"; return; fi
-    slot= image=
-    [ ! -e "$state/started" ] || read -r slot image < "$state/started"
-    if [ "$slot" = "$1" ] && [ "$image" != "$installed" ]; then
-        "$manager" renew "$1"
-        note_start "$1"
-    else
-        "$manager" keep "$1"
+    from=0 until=0
+    if [ "$action" = rollback ]; then
+        boot=$(/usr/bin/cat /proc/sys/kernel/random/boot_id)
+        read -r since from < "$live/from"
+        [ "$since" = "$boot" ] || from=0
+        read -r since until < "$live/until"
+        [ "$since" = "$boot" ] || until=0
     fi
+    "$manager" keep "$1" "$from" "$until"
 }
 pair() {
     [ -n "$manager" ] || die 'not a service'
-    retire=retire
-    [ -z "$hands_over" ] || retire=release
+    retire=retire abandon=abandon
+    [ -z "$hands_over" ] || retire=release abandon=cut
     selection=$(/usr/bin/cat "$state/slot")
     case $selection in
         a|'start a'|'switch a') incoming=a; old=b ;;
@@ -167,7 +171,6 @@ pair() {
         start-a|start-b)
             [ "$selection" = "$incoming" ] && [ "$1" = "start-$old" ] || die 'stale selection'
             "$manager" settled "$incoming" "$old"
-            [ -z "$hands_over" ] || note_start "$old"
             select_slot "start $old"
             "$manager" start "$old" ;;
         drain)
@@ -178,7 +181,7 @@ pair() {
             select_slot "$incoming" ;;
         abandon)
             case $selection in
-                "start "*) "$manager" abandon "$incoming"; select_slot "$old"; incoming=$old ;;
+                "start "*) "$manager" "$abandon" "$incoming"; select_slot "$old"; incoming=$old ;;
                 # A cut-off drain. The old slot can be stopped already, so
                 # finish the switch. The new one can be down. It starts below,
                 # from the binary that was put back.

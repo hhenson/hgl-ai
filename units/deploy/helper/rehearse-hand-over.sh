@@ -1,7 +1,8 @@
 #!/bin/sh
 # Inside a scratch, mapped-root tree only. Roll a pair whose old process works
 # on after the switch, for longer than a step of the helper can take. A step
-# that waits for it fails at that limit: it only ends when this script says so.
+# that waits for it fails at that limit: it only ends when this script says so,
+# or by force.
 set -eu
 src=$(cd "$(dirname "$0")" && pwd)
 . "$src/rehearse-setup.sh"
@@ -12,14 +13,16 @@ program() {
     cat <<SCRIPT
 trap 'echo told > $base/home/\$1.told; read -r go < $base/home/\$1.end; exit 3' TERM
 echo "$1 \$\$" > $base/home/\$1.runs
+echo "$1 \$\$" > $base/home/\$1.up
 systemd-notify --ready
 tail -f /dev/null & wait
 SCRIPT
 }
 for slot in a b; do
-    mkfifo "home/$slot.told" "home/$slot.end"
-    sed -i 's/^\[Service\]/&\nKillMode=mixed\nTimeoutStopSec=infinity/' "$units/v3-$slot.service"
+    mkfifo "home/$slot.told" "home/$slot.end" "home/$slot.up"
+    sed -i 's/^\[Service\]/&\nKillMode=mixed\nTimeoutStopSec=infinity/; s/^RestartSec=.*/RestartSec=0/' "$units/v3-$slot.service"
 done
+exec 6<> home/a.up 7<> home/b.up
 chown -R 1:1 home
 program one > program
 echo 'hands_over maybe' >> profile
@@ -34,7 +37,16 @@ is() {
     [ "$(ctl show -P MainPID "v3-$1.service")" = "${2#* }" ]
     [ "$(ctl show -P ActiveState "v3-$1.service")" = "$3" ]
 }
-# Each stop but that of a new slot is queued when the helper returns.
+# Kill the process LAST of slot a, which systemd then starts again.
+crash() {
+    ctl kill --signal=SIGKILL --kill-whom=all v3-a.service
+    until read -r up <&6 && [ "$up" = "$1" ]; do :; done
+    read -r up <&6
+    ctl start v3-a.service
+    is a "$up" active
+}
+idle() { [ "$(ctl show -P ActiveState "v3-$1.service")" = inactive ]; }
+# The stop of an old slot is queued when the helper returns.
 queued() {
     job=$(ctl show -P Job "v3-$1.service")
     [ "${job:-0}" != 0 ] || { echo "v3-$1.service was not told to stop" >&2; exit 1; }
@@ -54,14 +66,13 @@ ctl enable --now v3-a.service
 grep -Fx 'hands_over yes' out
 old=$(cat home/a.runs)
 
-# The new version fails. The old process goes on, however often it is asked.
+# The new version fails, and is not given time to finish. The old process goes
+# on, however often it is asked.
 stage two 2
 "$helper" start-b
 "$helper" rollback
-"$helper" abandon &
-told b
-echo go > home/b.end
-wait $!
+"$helper" abandon
+idle b
 for again in 1 2; do
     selected a
     is a "$old" active
@@ -86,6 +97,45 @@ is a "$(cat home/a.runs)" active
 [ "$(cat home/a.runs)" != "$old" ]
 old=$(cat home/a.runs)
 
+# The old process crashes while the new file is in place, and comes back as the
+# new version. It ends on the version put back, and is then left alone.
+came_back() {
+    [ "${up% *}" = two ]
+    "$helper" rollback
+    "$helper" abandon
+    selected a
+    idle b
+    old=$(cat home/a.runs)
+    [ "${old% *}" = one ]
+    "$helper" abandon
+    is a "$old" active
+}
+stage two 2
+crash "$old"
+"$helper" start-b
+came_back
+stage two 2
+"$helper" start-b
+crash "$old"
+came_back
+# The same after a reboot in between, with the uptime counted from zero.
+stage two 2
+echo 'another-boot 99999999999' > "private/$(readlink private/live)/from"
+crash "$old"
+came_back
+# One that crashes after the file was put back has the right version.
+stage two 2
+"$helper" start-b
+"$helper" rollback
+crash "$old"
+old=$up
+[ "${old% *}" = one ]
+"$helper" abandon
+is a "$old" active
+echo 'another-boot 99999999999' > "private/$(readlink private/live)/until"
+"$helper" abandon
+is a "$old" active
+
 # The switch ends while the old process works on. No roll until it has ended.
 stage two 2
 "$helper" start-b
@@ -107,21 +157,19 @@ let_end a
 [ "$(ctl show -P ActiveState v3-a.service)" = failed ]
 "$helper" verify
 
-# Healthy, and then not: the switch is over, so the new slot itself is told to
-# stop and comes again with the version put back, once.
+# Healthy, and then not: the switch is over, so the new slot itself is ended at
+# once and comes again with the version put back, once. The old one works on.
 stage three 3
 "$helper" start-a
 "$helper" drain
 queued b
 "$helper" rollback
 "$helper" abandon
-queued a
 selected a
 is b "$two" deactivating
-echo go > home/a.end
-ctl start v3-a.service
 back=$(cat home/a.runs)
 [ "${back% *}" = two ]
+is a "$back" active
 "$helper" abandon
 is a "$back" active
 is b "$two" deactivating
@@ -137,11 +185,9 @@ selected 'switch b'
 queued a
 "$helper" rollback
 "$helper" abandon
-queued b
 selected b
 is a "$back" deactivating
-echo go > home/b.end
-ctl start v3-b.service
+is b "$(cat home/b.runs)" active
 [ "$(cut -d' ' -f1 home/b.runs)" = two ]
 let_end a
 "$helper" verify

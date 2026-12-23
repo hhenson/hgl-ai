@@ -311,16 +311,21 @@ beside the new one, for hours if need be:
 - `drain` tells the old slot to stop and does not wait for its end. The next
   install and start are refused until it has ended, also if it ended with an
   error.
-- `abandon` of a start stops the new slot and does nothing to the old process.
-  It starts the old slot only if that has ended by itself.
-- `abandon` after the switch tells the new slot to stop, once, also without a
-  wait. It comes again with the version put back when it has ended.
+- `abandon` of a start ends the new slot and leaves the old process alone. It
+  starts the old slot only if that has ended by itself.
+- `abandon` after the switch ends the new slot and starts it again from the
+  version put back. The old process works on.
+- An old process that crashed while the new file was in place came back as the
+  new version. `abandon` ends it too and starts it from the version put back.
 
-`private/started` names the slot and image of the last start, to tell these
-apart when `abandon` is repeated. Both services need a `TimeoutStopSec` as long
-as their work can take, as systemd's own default kills them after 90 seconds,
-and `KillMode=mixed`, else the stop signal also goes to what they started. The
-helper checks neither. The program must take SIGTERM as "finish, then end", and
+`abandon` ends a process with SIGKILL to its whole service, so the work of the
+version that is taken back is lost. It knows that version by the start of the
+process: `from` and `until` beside the journal hold the boot and the uptime
+when the new file came and went. A repeated `abandon` therefore does nothing.
+
+Both services need a `TimeoutStopSec` as long as their work can take, as
+systemd's own default kills them after 90 seconds, and `KillMode=mixed`, else
+the stop signal also goes to what they started. The helper checks neither. The program must take SIGTERM as "finish, then end", and
 must start as a standby beside the old one.
 
 A failed service is set back to idle after it is retired or abandoned, so that

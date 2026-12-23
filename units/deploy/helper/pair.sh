@@ -78,6 +78,35 @@ settled() {
     esac
 }
 
+# Does the unit's process date from between two uptimes, in hundredths of a
+# second? A unit without a process has none that does.
+started_between() {
+    run /bin/sh -c '
+        pid=$(/usr/bin/systemctl "$1" show --property=MainPID --value "$2") || exit 20
+        [ "$pid" != 0 ] && read -r stat < "/proc/$pid/stat" || exit 21
+        # What follows the name starts with field 3. The start is field 22.
+        set -- "$3" "$4" ${stat##*) }
+        [ "${22}" -ge "$1" ] || exit 21
+        [ "${22}" -le "$2" ] || exit 21' started "$scope" "$@" && return
+    case $? in
+        20) die "$where does not answer" ;;
+        21) return 1 ;;
+        124) die "$where: no answer within $limit" ;;
+        *) die "cannot ask $where" ;;
+    esac
+}
+
+# End all processes of a unit at once, with no time to finish. The stop comes
+# first, else systemd takes the kill for a crash and starts the unit again. The
+# kill fails if nothing is left to kill. If it fails otherwise, the second stop
+# waits for the end, up to the limit.
+cut() {
+    ctl --no-block stop "$1"
+    run /usr/bin/systemctl "$scope" kill --signal=SIGKILL --kill-whom=all "$1" || :
+    ctl stop "$1"
+    clear_failed "$1"
+}
+
 case $2 in a) unit=$a; other=$b ;; b) unit=$b; other=$a ;; *) exit 2 ;; esac
 case $1 in
     describe)
@@ -96,17 +125,17 @@ case $1 in
         ctl stop "$unit"
         clear_failed "$unit" ;;
     # A unit that hands over. The old process ends when its work has, which can
-    # take hours. `keep` does nothing to a process that runs.
+    # take hours. `keep` does nothing to a process that runs, unless it started
+    # between the two uptimes: that one has the version that was taken back.
     release)
         ctl enable "$other"
         ctl disable "$unit"
         ctl --no-block stop "$unit" ;;
     keep)
+        if started_between "$unit" "$3" "$4"; then cut "$unit"; fi
         clear_failed "$unit"
         ctl start "$unit" ;;
-    renew)
-        clear_failed "$unit"
-        ctl --no-block restart "$unit" ;;
+    cut) cut "$unit" ;;
     abandon)
         ctl stop "$unit"
         clear_failed "$unit" ;;
