@@ -121,6 +121,16 @@ host has the build. It ends when a host joins on a platform that it has no
 build for, when only hosts that get no order now are left, and when no host runs
 the unit any longer. `closed` then has the reason.
 
+A roll that failed pins its unit at the version before, and its build stays
+failed on that host. That can also happen to a good version of `deploy` itself,
+as when the hub was away while its new agent started. There are two ways on, and
+to clear the pin is not enough to have the same version again:
+
+1. `hgl-ai rules set pins.UNIT null --reason TEXT`. The next landing of the unit
+   then rolls by itself. Until then every later one is held too.
+2. For the same version at once, `hgl-ai deploy override roll UNIT@VERSION
+   --reason TEXT`. It goes past the failed build and the pin, and leaves the pin.
+
 Deploy has one order under way for all hosts. One that can no longer end by
 itself is ended with `hgl-ai deploy override end FLIGHT --reason TEXT`, FLIGHT
 the order's ID in `flight` of deploy status. There are two such cases:
