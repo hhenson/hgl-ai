@@ -132,7 +132,7 @@ function taskView(key) {
   return [
     h("p", null, h("a", { href: "#" }, "← All tasks")),
     row ? [
-      h("h2", null, a(row.issue, row.title ? `${row.name} ${row.title}` : row.name)),
+      h("h2", null, a(row.issue, row.title || row.name), " ", row.title ? h("small", { class: "quiet" }, row.name) : null),
       h("dl", { class: "facts" },
         fact("Step", badge(row.group, row.step), " ", row.detail),
         fact("Since", clock(row.since)),
