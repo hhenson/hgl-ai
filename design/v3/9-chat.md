@@ -71,8 +71,9 @@ sequenceDiagram
 ## The deputy
 
 - **A control seat** with a section of its own in the rules. A row among `seat` would need
-  a new major version of the rules, as the designer's did. It is on the hub's host, where every runtime of the fleet has an account today. v3 has seat adaptors for three of
-  the four so far (claude, codex, agy).
+  a new major version of the rules, as the designer's did. It is on the hub's host, where
+  every runtime of the fleet has an account today. v3 has seat adaptors for three of the
+  four so far (claude, codex, agy).
 - **It reads** every document that the console reads, the threads (`req.owner.find`), the
   logs of builds and tests, the text of the issues (`req.forge.find`, new), and the
   repositories at `main`, without write.
