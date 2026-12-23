@@ -18,11 +18,12 @@ use serde_json::{Value, json, to_value};
 
 use crate::{
     event::{Body, Event, Sender},
-    find,
+    find, import,
     index::{Index, Noted},
+    model::OPERATOR,
     schema,
     settings::Live,
-    store::{self, ANSWER, Error, Outcome, SAID},
+    store::{self, ANSWER, Error, Outcome, SAID, Taken},
     way::CLOSE,
 };
 
@@ -34,6 +35,7 @@ const RULES_CHANGED: &str = "evt.rules.changed";
 const READ: [&str; 5] = [QUESTION, ANSWER, SAID, NOTE, RULES_CHANGED];
 const INPUT: &str = "req.owner.answer";
 const FIND: &str = "req.owner.find";
+const IMPORT: &str = "req.owner.import";
 
 struct Owner {
     live: Arc<Live>,
@@ -42,6 +44,19 @@ struct Owner {
     index: Arc<Index>,
     /// It ends with the service.
     _days: Following,
+}
+
+/// The reply to what is recorded.
+fn done(taken: Taken) -> Reply {
+    let mut value = json!({ "id": taken.thread });
+    if let Some(decision) = taken.decision {
+        value["decision"] = json!(decision);
+    }
+    let reply = Reply::value(value);
+    match taken.repeated {
+        true => reply.repeated(),
+        false => reply,
+    }
 }
 
 /// The task that follows the lines of the day.
@@ -101,6 +116,27 @@ impl Owner {
             self.unfinished.store(false, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// An old thread or decision. It is known by what it wrote, so it is asked again as it is.
+    async fn import(&self, hub: &dyn Hub, msg: &Message) -> Reply {
+        if msg.env.sender != OPERATOR {
+            return Reply::refused("only the operator brings in what is old");
+        }
+        let limits = self.live.refresh().limits();
+        let done = async {
+            // The texts say which thread has a decision.
+            self.index.catch_up(hub).await?;
+            let has = |id: &str| self.index.held().decided_in(id);
+            import::take(hub, &msg.body, has, &limits).await
+        };
+        match done.await {
+            Ok(taken) => self::done(taken),
+            Err(Error::Refused(why)) => Reply::refused(why.0),
+            Err(Error::Hub(e)) => Reply::refused(format!(
+                "the hub did not confirm it, bring it in again: {e}"
+            )),
+        }
     }
 
     /// Answered from memory. The hub is asked only for the threads that the unit has
@@ -181,7 +217,7 @@ impl Unit for Owner {
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
         let kind = msg.env.kind.as_str();
-        if ![INPUT, FIND].contains(&kind) {
+        if ![INPUT, FIND, IMPORT].contains(&kind) {
             return Reply::refused(format!("{kind} is not a request of this unit"));
         }
         if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
@@ -191,23 +227,15 @@ impl Unit for Owner {
         if kind == FIND {
             return self.find(hub, &msg.body).await;
         }
+        if kind == IMPORT {
+            return self.import(hub, msg).await;
+        }
         let again = "ask again under the same id";
         if let Err(e) = self.resume(hub).await {
             return Reply::refused(format!("the hub does not answer, {again}: {e}"));
         }
         match store::take(hub, msg, &self.live.refresh().limits()).await {
-            Ok(Outcome::Taken(taken)) => {
-                let mut value = json!({ "id": taken.thread });
-                if let Some(decision) = taken.decision {
-                    value["decision"] = json!(decision);
-                }
-                let reply = Reply::value(value);
-                if taken.repeated {
-                    reply.repeated()
-                } else {
-                    reply
-                }
-            }
+            Ok(Outcome::Taken(taken)) => done(taken),
             Ok(Outcome::Unfinished(e)) => {
                 tracing::warn!(request = msg.env.id, "an input is not finished: {e}");
                 self.unfinished.store(true, Ordering::Relaxed);

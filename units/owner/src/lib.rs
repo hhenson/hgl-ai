@@ -2,8 +2,10 @@
 pub mod command;
 pub mod event;
 pub mod find;
+pub mod import;
 pub mod index;
 pub mod model;
+pub mod old;
 pub mod redact;
 pub mod schema;
 pub mod service;

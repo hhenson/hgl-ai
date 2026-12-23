@@ -333,6 +333,29 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     assert!(in_day[0].is_some() && in_day[0] < in_day[1], "{day}");
     assert!(day.contains("The terminal, 23 December 2026"), "{day}");
 
+    // What is old, from a file, twice: no seat hears of it.
+    let old = dir.path().join("old.jsonl");
+    let rows = ["thread", "decision-of-a-thread", "decision-of-a-day"].map(|name| {
+        let path = format!("owner/req.owner.import.v1.examples/ok/{name}.json");
+        let value: Value = serde_json::from_str(&CONTRACTS[&path]).unwrap();
+        value["body"].to_string() + "\n"
+    });
+    fs::write(&old, rows.concat()).unwrap();
+    let import = || {
+        let mut import = command(&["thread", "import"]);
+        import.arg(&old);
+        import
+    };
+    let dry = text(&import().arg("--dry-run").output().unwrap());
+    assert!(dry.contains("threads: 1 would come in, 0 were"), "{dry}");
+    let first = text(&import().output().unwrap());
+    assert!(first.contains("decisions: 2 came in, 0 were"), "{first}");
+    let again = text(&import().output().unwrap());
+    assert!(again.contains("decisions: 0 came in, 2 were"), "{again}");
+    let found = ["thread", "find", "--decided", "old log format"];
+    let found = text(&command(&found).output().unwrap());
+    assert!(found.contains("q-39480001") && found.contains("dec-3948-0001"));
+
     let show = text(&command(&["thread", "show", &c]).output().unwrap());
     assert!(show.contains(&format!("{decision}, ")) && show.contains("(demo#7): Weekly."));
     assert!(show.contains("The card's wording is on page 3.") && show.contains("Do so."));

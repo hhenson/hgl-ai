@@ -1,0 +1,396 @@
+//! `req.owner.import`: v2's threads and the old decisions, brought in once (hgl-ai#3980).
+//! Nothing goes out for them: no note and no event, since each is on its issue already.
+//!
+//! An import is known by what it wrote, not by its request, so the same file again changes
+//! nothing and one that was stopped goes on. A thread's `doc.owner.opened` has the digest of
+//! what came in, and a decision's message has an id made from the decision's.
+//!
+//! **An open thread stays v2's:** it is marked by a message, no words of v3 are taken for it,
+//! and a later file with its answer is written over it.
+
+use hgl_ai_kit::{About, Hub, HubError, Revision, Seat, clock::parse_stamp};
+use serde::Deserialize;
+use serde_json::{Value, to_value};
+
+use crate::{
+    event::{Ask, Refused, answer_line, refuse},
+    model::{
+        self, Decision, DecisionRef, Limits, Link, OPERATOR, OWNER, Priority, Thread, ThreadKind,
+        ThreadState, Via, day_title, decision_id, derived, issue_ref, message_id,
+    },
+    store::{self, Error, OPENED, Opened, THREAD, Taken},
+};
+
+/// Who opened a thread that came in, in [`Opened::by`]. No request has such an id.
+const BY: &str = "import:";
+const MARK: &str = "This is v2's: v2 takes the answer until v2 is retired, and v3 takes none.";
+
+/// `req.owner.import`, whose body its contract accepts.
+#[derive(Deserialize)]
+struct Old {
+    thread: Option<Box<Thread>>,
+    decision: Option<Box<Row>>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    #[serde(flatten)]
+    decision: Decision,
+    thread: Option<String>,
+    day: Option<String>,
+    link: String,
+}
+
+/// What an import writes, once it is checked.
+pub struct Plan {
+    pub taken: Taken,
+    /// The first words of a conversation, or the claim of a thread's id.
+    opening: Option<(Opened, Option<Revision>)>,
+    record: Option<(Thread, Option<Revision>)>,
+    /// The decision that this one replaces, and itself.
+    replaces: Option<(DecisionRef, DecisionRef)>,
+}
+
+/// Look what the import of `body` would write, and write nothing. `has` gives the thread that
+/// has a decision.
+pub async fn plan(
+    hub: &dyn Hub,
+    body: &Value,
+    has: impl Fn(&str) -> Option<String>,
+    limits: &Limits,
+) -> store::Result<Plan> {
+    let old: Old = serde_json::from_value(body.clone()).map_err(|e| refuse(e.to_string()))?;
+    match (old.thread, old.decision) {
+        (Some(t), None) => thread(hub, *t, limits).await,
+        (None, Some(row)) => decision(hub, *row, has).await,
+        _ => Err(refuse("it is one thread or one decision").into()),
+    }
+}
+
+/// Import `body`: each step is done once, however often this runs.
+pub async fn take(
+    hub: &dyn Hub,
+    body: &Value,
+    has: impl Fn(&str) -> Option<String>,
+    limits: &Limits,
+) -> store::Result<Taken> {
+    loop {
+        let plan = plan(hub, body, &has, limits).await?;
+        match write(hub, plan, limits).await {
+            // Something was written meanwhile: look again.
+            Err(Error::Hub(HubError::Conflict { .. })) => {}
+            done => return done,
+        }
+    }
+}
+
+async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Taken> {
+    let id = &plan.taken.thread;
+    if let Some((opening, revision)) = plan.opening {
+        let name = format!("{OPENED}{id}");
+        store::put(hub, &name, &opening, revision).await?;
+    }
+    if let Some((mut t, revision)) = plan.record {
+        store::keep(hub, id, &t.bound(limits), revision).await?;
+        store::put(hub, &format!("{THREAD}{id}"), &t, revision).await?;
+    }
+    if let Some((older, newer)) = plan.replaces {
+        store::replace(hub, &older, &newer, limits).await?;
+    }
+    Ok(plan.taken)
+}
+
+// ---- Threads ----
+
+async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Plan> {
+    let id = old.id.clone();
+    if old.partial() {
+        let whole = "it is not whole here: take it from `hgl-ai thread show ID --json`";
+        return Err(refuse(whole).into());
+    }
+    let digest = derived(
+        "import",
+        &to_value(&old).expect("a thread is JSON").to_string(),
+    );
+    let by = format!("{BY}{id}");
+    let there = store::opened_at(hub, &id).await?;
+    let record = store::thread_doc(hub, &id).await?;
+    let taken = |repeated| Taken {
+        thread: id.clone(),
+        repeated,
+        decision: None,
+    };
+    let nothing = |repeated| Plan {
+        taken: taken(repeated),
+        opening: None,
+        record: None,
+        replaces: None,
+    };
+    if there.as_ref().map_or(record.is_some(), |(o, _)| o.by != by) {
+        return Err(refuse(format!("{id} is another thread here")).into());
+    }
+    let same = there
+        .as_ref()
+        .is_some_and(|(o, _)| o.import.as_ref() == Some(&digest));
+    let mut new = whole(old)?;
+    let (record, revision) = match record {
+        None => (new, None),
+        Some((t, revision)) if t.is_v2s() => {
+            // What was put into it here stays.
+            let added = t.messages.iter().filter(|m| {
+                let id = m.id.as_deref().unwrap_or_default();
+                !new.has(id) && id != mark_id(&t.id)
+            });
+            let added: Vec<_> = added.cloned().collect();
+            new.messages.extend(added);
+            let decisions = t.decisions.iter().filter(|d| new.decision(&d.id).is_none());
+            let decisions: Vec<_> = decisions.cloned().collect();
+            new.decisions.extend(decisions);
+            new.changes.clone_from(&t.changes);
+            new.projects.extend(t.projects.iter().cloned());
+            new.updated_at = new.updated_at.max(t.updated_at.clone());
+            new.seq = t.seq;
+            let mut record = new.clone();
+            record.bound(limits);
+            // The operator closed it here, or nothing is new.
+            if same && (!t.is_open() || record == t) {
+                return Ok(nothing(true));
+            }
+            (new, Some(revision))
+        }
+        Some(_) if same => return Ok(nothing(true)),
+        Some(_) => {
+            return Err(refuse(format!("{id} came in before, and is not the same now")).into());
+        }
+    };
+    let opening = match there {
+        Some(_) if same => None,
+        there => Some((opening(&record, by, digest)?, there.map(|(_, r)| r))),
+    };
+    Ok(Plan {
+        opening,
+        record: Some((record, revision)),
+        ..nothing(false)
+    })
+}
+
+/// The id of the message that says that a thread is v2's.
+pub fn mark_id(thread: &str) -> String {
+    derived("v2", thread)
+}
+
+/// The thread as v3 has one: ids for its messages, where they were said, a decision for its
+/// answer, and its projects.
+fn whole(mut t: Thread) -> Result<Thread, Refused> {
+    // Its place was in a stream of v2.
+    t.seq = 0;
+    for (n, m) in (0..).zip(&mut t.messages) {
+        m.id.get_or_insert_with(|| message_id(&t.id, n));
+        if m.sender == OWNER && m.via.is_none() {
+            m.via = m
+                .user
+                .as_deref()
+                .map(|user| match user.starts_with("slack:") {
+                    true => Via::Slack,
+                    false => Via::Page,
+                });
+        }
+    }
+    if let Some(a) = t.answer.as_ref().filter(|_| t.decisions.is_empty()) {
+        let said = t.messages.iter().rev();
+        let mut said = said.filter(|m| m.sender == OWNER && m.at == a.at);
+        let decision = Decision {
+            id: decision_id(&format!("{BY}{}", t.id)),
+            at: a.at.clone(),
+            line: answer_line(&t, a),
+            by: OWNER.into(),
+            message: said.next().and_then(|m| m.id.clone()),
+            issue: t.issue.as_deref().and_then(issue_ref),
+            replaces: None,
+            replaced_by: None,
+            struck_at: None,
+        };
+        t.decisions.push(decision);
+    }
+    if t.is_open() {
+        t.messages
+            .push(said(mark_id(&t.id), OPERATOR, &t.updated_at, MARK));
+    }
+    t.find_projects();
+    if t.title.trim().is_empty() {
+        return Err(refuse("a thread with no title"));
+    }
+    Ok(t)
+}
+
+fn said(id: String, sender: &str, at: &str, body: &str) -> model::Message {
+    model::Message {
+        id: Some(id),
+        sender: sender.into(),
+        user: None,
+        handle: None,
+        at: at.into(),
+        body: body.into(),
+        relayed: false,
+        outcome: false,
+        fate: Default::default(),
+        via: None,
+        links: vec![],
+        unknown: false,
+        asks_back: false,
+        model: None,
+        left_out: false,
+    }
+}
+
+fn opening(t: &Thread, by: String, digest: String) -> Result<Opened, Refused> {
+    let seat = Seat::from_key(&format!("control.{}", t.seat));
+    let seat = seat.map_err(|e| refuse(format!("its seat {:?}: {e}", t.seat)))?;
+    let about = t.repo_issue().map(|(repo, issue)| About {
+        repo: Some(repo),
+        issue: Some(issue),
+        ..About::default()
+    });
+    let ask = (t.kind == ThreadKind::Question).then(|| Ask {
+        title: t.title.clone(),
+        priority: t.priority.unwrap_or(Priority::P3),
+        issue: t.issue.clone(),
+        context: t.context.clone(),
+        question: t.question.clone(),
+        options: t.options.clone(),
+        suggested: t.suggested.clone(),
+        reason: t.reason.clone(),
+        example: t.example.clone(),
+    });
+    Ok(Opened {
+        by,
+        seat,
+        about,
+        ask,
+        import: Some(digest),
+    })
+}
+
+// ---- Decisions ----
+
+async fn decision(
+    hub: &dyn Hub,
+    row: Row,
+    has: impl Fn(&str) -> Option<String>,
+) -> store::Result<Plan> {
+    let mut d = row.decision;
+    let (id, opening) = match (&row.thread, &row.day) {
+        (Some(thread), _) => (thread.clone(), None),
+        (None, day) => {
+            let day = day.as_deref().unwrap_or_default();
+            let by = format!("day:{day}");
+            let (id, there) = store::conversation(hub, &by).await?;
+            let how = Opened {
+                by,
+                seat: Seat::Control {
+                    name: OPERATOR.into(),
+                },
+                about: None,
+                ask: None,
+                import: None,
+            };
+            (id, (!there).then_some((how, None)))
+        }
+    };
+    let of_day = || {
+        let day = row.day.as_deref()?;
+        Some(Thread {
+            id: id.clone(),
+            kind: ThreadKind::Conversation,
+            title: day_title(day)?,
+            issue: None,
+            priority: None,
+            state: ThreadState::Open,
+            seat: OPERATOR.into(),
+            created_at: d.at.clone(),
+            updated_at: d.at.clone(),
+            context: String::new(),
+            question: String::new(),
+            options: vec![],
+            suggested: None,
+            reason: String::new(),
+            example: String::new(),
+            answer: None,
+            messages: vec![],
+            projects: Default::default(),
+            model: None,
+            day: Some(day.to_owned()),
+            decisions: vec![],
+            changes: vec![],
+            seq: 0,
+            older: 0,
+            cut: false,
+        })
+    };
+    let (mut t, revision) = match store::thread_doc(hub, &id).await? {
+        Some((t, revision)) => (t, Some(revision)),
+        None => {
+            let day = row.day.as_deref().unwrap_or_default();
+            let none = match row.thread {
+                Some(_) => format!("no thread {id}"),
+                None => format!("no day {day:?}"),
+            };
+            (of_day().ok_or_else(|| refuse(none))?, None)
+        }
+    };
+    if parse_stamp(&d.at).is_none() {
+        return Err(refuse(format!("{:?} is no time", d.at)).into());
+    }
+    let links = [Some(row.link), d.issue.clone()].into_iter().flatten();
+    let links = links.map(|to| Link { to, text: None }).collect();
+    let line = format!("Decision {}: {}", d.id, d.line);
+    let own = model::Message {
+        links,
+        ..said(derived("decision-message", &d.id), &d.by, &d.at, &line)
+    };
+    let own_id = own.id.clone().unwrap_or_default();
+    let newer = DecisionRef {
+        thread: id.clone(),
+        id: d.id.clone(),
+    };
+    let replaces = d.replaces.clone().map(|older| (older, newer.clone()));
+    let taken = |repeated| Taken {
+        thread: id.clone(),
+        repeated,
+        decision: Some(newer.id.clone()),
+    };
+    if let Some(at) = has(&d.id) {
+        let there = store::message(hub, &t, &own_id).await?;
+        if at != id || there.as_ref() != Some(&own) {
+            return Err(refuse(format!("{} is another decision, in {at}", d.id)).into());
+        }
+        // The mark on the older one can be missing, where the unit was stopped before it.
+        return Ok(Plan {
+            taken: taken(true),
+            opening: None,
+            record: None,
+            replaces,
+        });
+    }
+    if let Some((older, _)) = &replaces {
+        store::replaceable(hub, older).await?;
+    }
+    let named = match &d.message {
+        Some(message) => store::message(hub, &t, message).await?.is_some(),
+        None => false,
+    };
+    if !named {
+        d.message = Some(own_id);
+    }
+    d.replaced_by = None;
+    t.updated_at = t.updated_at.max(d.at.clone());
+    t.messages.push(own);
+    t.decisions.push(d);
+    t.find_projects();
+    Ok(Plan {
+        taken: taken(false),
+        opening,
+        record: Some((t, revision)),
+        replaces,
+    })
+}

@@ -293,7 +293,7 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
 
 /// The line of the decision that an answer makes: the question's title with the option
 /// taken, or with the owner's own words.
-fn answer_line(t: &Thread, a: &Answer) -> String {
+pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
     let taken = match (a.choice, a.option.as_deref()) {
         (Choice::Accept | Choice::Option, Some(l)) => t.option(l).map_or(l, |o| o.line.as_str()),
         (Choice::Other, _) => a.text.as_str(),
@@ -425,6 +425,13 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
         };
     };
 
+    if old.is_v2s() && !matches!(ev.body, Body::Closed { .. }) {
+        return Err(refuse(format!(
+            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
+             with the next import",
+            old.id
+        )));
+    }
     let mut t = old.clone();
     // An event that an `unskip` gives comes after later ones, and sets nothing back.
     t.seq = t.seq.max(ev.seq.unwrap_or(0));
