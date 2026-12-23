@@ -351,3 +351,38 @@ async fn two_live_services_are_told_apart_on_jetstream() {
         .await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_repaired_service_ends_its_flight_only_once_it_has_started() {
+    let (f, mut running) = memory().await;
+    let (p, mut local) = verifying(&f).await;
+    local.broken = true;
+    apply(&f, &p, &local, &[says("new", false)]).await;
+    assert_eq!(state(&f).await, "broken");
+    let flight = p.flight.as_ref().unwrap().id();
+    ends::put(&local, false);
+    ends::asked(&f, &mut running, "e1", flight).await;
+    // Nothing answers: there is no process to ask.
+    f.apply(&f.tick().await, &local).await.unwrap();
+    f.tick().await;
+    let refused = ends::outcome(&f, &mut running, "e1", flight).await;
+    let why = refused["refusal"].as_str().unwrap();
+    assert!(why.contains("did not start since the switch"), "{why}");
+
+    // The version from before the stamp and the IDs, hours after the hand-over.
+    let clock = &f.memory.as_ref().unwrap().1;
+    clock.advance(chrono::Duration::hours(2));
+    start(&f, "restored", None).await;
+    ends::asked(&f, &mut running, "e2", flight).await;
+    let p = f.tick().await;
+    let plain = [Answer { id: None, ok: true }];
+    let (asked, pin) = tokio::join!(
+        apply(&f, &p, &local, &plain),
+        f.answer("rules", PIN, json!({"changed":1}))
+    );
+    assert_eq!((asked, &pin.body["value"]["version"]), (1, &json!(OLD)));
+    f.tick().await;
+    let done = ends::outcome(&f, &mut running, "e2", flight).await;
+    assert_eq!(done["before"]["unit"], "builder");
+    running.stop().await.unwrap();
+}
