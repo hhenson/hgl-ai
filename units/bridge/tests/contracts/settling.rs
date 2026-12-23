@@ -674,17 +674,18 @@ async fn a_changed_figure_holds_from_the_next_beat_and_a_bad_one_does_not() {
     let text = |tuning: &str| {
         let o = &w.h.opts;
         format!(
-            "[bridge]\nhost='{}'\nroles='{}'\ndata_dir='{}'\ncontracts='{}'\n\
+            "[bridge]\nhost='{}'\nroles='{}'\ndata_dir='{}'\n\
             [bridge.adaptors]\ncodex='{}'\n[bridge.tuning]\n{tuning}\n",
             o.host,
             o.roles.display(),
             o.data_dir.display(),
-            o.contracts.display(),
             w.adaptor.program().display()
         )
     };
     std::fs::write(&file, text("close_again_s=3600")).unwrap();
-    let running = w.start_as(Options::load_from(&file).unwrap()).await;
+    let mut read = Options::load_from(&file).unwrap();
+    read.tree = w.h.opts.tree.clone();
+    let running = w.start_as(read).await;
     w.bind("impl", 1).await;
     let busy = json!({"outcome":"busy","why":"in-use","place_removed":false,"messages":[]});
     w.roles.answers(busy);
