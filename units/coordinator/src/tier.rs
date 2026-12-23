@@ -153,6 +153,8 @@ struct Unit {
 const REPOSITORY: &str = "repository";
 const KIT: &str = "kit";
 const CONTRACTS: &str = "contracts";
+/// The lander refuses this unit whatever the rows say.
+const RELEASE: &str = "release";
 
 impl Gate {
     /// The settings say that the repository has no `units/`.
@@ -204,6 +206,9 @@ impl Gate {
         let target = targets.next().ok_or("the change touches no path")?;
         if let Some(other) = targets.next() {
             return Err(format!("the change needs two gates, {target} and {other}"));
+        }
+        if target == RELEASE {
+            return Err("the lander has no gate for the unit release".into());
         }
         let row = self.units.get(target);
         if row.is_none_or(|row| row.verdicts.is_empty()) {
@@ -701,7 +706,7 @@ mod tests {
             let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
             settings.area("demo", &files)
         };
-        let units = json!({"contracts":row,"tree":row,"none":{"verdicts":[]},
+        let units = json!({"contracts":row,"tree":row,"release":row,"none":{"verdicts":[]},
             "repository":{"verdicts":["linux-x86_64"],"paths":["docs/"]}});
         let cases: &[(&[&str], bool, Option<&str>)] = &[
             (&["contracts/a", "contracts/b"], true, None),
@@ -716,6 +721,8 @@ mod tests {
             (&["units/other/a"], false, Some("no gate for other")),
             (&["units/none/a"], false, Some("no gate for none")),
             (&["units/contracts/a"], false, Some("reserved name")),
+            // Its row does not help.
+            (&["units/release/a"], false, Some("unit release")),
             (&["src/a"], false, Some("no gate covers src/a")),
         ];
         for &(files, contracts, why) in cases {

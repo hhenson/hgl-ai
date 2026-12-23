@@ -55,6 +55,14 @@ impl Gate {
         matches!(self, Self::Open(_))
     }
 
+    /// The NOTE place through which a last review was asked for too early.
+    pub(super) fn through(&self) -> Option<u64> {
+        match self {
+            Self::Open(through) => Some(*through),
+            _ => None,
+        }
+    }
+
     /// The reason to show, if it is no plain wait.
     pub(super) fn reason(&self, c: &Candidate, rules: &Rules, tuning: &Tuning) -> Option<Intent> {
         let Self::Refused(why) = self else {

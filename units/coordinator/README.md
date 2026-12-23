@@ -318,17 +318,28 @@ due. No finding goes to the author by itself: a `blocked` can also say that the
 designer could not read. After one, only a new head gets a new request.
 
 A last review that was asked for before the read held does not count, and is
-asked for again. Its receipt can still take an earlier stage.
+asked for again, once: an answer to the early one that comes later asks for no
+third. Its receipt can still take an earlier stage.
+
+**Not ready for a rollout.** The tests play the designer. Today's roles cannot
+complete the read: `units/roles/src/job.rs` takes a topic turn of the architect
+alone, and `units/roles/src/note_send.rs` puts no `step` on a done, and no `pr`
+outside a review. A live contract change would end in a `contract-read`
+`escalate`, and a new head would only repeat it. Roles must first run the
+designer's topic turn and send that `about`.
 
 ### The area of a change
 
 The lander gives a change one gate, by the rows `units` of the landing settings.
-The coordinator applies the same rule to the whole comparison and asks for no
+The coordinator reads the same rows for the whole comparison and asks for no
 landing if it finds no gate: no path, a path that no row covers, two targets, a
-reserved name under `units/`, or a target without a row that has platforms. One
+reserved name under `units/`, the unit `release`, or a target without a row that
+has platforms. One
 `escalate` with the rule `area-unserved` gives the reason once the change could
 land. `kit/` and `contracts/` are targets of their own, each served only by a row
-of its name. Add the row for `contracts` when the lander has that gate (#2695).
+of its name. The lander still refuses both, whatever rows there are (#2695). Add
+the row for `kit` or for `contracts` only when the lander has that gate: with an
+earlier row an ask goes out that the lander refuses.
 The settings are read at the start, so restart the coordinator after a change.
 
 ## Send-backs

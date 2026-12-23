@@ -402,6 +402,13 @@ fn plan_item(
             }
             let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
             ask.answered = checked.latest(&seat, &c.head, &b);
+            // An answer to a last review from before the designer's read can
+            // come after the new request. It asks for no third one.
+            if index + 1 == path.stage.len()
+                && let Some(through) = read.and_then(|r| r.through())
+            {
+                ask.answered = ask.answered.filter(|request| *request > through);
+            }
             ask.reviewer = Some((w, b));
             ask.stamp = Some(checked.stamp(&seat, c, &row.task));
             Ok(Some(ask))

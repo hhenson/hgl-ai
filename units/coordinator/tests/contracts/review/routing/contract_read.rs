@@ -360,6 +360,42 @@ async fn a_last_review_from_before_the_read_is_asked_for_again() {
     assert!(answering.findings().is_empty());
 }
 
+/// The early last review is still out when the read opens. Its answer comes
+/// before or after that of the review asked for again.
+#[tokio::test]
+async fn a_late_answer_to_an_early_last_review_asks_for_no_third() {
+    for early_first in [true, false] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        // The settings show no units yet, so both stages go out.
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 2);
+        give(&ctx, &changed(42)).await;
+        let note = requests(&p).remove(0);
+        give(&ctx, &word(&note, 43, false)).await;
+        give(&ctx, &ended(&note, 44)).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[2].env.recipient(), notes[1].env.recipient());
+        let (early, again) = (&notes[1], &notes[2]);
+        if early_first {
+            let late = receipt(early, 45, CARBON, "clean");
+            for _ in 0..2 {
+                give(&ctx, &late).await;
+                assert_eq!((asks(&p).len(), asked(&p).len()), (3, 0));
+            }
+            give(&ctx, &receipt(again, 46, CARBON, "clean")).await;
+        } else {
+            give(&ctx, &receipt(again, 45, CARBON, "clean")).await;
+            give(&ctx, &receipt(early, 46, CARBON, "clean")).await;
+        }
+        assert_eq!((asks(&p).len(), asked(&p).len()), (3, 1), "{early_first}");
+        assert_eq!(decisions(&p, "review").len(), 3);
+        assert!(answering.findings().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_change_of_the_policy_keeps_the_request() {
     let (p, unit, ctx, m) = contract(19).await;
