@@ -114,12 +114,12 @@ fn remove(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The tracked files that a unit is built from, as they are now, with their times: Cargo
-/// compiles again only what changed. Answers their paths.
+/// Every tracked file, as a builder's checkout has it, but as it is now and with its time:
+/// Cargo compiles again only what changed. Answers their paths.
 fn copy_sources(to: &Path) -> Result<Vec<String>> {
     remove(to)?;
     let listed = Command::new("git")
-        .args(["ls-files", "-z", "--", "contracts", "kit", "units"])
+        .args(["ls-files", "-z"])
         .stderr(Stdio::inherit())
         .output()?;
     ensure!(listed.status.success(), "cannot list the tracked files");
@@ -291,6 +291,8 @@ fn steps(
         };
         run += 1;
         let name = &step.name;
+        // Said at once: what a step wrote comes with its unit's end, which a stop prevents.
+        println!("v3-gate: units/{unit}: tests.toml: {name} starts");
         *said += &format!("v3-gate: units/{unit}: tests.toml: {name}: {script}\n");
         let waits = step.needs().into_iter().find_map(|need| match need {
             Need::Step(other) if !passed.contains(&other) => Some(other),
@@ -328,14 +330,16 @@ fn run_step(
     step: &Step,
     script: &str,
 ) -> Result<(String, Option<String>)> {
-    let own_dir = |name: &str| -> Result<String> {
-        let dir = pack.join("run").join(name).join(&step.name);
-        fs::create_dir_all(&dir)?;
-        Ok(dir.display().to_string())
-    };
+    let out = pack.join("run").join(&step.name);
+    fs::create_dir_all(&out)?;
+    // Below the caller's TMPDIR and short: a socket's path has room for about 100 bytes.
+    let tmp = tempfile::Builder::new()
+        .prefix("p")
+        .rand_bytes(4)
+        .tempdir()?;
     let own = BTreeMap::from([
-        ("HGL_AI_BUILD_DIR".to_owned(), own_dir("out")?),
-        ("TMPDIR".to_owned(), own_dir("tmp")?),
+        ("HGL_AI_BUILD_DIR".to_owned(), out.display().to_string()),
+        ("TMPDIR".to_owned(), tmp.path().display().to_string()),
     ]);
     let log = pack.join("run").join(format!("{}.log", step.name));
     let to = File::create(&log)?;
