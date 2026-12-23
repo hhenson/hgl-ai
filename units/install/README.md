@@ -412,8 +412,9 @@ tailscale serve --bg --https=HTTPS PORT
 - **The key** is made by the console's login and never leaves it. The hub's login gets the
   public half, and its earlier key of the console goes. The hub takes the change by a
   reload, so no v3 service stops. A console that runs under the hub's login stops for good.
-- **Only then may the console send requests**, those that the contracts name it for. A key
-  that the hub's login holds only reads, whatever the contracts say.
+- **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
+  `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
+  a key under its own login may. One that the hub's login holds only reads.
 - **The port is below 1024**, which no agent can take. Else one could stand in for the page
   behind the same proxy while the console is stopped, and get the owner's session.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its

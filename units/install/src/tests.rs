@@ -1314,10 +1314,10 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     Ok(())
 }
 
-/// hgl-ai#3931: the console's key moves to a login of its own while the services run, and
-/// only that key may ask.
+/// hgl-ai#3931: the console's key moves to a login of its own while the services run. It
+/// asks nothing there either, until `ASK_NOTHING` lets it.
 #[tokio::test]
-async fn the_consoles_key_goes_to_its_own_login_and_may_then_send_requests() -> Result<()> {
+async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Result<()> {
     use crate::console::{self, Files, Handover};
     let (dir, p, paths, server) = setup()?;
     let manager = FixtureManager::new(&dir, server, &p);
@@ -1401,7 +1401,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_may_then_send_requests() -> 
     let connects = &raw.statistics().connects;
     assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
 
-    // The earlier key is nobody's now. The new one asks all that the contracts say.
+    // The earlier key is nobody's now. The new one reads, and asks nothing.
     assert!(connect(&earlier).await.is_err());
     let layout = hub::contracts()?;
     let console = "console".to_owned();
@@ -1410,9 +1410,8 @@ async fn the_consoles_key_goes_to_its_own_login_and_may_then_send_requests() -> 
     assert!(asks.iter().any(|r| r.name == "req.owner.answer"));
     for request in asks {
         let answer = ask(&given, &request.name.replace('*', "rules")).await?;
-        assert!(!denied(&answer), "{}: {answer:?}", request.name);
+        assert!(denied(&answer), "{}: {answer:?}", request.name);
     }
-    assert!(denied(&ask(&given, "req.builder.run").await?));
 
     // No other line of the hub's file is another one, but its name.
     let now = conf()?;
@@ -1427,7 +1426,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_may_then_send_requests() -> 
             .unwrap()
             .to_owned()
     };
-    assert!(line(&now).contains("req.lander.land") && !line(&old).contains("req.lander.land"));
+    assert!(!line(&now).contains("req.lander.land") && !line(&old).contains("req.lander.land"));
 
     // Its settings, where only it reads them, and its key on the hub.
     let files = Files {

@@ -333,8 +333,8 @@ impl Owner<'_> {
             )
         })?;
         report!(
-            "The console runs as {login} on 127.0.0.1:{port}, and may send requests. Waits: \
-             health_wait {}, step_wait {}",
+            "The console runs as {login} on 127.0.0.1:{port}. It sends no request yet. \
+             Waits: health_wait {}, step_wait {}",
             plan.health_wait,
             plan.step_wait
         );

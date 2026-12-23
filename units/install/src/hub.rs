@@ -45,6 +45,10 @@ pub const APPLICATIONS: &[&str] = &[
     "console",
 ];
 
+/// Services that send no request yet, whatever the contracts let them ask. The console
+/// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
+const ASK_NOTHING: &[&str] = &["console"];
+
 /// Services with a login of their own, under which no agent runs, and which alone holds
 /// their key (`install console`, hgl-ai#3931). The hub's login has the public half. While
 /// it still holds a whole key, an agent might too, so that key sends no request, whatever
@@ -135,6 +139,10 @@ impl Keys {
         Ok(format!("server_name: {}\n{body}", generation(&body)))
     }
     pub fn accounts(&self, layout: &Layout) -> Result<String> {
+        self.accounts_but(layout, ASK_NOTHING)
+    }
+    /// The accounts, where `mute` and a key of [`APART`] that is still here ask nothing.
+    fn accounts_but(&self, layout: &Layout, mute: &[&str]) -> Result<String> {
         let users = self
             .users
             .iter()
@@ -157,7 +165,7 @@ impl Keys {
         // as in the contracts, so such a key too joins a running hub by a reload.
         let mut less = layout.clone();
         for request in &mut less.requests {
-            let asks = |s: &String| !APART.contains(&s.as_str());
+            let asks = |s: &String| !APART.contains(&s.as_str()) && !mute.contains(&s.as_str());
             request.senders.retain(asks);
         }
         let less = render(&less)?;
@@ -165,7 +173,7 @@ impl Keys {
             let (_, id) = line.split_once(MARK)?;
             let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
             let held = APART.contains(&id) && self.users.iter().any(|c| c.identity == id);
-            let line = held.then(|| less.lines().find(own));
+            let line = (held || mute.contains(&id)).then(|| less.lines().find(own));
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
@@ -557,5 +565,35 @@ mod tests {
         assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
         assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
         assert_eq!(connect_host("::"), "::1");
+    }
+
+    /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.
+    #[test]
+    fn the_console_asks_only_once_it_is_let_and_only_with_a_key_of_its_own_login() {
+        let layout = contracts().unwrap();
+        let (admin, key) = (
+            Credential::generate("admin").unwrap(),
+            Credential::generate("console").unwrap(),
+        );
+        let (public, id) = (key.public_key(), key.identity.clone());
+        let ours = Keys {
+            admin,
+            users: vec![key],
+            apart: vec![],
+        };
+        let theirs = Keys {
+            admin: ours.admin.clone(),
+            users: vec![],
+            apart: vec![(id, public)],
+        };
+        let asks = |keys: &Keys, mute: &[&str]| {
+            let conf = keys.accounts_but(&layout, mute).unwrap();
+            let line = conf.lines().find(|l| l.ends_with("  # console")).unwrap();
+            line.contains("req.owner.answer")
+        };
+        assert!(!asks(&ours, ASK_NOTHING) && !asks(&theirs, ASK_NOTHING));
+        assert!(!asks(&ours, &[]) && asks(&theirs, &[]));
+        let conf = theirs.accounts(&layout).unwrap();
+        assert_eq!(conf, theirs.accounts_but(&layout, &["console"]).unwrap());
     }
 }
