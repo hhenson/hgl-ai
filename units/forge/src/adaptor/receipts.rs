@@ -11,10 +11,11 @@ use super::{
 };
 use crate::{MAX_JSON, fact::digest, redact::redact};
 use hgl_ai_kit::{Check, Handled, Hub, HubError, Message};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub(super) const SUBJECT: &str = "evt.roles.receipt";
 const PREFIX: &str = "doc.forge.receipt.";
@@ -102,7 +103,7 @@ fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
 }
 
 /// The comment's text, of a body that the schema accepts.
-fn text(body: &Value) -> String {
+pub(super) fn text(body: &Value) -> String {
     let word = |key: &str| body[key].as_str().unwrap_or_default();
     let reviewer = &body["reviewer"];
     // A worker's role or a control seat's name, or v2's written name.
@@ -152,6 +153,27 @@ fn text(body: &Value) -> String {
         head += &format!(", without what is in {base}");
     }
     format!("{head}.\n\n{fence}text\n{said}\n{fence}{cut}")
+}
+
+/// What stands before the code block of a comment by [`text`], and the block's fence.
+static OPENING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\AReview receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
+        r"(?:, without what is in [0-9a-f]{40})?\.\n\n(`{3,})text\n",
+    ))
+    .expect("opening pattern")
+});
+
+/// What the forge can take for a reference: of a comment as [`text`] writes it, only what
+/// follows the code block, and else all of it. The form alone decides, whoever wrote it,
+/// and what an edit puts outside the block counts.
+pub(super) fn outside_block(comment: &str) -> &str {
+    let Some(opening) = OPENING.captures(comment) else {
+        return comment;
+    };
+    let rest = &comment[opening[0].len()..];
+    // The first run as long as the fence. No shorter one can close the block.
+    rest.find(&opening[1]).map_or(comment, |end| &rest[end..])
 }
 
 /// Without control characters but the line end and the tab.
@@ -239,6 +261,9 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
         Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
+    if ingress.receipts.missed.leaves_out(&msg.place) {
+        return Handled::Done;
+    }
     match take(ingress, hub, &comment).await {
         Ok(()) => {
             ingress.receipts.missed.passed(hub, &msg.place).await;

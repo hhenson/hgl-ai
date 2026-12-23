@@ -1,7 +1,13 @@
 //! v2 gh/tasks.rs NotesIndex, gh/routing/cap.rs Work::fold and
 //! proto/capacity.rs Assignment, partitioned by task, plus the v3 timeline.
 use super::*;
-use crate::{fleet::Fleet, pipeline::Table, redact::single_line};
+use crate::{
+    fleet::Fleet,
+    pipeline::Table,
+    redact::single_line,
+    usual::{Step, labelled_units},
+};
+use hgl_ai_kit::clock::parse_stamp;
 use serde::Serialize;
 
 // The coordinator's rule for work that was not run (hgl-ai#3908).
@@ -186,6 +192,8 @@ enum Wait {
     Report(String, String),
     Gate,
     Ready,
+    // A block, park or escalation. A park can state another cause than the
+    // owner. The same events end it whatever the cause.
     Owner {
         place: u64,
         ask: Option<String>,
@@ -221,6 +229,8 @@ pub(super) struct Work {
     // The queue entry that the last label event allows, kept while the
     // issue is closed: a reopen with the same labels has no label event.
     claimable: Option<Value>,
+    // The units that the issue's labels name.
+    units: BTreeSet<String>,
     timeline: Vec<Value>,
     bytes: usize,
     part: usize,
@@ -440,7 +450,7 @@ impl Work {
             .keys()
             .any(|key| matches!(key, Wait::Work { pr: Some(n), .. } | Wait::Request { pr: Some(n), .. } if *n == number))
     }
-    fn block(&mut self, e: &Event, detail: &str, fleet: &Fleet) {
+    fn block(&mut self, e: &Event, on: &str, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
         let mut ask = e.about["ask"].as_str().map(str::to_owned);
         if ask.is_none() && e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate" {
@@ -473,7 +483,7 @@ impl Work {
             return;
         }
         self.unblock(place);
-        self.wait(Wait::Owner { place, ask }, "owner", detail);
+        self.wait(Wait::Owner { place, ask }, on, detail);
     }
     fn unblock(&mut self, origin: u64) {
         self.waiting
@@ -544,7 +554,11 @@ impl Work {
                 self.unblock(place);
                 self.landing = true;
             }
-            "block" | "park" | "escalate" => self.block(e, text(&b["reason"]), fleet),
+            "block" | "park" | "escalate" => {
+                // The contract has `for` on a park alone.
+                let on = b["for"].as_str().unwrap_or("owner");
+                self.block(e, on, text(&b["reason"]), fleet)
+            }
             "unblock" => self.unblock(place),
             action if directed(action) => {
                 let confirmed = current && (!self.requires_target(action) || e.head().is_some());
@@ -713,12 +727,14 @@ impl Work {
                     if reported.is_some_and(|block| ask.is_none() || ask == block.ask.as_deref()) {
                         return;
                     }
+                    // A park for another cause does not say that the seat
+                    // is blocked.
                     let blocked = self
                         .waiting
-                        .keys()
-                        .any(|key| matches!(key, Wait::Owner { .. }));
+                        .iter()
+                        .any(|(key, (on, _))| matches!(key, Wait::Owner { .. }) && on == "owner");
                     if !blocked || ask.is_some() {
-                        self.block(e, "", fleet);
+                        self.block(e, "owner", "", fleet);
                     }
                 }
             }
@@ -752,6 +768,7 @@ impl Work {
                     };
                     let priority = has("priority");
                     self.row["priority"] = json!(priority);
+                    self.units = labelled_units(rows(&b["names"]));
                     let claimable = has("ready")
                         && !["claimed", "blocked", "needs-owner", "pr-ready"]
                             .into_iter()
@@ -826,7 +843,7 @@ impl Work {
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
                 self.ready(e.msg.place.seq)
             }
-            "evt.roles.blocked" => self.block(e, "blocked", fleet),
+            "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
             // still awaits admission of the corresponding report.
             "evt.roles.asked" => {
@@ -1066,7 +1083,8 @@ impl Work {
                         | Wait::Ready
                         | Wait::Work { pr: Some(_), .. }
                         | Wait::Request { pr: Some(_), .. }
-                ) && !matches!(reason.as_str(), "review" | "signoff")
+                ) && (matches!(key, Wait::Owner { .. })
+                    || !matches!(reason.as_str(), "review" | "signoff"))
             });
             remove(&mut self.row, &["pr", "round"]);
         }
@@ -1084,11 +1102,13 @@ impl Work {
         fleet: &Fleet,
         table: &Table,
         out: &mut BTreeMap<String, Value>,
-    ) {
-        if self.update_pr(t, e, table) {
-            self.publish(t, e, fleet, false, out);
+    ) -> Option<Step> {
+        if !self.update_pr(t, e, table) {
+            return None;
         }
+        self.publish(t, e, fleet, false, out)
     }
+    // The step that the event ended, if it ended one.
     pub fn fold(
         &mut self,
         t: &Task,
@@ -1096,9 +1116,16 @@ impl Work {
         fleet: &Fleet,
         table: &Table,
         out: &mut BTreeMap<String, Value>,
-    ) {
+    ) -> Option<Step> {
         if self.row.is_null() {
             self.row = t.value();
+        }
+        // The newest that states one counts, whichever head it is for.
+        if e.kind == "evt.roles.ready"
+            && e.task().is_none_or(|named| named == *t)
+            && let Some(headline) = e.b["headline"].as_str()
+        {
+            self.row["headline"] = json!(headline);
         }
         self.update_pr(t, e, table);
         let current = table.current(t, e);
@@ -1142,7 +1169,7 @@ impl Work {
             // and request for admission without starting a wait on another head.
             self.observe_note(text(&e.b["note"]), e);
         }
-        self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out);
+        self.publish(t, e, fleet, current || e.kind != "evt.lander.landed", out)
     }
     fn publish(
         &mut self,
@@ -1151,7 +1178,7 @@ impl Work {
         fleet: &Fleet,
         describe: bool,
         out: &mut BTreeMap<String, Value>,
-    ) {
+    ) -> Option<Step> {
         self.row["folded"] = e.folded.clone();
         if let Some(last) = &self.notes.by_task {
             self.row["last"] = json!(last);
@@ -1201,6 +1228,7 @@ impl Work {
         );
         let (name, on, detail) = self.state();
         let prev = &self.row["state"];
+        let mut ended = None;
         let mut row = json!({"id":e.msg.env.id,"place":e.msg.place.seq,"kind":e.kind,"sender":e.msg.env.sender,"at":e.at,"state":name});
         if describe && e.kind == "evt.bridge.note" {
             row["note"] = pick(e.b, &["kind", "sender", "seat", "state", "end"]);
@@ -1221,6 +1249,17 @@ impl Work {
                 if !on.is_empty() {
                     row["change"]["for"] = json!(on);
                 }
+                // Both by the hub's time. An older index entry can have the
+                // later time of its write: an end before it is no duration.
+                ended = parse_stamp(text(&prev["since"]))
+                    .zip(parse_stamp(&e.at))
+                    .and_then(|(from, to)| u64::try_from((to - from).num_seconds()).ok())
+                    .map(|seconds| Step {
+                        state: text(&prev["name"]).into(),
+                        on: text(&prev["for"]).into(),
+                        units: self.units.clone(),
+                        seconds,
+                    });
             }
             if !on.is_empty() {
                 state["for"] = json!(on);
@@ -1239,6 +1278,7 @@ impl Work {
         }
         self.append(t, e, row, out);
         out.insert(format!("doc.state.task.{}", t.key()), self.row.clone());
+        ended
     }
     fn append(&mut self, t: &Task, e: &Event, row: Value, out: &mut BTreeMap<String, Value>) {
         let key = format!("doc.state.timeline.{}", t.key());

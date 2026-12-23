@@ -171,6 +171,31 @@ async fn what_the_reviewer_wrote_is_masked_and_stays_in_its_block() {
     assert!(parts[1].contains("````\n@owner closes #7"), "{text}");
 }
 
+#[test]
+fn only_the_block_of_a_shown_receipt_is_kept_from_the_closing_references() {
+    let mut body = example("evt-1", 5).body;
+    body["evidence"] = json!("It cites #7.\n```\ncloses #8\n```");
+    for base in [None, Some(NEXT)] {
+        if let Some(base) = base {
+            body["review_base"] = json!(base);
+        }
+        let text = receipts::text(&body);
+        assert_eq!(receipts::outside_block(&text), "````");
+        // What somebody adds below it counts.
+        let more = format!("{text}\n\ncloses #9");
+        assert_eq!(receipts::outside_block(&more), "````\n\ncloses #9");
+        // So does all of a comment of another form.
+        for other in [
+            format!("closes #9 {text}"),
+            text.replace("on main", "on main #9"),
+            text.trim_end_matches('`').to_owned(),
+            "```text\n#9\n```".to_owned(),
+        ] {
+            assert_eq!(receipts::outside_block(&other), other);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_long_line_is_broken_and_a_long_text_is_cut_and_says_so() {
     let rig = Rig::new().await;
@@ -273,9 +298,14 @@ async fn the_first_start_leaves_out_what_was_there_and_a_later_one_finds_what_it
     rig.bus.grant("bridge", "evt.roles.>");
     // No consumer gives these.
     let bridge = rig.bus.connect("bridge.host-a");
-    bridge.publish(draft("evt-1")).await.unwrap();
-    rig.restart().await;
-    assert_eq!(rig.comments().len(), 0);
+    let old = bridge.publish(draft("evt-1")).await.unwrap().place;
+    // Nor is it shown where a new consumer gives it, also after another start.
+    for _ in 0..2 {
+        rig.restart().await;
+        let done = rig.hear(&example("evt-1", old.seq)).await;
+        assert_eq!(done, Handled::Done);
+        assert_eq!(rig.comments().len(), 0);
+    }
     let sent = bridge.publish(draft("evt-2")).await.unwrap().place;
     rig.restart().await;
     assert_eq!(rig.comments().len(), 1);

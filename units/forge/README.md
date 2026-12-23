@@ -439,17 +439,18 @@ The text of each review's receipt (`evt.roles.receipt`) stands in one comment on
 request (#3767): the verdict, the head and main, the reviewer with its model, the evidence,
 the limitations, the rules of the findings and the disputes. Credentials and home paths are
 masked (`src/redact.rs`, as in the other units). What the reviewer wrote is in a code block,
-so it mentions nobody and refers to no issue. After 60000 characters it is cut, and the
-comment says so.
+so it mentions nobody and refers to no issue, and the risk evidence below does not look for
+closing issues there. After 60000 characters it is cut, and the comment says so.
 
 - The comment is saved in `doc.forge.receipt.*` first, by the event's ID, and one worker
   writes it. A repeat finds it by its marker and the author. Once it is settled it is not
   written again, also if a person deletes it.
 - It is written on a closed pull request too, and after the head has moved: it names the head
   of the review.
-- The first start with this leaves out the receipts from before it. Each later start reads on
-  from the last receipt that was saved or the last start, whichever is later
-  (`doc.forge.receipts` has the place).
+- The first start with this leaves out the receipts from before it, also those that the
+  consumer still gives: a new one gives all that EVT holds, and an old one what came while the
+  program was changed. Each later start reads on from the last receipt that was saved or the
+  last start, whichever is later. `doc.forge.receipts` has both places.
 - Nothing is written where the repository has no `[[forge.ready]]` row. The receipt of a
   batch, which only v2 made, and an architect's sign-off get no comment.
 - As any comment does, it makes the lander ask for the risk evidence again.
