@@ -2,16 +2,96 @@
 //! durable FIFO for the assigned task before releasing that cursor.
 //! The single kit producer appends immutable slots. A task's single
 //! worker advances its cursor after publication, refusal or a kit skip.
+//! It runs while the queue holds a Ready, whatever the settings name now.
 use super::{
     Assignment, Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest,
     lookup, refuse, resume_unskip, retry,
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
-use futures::StreamExt;
+use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{Aside, Check, Revision};
 use serde_json::{Value, json};
-use std::sync::Arc;
-use tokio::task::JoinSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::{sync::Notify, task::JoinSet};
+
+const RETRY: &str = "doc.forge.retry.";
+
+/// The queues that hold a Ready or have just been given one, by the key of
+/// their cursor.
+#[derive(Default)]
+pub(in crate::adaptor) struct Queues {
+    rows: Mutex<BTreeMap<String, Queue>>,
+    wake: Notify,
+}
+
+struct Queue {
+    /// The health check's.
+    name: String,
+    running: bool,
+    /// A Ready can have come since the worker looked last.
+    more: bool,
+}
+
+impl Queues {
+    fn rows(&self) -> MutexGuard<'_, BTreeMap<String, Queue>> {
+        self.rows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn names(&self) -> Vec<(String, String)> {
+        let rows = self.rows();
+        let names = rows.iter().map(|(key, q)| (key.clone(), q.name.clone()));
+        names.collect()
+    }
+
+    fn start(&self, key: &str, name: String) {
+        let mut rows = self.rows();
+        let running = rows.get(key).is_some_and(|queue| queue.running);
+        let queue = Queue {
+            name,
+            running,
+            more: true,
+        };
+        rows.insert(key.to_owned(), queue);
+        self.wake.notify_one();
+    }
+
+    fn take(&self) -> Option<String> {
+        let mut rows = self.rows();
+        let (key, queue) = rows.iter_mut().find(|(_, queue)| !queue.running)?;
+        (queue.running, queue.more) = (true, false);
+        Some(key.clone())
+    }
+
+    async fn next(&self) -> String {
+        loop {
+            if let Some(key) = self.take() {
+                return key;
+            }
+            self.wake.notified().await;
+        }
+    }
+
+    /// The worker found its queue empty. Whether it ends: a Ready that was
+    /// saved since then keeps it.
+    fn end(&self, key: &str) -> bool {
+        let mut rows = self.rows();
+        match rows.get_mut(key) {
+            Some(queue) if queue.more => {
+                queue.more = false;
+                false
+            }
+            _ => {
+                rows.remove(key);
+                true
+            }
+        }
+    }
+}
+
+fn check_name(repo: &str, issue: u64) -> String {
+    format!("ready-{repo}-{issue}")
+}
 
 struct Cursor {
     key: String,
@@ -20,8 +100,8 @@ struct Cursor {
 }
 
 impl Cursor {
-    async fn load(hub: &dyn Hub, row: &Assignment) -> Result<Self> {
-        let key = format!("doc.forge.retry.{}", digest(&(&row.repo, row.issue)));
+    async fn load(hub: &dyn Hub, key: &str) -> Result<Self> {
+        let key = key.to_owned();
         let saved = hub.doc_get(&key).await.map_err(|_| retry())?;
         let (revision, next) = match saved {
             Some(doc) => (Some(doc.revision), doc.value.as_u64().ok_or_else(retry)?),
@@ -34,12 +114,15 @@ impl Cursor {
         })
     }
 
-    async fn front(&self, hub: &dyn Hub) -> Result<Option<Work>> {
+    async fn slot(&self, hub: &dyn Hub) -> Result<Option<Value>> {
         let slot = format!("{}.{}", self.key, self.next);
-        hub.doc_get(&slot)
-            .await
-            .map_err(|_| retry())?
-            .map(|doc| serde_json::from_value(doc.value).map_err(|_| retry()))
+        let saved = hub.doc_get(&slot).await.map_err(|_| retry())?;
+        Ok(saved.map(|doc| doc.value))
+    }
+
+    async fn front(&self, hub: &dyn Hub) -> Result<Option<Work>> {
+        let slot = self.slot(hub).await?;
+        slot.map(|work| serde_json::from_value(work).map_err(|_| retry()))
             .transpose()
     }
 
@@ -109,8 +192,15 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let Some((row, work)) = checked(ingress, msg)? else {
         return Ok(());
     };
-    let mut cursor = Cursor::load(hub, row).await?;
-    let mut pending = cursor.front(hub).await?;
+    let key = format!("{RETRY}{}", digest(&(&row.repo, row.issue)));
+    let wake = || {
+        let name = check_name(&row.repo, row.issue);
+        ingress.queues.start(&key, name);
+    };
+    let mut cursor = Cursor::load(hub, &key).await?;
+    // Also a slot that the worker cannot read keeps its place. Only this
+    // task waits for it.
+    let mut pending = cursor.slot(hub).await?;
     if pending.is_none() {
         match apply(ingress, hub, row, &work, Attempt::Delivery, None).await {
             Err(Handled::Stuck(_)) => (),
@@ -119,12 +209,12 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     }
     // Resolve a lost append reply without duplicating a queued Ready.
     while let Some(older) = pending {
-        if older.id == work.id {
-            row.wake.notify_one();
+        if older["id"] == work.id {
+            wake();
             return Ok(());
         }
         cursor.next += 1;
-        pending = cursor.front(hub).await?;
+        pending = cursor.slot(hub).await?;
     }
     // Keep the whole original at its place for skip, independently of
     // the event retention window. A lost write reply is safe to replay.
@@ -141,7 +231,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     // A lost reply can hide a committed slot. Even if the kit skips the
     // original delivery before retry, the worker must observe settlement.
     let appended = hub.doc_create(&slot, json!(work)).await;
-    row.wake.notify_one();
+    wake();
     appended.map(|_| ()).map_err(|_| retry())
 }
 
@@ -258,12 +348,22 @@ fn delay(failures: u32) -> i64 {
     1 << failures.min(5)
 }
 
-async fn run_front(
-    ingress: &Ingress,
-    row: &Assignment,
-    work: &Work,
-    failures: u32,
-) -> Result<Front> {
+fn assignment<'a>(ingress: &'a Ingress, work: &Work) -> Option<&'a Assignment> {
+    let mut rows = ingress.ready.iter();
+    rows.find(|row| row.is_for(&work.repo, work.issue))
+}
+
+// A Ready whose row has left the settings has no authority to go on. It
+// waits for the row or a skip, since a refusal would lose it unseen.
+async fn attempt(ingress: &Ingress, work: &Work, held: &mut Held<'_>) -> Result<()> {
+    let Some(row) = assignment(ingress, work) else {
+        return Err(Handled::Stuck("the task has no row in the settings".into()));
+    };
+    let hub = ingress.hub.as_ref();
+    apply(ingress, hub, row, work, Attempt::Delivery, Some(held)).await
+}
+
+async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
     let Some(mut held) = Held::take(hub, work).await? else {
         return Ok(Front::Settled);
@@ -281,7 +381,7 @@ async fn run_front(
     let outcome = tokio::select! {
         // A skip releases the next item without waiting for the forge.
         done = &mut termed => return done,
-        outcome = apply(ingress, hub, row, work, Attempt::Delivery, Some(&mut held)) => outcome,
+        outcome = attempt(ingress, work, &mut held) => outcome,
     };
     if let Err(Handled::Stuck(why)) = outcome {
         if held.record["hold"] != "stuck" || held.record["why"] != json!(why) {
@@ -295,44 +395,69 @@ async fn run_front(
         };
     }
     if let Err(Handled::Refused(reason)) = outcome {
-        tracing::warn!(repo=%row.repo,issue=row.issue,%reason,"deferred Ready refused");
+        tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
     }
     held.set("past").await?;
     Ok(Front::Settled)
 }
 
 pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<Check> {
+    let queues = ingress.queues.names();
     let mut checks = Vec::new();
-    for row in &ingress.ready {
-        let name = format!("ready-{}-{}", row.repo, row.issue);
-        let front = async { Cursor::load(hub, row).await?.front(hub).await }.await;
+    for (key, name) in queues {
+        let front = async { Cursor::load(hub, &key).await?.front(hub).await }.await;
         match front {
             Ok(None) => (),
-            Ok(Some(work)) => checks.push(Check::fail(
-                name,
-                format!("Ready {} is pending", work.id),
-                format!(
-                    "repair the forge or use override forge skip for {}",
-                    work.id
-                ),
-            )),
+            Ok(Some(work)) => {
+                let repair = match assignment(ingress, &work) {
+                    Some(_) => "repair the forge",
+                    None => "put the task's [[forge.ready]] row back",
+                };
+                checks.push(Check::fail(
+                    name,
+                    format!("Ready {} is pending", work.id),
+                    format!("{repair} or use override forge skip for {}", work.id),
+                ));
+            }
             Err(_) => checks.push(Check::fail(
                 name,
-                "cannot read pending Ready",
-                "check hub access",
+                format!("cannot read the pending Ready of {key}"),
+                "check hub access, or run the version that saved it",
             )),
         }
     }
     checks
 }
 
-async fn drain_one(ingress: &Ingress, row: &Assignment, failures: &mut u32) -> Result<bool> {
+/// The queues that a stop left. One that cannot be read has no task's name.
+pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let cursor = Cursor::load(hub, row).await?;
+    let unread = |_| crate::invalid("could not list the queued Readies");
+    let saved = hub.doc_keys(RETRY).await.map_err(unread)?;
+    let tasks = saved.iter().filter_map(|key| {
+        let task = key.strip_prefix(RETRY)?.split('.').next()?;
+        Some(task.to_owned())
+    });
+    for task in tasks.collect::<BTreeSet<_>>() {
+        let key = format!("{RETRY}{task}");
+        let front = async { Cursor::load(hub, &key).await?.front(hub).await }.await;
+        let name = match front {
+            Ok(None) => continue,
+            Ok(Some(work)) => check_name(&work.repo, work.issue),
+            Err(_) => format!("ready-{task}"),
+        };
+        ingress.queues.start(&key, name);
+    }
+    Ok(())
+}
+
+async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<bool> {
+    let hub = ingress.hub.as_ref();
+    let cursor = Cursor::load(hub, key).await?;
     let Some(work) = cursor.front(hub).await? else {
         return Ok(false);
     };
-    match run_front(ingress, row, &work, *failures).await? {
+    match run_front(ingress, &work, *failures).await? {
         Front::Settled => {
             *failures = 0;
             cursor.advance(hub).await?;
@@ -342,26 +467,54 @@ async fn drain_one(ingress: &Ingress, row: &Assignment, failures: &mut u32) -> R
     Ok(true)
 }
 
-pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
-    let mut set = JoinSet::new();
-    for row in ingress.ready.iter().cloned() {
-        let ingress = ingress.clone();
-        set.spawn(async move {
-            let mut failures = 0;
-            loop {
-                match drain_one(&ingress, &row, &mut failures).await {
-                    Ok(true) => continue,
-                    Ok(false) => row.wake.notified().await,
-                    Err(_) => backoff(ingress.hub.as_ref()).await,
-                }
-            }
-        });
+async fn drain(ingress: &Ingress, key: String) {
+    let mut failures = 0;
+    loop {
+        match drain_one(ingress, &key, &mut failures).await {
+            Ok(true) => (),
+            Ok(false) if ingress.queues.end(&key) => return,
+            Ok(false) => (),
+            Err(_) => backoff(ingress.hub.as_ref()).await,
+        }
     }
+}
+
+/// One worker for each queue, from its first Ready until it is empty.
+pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
+    let ingress = ingress.clone();
+    let mut set = JoinSet::new();
+    set.spawn(async move {
+        let mut running = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                key = ingress.queues.next() => running.push(drain(&ingress, key)),
+                Some(()) = running.next() => (),
+            }
+        }
+    });
     set
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Queues;
+
+    #[test]
+    fn a_ready_that_comes_as_its_worker_ends_is_not_left() {
+        let queues = Queues::default();
+        queues.start("a", "ready-a-1".into());
+        assert_eq!(queues.take().as_deref(), Some("a"));
+        assert_eq!(queues.take(), None);
+        // The worker saw no slot, and one was saved before it could end.
+        queues.start("a", "ready-a-1".into());
+        assert_eq!(queues.take(), None, "one worker for each task");
+        assert!(!queues.end("a"));
+        assert!(queues.end("a"));
+        assert!(queues.names().is_empty());
+        queues.start("a", "ready-a-1".into());
+        assert_eq!(queues.take().as_deref(), Some("a"));
+    }
+
     #[test]
     fn retries_back_off_to_a_bound() {
         let delays = [0, 1, 2, 3, 4, 5, 6, u32::MAX].map(super::delay);

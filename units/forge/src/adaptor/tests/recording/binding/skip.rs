@@ -1,5 +1,7 @@
 pub(in super::super) mod fault;
 mod stall;
+mod tasks;
+use super::recovery::two_repos;
 use super::*;
 use futures::{FutureExt, StreamExt};
 use hgl_ai_kit::{Answer, Running};
@@ -600,17 +602,14 @@ async fn replay_committed_unskip(change: &str) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn uncertain_append_wakes_an_idle_worker_even_when_the_kit_skips_before_retry() {
+async fn uncertain_append_starts_a_worker_even_when_the_kit_skips_before_retry() {
     let (bus, clock) = MemoryHub::scripted();
     let state = unavailable(&bus);
     let ingress = start(&bus, &state);
     let hub = ingress.hub.clone();
     let cursor = format!("doc.forge.retry.{}", crate::fact::digest(&("demo", 12)));
     let slot = format!("{cursor}.0");
-    let idle = bus.gate(&format!("get:{slot}"));
     let workers = ready::workers(&ingress);
-    idle.reached().await;
-    idle.open();
     // The producer has read an empty slot. Commit that same slot
     // externally so its create sees an error despite the durable write.
     let empty = bus.gate(&format!("get:{slot}"));

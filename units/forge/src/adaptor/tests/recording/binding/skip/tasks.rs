@@ -1,0 +1,166 @@
+//! The queues of several tasks, and of one that the settings no longer name.
+use super::stall::{bound, deferred};
+use super::*;
+
+fn cursor(repo: &str) -> String {
+    format!("doc.forge.retry.{}", crate::fact::digest(&(repo, 12)))
+}
+
+fn ready_checks(health: &Value) -> Vec<Value> {
+    let checks = health["value"]["checks"].as_array().unwrap().iter();
+    let ready = |c: &&Value| c["name"].as_str().unwrap().starts_with("ready-");
+    checks.filter(ready).cloned().collect()
+}
+
+async fn past(hub: &Arc<dyn Hub>, id: &str) {
+    let mut held = hub
+        .doc_watch(&format!("doc.forge.stuck.{id}"))
+        .await
+        .unwrap();
+    while held.next().await.unwrap().unwrap().value["hold"] != "past" {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claimed_task_without_a_row_waits_and_can_be_skipped() {
+    let (bus, _) = MemoryHub::scripted();
+    setup(&bus);
+    let state = Arc::new(StdMutex::new(Forge {
+        delay_commit: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let hub = ingress.hub.clone();
+    let running = deferred(&bus, &ingress, &["blocked", "behind"]).await;
+    running.stop().await.unwrap();
+    assert_eq!(state.lock().unwrap().posts, 1);
+
+    let restarted = unlisted(&bus, &state);
+    let running = serve(&restarted).await;
+    let mut held = hub.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    let mut behind = hub.doc_watch("doc.forge.stuck.behind").await.unwrap();
+    let workers = ready::workers(&restarted);
+    while held.next().await.unwrap().unwrap().value["why"] != "the task has no row in the settings"
+    {
+    }
+    let checks = ready_checks(&ask(&bus, "health").await);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert_eq!(checks[0]["name"], "ready-demo-12");
+    assert_eq!(checks[0]["level"], "fail");
+    assert!(checks[0].to_string().contains("[[forge.ready]] row back"));
+    assert_eq!(ask(&bus, "skip").await["state"], "done");
+    assert_eq!(behind.next().await.unwrap().unwrap().value["hold"], "stuck");
+    // Without a row nothing says which paths the task may change.
+    assert_eq!(ask(&bus, "unskip").await["state"], "refused");
+    assert_eq!((state.lock().unwrap().posts, bound(&bus)), (1, 0));
+    running.stop().await.unwrap();
+    drop(workers);
+
+    // The row is back, and the first create has arrived.
+    {
+        let mut f = state.lock().unwrap();
+        let pull = f.in_flight.take().unwrap();
+        f.pulls.push(pull);
+    }
+    let listed = start(&bus, &state);
+    let running = serve(&listed).await;
+    let workers = ready::workers(&listed);
+    past(&hub, "behind").await;
+    assert_eq!(ask(&bus, "unskip").await["state"], "done");
+    assert_eq!((state.lock().unwrap().posts, bound(&bus)), (1, 2));
+    running.stop().await.unwrap();
+    drop(workers);
+}
+
+async fn send_to(bus: &MemoryHub, repo: &str, id: &str) {
+    let about = About {
+        repo: Some(repo.into()),
+        issue: Some(12),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    };
+    let ready = Draft::new(ready::SUBJECT, json!({"text":id,"branch":BRANCH}))
+        .id(id)
+        .about(about)
+        .from_seat("seat-a", "implementor");
+    bus.connect("bridge.host-a").publish(ready).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_task_does_not_hold_another_also_after_a_restart() {
+    for restart in [false, true] {
+        let (bus, _) = MemoryHub::scripted();
+        let demo = unavailable(&bus);
+        let other = Arc::new(StdMutex::new(Forge {
+            unavailable: true,
+            ..Default::default()
+        }));
+        let mut ingress = two_repos(&bus, &demo, &other);
+        let hub = ingress.hub.clone();
+        let mut running = serve(&ingress).await;
+        send_to(&bus, "demo", "blocked").await;
+        send_to(&bus, "other", "healthy").await;
+        let status = running
+            .wait(|s| s.handled.len() == 2 || s.stuck.is_some())
+            .await;
+        assert!(status.stuck.is_none(), "{status:?}");
+        if restart {
+            running.stop().await.unwrap();
+            ingress = two_repos(&bus, &demo, &other);
+            running = serve(&ingress).await;
+        }
+        assert_eq!(ready_checks(&ask(&bus, "health").await).len(), 2);
+        other.lock().unwrap().unavailable = false;
+        let mut advanced = hub.doc_watch(&cursor("other")).await.unwrap();
+        let workers = ready::workers(&ingress);
+        assert_eq!(advanced.next().await.unwrap().unwrap().value, 1);
+        assert_eq!(other.lock().unwrap().posts, 1);
+        assert_eq!(demo.lock().unwrap().posts, 0);
+        let checks = ready_checks(&ask(&bus, "health").await);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(checks[0]["name"], "ready-demo-12");
+        running.stop().await.unwrap();
+        drop(workers);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_that_cannot_be_read_is_named_and_holds_its_own_task_only() {
+    let (bus, _) = MemoryHub::scripted();
+    let demo = unavailable(&bus);
+    let other = Arc::new(StdMutex::new(Forge {
+        unavailable: true,
+        ..Default::default()
+    }));
+    let hub: Arc<dyn Hub> = Arc::new(bus.connect(ROLE));
+    // As the version before the slot named its task.
+    let key = cursor("demo");
+    let old = json!({"assignment":"a","id":"old","head":HEAD,"pr":null});
+    hub.doc_create(&format!("{key}.0"), old).await.unwrap();
+    let ingress = two_repos(&bus, &demo, &other);
+    let mut running = serve(&ingress).await;
+    let checks = ready_checks(&ask(&bus, "health").await);
+    assert_eq!(checks.len(), 1, "{checks:?}");
+    assert!(checks[0].to_string().contains(&key));
+
+    // A new Ready of that task waits behind it, and the kit goes on.
+    send_to(&bus, "demo", "behind").await;
+    send_to(&bus, "other", "healthy").await;
+    let status = running
+        .wait(|s| s.handled.len() == 2 || s.stuck.is_some())
+        .await;
+    assert!(status.stuck.is_none(), "{status:?}");
+    let slot = hub.doc_get(&format!("{key}.1")).await.unwrap().unwrap();
+    assert_eq!(slot.value["id"], "behind");
+    assert_eq!(slot.value["repo"], "demo");
+    assert_eq!(slot.value["issue"], 12);
+    assert_eq!(slot.value["branch"], BRANCH);
+    other.lock().unwrap().unavailable = false;
+    let workers = ready::workers(&ingress);
+    past(&hub, "healthy").await;
+    assert_eq!(other.lock().unwrap().posts, 1);
+    assert_eq!(demo.lock().unwrap().posts, 0);
+    let checks = ready_checks(&ask(&bus, "health").await);
+    assert!(checks.iter().any(|c| c["name"] == "ready-demo-12"));
+    running.stop().await.unwrap();
+    drop(workers);
+}

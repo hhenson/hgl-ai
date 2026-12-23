@@ -507,7 +507,7 @@ async fn a_closed_pr_can_verify_a_late_opener_sync_from_the_create_claim_alone()
     assert!(snapshots(&bus).is_empty());
     let close = lifecycle(&state, "closed");
     delivery(&ingress, close).await.unwrap();
-    let restarted = start(&bus, &state);
+    let restarted = unlisted(&bus, &state);
     state.lock().unwrap().pulls[1]["body"] = json!("another task");
     assert_eq!(
         delivery(&restarted, sync()).await,
@@ -520,7 +520,7 @@ async fn a_closed_pr_can_verify_a_late_opener_sync_from_the_create_claim_alone()
     );
     state.lock().unwrap().pulls[1]["body"] = pull["body"].clone();
     delivery(&restarted, sync()).await.unwrap();
-    delivery(&start(&bus, &state), sync()).await.unwrap();
+    delivery(&unlisted(&bus, &state), sync()).await.unwrap();
     let events = snapshots(&bus);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].body["kind"], "pull-request-closed");

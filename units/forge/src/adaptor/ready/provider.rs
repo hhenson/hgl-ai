@@ -1,6 +1,6 @@
 //! Forgejo checks and the single create operation for a task branch.
 use super::{
-    Assignment, ForgejoForge, Handled, Hub, Intent, Ready, Result, Tracking, record, refuse, retry,
+    Assignment, ForgejoForge, Handled, Intent, Ready, Result, Tracking, record, refuse, retry,
 };
 use crate::{
     MAX_JSON,
@@ -19,63 +19,9 @@ impl Assignment {
     pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
         tip(repo, &self.branch).await
     }
-
-    /// The PR of this task's create claim, verified or only reported.
-    pub(in crate::adaptor) async fn bound(
-        &self,
-        hub: &dyn Hub,
-        repo: &ForgejoForge,
-    ) -> Result<Option<u64>> {
-        if self.repo != repo.repo {
-            return Ok(None);
-        }
-        let key = super::binding_key(&self.repo, self.issue);
-        let Some(doc) = hub.doc_get(&key).await.map_err(|_| retry())? else {
-            return Ok(None);
-        };
-        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| retry())?;
-        Ok(intent
-            .pr
-            .or(intent.created)
-            .filter(|_| intent.repository == repo.full(&self.repo)))
-    }
-
-    // A scan or sync may recover this PR before the next Ready attempt.
-    // Only import the claim's observations after verifying its marker.
-    pub(in crate::adaptor) async fn recover_claim(
-        &self,
-        hub: &dyn Hub,
-        repo: &ForgejoForge,
-        number: u64,
-        pull: &Value,
-    ) -> std::result::Result<Option<String>, axum::http::StatusCode> {
-        let unavailable = axum::http::StatusCode::SERVICE_UNAVAILABLE;
-        let key = super::binding_key(&self.repo, self.issue);
-        let Some(doc) = hub.doc_get(&key).await.map_err(|_| unavailable)? else {
-            return Ok(None);
-        };
-        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unavailable)?;
-        if !intent.unsent
-            && intent.pr.is_none()
-            && intent.created.is_none_or(|pr| pr == number)
-            && intent.repository == repo.full(&self.repo)
-            && intent.issue == self.issue
-            && intent.writer_id == self.writer_id
-            && intent.matches_identity(number, pull)
-        {
-            if pull["state"] == "open" && pull["merged"] == false {
-                intent.replay_tips(hub, repo, number, pull).await?;
-            } else if pull["state"] == "closed" && intent.created == Some(number) {
-                // A late sync needs the verified 201 even if no open
-                // read imported the claim. Never replay tips while closed.
-                return Ok(intent.empty_opening);
-            }
-        }
-        Ok(None)
-    }
 }
 
-async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
+pub(super) async fn tip(repo: &ForgejoForge, branch: &str) -> Result<String> {
     let api = repo.repo_api(&repo.repo).map_err(|_| refuse())?;
     let suffix = format!("heads/{branch}");
     let rows = repo
@@ -295,7 +241,7 @@ impl Intent {
         pull["state"] == "open" && pull["merged"] == false && self.matches_identity(number, pull)
     }
 
-    fn matches_identity(&self, number: u64, pull: &Value) -> bool {
+    pub(super) fn matches_identity(&self, number: u64, pull: &Value) -> bool {
         ["head", "base"].iter().all(|side| {
             pull[*side]["repo"]["full_name"]
                 .as_str()

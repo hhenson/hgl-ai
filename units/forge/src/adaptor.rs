@@ -79,6 +79,8 @@ struct Ingress {
     main_branch: String,
     subscriptions: Vec<String>,
     ready: Vec<Assignment>,
+    claims: ready::Claims,
+    queues: ready::Queues,
     review_bot: String,
     repos: BTreeMap<String, ForgejoForge>,
     hub: Arc<dyn Hub>,
@@ -189,6 +191,8 @@ impl Receiver {
                 main_branch: cfg.main_branch.clone(),
                 subscriptions: cfg.events.clone(),
                 ready: cfg.ready.clone(),
+                claims: Default::default(),
+                queues: Default::default(),
                 review_bot: cfg.review_bot.clone(),
                 risk: risk::Risk::new(&repos, figures, file),
                 pulls,
@@ -204,6 +208,7 @@ impl Receiver {
 
     pub async fn run(self) -> anyhow::Result<()> {
         let ingress = self.ingress.clone();
+        ready::load(&ingress).await?;
         risk::load(&ingress).await?;
         tiers::load(&ingress).await?;
         let service = async move {

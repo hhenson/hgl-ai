@@ -1,5 +1,6 @@
 use super::*;
 use crate::http::{Method, Reply};
+use futures::FutureExt;
 use hgl_ai_kit::{About, Draft, Handled, Message, Place};
 use std::sync::Mutex as StdMutex;
 
@@ -414,6 +415,15 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         "branch":BRANCH,"paths":["units/demo/"],"label":"unit:demo","writer_id":7}))
     .unwrap();
     Arc::get_mut(&mut ingress).unwrap().ready.push(row);
+    // As at the start of the program. The memory hub answers at once.
+    ready::load(&ingress).now_or_never().unwrap().unwrap();
+    ingress
+}
+
+/// As [`start`], after the task's row has left the settings.
+fn unlisted(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
+    let mut ingress = start(bus, state);
+    Arc::get_mut(&mut ingress).unwrap().ready.clear();
     ingress
 }
 
@@ -438,7 +448,7 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
             json!({"repository":{"full_name":REPO},"action":"opened","pull_request":{"number":40}}),
         )
     };
-    delivery(&service, hook()).await.unwrap();
+    delivery(&unlisted(&bus, &state), hook()).await.unwrap();
     assert_eq!(
         bus.stored()[1].decode().unwrap().env.about.unwrap().issue,
         None
