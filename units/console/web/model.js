@@ -77,17 +77,17 @@ export function time(stamp) {
 }
 
 /** A length of time in words, its two largest parts. */
-export function length(ms) {
+export function length(ms, least = "less than a minute") {
   const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return "less than a minute";
+  if (minutes < 1) return least;
   const [days, hours, rest] = [Math.floor(minutes / 1440), Math.floor((minutes % 1440) / 60), minutes % 60];
   const parts = [[days, "d"], [hours, "h"], [rest, "min"]].filter(([n]) => n > 0);
   return parts.slice(0, 2).map(([n, unit]) => `${n} ${unit}`).join(" ");
 }
 
-export const ago = (stamp, now) => {
+export const ago = (stamp, now, least = undefined) => {
   const at = time(stamp);
-  return at === null ? "" : length(Math.max(0, now - at));
+  return at === null ? "" : length(Math.max(0, now - at), least);
 };
 
 /** A state, or a change of a timeline, in words. `reason` is `state.for`. */
