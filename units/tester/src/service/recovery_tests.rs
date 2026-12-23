@@ -121,7 +121,7 @@ async fn running_for(p: &Player, h: &dyn Hub, legacy: bool, repo: &str) -> (Valu
     ready["repo"] = repo.into();
     ready["about"] = json!({"repo":repo,"issue":12});
     let id = field(&ready, "id").unwrap();
-    let mut run = plan::repeat(h, id, &ready);
+    let mut run = plan::repeat(h, "test-a", id, &ready);
     run["status"] = "running".into();
     run["taking"] = true.into();
     if !legacy {

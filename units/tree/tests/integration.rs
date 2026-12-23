@@ -203,6 +203,47 @@ fn one_place_across_turns_and_builds() {
     );
 }
 
+/// hgl-ai#3756: a shared clone stores the host file's `clone_url`, so a fetch in a task
+/// tree with no global Git configuration reads the forge, also after the clone held
+/// another address.
+#[test]
+fn a_fetch_without_global_git_configuration_reads_the_forge() {
+    let f = Fixture::new();
+    let (mirror, mirror_seed) = testing::remote(&f.git, &f.root.join("mirror"), "demo");
+    let plain = Git::isolated(Path::new("/dev/null"));
+    let clone = f.root.join("work/clones/demo");
+    let forge = f.root.join("demo.git").display().to_string();
+    let stored = || {
+        let args = ["config", "--local", "--get", "remote.origin.url"];
+        plain.run(&clone, args).unwrap().trim().to_owned()
+    };
+    let src = dir(&f.ok(&["make"], make())).join("src");
+    assert_eq!(stored(), forge);
+
+    f.git
+        .run(
+            &clone,
+            ["remote", "set-url", "origin", mirror.to_str().unwrap()],
+        )
+        .unwrap();
+    let mut other = make();
+    other["task"]["issue"] = 13.into();
+    other["user"]["seat"]["issue"] = 13.into();
+    f.ok(&["make"], other);
+    assert_eq!(stored(), forge);
+
+    let on_forge = commit(&f.git, &f.seed, "forge", "forge", "forge");
+    f.git.run(&f.seed, ["push", "origin", "main"]).unwrap();
+    let on_mirror = commit(&f.git, &mirror_seed, "mirror", "mirror", "mirror");
+    f.git.run(&mirror_seed, ["push", "origin", "main"]).unwrap();
+    assert_ne!(on_forge, on_mirror);
+    plain.run(&src, ["fetch", "--quiet", "origin"]).unwrap();
+    let main = plain
+        .run(&src, ["rev-parse", "refs/remotes/origin/main"])
+        .unwrap();
+    assert_eq!(main.trim(), on_forge);
+}
+
 #[test]
 fn concurrent_claims_have_one_winner() {
     let f = Fixture::new();

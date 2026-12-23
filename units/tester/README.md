@@ -29,6 +29,7 @@ is false if a path left out a step (`selection`). A step that only its `on`
 left out (`trigger_skip`) keeps it true.
 
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
+Routing by host and the owner of an automatic test are new in v3 (#2678).
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
 A step's `min_jobs` is v2's too (#3076, PR #3099).
@@ -174,6 +175,43 @@ from a separate index when status exceeds 4 MiB. Shared diagnostics use
 a short reference for report paths that would be clipped or redacted.
 Pass the published source unchanged to `hgl-ai test log --step`.
 
+## A tester on each host
+
+Each host can have a tester with a hub identity of its own, `tester.<host>`
+(#2680 makes the switch, and nothing here does). `[tester] host` must be that
+host, or the start is refused. Each host file names every other tester:
+
+```toml
+[tester.peers.HOST]
+platform = "macos"   # or linux
+arch = "aarch64"     # or x86_64
+```
+
+`peers` is a setting like the figures below: read again before each use, the
+last good value kept, and shown in `health`. With the one identity `tester` it
+is not used, so it can be written before the switch. A tester that a host file
+does not name is unknown there: that host would end its artifacts as not run.
+
+- Only a tester of the artifact's OS and processor takes a new run. An SDK
+  or a tool does not count.
+- Every tester is given each build event and tick. The first able one to save
+  the run is its owner, through duplicates, a stop and a replay. The others
+  do nothing. If no known tester is able, one of them ends the run as not run.
+- A tick has one plan for each platform, `doc.tester.nightly.<tick>.<os>-<arch>`.
+  A tick that was planned under the one identity is not planned again.
+- The kit passes a request without a host to the right one: for `run` this
+  tester if it is able, else the able one with the fewest unfinished runs;
+  for `log` the one that has the log; for `again` the run's own, or an able
+  one if that cannot run it or is gone. A request that names a host that
+  cannot run the artifact is refused.
+- `test override end` and `fresh` address the run's own tester. The kit does
+  not pass an override on. One sent without a host can reach another tester,
+  which refuses it and changes nothing of the run.
+- The builder finds an artifact's owner itself, so reads name no host.
+
+A tester that is down keeps the runs that it owns until it starts again, and
+no other takes them over. A request passed to it gets no answer until then.
+
 ## Running
 
 `hgl-ai-tester test serve` uses the kit hub settings and a `[tester]`
@@ -182,8 +220,9 @@ section with `host`, `root` and `contracts`.
 default 300) is how long the builder may take to answer one read of an
 artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
 how long an ended run waits for its last progress events. The running
-service reads both again before each use, so a change needs no restart. A
-value out of range, or a file that does not load, keeps the last good ones.
+service reads both, and `peers`, again before each use, so a change needs no
+restart. A value out of range, or a file that does not load, keeps the last
+good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
 of a step whose recipe sets no `min_jobs`, while memory allows. A value out
@@ -224,4 +263,4 @@ profile and the grants of a step. It needs a checkout, so `tests.toml` does not 
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
-program on a `nats-server` from `PATH` (hgl-ai#3740).
+program, and two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).

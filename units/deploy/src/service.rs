@@ -2,7 +2,7 @@ use super::*;
 use hgl_ai_kit::{Changed, Ctx, Handled, Override, Running, Service, Unit, WayOutcome};
 use limits::Limits;
 use nkeys::KeyPair;
-use proof::{Flight, Proof, Replaced, Roll, Unprovided};
+use proof::{Cancelled, Flight, Proof, Replaced, Roll, Unprovided};
 
 #[derive(Deserialize)]
 pub struct Options {
@@ -316,15 +316,25 @@ impl Deploy {
             p.flight = None;
             p.unprovided.clear();
             if !moved {
+                let why = r.reason.as_deref().unwrap_or("the roll failed");
+                if !r.failed_builds.contains(&op.build) {
+                    let cancelled = Cancelled {
+                        build: op.build,
+                        order: p.orders,
+                        reason: format!("cancelled on {}: {why}", op.host),
+                    };
+                    p.stalled.insert(op.unit.clone(), cancelled.reason.clone());
+                    p.cancelled.insert(op.unit, cancelled);
+                }
                 if let Some(id) = request
                     && !(interrupted && p.order_again(&id))
                 {
-                    let why = r.reason.as_deref().unwrap_or("the roll failed");
                     p.close(&id, why, &stamp(h));
                 }
                 p.blocked.clone_from(&r.reason);
                 return Ok(());
             }
+            p.cancelled.remove(&op.unit);
             p.rolled(&op, request.as_deref(), &hosts, &stamp(h));
         }
         p.close_requests(&hosts, h.clock().now());
@@ -402,6 +412,25 @@ impl Deploy {
                         p.close(id, reason, &stamp(h));
                         bail!(reason);
                     }
+                    // The next tick would undo it for what the fleet wants.
+                    if p.wanted.get(&op.unit) != Some(&op.version)
+                        && hosts.iter().any(|(name, host)| {
+                            *name != op.host
+                                && host
+                                    .units
+                                    .get(&op.unit)
+                                    .is_some_and(|rec| rec.installed.as_ref() != Some(&op.version))
+                        })
+                        && pin(&rules, &op.unit, &stamp(h))
+                            .is_none_or(|pin| pin["version"] != op.version)
+                    {
+                        let reason = format!(
+                            "other hosts want another version, pin {} at {} first",
+                            op.unit, op.version
+                        );
+                        p.close(id, &reason, &stamp(h));
+                        bail!(reason);
+                    }
                 }
                 if hosts
                     .iter()
@@ -470,6 +499,7 @@ impl Deploy {
         };
         let orders = prune::next_order(p, &hosts)?;
         // Finish a partially rolled unit before considering its successors.
+        // One whose order was cancelled lets every other unit go first.
         let mut jobs = Vec::new();
         for (unit, version) in targets {
             let req = request.as_ref().filter(|(_, r)| r.unit == unit);
@@ -485,17 +515,28 @@ impl Deploy {
                         .builds
                 }
             };
-            let started = hosts.iter().any(|(name, host)| {
-                signed_target.is_none_or(|op| op.host == *name)
-                    && host.units.get(&unit).is_some_and(|r| {
-                        r.installed.as_ref() == Some(&version)
-                            && builds.get(&host.platform) == Some(&r.build)
-                    })
-            });
-            jobs.push((started, unit, version, req, builds));
+            let done: Vec<_> = hosts
+                .iter()
+                .filter(|(name, _)| signed_target.is_none_or(|op| op.host == **name))
+                .filter_map(|(_, host)| {
+                    let r = host.units.get(&unit)?;
+                    let same = r.installed.as_ref() == Some(&version);
+                    Some(same && builds.get(&host.platform) == Some(&r.build))
+                })
+                .collect();
+            let started = done.contains(&true);
+            let mut cancelled = 0;
+            if let Some(last) = p.cancelled.get(&unit)
+                && done.contains(&false)
+                && builds.values().any(|build| *build == last.build)
+            {
+                cancelled = last.order;
+                p.stalled.insert(unit.clone(), last.reason.clone());
+            }
+            jobs.push((cancelled, started, unit, version, req, builds));
         }
-        jobs.sort_by_key(|(started, ..)| !*started);
-        for (started, unit, version, req, builds) in jobs {
+        jobs.sort_by_key(|(cancelled, started, ..)| (*cancelled, !*started));
+        for (_, started, unit, version, req, builds) in jobs {
             let roll = req.map(|(_, r)| r);
             let mut pending = false;
             for (name, host) in &hosts {
@@ -921,14 +962,20 @@ impl Proof<'_> {
     }
 }
 
+/// The pin of a unit, if it is in force.
+fn pin<'r>(rules: &'r Value, unit: &str, now: &str) -> Option<&'r Value> {
+    let pin = rules["pins"].get(unit).filter(|pin| !pin.is_null())?;
+    let ended = pin["until"].as_str().is_some_and(|end| end <= now);
+    (!ended).then_some(pin)
+}
+
 pub(crate) fn allowed(op: &Operation, r: &Record, rules: &Value, now: &str) -> Result<()> {
     ensure!(
         !r.failed_builds.contains(&op.build),
         "{} failed before",
         op.build
     );
-    let pin = &rules["pins"][&op.unit];
-    if !pin.is_null() && pin["until"].as_str().is_none_or(|end| end > now) {
+    if let Some(pin) = pin(rules, &op.unit, now) {
         ensure!(
             pin["version"] == op.version && (pin["build"].is_null() || pin["build"] == op.build),
             "{} pinned",

@@ -72,10 +72,17 @@ struct BuilderListing<'a> {
     missing_tools: Vec<BuilderMissingTools>,
 }
 
+/// The address a builder's clone of `repo` stores and fetches: its `[forge]` profile's, also
+/// for a repository that `github.repos` does not list (hgl-ai#3756). The `[github]` address
+/// is for a configuration in which no profile serves `repo`.
 pub(super) fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
-    cfg.resolve_forge_repo(repo)
-        .map(|resolved| resolved.clone_url)
-        .unwrap_or_else(|_| cfg.github.clone_url_for(repo))
+    cfg.forge
+        .as_ref()
+        .and_then(|forge| forge.resolve_repo(repo).ok())
+        .map_or_else(
+            || cfg.github.clone_url_for(repo),
+            |resolved| resolved.clone_url,
+        )
 }
 
 /// GitHub's word on whether a pull request is merged or closed, which alone lets a builder

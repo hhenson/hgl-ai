@@ -51,6 +51,23 @@
           "landing"
         ]
       }
+    },
+    {
+      "event": "evt.coordinator.decision",
+      "when": {
+        "action": [
+          "escalate"
+        ],
+        "state": [
+          "applied"
+        ]
+      }
+    },
+    {
+      "event": "evt.deploy.rolled_back"
+    },
+    {
+      "event": "evt.receiver.report"
     }
   ],
   "fleet": {

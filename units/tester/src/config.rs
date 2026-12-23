@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Builder {
@@ -27,6 +27,31 @@ impl Builder {
         Ok(jobs)
     }
 }
+/// What a tester runs: the OS and CPU of the artifacts, as builds name them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    pub platform: String,
+    pub arch: String,
+}
+impl Peer {
+    pub fn here() -> Self {
+        Self {
+            platform: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+        }
+    }
+    /// Whether it runs the tests of `v`, a build or a run.
+    pub fn runs(&self, v: &serde_json::Value) -> bool {
+        v["platform"] == *self.platform && v["arch"] == *self.arch
+    }
+}
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.platform, self.arch)
+    }
+}
+
 /// The figures that the running service follows. It reads them again from
 /// `[tester]` of the host file before each use.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -36,12 +61,16 @@ pub struct Figures {
     pub artifact_wait_seconds: u32,
     /// How long a run that has ended waits for its last progress events.
     pub progress_wait_seconds: u32,
+    /// The testers on the other hosts, by the host in their hub identity.
+    /// They count only where this tester's own identity names its host.
+    pub peers: BTreeMap<String, Peer>,
 }
 impl Default for Figures {
     fn default() -> Self {
         Self {
             artifact_wait_seconds: 300,
             progress_wait_seconds: 5,
+            peers: BTreeMap::new(),
         }
     }
 }
@@ -53,6 +82,17 @@ impl Figures {
         if self.progress_wait_seconds > 600 {
             return Err("progress_wait_seconds is not 0 to 600".into());
         }
+        for (host, peer) in &self.peers {
+            if !hgl_ai_kit::hub::is_host(host) {
+                return Err("peers has an invalid host".into());
+            }
+            // A name that no build has would leave its artifacts untested.
+            if !matches!(peer.platform.as_str(), "linux" | "macos")
+                || !matches!(peer.arch.as_str(), "x86_64" | "aarch64")
+            {
+                return Err(format!("peers.{host} has an unknown platform or arch"));
+            }
+        }
         Ok(())
     }
 }
@@ -61,11 +101,16 @@ impl std::fmt::Display for Figures {
         let Self {
             artifact_wait_seconds: artifact,
             progress_wait_seconds: progress,
+            peers,
         } = self;
         write!(
             f,
             "artifact_wait_seconds={artifact} progress_wait_seconds={progress}"
-        )
+        )?;
+        for (host, peer) in peers {
+            write!(f, " peers.{host}={peer}")?;
+        }
+        Ok(())
     }
 }
 pub fn parse_duration(s: &str) -> Option<Duration> {
@@ -91,4 +136,23 @@ fn the_least_jobs_of_a_step_are_a_setting() {
     }
     let refused = read("step_min_jobs=1025").unwrap_err().to_string();
     assert!(refused.contains("resources.step_min_jobs"), "{refused}");
+}
+
+#[test]
+fn a_peer_has_a_host_a_platform_and_a_processor_that_builds_name() {
+    let read = |text: &str| {
+        let figures: Figures = toml::from_str(text).map_err(|e| e.to_string())?;
+        figures.check().map(|()| figures.to_string())
+    };
+    assert!(!read("").unwrap().contains("peers"));
+    let good = read("[peers.test-b]\nplatform='macos'\narch='aarch64'\n").unwrap();
+    assert!(good.ends_with(" peers.test-b=macos-aarch64"), "{good}");
+    for bad in [
+        "[peers.test-b]\nplatform='darwin'\narch='aarch64'\n",
+        "[peers.test-b]\nplatform='macos'\narch='arm64'\n",
+        "[peers.\"test.b\"]\nplatform='macos'\narch='aarch64'\n",
+        "[peers.test-b]\nplatform='macos'\n",
+    ] {
+        read(bad).unwrap_err();
+    }
 }

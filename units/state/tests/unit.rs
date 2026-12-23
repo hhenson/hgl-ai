@@ -6671,3 +6671,110 @@ async fn a_late_push_after_a_close_keeps_the_closing_head() {
         assert_eq!(get(&c, "pr.demo.18").await["head"], a);
     }
 }
+
+const HELD: &str = "held by the pull request's label hold";
+// The record as a detail: one line for a person, with its quote escaped.
+const HELD_DETAIL: &str = r"held by the pull request\'s label hold";
+
+// A status of demo#18 with a place in the queue. The named lines get the
+// status given, and every other line holds.
+fn landing_status(outcome: &str, lines: &[(&str, &str, &str)]) -> Value {
+    let head = "a".repeat(40);
+    let mut v = example("evt.lander.status.v1", "missing-gate");
+    v["env"]["about"] = json!({"repo":"demo","pr":18,"head":head});
+    v["body"]["repo"] = json!("demo");
+    v["body"]["pr"] = json!(18);
+    v["body"]["head"] = json!(head);
+    v["body"]["outcome"] = json!(outcome);
+    v["body"]["queue"] = json!({"place":1,"of":2});
+    for line in v["body"]["lines"].as_array_mut().unwrap() {
+        line["status"] = json!("holds");
+        line["record"] = json!("ok");
+        for (name, status, record) in lines {
+            if line["name"] == *name {
+                line["status"] = json!(status);
+                line["record"] = json!(record);
+            }
+        }
+    }
+    v
+}
+
+#[tokio::test]
+async fn a_held_landing_waits_on_the_hold_until_a_status_without_it() {
+    let gate = ("gate", "missing", "not asked");
+    let review = ("receipt", "missing", "no receipt");
+    let held = ("holds", "fails", HELD);
+    // The task's own wait for a review is there in each case.
+    for (missing, on) in [(gate, "gate"), (review, "review")] {
+        for outcome in ["fails", "not_ready"] {
+            let (_, c) = context();
+            let p = Projector::default();
+            apply(&p, &c, ready(18, &"a".repeat(40)), 1).await;
+            assert_eq!(get(&c, "task.demo.17").await["state"]["for"], "review");
+            let hold = landing_status(outcome, &[missing, held]);
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, hold.clone(), 2).await;
+                let task = get(&c, "task.demo.17").await;
+                assert_eq!(task["state"]["name"], "WAITING");
+                assert_eq!(task["state"]["for"], "hold");
+                assert_eq!(task["state"]["detail"], HELD_DETAIL);
+                assert_eq!(task["waits"]["on"], "hold");
+                let pr = get(&c, "pr.demo.18").await;
+                assert_eq!(pr["waits"]["on"], "hold");
+                assert_eq!(pr["waits"]["detail"], HELD_DETAIL);
+            }
+            apply(&p, &c, landing_status("not_ready", &[missing]), 3).await;
+            assert_eq!(get(&c, "task.demo.17").await["state"]["for"], "review");
+            let pr = get(&c, "pr.demo.18").await;
+            assert_eq!(pr["waits"]["on"], on);
+            assert_eq!(pr["waits"]["detail"], missing.2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_held_landing_goes_before_the_queue_but_an_unjudged_hold_does_not() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let gate = ("gate", "missing", "not asked");
+    let mut link = forge_pr_at("opened", &"a".repeat(40));
+    link["env"]["about"]["issue"] = json!(17);
+    apply(&p, &c, link, 1).await;
+    let mut seq = 1;
+    for (line, task, pr) in [
+        (("holds", "fails", HELD), "hold", "hold"),
+        (("holds", "missing", "not judged"), "queue", "gate"),
+        (("holds", "fails", HELD), "hold", "hold"),
+        (("holds", "holds", "ok"), "queue", "gate"),
+    ] {
+        seq += 1;
+        apply(&p, &c, landing_status("not_ready", &[gate, line]), seq).await;
+        assert_eq!(get(&c, "task.demo.17").await["state"]["for"], task);
+        assert_eq!(get(&c, "pr.demo.18").await["waits"]["on"], pr);
+    }
+}
+
+#[tokio::test]
+async fn a_held_landing_goes_before_a_gate_that_was_not_run() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let held = landing_status("not_ready", &[("holds", "fails", HELD)]);
+    let mut attempt = example("evt.builder.not_run.v1", "no-builder");
+    attempt["env"]["about"] = held["env"]["about"].clone();
+    attempt["body"]["repo"] = json!("demo");
+    attempt["body"]["head"] = held["body"]["head"].clone();
+    attempt["body"]["base_sha"] = held["body"]["main"].clone();
+    apply(&p, &c, ready(18, &"a".repeat(40)), 1).await;
+    apply(&p, &c, held, 2).await;
+    apply(&p, &c, attempt, 3).await;
+    let pr = get(&c, "pr.demo.18").await;
+    assert_eq!(pr["waits"]["on"], "hold");
+    assert!(pr["waits"].get("result").is_none());
+    assert_eq!(get(&c, "task.demo.17").await["state"]["for"], "hold");
+    let gate = ("gate", "missing", "not run");
+    apply(&p, &c, landing_status("not_ready", &[gate]), 4).await;
+    let pr = get(&c, "pr.demo.18").await;
+    assert_eq!(pr["waits"]["on"], "gate");
+    assert_eq!(pr["waits"]["result"], "not-run");
+}

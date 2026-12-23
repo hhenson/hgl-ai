@@ -30,8 +30,15 @@ fn shape(doc: &mut Value, how: &str) {
             rows[last]["trigger_skip"] = json!(how);
         }
         "landed-recipe" => {
-            rows[last]["status"] = json!("skipped");
-            rows[last]["reason"] = json!("left out by the landed recipe");
+            // The builder's test writes this row.
+            let build = example(
+                "builder/doc.builder.build.v2.examples/ok/gate-step-left-out-by-landed-recipe",
+            );
+            let mut steps = build["steps"].as_array().unwrap().iter();
+            let left_out = steps.find(|row| row["status"] == "skipped").unwrap();
+            let name = rows[last]["name"].take();
+            rows[last] = left_out.clone();
+            rows[last]["name"] = name;
         }
         "without" => {
             rows[last]["status"] = json!("skipped");
