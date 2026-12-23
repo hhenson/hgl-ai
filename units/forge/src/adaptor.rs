@@ -441,6 +441,12 @@ async fn record_delivery(
         }
     }
     let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
+    // These two have the live issue now, and a comment has the one of its own time.
+    if matches!(delivery, Delivery::Issue | Delivery::IssueLabel)
+        && payload["issue"]["state"] == "closed"
+    {
+        ingress.landings.closed(&repo.repo, number);
+    }
     let events = ingress
         .observations(
             repo,

@@ -220,6 +220,7 @@ impl Ingress {
                 .map(|item| item["number"].as_u64().filter(|n| *n > 0))
                 .collect::<Option<BTreeSet<_>>>()
                 .ok_or_else(|| invalid("invalid open issue number"))?;
+            self.landings.listed(&repo.repo, &listed);
             for item in &rows {
                 if item["pull_request"].is_object()
                     && let Some(number) = item["number"].as_u64()
@@ -389,6 +390,9 @@ impl Ingress {
             Some((before, row)) if before == revision().await? => row,
             _ => fetch().await?,
         };
+        if issue["number"] == number && issue["state"] == "closed" {
+            self.landings.closed(&repo.repo, number);
+        }
         let pull = issue["pull_request"].is_object();
         if pull {
             // Its read waits for this lock, so it follows the snapshot.
