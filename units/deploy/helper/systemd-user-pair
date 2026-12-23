@@ -1,0 +1,65 @@
+#!/usr/bin/env -S -i /bin/sh
+# Fixed pair of ONE login's user manager. Install supplies the files that
+# systemd-pair needs and a root-owned `service-user`: the login's name and UID.
+set -efu
+case $0 in /*/systemd-user-pair) base=${0%/*} ;; *) exit 2 ;; esac
+. "$base/common.sh"
+
+protected "$base/service-user" f
+name= uid= extra=
+read -r name uid extra < "$base/service-user" || [ -n "$uid" ]
+account "$name"
+case $uid in ''|0*|*[!0-9]*) die 'bad service UID' ;; esac
+[ -z "$extra" ] || die 'bad service-user'
+# A name that was given to another login has no right to this pair.
+[ "$(/usr/bin/id -u "$name")" = "$uid" ] || die "$name is not UID $uid"
+gid=$(/usr/bin/id -g "$name")
+scope=--user
+where="the user manager of $name"
+
+# The system manager says whether this login has a manager. What the login's
+# own directory holds proves nothing.
+/usr/bin/systemctl --system is-active --quiet "user@$uid.service" || die "$where does not run"
+runtime=/run/user/$uid
+[ ! -L "$runtime" ] && [ "$(/usr/bin/stat -c %u:%a "$runtime")" = "$uid:700" ] ||
+    die "unsafe $runtime"
+
+# How long one verb can take in all. The login decides how long its services
+# take, and must not hold the lock of a root process for good. The file is
+# read at each use. A bad one leaves the last good value in force.
+default=540
+seconds=$(/usr/bin/cat "$state/manager_seconds" 2>/dev/null) || seconds=$default
+limit="$seconds seconds"
+if [ -e "$base/manager_seconds" ]; then
+    protected "$base/manager_seconds" f
+    wanted=$(/usr/bin/head -c 32 "$base/manager_seconds")
+    case $wanted in
+        ''|0*|*[!0-9]*|??????*) limit="$limit (manager_seconds refused: 1 to 99999)" ;;
+        "$seconds") ;;
+        *)
+            printf '%s\n' "$wanted" > "$state/manager_seconds.tmp"
+            /usr/bin/mv -Tf "$state/manager_seconds.tmp" "$state/manager_seconds"
+            seconds=$wanted limit="$wanted seconds" ;;
+    esac
+else
+    /usr/bin/rm -f "$state/manager_seconds"
+    seconds=$default limit="$default seconds"
+fi
+uptime() { read -r now rest < /proc/uptime; now=${now%.*}; }
+uptime
+end=$((now + seconds))
+
+# As the login, with none of root's rights, groups, open files, terminal or
+# environment. The login can take over its own processes, so they get nothing
+# of the helper's to keep: not its lock, its output or its session.
+run() {
+    uptime
+    [ "$now" -lt "$end" ] || return 124
+    /usr/bin/setsid --wait /usr/bin/timeout --kill-after=5 "$((end - now))" \
+        /usr/bin/env -i PATH=/usr/bin:/bin "XDG_RUNTIME_DIR=$runtime" \
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" \
+        /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+        --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- \
+        "$@" </dev/null >/dev/null 2>&1 8<&- 9<&-
+}
+. "$base/pair.sh"
