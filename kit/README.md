@@ -206,6 +206,9 @@ ready_every = "5s"   # the default; from 1s to 60s
   service starts has it. A program with a `main` of its own passes it on; systemd drops what
   such a child sends (`NotifyAccess=main`, the default of `Type=notify`).
 - `Service::notify_socket` gives a test its own socket.
+- A program that runs without a `Service`, such as deploy's agent, awaits
+  `service::tell_ready` beside its work, once it does that work. It asks no health. A notice
+  that cannot be sent is logged and tried again every `ready_every`.
 
 ## Tests from a pack
 
