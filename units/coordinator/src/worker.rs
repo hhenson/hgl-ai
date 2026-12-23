@@ -704,7 +704,12 @@ impl Pool<'_> {
             let plan = self.can_land_all(&active, w, class, binding, current.is_none());
             option.aside.extend(plan.err().map(String::from));
         }
-        options.sort_by_key(|c| c.aside.len());
+        // A host whose bridge does not answer comes last here too: the task
+        // would hold a place until it does.
+        options.sort_by_key(|c| {
+            let silent = s.silent.contains(&c.binding.host) && Some(&c.binding) != current;
+            (silent, c.aside.len())
+        });
         let Candidate {
             binding,
             aside: own,
@@ -870,6 +875,7 @@ impl Pool<'_> {
         active: &BTreeSet<Task>,
         filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, Refusal>,
     ) -> Result<Recommendation, Refusal> {
+        let s = self.snapshot;
         let start = w.role == "impl" && request == Request::Bind;
         let counts = self.counts(w, &BTreeSet::new());
         let writers = if review(&w.role) {
@@ -899,6 +905,27 @@ impl Pool<'_> {
         if !eligible.is_empty() {
             eligible = filter(eligible).map_err(ordered)?;
         }
+        // A host whose bridge does not answer takes no new task, which would
+        // hold a place for nothing. A task in hand has its place, so there such
+        // a host only comes last. The binding in force needs no bind.
+        let current = s.workers.get(w).filter(|h| !h.cleared);
+        let current = current.and_then(|h| h.current.as_ref());
+        let (silent, mut answers): (Vec<_>, Vec<_>) = eligible
+            .into_iter()
+            .partition(|b| s.silent.contains(&b.host) && Some(b) != current);
+        if start {
+            passed.extend(silent.into_iter().map(|b| {
+                let login = b.account.as_deref().unwrap_or_default();
+                let why = format!("{login}: the bridge of {} does not answer", b.host);
+                Passed {
+                    why: Refusal::new(Cause::Hold, why),
+                    binding: Some(b),
+                }
+            }));
+        } else {
+            answers.extend(silent);
+        }
+        let eligible = answers;
         let mut best = None;
         let mut refused = Vec::new();
         for binding in eligible {

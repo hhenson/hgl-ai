@@ -277,6 +277,10 @@ impl ForgejoForge {
     /// would look whole: at the size of a page, the next page is asked for too. That page
     /// can have rows of a whole list, since Forgejo leaves out hidden rows after it cuts
     /// the pages. Only a row that is not in the list counts.
+    ///
+    /// The limit of this check: a list that is cut and also has hidden rows is shorter
+    /// than a page, and is taken as whole. Forgejo 15 does not cut page zero, and to ask
+    /// for the next page of every short timeline would double the reads of nearly all.
     async fn timeline_opt(&self, issue: &str) -> Result<Option<Vec<Value>>> {
         let whole = format!("{issue}/timeline?page=0");
         let Some(rows) = self.timeline_rows(&whole).await? else {

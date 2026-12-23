@@ -77,7 +77,7 @@ async fn a_pin_takeover_settles_the_reviewers_lost_bind_first() {
                 .await;
             p.clock.set(binds(&p)[0].env.until.unwrap());
         });
-        assert!(matches!(result, Handled::Stuck(_)));
+        assert_eq!(result, Handled::Done);
         let first = binds(&p)[0].clone();
         assert_eq!(first.body["model"], CARBON);
         let failed = refused(10, "BLOCKED", "checks_failed");

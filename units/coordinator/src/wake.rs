@@ -256,13 +256,14 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Wake each parked row, each ask and operator's step that is due again,
+/// Wake each parked row, each ask, bind and operator's step that is due again,
 /// and the tasks that wait for an allowance.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     tokio::select! {
         ended = folds(hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
+        ended = crate::again::watch(&crate::again::BIND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::RUN, hub.clone()) => ended,
         ended = crate::allowance::watch(hub) => ended,
     }

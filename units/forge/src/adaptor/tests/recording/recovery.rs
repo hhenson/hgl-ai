@@ -390,6 +390,20 @@ async fn a_timeline_of_exactly_a_page_is_whole_only_if_the_next_page_has_nothing
     }
 }
 
+/// The limit that `timeline_opt` states: with a row hidden, a cut list has no size of a
+/// page, and nothing more is asked.
+#[tokio::test(start_paused = true)]
+async fn a_timeline_of_another_size_than_a_page_takes_one_read() {
+    let whole = format!("{ISSUE}/timeline?page=0");
+    for size in [1, 29, 31, 49, 51] {
+        let rows = json!(remarks(1..size + 1)).to_string();
+        let script = Arc::new(Scripted::new(API).ok(&whole, &rows));
+        let read = provider(script.clone()).timeline(ISSUE).await.unwrap();
+        assert_eq!(read.len() as u64, size);
+        assert_eq!(script.calls(), [whole.as_str()], "{size}");
+    }
+}
+
 #[test]
 fn only_subscriptions_with_events_are_admitted() {
     assert!(!Delivery::supports_subscription("push"));
