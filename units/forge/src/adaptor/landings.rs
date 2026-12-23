@@ -416,21 +416,26 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     if let Some((repo, _)) = ours(ingress, &landed) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
-        // One that was left open has no closure to state (#3707).
-        if let Some(issue) = landed.issue.filter(|_| !landed.left_open) {
+        // One that was left open can have been opened again before it was settled.
+        if let Some(issue) = landed.issue {
             ingress.defer(repo, issue);
         }
     }
     Ok(())
 }
 
-/// Whether this open issue has been open since its last landing. To state it as opened
-/// would queue the landed task again (#3716).
+/// Whether this open issue has been open since its last landing, or that is not settled
+/// yet: then it is read again. To state it as opened would queue the landed task again
+/// (#3716).
 pub(super) async fn left_open(
     ingress: &Ingress,
     repo: &ForgejoForge,
     issue: u64,
 ) -> crate::Result<bool> {
+    // In this order: a landing is among the last ones before it is no longer held.
+    if ingress.landings.holds(&repo.repo, issue) {
+        return Ok(true);
+    }
     let Some(landed) = ingress.landings.last(&repo.repo, issue) else {
         return Ok(false);
     };

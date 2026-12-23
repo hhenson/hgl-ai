@@ -238,7 +238,7 @@ async fn an_issue_that_a_landing_leaves_open_is_not_reported_as_opened_again() {
         assert_eq!(rig.written(), [COMMENT, PULL]);
         let read = rig.read_again().await;
         assert_eq!(rig.openings(), 1);
-        assert_eq!(read, if by_hand { vec![12, 40] } else { vec![40] });
+        assert_eq!(read, [12, 40]);
     }
 }
 
@@ -311,6 +311,54 @@ async fn the_start_that_settles_a_landing_tells_a_reopening_from_an_issue_left_o
         assert_eq!(rig.states(), ["closed", "open"]);
         rig.ingress.reconcile().await.unwrap();
         assert_eq!(rig.openings(), 1 + usize::from(reopened));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_before_the_landing_is_settled_states_no_opening() {
+    for reopened in [false, true] {
+        let rig = Rig::bound().await;
+        rig.ingress.reconcile().await.unwrap();
+        rig.forge(|f| {
+            f.issue_timeline = json!([says(5, "none")]);
+            f.write_answers = vec![Some(503)];
+            let close = turn(82, "close", DATE);
+            f.timeline.as_array_mut().unwrap().push(close);
+        });
+        rig.hear(event(Some(12))).await;
+        assert!(rig.ingress.landings.holds("demo", 12));
+        rig.forge(|f| {
+            f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+            if reopened {
+                let rows = f.issue_timeline.as_array_mut().unwrap();
+                rows.extend([turn(6, "close", AFTER), turn(7, "reopen", AFTER)]);
+            }
+        });
+        // As a refresh does that the start left.
+        let repo = rig.ingress.repos.values().next().unwrap();
+        rig.ingress.defer(repo, 12);
+        assert_eq!(rig.read_again().await, [12]);
+        assert_eq!(rig.openings(), 1);
+        rig.later().await;
+        assert!(!rig.ingress.landings.holds("demo", 12));
+        assert_eq!(rig.read_again().await, [12, 40]);
+        assert_eq!(rig.openings(), 1 + usize::from(reopened));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_operators_read_states_an_issue_left_open() {
+    let rig = Rig::bound().await;
+    rig.ingress.reconcile().await.unwrap();
+    rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+    rig.hear(event(Some(12))).await;
+    rig.forge(|f| f.issue["updated_at"] = json!("2026-12-23T05:00:00Z"));
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    for (request, openings) in [(None, 1), (Some("read-1"), 2)] {
+        let read = rig.ingress.read(hub, repo, 12, request).await;
+        assert_eq!(read, Ok(()));
+        assert_eq!(rig.openings(), openings);
     }
 }
 

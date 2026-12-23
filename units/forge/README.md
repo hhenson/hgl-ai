@@ -384,9 +384,11 @@ the task waits for a new Ready.
 - An issue that the landing leaves open is not stated as opened by a later start or
   repeated read, whatever else changes on it: the coordinator would queue the landed task
   again. It is stated once the issue's timeline has a reopening since the landing, also
-  one from while the adaptor was away. The times are the lander's and the forge's, so
-  their clocks must agree. A document from before #3716 has no time of the landing: the
-  time of its last write counts. The override `read` states the issue in any case.
+  one from while the adaptor was away. Until the landing is settled such a read states no
+  opening at all, and the issue is read again after that. The times are the lander's and
+  the forge's, so their clocks must agree. A document from before #3716 has no time of the
+  landing: the time of its last write counts. The override `read` states the issue in any
+  case.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves
