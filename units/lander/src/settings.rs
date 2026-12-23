@@ -3,6 +3,7 @@
 //! last good one. Health shows what is in force. The hub connection alone is
 //! made once.
 use crate::git::{GitAuth, GitEndpoint};
+use crate::review_judge::Limits;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::settings::{HubSettings, expand, load_from};
 use serde::Deserialize;
@@ -89,12 +90,23 @@ pub struct Figures {
     /// The share of them that the hub may refuse before health warns.
     pub attempts_hub_percent: u32,
     /// How many stage assignments the judge tries on one path of the review
-    /// policy. The key, default and range of `[coordinator.tuning]`.
+    /// policy. This and the four below have the key, default and range of
+    /// `[coordinator.tuning]`.
     pub review_search_limit: usize,
+    /// Bytes of a seat, model or other value, or a list of them, in the
+    /// judge's text.
+    pub review_value_bytes: usize,
+    /// Bytes of one reason in the judge's text.
+    pub review_reason_bytes: usize,
+    /// Bytes of an id quoted from review rows that are refused.
+    pub policy_id_bytes: usize,
+    /// Bytes of the decoder's error for review rows it cannot read.
+    pub policy_error_bytes: usize,
 }
 
 impl Default for Figures {
     fn default() -> Self {
+        let judge = Limits::default();
         Self {
             lease_seconds: 120,
             lease_refreshes: 3,
@@ -107,7 +119,11 @@ impl Default for Figures {
             page_bytes: 128 << 10,
             attempts_counted: 20,
             attempts_hub_percent: 10,
-            review_search_limit: crate::review_judge::SEARCH_LIMIT,
+            review_search_limit: judge.search,
+            review_value_bytes: judge.value_bytes,
+            review_reason_bytes: judge.reason_bytes,
+            policy_id_bytes: judge.policy_id_bytes,
+            policy_error_bytes: judge.policy_error_bytes,
         }
     }
 }
@@ -146,7 +162,28 @@ impl Figures {
             (1..=10_000_000).contains(&self.review_search_limit),
             "review_search_limit is not from 1 to 10000000"
         );
+        for (name, value) in [
+            ("review_value_bytes", self.review_value_bytes),
+            ("review_reason_bytes", self.review_reason_bytes),
+            ("policy_id_bytes", self.policy_id_bytes),
+            ("policy_error_bytes", self.policy_error_bytes),
+        ] {
+            ensure!(
+                (16..=16_384).contains(&value),
+                "{name} is not from 16 to 16384"
+            );
+        }
         Ok(())
+    }
+
+    pub(crate) fn review(&self) -> Limits {
+        Limits {
+            search: self.review_search_limit,
+            value_bytes: self.review_value_bytes,
+            reason_bytes: self.review_reason_bytes,
+            policy_id_bytes: self.policy_id_bytes,
+            policy_error_bytes: self.policy_error_bytes,
+        }
     }
 
     fn line(&self) -> String {
@@ -154,7 +191,8 @@ impl Figures {
             "lease_seconds {}, lease_refreshes {}, lease_retries {}, retry_seconds {}, \
              recheck_seconds {}, ask_seconds {}, risk_seconds {}, git_seconds {}, \
              page_bytes {}, attempts_counted {}, attempts_hub_percent {}, \
-             review_search_limit {}",
+             review_search_limit {}, review_value_bytes {}, review_reason_bytes {}, \
+             policy_id_bytes {}, policy_error_bytes {}",
             self.lease_seconds,
             self.lease_refreshes,
             self.lease_retries,
@@ -166,7 +204,11 @@ impl Figures {
             self.page_bytes,
             self.attempts_counted,
             self.attempts_hub_percent,
-            self.review_search_limit
+            self.review_search_limit,
+            self.review_value_bytes,
+            self.review_reason_bytes,
+            self.policy_id_bytes,
+            self.policy_error_bytes
         )
     }
 }
@@ -324,6 +366,42 @@ mod tests {
             let (line, why) = live.shown();
             assert!(line.contains("review_search_limit 500"), "{line}");
             assert!(why.is_some(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_judges_text_limits_have_the_coordinators_defaults_and_ranges() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), FILE)?;
+        let live = Live::open(file.path())?;
+        assert_eq!(live.current().figures.review(), Limits::default());
+        type Slot = fn(&Limits) -> usize;
+        let keys: [(&str, usize, Slot); 4] = [
+            ("review_value_bytes", 128, |l| l.value_bytes),
+            ("review_reason_bytes", 256, |l| l.reason_bytes),
+            ("policy_id_bytes", 80, |l| l.policy_id_bytes),
+            ("policy_error_bytes", 512, |l| l.policy_error_bytes),
+        ];
+        for (key, default, slot) in keys {
+            let write = |n: &str| {
+                let figures = format!("[lander.figures]\n{key}={n}\n");
+                std::fs::write(file.path(), format!("{FILE}{figures}"))
+            };
+            std::fs::write(file.path(), FILE)?;
+            assert_eq!(slot(&live.current().figures.review()), default, "{key}");
+            for good in [16, 16_384, 77] {
+                write(&good.to_string())?;
+                assert_eq!(slot(&live.current().figures.review()), good, "{key}");
+                assert!(live.shown().1.is_none(), "{key} {good}");
+            }
+            for bad in ["15", "16385", "-1", "'99'"] {
+                write(bad)?;
+                assert_eq!(slot(&live.current().figures.review()), 77, "{key} {bad}");
+                let (line, why) = live.shown();
+                assert!(line.contains(&format!("{key} 77")), "{line}");
+                assert!(why.is_some(), "{key} {bad}");
+            }
         }
         Ok(())
     }

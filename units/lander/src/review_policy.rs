@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use crate::review_facts::{Carry, Proof};
+use crate::review_judge::Limits;
 
 /// Longest document text.
 pub const MAX_TEXT: usize = 32 << 10;
@@ -241,19 +242,22 @@ pub struct Policy {
     pub rule: Vec<Rule>,
 }
 
-pub(crate) fn check_id(what: &str, id: &str) -> Result<(), String> {
-    let ok = !id.is_empty()
+pub(crate) fn is_id(id: &str) -> bool {
+    !id.is_empty()
         && id.len() <= MAX_ID
         && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
-    if ok {
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn check_id(what: &str, id: &str, limits: &Limits) -> Result<(), String> {
+    if is_id(id) {
         Ok(())
     } else {
         Err(format!(
             "{what} id `{}` is not 1 to {MAX_ID} of [A-Za-z0-9._-], starting alphanumeric",
-            crate::redact::single_line(id, 80)
+            limits.policy_id(id)
         ))
     }
 }
@@ -287,26 +291,27 @@ impl Policy {
         {
             return Err("review policy: text has control characters".into());
         }
-        let bad = |e: String| format!("review policy: {}", crate::redact::single_line(&e, 512));
+        let limits = Limits::default();
+        let bad = |e: String| format!("review policy: {}", limits.policy_error(&e));
         let table: toml::Table = toml::from_str(text).map_err(|e| bad(e.to_string()))?;
-        Self::decode(&serde_json::to_value(table).map_err(|e| bad(e.to_string()))?)
+        Self::decode(
+            &serde_json::to_value(table).map_err(|e| bad(e.to_string()))?,
+            &limits,
+        )
     }
 
-    fn decode(raw: &Value) -> Result<Self, String> {
-        check_shape(raw).map_err(|e| format!("review policy: {e}"))?;
-        let p = Self::deserialize(raw).map_err(|e| {
-            format!(
-                "review policy: {}",
-                crate::redact::single_line(&e.to_string(), 512)
-            )
-        })?;
-        p.validate().map_err(|e| format!("review policy: {e}"))?;
+    fn decode(raw: &Value, limits: &Limits) -> Result<Self, String> {
+        check_shape(raw, limits).map_err(|e| format!("review policy: {e}"))?;
+        let p = Self::deserialize(raw)
+            .map_err(|e| format!("review policy: {}", limits.policy_error(&e.to_string())))?;
+        p.validate(limits)
+            .map_err(|e| format!("review policy: {e}"))?;
         Ok(p)
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self, limits: &Limits) -> Result<(), String> {
         for (name, r) in &self.reviewers {
-            check_id("reviewer group", name)?;
+            check_id("reviewer group", name, limits)?;
             for (k, globs) in r.keys() {
                 check_globs(&format!("reviewers.{name}"), k, globs)?;
             }
@@ -316,7 +321,7 @@ impl Policy {
         }
         let mut rules = BTreeSet::new();
         for rule in &self.rule {
-            check_id("rule", &rule.id)?;
+            check_id("rule", &rule.id, limits)?;
             if !rules.insert(rule.id.as_str()) {
                 return Err(format!("rule {} appears twice", rule.id));
             }
@@ -329,23 +334,23 @@ impl Policy {
             let mut paths = BTreeSet::new();
             for path in &rule.path {
                 let at = format!("rule {}, path {}", rule.id, path.id);
-                check_id("path", &path.id)?;
+                check_id("path", &path.id, limits)?;
                 if !paths.insert(path.id.as_str()) {
                     return Err(format!("{at} appears twice"));
                 }
                 if path.stage.is_empty() || path.stage.len() > MAX_STAGES {
                     return Err(format!("{at} has 1 to {MAX_STAGES} stages"));
                 }
-                self.check_stages(&at, &path.stage)?;
+                self.check_stages(&at, &path.stage, limits)?;
             }
         }
         Ok(())
     }
 
-    fn check_stages(&self, at: &str, stages: &[Stage]) -> Result<(), String> {
+    fn check_stages(&self, at: &str, stages: &[Stage], limits: &Limits) -> Result<(), String> {
         let mut earlier: BTreeSet<&str> = BTreeSet::new();
         for s in stages {
-            check_id("stage", &s.id)?;
+            check_id("stage", &s.id, limits)?;
             let at = format!("{at}, stage {}", s.id);
             if earlier.contains(s.id.as_str()) {
                 return Err(format!("{at} appears twice"));
@@ -354,10 +359,7 @@ impl Policy {
                 None => {}
                 Some(ReviewerRef::Named(n)) if self.reviewers.contains_key(n) => {}
                 Some(ReviewerRef::Named(n)) => {
-                    return Err(format!(
-                        "{at}: no reviewer group `{}`",
-                        crate::redact::single_line(n, 80)
-                    ));
+                    return Err(format!("{at}: no reviewer group `{}`", limits.policy_id(n)));
                 }
                 Some(ReviewerRef::Inline(r)) => {
                     for (k, globs) in r.keys() {
@@ -393,7 +395,7 @@ impl Policy {
                 if !earlier.contains(r) {
                     return Err(format!(
                         "{at}: `{}` is not an earlier stage of its path",
-                        crate::redact::single_line(r, 80)
+                        limits.policy_id(r)
                     ));
                 }
             }
@@ -421,7 +423,7 @@ impl Policy {
 
 /// Every place the schema has a table holds a table: `reviewers` and each group, each
 /// `rule`, `when`, `path` and `stage`, and an inline `reviewer`.
-fn check_shape(top: &Value) -> Result<(), String> {
+fn check_shape(top: &Value, limits: &Limits) -> Result<(), String> {
     // Serde can decode structs positionally and null as an absent Option.
     // Reject either before a malformed selector becomes unrestricted.
     fn selectors(v: &Value) -> Result<(), String> {
@@ -453,7 +455,7 @@ fn check_shape(top: &Value) -> Result<(), String> {
             if !g.is_object() {
                 return Err(format!(
                     "reviewers.{} is not a table",
-                    crate::redact::single_line(name, 80)
+                    limits.policy_id(name)
                 ));
             }
             selectors(g)?;
@@ -545,6 +547,7 @@ pub(crate) const DEC19: &str = include_str!("review_policy/2026-12-19.toml");
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn both_dated_documents_parse() {
@@ -720,6 +723,44 @@ mod tests {
         }
     }
 
+    /// Every place that quotes the rows, at a short and at the default bound.
+    #[test]
+    fn refused_rows_quote_ids_and_errors_within_their_limits() {
+        let short = Limits {
+            policy_id_bytes: 16,
+            policy_error_bytes: 32,
+            ..Limits::default()
+        };
+        let id = "i".repeat(100);
+        let rows = |rule: &str, extra: serde_json::Value| {
+            let mut stage = json!({"id":"a","proof":["key"],"main":"any"});
+            let more = extra.as_object().unwrap().clone();
+            stage.as_object_mut().unwrap().extend(more);
+            json!({"rule":[{"id":rule,"path":[{"id":"p","stage":[stage]}]}]})
+        };
+        for raw in [
+            rows(&id, json!({})),
+            rows("r", json!({"id":id})),
+            rows("r", json!({"reviewer":id})),
+            rows("r", json!({"after":[id]})),
+            json!({"reviewers":{id.as_str():1}}),
+        ] {
+            for (limits, whole) in [(&short, 13), (&Limits::default(), 77)] {
+                let e = Policy::decode(&raw, limits).unwrap_err();
+                let shown = format!("{}…", "i".repeat(whole));
+                assert!(e.contains(&shown), "{e}");
+                assert!(!e.contains(&"i".repeat(whole + 1)), "{e}");
+            }
+        }
+        let raw = json!({"x".repeat(900):1});
+        for (limits, most) in [(&short, 32), (&Limits::default(), 512)] {
+            let e = Policy::decode(&raw, limits).unwrap_err();
+            let shown = e.strip_prefix("review policy: ").unwrap();
+            assert_eq!(shown.len(), most, "{e}");
+            assert!(shown.starts_with("unknown field `x"), "{e}");
+        }
+    }
+
     #[test]
     fn globs_match_the_whole_text() {
         for (p, t) in [
@@ -756,7 +797,8 @@ pub struct PolicyDoc {
 impl PolicyDoc {
     pub(crate) const RULES: &'static str = "doc.rules.rules";
 
-    pub async fn read(hub: &dyn Hub) -> Result<Self, String> {
+    /// `limits` bound the text of rows that are refused.
+    pub async fn read(hub: &dyn Hub, limits: &Limits) -> Result<Self, String> {
         let current = hub
             .doc_get(Self::RULES)
             .await
@@ -766,6 +808,7 @@ impl PolicyDoc {
         Ok(Self::retained(
             &current,
             kept.as_ref().ok().and_then(Option::as_ref),
+            limits,
         ))
     }
 
@@ -774,7 +817,7 @@ impl PolicyDoc {
         Ok(hub.doc_get(Self::RULES).await?.map(|d| d.revision.0))
     }
 
-    fn retained(current: &Doc, kept: Option<&Doc>) -> Self {
+    fn retained(current: &Doc, kept: Option<&Doc>, limits: &Limits) -> Self {
         let revision = current.revision.0;
         let mut freezes = BTreeMap::new();
         let rows = (|| {
@@ -804,7 +847,10 @@ impl PolicyDoc {
                     freezes.insert(repo.clone(), until);
                 }
             }
-            Policy::decode(current.value.get("review").ok_or("review rows missing")?)
+            Policy::decode(
+                current.value.get("review").ok_or("review rows missing")?,
+                limits,
+            )
         })();
         Self {
             revision,
@@ -865,6 +911,10 @@ mod retained_tests {
         }
     }
 
+    fn retained(current: &Doc, kept: Option<&Doc>) -> PolicyDoc {
+        PolicyDoc::retained(current, kept, &Limits::default())
+    }
+
     fn rejected(doc: &PolicyDoc) {
         let change = Change {
             repo: Fact::Known("demo".into()),
@@ -886,7 +936,7 @@ mod retained_tests {
     #[test]
     fn retained_json_rejects_positional_or_null_selectors_before_decoding() {
         let d = document();
-        assert!(PolicyDoc::retained(&d, Some(&d)).rows().is_ok());
+        assert!(retained(&d, Some(&d)).rows().is_ok());
         for (path, bad) in [
             ("/rule/0/path/0/stage/0/reviewer", json!([])),
             ("/rule/0/path/0/stage/0/reviewer", json!(null)),
@@ -902,7 +952,7 @@ mod retained_tests {
         ] {
             let mut d = d.clone();
             *d.value["review"].pointer_mut(path).unwrap() = bad;
-            rejected(&PolicyDoc::retained(&d, Some(&d)));
+            rejected(&retained(&d, Some(&d)));
         }
     }
 
@@ -921,7 +971,7 @@ mod retained_tests {
         ] {
             let mut d = document();
             d.value = serde_json::from_str(body).unwrap();
-            rejected(&PolicyDoc::retained(&d, Some(&d)));
+            rejected(&retained(&d, Some(&d)));
         }
     }
 
@@ -952,7 +1002,7 @@ mod retained_tests {
     #[test]
     fn retained_revision_must_match_whole_rules_document_name_and_revision() {
         let d = document();
-        rejected(&PolicyDoc::retained(&d, None));
+        rejected(&retained(&d, None));
         for change in [
             |k: &mut Doc| k.revision = Revision(6),
             |k: &mut Doc| k.name = "doc.rules.other".into(),
@@ -960,7 +1010,7 @@ mod retained_tests {
         ] {
             let mut kept = d.clone();
             change(&mut kept);
-            rejected(&PolicyDoc::retained(&d, Some(&kept)));
+            rejected(&retained(&d, Some(&kept)));
         }
     }
 
@@ -971,7 +1021,7 @@ mod retained_tests {
         let row = json!({"at":"20261218T080000Z","by":"owner","reason":"release"});
         d.value["freezes"] = json!({"Demo":row,"demo-extra":row});
         d.value["freezes"]["Demo"]["until"] = json!("20261218T090000Z");
-        let policy = PolicyDoc::retained(&d, Some(&d));
+        let policy = retained(&d, Some(&d));
         assert!(policy.rows().is_ok());
         assert!(policy.frozen("demo", now - chrono::Duration::nanoseconds(1)));
         assert!(!policy.frozen("demo", now));
@@ -979,12 +1029,12 @@ mod retained_tests {
         assert!(policy.frozen("demo-extra", now + chrono::Duration::days(1)));
         let mut stale = d.clone();
         stale.value["freezes"] = json!({});
-        rejected(&PolicyDoc::retained(&d, Some(&stale)));
+        rejected(&retained(&d, Some(&stale)));
         for key in ["at", "until"] {
             for bad in [Value::Null, json!("20260230T090000Z")] {
                 let mut invalid = d.clone();
                 invalid.value["freezes"]["Demo"][key] = bad;
-                rejected(&PolicyDoc::retained(&invalid, Some(&invalid)));
+                rejected(&retained(&invalid, Some(&invalid)));
             }
         }
     }
@@ -993,19 +1043,19 @@ mod retained_tests {
     async fn only_public_rules_revisions_are_needed() {
         let (hub, _) = MemoryHub::scripted();
         let reader = hub.connect("lander");
-        assert!(PolicyDoc::read(&reader).await.is_err());
+        assert!(PolicyDoc::read(&reader, &Limits::default()).await.is_err());
         let writer = hub.connect("rules");
         let rev = writer
             .doc_create(PolicyDoc::RULES, document().value)
             .await
             .unwrap();
-        let doc = PolicyDoc::read(&reader).await.unwrap();
+        let doc = PolicyDoc::read(&reader, &Limits::default()).await.unwrap();
         assert_eq!(doc.revision(), rev.0);
         assert!(doc.rows().is_ok());
         writer
             .doc_update(PolicyDoc::RULES, json!({}), rev)
             .await
             .unwrap();
-        rejected(&PolicyDoc::read(&reader).await.unwrap());
+        rejected(&PolicyDoc::read(&reader, &Limits::default()).await.unwrap());
     }
 }
