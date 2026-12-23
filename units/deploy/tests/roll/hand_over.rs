@@ -400,3 +400,34 @@ async fn a_repaired_service_ends_its_flight_only_once_it_has_started() {
     assert_eq!(done["before"]["unit"], "builder");
     running.stop().await.unwrap();
 }
+
+// The clock is set between the start of the agent and that of the new process.
+#[tokio::test(start_paused = true)]
+async fn a_new_process_of_the_same_boot_is_kept_whatever_its_clock_said() {
+    for (id, same) in [("this", true), ("another", false)] {
+        let (f, running) = memory().await;
+        as_service(&f).await;
+        let h = f.hub("deploy");
+        let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+        doc.value["boot_id"] = json!("this");
+        h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+        let local = Fake::new(false);
+        f.apply(&f.tick().await, &local).await.unwrap();
+        let mut up = example("common/up.v1.examples/ok/started")["body"].clone();
+        up["running_commit"] = json!(MAIN);
+        // The other boot has this one's stamp.
+        up["boot"] = json!(if same { "20260101T000000Z" } else { BOOT });
+        up["boot_id"] = json!(id);
+        up["host"] = json!("demo");
+        up["id"] = json!("new");
+        f.check("up.v1", &up);
+        let up = Draft::new("evt.builder.up", up);
+        f.hub("builder").publish(up).await.unwrap();
+        let p = f.tick().await;
+        let asked = apply(&f, &p, &local, &[says("new", true)]).await;
+        assert_eq!(asked, usize::from(same), "{id}");
+        let expected = if same { "idle" } else { "verifying" };
+        assert_eq!(state(&f).await, expected, "{id}");
+        running.stop().await.unwrap();
+    }
+}

@@ -694,7 +694,11 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
     };
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
-        .start(f.clients["deploy"].clone(), parse_stamp(BOOT).unwrap())
+        .start(
+            f.clients["deploy"].clone(),
+            parse_stamp(BOOT).unwrap(),
+            None,
+        )
         .await
         .unwrap();
     (f, running)
@@ -4169,18 +4173,23 @@ async fn rules_wake_a_bridgeless_agent_without_a_release_set() {
         file: None,
     };
     let mut reports = deploy.doc_watch(HOST).await.unwrap();
-    let (agent, ()) = tokio::join!(hgl_ai_deploy::serve(deploy.clone(), &opts, BOOT), async {
-        let bootstrap = reports.next().await.unwrap().unwrap();
-        assert_eq!(bootstrap.value["boot"], BOOT);
-        assert!(deploy.doc_get(SET).await.unwrap().is_none());
-        rules
-            .doc_create(
-                RULES,
-                json!({"dispatch_hold":{"holds":[{"id":0,"host":"demo","restart":true}]}}),
-            )
-            .await
-            .unwrap();
-    });
+    let booted = format!("{BOOT} its-id").into();
+    let (agent, ()) = tokio::join!(
+        hgl_ai_deploy::serve(deploy.clone(), &opts, &booted),
+        async {
+            let bootstrap = reports.next().await.unwrap().unwrap();
+            assert_eq!(bootstrap.value["boot"], BOOT);
+            assert_eq!(bootstrap.value["boot_id"], "its-id");
+            assert!(deploy.doc_get(SET).await.unwrap().is_none());
+            rules
+                .doc_create(
+                    RULES,
+                    json!({"dispatch_hold":{"holds":[{"id":0,"host":"demo","restart":true}]}}),
+                )
+                .await
+                .unwrap();
+        }
+    );
     assert!(
         agent
             .unwrap_err()
