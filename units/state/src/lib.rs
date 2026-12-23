@@ -10,6 +10,7 @@ mod requests;
 mod schema;
 mod tasks;
 mod thread;
+mod usual;
 
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -599,6 +600,7 @@ struct Picture {
     fleet: fleet::Fleet,
     threads: BTreeMap<Task, thread::Thread>,
     running: BTreeMap<(String, String), Task>,
+    usual: usual::Usual,
 }
 fn turn_key(e: &Event) -> TurnKey {
     (fleet::address(&e.b["seat"]), text(&e.b["id"]).into())
@@ -911,13 +913,17 @@ impl Picture {
                 .chain(previous),
         );
         for t in refresh.difference(&tasks) {
-            if let Some(work) = self.work.get_mut(t) {
-                work.refresh_pr(t, e, &self.fleet, &self.table, &mut changes);
+            if let Some(work) = self.work.get_mut(t)
+                && let Some(step) = work.refresh_pr(t, e, &self.fleet, &self.table, &mut changes)
+            {
+                self.usual.add(&t.repo, step, e);
             }
         }
         for t in tasks {
             let work = self.work.entry(t.clone()).or_default();
-            work.fold(&t, e, &self.fleet, &self.table, &mut changes);
+            if let Some(step) = work.fold(&t, e, &self.fleet, &self.table, &mut changes) {
+                self.usual.add(&t.repo, step, e);
+            }
             if matches!(
                 e.kind,
                 "evt.forge.issue" | "evt.forge.comment" | "evt.forge.review"
@@ -945,6 +951,17 @@ impl Picture {
             self.publish(key, doc)
         }
         Ok(true)
+    }
+    // After a live event, and once at the end of a replay.
+    fn publish_usual(&mut self) -> Result<()> {
+        for (key, doc) in self.usual.documents() {
+            ensure!(
+                schema::accepts("doc.state.usual.v1", &doc),
+                "invalid usual projection"
+            );
+            self.publish(key, doc);
+        }
+        Ok(())
     }
 }
 
@@ -1124,6 +1141,7 @@ async fn replay(
             ..Default::default()
         };
     }
+    picture.publish_usual()?;
     if before.is_none() {
         repair_partial(hub, picture, &excluded).await?;
     }
@@ -1140,10 +1158,13 @@ async fn repair_partial(
     excluded: &BTreeMap<String, Value>,
 ) -> Result<()> {
     let last_excluded = excluded.values().max_by_key(|v| v["place"].as_u64());
-    for kind in ["thread", "timeline", "task", "pr", "seat", "host", "unit"] {
+    for kind in [
+        "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual",
+    ] {
         // A more precise PR link can move a review and its comments even
         // when no event was skipped. Retire obsolete parts in the same pass.
-        if last_excluded.is_none() && !matches!(kind, "thread" | "timeline") {
+        // A late event can likewise leave a repository with no duration.
+        if last_excluded.is_none() && !matches!(kind, "thread" | "timeline" | "usual") {
             continue;
         }
         for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
@@ -1171,6 +1192,7 @@ async fn repair_partial(
                 match kind {
                     "host" => &["host"],
                     "unit" => &["unit"],
+                    "usual" => &["repo"],
                     "pr" => &["repo", "number", "head"],
                     "seat" => &[
                         "parts", "role", "runtime", "model", "family", "binding", "task",
@@ -1179,7 +1201,7 @@ async fn repair_partial(
                 },
             );
             match kind {
-                "timeline" => v["rows"] = json!([]),
+                "timeline" | "usual" => v["rows"] = json!([]),
                 "pr" => v["closed"] = json!(true),
                 "seat" => v["state"] = json!("cleared"),
                 _ => {}
@@ -1283,6 +1305,7 @@ impl Projector {
                     p.fold(hub, &mut e).await?,
                     "NOTE evidence changed after validation"
                 );
+                p.publish_usual()?;
                 p
             }
             _ => restore(hub, Some(msg.place.seq)).await?,

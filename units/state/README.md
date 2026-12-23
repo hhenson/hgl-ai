@@ -31,6 +31,19 @@ report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
 
+A `park` that states its cause in `for` gives that word to `state.for` and to
+`change.for` in the timeline. Without it the task waits for the owner. The
+same events end the wait whatever its cause (hgl-ai#3880).
+
+`doc.state.usual.<repo>` says how long each step usually takes: the median of
+its last 50 durations, over all tasks and for each `unit:<unit>` label that the
+issue has when the step ends. A new detail alone ends no step. The times are
+those of the index, so a replay gives the same figures. Read it with
+`hgl-ai state get usual.REPO`. `override.state.v1` does not take this key for
+`rebuild`: a restart of the service folds it again.
+
+The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
+
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
 The rules contract lacks that order, so ties use repository name and issue
