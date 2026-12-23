@@ -32,6 +32,24 @@ v3 URL and credential for identity `forge`. In `[forge]` set the webhook
 `review_bot`. Use a separate v3 hook, private signing key and private API
 token. By default no Ready can write to the forge.
 
+## A repository that v3 only follows
+
+Set `landing_settings` in `[forge]` to the absolute path of the root-owned landing settings
+(`file.lander.landing.v1`). The adaptor reads one line of it: `followed = true` under
+`[github.gate.<repo>]`. Absent or false is served.
+
+In a followed repository another lander lands, so no event's record is written there, also
+if it has a `[[forge.ready]]` row: no pull request, tier label, landing, review receipt,
+decision or answer. A Ready is refused. What was saved before the line and not written yet
+is settled without a write; a queued Ready waits for the line to go, or for a skip. Its
+webhooks are published as any other's. One write stays: a `req.forge.write` that opens an
+issue.
+
+The file is read again at each use, so a change of the line needs no restart. If it cannot
+be read, the adaptor does not start; later the last good lines stay in force. The health
+check `followed` names the repositories and says what is wrong, also that
+`landing_settings` is not set: then every repository counts as served.
+
 ## Ready
 
 One `[[forge.ready]]` row in the host file for each repository whose Readies
@@ -72,14 +90,15 @@ A file that is not valid leaves the last good ones in force, and the health chec
 `ready` says why. The other settings of `[forge]`, also `repositories` and
 `main_branch`, are read at the start only.
 
-**The worker.** A Ready names its task's `impl` worker in `seat_parts`. The adaptor
-reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if the worker
-is not cleared and a binding that is not void names the host whose bridge sent it.
-An earlier binding counts once a finished turn has proven it: a Ready can wait while
-its task moves to another host, and the check of the live head decides whether it is
-current. The bridge voids an unproven one at a move, and its Ready is refused. A
-repeat of a published Ready is done and never refused, whatever has changed since:
-the settings, or its worker was cleared.
+**The worker.** A Ready names its task's worker in `seat_parts`: `impl` from the
+role `implementor`, `pin` from the role `pin-updater`. All else is the same for both.
+The adaptor reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if
+the worker is not cleared and a binding that is not void names the host whose bridge
+sent it. An earlier binding counts once a finished turn has proven it: a Ready can
+wait while its task moves to another host, and the check of the live head decides
+whether it is current. The bridge voids an unproven one at a move, and its Ready is
+refused. A repeat of a published Ready is done and never refused, whatever has changed
+since: the settings, or its worker was cleared.
 
 **The branch** is the Ready's, which roles checked on the forge. A Ready without one
 takes the branch of the task's saved claim. The main branch and a branch that
@@ -506,7 +525,7 @@ The answer is `done` with `forge-write-result.v1` once the write was read back, 
   not read it.
 
 **Where.** The repository needs a `[[forge.ready]]` row, whose `writer_id` must be the
-account of the token. Without a row, as in a repository that v3 only follows, only a new
+account of the token. Without a row, or in a repository that v3 only follows, only a new
 issue is written.
 
 **The key** is bound by its first request to the sender, the op and the whole body, in

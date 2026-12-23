@@ -97,7 +97,19 @@ stands against one account must end, and the author and each review need a
 place, so there the last counts. An account that is out of the choice, such as
 one on another host than the one required, counts for nothing. A refusal without
 a word, as for a task that has ended, has no `for`. The word is made with the
-refusal (`src/cause.rs`) and never read from its text.
+refusal (`src/cause.rs`) and never read from its text. A place that the task's
+own workers hold, or that the pick itself would take from a later review of the
+task, never comes free for it, so it is `owner` too.
+
+A refused review or takeover of a pin update follows the same words (#4138).
+With `room` or `allowance` it is an applied `park` with that word, and no
+question to the owner. An account counts only if the missing stage takes it. The review is tried
+again at the end of any task or ask, when a worker is bound anew elsewhere, when
+the rules change, and at an `allowance-reset`, for which it is listed as below,
+also where a full account is the first cause. It says something new only if its
+word or its stage changes. With any other word a refused review is an `escalate`,
+and a refused takeover a `park` that is `not-acted` and has no `for`, which state
+does not show. Both are as before.
 
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
@@ -141,6 +153,26 @@ is offered again when its labels change, and with the waiting tasks when the
 rules do. A task in hand keeps its worker, and a pin update whose failure
 starts an implementor is in hand already. The health check `start-labels` shows
 the lists in force. An operator's step is not held to them (see below).
+
+A repository whose row in the landing settings says `followed = true` is not
+served (#3110): another lander lands there. Its events are folded, and a landing
+ends its task, but no task starts, no review, signoff or landing is asked for,
+no review input is published and an operator's step is refused. Without the line
+it is served. The health check `followed` names each repository of the settings
+as `followed` or `served`, so a mistyped line shows as `served`. The settings are
+read at the start of the service.
+
+If they stop serving a repository, a bind, a note or an operator's step that is
+already under way is still finished, and a worker in hand keeps its binding until
+its task ends. What else is due is held in the task's row: a request that a spent
+or failed turn left, a Ready that the forge refused, and a build or test run that
+was not run. The controller is still told of a worker in hand that stalls or is
+blocked, and the seats of a task are still told of its end.
+
+Once the settings serve the repository, the next offer of room or change of the
+rules takes up all of it: the waiting tasks, what was held, and each open change,
+also one that was first seen while followed. An event of the task does so for that
+task.
 
 Bridge bindings and live reservations supply the pool counts.
 
@@ -334,7 +366,8 @@ rounds. The pool records the order before binding, then the decision
 precedes the note. Replay checks both IDs.
 
 A missing route records one `escalate` decision for the controller with
-the rule, stage and constraint. Changes to the explanation keep the same
+the rule, stage and constraint, unless a place or an allowance is all that is
+short (see `for` above). Changes to the explanation keep the same
 step under that head and policy. Live delivery stays pending until #2947
 and its readers land. A played recipient checks the note and lost reply.
 An assignment would change task admission.
@@ -352,8 +385,7 @@ A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place. It has at least one stage,
 and no two stages share a name or a receipt.
-The mark `followed` is read in the shape of `owner`. The line `followed` of
-a repository in the landing settings is read, and changes nothing until #3110.
+The mark `followed` is read in the shape of `owner`.
 
 Lander status and landing events supply the observed main. The lander names
 `main` only for an ask, so the first ask cannot wait for one (#3386). While
@@ -495,8 +527,8 @@ gave them. Its stamp has that head as `earlier` and that reviewer's findings. Th
 | a Ready while a failed gate or a conflict of this head stands | one wait |
 
 No other binding is asked: none has read the change. While that one cannot be
-used, one `escalate` says so, and each later event that routes the task tries
-again. If its allowance is spent, the task is listed for the `allowance-reset`
+used, one `escalate` says so, or a `park` if only a place or its allowance is
+short, and each later event that routes the task tries again. If its allowance is spent, the task is listed for the `allowance-reset`
 of that account, also where the dispute's own turn ran out.
 
 Each head and stage has one dispute, also if a push returns to the head. It is

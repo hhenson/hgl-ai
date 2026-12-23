@@ -1,6 +1,7 @@
 //! A turn that ends on a spent allowance: its request goes to the next
 //! account, or waits for the reset (#4135).
 use super::*;
+use crate::review::routing::followed::{follows, offer};
 use crate::review::routing::landing::{asked, give, keeps_contracts};
 
 const WAITS: &str = "doc.coordinator.allowances";
@@ -9,7 +10,7 @@ const ENDED: &str = "20261205T050000Z";
 const LATER: &str = "20261205T060000Z";
 
 /// Another account on the host and with the readings of this one.
-async fn add_account(p: &Player, ctx: &Ctx, like: &str, name: &str) {
+pub(super) async fn add_account(p: &Player, ctx: &Ctx, like: &str, name: &str) {
     revise(p, "rules", "doc.rules.rules", |r| {
         r["accounts"][name] = r["accounts"][like].clone();
     })
@@ -25,7 +26,7 @@ async fn add_account(p: &Player, ctx: &Ctx, like: &str, name: &str) {
     usage.doc_create(&key, reading).await.unwrap();
 }
 
-async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
+pub(super) async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
     for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
         let doc = ctx.hub.doc_get(&key).await.unwrap().unwrap();
         if doc.value["login"] == login {
@@ -98,17 +99,17 @@ async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
     (p, unit, ctx, ask)
 }
 
-fn binds(p: &Player) -> Vec<Message> {
+pub(super) fn binds(p: &Player) -> Vec<Message> {
     all(p, "req.bridge.bind")
 }
 
-async fn waiting(ctx: &Ctx) -> usize {
+pub(super) async fn waiting(ctx: &Ctx) -> usize {
     let doc = ctx.hub.doc_get(WAITS).await.unwrap();
     doc.map_or(0, |d| d.value["waits"].as_array().unwrap().len())
 }
 
 /// The decisions of the watcher after one look.
-async fn resets(p: &Player, ctx: &Ctx) -> Vec<Message> {
+pub(super) async fn resets(p: &Player, ctx: &Ctx) -> Vec<Message> {
     hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
     let mut sent = decisions(p, "again");
     sent.retain(|m| m.body["rule"] == "allowance-reset");
@@ -261,7 +262,10 @@ async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
         give(&ctx, &m).await;
         assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
         assert_eq!(waiting(&ctx).await, 1);
-        let said = decisions(&p, "escalate");
+        // The allowance alone is short, so it is no question to the owner.
+        assert!(decisions(&p, "escalate").is_empty());
+        let mut said = decisions(&p, "park");
+        said.retain(|m| m.body["for"] == "allowance");
         assert_eq!(said.len(), 1);
         assert!(reason(&said[0]).contains("only the binding that gave the findings"));
     }
@@ -557,4 +561,33 @@ async fn an_offer_asks_a_silent_bridge_once_for_the_pick_it_makes() {
     let outcome = with_silence(service(), &p, &ctx, &offer, "host-a").await;
     assert_eq!(outcome, Handled::Done);
     assert_eq!(binds(&p).len(), 1);
+}
+
+/// The settings only follow the repository (#3110). The request of a turn that
+/// ran out or crashed is kept, and goes out once they serve it.
+#[tokio::test]
+async fn a_followed_repository_holds_back_the_request_of_a_failed_turn() {
+    for quota in [true, false] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let end = if quota {
+            author_ran_out(&p)
+        } else {
+            failed(&p, "crash-1", |_| ())
+        };
+        for m in [&end, &end, &offer(&p, "rules-1")] {
+            assert_eq!(follows().handle(&ctx, m).await, Handled::Done);
+            assert!(all(&p, "note.assign").is_empty(), "{quota}");
+            assert!(binds(&p).is_empty(), "{quota}");
+            assert_eq!(waiting(&ctx).await, 0, "{quota}");
+        }
+        let served = offer(&p, "rules-2");
+        for _ in 0..2 {
+            give(&ctx, &served).await;
+            assert_eq!(all(&p, "note.assign").len(), 1, "{quota}");
+            // Only the spent account makes way for another.
+            assert_eq!(binds(&p).len(), usize::from(quota), "{quota}");
+        }
+        assert!(answering.findings().is_empty());
+    }
 }

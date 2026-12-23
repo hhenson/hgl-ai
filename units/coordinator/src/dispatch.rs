@@ -144,8 +144,9 @@ struct Row {
     label_id: Option<String>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
-    // Refused for want of room, or held by `start_labels`. Neither has an
-    // event of its own that offers the task again.
+    // Refused for want of room, held by `start_labels`, or of a repository
+    // that is only followed. None has an event of its own that offers the task
+    // again.
     #[serde(default)]
     wants_room: bool,
     // Due a worker once state has folded the task's document through this
@@ -193,6 +194,10 @@ struct Row {
     // The implementor's last refused commit (#4243).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_commit: Option<routing::RefusedCommit>,
+    // The settings only follow its repository, so what is due is held back.
+    // Once they serve it, the next route takes it up (#3110).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    followed: bool,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -267,6 +272,7 @@ impl Row {
             spent: None,
             failures: BTreeMap::new(),
             refused_commit: None,
+            followed: false,
         }
     }
 
@@ -591,6 +597,16 @@ impl std::fmt::Display for Unanswered {
 
 impl std::error::Error for Unanswered {}
 
+/// Whether a worker was bound anew, which frees its place on the account that
+/// it had. A first binding frees none.
+fn moved(m: &Message) -> bool {
+    let b = &m.body;
+    m.env.kind == "evt.bridge.seat"
+        && b["state"] == "bound"
+        && b["seat"]["kind"] == "worker"
+        && b["binding"]["number"].as_u64().is_some_and(|n| n > 1)
+}
+
 /// A concurrent rotation invalidates a read of all rows.
 async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
     let now = hub.doc_get(KEY).await?;
@@ -819,6 +835,25 @@ impl Dispatch {
                 continue;
             }
             Box::pin(self.route(hub, task, trigger)).await?;
+        }
+        Ok(())
+    }
+
+    /// Offer the place that a worker left on its old account to what waits for
+    /// one: first the reviews of work in hand, then new tasks.
+    async fn fill_moved(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
+        let Some((mut all, _)) = rows(hub).await? else {
+            return Ok(());
+        };
+        all.retain(|r| !r.work.ended);
+        let reviews = all.iter().any(|r| r.routing.waits_for_room());
+        let room = |r: &Row| r.wants_room && r.parked == Some(For::Room);
+        let starts = all.iter().any(room);
+        if reviews {
+            self.route_reviews(hub, trigger, None, None, None).await?;
+        }
+        if starts {
+            Box::pin(self.fill_room(hub, trigger, false)).await?;
         }
         Ok(())
     }
@@ -1156,6 +1191,11 @@ impl Dispatch {
         (trigger, freed): (u64, bool),
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
+        if self.landing.followed(&row.task.repo) {
+            // Offered with the others once the settings serve it.
+            row.wants_room = true;
+            return Ok(None);
+        }
         let mut queued = None;
         // A skipped label can occupy any place before this turn. The end of
         // another task, or a wake, is no event of this one.
@@ -1254,7 +1294,9 @@ impl Dispatch {
         };
         // Work in hand goes before a new task.
         let held = again::held(&BIND, hub).await?;
-        let stopped = all.iter().filter(|r| r.stopped());
+        let served = |r: &Row| !self.landing.followed(&r.task.repo);
+        let resumes = |r: &Row| r.followed && !r.work.ended && served(r);
+        let stopped = all.iter().filter(|r| r.stopped() || resumes(r));
         let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
         if !stopped.is_empty() {
@@ -1269,6 +1311,7 @@ impl Dispatch {
         // These need no place, so a full N does not take them off the list.
         let kept = rows
             .iter()
+            .filter(|r| served(r))
             .filter_map(|r| Some((r.task.clone(), r.stopped_for_usage()?.clone())));
         let kept: Vec<_> = kept.collect();
         let rules = rules(hub).await?;
@@ -1298,6 +1341,7 @@ impl Dispatch {
                     let refused = r.unassigned.as_ref();
                     !refused.is_some_and(|u| u.offered && u.at >= trigger)
                         && r.wants_room
+                        && served(r)
                         && rules.starts(&r.task.repo, r.review.labels())
                 }
             })
@@ -2200,6 +2244,7 @@ impl Unit for Dispatch {
             check,
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
+            Check::ok("followed", self.landing.shown()),
             self.tuning.check(),
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
@@ -2228,7 +2273,13 @@ impl Unit for Dispatch {
             // Boxed, as each large step below it: a debug build must fit in
             // the stack of a test's thread.
             match Box::pin(self.handle_fact(hub, &m, fact)).await {
-                Ok(Handled::Done) => (),
+                Ok(Handled::Done) => {
+                    if moved(&m)
+                        && let Err(e) = Box::pin(self.fill_moved(hub, m.place.seq)).await
+                    {
+                        return Handled::Stuck(e.to_string());
+                    }
+                }
                 Ok(outcome) => return outcome,
                 Err(e) => return Handled::Stuck(e.to_string()),
             }

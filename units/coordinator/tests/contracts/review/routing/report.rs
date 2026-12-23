@@ -563,3 +563,6 @@ mod failed;
 
 #[path = "commit.rs"]
 mod commit;
+
+#[path = "full.rs"]
+mod full;

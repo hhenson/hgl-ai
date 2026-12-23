@@ -430,6 +430,7 @@ fn delay(failures: u32) -> i64 {
 }
 
 pub(super) const NO_ROW: &str = "the repository has no row in the settings";
+pub(super) const FOLLOWED: &str = "v3 only follows the repository, by the landing settings";
 
 async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
@@ -487,6 +488,9 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
             Ok(Some(work)) => {
                 let repair = match ingress.rows.of(&work.repo) {
                     Some(_) => "repair what it names",
+                    None if ingress.rows.followed().has(&work.repo) => {
+                        "take the line `followed` out of the landing settings"
+                    }
                     None => "put the repository's [[forge.ready]] row back",
                 };
                 // Of its last attempt, unless the worker has not got as far since.
@@ -593,7 +597,16 @@ pub(in crate::adaptor) fn workers(ingress: &Arc<Ingress>) -> JoinSet<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Queues;
+    use super::{Queues, Work};
+    use serde_json::json;
+
+    #[test]
+    fn a_ready_queued_with_no_worker_is_the_implementors() {
+        let old = json!({"repo":"demo","issue":12,"host":"host-a","branch":"tasks/demo-12",
+            "assignment":"a","id":"first","head":"b","pr":null});
+        let work: Work = serde_json::from_value(old).unwrap();
+        assert_eq!(work.worker, "impl");
+    }
 
     #[test]
     fn a_ready_that_comes_as_its_worker_ends_is_not_left() {
