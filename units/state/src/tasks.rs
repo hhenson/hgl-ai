@@ -750,12 +750,14 @@ impl Work {
                     self.finish();
                 }
                 "issue-opened" => {
-                    // Only a reopen queues it again. The forge also reports
-                    // an issue that a landing left open.
-                    if self.row.get("closed_at").is_some()
-                        && let Some(queue) = &self.claimable
-                    {
-                        self.row["queue"] = queue.clone();
+                    // Only a reopen queues it again, and ends an earlier
+                    // landing's hold on it. The forge also reports an issue
+                    // that a landing left open.
+                    if self.row.get("closed_at").is_some() {
+                        remove(&mut self.row, &["landed"]);
+                        if let Some(queue) = &self.claimable {
+                            self.row["queue"] = queue.clone();
+                        }
                     }
                     remove(&mut self.row, &["closed_at"]);
                     self.done = false;

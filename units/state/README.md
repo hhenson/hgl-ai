@@ -17,6 +17,9 @@ A task is in the queue only with the label `ready`. `priority` only orders it
 (hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
+The reopen also removes `landed`, which tells of the task's present lifetime
+alone; the timeline keeps the landing (hgl-ai#3711). A restart of the
+service folds the stored rows again, and so corrects those reopened earlier.
 
 A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
