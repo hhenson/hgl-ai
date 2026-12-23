@@ -1287,7 +1287,8 @@ fn idle(value: &Value, turn: &Value, out: &TurnOut, waits: bool) -> Option<Value
         || out.outcome != "clean"
         || out.ending.is_some()
         || out.said.spoke
-        // A round end alone, and a close, also one run again.
+        // A turn that ran for no note: a round end alone, a probe of a
+        // session, a close run again.
         || list(turn, "notes").is_empty()
         || turn.get("ends_task").is_some()
         || !list(value, "asks").is_empty();
@@ -1600,7 +1601,7 @@ mod tests {
         }
     }
 
-    /// The four conditions of evt.bridge.turn.v2 `idle`, one broken at a time.
+    /// The conditions of evt.bridge.turn.v2 `idle`, one broken at a time.
     #[test]
     fn a_worker_is_idle_only_where_nothing_of_it_is_open() {
         let value = json!({"seat":{"kind":"worker"},"asks":[]});
@@ -1628,6 +1629,8 @@ mod tests {
         for other in [asks, json!({"seat":{"kind":"topic"}})] {
             assert_eq!(idle(&other, &turn, &clean(), false), None);
         }
+        // With no note its model ran all the same, as a probe's does.
+        assert!(clean().model_ran);
         for (key, value_of) in [("notes", json!([])), ("ends_task", json!(7))] {
             let mut other = turn.clone();
             other[key] = value_of;
