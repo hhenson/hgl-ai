@@ -157,7 +157,8 @@ hgl-ai thread import FILE
   user `slack:...` is Slack, any other the page), an answer its decision, and the thread its projects.
   A record that v2 has shortened is refused: `thread show ID --json` has it whole.
 - **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
-  answer, a new file brings it in. After v2 is retired, `override close` ends one that is left.
+  answer, a new file brings it in, as it does the later words of an answered thread. What was put into
+  a thread here stays. After v2 is retired, `override close` ends one that is left.
 - **A decision** goes into its thread, or into the conversation of its day, with a message that has the
   link. The threads of a file go first, then the decisions by their time.
 - **Once:** the same row again changes nothing, also where the owner has struck the decision since. An

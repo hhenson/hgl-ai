@@ -6,7 +6,8 @@
 //! what came in, and a decision's message has an id made from the decision's.
 //!
 //! **An open thread stays v2's:** it is marked by a message, no words of v3 are taken for it,
-//! and a later file with its answer is written over it.
+//! and a later file with its answer is written over it. So is one of an answered thread that
+//! has got more words in v2. What was put into the thread here stays.
 
 use hgl_ai_kit::{About, Hub, HubError, Revision, Seat, clock::parse_stamp};
 use serde::Deserialize;
@@ -57,11 +58,10 @@ pub async fn plan(
     hub: &dyn Hub,
     body: &Value,
     has: impl Fn(&str) -> Option<String>,
-    limits: &Limits,
 ) -> store::Result<Plan> {
     let old: Old = serde_json::from_value(body.clone()).map_err(|e| refuse(e.to_string()))?;
     match (old.thread, old.decision) {
-        (Some(t), None) => thread(hub, *t, limits).await,
+        (Some(t), None) => thread(hub, *t).await,
         (None, Some(row)) => decision(hub, *row, has).await,
         _ => Err(refuse("it is one thread or one decision").into()),
     }
@@ -75,7 +75,7 @@ pub async fn take(
     limits: &Limits,
 ) -> store::Result<Taken> {
     loop {
-        let plan = plan(hub, body, &has, limits).await?;
+        let plan = plan(hub, body, &has).await?;
         match write(hub, plan, limits).await {
             // Something was written meanwhile: look again.
             Err(Error::Hub(HubError::Conflict { .. })) => {}
@@ -86,13 +86,23 @@ pub async fn take(
 
 async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Taken> {
     let id = &plan.taken.thread;
-    if let Some((opening, revision)) = plan.opening {
-        let name = format!("{OPENED}{id}");
-        store::put(hub, &name, &opening, revision).await?;
+    let name = format!("{OPENED}{id}");
+    // A new thread begins with its opening. For one that is there it comes last: it says that
+    // this version is in.
+    let (first, last) = match plan.opening {
+        Some((opening, None)) => (Some(opening), None),
+        Some((opening, revision)) => (None, Some((opening, revision))),
+        None => (None, None),
+    };
+    if let Some(opening) = first {
+        store::put(hub, &name, &opening, None).await?;
     }
     if let Some((mut t, revision)) = plan.record {
         store::keep(hub, id, &t.bound(limits), revision).await?;
         store::put(hub, &format!("{THREAD}{id}"), &t, revision).await?;
+    }
+    if let Some((opening, revision)) = last {
+        store::put(hub, &name, &opening, revision).await?;
     }
     if let Some((older, newer)) = plan.replaces {
         store::replace(hub, &older, &newer, limits).await?;
@@ -102,7 +112,7 @@ async fn write(hub: &dyn Hub, plan: Plan, limits: &Limits) -> store::Result<Take
 
 // ---- Threads ----
 
-async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Plan> {
+async fn thread(hub: &dyn Hub, old: Thread) -> store::Result<Plan> {
     let id = old.id.clone();
     if old.partial() {
         let whole = "it is not whole here: take it from `hgl-ai thread show ID --json`";
@@ -135,32 +145,20 @@ async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Pl
     let mut new = whole(old)?;
     let (record, revision) = match record {
         None => (new, None),
-        Some((t, revision)) if t.is_v2s() => {
-            // What was put into it here stays.
-            let added = t.messages.iter().filter(|m| {
-                let id = m.id.as_deref().unwrap_or_default();
-                !new.has(id) && id != mark_id(&t.id)
-            });
-            let added: Vec<_> = added.cloned().collect();
-            new.messages.extend(added);
-            let decisions = t.decisions.iter().filter(|d| new.decision(&d.id).is_none());
-            let decisions: Vec<_> = decisions.cloned().collect();
-            new.decisions.extend(decisions);
-            new.changes.clone_from(&t.changes);
-            new.projects.extend(t.projects.iter().cloned());
-            new.updated_at = new.updated_at.max(t.updated_at.clone());
-            new.seq = t.seq;
-            let mut record = new.clone();
-            record.bound(limits);
-            // The operator closed it here, or nothing is new.
-            if same && (!t.is_open() || record == t) {
-                return Ok(nothing(true));
-            }
-            (new, Some(revision))
-        }
         Some(_) if same => return Ok(nothing(true)),
-        Some(_) => {
-            return Err(refuse(format!("{id} came in before, and is not the same now")).into());
+        Some((t, revision)) => {
+            let is = |t: &Thread| (t.kind, t.title.clone(), t.created_at.clone());
+            if is(&t) != is(&new) {
+                return Err(
+                    refuse(format!("{id} came in before, and is another thread now")).into(),
+                );
+            }
+            // The whole of it, with the messages that the record has dropped.
+            let there = store::show_full(hub, &id)
+                .await?
+                .unwrap_or_else(|| t.clone());
+            stays(&mut new, there);
+            (new, Some(revision))
         }
     };
     let opening = match there {
@@ -172,6 +170,29 @@ async fn thread(hub: &dyn Hub, old: Thread, limits: &Limits) -> store::Result<Pl
         record: Some((record, revision)),
         ..nothing(false)
     })
+}
+
+/// Keep in `new`, as v2 has the thread now, what was put into it here since it came in.
+fn stays(new: &mut Thread, there: Thread) {
+    let mark = mark_id(&there.id);
+    let added = there.messages.into_iter().filter(|m| {
+        let id = m.id.as_deref().unwrap_or_default();
+        !new.has(id) && id != mark
+    });
+    let added: Vec<_> = added.collect();
+    new.messages.extend(added);
+    // A decision as it was corrected, struck or replaced here.
+    new.decisions
+        .retain(|d| there.decisions.iter().all(|old| old.id != d.id));
+    new.decisions.extend(there.decisions);
+    new.changes = there.changes;
+    // The operator closed it here.
+    if new.is_open() {
+        new.state = there.state;
+    }
+    new.projects.extend(there.projects);
+    new.updated_at = new.updated_at.clone().max(there.updated_at);
+    new.seq = there.seq;
 }
 
 /// The id of the message that says that a thread is v2's.

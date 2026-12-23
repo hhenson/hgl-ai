@@ -81,6 +81,8 @@ async fn seed(hub: &dyn Hub) {
                     "at": "20261127T100000Z", "body": "Every two weeks, please." }]);
             }
             "q-39480001" => {
+                record["title"] = json!("Keep the old log format?");
+                record["created_at"] = json!("20261130T080000Z");
                 record["messages"] = json!([{ "id": mark_id(id), "sender": "operator",
                     "at": "20261127T100000Z", "body": "This is v2's." }]);
             }

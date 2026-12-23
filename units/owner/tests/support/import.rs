@@ -50,9 +50,8 @@ impl Fleet {
     /// `hgl-ai thread import` of the file `text`: its value, and whether it succeeded.
     async fn brings(&self, text: &str, dry: bool) -> (Value, bool) {
         let hub = self.bus.connect("operator");
-        let limits = Tuning::default().limits();
         let wait = Duration::hours(1);
-        let done = old::bring(&hub, old::rows(text), dry, wait, &limits).await;
+        let done = old::bring(&hub, old::rows(text), dry, wait).await;
         match done {
             Ok(done) => (done.value, true),
             Err(e) => {
@@ -151,6 +150,26 @@ async fn an_old_thread_comes_in_once() {
         );
     }
     assert_eq!(fleet.written(), before);
+    // More words in v2, after words that were said here: both are there, and it stays struck.
+    fleet.said("r-0", say(Q, "Said here.")).await;
+    let mut more = answered(Q);
+    let late = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Landed.",
+        "outcome": true });
+    more["messages"].as_array_mut().unwrap().push(late);
+    let file = text(&[more]);
+    assert_eq!(
+        counts(&fleet.brings(&file, false).await.0, "threads"),
+        [1, 0, 0]
+    );
+    let t = fleet.thread(Q).await;
+    let said: Vec<_> = t["messages"].as_array().unwrap().iter().collect();
+    let has = |body: &str| said.iter().filter(|m| m["body"] == body).count();
+    assert_eq!((has("Landed."), has("Said here."), said.len()), (1, 1, 6));
+    assert!(t["decisions"][0]["struck_at"].is_string() && t["decisions"][1].is_null());
+    assert_eq!(
+        counts(&fleet.brings(&file, false).await.0, "threads"),
+        [0, 1, 0]
+    );
     // Another thread under the id, and one that is not whole.
     let mut other = answered(Q);
     other["title"] = json!("Another");
@@ -165,7 +184,7 @@ async fn an_old_thread_comes_in_once() {
         .map(|n| v["rows"][n]["reason"].as_str().unwrap())
         .collect();
     assert!(
-        why[0].contains("not the same now") && why[1].contains("not whole"),
+        why[0].contains("is another thread now") && why[1].contains("not whole"),
         "{why:?}"
     );
     assert!(why[2].contains("another thread"), "{why:?}");
@@ -236,7 +255,17 @@ async fn an_open_question_stays_v2s() {
         counts(&fleet.brings(&second, false).await.0, "threads"),
         [0, 1, 0]
     );
-    assert_eq!(fleet.thread("q-00000002").await["state"], "closed");
+    // Nor by one with more words, which come in.
+    let mut more = open("q-00000002");
+    let word = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Any news?" });
+    more["messages"].as_array_mut().unwrap().push(word);
+    assert_eq!(
+        counts(&fleet.brings(&text(&[more]), false).await.0, "threads"),
+        [1, 0, 0]
+    );
+    let t = fleet.thread("q-00000002").await;
+    let mut said = t["messages"].as_array().unwrap().iter();
+    assert!(t["state"] == "closed" && said.any(|m| m["body"] == "Any news?"));
 }
 
 #[tokio::test]
@@ -419,5 +448,31 @@ async fn a_stopped_import_goes_on() {
             counts(&fleet.brings(&file, false).await.0, "decisions"),
             [0, 2, 0]
         );
+    }
+}
+
+/// The same where a later file has more words of a thread that is here.
+#[tokio::test]
+async fn a_stopped_update_goes_on() {
+    let mut more = answered(Q);
+    let late = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Landed." });
+    more["messages"].as_array_mut().unwrap().push(late);
+    let more = text(&[more]);
+    for doc in ["thread", "opened"] {
+        let fleet = Fleet::new().await;
+        let up = fleet.start().await;
+        fleet.brings(&text(&[answered(Q)]), false).await;
+        fleet.bus.cut(&format!("doc.owner.{doc}.{Q}"), 0);
+        let (v, ok) = fleet.brings(&more, false).await;
+        assert!(!ok, "{doc}: {v}");
+        up.stop().await.unwrap();
+        let _up = fleet.start().await;
+        for state in [[1, 0, 0], [0, 1, 0]] {
+            let (v, _) = fleet.brings(&more, false).await;
+            assert_eq!(counts(&v, "threads"), state, "{doc}: {v}");
+            let t = fleet.thread(Q).await;
+            let said = t["messages"].as_array().unwrap().iter();
+            assert_eq!(said.filter(|m| m["body"] == "Landed.").count(), 1, "{doc}");
+        }
     }
 }

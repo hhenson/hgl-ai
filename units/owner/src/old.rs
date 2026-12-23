@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     import::plan,
     index::Index,
-    model::{Limits, decision_id},
+    model::decision_id,
     schema,
     store::{Error, Taken},
     text::plain,
@@ -110,13 +110,7 @@ enum End {
 }
 
 /// Bring in `rows`, or with `dry` say what would come in and write nothing.
-pub async fn bring(
-    hub: &dyn Hub,
-    rows: Vec<Row>,
-    dry: bool,
-    wait: Duration,
-    limits: &Limits,
-) -> Result<Done> {
+pub async fn bring(hub: &dyn Hub, rows: Vec<Row>, dry: bool, wait: Duration) -> Result<Done> {
     let index = Index::new(hub.clock().now());
     if dry {
         index.load(hub).await?;
@@ -128,7 +122,7 @@ pub async fn bring(
     for row in rows {
         let end = match &row.body {
             Err(why) => End::Refused(why.clone()),
-            Ok(body) if dry => look(hub, &index, body, &mut coming, limits).await?,
+            Ok(body) if dry => look(hub, &index, body, &mut coming).await?,
             Ok(body) => ask(hub, &row, body, wait).await?,
         };
         let (state, n, why) = match &end {
@@ -207,7 +201,6 @@ async fn look(
     index: &Index,
     body: &Value,
     coming: &mut BTreeSet<String>,
-    limits: &Limits,
 ) -> Result<End> {
     let mut body = body.clone();
     let d = &mut body["decision"];
@@ -230,7 +223,7 @@ async fn look(
         body.as_object_mut().map(|b| b.remove("decision"));
     }
     let has = |id: &str| index.held().decided_in(id);
-    match plan(hub, &body, has, limits).await {
+    match plan(hub, &body, has).await {
         Ok(plan) => {
             if !plan.taken.repeated && body["thread"].is_object() {
                 coming.insert(plan.taken.thread.clone());
