@@ -81,6 +81,36 @@
         }
       }
     },
+    "hub_store": {
+      "type": "object",
+      "description": "How full the hub's store is (hgl-ai#4021), as the hub states it at this sample. Only the machine that the hub runs on has it, and it is left out where the hub does not state it. It is not in `history`.",
+      "properties": {
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "In use by the hub's streams and documents on disk."
+        },
+        "limit_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The most that the hub's store may take."
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "warn",
+            "fail"
+          ],
+          "description": "By the rule of `doctor`, with the `warn_percent` and `fail_percent` in force on the hub's machine: `fail` where `used_bytes * 100 >= fail_percent * limit_bytes`, else `warn` where `used_bytes * 100 >= warn_percent * limit_bytes`, else `ok`. A reader shows it and works out none itself."
+        }
+      },
+      "required": [
+        "used_bytes",
+        "limit_bytes",
+        "level"
+      ]
+    },
     "history_every_s": {
       "type": "integer",
       "minimum": 1,
