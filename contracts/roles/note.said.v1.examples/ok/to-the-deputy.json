@@ -7,13 +7,13 @@
     "sender": "owner",
     "to": "deputy",
     "about": {
-      "ask": "c-39530001"
+      "ask": "c-39470001"
     }
   },
   "body": {
     "text": "[owner] Did the last release break anything?\n",
     "by": "HPH",
-    "thread": "c-39530001",
+    "thread": "c-39470001",
     "message": "req-3953-0001",
     "model": "deep"
   }

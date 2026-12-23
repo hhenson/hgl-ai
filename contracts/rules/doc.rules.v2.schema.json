@@ -2771,7 +2771,7 @@
         },
         "limits": {
           "type": "object",
-          "description": "By act, as the deputy's command names it (`task`): how many a day may be done at once, without the owner's tap. 0: none. An act that is not here has no limit of its own.",
+          "description": "By act, as the deputy's command names it (`task`): how many a day, in UTC, may be done at once. Past it, the act waits for the owner's tap. 0: none at once. An act that is not here has no limit of its own.",
           "additionalProperties": {
             "type": "integer",
             "minimum": 0
