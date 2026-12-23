@@ -1,16 +1,18 @@
-//! One unit, explicit platform verdicts and exact-head evidence. The test
-//! peers supply scope, recipes and the current EVT position.
-use super::{GateUnit, LandAsk, Remotes, Staged};
+//! Every required target with explicit platform verdicts, and exact-head
+//! evidence. The test peers supply scope, recipes and the current EVT position.
+use super::{GateUnit, LandAsk, Proved, Remotes, Staged};
 use crate::{
     attempt::{Bound, Evidence, digest},
     builds::{Change, DispatchPass, Want},
+    contract_read,
     evidence::{
         Checked, Passed, Review, Target, Writers, complete_originals, main_carries, reviews,
     },
     git::full_head,
-    history,
+    history, plan,
+    required::Source,
     review_facts::MainFact,
-    review_judge::{Judgement, Limits, Outcome, judge_with},
+    review_judge::{Judgement, Limits, Outcome, judge_early},
     review_policy::PolicyDoc,
     risk,
     standing::{Broken, Standing, Status, ends, fails, on},
@@ -26,6 +28,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+/// By target and platform.
+pub type Works = BTreeMap<(String, String), Work>;
 
 pub struct Work {
     pub build: u64,
@@ -75,10 +80,14 @@ pub struct Gate<'a> {
     pub hold_labels: &'a dyn Fn() -> Vec<String>,
     /// The review judge's figures.
     pub limits: Limits,
+    /// The target that changed. What else is to be proved is worked out again
+    /// at each check (`required::Source`).
     pub unit: &'a str,
     /// The owner's rows that chose the unit, if they did (`plan::unit_of`).
     pub rows: Option<&'a Value>,
-    pub work: &'a BTreeMap<String, Work>,
+    /// The installed `hgl-ai-checks`.
+    pub checks: Option<&'a Path>,
+    pub work: &'a Works,
     pub revoked: &'a dyn Fn(&str, u64) -> bool,
     /// Whether an event about the change was delivered after these.
     pub news: &'a dyn Fn() -> bool,
@@ -89,8 +98,11 @@ pub struct Gate<'a> {
 #[derive(PartialEq, Eq)]
 pub(super) struct Decision {
     pub review: Judgement,
-    pub unit: GateUnit,
+    /// The changed target first.
+    targets: Vec<GateUnit>,
+    /// Of each target on each of its platforms, in that order.
     passes: Vec<DispatchPass>,
+    pub read: Option<contract_read::Read>,
     settings: String,
     questions: Questions,
     risk: risk::At,
@@ -99,7 +111,8 @@ pub(super) struct Decision {
 }
 
 fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>, limits: &Limits) -> Judgement {
-    judge_with(policy, &facts.change, &facts.receipts, limits)
+    let (change, receipts) = (&facts.change, &facts.receipts);
+    judge_early(policy, change, receipts, limits, &facts.early)
 }
 
 /// The review that the landing asks for. `waived`: the tier at which the landing
@@ -158,12 +171,35 @@ fn require_unheld(pr: &[String], holds: &[String]) -> Result<()> {
 }
 
 impl Decision {
+    pub(super) fn changed(&self) -> Result<&GateUnit> {
+        self.targets.first().context("no gate target")
+    }
+
+    /// The exact evidence, for the record of the attempt.
+    pub(super) fn proofs(&self) -> Vec<Proved> {
+        let targets = self.targets.iter();
+        let each = targets.flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
+        each.zip(&self.passes)
+            .map(|((unit, platform), pass)| Proved {
+                unit: unit.clone(),
+                platform: platform.clone(),
+                build: pass.build,
+                verdict: pass.verdict,
+                records: pass
+                    .records
+                    .iter()
+                    .map(|(key, revision)| (key.clone(), revision.0))
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// Each place that the decision rests on. Ask before reading them for
     /// the check whose result is pushed: a stream made again after this has
     /// another time, and the receiver refuses.
     pub(super) async fn before(&self, hub: &dyn Hub) -> Result<Vec<Before>> {
         let mut before = Vec::new();
-        for kind in history::kinds() {
+        for kind in history::kinds(self.read.is_some()) {
             before.push(Before {
                 at: hub.stream_state(kind).await?,
                 revision: None,
@@ -423,7 +459,7 @@ impl Gate<'_> {
         // Under other rows the paths can need another gate.
         if self
             .rows
-            .is_some_and(|rows| rows != crate::plan::rows(&file, target.repo))
+            .is_some_and(|rows| rows != plan::rows(&file, target.repo))
         {
             st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
         }
@@ -456,7 +492,7 @@ impl Gate<'_> {
                 writer_family,
             )
             .await;
-        let facts = match facts {
+        let mut facts = match facts {
             Ok(facts) => Some(facts),
             Err(e) => {
                 let unread = (!e.is::<Broken>()).then(|| format!("the review is not judged: {e}"));
@@ -467,6 +503,22 @@ impl Gate<'_> {
                 none
             }
         };
+        // On line 1: the coordinator asks for the read itself, and would take
+        // another line for a missing review or sign-off.
+        let read = match self.unit {
+            plan::CONTRACTS => {
+                let read = revocations(&file).and_then(|listed| {
+                    contract_read::check(target, &originals, after, |who, seq| {
+                        (self.revoked)(who, seq) || listed(who, seq)
+                    })
+                });
+                st.take(1, read)
+            }
+            _ => None,
+        };
+        if let (Some(facts), Some(read)) = (&mut facts, &read) {
+            facts.early = contract_read::early(&originals, after, read, &facts.receipts);
+        }
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {
             Some((_, labels)) => Some(
@@ -586,7 +638,7 @@ impl Gate<'_> {
         let (
             Some(facts),
             Some(review),
-            Some((platforms, passes)),
+            Some((targets, passes)),
             Some(questions),
             Some((risk, _)),
             None,
@@ -596,11 +648,9 @@ impl Gate<'_> {
         };
         let decision = Decision {
             review,
-            unit: GateUnit {
-                unit: self.unit.into(),
-                platforms,
-            },
+            targets,
             passes,
+            read,
             settings,
             questions,
             risk,
@@ -709,12 +759,17 @@ impl Gate<'_> {
         originals: &[&Message],
         after: u64,
         file: &Value,
-    ) -> Result<(Vec<String>, Vec<DispatchPass>)> {
-        let platforms = platforms(file, target.repo, self.unit)?;
-        ensure!(
-            platforms.len() == self.work.len(),
-            "incomplete platform plan"
-        );
+    ) -> Result<(Vec<GateUnit>, Vec<DispatchPass>)> {
+        let source = Source {
+            ws: &remote.ws,
+            file,
+            repo: target.repo,
+            staged,
+            checks: self.checks,
+        };
+        let targets = Box::pin(source.targets(self.unit)).await?;
+        let needed: usize = targets.iter().map(|t| t.platforms.len()).sum();
+        ensure!(needed == self.work.len(), "incomplete platform plan");
         let at = |seq| {
             let event = originals
                 .iter()
@@ -728,15 +783,19 @@ impl Gate<'_> {
             Ok::<_, anyhow::Error>(event)
         };
         let change = match self.unit {
-            crate::plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
+            plan::REPOSITORY => Some(Change::read(&remote.ws, staged).await?),
             _ => None,
         };
         let mut passes = Vec::new();
-        for platform in &platforms {
-            let work = self.work.get(platform).context("missing gate platform")?;
+        let each = targets
+            .iter()
+            .flat_map(|t| t.platforms.iter().map(move |p| (&t.unit, p)));
+        for (unit, platform) in each {
+            let work = self.work.get(&(unit.clone(), platform.clone()));
+            let work = work.context("missing gate platform")?;
             let want = Want {
                 target,
-                unit: self.unit,
+                unit,
                 platform,
                 tree: &staged.tree,
                 build_recipe: work.build_recipe,
@@ -749,7 +808,7 @@ impl Gate<'_> {
                     .await?,
             );
         }
-        Ok((platforms, passes))
+        Ok((targets, passes))
     }
 }
 

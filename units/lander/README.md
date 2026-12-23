@@ -27,7 +27,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    evidence holds up no other. Where line 1 is unmet too, a later line that says
    `missing` may only be one that was not judged.
 4. **Gate.** The first ask that lacks only its gate, and whose gate can be
-   planned, gets a `req.builder.run` for each platform of its unit. The
+   planned, gets a `req.builder.run` for each target on each platform
+   ([below](#what-is-proved)). The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
@@ -128,7 +129,9 @@ change cannot choose its own. The rows are read again at each check of an attemp
 | --- | --- | --- |
 | only `repository` | any | `repository` |
 | units, with or without `repository` | `units/<unit>/…` | that unit |
-| the same | `kit/…`, `contracts/…` | refused, until #2695 |
+| the same, with a row `kit` or `contracts` | `kit/…`, `contracts/…` | that target |
+| the same, without it | `kit/…`, `contracts/…` | refused: `no gate yet for kit/` |
+| a row `kit` | `kit/Cargo.toml` or `kit/Cargo.lock` with `units/*/Cargo.lock`, nothing else | `kit` |
 | the same | any other that the row `repository` covers | `repository` |
 | the same | any other | refused: `no gate covers PATH` |
 
@@ -136,13 +139,65 @@ change cannot choose its own. The rows are read again at each check of an attemp
   also holds where it is the only row. An empty prefix makes the file invalid. An entry
   that names a file is a prefix too: `README.md` covers `README.md.old`.
 - A path of `units/repository/`, `units/kit/` or `units/contracts/` is refused: the names
-  are reserved (`contracts/README.md`). A change that needs two gates is refused.
+  are reserved (`contracts/README.md`). A change of two targets is refused.
+- So is a change of `recipes/` with recipe examples under `contracts/`, which
+  `units/checks/one-area.tsv` lets go together and the builder takes as `repository`. The
+  coordinator asks for no landing of it either. v2 lands it until it is retired.
 - **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
   ask goes on once the owner has set it. That is a repository with no row, and one with
   only `repository` whose `main` or merge has a `units/*/unit.toml`.
 - The gate of `repository` can leave out steps ([below](#a-step-left-out)).
-- The unit `repository` has its `tests.toml` at the root. The status names it, and
-  `evt.lander.landed` has empty `units`: nothing is deployed from it.
+- The unit `repository` has its `tests.toml` at the root. The status names it.
+- `evt.lander.landed` has empty `units` for `repository`, `kit` and `contracts`, also
+  where the kit's change refreshed locks of units: nothing is deployed from them.
+
+### What is proved
+
+`src/required.rs` works the set out from the staged main and merge, the owner's rows and
+the installed `checks`, at each look and at both checks of an attempt (#2656, #2695).
+No ask, label or result adds to it or takes from it.
+
+| The change | Its targets | Also needed |
+| --- | --- | --- |
+| a unit, or `repository` | that one | |
+| `kit`, also with locks of units | `kit` and every unit | `lander.checks` |
+| `contracts` | `contracts` | `lander.checks`, and the designer's read |
+
+- **Platforms** are the `verdicts` of each target's own row, and a row that is too short
+  lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
+  needs each platform that both its `unit.toml` on main and the repository's own
+  `verdicts` name. Of a unit that is new, its own `unit.toml` counts. If one is lacking,
+  line 1 `fails` with the row and the platform, and the ask waits. A row with `left_out` is
+  refused, as before.
+- **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`, and
+  the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
+  no build is asked for and the ask waits. A change that adds or removes a unit or one of
+  these files beside the kit ends the ask, with the unit's name.
+- **`checks change`** gets the changed paths of the merge, a rename by both names, as the
+  builder sends them. Its areas have to be those that the lander sees. A refusal ends the
+  ask. No answer, or another one, leaves line 1 `missing`. Where `lander.checks` is set it
+  judges each change of a repository with units.
+- **The tests** of `kit` and `contracts` are the reviewed plan on main,
+  `units/builder/plans/<repo>/<target>/tests.toml`. A unit's are its own in the merge.
+- **One request** goes out for each target on each platform, and each has its own build and
+  verdict. Line 5 gives the count and the missing ones, as many as fit in 512 characters.
+  A failed one ends the ask.
+- The attempt in `doc.lander.dispatch` keeps all `proofs`: target, platform, both EVT
+  places and the revision of each work record. The landed event has none of them.
+
+**The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
+coordinator asks for it at this visit of the head: its newest `forward` decision with the
+rule `contract-read` for the PR and head names the designer and the note. That designer's
+topic of the task sent `evt.roles.done` with the PR, the head and the decision's ID as
+`step`, and its turn that took that note in ended clean later on the same bridge. A
+later `evt.roles.blocked` or a turn of the designer that could write undoes it. Until it
+holds, line 1 is `missing` and no gate is asked for. A review whose turn did not start
+after that end cannot take the last stage. Where the settings waive the review, the read
+is needed all the same. An attempt binds these event kinds too then.
+
+**Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
+until it can pack them (#2689), and no role can send the designer's read
+(`units/coordinator/README.md`). With a row, an ask would end or wait for good.
 
 ### A review that the settings waive
 
@@ -232,7 +287,7 @@ document shows its removal by the owner of the pull request's repository.
 until the journal shows what was saved. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
-console, Slack or the operator admits the head again, and only for that ask. A push
+owner or the operator admits the head again, and only for that ask. A push
 that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. A drop of
 another head does not (#3468). `override merge` is
@@ -295,6 +350,7 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 | `landing` | | path of the landing file, read again at each use |
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
 | `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
+| `checks` | | absolute path of the installed `hgl-ai-checks`. Without it `kit` and `contracts` have no gate |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
@@ -430,6 +486,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Recovery publishes the original review and task (#2607) with v2's
   merge event ID before settling the queue. A conflicting event blocks
   settlement.
+- The matrix of the kit's gate is `ci/v3-gate.sh`'s: the kit, then each unit. The path
+  rules follow `units/checks/src/change.rs`, and the targets
+  `units/builder/src/lane/reviewed.rs`.
 - `crates/gh/src/builds.rs` supplies the gate target and dispatch pass.
   Pair each statement with its original using the work and artifact checks
   from `units/deploy/src/proof.rs`. Read both build event versions.
@@ -466,6 +525,10 @@ turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
+
+`tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
+systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
+recipe, main moves, an inventory does not fit, and the designer's read is late.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
@@ -512,9 +575,14 @@ both refs before the next holder reconciles the missed push.
   recipes on main and the staged merge, the release list and builder capability.
   The builder's own statement supplies the build recipe revision. The
   test recipe revision is the digest of the staged merge's `tests.toml`.
-- A path under `kit/` or `contracts/` has no gate yet (#2695).
-- A change to `units/release/` has no gate: its packed inputs are not planned yet. The
-  ask waits with `no packed inputs for the release unit`.
+- The kit and the contracts were proved against played peers only (#2695).
+- No contract gives the platforms on which a release carries each unit, so a release adds
+  none. A platform that a `unit.toml` names, and neither its row nor the repository's
+  `verdicts`, is not reported: `linux-arm64` has no builder.
+- For a first unit the lander does not read the reviewed plan. The builder holds the
+  change to it.
+- A change to `units/release/` has no gate, and with that unit in the tree the kit has
+  none either: its packed inputs are not planned yet. The ask waits with `no packed inputs for the release unit`.
 - v2 refuses the ordinary landing of a pull request that the owner's account wrote
   (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
   lander lands it like any other. #2410 asks for v2's prerequisites.
