@@ -1,4 +1,5 @@
 //! v2's command and store cases at the new request boundary.
+mod deputy;
 mod lifecycle;
 mod review;
 

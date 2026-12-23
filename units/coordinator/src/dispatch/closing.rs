@@ -450,6 +450,7 @@ impl Journal {
         row.deferred = None;
         row.awaits = None;
         row.short = None;
+        row.spent = None;
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),

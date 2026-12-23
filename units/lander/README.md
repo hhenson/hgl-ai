@@ -423,7 +423,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Read task labels as in `units/coordinator/src/class.rs`. Git must prove
   writer roots and review delta bases are on the staged main's history.
   Each completed write-capable turn contributes its seat and any model
-  family even when the head stays put (#2658). Match starts with unique
+  family even when the head stays put (#2658). A deputy's turn is no evidence,
+  and a chain that names the deputy as a writer is refused (#3957). Match starts with unique
   ends and verify named predecessors separately from the Git chain.
   Carried authors count even after their base reaches main. Exclude writers' own
   signoffs before reading delta bases. The lander has no family rule of its

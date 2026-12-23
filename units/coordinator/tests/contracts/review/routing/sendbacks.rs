@@ -314,14 +314,15 @@ async fn a_control_seat_gets_the_findings_on_its_own_topic() {
     }
 }
 
-/// Lose the send-back note's write, or only its acknowledgement.
+/// Lose the write of a note of this kind, or only its acknowledgement.
 struct Lost {
+    kind: &'static str,
     written: bool,
 }
 #[async_trait::async_trait]
 impl Notes for Lost {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
-        let lost = note.kind == "note.sendback";
+        let lost = note.kind == self.kind;
         if lost && !self.written {
             anyhow::bail!("inbox unavailable");
         }
@@ -334,10 +335,19 @@ impl Notes for Lost {
 /// Play the event over a hub or inbox that goes away at one write.
 pub(super) async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, after: usize) {
     let mut d = service();
-    match point {
-        "inbox" => d.notes = Arc::new(Lost { written: false }),
-        "inbox-ack" => d.notes = Arc::new(Lost { written: true }),
-        _ => p.hub.cut(point, after),
+    // The hub in memory has no cut for a note.
+    let lost = match point {
+        "inbox" => Some(("note.sendback", false)),
+        "inbox-ack" => Some(("note.sendback", true)),
+        "review-inbox" => Some(("note.review", false)),
+        "review-inbox-ack" => Some(("note.review", true)),
+        "assign-inbox" => Some(("note.assign", false)),
+        "assign-inbox-ack" => Some(("note.assign", true)),
+        _ => None,
+    };
+    match lost {
+        Some((kind, written)) => d.notes = Arc::new(Lost { kind, written }),
+        None => p.hub.cut(point, after),
     }
     let outcome = d.handle(ctx, m).await;
     assert!(
