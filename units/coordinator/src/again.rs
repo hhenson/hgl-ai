@@ -23,6 +23,8 @@ pub(crate) enum Later {
     Held(Time),
     /// The lander's record has yet to move on.
     Record(Time),
+    /// The lander could not take it for a fault of its own.
+    Fault(Time),
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -44,6 +46,9 @@ struct Ask {
     at: Time,
     /// The ask waits for a lander that gave no answer.
     unanswered: bool,
+    /// The lander could not take it, twice or more in a row.
+    #[serde(default)]
+    failing: bool,
 }
 
 impl Asks {
@@ -63,6 +68,7 @@ impl Asks {
             }
             return;
         };
+        let mut failing = false;
         let (at, unanswered) = match later {
             Later::Unanswered(at) => {
                 self.quiet_until = Some(at);
@@ -70,6 +76,11 @@ impl Asks {
             }
             Later::Held(at) => (at, true),
             Later::Record(at) => (at, false),
+            // A push that is under way refuses an ask too, but not for long.
+            Later::Fault(at) => {
+                failing = old.is_some();
+                (at, false)
+            }
         };
         let since = old.map_or(now, |i| self.asks[i].since);
         let ask = Ask {
@@ -78,6 +89,7 @@ impl Asks {
             since,
             at,
             unanswered,
+            failing,
         };
         match old {
             Some(i) => self.asks[i] = ask,
@@ -176,21 +188,25 @@ pub(crate) async fn check(hub: &dyn Hub) -> Check {
             );
         }
     };
-    let silent = || asks.iter().filter(|a| a.unanswered);
-    match (
-        silent().map(|a| a.since).min(),
-        silent().map(|a| a.at).min(),
-    ) {
-        (Some(since), Some(at)) => Check::warn(
-            "land-asks",
-            format!(
-                "no answer from the lander since {}: {} waiting, next try at {}",
-                since.format("%FT%TZ"),
-                silent().count(),
-                at.format("%FT%TZ")
-            ),
-            "check that the lander runs",
+    let first = |waits: fn(&&Ask) -> bool| {
+        let of = || asks.iter().filter(waits);
+        let since = of().map(|a| a.since).min()?;
+        Some((since, of().map(|a| a.at).min()?, of().count()))
+    };
+    let (what, (since, at, n)) = if let Some(found) = first(|a| a.unanswered) {
+        ("no answer from the lander", found)
+    } else if let Some(found) = first(|a| a.failing) {
+        ("the lander could not take an ask", found)
+    } else {
+        return Check::ok("land-asks", format!("{} to try again", asks.len()));
+    };
+    Check::warn(
+        "land-asks",
+        format!(
+            "{what} since {}: {n} waiting, next try at {}",
+            since.format("%FT%TZ"),
+            at.format("%FT%TZ")
         ),
-        _ => Check::ok("land-asks", format!("{} to try again", asks.len())),
-    }
+        "check that the lander runs, and its health",
+    )
 }

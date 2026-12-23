@@ -444,6 +444,10 @@ pub(crate) struct Step {
     pub incomplete_labels: bool,
     // Original delivery when this step replaces a voided bind.
     pub replay: Option<u64>,
+    // The task, where another one's event made the room. That event can admit
+    // several, each under its own IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, String>,
@@ -454,8 +458,15 @@ impl Step {
         self.replay.unwrap_or(self.trigger)
     }
 
+    fn key(&self) -> String {
+        match &self.scope {
+            Some(scope) => format!("{}-{scope}", self.trigger),
+            None => self.trigger.to_string(),
+        }
+    }
+
     pub fn id(&self) -> String {
-        format!("route-{}", self.trigger)
+        format!("route-{}", self.key())
     }
     fn about(&self) -> About {
         About {
@@ -498,7 +509,7 @@ impl Step {
         let t = &self.worker.task;
         let text = format!("[coord] Assign {}#{}", t.repo, t.issue);
         Draft::new("note.assign", json!({"text":text,"class":self.class}))
-            .id(format!("assign-{}", self.trigger))
+            .id(format!("assign-{}", self.key()))
             .about(about)
     }
 }

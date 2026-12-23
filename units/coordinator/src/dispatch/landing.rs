@@ -29,8 +29,9 @@ pub(super) struct Land {
     revision: Revision,
     reason: String,
     supersedes: Option<String>,
-    // The step's one request, which never changes: any try of it can still
-    // reach the lander, and a second id beside it could undo a drop.
+    // The step's one request. Any try of it can still reach the lander, and a
+    // second id beside it could undo a drop. So it changes only once the
+    // lander says that it did not take it and to ask again.
     request: String,
     // The request that made the lander's entry, once that is seen. An ask
     // for a listed head changes the entry and keeps its first request.
@@ -200,16 +201,12 @@ impl Land {
     }
 
     /// Keep how the change ended, for the closure that follows a landing.
-    pub(super) fn ended(&mut self, m: &Message) {
-        let landed = m.env.kind == "evt.lander.landed"
-            && m.env
-                .about
-                .as_ref()
-                .is_some_and(|a| a.pr == Some(self.pr) && a.head.as_ref() == Some(&self.head));
+    pub(super) fn ended(&mut self, at: u64, landing: Option<&crate::events::Landing>) {
+        let landed = landing.is_some_and(|l| l.pr == Some(self.pr) && l.head == self.head);
         self.state = if landed {
-            Standing::Landed(m.place.seq)
+            Standing::Landed(at)
         } else {
-            Standing::Closed(m.place.seq)
+            Standing::Closed(at)
         };
     }
 
@@ -635,11 +632,11 @@ impl Dispatch {
         }
         let tuning = self.tuning.get();
         let clock = hub.clock();
-        let again = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
+        let due = || clock.now() + chrono::Duration::seconds(tuning.land_retry_seconds as i64);
         // The refusal that ended the last ask has yet to take it out of the
         // queue.
         if entry.is_some() {
-            return Ok(Asked::Later(Later::Record(again())));
+            return Ok(Asked::Later(Later::Record(due())));
         }
         if let Some(at) = crate::again::quiet(hub).await? {
             return Ok(Asked::Later(Later::Held(at)));
@@ -653,7 +650,7 @@ impl Dispatch {
             () = clock.until(sent + wait) => None,
         };
         let Some(Answer::Reply(answer)) = answer else {
-            return Ok(Asked::Later(Later::Unanswered(again())));
+            return Ok(Asked::Later(Later::Unanswered(due())));
         };
         let (reply_id, reply) = Reply::of(&answer.body).context("invalid lander reply")?;
         ensure!(land.request == reply_id, "land reply id mismatch");
@@ -672,7 +669,15 @@ impl Dispatch {
                 Ok(Asked::told(changed))
             }
             // It answers an earlier try. The one just sent can still be taken.
-            State::Refused if late(&reply) => Ok(Asked::Later(Later::Record(again()))),
+            State::Refused if late(&reply) => Ok(Asked::Later(Later::Record(due()))),
+            // The fault is the lander's own, and it did not take the ask. It
+            // keeps this answer to the id, so the next try has another (#3407).
+            // A drop meanwhile holds: the lander keeps it too (#3384).
+            State::Refused if again(&reply) => {
+                land.request = new_id();
+                put(hub, j, &land, rev).await?;
+                Ok(Asked::Later(Later::Fault(due())))
+            }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();
                 let reason = crate::redact::single_line(&reason, tuning.lander_text_bytes);
@@ -764,6 +769,11 @@ const LATE: &str = "late: received after its until";
 
 fn late(reply: &Reply) -> bool {
     reply.reason.as_deref() == Some(LATE)
+}
+
+/// The lander marks a refusal that says nothing of the change so.
+fn again(reply: &Reply) -> bool {
+    reply.value.as_ref().is_some_and(|v| v["again"] == true)
 }
 
 /// Every request rests on the rules and the row that were judged.

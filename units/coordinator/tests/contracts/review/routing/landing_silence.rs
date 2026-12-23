@@ -168,3 +168,45 @@ async fn the_time_to_the_next_try_follows_the_host_file() {
     let at: hgl_ai_kit::Time = serde_json::from_value(at).unwrap();
     assert_eq!(at - p.clock.now(), chrono::Duration::seconds(60));
 }
+
+#[tokio::test]
+async fn a_fault_of_the_lander_is_tried_again_and_nobody_is_told() {
+    let (mut p, unit, ctx, m) = issue_12().await;
+    let fault = || {
+        let mut fault = Reply::refused("the hub is away");
+        fault.value = Some(json!({"again":true}));
+        fault
+    };
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", fault());
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let land = standing(&ctx).await["routing"]["land"].clone();
+    assert_eq!(land["state"], "Asking");
+    // One is no news: a push that is under way refuses an ask as well.
+    assert_eq!(health(&ctx).await.0, Level::Ok);
+    p.clock.advance(RETRY);
+    give(&ctx, &watched(&p, &ctx, 1).await[0]).await;
+    let (level, detail) = health(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("could not take"), "{detail}");
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.lander.land.v1", Reply::accepted());
+    let answering = p.answer_requests(&unit).await;
+    p.clock.advance(RETRY);
+    give(&ctx, &watched(&p, &ctx, 2).await[1]).await;
+    let land = standing(&ctx).await["routing"]["land"].clone();
+    assert_eq!(land["state"], "Queued");
+    // The lander keeps its answer to an id, so each try has its own.
+    let mut ids = tries(&p);
+    assert_eq!(land["request"], json!(ids[2]));
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(decisions(&p, "land").len(), 1);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert_eq!(listed(&ctx).await["asks"], json!([]));
+    assert_eq!(health(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}

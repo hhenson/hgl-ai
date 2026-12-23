@@ -650,7 +650,7 @@ impl Dispatch {
                     && sendback::starts(&j.row, c, &pool, &objections, known)
                 {
                     let order = order.clone();
-                    self.retire(hub, &mut j, &order).await?;
+                    self.supplant(hub, &mut j, &order).await?;
                     j.row.routing.review = None;
                     j.row.routing.waiting = None;
                     j.row.routing.blocked = None;
@@ -806,7 +806,7 @@ impl Dispatch {
                 if let Some(previous) = &old
                     && !previous.sent
                 {
-                    let evidence = self.retire(hub, &mut j, previous).await?;
+                    let evidence = self.supplant(hub, &mut j, previous).await?;
                     // The implementor started after all. The next delivery
                     // finds that bind and finishes its send-back.
                     ensure!(
@@ -917,6 +917,23 @@ impl Dispatch {
             };
         }
         Ok(None)
+    }
+
+    /// Retire an order that another takes the place of. If its bind was
+    /// written, the reviewer is bound: put that on record. A send-back whose
+    /// bind won is not replaced but finished, which records it.
+    async fn supplant(&self, hub: &dyn Hub, j: &mut Journal, order: &Order) -> Result<Evidence> {
+        let evidence = self.retire(hub, j, order).await?;
+        if evidence == Evidence::Written
+            && order.step().is_some()
+            && order.intent.action != "sendback"
+        {
+            let decision = order.decision(&j.row.task);
+            if published(hub, &decision, None).await?.is_none() {
+                hub.publish(decision).await?;
+            }
+        }
+        Ok(evidence)
     }
 
     async fn retire(&self, hub: &dyn Hub, j: &mut Journal, order: &Order) -> Result<Evidence> {

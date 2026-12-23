@@ -21,7 +21,11 @@ pub(super) struct Closing {
 
 #[derive(Serialize, Deserialize)]
 struct End {
+    // The place of the landing or closure itself.
     trigger: u64,
+    // The event that let it end the task, if that came later.
+    #[serde(default)]
+    by: u64,
     landing: Option<Landing>,
     // The end without a landing that this one corrects.
     supersedes: Option<String>,
@@ -213,11 +217,33 @@ impl Closing {
     }
 
     pub(super) fn ended_at(&self, trigger: u64) -> bool {
-        self.end.as_ref().is_some_and(|e| e.trigger == trigger)
+        self.end
+            .as_ref()
+            .is_some_and(|e| e.trigger.max(e.by) == trigger)
+    }
+
+    /// Ended by a landing that had to wait for the forge.
+    fn held(&self) -> bool {
+        let end = self.end.as_ref().filter(|e| e.landing.is_some());
+        end.is_some_and(|e| e.by > e.trigger)
     }
 }
 
+/// What a landing means for the task.
+pub(super) enum Lands {
+    Ends,
+    /// The forge has not yet stated the head that it names.
+    Early,
+    Refused(&'static str),
+}
+
 impl Row {
+    /// Whether the issue was opened again after its landing, while that
+    /// landing still waited for the forge.
+    pub(super) fn reopened_meanwhile(&self) -> bool {
+        self.closing.held() && self.reopens()
+    }
+
     /// An issue opened again after the end starts the next lifetime. A
     /// landing is itself the end. Otherwise the closure is, and the later
     /// event that let it end the task is not.
@@ -261,16 +287,13 @@ impl Row {
         Ok(())
     }
 
-    /// Whether this is the landing of a PR of the task. An error leaves it
-    /// for when the forge has stated the head that merged.
-    pub(super) async fn lands(
-        &self,
-        hub: &dyn Hub,
-        l: &Landing,
-    ) -> Result<Result<(), &'static str>> {
+    /// Whether this is the landing of a PR of the task. The event that states
+    /// its head comes later in EVT, so an early one is kept in the row and
+    /// never holds the stream (#3407).
+    pub(super) async fn lands(&self, hub: &dyn Hub, l: &Landing) -> Result<Lands> {
         match self.review.lands(l) {
-            Ok(true) => Ok(Ok(())),
-            Ok(false) => bail!("waiting for the forge to state the landed head"),
+            Ok(true) => Ok(Lands::Ends),
+            Ok(false) => Ok(Lands::Early),
             Err(why) => {
                 // The PR is proved to be the task's, though not yet in its row.
                 let own = match l.pr {
@@ -281,7 +304,11 @@ impl Row {
                     }
                     _ => false,
                 };
-                Ok(if own { Ok(()) } else { Err(why) })
+                Ok(if own {
+                    Lands::Ends
+                } else {
+                    Lands::Refused(why)
+                })
             }
         }
     }
@@ -293,14 +320,37 @@ impl Row {
 }
 
 impl Journal {
-    /// End the row's task. The caller saves it in one pool revision.
+    /// Take up the landings that waited for the forge, now that this event is
+    /// folded. The first that holds ends the task, or corrects its end. The
+    /// caller saves the row. True if it changed.
+    pub(super) async fn take_landings(&mut self, hub: &dyn Hub, by: u64) -> Result<bool> {
+        let mut changed = false;
+        for (at, l) in self.row.review.held() {
+            if self.row.work.ended && !self.row.closing.unlanded() {
+                break;
+            }
+            match self.row.lands(hub, &l).await? {
+                Lands::Early => continue,
+                Lands::Ends if self.row.work.ended => self.correct(hub, (at, by), l).await?,
+                Lands::Ends => self.end(hub, (at, by), Some(l)).await?,
+                Lands::Refused(why) => {
+                    crate::wake::unlanded(hub, &self.row.task, at, why).await?;
+                }
+            }
+            self.row.review.release(at);
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// End the row's task: the place of the landing or closure, and of the
+    /// event that let it. The caller saves it in one pool revision.
     pub(super) async fn end(
         &mut self,
         hub: &dyn Hub,
-        m: &Message,
+        (trigger, by): (u64, u64),
         landing: Option<Landing>,
     ) -> Result<()> {
-        let trigger = m.place.seq;
         let row = &mut self.row;
         let task = row.task.clone();
         let mut binds = Vec::new();
@@ -311,8 +361,14 @@ impl Journal {
         }
         binds.extend(row.routing.asked(&task).map(Asked::new));
         let pr = landing.as_ref().and_then(|l| l.pr);
+        // The land step stays, marked with how its change ended.
+        let mut land = row.routing.land.take();
+        if let Some(land) = &mut land {
+            land.ended(trigger, landing.as_ref());
+        }
         let mut end = End {
             trigger,
+            by,
             landing,
             supersedes: None,
             decided: false,
@@ -336,12 +392,7 @@ impl Journal {
         row.closing.retired.extend(pr);
         row.closing.retired.extend(row.review.numbers());
         row.closing.end = Some(end);
-        row.review.close(trigger);
-        // The land step stays, marked with how its change ended.
-        let mut land = row.routing.land.take();
-        if let Some(land) = &mut land {
-            land.ended(m);
-        }
+        row.review.close(by);
         row.routing = Default::default();
         row.routing.land = land;
         row.refusals = Default::default();
@@ -363,7 +414,7 @@ impl Journal {
     pub(super) async fn correct(
         &mut self,
         hub: &dyn Hub,
-        m: &Message,
+        (trigger, by): (u64, u64),
         landing: Landing,
     ) -> Result<()> {
         let row = &mut self.row;
@@ -377,12 +428,12 @@ impl Journal {
             end.recipients[i].sent |= out.is_some();
         }
         end.supersedes = hub.fetch(&old).await?.map(|_| old);
-        end.trigger = m.place.seq;
+        if let Some(land) = &mut row.routing.land {
+            land.ended(trigger, Some(&landing));
+        }
+        (end.trigger, end.by) = (trigger, by);
         end.landing = Some(landing);
         end.decided = false;
-        if let Some(land) = &mut row.routing.land {
-            land.ended(m);
-        }
         Ok(())
     }
 }
@@ -505,8 +556,22 @@ impl Dispatch {
         Ok(())
     }
 
+    /// Start the next lifetime of an issue that was opened again.
+    pub(super) async fn reopen(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+    ) -> Result<()> {
+        self.close_out(hub, j, rev).await?;
+        self.settled(j)?;
+        j.row.next(hub).await?;
+        *rev = j.save(hub, Some(*rev)).await?;
+        Ok(())
+    }
+
     /// The next lifetime uses the same worker names. Settle the last first.
-    pub(super) fn settled(&self, j: &Journal) -> Result<()> {
+    fn settled(&self, j: &Journal) -> Result<()> {
         ensure!(
             j.row.closing.end.as_ref().is_none_or(|e| {
                 e.decided && e.binds.is_empty() && e.recipients.iter().all(|r| r.sent)

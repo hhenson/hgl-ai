@@ -22,6 +22,9 @@ pub(crate) struct History {
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
+    // Landings at a head that the forge has yet to state, by EVT place.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    landings: BTreeMap<u64, Landing>,
     issue_labels: Option<Vec<String>>,
     issue_risk_high: bool,
     #[serde(default)]
@@ -213,6 +216,19 @@ impl History {
         }
     }
 
+    /// Keep a landing until the forge states the head that it names.
+    pub fn hold(&mut self, at: u64, l: Landing) {
+        self.landings.insert(at, l);
+    }
+
+    pub fn held(&self) -> BTreeMap<u64, Landing> {
+        self.landings.clone()
+    }
+
+    pub fn release(&mut self, at: u64) {
+        self.landings.remove(&at);
+    }
+
     /// Take in a PR that was proved to be the task's while its row was not
     /// saved.
     pub fn adopt(&mut self, pull: Pull) {
@@ -336,6 +352,9 @@ impl History {
             .pull
             .as_ref()
             .ok_or("waiting for verified task and PR")?;
+        if !self.landings.is_empty() {
+            return Err("landed, waiting for the forge to state the landed head");
+        }
         let merged = self.pulls().any(|p| p.merged.is_some());
         if self.issue_state.closed() {
             return Err(if merged {
@@ -506,13 +525,8 @@ impl ReviewDecision {
     }
 
     pub(crate) fn order(&self, rules: &Rules) -> (usize, u64, &Task) {
-        let priority = rules
-            .queue_priority
-            .iter()
-            .position(|repo| repo == &self.task.repo)
-            .unwrap_or(usize::MAX);
         (
-            priority,
+            rules.priority(&self.task.repo),
             self.choice.as_ref().map_or(u64::MAX, |c| c.ready_at),
             &self.task,
         )

@@ -224,6 +224,12 @@ pub(crate) fn valid_family(f: &str) -> bool {
 }
 
 impl Rules {
+    /// Where the owner puts this repository's work. The lowest goes first.
+    pub(crate) fn priority(&self, repo: &str) -> usize {
+        let mut order = self.queue_priority.iter();
+        order.position(|r| r == repo).unwrap_or(usize::MAX)
+    }
+
     fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {
         self.mix
             .iter()
