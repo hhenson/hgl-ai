@@ -1,0 +1,10 @@
+{
+  "wakes": {
+    "rows": [
+      {
+        "event": "a roll-back",
+        "stage": "count"
+      }
+    ]
+  }
+}
