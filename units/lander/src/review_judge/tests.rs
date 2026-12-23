@@ -794,7 +794,7 @@ fn an_early_receipt_takes_no_last_stage() {
     }
     let j = judged(&[10, 20]).to_string();
     assert!(j.contains("path p: two missing"), "{j}");
-    assert!(j.contains("not begun after the designer's read"), "{j}");
+    assert!(j.contains("not asked for after the designer's read"), "{j}");
     // The limits in force hold here too.
     let j = judged_in(1, &[]);
     assert!(matches!(j.outcome, Outcome::SearchLimit { .. }), "{j}");

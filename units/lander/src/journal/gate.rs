@@ -497,8 +497,11 @@ impl Gate<'_> {
         // another line for a missing review or sign-off.
         let read = match self.unit {
             plan::CONTRACTS => {
+                // By the rules read above, at each check: they can name another
+                // designer while the gate runs.
+                let designer = policy.as_ref().ok().and_then(PolicyDoc::designer);
                 let read = revocations(&file).and_then(|listed| {
-                    contract_read::check(target, &originals, after, |who, seq| {
+                    contract_read::check(target, &originals, after, designer, |who, seq| {
                         (self.revoked)(who, seq) || listed(who, seq)
                     })
                 });
@@ -507,7 +510,7 @@ impl Gate<'_> {
             _ => None,
         };
         if let (Some(facts), Some(read)) = (&mut facts, &read) {
-            facts.early = contract_read::early(&originals, after, read, &facts.receipts);
+            facts.early = contract_read::early(target, &originals, after, read, &facts.receipts);
         }
         // Taken below, in the order of the lines. The review needs it here.
         let tier = match &risk {

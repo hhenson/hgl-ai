@@ -110,6 +110,19 @@ fn manifest(unit: &str, text: Option<&str>) -> Result<Vec<String>> {
     })
 }
 
+/// Every platform that one of these manifests of a unit names. At least one
+/// manifest has to be there.
+fn either(unit: &str, found: &[Option<String>]) -> Result<Vec<String>> {
+    let mut all = BTreeSet::new();
+    for text in found.iter().flatten() {
+        all.extend(manifest(unit, Some(text))?);
+    }
+    if all.is_empty() {
+        return manifest(unit, None);
+    }
+    Ok(all.into_iter().collect())
+}
+
 /// v2 names a system alone, and each stands for one platform.
 fn platform(name: &str) -> &str {
     match name {
@@ -181,13 +194,13 @@ impl Source<'_> {
         Ok(targets)
     }
 
-    /// The platforms of a changed unit, by its manifest on main: the change's
-    /// own cannot drop one. Only a unit that is new there has its own alone.
+    /// The platforms of a changed unit, by its manifests on main and in the
+    /// merge: the change cannot drop one, and one that it adds counts at once.
     async fn own_platforms(&self, unit: &str) -> Result<Vec<String>> {
         let Staged { main, merge, .. } = self.staged;
         let files = [main, merge].map(|at| format!("{at}:units/{unit}/unit.toml"));
         let found = self.ws.texts(&files).await?;
-        manifest(unit, found.iter().flatten().next().map(String::as_str))
+        either(unit, &found)
     }
 
     /// The platforms of a gate are those of the owner's row. A manifest can only
@@ -437,5 +450,23 @@ mod tests {
         ] {
             assert!(manifest("tree", text).is_err(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_change_adds_a_platform_to_its_unit_and_drops_none() {
+        let of = |on: &str| Some(format!("name='tree'\nplatforms=[{on}]\n"));
+        let (linux, mac) = ("'linux-x86_64'", "'macos-arm64'");
+        let both = format!("{linux},{mac}");
+        for (main, merge, all) in [
+            (of(linux), of(&both), &BOTH[..]),
+            (of(&both), of(linux), &BOTH[..]),
+            (of(linux), of(mac), &BOTH[..]),
+            (None, of(linux), &BOTH[..1]),
+            (of(linux), None, &BOTH[..1]),
+        ] {
+            assert_eq!(either("tree", &[main, merge]).unwrap(), all);
+        }
+        assert!(either("tree", &[None, None]).is_err());
+        assert!(either("tree", &[of(linux), Some("name=".into())]).is_err());
     }
 }
