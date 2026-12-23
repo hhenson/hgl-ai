@@ -157,6 +157,17 @@ impl ScreenRule {
         Ok(())
     }
 
+    /// What the owner approves: the rule without its mode, its attribution and its end.
+    pub fn definition(&self) -> Self {
+        Self {
+            mode: ScreenMode::Shadow,
+            act_thread: None,
+            shadow_reason: None,
+            retired_at: None,
+            ..self.clone()
+        }
+    }
+
     pub fn is_active(&self, now: DateTime<Utc>) -> bool {
         self.retired_at.is_none() && parse_stamp(&self.expires).is_some_and(|t| t > now)
     }

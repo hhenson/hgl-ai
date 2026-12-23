@@ -13,6 +13,8 @@ struct Inbox {
     shown: tuning::Shown,
     programs: program::Programs,
     accounts: accounts::Shown,
+    load: load::Load,
+    room: host::Room,
 }
 
 impl Drop for Inbox {
@@ -29,7 +31,13 @@ impl Unit for Inbox {
         } else {
             Check::ok("seats", "watching rules")
         };
-        let mut checks = vec![seats, self.shown.check(), self.programs.check()];
+        let mut checks = vec![
+            seats,
+            self.shown.check(),
+            self.programs.check(),
+            self.load.check(),
+            self.room.check(),
+        ];
         checks.extend(self.accounts.checks());
         checks
     }
@@ -177,6 +185,8 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
+    let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
+    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::default();
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
@@ -211,7 +221,7 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.clone()))
+    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
@@ -221,6 +231,8 @@ pub(super) async fn start(
             shown,
             programs,
             accounts,
+            load,
+            room,
         })
         .await?;
     Ok((running, link, stops))

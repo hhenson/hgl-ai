@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "doc.bridge.load.<host>: the load of one machine, written by the bridge that runs there (hgl-ai#3879). An example is the value. No event tells of it, and no unit folds it. A figure that the system does not state is left out, never guessed: Linux states `disk_busy_pct`, and where a system does not, a reader shows `disk_bytes_per_s`. A machine is silent where `at` is older than three times `every_s`: a reader then says since when and shows no old figure as the present one. The bridge keeps the history here itself and goes on from it after a restart. New: v2 has no such record.",
+  "properties": {
+    "host": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
+      "description": "The machine: the `<host>` of the bridge's identity, `bridge.<host>`, and of the key."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the last sample was taken, UTC."
+    },
+    "every_s": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many seconds lie between two samples, by the setting in force."
+    },
+    "now": {
+      "type": "object",
+      "description": "The last sample. Each figure is optional.",
+      "properties": {
+        "cpu_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "CPU in use, in percent of all cores together."
+        },
+        "cores": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many cores the system has."
+        },
+        "load_1": {
+          "type": "number",
+          "minimum": 0,
+          "description": "The load average of 1 minute."
+        },
+        "load_5": {
+          "type": "number",
+          "minimum": 0,
+          "description": "The load average of 5 minutes."
+        },
+        "load_15": {
+          "type": "number",
+          "minimum": 0,
+          "description": "The load average of 15 minutes."
+        },
+        "mem_used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Memory in use: the total less what the system calls available."
+        },
+        "mem_total_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The memory of the machine."
+        },
+        "disk_used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "In use on the volume of the work root."
+        },
+        "disk_total_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The size of that volume."
+        },
+        "disk_busy_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "The share of time in which that volume's device had work, in percent."
+        },
+        "disk_bytes_per_s": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Bytes read and written each second on that device."
+        }
+      }
+    },
+    "hub_store": {
+      "type": "object",
+      "description": "How full the hub's store is (hgl-ai#4021), as the hub states it at this sample. Only the machine that the hub runs on has it, and it is left out where the hub does not state it. It is not in `history`.",
+      "properties": {
+        "used_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "In use by the hub's streams and documents on disk."
+        },
+        "limit_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The most that the hub's store may take."
+        },
+        "level": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "warn",
+            "fail"
+          ],
+          "description": "By the rule of `doctor`, with the `warn_percent` and `fail_percent` in force on the hub's machine: `fail` where `used_bytes * 100 >= fail_percent * limit_bytes`, else `warn` where `used_bytes * 100 >= warn_percent * limit_bytes`, else `ok`. A reader shows it and works out none itself."
+        }
+      },
+      "required": [
+        "used_bytes",
+        "limit_bytes",
+        "level"
+      ]
+    },
+    "history_every_s": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many seconds lie between two rows of `history`, by the setting in force. Stated wherever `history` is."
+    },
+    "history": {
+      "type": "array",
+      "description": "The past, oldest first: at most 288 rows (reader check).",
+      "items": {
+        "type": "object",
+        "description": "The means of the samples of one stretch. A figure that is not known is left out.",
+        "properties": {
+          "at": {
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+            "description": "When the stretch ended, UTC."
+          },
+          "cpu_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "The mean of `now.cpu_pct`."
+          },
+          "load_1": {
+            "type": "number",
+            "minimum": 0,
+            "description": "The mean of `now.load_1`."
+          },
+          "mem_used_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The mean of `now.mem_used_bytes`."
+          },
+          "disk_used_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The mean of `now.disk_used_bytes`."
+          },
+          "disk_busy_pct": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100,
+            "description": "The mean of `now.disk_busy_pct`."
+          },
+          "disk_bytes_per_s": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The mean of `now.disk_bytes_per_s`."
+          }
+        },
+        "required": [
+          "at"
+        ]
+      }
+    }
+  },
+  "required": [
+    "host",
+    "at",
+    "every_s"
+  ]
+}

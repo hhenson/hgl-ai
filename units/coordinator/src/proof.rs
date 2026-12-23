@@ -5,7 +5,7 @@ use crate::{
     events::commit,
     redact::{bound, line, single_line},
     review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt},
-    review_judge::possible,
+    review_judge::{possible, takes},
     tuning::Tuning,
     worker::valid_family as family,
 };
@@ -324,7 +324,7 @@ pub(crate) struct Checked<'a> {
     /// This visit's findings from the reviewers that were asked, oldest first.
     pub objections: Vec<&'a Seen>,
     pub conflict: bool,
-    /// The newest finding has no later clean receipt.
+    /// The newest finding has no later clean receipt that the matched rule takes.
     pub open_finding: bool,
     /// The newest place of a credited receipt or signoff at this head.
     pub evidence: u64,
@@ -446,11 +446,27 @@ impl Proofs {
             .is_some_and(|old| old != r);
     }
 
-    /// Whether this reviewer's receipt answers the request NOTE at this place,
-    /// even one that earns no credit.
-    pub fn answers(&self, request: u64, reviewer: &Seat) -> bool {
-        let mut seen = self.seen.values();
-        seen.any(|s| s.request == Some(request) && s.reviewer.as_ref() == Some(reviewer))
+    /// The NOTE place of the newest review request that went out, or 0.
+    pub fn last_request(&self) -> u64 {
+        self.requests.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// The NOTE place of the newest request to this reviewer for a visit.
+    pub fn newest_request(&self, worker: &Worker, head: &str, visit: u64) -> Option<u64> {
+        let mut newest = self.requests.iter().rev();
+        newest
+            .find(|(_, r)| r.worker == *worker && r.head == head && r.visit == visit)
+            .map(|(seq, _)| *seq)
+    }
+
+    /// How many receipts of this reviewer answer the request NOTEs at these
+    /// places, with those that earn no credit.
+    pub fn answers(&self, requests: &[u64], reviewer: &Seat) -> usize {
+        let ours = |s: &&Seen| {
+            s.reviewer.as_ref() == Some(reviewer)
+                && s.request.is_some_and(|q| requests.contains(&q))
+        };
+        self.seen.values().filter(ours).count()
     }
 
     // The decision proved this reservation was accepted. Keep treating it
@@ -760,14 +776,14 @@ impl Proofs {
                 })
         };
         let credit: BTreeSet<_> = past.iter().filter(|s| earns(s)).map(|s| s.seq).collect();
-        // Only a review that can earn credit answers a finding, and one of
-        // the earlier head says nothing of a finding at this one (#3314).
+        // Only a review that the lander would count answers a finding (#3537),
+        // and one of the earlier head says nothing of one at this head (#3314).
+        let policy = rules.review.as_ref();
         let open = |found: Option<u64>, exact: bool| {
             let answers = |r: &Receipt, at| {
                 r.seq > at
-                    && r.verdict == "clean"
-                    && credit.contains(&r.seq)
                     && (!exact || r.carry == Carry::Exact)
+                    && takes(policy, &change, r, &Tuning::default())
             };
             found.is_some_and(|at| !receipts.iter().any(|r| answers(r, at)))
         };
@@ -795,6 +811,15 @@ impl Checked<'_> {
         let newest = self.receipts.iter().filter(counts).map(|r| r.seq).max()?;
         let seen = self.past.iter().find(|s| s.seq == newest)?;
         Some(seen.main.clone())
+    }
+
+    /// The EVT places of the receipts whose request is at or before this NOTE
+    /// place, or not known.
+    pub fn requested_through(&self, through: u64) -> BTreeSet<u64> {
+        let past = self.past.iter();
+        past.filter(|s| s.request.is_none_or(|q| q <= through))
+            .map(|s| s.seq)
+            .collect()
     }
 
     pub fn last_finding(&self) -> Option<u64> {

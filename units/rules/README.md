@@ -14,8 +14,35 @@ hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [
 hgl-ai hold list
 ```
 
+`hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
+has its own event. `--all` unsets the section in one step and changes nothing
+where there is no hold. `--by` is `HGL_AI_SEAT`, else `operator`, for a set
+and a clear.
+
+A hold with `covers` holds all that this scope names, the controller too. One
+without it goes by `host` and `seats`, and holds the controller only by name
+or for a restart.
+
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3.
+
+An edit or revert whose result equals the current document returns
+`unchanged` at the current revision, with no event or history entry. A revert
+compares after its holds are renumbered, and the order of holds is no change.
+A changed account, or one that a set names, needs a live login for its whole
+group (host, user, runtime). A revert that leaves an account group as it is
+does not check its logins.
+
+The key of a `builder` figure is a host name (`build-1`, not `build_1`).
+Edits and reverts may not add or change another key. A stored one can be
+removed and blocks no other edit.
+
+A pin's key is a unit name, a freeze's a repository name. Their reasons are
+one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
+to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
+(`impl`, `review-final`). A schedule may hold no unknown field. Edits and
+reverts may not add or change a row that breaks one of these. A stored one can
+be corrected or removed and blocks no other edit, hold expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner (console, slack), the operator and the
@@ -36,6 +63,26 @@ change by compare-and-set. On restart or retry the writer finishes the
 pending document, immutable archive, event and request receipt before
 taking another edit. `doc.rules.archive.rN` retains the document and event
 beyond the bucket history. Login reports are ordered by event position.
+
+## Screen rules
+
+A rule starts in shadow. `validate::document` holds each edit, replacement and
+requested revert to these steps:
+
+- To act, the row in force must be in shadow, not retired or expired, and have
+  the same definition: every field but `mode`, `act_thread`, `shadow_reason` and
+  `retired_at`. The request's `--thread` and the row's `act_thread` name one
+  answered question. The answer must name the rule's id. The question must have
+  been asked no earlier than the row got its definition, and the row must have
+  had it for 7 days, by the stamps in the archive. A revert needs `--thread` too.
+- An acting rule keeps its definition and thread. It can be retired, moved to
+  shadow or removed. Change its definition in shadow, then ask the owner again.
+- A retired row never acts. Set in shadow again, it needs a new question and
+  its own 7 days. A revert may restore a retired row as it was.
+
+Recovery at start restores the newest archive without these checks. The 7 days
+are v2's. v2 also let 200 shadow decisions stand in for them, and asked for at least
+one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 

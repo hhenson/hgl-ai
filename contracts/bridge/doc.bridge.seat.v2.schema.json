@@ -468,7 +468,7 @@
     },
     "cleared": {
       "type": "boolean",
-      "description": "Added (card): the worker or topic was cleared with its task; it starts no turn, a note that comes for it is dropped naming the clearing, and a bind for it is refused. The document stays, marked."
+      "description": "Added (card): the worker or topic was cleared with its task; it starts no turn, a note that comes for it is dropped naming the clearing, and a bind for it is refused, unless it says that the task's issue was opened again (req.bridge.bind `again`, a worker's only). The document stays, marked. That bind takes the mark and `ended` away and starts the worker's new life in the same document: `bindings`, `voided` and `turns` stay as they are, the new binding has the next number, and the lander reads the task's old turns here."
     }
   },
   "required": [

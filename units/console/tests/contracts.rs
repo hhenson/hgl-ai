@@ -1,0 +1,66 @@
+//! Contract tests for `units/console/` against `contracts/`.
+use std::{fs, path::PathBuf};
+
+use hgl_ai_console::{feed, way};
+use hgl_ai_kit::testing::{contract, hub_process::OwnedDir, schema::Schemas};
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
+/// The kit's player reads a directory: the contracts and the unit's manifest in one.
+fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
+    let dir = OwnedDir::new("console-contracts").unwrap();
+    let mut roots = Vec::new();
+    for (name, text) in CONTRACTS.iter() {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        let root = (dir.path().join("contracts")).join(name.split('/').next().unwrap());
+        if root.is_dir() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    let unit = dir.path().join("unit.toml");
+    fs::write(&unit, include_str!("../unit.toml")).unwrap();
+    (dir, roots, unit)
+}
+
+/// Every good example of what the unit reads is taken and every bad one refused.
+#[tokio::test]
+async fn the_documents() {
+    let (_dir, roots, unit) = staged();
+    let report = contract::documents(&roots, &unit, |hub, name| async move {
+        let of = |id: &str| name.starts_with(&format!("{}.", id.rsplit_once('.').unwrap().0));
+        let contract = (feed::SOURCES.iter().map(|s| s.contract))
+            .chain([feed::TIMELINE])
+            .find(|id| of(id))
+            .ok_or("no such document")?;
+        let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
+        feed::read(contract, doc.ok_or("not there")?.value).map(|_| ())
+    })
+    .await;
+    report.assert_clean();
+    assert!(report.played.len() > 40, "{:?}", report.played);
+}
+
+#[test]
+fn the_ways_match_their_contract() {
+    let (dir, roots, _) = staged();
+    let mut schemas = Schemas::new(&roots);
+    let schema = dir.path().join("contracts/common/override.v1.schema.json");
+    for way in ["skip", "unskip"] {
+        let order = way::parse(&[way, "evt-1", "--thread", "q-1", "--reason", "it is stuck"]);
+        let errors = schemas.validate(&schema, order.unwrap().body());
+        assert!(errors.is_empty(), "{way}: {errors:?}");
+    }
+    for bad in [
+        &["skip"][..],
+        &["skip", "evt-1"],
+        &["skip", "evt-1", "--reason", " "],
+        &["merge", "evt-1", "--reason", "r"],
+        &["skip", "evt-1", "--reason", "r", "--id", "a b"],
+    ] {
+        assert!(way::parse(bad).is_err(), "{bad:?}");
+    }
+}

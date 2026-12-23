@@ -31,14 +31,14 @@ feature, each one ends with the objectives it serves.
 6. **A change lands on a pass from every platform.** The gate asks for a pass on each
    platform the repository's release publishes for. A platform with no builder holds the
    landing: not run is not a pass. GitHub's CI is a last check when a release is cut, not
-   the first place a platform is built. The exceptions are in 7 and, for HGraph on v3,
-   below. (O3, O4)
+   the first place a platform is built. The exceptions are in 7 and below. (O3, O4)
 
-   **HGraph on v3** (owner, 23 December 2026). A change lands once Linux and macOS pass.
-   Windows is built straight after the landing. A release never goes out before Windows has
-   passed on its exact commit. A Windows failure after a landing is fixed forward at once,
-   ahead of other HGraph work. This is for HGraph on v3 only: HGraph on v2 asks every
-   platform before landing until it moves.
+   **A platform built after the landing** (owner, 23 December 2026). By the owner's
+   decision a repository on v3 can name a platform that is built straight after the
+   landing. A change then lands once every other platform passes. A release never goes out
+   before that platform has passed on its exact commit. A failure after a landing is fixed
+   forward at once, ahead of other work in that repository. The decision names the
+   repository and the platform. A repository on v2 asks every platform before landing.
 7. **Leaving a platform out is the owner's choice, and it is written down.** The owner can
    decide that the forge does not build an artifact or a platform a release publishes, or
    does not run a test the release runs. The choice is recorded in the repository, with the
@@ -54,9 +54,8 @@ feature, each one ends with the objectives it serves.
 - A release to GitHub whose integration steps did not all pass.
 - A timeout widened to make a test pass.
 - A change landed without a pass from a platform its release publishes for, unless the
-  owner chose to leave that platform out, or the change is HGraph's on v3 and the platform
-  is Windows (6).
-- A release of HGraph on v3 before Windows has passed on its exact commit.
+  owner chose to leave that platform out, or it is one that is built after the landing (6).
+- A release before a platform that is built after the landing has passed on its exact commit.
 - A build that does less than the release does: an option turned off, a target left out
   with no recorded choice of the owner's.
 
@@ -72,9 +71,9 @@ A change to a C++ library has its Python module call functions that the core lib
 not export. Linux and macOS export every symbol, so their builds pass; on Windows the module
 fails to link. The library's release publishes a Windows wheel, so its recipe builds that
 wheel on a Windows builder, and the gate waits for its pass. The change goes back to its
-implementor before it lands, not after a release fails on GitHub. For HGraph on v3 the
-Windows wheel is built straight after the landing instead: the failure is fixed forward at
-once, and no release goes out until Windows has passed (6).
+implementor before it lands, not after a release fails on GitHub. Where
+that platform is built after the landing, the failure is fixed forward at once, and no
+release goes out until it has passed (6).
 
 hgl-ai's release publishes a package for arm64 Linux, and no builder is arm64 Linux. The
 owner chose not to build it on the forge for now. hgl-ai's recipe records that choice,

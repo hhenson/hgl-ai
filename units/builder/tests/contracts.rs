@@ -45,6 +45,23 @@ fn recipe() {
     }
 }
 
+/// The plans that this unit holds for the kit and the contracts (README.md).
+#[test]
+fn reviewed_plans() {
+    let e = examples::Examples::new();
+    let mut c = Contracts::open(&e.roots()).unwrap();
+    for text in [
+        include_str!("../plans/hgl-ai/kit/recipe.toml"),
+        include_str!("../plans/hgl-ai/kit/tests.toml"),
+        include_str!("../plans/hgl-ai/contracts/recipe.toml"),
+        include_str!("../plans/hgl-ai/contracts/tests.toml"),
+    ] {
+        let plan: serde_json::Value = toml::from_str(text).unwrap();
+        let errors = c.check_value("file.builder.recipe.v1", &plan);
+        assert!(errors.is_empty(), "{errors:?}\n{text}");
+    }
+}
+
 #[test]
 fn step_and_release_files() {
     let e = examples::Examples::new();

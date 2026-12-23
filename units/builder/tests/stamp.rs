@@ -144,7 +144,7 @@ impl Rig {
         let mut env = json!({"id":format!("ask-{n}"),"kind":"req.builder.run","v":2,
             "time":"20261218T164107Z","sender":"operator","reply":format!("_INBOX.operator.{n}")});
         if purpose == "gate" {
-            body["base"] = head.into();
+            body["base"] = git(&self.src, &["rev-parse", &format!("{head}~")]).into();
             body["issue"] = 12.into();
             env["sender"] = "lander".into();
             env["about"] = json!({"repo":self.repo,"pr":12,"head":head});
@@ -233,12 +233,13 @@ async fn a_packed_service_names_the_version_that_deploy_verifies() {
     .await;
 
     let mut landed = Vec::new();
-    for n in 1..=2 {
+    for _ in 0..2 {
         // The unit's last commit is not the head that landed.
         let main = fs::read_to_string(rig.src.join("units/usage/src/main.rs")).unwrap();
         let version = rig.commit("units/usage/src/main.rs", &(main + COMMENT));
-        let head = rig.commit("landed", &n.to_string());
-        let gate = rig.build("gate", &head).await;
+        let gate = rig.build("gate", &version).await;
+        git(&rig.src, &["commit", "--allow-empty", "-m", "landed"]);
+        let head = git(&rig.src, &["rev-parse", "HEAD"]);
         let artifact = rig.build("artifact", &head).await;
         assert_eq!(artifact["version"], version);
         assert_ne!(version, head);
@@ -321,7 +322,7 @@ async fn the_gate_of_another_repository_still_answers_for_its_artifact() {
         fs::write(unit.join("recipe.toml"), recipe).unwrap();
     })
     .await;
-    let head = git(&rig.src, &["rev-parse", "HEAD"]);
+    let head = rig.commit("units/demo/change", "a");
     let gate = rig.build("gate", &head).await;
     let artifact = rig.build("artifact", &head).await;
     assert_eq!(artifact["reused"]["from"], gate["id"]);

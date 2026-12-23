@@ -106,6 +106,14 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "build_bytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "description": "Added (hgl-ai#3892): the size of the tree's own build directory alone, as in the rows of evt.bridge.host. null: the tree has no build directory, or it is a symbolic link. Absent: not stated."
+              },
               "families": {
                 "type": "array",
                 "items": {
@@ -270,7 +278,7 @@
                 "description": "Added (card): who has the tree now, a turn, a build or a test run; absent where none has it."
               }
             },
-            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, user (card). v2's `seat` is kept for v2's rows; v3's trees are the task's (#2445).",
+            "description": "v2 TreeRecord (crates/proto/src/records.rs), with list's age_secs and stale. Left out of TreeRecord: none. Added: key (#2386), repo, kind, user (card), build_bytes (hgl-ai#3892). v2's `seat` is kept for v2's rows; v3's trees are the task's (#2445).",
             "oneOf": [
               {
                 "properties": {

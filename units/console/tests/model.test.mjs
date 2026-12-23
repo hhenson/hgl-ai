@@ -1,0 +1,472 @@
+// The words, the groups and the order of the page. Run by tests/integration.rs with node.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import * as model from "./model.js";
+
+const NOW = Date.UTC(2026, 11, 23, 12);
+const STATUS = {
+  issue_url: "https://forge.example/o/{repo}/issues/{n}",
+  pr_url: "https://forge.example/o/{repo}/pulls/{n}",
+  landed_hours: 24,
+};
+const task = (issue, state, more = {}) => ({ repo: "demo", issue, ...(state && { state }), ...more });
+const WORKERS = [{ worker: { role: "impl" }, model: "claude-opus-5-5", account: "claude-a", host: "host-a" }];
+const docs = (...tasks) =>
+  Object.fromEntries(tasks.map((t) => [`doc.state.task.${t.repo}.${t.issue}`, t]));
+const shown = ({ active, queue, landed }) =>
+  Object.fromEntries(Object.entries({ active, queue, landed }).map(([id, rows]) => [id, rows.map((r) => r.name)]));
+
+test("each task is in one group, by its state", () => {
+  const at = "20261223T100000Z";
+  const waiting = (reason) => ({ name: "WAITING", since: at, for: reason });
+  const all = docs(
+    task(1, { name: "CODING", since: at }),
+    task(2, { name: "LANDING", since: "20261223T090000Z" }),
+    task(3, waiting("owner"), { workers: WORKERS }),
+    task(4, waiting("review")),
+    task(5, waiting("room")),
+    task(6, { name: "QUEUED", since: at }, { queue: { priority: false, created_at: "2026-12-20T00:00:00Z" } }),
+    task(7, { name: "QUEUED", since: at }),
+    task(8, { name: "DONE", since: at }, { landed: { place: 9 } }),
+    task(9, { name: "DONE", since: "20261222T100000Z" }, { landed: { place: 8 } }),
+    task(10, { name: "DONE", since: at }, { closed_at: "2026-12-23T10:00:00Z" }),
+    task(11, waiting("owner"), { queue: { priority: false, created_at: "2026-12-21T00:00:00Z" } }),
+    task(12, waiting("owner"), { workers: [] }),
+  );
+  assert.deepEqual(shown(model.tasks(all, STATUS, NOW)), {
+    // First what waits for a person, then the nearest to landing.
+    active: ["demo#3", "demo#2", "demo#4", "demo#1"],
+    // A task that only waits for a free place is no question to a person.
+    queue: ["demo#6", "demo#11", "demo#5", "demo#12"],
+    landed: ["demo#8"],
+  });
+  assert.equal(model.tasks(all, STATUS, NOW).unready, 1);
+});
+
+test("a task that is parked without a worker waits for a place, and one with a worker for a person", () => {
+  const parked = { name: "WAITING", for: "owner", since: "20261223T100000Z", detail: "claude-a: account limit" };
+  const all = docs(task(1, parked), task(2, parked, { workers: WORKERS }));
+  const { active, queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(queue.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#1", "Waits for a free place", "claude-a: account limit", false]]);
+  assert.deepEqual(active.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#2", "Waits for a person", "claude-a: account limit", true]]);
+  // Its own page says the same.
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Waits for a free place");
+  // So does its story, for the time before it had a worker.
+  const at = (time, kind, from, to, reason) => ({ kind, at: `20261223T${time}Z`, change: { from, to, for: reason } });
+  const rows = [
+    at("080000", "evt.coordinator.decision", "QUEUED", "WAITING", "owner"),
+    at("090000", "evt.bridge.seat", "WAITING", "WAITING", "turn"),
+    at("091000", "evt.bridge.turn", "WAITING", "CODING"),
+    at("100000", "evt.roles.blocked", "CODING", "WAITING", "owner"),
+    at("110000", "evt.bridge.turn", "WAITING", "CODING"),
+  ];
+  const waits = (rows) => model.story(rows, [], NOW).rounds[0].steps.map((s) => s.waits.map((w) => w.for));
+  assert.deepEqual(waits(rows), [["for a free place", "for its next turn to start"], ["for a person"]]);
+  // A timeline whose beginning is gone still tells that there was a worker.
+  assert.deepEqual(waits(rows.slice(3)), [["for a person"]]);
+});
+
+test("a fault that is mended says so, by the priority in its title", () => {
+  const titles = ["[P2] v3 builder: a retry loses its error (#7)", "P1 — A set loses a member", "P0: the release fails", "[P2/P3] v3 lander — late answers", "v3 kit: a clock", "P4x is a name"];
+  const row = (title, t) => model.row("demo.7", task(7, t.state, t), STATUS, title).title;
+  const landed = { state: { name: "DONE", since: "20261223T100000Z" }, landed: { place: 9 } };
+  assert.deepEqual(titles.map((t) => row(t, landed)),
+    ["Fixed: A retry loses its error", "Fixed: A set loses a member", "Fixed: The release fails", "Fixed: Late answers", "A clock", "P4x is a name"]);
+  // Until it has landed, nothing is fixed.
+  assert.equal(row(titles[0], { state: { name: "CODING" } }), "A retry loses its error");
+  assert.equal(row("", landed), "demo#7");
+});
+
+test("the queue is in the order of hgl-ai status", () => {
+  // units/state/src/command.rs, the_queue_by_repository_priority
+  const queue = [["alpha", 105, true, 1], ["beta", 8, true, 2], ["alpha", 101, false, 3],
+    ["beta", 3, false, 3], ["gamma", 21, false, 4], ["alpha", 107, false, 5]]
+    .map(([repo, issue, priority, age]) => ({
+      repo, issue, priority, queue: { created_at: `2026-01-01T00:00:0${age}Z` },
+    }));
+  const order = (first) => model.inOrder(queue, first).map((t) => t.issue);
+  assert.deepEqual(order(["gamma", "beta"]), [8, 105, 21, 3, 101, 107]);
+  assert.deepEqual(order([]), [105, 8, 101, 3, 21, 107]);
+});
+
+test("a row says the step, the wait, the workers and the links in words", () => {
+  const row = model.row("demo.7", task(7, { name: "WAITING", since: "20261223T100000Z", for: "turn", detail: "sendback" }, {
+    round: 2,
+    pr: { number: 40, head: "a".repeat(40) },
+    workers: [
+      { worker: { role: "impl" }, model: "claude-opus-5-5", account: "claude-a", host: "host-a" },
+      { worker: { role: "review-spec" }, model: "gpt-6.2-sol", account: "codex-b", host: "host-b" },
+    ],
+  }), STATUS);
+  assert.equal(row.step, "Waits for its next turn to start");
+  assert.equal(row.detail, "to correct what was sent back");
+  assert.deepEqual(row.workers.map((w) => `${w.who}: ${w.does}`),
+    ["claude-opus-5-5 @ claude-a: writes", "gpt-6.2-sol @ codex-b: reviews (spec)"]);
+  assert.equal(row.issue, "https://forge.example/o/demo/issues/7");
+  const says = (name, round) => model.row("demo.7", task(7, { name }, { round }), STATUS).says;
+  assert.deepEqual([says("REVIEWING", 1), says("REVIEWING", 2), says("FIXING", 1), says("CODING", 0)], ["", ", round\u00a02", ", after review\u00a01", ""]);
+  assert.deepEqual(row.pr, { name: "#40", url: "https://forge.example/o/demo/pulls/40" });
+  // A state or a reason that this version does not know is shown as it is stated.
+  assert.equal(model.step("WAITING", "moon"), "Waits: moon");
+  assert.equal(model.step("SLEEPING"), "SLEEPING");
+  assert.equal(model.link(null, "demo", 7), null);
+});
+
+test("a task has its place on the way where its state tells it", () => {
+  const at = (name, reason, detail) => model.WAY[model.part({ name, for: reason, detail })] ?? null;
+  assert.deepEqual(["CODING", "FIXING", "BUILDING", "TESTING", "REVIEWING", "LANDING"].map((n) => at(n)),
+    ["Write", "Write", "Build", "Test", "Review", "Land"]);
+  assert.deepEqual(["push", "build", "test", "review", "family", "queue"].map((n) => at("WAITING", n)),
+    ["Write", "Build", "Test", "Review", "Review", "Land"]);
+  assert.deepEqual(["sendback", "test", "review"].map((n) => at("WAITING", "turn", n)), ["Write", "Test", "Review"]);
+  // A hold or a question can come at any place, and a new state is not guessed.
+  assert.deepEqual([at("WAITING", "hold"), at("WAITING", "owner"), at("WAITING", "turn", "moon"), at("SLEEPING")], [null, null, null, null]);
+});
+
+test("a title is a sentence, without what only the project needs", () => {
+  const says = (t) => Object.values(model.sentence(t));
+  assert.deepEqual(says("[P2] v3 builder: a retry stopped by another step hides the first (#3823)"), ["builder", "A retry stopped by another step hides the first"]);
+  assert.deepEqual(says("v3 forge, lander: a base that is changed is not noticed"), ["forge, lander", "A base that is changed is not noticed"]);
+  assert.deepEqual(says("v3 coordinator — a failed turn is never run again (#2409, #2410)"), ["coordinator", "A failed turn is never run again"]);
+  assert.deepEqual(says("v3 — a pin update enters the gate by its own Ready"), ["", "A pin update enters the gate by its own Ready"]);
+  // Names keep their letters, and what is not a part in front stays.
+  assert.deepEqual(says("v3 contracts: hgl_core has a pin"), ["contracts", "hgl_core has a pin"]);
+  assert.deepEqual(says("v3 tester: hgl progress lines are no errors"), ["tester", "hgl progress lines are no errors"]);
+  assert.deepEqual(says("v3 unit: lander"), ["", "v3 unit: lander"]);
+  assert.deepEqual(says("Design: a chat with the system"), ["", "Design: a chat with the system"]);
+  assert.deepEqual(says("The fold of `a: b` (slowly) loses a value"), ["", "The fold of `a: b` (slowly) loses a value"]);
+});
+
+test("a row has the title that the task's thread states, or else its number", () => {
+  const all = {
+    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T110000Z" })),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+  };
+  assert.deepEqual(model.tasks(all, STATUS, NOW).active.map((r) => [r.title, r.area]), [["A clock", "kit"], ["demo#8", ""]]);
+  assert.equal(model.task(all, "demo.7", STATUS).title, "A clock");
+});
+
+test("what landed is by day and project, and says what it was about", () => {
+  const done = (repo, issue, since) => ({ repo, issue, state: { name: "DONE", since }, landed: { place: issue } });
+  const all = docs(done("demo", 1, "20261223T090000Z"), done("other", 2, "20261223T100000Z"),
+    done("demo", 3, "20261223T110000Z"), done("demo", 4, "20261222T230000Z"), done("demo", 5, "20261220T100000Z"));
+  for (const [n, title] of [[1, "v3 kit: a clock"], [3, "v3 kit, forge: a bell"], [4, "v3 forge: a door"]]) {
+    all[`doc.state.thread.demo.${n}`] = { issue_text: { title } };
+  }
+  const zone = process.env.TZ;
+  process.env.TZ = "UTC";
+  try {
+    const { landed } = model.tasks(all, { ...STATUS, landed_hours: 168 }, NOW);
+    const days = model.days(landed, NOW, "en-US");
+    assert.deepEqual(days.map((d) => [d.day, d.projects.map((p) => [p.repo, p.rows.map((r) => r.name)])]), [
+      ["today", [["demo", ["demo#3", "demo#1"]], ["other", ["other#2"]]]],
+      ["yesterday", [["demo", ["demo#4"]]]],
+      ["on Sunday, December 20", [["demo", ["demo#5"]]]],
+    ]);
+    assert.deepEqual(model.about(days[0].rows), [["kit", 2], ["other", 1]]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test("what the tasks wait for is counted in words", () => {
+  const wait = (n, reason) => model.row(`demo.${n}`, task(n, { name: "WAITING", for: reason }), STATUS);
+  assert.deepEqual(model.waits([wait(1, "review"), wait(2, "hold"), wait(3, "review")]), [["for a review", 2], ["held back by a hold", 1]]);
+});
+
+test("a length of time", () => {
+  const minute = 60_000;
+  assert.equal(model.length(59_999), "less than a minute");
+  assert.equal(model.length(65 * minute), "1 h 5 min");
+  assert.equal(model.length(2 * 1440 * minute + 3 * minute), "2 d 3 min");
+  assert.equal(model.time("nothing"), null);
+});
+
+test("a timeline is newest first, and says each change in words", () => {
+  const rows = [
+    { place: 1, at: "20261223T100000Z", kind: "evt.bridge.seat", sender: "bridge.host-a", state: "WAITING",
+      change: { from: "QUEUED", to: "WAITING", for: "turn" }, summary: "bound" },
+    { place: 2, at: "20261223T100100Z", kind: "evt.bridge.note", sender: "bridge.host-a", state: "WAITING",
+      note: { id: "n", kind: "note.assign", sender: "coordinator", state: "taken",
+        seat: { kind: "worker", role: "impl", repo: "demo", issue: 7 } } },
+    { place: 3, at: "20261223T100200Z", kind: "evt.new.thing", sender: "new", state: "CODING" },
+  ];
+  const [thing, note, seat] = model.timeline(rows);
+  assert.equal(thing.event, "evt.new.thing");
+  assert.equal(note.says, "assign from coordinator to impl-demo#7: taken");
+  assert.deepEqual(seat.change, { from: "In the queue", to: "Waits for its next turn to start" });
+});
+
+const at = "20261223T110000Z";
+const build = (id, more = {}) => ({
+  id, repo: "demo", unit: "kit", purpose: "gate", host: "build-a", platform: "linux", arch: "x86_64",
+  status: "running", started_at: at, steps: [], ...more,
+});
+
+test("a build says what runs, how far it is and what the change does not need", () => {
+  const fields = [{ name: "steps", value: 2, total: 75 }, { name: "step", value: "lint" }, { name: "usual_s", value: 840 }];
+  const all = {
+    ...docs(task(7, { name: "BUILDING", since: at }, { progress: [{ unit: "builder", place: 9, work: { kind: "build", id: "b-1" }, fields }] })),
+    "doc.builder.build.b-1": build("b-1", { test_plan: [{ name: "unit" }, { name: "docs", selection: "unrelated" }, { name: "night", trigger_skip: "trigger-mismatch" }] }),
+    "doc.builder.build.b-2": build("b-2", {
+      unit: "repository", started_at: "20261223T100000Z",
+      total_steps: 4,
+      steps: [{ name: "fmt", status: "pass" }, { name: "test", status: "running" }, { name: "web", status: "skipped", selection: "unrelated" }, { name: "pack", status: "skipped", reason: "a step before it failed" }],
+    }),
+    "doc.builder.build.b-3": build("b-3", { status: "queued", unit: "demo", started_at: "20261223T090000Z", queue_position: 2, reason: "waits for its checkout" }),
+    "doc.builder.build.b-4": build("b-4", { status: "queued", started_at: "20261223T093000Z", queue_position: 1 }),
+    "doc.tester.run.r-1": build("r-1", { purpose: undefined, kind: "rehearsal" }),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+  };
+  const rows = model.runs(all, STATUS);
+  // The longest first, and what only waits after what runs.
+  assert.deepEqual(rows.map((r) => r.id), ["b-2", "b-1", "r-1", "b-4", "b-3"]);
+  const [whole, one, run, , queued] = rows;
+  assert.deepEqual([one.now, one.usual, one.issue.name, one.of, one.why], [["lint"], "14 min", "demo#7", "demo, kit", "to land"]);
+  // It has its task's title and leads to it. One without a task has neither.
+  assert.deepEqual([one.title, one.area, one.key, one.usualMs], ["A clock", "kit", "demo.7", 840_000]);
+  assert.deepEqual([whole.title, whole.key, whole.usualMs], ["", null, null]);
+  assert.deepEqual([one.unneeded, one.untested], [[], ["docs", "night"]]);
+  assert.deepEqual([whole.now, whole.unneeded, whole.of, whole.issue], [["test"], ["web"], "demo", null]);
+  assert.deepEqual([run.kind, run.why, run.now], ["Tests", "rehearsal", []]);
+  assert.deepEqual([queued.status, queued.of, queued.place, queued.reason, queued.done], ["In the queue", "demo", 2, "waits for its checkout", ""]);
+  // The one that was left out does not count, the one that could not run does.
+  assert.deepEqual([whole.done, one.done, run.done], ["2 of 4 steps done", "", ""]);
+  assert.ok(!JSON.stringify(rows).includes("75"));
+});
+
+test("a service is shown as it was last stated, those that need a look first", () => {
+  const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
+  const daemon = (ready) => ({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: at, ready } } });
+  const rows = model.services({
+    "doc.deploy.host.host-a": { units: {
+      bridge: unit(daemon(true)), builder: unit(daemon(false)), cap: unit(), lander: unit({ state: "verifying" }),
+      rules: unit({ state: "broken", reason: "no version of it runs" }), usage: unit({ installed: null }),
+    } },
+    "doc.state.host.host-a": { host: "host-a", units: [{ unit: "bridge", version: "c".repeat(40) }] },
+    "doc.state.host.host-b": { host: "host-b", units: [{ unit: "bridge", version: "d".repeat(40) }] },
+    "doc.state.host.host-c": { host: "host-c" },
+  });
+  assert.deepEqual(rows.map((r) => `${r.unit} ${r.host}: ${r.says}`), [
+    "builder host-a: Started, and was not ready", "rules host-a: Broken",
+    "lander host-a: Its new version is tried",
+    "bridge host-a: Started, and was ready", "bridge host-b: Has started",
+    "cap host-a: Installed", "usage host-a: Not installed",
+  ]);
+  // Its own last start is newer than what deploy saw.
+  assert.equal(rows[3].version, "ccccccccc");
+});
+
+test("an account has its windows, each with its reset and its forecast", () => {
+  const account = { runtime: "codex", account: "0a1b2c3d4e5f", host: "host-b", observed_at: at, login: "codex-b" };
+  const rows = model.accounts({
+    "doc.usage.account.codex.1": { ...account, label: "Second", buckets: [
+      { scope: "all", window: "5h", used_pct: 41.5, resets_at: "20261223T140000Z" },
+      { scope: "spark", window: "week", used_pct: 72 },
+    ], forecast: [{ scope: "spark", window: "week", spent_at: "20261224T140000Z" }] },
+    "doc.usage.account.codex.2": { ...account, replaced_by: "f".repeat(12), buckets: [] },
+    "doc.usage.account.claude.3": { ...account, runtime: "claude", login: undefined, buckets: [], limit_reached: "weekly" },
+  });
+  assert.deepEqual(rows.map((r) => [r.name, r.login, r.limit]), [["0a1b2c3d4e5f", "", "weekly"], ["Second", "codex-b", ""]]);
+  assert.deepEqual(rows[1].windows, [
+    { name: "5 hours", used: 41.5, resets: "20261223T140000Z", spent: null },
+    { name: "Week, spark", used: 72, resets: null, spent: "20261224T140000Z" },
+  ]);
+  assert.equal(model.when("20261223T140000Z", NOW), "in 2 h");
+  assert.equal(model.when(at, NOW), "1 h ago");
+  assert.equal(model.when(null, NOW), "");
+});
+
+test("a time of today is the time alone, 24 hours, in the reader's zone", () => {
+  const zone = process.env.TZ;
+  process.env.TZ = "Asia/Dubai";
+  try {
+    const now = model.time("20261223T140000Z"); // 18:00 there
+    const at = (stamp) => model.clock(model.time(stamp), now, "en-US");
+    assert.equal(at("20261223T133000Z"), "17:30");
+    // Midnight is the zone's own, and it is 00, not 24.
+    assert.equal(at("20261222T201500Z"), "00:15");
+    assert.equal(at("20261222T195900Z"), "Tue 23:59");
+    assert.equal(at("20261223T201500Z"), "Thu 00:15");
+    assert.equal(at("20261212T081500Z"), "Dec 12, 2026, 12:15");
+    assert.equal(at(null), "");
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+const stamp = (clock) => `20261223T${clock.replace(":", "")}00Z`;
+const event = (clock, kind, to, reason, summary) => ({
+  at: stamp(clock), kind: `evt.${kind}`, summary, ...(to && { change: { to, ...(reason && { for: reason }) } }),
+});
+const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
+  s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
+
+test("a timeline is told in rounds, each step with its time, its waits and its result", () => {
+  const rows = [
+    event("06:10", "bridge.seat", "WAITING", "turn"),
+    event("06:13", "bridge.turn", "CODING"),
+    event("06:14", "bridge.note"),
+    event("08:00", "bridge.turn", "WAITING", "build"),
+    event("08:05", "builder.progress", "BUILDING"),
+    event("08:14", "builder.built", "WAITING", "review", "pass ready demo"),
+    event("08:30", "bridge.turn", "REVIEWING"),
+    event("09:00", "roles.receipt", null, null, "findings"),
+    event("09:01", "bridge.note", "WAITING", "turn"),
+    event("09:21", "bridge.turn", "FIXING"),
+    event("10:00", "bridge.turn", "WAITING", "review"),
+    event("10:10", "bridge.turn", "REVIEWING"),
+    // The turn's end can come before its receipt, and a build can run beside a review.
+    event("10:15", "builder.built", null, null, "fail gate demo"),
+    event("10:40", "bridge.turn", "WAITING", "queue"),
+    event("10:40", "roles.receipt", null, null, "clean"),
+  ];
+  const finding = (thread, body) => ({ id: Number(thread), thread, body, path: "src/a.rs", line: 4, at: stamp("09:01") });
+  const reviews = [
+    { id: 1, verdict: "changes-requested", at: "2026-12-23T09:01:30Z", findings: [finding("7", "P1: a value is lost"), finding("7", "Mended.")] },
+    { id: 1, verdict: "changes-requested", at: "2026-12-23T09:01:30Z", findings: [finding("9", "P2: no test")] },
+    { id: 2, verdict: "approved", at: "2026-12-23T10:41:00Z", body: "clean" },
+  ];
+  const { rounds, spent } = model.story(rows, reviews, NOW);
+  assert.deepEqual(rounds.map((r) => told(r.steps)), [[
+    ["Written", "", "1 h 47 min", "3 min for its next turn to start"],
+    ["Built", "passed", "9 min", "5 min for a build"],
+    ["Reviewed", "changes asked for", "31 min", "16 min for a review"],
+  ], [
+    ["Corrected", "", "39 min", "20 min for its next turn to start"],
+    ["Built", "failed", null, ""],
+    ["Reviewed", "nothing found", "30 min", "10 min for a review"],
+    ["Waits for its turn to land", "", "1 h 20 min", ""],
+  ]]);
+  assert.deepEqual(rounds.flatMap((r) => r.steps.filter((s) => s.now).map((s) => s.name)), ["WAITING"]);
+  // The replies to a finding are not findings, and a review can be in two parts.
+  assert.deepEqual(rounds[0].steps[2].reviews.map((r) => r.findings.map((f) => `${f.says} ${f.where}`)),
+    [["P1: a value is lost src/a.rs:4", "P2: no test src/a.rs:4"]]);
+  assert.deepEqual(rounds[1].steps.flatMap((s) => s.reviews), []);
+  assert.deepEqual(spent.map((s) => [s.what, model.length(s.ms)]),
+    [["Writing", "2 h 26 min"], ["Waiting", "2 h 14 min"], ["Review", "1 h 1 min"], ["Build and test", "9 min"]]);
+});
+
+test("a story ends with the landing, and one without events is empty", () => {
+  const rows = [event("06:10", "bridge.turn", "LANDING"), event("06:20", "lander.landed", "DONE")];
+  assert.deepEqual(model.story(rows, [], NOW).rounds.map((r) => told(r.steps)), [[["Landing tried", "", "10 min", ""], ["Landed", "", null, ""]]]);
+  assert.deepEqual(model.story([], [], NOW), { rounds: [], spent: [] });
+});
+
+test("a question has its options, what it holds up and what came of its answer", () => {
+  const ask = (id, more) => [`doc.owner.thread.${id}`, {
+    id, kind: "question", title: `Title of ${id}`, state: "open", seat: "impl-demo#7", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", ...more,
+  }];
+  const options = [{ label: "a", line: "Keep it", consequence: "Nothing changes." }, { label: "b", line: "Drop it" }];
+  const answer = { choice: "accept", at: "20261223T110000Z", note: "but slowly" };
+  const all = {
+    ...docs(task(7, { name: "WAITING", for: "owner", since: "20261223T100000Z" }, { workers: WORKERS }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+    ...Object.fromEntries([
+      ask("q-1", { created_at: "20261223T080000Z", issue: "demo#8" }),
+      ask("q-2", { issue: "demo#7", question: "Keep `it`?", options, suggested: "a", reason: "It works." }),
+      ask("q-3", { state: "answered", updated_at: "20261223T113000Z", options, suggested: "b",
+        answer: { ...answer, taken_by: "impl-demo#7", taken_at: "20261223T110200Z" },
+        messages: [{ sender: "owner", at: "20261223T110000Z", body: "b" }, { sender: "impl-demo#7", at: "20261223T113000Z", body: "It is gone.", outcome: true }] }),
+      ask("q-4", { state: "answered", answer: { choice: "option", option: "a", at: "20261223T110000Z", dropped: "the seat was cleared" }, options }),
+      ask("q-5", { state: "withdrawn", updated_at: "20261223T090000Z" }),
+      ask("q-6", { state: "answered", updated_at: "20261223T080000Z", answer: { choice: "other", text: "Ask me later", at: "20261223T080000Z" } }),
+      ask("c-7", { kind: "conversation" }),
+    ]),
+  };
+  const { open, over } = model.questions(all, STATUS);
+  // The one that holds up a task comes before the older one.
+  assert.deepEqual(open.map((q) => [q.id, q.holds]), [["q-2", true], ["q-1", false]]);
+  assert.deepEqual([open[0].asks, open[0].about.says, open[0].about.key], ["Keep `it`?", "A clock", "demo.7"]);
+  assert.deepEqual(open[0].options.map((o) => [o.label, o.best]), [["a", true], ["b", false]]);
+  assert.deepEqual(over.map((q) => [q.id, q.answer, q.ended, q.became.map((b) => b.says)]), [
+    ["q-3", "b: Drop it. but slowly", "", ["Received", "Taken by impl-demo#7", "It is gone."]],
+    ["q-4", "a: Keep it", "", ["Received", "Nobody takes it: the seat was cleared"]],
+    ["q-5", "", "Withdrawn by the seat that asked", []],
+    ["q-6", "Ask me later", "", ["Received", "Still on its way to who asked"]],
+  ]);
+  // The option is named, also the recommended one, and half an answer is none.
+  const sent = (draft) => model.reply(open[0], draft);
+  assert.deepEqual(sent({ choice: "option a", text: "left over", note: " but slowly " }), { send: { choice: "option", option: "a", note: "but slowly" }, says: "a" });
+  assert.deepEqual(sent({ choice: "reject" }).send, { choice: "reject" });
+  assert.deepEqual(sent({ choice: "other", text: " Ask me later ", note: "left over" }).send, { choice: "other", text: "Ask me later" });
+  assert.deepEqual([undefined, { choice: "option z" }, { choice: "other", text: " " }].map((d) => sent(d).send), [undefined, undefined, undefined]);
+  assert.deepEqual(model.found(over, " GONE  drop ").map((q) => q.id), ["q-3"]);
+  assert.equal(model.found(over, "").length, 4);
+});
+
+test("an account in short has its even pace, its workers and whether it is spent", () => {
+  const bucket = (window, used_pct, resets_at, scope = "all") => ({ scope, window, used_pct, ...(resets_at && { resets_at }) });
+  const account = (login, buckets, more) => [`doc.usage.account.${login}`, { runtime: "claude", account: login, login, host: "host-a", observed_at: "20261223T115900Z", buckets, ...more }];
+  const works = (n, account, state = "CODING") => task(n, { name: state, since: "20261223T100000Z" }, { workers: [{ worker: { role: "impl" }, account, model: "m" }] });
+  const all = {
+    ...docs(works(1, "a"), works(2, "a"), works(3, "a", "DONE"), works(4, "b")),
+    ...Object.fromEntries([
+      // The week ends in 42 of its 168 hours.
+      account("a", [bucket("5h", 20, "20261223T140000Z"), bucket("week", 50, "20261225T060000Z")], { forecast: [{ scope: "all", window: "week", spent_at: "20261226T000000Z" }] }),
+      account("b", [bucket("5h", 100, "20261223T140000Z"), bucket("week", 60, "20261225T060000Z"), bucket("week", 100, "20261225T060000Z", "opus")]),
+      account("c", [bucket("month", 90)], { forecast: [{ scope: "all", window: "month", spent_at: "20261224T000000Z" }] }),
+      account("d", [], { limit_reached: "primary" }),
+      account("e", [bucket("week", 100, "20261223T110000Z")]),
+    ]),
+  };
+  const rows = model.allowances(all, NOW);
+  assert.deepEqual(rows.map((x) => [x.name, x.main?.name, x.pace, x.workers, x.spent, x.until, x.soon]), [
+    // It lasts beyond its reset, so nothing is said of the forecast.
+    ["a", "Week", 75, 2, false, null, null],
+    // One model's window does not spend the account.
+    ["b", "Week", 75, 1, true, "20261223T140000Z", null],
+    ["c", "Month", null, 0, false, null, "20261224T000000Z"],
+    ["d", undefined, null, 0, true, null, null],
+    // Read before its reset, which has passed.
+    ["e", "Week", null, 0, false, null, null],
+  ]);
+  assert.deepEqual(rows[1].others.map((w) => w.name), ["5 hours", "Week, opus"]);
+});
+
+test("a machine has its last figures, and none once it is silent", () => {
+  const load = (host, at, more) => [`doc.bridge.load.${host}`, { host, at, every_s: 30, ...more }];
+  const GB = 1e9;
+  const past = (hour, more) => ({ at: `20261223T${hour}00Z`, ...more });
+  const all = Object.fromEntries([
+    load("b", "20261223T115830Z", {
+      now: { cpu_pct: 37.5, cores: 128, load_1: 51.25, load_5: 48, load_15: 40, mem_used_bytes: 70 * GB, mem_total_bytes: 196 * GB,
+        disk_used_bytes: 1500 * GB, disk_total_bytes: 3900 * GB, disk_bytes_per_s: 73_400_320 },
+      history_every_s: 600,
+      history: [past("1000", { cpu_pct: 10, mem_used_bytes: 98 * GB }), past("1010", { cpu_pct: 80 }), past("1020", { mem_used_bytes: 49 * GB }),
+        past("1030", { cpu_pct: 30 }), past("1100", { cpu_pct: 20 })],
+    }),
+    load("a", "20261223T115829Z", { now: { cpu_pct: 99, load_1: 1, load_5: 1, load_15: 1 } }),
+    load("c", "20261223T120000Z", {}),
+  ]);
+  const [a, b, c] = model.machines(all, NOW);
+  assert.deepEqual([a.host, a.silent, a.cpu, a.loads], ["a", true, null, ""]);
+  assert.deepEqual([b.silent, b.cpu, b.memory.says, b.disk.says, b.busy, b.rate, b.loads],
+    [false, { share: 37.5, says: "of 128 cores" }, "70 of 196 GB", "1.5 of 3.9 TB", null, "73 MB/s", "51.3, 48.0, 40.0"]);
+  assert.deepEqual([c.silent, c.cpu, c.memory, c.past], [false, null, null, []]);
+  // A row without the figure and a row that is not there both break the line.
+  const [cpu, memory] = b.past;
+  assert.deepEqual(cpu.pieces.map((x) => x.map((p) => p.share)), [[10, 80], [30], [20]]);
+  assert.deepEqual([cpu.most.share, memory.points.map((p) => p.share)], [80, [50, 25]]);
+  assert.equal(model.nearest(cpu.points, 0.2).share, 80);
+  assert.deepEqual([model.bytes(0), model.bytes(0, 5 * GB), model.bytes(999)], ["0 B", "0.0 of 5.0 GB", "999 B"]);
+});
+
+test("the hub's store has the level that its machine states, and stays, as old, once that is silent", () => {
+  const NEW = "20261223T120000Z";
+  const OLD = "20261223T115829Z";
+  const store = (hub_store, at = NEW) => model.machines({ "doc.bridge.load.a": { host: "a", at, every_s: 30, hub_store } }, NOW)[0].store;
+  const of = (level, used_bytes = 14_700_000_000) => ({ used_bytes, limit_bytes: 68_719_476_736, level });
+  assert.deepEqual(store(of("ok")), { share: 21, says: "15 of 69 GB", mark: "", level: "ok", old: null });
+  // Not by the figures: with other limits in force the same use has another level.
+  assert.deepEqual(["ok", "warn", "fail"].map((level) => store(of(level))).map((s) => [s.share, s.mark, s.level]),
+    [[21, "", "ok"], [21, "warn", "▲ Getting full"], [21, "bad", "✕ Too full: a full hub refuses every write"]]);
+  // Under a limit is not shown as at it, and more than all is said.
+  assert.deepEqual([store(of("warn", 58_400_000_000)).share, store(of("fail", 70_000_000_000)).share], [84, 101]);
+  assert.equal(store(undefined), null);
+  assert.equal(store(undefined, OLD), null);
+  const [silent] = model.machines({ "doc.bridge.load.a": { host: "a", at: OLD, every_s: 30, now: { cpu_pct: 9 }, hub_store: of("fail") } }, NOW);
+  assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
+});

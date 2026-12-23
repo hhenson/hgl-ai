@@ -1,7 +1,7 @@
 //! Map provider facts into contract bodies before acknowledging the delivery.
 use super::{
     ForgejoForge,
-    risk::{Risk, Subject},
+    risk::{Documents, Subject},
     sync,
 };
 use crate::fact::{Event, ForgeFact, digest, timestamp};
@@ -664,7 +664,7 @@ impl Record {
         Ok(true)
     }
 
-    // Which risk documents the event makes old.
+    // Which documents the event makes old.
     fn concerns(&self) -> Option<Subject> {
         let over = matches!(
             self.body["kind"].as_str(),
@@ -682,7 +682,16 @@ impl Record {
         }
     }
 
-    async fn finish(&self, hub: &dyn Hub, risk: &Risk, recovering: bool) -> Outcome<()> {
+    // Whether a read of the owner's review begins after it.
+    fn decides(&self) -> bool {
+        match self.kind.as_str() {
+            "evt.forge.pr" => self.body["kind"] != "pull-request-read",
+            "evt.forge.review" => self.body["kind"] == "review",
+            _ => false,
+        }
+    }
+
+    async fn finish(&self, hub: &dyn Hub, docs: &Documents, recovering: bool) -> Outcome<()> {
         let key = self.receipt();
         let seen = recovering && hub.doc_get(&key).await.map_err(lookup_error)?.is_some();
         if !seen && self.historical {
@@ -696,10 +705,10 @@ impl Record {
         // So it is held also where the event is published already.
         let names = self.body["names"].as_array().map_or(&[][..], Vec::as_slice);
         let _fence = match (self.concerns(), self.about.repo.as_deref()) {
-            (Some(about), Some(repo)) => risk
-                .before(hub, repo, about, names)
-                .await
-                .map_err(lookup_error)?,
+            (Some(about), Some(repo)) => {
+                let fences = docs.before(hub, repo, about, names, self.decides()).await;
+                Some(fences.map_err(lookup_error)?)
+            }
             _ => None,
         };
         if !seen {
@@ -790,7 +799,7 @@ async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
 
 async fn drain(
     hub: &dyn Hub,
-    risk: &Risk,
+    docs: &Documents,
     key: &str,
     mut value: Value,
     mut revision: Revision,
@@ -806,7 +815,7 @@ async fn drain(
             // Retain the original for inspection and allow catch-up to run.
             reject(hub, value).await?;
         } else {
-            pending.record.finish(hub, risk, recovering).await?;
+            pending.record.finish(hub, docs, recovering).await?;
         }
         value = if let Some((name, at)) = pending.next {
             hub.doc_get_at(&name, at)
@@ -859,7 +868,11 @@ pub(super) async fn wait_for_unskip(hub: &dyn Hub, key: &str) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) async fn resume(hub: &dyn Hub, risk: &Risk, key: &str) -> Outcome<Option<Revision>> {
+pub(super) async fn resume(
+    hub: &dyn Hub,
+    docs: &Documents,
+    key: &str,
+) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
@@ -876,7 +889,7 @@ pub(super) async fn resume(hub: &dyn Hub, risk: &Risk, key: &str) -> Outcome<Opt
             .await
             .map(Some);
     }
-    drain(hub, risk, key, doc.value, doc.revision, true)
+    drain(hub, docs, key, doc.value, doc.revision, true)
         .await
         .map(Some)
 }
@@ -896,7 +909,7 @@ async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
 // the cursor. Only an unfinished snapshot of this request needs recovery.
 pub(super) async fn completed(
     hub: &dyn Hub,
-    risk: &Risk,
+    docs: &Documents,
     key: &str,
     request: &str,
 ) -> Outcome<bool> {
@@ -906,7 +919,7 @@ pub(super) async fn completed(
     if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
-        drain(hub, risk, key, doc.value, doc.revision, true).await?;
+        drain(hub, docs, key, doc.value, doc.revision, true).await?;
         return recorded(hub, key, request).await;
     }
     Ok(false)
@@ -914,7 +927,7 @@ pub(super) async fn completed(
 
 pub(super) async fn publish(
     hub: &dyn Hub,
-    risk: &Risk,
+    docs: &Documents,
     repo: &ForgejoForge,
     events: Vec<Event>,
     payload: &Value,
@@ -929,7 +942,7 @@ pub(super) async fn publish(
         .ok_or(BAD)?;
     let name = first.repo.clone();
     let key = key(&name, number);
-    let revision = resume(hub, risk, &key).await?;
+    let revision = resume(hub, docs, &key).await?;
     // Track before the batch commits and stop only after it drains. A
     // crash between leaves an entry that the next startup read clears.
     let open = events.iter().rev().find_map(|event| match event.forge {
@@ -996,7 +1009,7 @@ pub(super) async fn publish(
         });
         if index == 0 {
             let at = put(hub, &key, value.clone(), revision).await?;
-            drain(hub, risk, &key, value, at, false).await?;
+            drain(hub, docs, &key, value, at, false).await?;
         } else {
             let name = format!("doc.forge.part.{}.{index}", digest(&key));
             let previous = hub

@@ -15,7 +15,7 @@ type Applied = std::result::Result<Vec<String>, String>;
 struct Following {
     worker: Worker,
     /// The set in force: its figures and its pool, with when and by which revision of the
-    /// rules document it came. Null on a lane without a step pool.
+    /// rules document it came. A lane without a step pool has the artifact limit alone.
     good: Value,
     refused: Value,
     unknown: Vec<String>,
@@ -115,18 +115,17 @@ impl Following {
             }
             Some(_) => {}
         }
-        if let Some((figures, pool_bytes)) = now {
-            let before = &self.good["figures"];
-            if *before != figures {
-                for (name, value) in figures.as_object().into_iter().flatten() {
-                    if !before.is_null() && before[name] != *value {
-                        tracing::info!(revision, "{name}: {} -> {value}", before[name]);
-                    }
+        let (figures, pool_bytes) = now;
+        let before = &self.good["figures"];
+        if *before != figures {
+            for (name, value) in figures.as_object().into_iter().flatten() {
+                if !before.is_null() && before[name] != *value {
+                    tracing::info!(revision, "{name}: {} -> {value}", before[name]);
                 }
-                self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
-                    "since":utc_stamp(h.clock().now()),
-                    "rules_revision":revision.filter(|_| error.is_none())});
             }
+            self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
+                "since":utc_stamp(h.clock().now()),
+                "rules_revision":revision.filter(|_| error.is_none())});
         }
         self.unknown = applied.unwrap_or_default();
         self.show(h).await;
@@ -154,17 +153,31 @@ impl Following {
     }
 
     /// Apply the section: the names there that this version does not know, or why the
-    /// last good set stays. And what is in force then, on a lane with a step pool.
-    async fn apply(&self, section: Value) -> Result<(Applied, Option<(Value, u64)>)> {
+    /// last good set stays. And what is in force then, with the bytes of the step pool.
+    async fn apply(&self, section: Value) -> Result<(Applied, (Value, Option<u64>))> {
         let lane = self.worker.lane.clone();
         // The pool's ledger is on disk.
         Ok(tokio::task::spawn_blocking(move || {
-            let Some(pool) = lane.pool() else {
-                return (Ok(Vec::new()), None);
+            let pool = lane.pool();
+            let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host).and_then(
+                |(cfg, unknown)| {
+                    let artifacts = figures::artifacts(&cfg)?;
+                    pool.map_or(Ok(()), |pool| pool.adjust(&cfg))?;
+                    lane.artifact_limit.set(artifacts);
+                    Ok(unknown)
+                },
+            );
+            let now = match pool {
+                Some(pool) => {
+                    let (figures, bytes) = pool.figures();
+                    (figures, Some(bytes))
+                }
+                None => {
+                    let mib = figures::artifacts_mib(lane.artifact_limit.get());
+                    (json!({"step_artifacts_mib":mib}), None)
+                }
             };
-            let applied = figures::live(&lane.cfg.resources, &section, &lane.cfg.host)
-                .and_then(|(cfg, unknown)| pool.adjust(&cfg).map(|()| unknown));
-            (applied, Some(pool.figures()))
+            (applied, now)
         })
         .await?)
     }

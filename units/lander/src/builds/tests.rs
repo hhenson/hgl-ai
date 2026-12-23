@@ -135,6 +135,61 @@ fn no_zero_git_objects_in_gate_or_producer_summaries() {
     }
 }
 
+/// hgl-ai#3839: the build of one host, tested on another.
+#[tokio::test]
+async fn a_statement_counts_from_its_unit_on_the_host_that_it_states() {
+    let sent = |builder: &str, tester: &str| {
+        let mut g = Gate::new();
+        g.built.env.sender = builder.into();
+        g.verdict.env.sender = tester.into();
+        g
+    };
+    let (build, test) = ("builder.build-a", "tester.test-a");
+    // The last two are the history over a change to an identity for each host.
+    for (b, t) in [
+        ("builder", "tester"),
+        (build, test),
+        ("builder", test),
+        (build, "tester"),
+    ] {
+        sent(b, t).pass().await.unwrap();
+    }
+    let error = async |g: Gate| g.pass().await.err().unwrap().to_string();
+    for wrong in [
+        "tester.build-a",
+        "bridge.build-a",
+        "builder.",
+        "builder.build-b",
+        "builder.build-a.x",
+        "builder.Build-a",
+        "builderx.build-a",
+        "builder-build-a",
+        "x.builder.build-a",
+        "",
+    ] {
+        assert_eq!(error(sent(wrong, test)).await, "missing build", "{wrong}");
+    }
+    for wrong in [
+        "builder.test-a",
+        "tester.build-a",
+        "tester.",
+        "tester.test-a.x",
+    ] {
+        assert_eq!(
+            error(sent(build, wrong)).await,
+            "missing verdict",
+            "{wrong}"
+        );
+    }
+    // The statement names its sender's host and the record another.
+    let mut g = sent("builder.build-b", test);
+    g.built.body["host"] = json!("build-b");
+    assert!(g.pass().await.is_err());
+    let mut g = sent(build, "tester.test-b");
+    g.verdict.body["host"] = json!("test-b");
+    assert!(g.pass().await.is_err());
+}
+
 #[tokio::test]
 async fn producer_must_have_run_the_stated_steps_including_skips() {
     let mut ok = Gate::new();

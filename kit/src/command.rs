@@ -8,12 +8,16 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context as _, bail};
 use serde_json::Value;
 
-use crate::hub::HubError;
-use crate::settings;
+use crate::clock::UtcClock;
+use crate::hub::nats::NatsHub;
+use crate::hub::relay::RelayHub;
+use crate::hub::{Hub, HubError};
+use crate::settings::{self, HubSettings};
 use crate::way::{self, Check};
 
 pub const EXIT_OK: i32 = 0;
@@ -88,6 +92,25 @@ impl Ctx {
             None => Ok(settings::default_path()?),
         }
     }
+}
+
+/// The hub of a command that ends, by where it runs. In a control seat's turn, where
+/// [`Ctx::env`] has `HGL_AI_RELAY`, it is the turn's relay ([`RelayHub`]): `settings` is
+/// not called and no credential is read. Anywhere else it is the hub that `settings`
+/// names. A relay that is named and cannot be used is an error, and never the hub.
+///
+/// A service never uses this: it connects as its own identity.
+pub async fn hub(
+    ctx: &Ctx,
+    settings: impl FnOnce() -> anyhow::Result<HubSettings>,
+) -> anyhow::Result<Arc<dyn Hub>> {
+    let clock = Arc::new(UtcClock);
+    if let Some(relay) = RelayHub::of(&ctx.env, clock.clone())? {
+        return Ok(Arc::new(relay));
+    }
+    let hub = settings()?;
+    let hub = NatsHub::connect(&hub.url, &hub.credential_path()?, clock).await?;
+    Ok(Arc::new(hub))
 }
 
 /// What a run printed: the JSON, and the text a person reads without `--json`.
@@ -249,6 +272,9 @@ pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
 pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = parse(args, stdin)?;
     ctx.env = std::env::vars_os().collect();
+    if let Some(path) = &ctx.host_file {
+        settings::name_process_path(path);
+    }
     Ok(ctx)
 }
 
@@ -575,5 +601,71 @@ mod tests {
         let ctx = parse(&args, &mut io::empty()).unwrap();
         assert_eq!(ctx.host_file().unwrap(), PathBuf::from("h.toml"));
         assert_eq!(ctx.args, ["x"]);
+    }
+
+    /// Reads a document of the hub that [hub] gives, on a runtime of its own.
+    struct Reads;
+
+    impl Command for Reads {
+        fn unit(&self) -> &str {
+            "reads"
+        }
+        fn version(&self) -> &str {
+            "v1"
+        }
+        fn run(&self, ctx: &Ctx) -> anyhow::Result<Done> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let hub = hub(ctx, || bail!("the settings are read")).await?;
+                let doc = hub.doc_get("doc.rules.a").await?.context("no document")?;
+                Ok(Done::new(doc.value, ""))
+            })
+        }
+    }
+
+    async fn reads(env: BTreeMap<OsString, OsString>) -> (i32, String, String) {
+        let run = move || {
+            let args = ["--json".to_owned()];
+            let mut ctx = parse(&args, &mut io::empty()).unwrap();
+            ctx.env = env;
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let stdin = &mut io::empty();
+            let code = run_parsed(&Reads, &args, Ok(ctx), stdin, &mut out, &mut err);
+            let text = |b| String::from_utf8(b).unwrap();
+            (code, text(out), text(err))
+        };
+        tokio::task::spawn_blocking(run).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_in_a_turn_has_the_relay_and_reads_no_setting() {
+        let (memory, _clock) = crate::hub::memory::MemoryHub::scripted();
+        let rules = memory.connect("rules");
+        rules.doc_create("doc.rules.a", json!(7)).await.unwrap();
+        let bridge = Arc::new(memory.connect("bridge.host-a"));
+        let relay =
+            crate::testing::relay::PlayedRelay::serve(bridge, "desk", "controller", &[]).await;
+        let relay = relay.unwrap();
+        assert_eq!(reads(relay.env()).await, (0, "7\n".into(), String::new()));
+
+        // One that cannot be used is an error, and never the hub.
+        let mut broken = relay.env();
+        broken.insert("HGL_AI_RELAY".into(), "hub:4222".into());
+        let (code, _, err) = reads(broken).await;
+        assert_eq!(code, EXIT_FAIL);
+        assert!(err.contains("HGL_AI_RELAY"), "{err}");
+
+        // Without it, also in a turn of v2, the settings name the hub.
+        let mut v2 = relay.env();
+        let address = v2.remove(&OsString::from("HGL_AI_RELAY")).unwrap();
+        v2.insert("HGL_AI_NOTE_ENDPOINT".into(), address);
+        v2.insert("HGL_AI_TURN".into(), "t".into());
+        for env in [v2, BTreeMap::new()] {
+            let (code, _, err) = reads(env).await;
+            assert_eq!((code, &*err), (EXIT_FAIL, "reads: the settings are read\n"));
+        }
+        assert_eq!(relay.exchanges().len(), 1);
     }
 }

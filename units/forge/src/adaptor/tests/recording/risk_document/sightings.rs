@@ -246,7 +246,7 @@ async fn a_retry_that_is_due_under_a_fence_does_not_keep_the_worker_awake() {
     rig.idle().await;
     rig.work.abort();
     let hub = rig.bus.connect(ROLE);
-    let risk = &rig.ingress.risk;
+    let risk = &rig.ingress.docs.risk;
     let at = hub.clock().now() + chrono::Duration::seconds(30);
     assert_eq!(risk.sleeps(hub.clock().now()), Some(Some(at)));
     let pull = risk::Subject::Pull(40);
@@ -256,7 +256,10 @@ async fn a_retry_that_is_due_under_a_fence_does_not_keep_the_worker_awake() {
     assert_eq!(risk.sleeps(hub.clock().now()), Some(None));
     let mut waits = risk.waits.subscribe();
     waits.mark_unchanged();
-    let work = AbortOnDrop(tokio::spawn(risk::work(rig.ingress.clone())));
+    let work = AbortOnDrop(tokio::spawn(risk::work(
+        rig.ingress.clone(),
+        risk::Kind::Risk,
+    )));
     waits.changed().await.unwrap();
     // One turn, and no other for as long as the fence is there.
     let turns = *waits.borrow_and_update();

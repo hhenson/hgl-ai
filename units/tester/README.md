@@ -115,6 +115,27 @@ continue on the hub clock while a watch opens and waits. The tester
 also rechecks the row when setup finishes, even on denial. A visible
 row or the writer releasing its permit ends the wait.
 
+The run's record tells where it is (hgl-ai#3878). A run is `queued` until it
+has its task and a place on this host, or another run's result. `reason` says
+in words which of these it waits for. `queue_position` counts from 1 among the
+runs of this host that wait for a task or a place, and a run that waits for a
+result has none. The run is then `running`, and `evt.tester.run` says that it
+started. A run that ends before that has no such event. A restart takes up the
+queued ones again.
+
+While it runs, `steps` has a row for each step that runs or has ended, and from
+the first row on each one that the plan leaves out, `skipped` with its word.
+`total_steps` counts those too. The rows are written beside the program. If the
+hub is slow the newest rows replace those not yet written, so a short step can
+show only its end. A run that ends without a result keeps its last rows, and a
+step that ran is then `stopped`.
+
+`usual_ms` says how long such a run usually takes. It is the median `wall_ms`
+of the passes in the hub's records that ran the same tests on this host, by the
+same `tests.toml`, as often and with the same steps left out. A role's own tests
+are compared within one build only. Without such a pass the field is absent. It
+is worked out beside the program, so a run that ends at once can lack it.
+
 Progress is sent beside the run, in order and under fixed IDs. While the
 program runs, an event the hub did not take is retried on the hub clock.
 At the program's end each one left gets one attempt, all of them within
@@ -129,6 +150,29 @@ private result when the test may have started. Before authorizing the
 test, the launcher atomically replaces the setup record. A surviving
 setup record proves the test was never authorized, so recovery can
 release the claim once cap exits. Ambiguous records still block startup.
+
+A file that `run` names and the pack does not have ends the step as not run, and
+the reason names it. A file that a step leaves and the tester does not keep is
+in the tester's log with its size and the limit, and in the step's reason where
+it was a report that the verdict needs.
+
+The first SIGTERM or SIGINT stops the tester gently (hgl-ai#4091). It takes no
+more messages and starts no more tests. A run that has begun finishes and sends
+its result, and then the tester ends with exit 0. A run that waits for its task,
+its place or another run's result stays `queued`, and the next start takes it up,
+as it does a night's plan. The log names the runs that the exit waits for. No
+limit of the tester ends that wait: each step has its own time limit. A second
+signal ends the running tests as not run (`ended`). So does a failure of the
+service itself, also for the runs that wait.
+A service manager must send the signal to the tester alone and give it that
+time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
+default systemd also signals each cap, which ends its step, and kills after 90
+seconds.
+
+A step that fails is tried once more. If a stop cuts off that retry, the step
+keeps the exit, errors, tests and log of its first attempt, and its reason ends
+in `the retry was stopped`. It counts as failed if another step's failure
+stopped it, and as `stopped` if the whole run was stopped (hgl-ai#3856).
 
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
@@ -218,10 +262,18 @@ no other takes them over. A request passed to it gets no answer until then.
 section with `host`, `root` and `contracts`.
 `resources` and `sdk` are optional. `artifact_wait_seconds` (1 to 3600,
 default 300) is how long the builder may take to answer one read of an
-artifact or a recipe. `progress_wait_seconds` (0 to 600, default 5) is
-how long an ended run waits for its last progress events. The running
-service reads both, and `peers`, again before each use, so a change needs no
-restart. A value out of range, or a file that does not load, keeps the last
+artifact or a recipe, and `artifact_tries` (1 to 100, default 3) how often
+one read is asked for before the run ends without a result. While the hub
+is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 5) is
+how long an ended run waits for its last progress events.
+`step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
+files that one test step leaves may take together. `build_artifacts_gib` (1 to
+1024, default 16) is what a run takes of one build. The builder has its own
+`step_artifacts_mib` for what a build step leaves, so a build can be larger
+than a tester takes. The refusal then names the file, its size and this limit.
+The running service reads these five, and `peers`, again before each use, so a
+change needs no restart. A run keeps the `step_artifacts_mib` that it started
+with. A value out of range, or a file that does not load, keeps the last
 good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
@@ -263,4 +315,5 @@ profile and the grants of a step. It needs a checkout, so `tests.toml` does not 
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
-program, and two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).
+program, stops it with a signal, and runs two of it as two hosts, on a
+`nats-server` from `PATH` (hgl-ai#3740).

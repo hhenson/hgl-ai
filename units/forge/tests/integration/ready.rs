@@ -86,7 +86,8 @@ pub(super) fn routes(
             ([("x-total-count","1")],json!({"sha":head,"statuses":[{"context":"ci","status":"success"}]}).to_string())
         }))
         .route("/api/v1/repos/owner/demo/pulls/41/reviews", get(|| async {
-            ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD}]).to_string())
+            ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD,"state":"APPROVED",
+                "dismissed":false,"user":{"id":8,"login":"owner"}}]).to_string())
         }))
         .route("/api/v1/repos/owner/demo/pulls/41/reviews/10/comments", get(|| async {
             json!([{"id":90,"path":"lib.rs","position":1,"original_position":0,
@@ -193,7 +194,8 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
                 ..Default::default()
             })
             .id(id);
-        let until = lander.clock().now() + chrono::Duration::minutes(1);
+        // The first answer is asked for again after the restart, and is kept until then.
+        let until = lander.clock().now() + chrono::Duration::hours(1);
         let hgl_ai_kit::Answer::Reply(reply) = lander.request(request, until).await.unwrap() else {
             panic!("no reply to {id}");
         };
@@ -230,15 +232,39 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
     }
 }
 
-/// The coordinator's candidate, over the rights and the consumer of the real hub.
-/// The API never shows the label, so one that is written again is seen here.
-pub(super) async fn tier(
-    coordinator: &dyn Hub,
-    forge: &dyn Hub,
-    written: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-    tier: u64,
-) {
-    let decision = Draft::new(
+/// The owner's review of the same head. The lander may ask for it on the real hub.
+pub(super) async fn owner_review(lander: &dyn Hub, forge: &dyn Hub, first: bool) {
+    let id = if first { "ask-owner-1" } else { "ask-owner-2" };
+    let kind = "req.forge.refresh-owner-review";
+    let request = Draft::new(kind, json!({"visit":{"by":"opened"}}))
+        .about(About {
+            repo: Some("demo".into()),
+            pr: Some(41),
+            head: Some(HEAD.into()),
+            ..Default::default()
+        })
+        .id(id);
+    let until = lander.clock().now() + chrono::Duration::minutes(5);
+    let hgl_ai_kit::Answer::Reply(reply) = lander.request(request, until).await.unwrap() else {
+        panic!("no reply to {id}");
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    let doc = forge.doc_get("doc.forge.owner-review.demo.41").await;
+    let doc = doc.unwrap().unwrap();
+    let read = &doc.value["read"];
+    assert_eq!(doc.value["state"], "read");
+    assert_eq!(read["head"], HEAD);
+    assert_eq!(read["refresh"]["asks"], json!([id]));
+    assert_eq!(reply.body["value"]["revision"], doc.revision.0);
+    let decision = &read["decision"];
+    assert_eq!(decision["review"], 10, "{read:#}");
+    assert_eq!(decision["verdict"], "approved");
+    assert_eq!(decision["commit"], HEAD);
+}
+
+/// The coordinator's candidate, over the rights of the real hub.
+pub(super) fn candidate(tier: u64) -> Draft {
+    Draft::new(
         "evt.coordinator.decision",
         json!({"trigger":1,"rule":"ready-review","action":"candidate","state":"applied",
             "to":null,"candidates":[],"reason":"Ready and verified PR","tier":tier}),
@@ -251,14 +277,38 @@ pub(super) async fn tier(
         pr: Some(41),
         head: Some(HEAD.into()),
         ..Default::default()
-    });
-    coordinator.publish(decision).await.unwrap();
+    })
+}
+
+/// The API never shows the label, so one that is written again is seen here.
+pub(super) async fn labelled(
+    forge: &dyn Hub,
+    written: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tier: u64,
+) {
     let name = format!("tier-{tier}");
     assert_eq!(written.recv().await.unwrap(), json!({"labels":[name]}));
     let keys = forge.doc_keys("doc.forge.tier.").await.unwrap();
     assert_eq!(keys.len(), 1);
     let mut saved = forge.doc_watch(&keys[0]).await.unwrap();
     while saved.next().await.unwrap().unwrap().value["settled"] != true {}
+}
+
+/// A forge from before the tier decisions (#3469): its durable has only the filter of
+/// Ready, and takes one that comes after the decision. It keeps no place of decisions.
+pub(super) async fn old_forge(forge: &dyn Hub, coordinator: &dyn Hub, bridge: &dyn Hub, tier: u64) {
+    const THROUGH: &str = "doc.forge.tiers";
+    let doc = forge.doc_get(THROUGH).await.unwrap().unwrap();
+    forge.doc_delete(THROUGH, doc.revision).await.unwrap();
+    let filters = ["evt.roles.ready".into()];
+    let mut old = forge.consume("forge", &filters).await.unwrap();
+    let decided = coordinator.publish(candidate(tier)).await.unwrap().place;
+    let later = bridge.publish(ready().id("old-forge")).await.unwrap().place;
+    assert!(decided.seq < later.seq);
+    let given = old.next().await.unwrap().unwrap();
+    assert_eq!(given.place(), &later);
+    given.ack().await.unwrap();
+    assert!(forge.settled("forge", "forge", &later).await.unwrap());
 }
 
 /// A Ready from a host where the worker was never bound.

@@ -567,10 +567,20 @@ impl Layout {
         }
         let docs = reads.iter().filter_map(|r| r.strip_prefix("doc."));
         for (of, keys) in docs.filter_map(|d| d.split_once('.')) {
-            let (bucket, keys) = (bucket(of), keys.to_owned());
-            match keys.as_str() {
-                ">" => out.extend(Target::Keys { bucket, keys }.services(Access::R)),
-                _ => out.extend(some_keys(&bucket, &keys)),
+            // `doc.*.alive.>`: a right names one bucket, so one for each unit.
+            let owners: Vec<&str> = match of {
+                "*" => {
+                    let units = self.units.iter().filter(|u| u.identity.is_some());
+                    units.map(|u| u.unit.as_str()).collect()
+                }
+                of => vec![of],
+            };
+            for of in owners {
+                let (bucket, keys) = (bucket(of), keys.to_owned());
+                match keys.as_str() {
+                    ">" => out.extend(Target::Keys { bucket, keys }.services(Access::R)),
+                    _ => out.extend(some_keys(&bucket, &keys)),
+                }
             }
         }
         out
@@ -1253,6 +1263,36 @@ mod tests {
             let has = services.iter().any(|s| s.subject.contains(".NOTE"));
             assert_eq!(has, want, "{account}");
         }
+    }
+
+    /// `alive.v1` gives those keys of each unit's bucket, and no other key of it.
+    #[test]
+    fn a_unit_that_consumes_alive_reads_that_of_every_unit() {
+        let l = layout(&[
+            "unit = \"tester\"\nidentity = \"tester\"\n",
+            "unit = \"bridge\"\nidentity = \"bridge\"\nper_host = true\n",
+            "unit = \"page\"\nidentity = \"page\"\n",
+            "unit = \"cap\"\n",
+        ]);
+        let files = [unit_toml("page", &["alive.v1"]), unit_toml("tester", &[])];
+        let l = l.with_units(&files).unwrap();
+        let reads = l.reads_of("page").unwrap();
+        assert_eq!(reads, ["doc.*.alive.>", "doc.page.>", "evt.page.>"]);
+        let gets = |account: &str| -> Vec<String> {
+            let services = l.services(account).into_iter().map(|s| s.subject);
+            services.filter(|s| s.contains("DIRECT.GET.KV_")).collect()
+        };
+        let page = gets("page");
+        for unit in ["tester", "bridge"] {
+            let of: Vec<&String> = page.iter().filter(|s| s.contains(unit)).collect();
+            let want = format!("$JS.API.DIRECT.GET.KV_doc_{unit}.$KV.doc_{unit}.alive.>");
+            assert_eq!(of, [&want]);
+        }
+        assert!(!page.iter().any(|s| s.contains("doc_cap")));
+        assert!(!gets("tester").iter().any(|s| s.contains("alive")));
+        let users = [("page".to_owned(), "UPAGE".to_owned())];
+        let conf = l.render_accounts(&[], &users).unwrap();
+        assert!(conf.contains("\"_read.doc.*.alive.>\""));
     }
 
     /// Two rights of one request are one: a row for a whole bucket takes in some keys of it.

@@ -1,0 +1,52 @@
+{
+  "threads": [
+    {
+      "id": "c-39470001",
+      "title": "The release cadence",
+      "kind": "conversation",
+      "state": "open",
+      "updated_at": "20261223T160500Z",
+      "projects": [
+        "demo",
+        "example-repo"
+      ],
+      "hits": [
+        {
+          "message": "req-3947-0003",
+          "at": "20261223T155800Z",
+          "before": "Every ",
+          "hit": "two weeks",
+          "after": ", please."
+        },
+        {
+          "decision": {
+            "id": "dec-3947-0002",
+            "at": "20261223T160000Z",
+            "line": "Release every two weeks.",
+            "by": "deputy",
+            "message": "req-3947-0003",
+            "issue": "demo#12",
+            "replaces": {
+              "thread": "q-0badc0de",
+              "id": "dec-3947-0001"
+            }
+          },
+          "before": "Release every ",
+          "hit": "two weeks",
+          "after": "."
+        }
+      ]
+    }
+  ],
+  "days": [
+    {
+      "at": "20261222T160000Z",
+      "kind": "rule",
+      "text": "release.cadence: every two weeks.",
+      "key": "release.cadence",
+      "revision": 41,
+      "thread": "c-39470001"
+    }
+  ],
+  "next": "n-0001"
+}

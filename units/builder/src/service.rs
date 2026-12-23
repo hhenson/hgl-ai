@@ -29,7 +29,9 @@ mod landing;
 mod owner;
 pub(crate) use owner::waits_doc;
 mod progress;
+use progress::{Row, cut_short, waits_no_more};
 mod queue;
+mod replies;
 pub(crate) mod resources;
 mod routing;
 #[cfg(test)]
@@ -99,14 +101,15 @@ fn next_id(m: &Message, part: &str) -> String {
     )
 }
 
+#[derive(Clone)]
 pub struct Builder {
-    contracts: Mutex<Contracts>,
+    contracts: Arc<Mutex<Contracts>>,
     jobs: Worker,
 }
 impl Builder {
     pub fn new(contracts: Contracts, jobs: Worker) -> Self {
         Self {
-            contracts: Mutex::new(contracts),
+            contracts: Arc::new(Mutex::new(contracts)),
             jobs,
         }
     }
@@ -223,6 +226,8 @@ pub struct Worker {
     admin: Arc<dyn Admin>,
     active: Arc<Mutex<HashMap<String, Cancel>>>,
     slots: Arc<tokio::sync::Semaphore>,
+    line: queue::Line,
+    replies: Arc<replies::Replies>,
     main_tree: Arc<tokio::sync::Semaphore>,
     task_trees: TreeLocks,
     unsubmitted: Arc<Mutex<BTreeSet<String>>>,
@@ -254,6 +259,8 @@ impl Worker {
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             task_trees: Default::default(),
             main_tree: Arc::new(tokio::sync::Semaphore::new(1)),
+            line: Default::default(),
+            replies: Default::default(),
             unsubmitted: Default::default(),
             retry_landing: Default::default(),
             cleanup: Default::default(),
@@ -352,11 +359,16 @@ impl Worker {
             if !lost {
                 if let Err(error) = result {
                     tracing::warn!(%id,%error,"builder could not finish");
-                    if let Err(e) = worker.recover(h.as_ref(), &id, Some(error)).await {
+                    let ended = worker.insist(h.as_ref(), &id, || {
+                        worker.recover(h.as_ref(), &id, Some(&error))
+                    });
+                    if let Err(e) = ended.await {
                         tracing::error!(%id,%e,"publication needs recovery");
                     }
                 }
-                if let Err(e) = worker.artifact_ended(h.as_ref(), &id).await {
+                let ended =
+                    worker.insist(h.as_ref(), &id, || worker.artifact_ended(h.as_ref(), &id));
+                if let Err(e) = ended.await {
                     tracing::error!(%id,%e,"landing needs recovery");
                 }
                 // A successor can have taken the build since, and ended it.
@@ -417,6 +429,50 @@ impl Worker {
         ensure!(!self.fenced.is_cancelled(), "successor took over");
         d.revision = h.doc_update(&d.name, d.value.clone(), d.revision).await?;
         Ok(())
+    }
+    /// Do `step` again while the hub does not take it, as with its storage full: a build
+    /// that has ended is not left `running` (hgl-ai#3940). `step` may have taken effect
+    /// before, so it reads what the hub has first.
+    async fn insist<T, F: Future<Output = Result<T>>>(
+        &self,
+        h: &dyn Hub,
+        id: &str,
+        step: impl Fn() -> F,
+    ) -> Result<T> {
+        loop {
+            match step().await {
+                Err(e) if is_away(&e) => {
+                    ensure!(!self.fenced.is_cancelled(), "successor took over");
+                    tracing::warn!(%id, %e, "tried again until the hub takes it");
+                }
+                result => return result,
+            }
+            tokio::select! {
+                () = self.result_pause(h) => {}
+                () = cancelled(&self.fenced) => bail!("successor took over"),
+            }
+        }
+    }
+    pub async fn result_pause(&self, h: &dyn Hub) {
+        let waits = &self.lane.cfg.waits;
+        waits.pause(h.clock().as_ref(), |w| w.result_retry).await;
+    }
+    /// End the build with the result in `d`, however long the hub does not take it.
+    async fn conclude(&self, h: &dyn Hub, d: Doc, why: Option<&str>) -> Result<()> {
+        let id = field(&d.value, "id")?;
+        let first = std::sync::atomic::AtomicBool::new(true);
+        self.insist(h, id, || async {
+            if !first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                let now = get(h, id).await?;
+                // The write took effect, and its answer was lost.
+                if !pending(&now.value) {
+                    self.kept.add(&now.value);
+                    return publish(h, &now.value).await;
+                }
+            }
+            self.finish(h, d.clone(), why).await
+        })
+        .await
     }
     // Only reuse successful stronger checks across purposes. A failed
     // change check must never stand in for an artifact build on main.
@@ -501,7 +557,7 @@ impl Worker {
             || b["host"].as_str().is_some_and(|a| a != self.lane.cfg.host)
         {
             unsupported(h.as_ref(), r);
-            return self.finish(h.as_ref(), d, None).await;
+            return self.conclude(h.as_ref(), d, None).await;
         }
         ensure!(!cancel.is_cancelled(), "ended");
         if let Some(id) = r["for"].as_str() {
@@ -644,7 +700,7 @@ impl Worker {
                 );
                 tree_key = job.tree_key.clone();
             }
-            let result = self.execute(h.clone(), r, job, cancel.clone()).await?;
+            let result = self.execute(h.clone(), &mut d, job, cancel.clone()).await?;
             freed = self.free(&tree_key, id).await?;
             released = true;
             result
@@ -653,7 +709,7 @@ impl Worker {
             freed = self.free(&tree_key, id).await?;
         }
         if freed {
-            r.as_object_mut().unwrap().remove("taking_tree");
+            d.value.as_object_mut().unwrap().remove("taking_tree");
         }
         self.complete(h.as_ref(), d, summary, cancel).await
     }
@@ -665,6 +721,8 @@ impl Worker {
         cancel: &Cancel,
     ) -> Result<()> {
         let r = &mut d.value;
+        // While it ran this was the count of the steps to run.
+        r.as_object_mut().unwrap().remove("total_steps");
         let mut portable = crate::summary::bounded(&summary);
         portable.started_at = field(r, "started_at")?.to_owned();
         portable.ended_at = Some(utc_stamp(h.clock().now()));
@@ -674,7 +732,7 @@ impl Worker {
             .unwrap()
             .extend(portable.as_object().unwrap().clone());
         if cancel.is_cancelled() {
-            return self.finish(h, d, Some("ended")).await;
+            return self.conclude(h, d, Some("ended")).await;
         }
         if h.host().is_some() && r["status"] == "pass" && r["purpose"] == "artifact" {
             r["package_present"] = self.has_package(work(r)).into();
@@ -690,7 +748,7 @@ impl Worker {
                 .unwrap_or_else(|| "build stopped".into())
                 .into();
         }
-        self.finish(h, d, None).await
+        self.conclude(h, d, None).await
     }
     async fn prepare(&self, h: &dyn Hub, r: &Value, cancel: &Cancel) -> Result<Prepared> {
         self.free_kept(h, Some(&owner::place(r))).await;
@@ -699,6 +757,11 @@ impl Worker {
         let mut job =
             tokio::task::spawn_blocking(move || lane.prepare(&input, Value::Null, &cancel))
                 .await??;
+        ensure!(
+            !crate::unit::is_area(field(r, "unit")?),
+            "the builder cannot pack {} yet (hgl-ai#2689)",
+            field(r, "unit")?
+        );
         if r["unit"] == "release" {
             self.resolve_packages(h, &mut job, r).await?;
         }
@@ -822,7 +885,7 @@ impl Worker {
             }
         }
     }
-    async fn recover(&self, h: &dyn Hub, id: &str, error: Option<anyhow::Error>) -> Result<()> {
+    async fn recover(&self, h: &dyn Hub, id: &str, error: Option<&anyhow::Error>) -> Result<()> {
         let mut d = get(h, id).await?;
         ensure!(d.value["host"] == self.lane.cfg.host, "different builder");
         if pending(&d.value) {
@@ -830,9 +893,11 @@ impl Worker {
             if !d.value["taking_tree"].is_null() && self.free_owned(id).await? {
                 d.value.as_object_mut().unwrap().remove("taking_tree");
             }
+            cut_short(&mut d.value);
             // Checkout can be the first time we see the requested steps.
             if let Some(error) = error {
-                if error.is::<crate::lane::InvalidSteps>() {
+                if error.is::<crate::lane::InvalidSteps>() || error.is::<crate::lane::WrongTarget>()
+                {
                     d.value["not_run_cause"] = "invalid-request".into();
                 }
                 self.finish(h, d, Some(&error.to_string())).await
@@ -905,6 +970,11 @@ async fn acquire<'a>(
         _=stop.notified()=>bail!("ended"),
         permit=slots.acquire()=>Ok(permit?)
     }
+}
+
+/// Whether the hub did not take or answer it, so that nothing is known against it.
+pub(crate) fn is_away(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref(), Some(HubError::Unreachable { .. }))
 }
 
 /// Wait for a cancel that may have come already.
@@ -1483,6 +1553,9 @@ impl Worker {
             }
             "req.builder.log" | "req.builder.artifact" => {
                 self.owner_here(h.as_ref(), m).await?;
+                if m.env.kind == "req.builder.artifact" {
+                    self.piece_asked(&h, m);
+                }
                 self.read(h.as_ref(), m).await
             }
             _ => bail!("unknown request"),

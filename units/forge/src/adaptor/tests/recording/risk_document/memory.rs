@@ -293,10 +293,11 @@ async fn a_binding_during_an_attempt_is_remembered_too() {
     });
     let commit = rig.paused().await;
     let hub = rig.bus.connect(ROLE);
-    let risk = &rig.ingress.risk;
+    let risk = &rig.ingress.docs.risk;
     let bound = risk.bind(&hub, "alpha", 40, 70).await.unwrap();
     let next = rig.bus.gate(&format!("put:{DOC}"));
-    drop(bound);
+    bind(&rig.bus, 40, 70).await;
+    bound.unwrap().saved();
     commit.open();
     next.reached().await;
     let names = [json!("risk-high")];

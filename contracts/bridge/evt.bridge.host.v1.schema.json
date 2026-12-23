@@ -46,7 +46,8 @@
     },
     "memcap_gb": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "v2's memory cap for the whole host. Optional (hgl-ai#3893): v3 has no such figure for a host, only a cap for each seat (doc.rules)."
     },
     "work_root_free_gb": {
       "type": "integer",
@@ -356,7 +357,6 @@
   },
   "required": [
     "host",
-    "memcap_gb",
     "work_root_free_gb",
     "trees"
   ],

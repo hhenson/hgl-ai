@@ -127,42 +127,35 @@ impl Row {
         worker: &Worker,
         notes: &Value,
     ) -> Result<Option<String>> {
-        let Some(order) = self.routing.review.as_ref().filter(|o| {
+        // A repeat of the request can be out before it takes its place.
+        let repeat = self.stepped.as_ref().and_then(|s| s.open_review());
+        let mut orders = repeat.into_iter().chain(&self.routing.review);
+        let Some(order) = orders.find(|o| {
             let asked = o.intent.reviewer.as_ref().map(|(w, _)| w);
-            let newest = self.review.newest_ready();
-            o.intent.action == "review"
-                && asked == Some(worker)
-                && self.visits(o)
-                && newest.is_some_and(|(_, head)| head == o.intent.head)
+            let id = o.note_id();
+            let mut taken = notes.as_array().into_iter().flatten();
+            asked == Some(worker) && self.reviews_now(o) && taken.any(|n| n["id"] == *id)
         }) else {
             return Ok(None);
         };
-        let id = order.note_id();
-        let mut taken = notes.as_array().into_iter().flatten();
-        if !taken.any(|n| n["id"] == *id) {
-            return Ok(None);
-        }
-        // A receipt that earns no credit leaves the order as it is.
-        let answered = hub
-            .fetch(&id)
-            .await?
-            .is_some_and(|note| self.proofs.answers(note.place.seq, &worker.seat()));
+        let answered = self.answered(hub, order).await?;
         Ok((!answered).then(|| order.intent.head.clone()))
     }
 }
 
-impl Report {
-    fn new(
-        m: &Message,
-        worker: Worker,
-        halt: Halt,
-        doc: &Value,
-        to: Option<Seat>,
-        tuning: &Tuning,
-    ) -> Self {
+/// A worker that nothing starts again, and what is said of it.
+pub(super) struct Halted {
+    pub trigger: u64,
+    pub rule: &'static str,
+    pub worker: Worker,
+    pub head: Option<String>,
+    pub what: String,
+    pub said: Vec<(String, String)>,
+}
+
+impl Halted {
+    fn read(m: &Message, worker: Worker, halt: Halt, doc: &Value) -> Self {
         let b = &m.body;
-        let trigger = m.place.seq;
-        let Task { repo, issue } = &worker.task;
         let name = worker.seat().written();
         let turn = b["id"].as_str().unwrap_or_default();
         let mut head = b["end_head"].as_str().map(str::to_owned);
@@ -201,6 +194,28 @@ impl Report {
                 )
             }
         };
+        Self {
+            trigger: m.place.seq,
+            rule,
+            worker,
+            head,
+            what,
+            said,
+        }
+    }
+}
+
+impl Report {
+    pub(super) fn new(halted: Halted, to: Option<Seat>, tuning: &Tuning) -> Self {
+        let Halted {
+            trigger,
+            rule,
+            worker,
+            head,
+            what,
+            said,
+        } = halted;
+        let Task { repo, issue } = &worker.task;
         // Mask and cut each as a lander's line is.
         let said: Vec<_> = said
             .into_iter()
@@ -237,7 +252,7 @@ impl Report {
         }
     }
 
-    fn id(&self) -> String {
+    pub(super) fn id(&self) -> String {
         id(&self.worker.task, self.trigger)
     }
 
@@ -326,8 +341,8 @@ impl Dispatch {
         }
         let to = control(&rules(hub).await?, "controller");
         let tuning = self.tuning.get();
-        row.reports
-            .push(Report::new(m, worker, halt, &doc, to, &tuning));
+        let halted = Halted::read(m, worker, halt, &doc);
+        row.reports.push(Report::new(halted, to, &tuning));
         Ok(())
     }
 

@@ -66,6 +66,7 @@ impl Nats {
             "fetch",
             "docs",
             "watch",
+            "shelf",
             "rights",
             "stranger",
             "unread",
@@ -107,6 +108,7 @@ impl Nats {
             "fetch",
             "docs",
             "watch",
+            "shelf",
             "rights",
             "stranger",
             "unread",
@@ -537,20 +539,22 @@ async fn deliveries_and_replies_as_the_hub_in_memory_has_them() {
     assert!(matches!(changed, Err(HubError::Invalid(_))), "{changed:?}");
 }
 
+/// The hub identity of a unit of the tree, on `host-a` where each host has one.
+fn identity(u: &UnitRights) -> Option<String> {
+    let id = u.identity.clone()?;
+    Some(if u.per_host {
+        format!("{id}.host-a")
+    } else {
+        id
+    })
+}
+
 /// The tree's own layout on a real server: each unit publishes and writes its own names,
 /// and the hub refuses what the layout does not grant.
 #[tokio::test]
 async fn a_publish_that_the_layout_does_not_grant_is_refused() {
     let layout = Layout::read(&data::contracts()).expect("the tree's layout");
-    let mut ids: Vec<String> = layout
-        .units
-        .iter()
-        .filter_map(|u| match (&u.identity, u.per_host) {
-            (Some(id), true) => Some(format!("{id}.host-a")),
-            (Some(id), false) => Some(id.clone()),
-            (None, _) => None,
-        })
-        .collect();
+    let mut ids: Vec<String> = layout.units.iter().filter_map(identity).collect();
     ids.push(layout.operator.clone());
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let hub = LaidOut::start(&layout, &ids).await;
@@ -584,7 +588,9 @@ async fn a_publish_that_the_layout_does_not_grant_is_refused() {
     assert!(denied(rules.request(land.clone(), until).await));
     assert!(denied(rules.requests("lander").await.map(drop)));
     // Those the rows name may: a note from the tester, a landing asked by the coordinator.
-    let tester = connect("tester").await;
+    let of = |u: &&UnitRights| u.unit == "tester";
+    let tester = layout.units.iter().find(of).and_then(identity).unwrap();
+    let tester = connect(&tester).await;
     let note = Draft::new("note.test", json!({}));
     tester.send_note("w1", note).await.unwrap();
     let coordinator = connect("coordinator").await;
@@ -884,16 +890,24 @@ async fn the_receiver_reads_the_streams_of_its_rows_and_no_other() {
         .iter()
         .filter_map(|s| s.strip_prefix("KV_doc_"))
         .collect();
-    let mut ids = vec!["receiver", "state"];
-    ids.extend(&docs);
+    let owners: Vec<(&str, String)> = docs
+        .iter()
+        .chain(&["state"])
+        .map(|unit| {
+            let own = layout.units.iter().find(|u| u.unit == *unit).unwrap();
+            (*unit, identity(own).unwrap())
+        })
+        .collect();
+    let mut ids = vec!["receiver"];
+    ids.extend(owners.iter().map(|(_, id)| id.as_str()));
     let hub = LaidOut::start(&layout, &ids).await;
     let clock = ScriptedClock::at_epoch();
     let connect = async |id: &str| {
         let c: Arc<dyn Clock> = Arc::new(clock.clone());
         hub.connect(id, c).await.unwrap()
     };
-    for unit in docs.iter().chain(&["state"]) {
-        let made = connect(unit).await;
+    for (unit, id) in &owners {
+        let made = connect(id).await;
         let name = format!("doc.{unit}.k");
         made.doc_create(&name, json!(1)).await.unwrap();
     }
@@ -1334,4 +1348,75 @@ async fn a_credential_is_the_identity_the_hub_knows_its_key_as() {
     );
     let hub = NatsHub::connect_with(f.hub.url(), f.hub.credential("stamp"), clock).await;
     assert_eq!(hub.unwrap().identity(), "stamp");
+}
+
+/// Does nothing but run.
+struct Runs;
+impl hgl_ai_kit::Unit for Runs {}
+
+/// Two units on a real hub state that they run, and a unit that consumes `alive.v1` reads
+/// both records as they move on, and no other document of theirs (hgl-ai#3889).
+#[tokio::test]
+async fn a_consumer_of_alive_reads_every_units_sign_and_nothing_else() {
+    let toml = |name: &str, consumes: &str| {
+        let text = format!("name = \"{name}\"\nconsumes = [{consumes}]\n");
+        (format!("units/{name}/unit.toml"), text)
+    };
+    let units = [
+        unit("one", ""),
+        unit("two", "per_host = true\n"),
+        unit("page", ""),
+    ];
+    let files = [
+        toml("one", ""),
+        toml("two", ""),
+        toml("page", "\"alive.v1\""),
+    ];
+    let layout = layout(&units).with_units(&files).unwrap();
+    let hub = LaidOut::start(&layout, &["one", "two.host-b", "page"]).await;
+    let clock = ScriptedClock::at_epoch();
+    let as_ = async |id: &str| -> Arc<dyn Hub> {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
+        hub
+    };
+    let dir = OwnedDir::new("kit-alive").unwrap();
+    let file = dir.path().join("host.toml");
+    let page = as_("page").await;
+    let mut running = Vec::new();
+    let mut watched = Vec::new();
+    for (name, identity, host) in [("one", "one", "host-a"), ("two", "two.host-b", "host-b")] {
+        let own = as_(identity).await;
+        let secret = format!("doc.{name}.secret");
+        own.doc_create(&secret, json!(1)).await.unwrap();
+        let mut signs = page
+            .doc_watch_all(&format!("doc.{name}.alive."))
+            .await
+            .unwrap();
+        let service = hgl_ai_kit::Service::new(name, "0.1.0", own)
+            .boot(clock.now(), Some(host))
+            .host_file(&file);
+        running.push(service.start(Runs).await.unwrap());
+        let sign = signs.next().await.unwrap().unwrap();
+        assert_eq!(sign.name, format!("doc.{name}.alive.{host}"));
+        assert_eq!(sign.value["at"], "20261218T000000Z");
+        watched.push((sign.name, signs));
+
+        let denied = page.doc_get(&secret).await;
+        assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
+        let all = page.doc_watch_all(&format!("doc.{name}.")).await;
+        assert!(matches!(all, Err(HubError::Denied { .. })));
+    }
+    let denied = as_("one").await.doc_get("doc.two.alive.host-b").await;
+    assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
+
+    // One stops: its sign stays as it was, and the other's moves on.
+    running.remove(0).stop().await.unwrap();
+    clock.advance(chrono::Duration::seconds(60));
+    let (name, signs) = &mut watched[1];
+    let sign = signs.next().await.unwrap().unwrap();
+    assert_eq!(sign.value["at"], "20261218T000100Z", "{name}");
+    let stopped = page.doc_get(&watched[0].0).await.unwrap().unwrap();
+    assert_eq!(stopped.value["at"], "20261218T000000Z");
+    running.remove(0).stop().await.unwrap();
 }

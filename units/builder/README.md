@@ -49,7 +49,7 @@ the key and never its value.
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
-| `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build after the hub did not answer |
+| `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -57,6 +57,12 @@ the key and never its value.
 | `alive_every` | `30s` | 1 s to 30 min | between two signs of life |
 | `alive_for` | `2m` | twice `alive_every` to 1 h | how long a sign of life holds; it goes with the sign, so the peers use this builder's value |
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
+| `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply and to serve requests again, after the hub did not take a write, as with its storage full |
+| `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
+
+Each piece of an artifact is a reply that the hub would keep for the age of
+its stream. A short answer takes its place once the asker names it as
+`taken` in its next request, else after `reply_kept` (hgl-ai#3940).
 
 A start takes over each pending build record of its host by writing its
 owner revision (`owner`) in it. After that a former builder of the host
@@ -124,6 +130,13 @@ the three times in milliseconds, which are never off.
 | `step_cpu_burst_ms` | 250 | The same for the recent reading. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
+| `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+
+`step_artifacts_mib` is no admission rule. It also holds on a lane without a
+step pool, and for each step that ends after a change. A step passes only with
+every file that its `artifacts` match (#3897). One that does not fit, one past
+the 100 files of a step, and a link or a directory fail it. The reason names the
+file, its size and the limit. There is no retry, which would leave out the same.
 
 The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a
@@ -169,6 +182,27 @@ Both change only when the step or the reason changes or a figure moves by
 4 GiB or 16 cores. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
 
+## What a pending record states
+
+`doc.builder.build.<id>` says where the build is, also for a build without a
+task. Nothing acts on these fields. A write of them that fails ends no build,
+and the next one makes it good.
+
+- **Queued and waiting:** `reason` says for what, in words: the checkout, a
+  place on the host, or the end of a drain. `queue_position` is its place among
+  the waiting builds of its host. Those that have their checkout come first. A
+  build that starts at once states neither.
+- **Running:** `steps` has a row for each step that started, ended or was left
+  out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
+  only the steps that this build runs, with the packing. `usual_ms` is the
+  median time of the passes of this unit on this host with the same recipe,
+  stated before the first step. It is absent where there is none.
+- **Ended:** `total_steps` counts all rows, those left out too, as the lander
+  and deploy check. A build that a restart stopped states no total, and its
+  running steps are `stopped`.
+
+A running build that waits for the same work of another build has no steps yet.
+
 ## Grants
 
 Each command runs under cap with the directories it may write and those it
@@ -177,8 +211,8 @@ of the dependency fetch.
 
 - A step writes its build directory, its scratch and its Cargo home. It reads
   its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
-  cache seed, the lane's toolchains and the directories of `checks` and
-  `sccache`. Unlike v2, a step cannot write its checkout.
+  cache seed, the lane's toolchains and the directory of `checks`. Unlike v2,
+  a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
   its crates, and later ones reuse them. No two branches share it. A step cannot
@@ -188,6 +222,15 @@ of the dependency fetch.
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
 - A Git query reads a tree checkout and its clone, and writes neither.
+- The first SDK of an empty folder is installed in two runs. The first, `provision-hgraph-deps.log`,
+  has the network and writes the new dependency directory. It needs `micromamba` on the
+  builder's PATH, and reads a private copy of it. The second builds the SDK, as for each
+  later one, and only reads the dependencies. Both share the hour of one installation.
+
+A build of main may install a missing SDK. So may a gate or Ready build of the unit
+`repository`, with the installer pins of the recipe that `recipe activate` installed
+from main. The tag is that of the job's compiler. Without an activated recipe, and for
+any other build, a missing SDK ends the build as not run.
 
 cap grants no home, and Git stops at an account configuration it cannot read.
 Git that the builder runs gets a private copy of the system's and the
@@ -274,6 +317,65 @@ before removing its own task place. Completion wakes pending cleanups. A
 pending join also retries after 30 seconds if a wake fails or tree
 removal is busy.
 
+## The target of a change
+
+A gate or Ready build of `hgl-ai` is of the unit that the change is one of
+(#2688). The builder asks the installed `checks change` for the areas before it
+reads a recipe or reuses work of the tree. It sends the changed paths itself,
+from immutable Git objects: a gate's merged tree against its base, Ready's tree
+against the merge base of its head and the fetched main.
+
+| Areas | Ready | Gate |
+| --- | --- | --- |
+| one `units/<unit>` | that unit | that unit |
+| `kit`, also with locks of units | `kit` | `kit`, or any unit on main |
+| `contracts` | `contracts` | `contracts` |
+| `other`, also with `contracts` | `repository` | `repository` |
+
+Everything else ends as not run with the cause `invalid-request`: another
+unit, a change that `checks change` refuses, one without a file, and an answer
+that names no areas. `iterate`, `custom`, `artifact` and `release` builds and
+other repositories have no such rule. Ready keys from before it (`ready.v2`)
+answer no gate.
+
+## Reviewed plans
+
+A target without a recipe of its own on main is built by a plan that landed
+before the change: `plans/<repo>/<target>/` of this unit, with `recipe.toml` and
+`tests.toml` as a unit has them. The builder reads it by Git object at the pinned
+main, a gate's base. The candidate's own copy counts for nothing. A change of a
+plan is a change of this unit, and is in force once it has landed.
+
+- `kit` and `contracts` always have one, and both run in `kit/`: the whole suite
+  of the kit, and its test program `contracts`. A `recipe.toml` in either
+  directory counts for nothing.
+- A first unit, one that main does not have, needs a plan of its name. It also
+  holds `unit.toml`, and the unit's `scripts/`, `rehearsal/` and `rehearsal.toml`
+  if there are any. The candidate must have each of these files with the same
+  mode and content, and no other of the packed ones. This platform must be in its
+  `platforms`. Once the unit is on main its own recipe applies, and the plan can
+  go. A unit on main whose recipe is missing or broken is no first unit.
+
+A plan leaves out nothing: `left_out`, `[release]`, `on` and `paths` are refused,
+as are links, a file without a step for this platform, and a name of another unit
+or repository. A step may not name a tracked file of the candidate that is not in
+the plan. A gate or Ready build by a plan takes no `steps`, and there is no
+artifact by one.
+
+The work key has the recipe, as ever, and the tree id of the plan's directory: a
+change to `tests.toml` or a script alone is other work. The key of a Ready pass
+has the main that it was built against.
+
+`kit` and `contracts` are off: a build of either ends as not run after its plan is
+resolved, until the builder can pack them (#2689). No plan for a first unit is
+registered.
+
+The rules come from v2 at `9fb8f993` (`crates/build-client/src/recipe.rs`, and the
+prepare steps in `crates/build/src/driver.rs`), where a recipe is read from main
+and never from the candidate. Their tests run here as the recipe, driver and
+`stamp` cases. Left out: recipe revisions in the service's store, since a plan is a
+file of main.
+
 ## Comparison base
 
 A step with `HGL_AI_REQUIRES_BASE` in its env receives the job's
@@ -334,13 +436,10 @@ a roll that has already chosen it, and rolls the new one after its tests.
 
 ## Compiler cache
 
-Set `sccache` to the local wrapper executable and run a server outside
-the step sandbox per compiler and platform. Set its `SCCACHE_DIR` to
-`<root>/sccache/<namespace>` and `SCCACHE_SERVER_UDS` to `socket` there.
-The namespace is the hex SHA-256 of the platform, toolchain fingerprint
-and trimmed Git listing of the root and unit Rust pins, separated by NUL.
-Cold and measurement builds and lanes without a listening server bypass
-the wrapper.
+Rust steps have no compiler cache. Run no sccache server for them: it would
+start the compiler that a step names outside the step sandbox and its limits
+(#3101). The builder ignores a former `sccache` setting and passes no
+`RUSTC_WRAPPER` or `SCCACHE_*` of its own environment to a step.
 
 ## Commands
 
@@ -388,6 +487,9 @@ The integration test compiles a Cargo binary and a failing test program.
 It checks the packed executables, progress, one result, fetching a
 program, reuse, replacement and asking again. The test program and the
 release test recipe are packed without running either.
+The tests of the target play `checks change`. `real_checks_` asks the program of
+`units/checks` of this tree about the same changes, from a checkout, so
+`tests.toml` leaves it out as it does `real_cap_`.
 Another builds and packs the `usage` service of this tree for two
 landings whose version is not the head, with a gate and a repeated
 request for each. It starts the packed programs on a live hub, puts the

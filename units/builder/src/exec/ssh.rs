@@ -29,8 +29,8 @@ use super::remote_owner::{self, RemoteCmd};
 pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, Out, Prep, Probe,
-    StepRun, StepSpec, Takeover, Workspace, expand_vars,
+    Cancel, Checkout, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec, Takeover,
+    Workspace, expand_vars,
 };
 
 /// `hgl_open NAME REAL`: give the directory `NAME`, and those below it, their owner's read
@@ -440,7 +440,7 @@ for ($p=$item; $null -ne $p;) {{
         match self {
             Dialect::PowerShell => format!(
                 r#"{}
-Get-ChildItem -Force -LiteralPath $item.FullName -File -Filter {} | Where-Object {{ !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }} | ForEach-Object {{ "$($_.Length) $($_.LastWriteTimeUtc.Ticks) $($_.FullName)" }}"#,
+Get-ChildItem -Force -LiteralPath $item.FullName -Filter {} | ForEach-Object {{ if ($_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{ "! $($_.FullName)" }} else {{ "$($_.Length) $($_.LastWriteTimeUtc.Ticks) $($_.FullName)" }} }}"#,
                 self.checked_item(dir),
                 self.quote(pattern)
             ),
@@ -456,7 +456,10 @@ cd -P "$dir" && [ "$(pwd -P)" = "$dir" ] || exit 1
 for f in ./* ./.[!.]* ./..?*; do
  name=${{f#./}}
  {matches}
- [ ! -L "$f" ] && [ -f "$f" ] || continue
+ if [ -L "$f" ] || [ ! -f "$f" ]; then
+  if [ -L "$f" ] || [ -e "$f" ]; then printf '! %s/%s\n' "$dir" "$name"; fi
+  continue
+ fi
  x=-; [ ! -x "$f" ] || x=x
  v=$(stat -c '%s %i:%y' "$f") || continue
  printf '%s %s:%s %s/%s\n' "${{v%% *}}" "$x" "$(printf '%s' "${{v#* }}" | tr ' ' _)" "$dir" "$name"
@@ -1586,7 +1589,6 @@ pub struct ShellExecutor {
     /// Each remote command is over its time limit (tests).
     expired: AtomicBool,
     /// Bytes of artifacts one step may bring back.
-    artifact_limit: u64,
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
     /// and unrecorded callers.
     recorded: Option<RemoteOwnership>,
@@ -1630,7 +1632,6 @@ impl ShellExecutor {
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             expired: Default::default(),
-            artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             waits: Default::default(),
             cap: "cap".into(),
@@ -1676,12 +1677,6 @@ impl ShellExecutor {
             .and_then(|r| *r.owner.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// A smaller artifact budget than [`ARTIFACT_LIMIT`] (tests).
-    pub fn with_artifact_limit(mut self, bytes: u64) -> Ssh {
-        self.artifact_limit = bytes;
-        self
-    }
-
     /// While `over`, each remote command is over its time limit, one that runs too (tests).
     #[doc(hidden)]
     pub fn expire_commands(&self, over: bool) {
@@ -1725,7 +1720,6 @@ impl ShellExecutor {
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             expired: Default::default(),
-            artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
             waits: Default::default(),
             cap: "cap".into(),
@@ -2892,9 +2886,9 @@ impl Executor for Ssh {
         env: &[(String, String)],
         target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
-    ) -> Vec<PathBuf> {
+    ) -> super::Collected {
         let dest = target.dir;
-        let mut out = Vec::new();
+        let mut out = super::Collected::default();
         for p in patterns {
             let p = expand_vars(p, env).replace('\\', "/");
             let full = if self.is_absolute(&p) {
@@ -2925,6 +2919,11 @@ impl Executor for Ssh {
                 if cancel.is_cancelled() {
                     return out;
                 }
+                // What the listing matched and does not offer as a file.
+                let (irregular, line) = match line.strip_prefix("! ") {
+                    Some(path) => (true, format!("0 - {path}")),
+                    None => (false, line.to_owned()),
+                };
                 let Some((size, f)) = line
                     .split_once(' ')
                     .and_then(|(n, f)| Some((n.parse::<u64>().ok()?, f)))
@@ -2944,22 +2943,25 @@ impl Executor for Ssh {
                 {
                     continue;
                 }
+                if irregular {
+                    out.leave(name, super::NOT_REGULAR);
+                    continue;
+                }
                 let source = format!("{dir}/{name}");
                 let f = source.as_str();
                 if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
                     continue;
                 }
-                if target.spent.files >= ARTIFACT_FILES
-                    || target.spent.bytes >= self.artifact_limit
-                    || target.keeps(&dest.join(name))
-                {
+                if target.keeps(&dest.join(name)) {
                     continue;
                 }
-                let budget = self.artifact_limit - target.spent.bytes;
-                if size > budget || std::fs::create_dir_all(dest).is_err() {
-                    tracing::warn!("skipped artifact exceeding budget or unavailable destination");
-                    continue;
-                }
+                let budget = match target.room(size) {
+                    Ok(budget) => budget,
+                    Err(why) => {
+                        out.leave(name, why);
+                        continue;
+                    }
+                };
                 let name = f.rsplit(['/', '\\']).next().unwrap_or(f).to_string();
                 if !matches!(
                     Path::new(&name).components().collect::<Vec<_>>().as_slice(),
@@ -2968,8 +2970,14 @@ impl Executor for Ssh {
                     continue;
                 }
                 let to = dest.join(&name);
-                let Ok(tmp) = tempfile::NamedTempFile::new_in(dest) else {
-                    continue;
+                let made = std::fs::create_dir_all(dest)
+                    .and_then(|()| tempfile::NamedTempFile::new_in(dest));
+                let tmp = match made {
+                    Ok(tmp) => tmp,
+                    Err(e) => {
+                        out.leave(&name, format!("could not be copied: {e}"));
+                        continue;
+                    }
                 };
                 if let Some(n) = self.fetch(f, tmp.path(), budget, ARTIFACT_TIMEOUT, cancel)
                     && n == size
@@ -2988,9 +2996,14 @@ impl Executor for Ssh {
                     {
                         target.spent.files += 1;
                         target.spent.bytes += n;
-                        out.push(to);
+                        out.files.push(to);
+                        continue;
                     }
                 }
+                if cancel.is_cancelled() {
+                    return out;
+                }
+                out.leave(&name, "could not be copied whole from the host");
             }
         }
         out
@@ -3429,7 +3442,7 @@ mod tests {
         let d = Dialect::Posix;
         let command = d.list("/w/src", name);
         assert!(command.contains(&format!("pattern={}", d.quote(name))));
-        assert!(command.contains("! -L") && command.contains("pwd -P"));
+        assert!(command.contains("[ -L \"$f\" ]") && command.contains("pwd -P"));
         assert!(d.cat("/w/src/out").contains("nofollow"));
         let d = Dialect::PowerShell;
         assert!(d.list("C:/w/src", name).contains("ReparsePoint"));
@@ -3915,7 +3928,10 @@ mod tests {
             control_socket(&dir, "other", Some(&runtime)).unwrap()
         );
         assert!(control_socket(&dir, "remote", None).is_err());
-        std::os::unix::net::UnixListener::bind(&first).unwrap();
+        // A sandboxed test binds no named socket (hgl-ai#3001): the address fits, and its
+        // directory takes the file.
+        std::os::unix::net::SocketAddr::from_pathname(&first).unwrap();
+        std::fs::File::create_new(&first).unwrap();
     }
 
     #[test]

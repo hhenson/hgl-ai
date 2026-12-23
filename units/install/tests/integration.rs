@@ -3,6 +3,9 @@
 mod backup;
 #[path = "integration/forge.rs"]
 mod forge;
+#[cfg(target_os = "linux")]
+#[path = "integration/kept.rs"]
+mod kept;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -123,6 +126,16 @@ fn root_steps_are_printed_not_run() {
     }
 }
 
+// The name of a unit's program and key on host `one`.
+fn role(unit: &str) -> String {
+    let layout = hgl_ai_kit::testing::layout::Layout::read(Path::new("../../contracts")).unwrap();
+    let per_host = |u: &hgl_ai_kit::testing::layout::UnitRights| u.unit == unit && u.per_host;
+    match layout.units.iter().any(per_host) {
+        true => format!("{unit}.one"),
+        false => unit.to_owned(),
+    }
+}
+
 struct Fixture {
     _dir: OwnedDir,
     home: PathBuf,
@@ -194,9 +207,10 @@ impl Fixture {
             );
             let admin = Credential::generate("admin").unwrap();
             write(&base.join("nats/admin.cred"), &admin.render());
-            let layout =
+            let mut layout =
                 hgl_ai_kit::testing::layout::Layout::read(Path::new("../../contracts")).unwrap();
             let mut users = vec![];
+            let (builder, tester) = (role("builder"), role("tester"));
             for role in [
                 "operator",
                 "rules",
@@ -205,11 +219,13 @@ impl Fixture {
                 "forge",
                 "coordinator",
                 "lander",
-                "builder",
-                "tester",
+                &builder,
+                &tester,
                 "bridge.one",
                 "deploy",
                 "deploy-agent",
+                "notifier",
+                "console",
                 "receiver",
             ] {
                 let id = if role == "deploy-agent" {
@@ -221,10 +237,23 @@ impl Fixture {
                 write(&creds.join(format!("{role}.cred")), &key.render());
                 users.push((id.to_owned(), key.public_key()));
             }
-            let accounts = layout
-                .render_accounts(&[admin.public_key()], &users)
-                .unwrap();
-            let body = format!("host: 127.0.0.1\nport: 0\n{accounts}");
+            let render = |layout: &hgl_ai_kit::testing::layout::Layout| {
+                let accounts = layout.render_accounts(&[admin.public_key()], &users);
+                accounts.unwrap()
+            };
+            let full = render(&layout);
+            // As the installer has it: the console's key alone sends no request.
+            for request in &mut layout.requests {
+                request.senders.retain(|s| s != "console");
+            }
+            let less = render(&layout);
+            let own = |text: &str| {
+                let line = text.lines().find(|l| l.ends_with("  # console"));
+                line.unwrap().to_owned()
+            };
+            let accounts = full.replace(&own(&full), &own(&less));
+            assert_ne!(accounts, full);
+            let body = format!("host: 127.0.0.1\nport: 0\nhttp: \"127.0.0.1:8323\"\n{accounts}");
             write(
                 &base.join("nats/generation"),
                 &format!("hgl-v3-{:x}", Sha256::digest(&body)),
@@ -244,7 +273,7 @@ impl Fixture {
     }
 
     fn stage(&self, unit: &str, script: &str) -> String {
-        let role = if unit == "bridge" { "bridge.one" } else { unit };
+        let role = role(unit);
         let src = self.home.join("entry");
         let manifest = self.home.join("manifest");
         write(&src, script);
@@ -272,7 +301,8 @@ impl Fixture {
         } else {
             include_str!("../../../contracts/seat/cmd.seat.describe.v1.examples/ok/available.json")
         };
-        let desc: Value = serde_json::from_str(json).unwrap();
+        let mut desc: Value = serde_json::from_str(json).unwrap();
+        desc["result"]["runtime"] = runtime.into();
         let login: Value = serde_json::from_str(include_str!(
             "../../../contracts/seat/cmd.seat.login.v1.examples/ok/pasted.json"
         ))
@@ -509,12 +539,13 @@ fn archived_manifests_are_reviewed_versioned_and_never_replaced() {
 fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     let f = Fixture::new();
     f.adaptor("codex");
-    let shown = || {
+    let row = |name: &str| {
         let out = run(&f.home, &["doctor", "--json"], "");
         let checks: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-        let row = checks.iter().find(|c| c["name"] == "adaptor limit");
+        let row = checks.iter().find(|c| c["name"] == name);
         row.unwrap()["detail"].as_str().unwrap().to_owned()
     };
+    let shown = || row("adaptor limit");
     let stage = |limits: &str| {
         let text = format!(
             "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n{limits}",
@@ -559,12 +590,71 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     // Another stage leaves it.
     f.adaptor("codex");
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
+    // The others the same way. A refused one leaves the last in force.
+    ok(&stage(
+        "[limits]\ncommand_seconds=50\nusage_age_seconds=900\nprogram_mib=1\n",
+    ));
+    for bad in ["command_seconds=9", "usage_age_seconds=0", "program_mib=0"] {
+        assert!(
+            !stage(&format!("[limits]\n{bad}\n")).status.success(),
+            "{bad}"
+        );
+    }
+    assert_eq!(row("command limit"), "50 s (limits.command_seconds)");
+    assert_eq!(row("usage age limit"), "900 s (limits.usage_age_seconds)");
+    assert_eq!(row("program limit"), "1 MiB (limits.program_mib)");
+    // A program over the limit is refused. The stage that raises it takes the program too.
+    let large = f.stage(
+        "seat-claude",
+        &format!("#!/bin/sh\n#{}\n", "x".repeat(1 << 20)),
+    );
+    let out = run(&f.home, &["install", "stage"], &large);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(said.contains("1 MiB (limits.program_mib)"), "{said}");
+    let raised = large + "[limits]\nprogram_mib=512\ncommand_seconds=60\nusage_age_seconds=300\n";
+    ok(&run(&f.home, &["install", "stage"], &raised));
+
     ok(&stage("[limits]\nadaptor_seconds=300\n"));
     assert!(
         !fs::read_to_string(&f.file)
             .unwrap()
             .contains("adaptor_seconds")
     );
+}
+
+// What the bridge reads of the hub's store (hgl-ai#4021).
+#[test]
+fn a_stage_of_the_limits_alone_changes_the_hubs_store_in_the_host_file() {
+    let f = Fixture::new();
+    f.adaptor("codex");
+    let stage = |limits: &str| {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n[limits]\n{limits}",
+            f.user,
+            identity("uname", "-n")
+        );
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let store = || {
+        let own: toml::Table = toml::from_str(&fs::read_to_string(&f.file).unwrap()).unwrap();
+        own.get("hub_store").map(|t| {
+            let figure = |key: &str| t[key].as_integer().unwrap();
+            let monitor = t["monitor"].as_str().unwrap().to_owned();
+            (monitor, figure("warn_percent"), figure("fail_percent"))
+        })
+    };
+    let figures = "store_warn_percent=70\nstore_fail_percent=90\n";
+    if cfg!(target_os = "macos") {
+        assert!(!stage(figures).status.success());
+        assert_eq!(store(), None);
+        return;
+    }
+    let stated = |warn, fail| Some(("127.0.0.1:8323".to_owned(), warn, fail));
+    assert_eq!(store(), stated(60, 85));
+    ok(&stage(figures));
+    assert_eq!(store(), stated(70, 90));
+    assert!(!stage("store_warn_percent=90\n").status.success());
+    assert_eq!(store(), stated(70, 90));
 }
 
 #[test]
@@ -996,6 +1086,92 @@ fn a_native_login_is_unique_for_the_user_and_runtime() {
     );
 }
 
+// The built adaptor with the stand-in for its vendor's CLI (hgl-ai#3863).
+#[test]
+#[ignore = "needs the program of seat-agy: sh real.sh"]
+fn the_real_agy_adaptor_signs_in_the_selected_account_alone() {
+    let bin = PathBuf::from(std::env::var_os("HGL_V3_PROGRAMS").expect("use real.sh"));
+    let f = Fixture::new();
+    let private = |from: &str, to: &Path| {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(to.parent().unwrap())
+            .unwrap();
+        fs::copy(bin.join(from), to).unwrap();
+        fs::set_permissions(to, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let program = f.home.join("reviewed-agy");
+    private("seat-agy", &program);
+    private("agy", &f.home.join(".local/bin/agy"));
+    private("usage.json", &f.home.join("usage.json"));
+    let stage = |settings: &str| {
+        let text = format!(
+            "host='one'\nuser='{}'\nmachine='{}'\nendpoint='nats://127.0.0.1:0'\n\
+             [program.seat-agy]\nmanifest='{}'\npath='{}'\nsha256='{:x}'\n{settings}",
+            f.user,
+            identity("uname", "-n"),
+            fs::canonicalize("../seat-agy/unit.toml").unwrap().display(),
+            program.display(),
+            Sha256::digest(fs::read(&program).unwrap())
+        );
+        run(&f.home, &["install", "stage"], &text)
+    };
+    let login = |account: &str, code: &str| {
+        let words = ["install", "login", account, "--runtime", "agy", "--user"];
+        let args = [&words[..], &[&f.user, "--pasted"]].concat();
+        run(&f.home, &args, code)
+    };
+    let file = || fs::read_to_string(&f.file).unwrap();
+    let table = || toml::from_str::<toml::Table>(&file()).unwrap();
+    let refused = |out: Output| {
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("pasted-code"));
+    };
+    let good = "pasted-code-0f3a\n";
+
+    // With no selection the adaptor refuses, and nothing is registered.
+    ok(&stage(""));
+    let before = file();
+    refused(login("agy-a", good));
+    assert_eq!(file(), before);
+
+    let select = "[program.seat-agy.settings]\naccount='agy-a'\n";
+    ok(&stage(select));
+    let selected = file();
+    assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
+    let registered = || {
+        let own = table();
+        let logins = |unit: &str| {
+            own[unit]
+                .get("logins")
+                .and_then(|v| v.get("agy-a"))
+                .is_some()
+        };
+        [logins("install"), logins("bridge")]
+    };
+    assert_eq!(registered(), [false, false]);
+    refused(login("agy-b", good));
+    refused(login("agy-a", "another-code\n"));
+    assert_eq!(file(), selected);
+    ok(&login("agy-a", good));
+    assert_eq!(registered(), [true, true]);
+
+    // Again, with the selection and without it. Another account changes nothing.
+    let signed_in = file();
+    ok(&stage(select));
+    ok(&stage(""));
+    refused(stage(&select.replace("agy-a", "agy-b")));
+    refused(stage("[program.seat-agy.settings]\nprogram='/bin/sh'\n"));
+    assert_eq!(file(), signed_in);
+
+    // Another runtime signs in beside it, by a device code.
+    f.adaptor("codex");
+    ok(&f.login("codex", "claude-b", ""));
+    assert_eq!(registered(), [true, true]);
+    assert_eq!(table()["seat-agy"]["account"].as_str(), Some("agy-a"));
+}
+
 #[test]
 fn cli_dispatch_layout_is_private_and_repeatable() {
     let f = Fixture::new();
@@ -1209,7 +1385,7 @@ fn a_first_start_condition_is_stated_before_the_program_is_staged() {
         let before = fs::read(&f.file).unwrap();
         let out = run(&f.home, &["install", "stage"], &profile);
         assert_eq!(fs::read(&f.file).unwrap(), before);
-        assert!(!f.base.join("bin").join(unit).exists());
+        assert!(!f.base.join("bin").join(role(unit)).exists());
         (out.status.code(), String::from_utf8(out.stderr).unwrap())
     };
     for includes in ["", "includes=['hgl-ai#3192']\n"] {
@@ -1248,7 +1424,7 @@ fn doctor_reads_the_bootstrap_stub_before_the_first_stage() {
     let services = rows
         .iter()
         .filter(|r| r["name"].as_str().unwrap().ends_with(" service"));
-    assert_eq!(services.count(), 11);
+    assert_eq!(services.count(), 13);
     assert_eq!(fs::read(&f.file).unwrap(), before);
     // Only the stub that apply wrote is read.
     write(&f.file, "[bridge]\nhost = 'one'\n");
@@ -1404,7 +1580,7 @@ cat "$(dirname "$(command -v hgl-ai)")/../skills/worker/SKILL.md"
     assert!(
         !fs::read_to_string(&f.file)
             .unwrap()
-            .contains("builder.cred")
+            .contains("credentials/builder")
     );
 
     let p = f.stage("install", "#!/bin/sh\nexec \"$INSTALL_BINARY\" \"$@\"\n");

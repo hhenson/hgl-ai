@@ -8,9 +8,13 @@ use hgl_ai_kit::{About, Doc, Draft, Message, Place, State as ReplyState};
 use std::sync::{LazyLock, Mutex as StdMutex};
 use tokio::task::JoinHandle;
 
+mod answers;
+mod fences;
 mod labels;
+mod limits;
 mod memory;
 mod orders;
+mod owner_review;
 mod refresh;
 mod review;
 mod sightings;
@@ -45,6 +49,12 @@ struct World {
     missing: Vec<&'static str>,
     /// Each review of the pull request with its inline comments.
     reviews: Vec<Vec<Value>>,
+    /// The whole review list as the forge gives it, in place of `reviews`.
+    listed: Option<Vec<Value>>,
+    /// The review that is a draft which the token sees.
+    draft: Option<usize>,
+    /// Drafts of others: in the count of the reviews, and not in the rows.
+    hidden: usize,
     calls: Vec<String>,
     /// The last path that was read.
     reads: tokio::sync::watch::Sender<String>,
@@ -115,6 +125,9 @@ impl World {
             down: vec![],
             missing: vec![],
             reviews: vec![],
+            listed: None,
+            draft: None,
+            hidden: 0,
             calls: vec![],
             reads: Default::default(),
         }
@@ -193,12 +206,26 @@ impl World {
         let rest = parts.next().unwrap();
         match rest {
             "pulls/40" => return Reply::new(200, self.pull.to_string()),
-            "pulls/40/reviews?page=0" | "pulls/40/reviews?limit=50" => {
-                let reviews = self.reviews.iter().enumerate();
-                let row = |(i, rows): (usize, &Vec<Value>)| json!({"id":i + 1,"comments_count":rows.len()});
-                return list(&reviews.map(row).collect::<Vec<_>>());
+            "pulls/40/reviews?page=0" if self.listed.is_some() => {
+                return Reply::new(200, json!(self.listed).to_string());
+            }
+            "pulls/40/reviews?page=0" => {
+                let row = |(i, rows): (usize, &Vec<Value>)| {
+                    let id = i + 1;
+                    let state = if self.draft == Some(id) {
+                        "PENDING"
+                    } else {
+                        "COMMENT"
+                    };
+                    json!({"id":id,"state":state,"comments_count":rows.len()})
+                };
+                let rows = self.reviews.iter().enumerate().map(row);
+                let rows = rows.collect::<Vec<_>>();
+                return Reply::new(200, json!(rows).to_string())
+                    .with_header("x-total-count", (rows.len() + self.hidden).to_string());
             }
             "pulls/40/reviews/1/comments" => return list(&self.reviews[0]),
+            "pulls/40/reviews/2/comments" => return list(&self.reviews[1]),
             "git/refs/pull/40/head" => {
                 let head = &self.pull["head"]["sha"];
                 let row =
@@ -336,13 +363,26 @@ impl Rig {
         self.restarted_on(hub).await
     }
 
-    async fn restarted_on(mut self, hub: Arc<dyn Hub>) -> Self {
+    async fn restarted_on(self, hub: Arc<dyn Hub>) -> Self {
+        let ingress = service_on(hub, &self.world);
+        self.restarted_as(ingress).await
+    }
+
+    /// Start again with these figures.
+    async fn limited(self, figures: Figures) -> Self {
+        let mut ingress = service(&self.bus, &self.world);
+        let service = Arc::get_mut(&mut ingress).unwrap();
+        service.docs = risk::Documents::new(&service.repos, figures.valid().unwrap(), None);
+        self.restarted_as(ingress).await
+    }
+
+    async fn restarted_as(mut self, ingress: Arc<Ingress>) -> Self {
         self.work.abort();
-        self.ingress = service_on(hub, &self.world);
+        self.ingress = ingress;
         risk::load(&self.ingress).await.unwrap();
         self.ingress.reconcile().await.unwrap();
         risk::start(&self.ingress).await.unwrap();
-        self.work = tokio::spawn(risk::work(self.ingress.clone()));
+        self.work = tokio::spawn(risk::work(self.ingress.clone(), risk::Kind::Risk));
         self
     }
 
@@ -365,7 +405,7 @@ impl Rig {
     async fn paused(&self) -> hgl_ai_kit::hub::memory::Gate {
         self.idle().await;
         let begin = self.bus.gate(&format!("put:{DOC}"));
-        self.ingress.risk.read_asked("alpha", 40, "paused");
+        self.ingress.docs.risk.read_asked("alpha", 40, "paused");
         begin.reached().await;
         let commit = self.bus.gate(&format!("put:{DOC}"));
         begin.open();
@@ -375,7 +415,7 @@ impl Rig {
 
     /// Every attempt that is due has ended.
     async fn idle(&self) {
-        self.ingress.risk.idle(self.ingress.hub.as_ref()).await;
+        self.ingress.docs.risk.idle(self.ingress.hub.as_ref()).await;
     }
 
     async fn doc(&self) -> Option<Doc> {
@@ -417,7 +457,7 @@ impl Rig {
             head: Some(head.into()),
             ..Default::default()
         };
-        let (env, body) = Draft::new(risk::REQUEST, json!({"visit":visit}))
+        let (env, body) = Draft::new(risk::Kind::Risk.request(), json!({"visit":visit}))
             .about(about)
             .id(id)
             .stamp("lander", &self.clock);

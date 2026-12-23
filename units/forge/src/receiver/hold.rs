@@ -7,7 +7,7 @@
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
 use super::{
-    Config, Land, Place, Refusal, Update, facts, hub, identity, record::Record, report, wait,
+    Config, Land, Place, Refusal, Update, What, facts, hub, identity, record::Record, report, wait,
     within,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -56,6 +56,14 @@ fn answer_wait(place: &Place) -> PathBuf {
     place.state.join(format!("{}.wait", place.push))
 }
 
+/// Remove what a holder that has ended leaves in the state directory.
+fn clear(place: &Place) {
+    let _ = std::fs::remove_file(answer_wait(place));
+    if let Ok((_dir, path)) = socket(place) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Run by the `prepared` hook. Returns once everything is held and checked, at
 /// the latest at `end`.
 pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
@@ -86,11 +94,12 @@ pub(super) fn start(place: &Place, ask: &Request, end: Instant) -> Result<()> {
         child.kill()?;
         child.wait()?;
     }
-    let said = said?;
-    ensure!(!said.is_empty(), "refused: the check ended with no answer");
-    if said.trim() == HELD {
+    if said.as_ref().is_ok_and(|said| said.trim() == HELD) {
         return Ok(());
     }
+    clear(place);
+    let said = said?;
+    ensure!(!said.is_empty(), "refused: the check ended with no answer");
     serde_json::from_str::<Refusal>(&said)
         .context("refused: the check gave no readable answer")?
         .again()
@@ -114,7 +123,10 @@ pub(super) fn release(place: &Place) -> bool {
         holder.read_to_string(&mut text)?;
         Ok(text)
     };
-    kept().is_ok_and(|text| text == KEPT)
+    let kept = kept().is_ok_and(|text| text == KEPT);
+    // A holder that was killed has left its socket.
+    clear(place);
+    kept
 }
 
 /// Block SIGTERM here and in the processes started from now on. A restart of
@@ -337,6 +349,8 @@ fn held(place: &Place, text: &str) -> Result<()> {
     // Git goes on only if its hook reads this. An error here still refuses.
     let mut out = std::io::stdout();
     if let Err(err) = writeln!(out, "{HELD}").and_then(|()| out.flush()) {
+        // The hook that would clear this is gone.
+        clear(place);
         record()?.settle(&ask.all, false)?;
         return Err(err.into());
     }
@@ -357,7 +371,9 @@ fn held(place: &Place, text: &str) -> Result<()> {
                  until the operator has checked the repository and run `renew {}`",
                 land.pr, land.head, ask.repo
             );
-            report::tell(place, Some((land.pr, &land.head)), &text);
+            let land = Some((land.pr, land.head.as_str()));
+            let told = report::tell(place, What::EndUnknown, land, &text);
+            report::send(place, vec![told], true);
         }
     }
     // The hook reads until the connection closes.

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use async_nats::jetstream::{
@@ -27,6 +27,19 @@ pub fn contracts() -> Result<Layout> {
     Layout::from_files(&inputs).map_err(anyhow::Error::msg)
 }
 
+/// The contracts with the builder and the tester at one identity, or at one for each
+/// host. The tests that turn on it state which, and hold for the tree's rows either way.
+#[cfg(all(test, feature = "integration"))]
+pub fn workers(per_host: bool) -> Result<Layout> {
+    let mut layout = contracts()?;
+    for u in &mut layout.units {
+        if crate::requests::WORKERS.contains(&u.unit.as_str()) {
+            u.per_host = per_host;
+        }
+    }
+    Ok(layout)
+}
+
 // Installed processes for the first Linux deployment (#2675). Only the kit
 // assigns identities and grants. A second deploy key serves the local agent.
 pub const APPLICATIONS: &[&str] = &[
@@ -41,7 +54,94 @@ pub const APPLICATIONS: &[&str] = &[
     "bridge",
     "deploy",
     "deploy-agent",
+    "notifier",
+    "console",
 ];
+
+/// Services that send no request yet, whatever the contracts let them ask. The console
+/// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
+const ASK_NOTHING: &[&str] = &["console"];
+
+/// Services with a login of their own, under which no agent runs, and which alone holds
+/// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
+/// login still holds a whole key, an agent might too, so that key sends no request, whatever
+/// the contracts let it ask.
+pub const APART: &[&str] = &["console"];
+
+/// What root keeps of a key that is with a login of its own: the public half, and whose hub
+/// it is for. A host can have further v3 homes, and those have nothing to do with it.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    /// The login of that hub, and its home.
+    pub account: String,
+    pub home: std::path::PathBuf,
+    pub key: String,
+}
+
+/// Its file, in root's directory.
+pub fn kept_file(principal: &str) -> String {
+    format!("{principal}-key.toml")
+}
+
+/// What the file says. Whoever reads it checks first that only root could write it.
+pub fn kept(text: &str) -> Result<Kept> {
+    toml::from_str(text).map_err(|e| anyhow!("not a kept key: {}", e.message()))
+}
+
+/// Root's directory for v3, and who root is. In a test both are the test's own.
+fn by_root(_home: &Path) -> (std::path::PathBuf, u32) {
+    #[cfg(test)]
+    return (_home.join("by-root"), unsafe { libc::geteuid() });
+    #[cfg(not(test))]
+    ("/etc/hgl-v3".into(), 0)
+}
+
+/// The public key of `principal` for the hub of this home, if the key itself is with a login
+/// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
+/// could write. An earlier key that an interrupted handover left here is then nobody's: the
+/// hub is told this one.
+pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    if !APART.contains(&principal) {
+        return Ok(None);
+    }
+    let (dir, root) = by_root(home);
+    let file = dir.join(kept_file(principal));
+    let state = match file.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot look at {}", file.display())),
+    };
+    let above = dir.symlink_metadata()?;
+    ensure!(
+        above.is_dir()
+            && state.is_file()
+            && state.nlink() == 1
+            && [&above, &state]
+                .iter()
+                .all(|m| m.uid() == root && m.mode() & 0o022 == 0),
+        "{} must be a plain file that only root can change. As root: install {principal} FILE \
+         again",
+        file.display()
+    );
+    let kept = kept(&std::fs::read_to_string(&file)?)
+        .with_context(|| format!("cannot read {}", file.display()))?;
+    if kept.home != home {
+        return Ok(None);
+    }
+    Ok(Some(public_key(&kept.key)?))
+}
+
+/// A user's public key, and no seed.
+pub fn public_key(text: &str) -> Result<String> {
+    let key = text.trim();
+    ensure!(
+        key.starts_with('U') && nkeys::KeyPair::from_public_key(key).is_ok(),
+        "not the public key of a hub user"
+    );
+    Ok(key.into())
+}
 
 /// Identities with a key and no service here. Forgejo runs the receiver as a
 /// Git hook, under its own login, so its key goes there (`install landing`).
@@ -93,6 +193,8 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
 pub struct Keys {
     pub admin: Credential,
     pub users: Vec<Credential>,
+    /// Identities whose key another login holds (`APART`), with its public half.
+    pub apart: Vec<(String, String)>,
 }
 
 impl Keys {
@@ -103,10 +205,15 @@ impl Keys {
         Ok(format!("server_name: {}\n{body}", generation(&body)))
     }
     pub fn accounts(&self, layout: &Layout) -> Result<String> {
+        self.accounts_but(layout, ASK_NOTHING)
+    }
+    /// The accounts, where `mute` and a key of [`APART`] that is still here ask nothing.
+    fn accounts_but(&self, layout: &Layout, mute: &[&str]) -> Result<String> {
         let users = self
             .users
             .iter()
             .map(|c| (c.identity.clone(), c.public_key()))
+            .chain(self.apart.iter().cloned())
             .collect::<Vec<_>>();
         let admin = self.admin.public_key();
         let distinct = users
@@ -115,9 +222,31 @@ impl Keys {
             .chain([&admin])
             .collect::<BTreeSet<_>>();
         ensure!(distinct.len() == users.len() + 1, "repeated public key");
-        layout
-            .render_accounts(&[admin], &users)
-            .map_err(anyhow::Error::msg)
+        let render = |layout: &Layout| {
+            layout
+                .render_accounts(std::slice::from_ref(&admin), &users)
+                .map_err(anyhow::Error::msg)
+        };
+        // Only the line of the key differs. What the hub exports to the account stays
+        // as in the contracts, so such a key too joins a running hub by a reload.
+        let mut less = layout.clone();
+        for request in &mut less.requests {
+            let asks = |s: &String| !APART.contains(&s.as_str()) && !mute.contains(&s.as_str());
+            request.senders.retain(asks);
+        }
+        let less = render(&less)?;
+        let narrow = |line: &str| {
+            let (_, id) = line.split_once(MARK)?;
+            let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
+            let held = APART.contains(&id) && self.users.iter().any(|c| c.identity == id);
+            let line = (held || mute.contains(&id)).then(|| less.lines().find(own));
+            line.flatten().map(str::to_owned)
+        };
+        let full = render(layout)?;
+        Ok(full
+            .lines()
+            .map(|line| narrow(line).unwrap_or_else(|| line.into()) + "\n")
+            .collect())
     }
     pub fn audit(&self, layout: &Layout, conf: &str) -> Result<()> {
         let accounts = self.accounts(layout)?;
@@ -188,6 +317,60 @@ jetstream {{
         );
         Ok(())
     }
+
+    /// Waits until the running hub has read its file and knows each key. A reload has no
+    /// answer. `read` says whether it is done, which no key that is elsewhere can show. It is
+    /// asked, as each key is tried, every `check_ms`.
+    pub async fn known(
+        &self,
+        url: &str,
+        seconds: u32,
+        check_ms: u32,
+        read: impl Fn() -> Result<bool>,
+    ) -> Result<()> {
+        let limit = std::time::Duration::from_secs(seconds.into());
+        let end = tokio::time::Instant::now() + limit;
+        let between = std::time::Duration::from_millis(check_ms.into());
+        while !read()? {
+            ensure!(
+                tokio::time::Instant::now() < end,
+                "the hub did not read its configuration again in {seconds} s (reload_seconds). \
+                 It runs on as before. Its log says why, .local/state/hgl-v3/logs/nats.log"
+            );
+            tokio::time::sleep(between).await;
+        }
+        for c in &self.users {
+            while let Err(e) = NatsHub::connect_with(url, c, Arc::new(UtcClock)).await {
+                ensure!(
+                    tokio::time::Instant::now() < end,
+                    "the hub did not take the key of {} by a reload in {seconds} s \
+                     (reload_seconds): {e}. It runs on as before. Its log says why, \
+                     .local/state/hgl-v3/logs/nats.log",
+                    c.identity
+                );
+                tokio::time::sleep(between).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The hub must know this key no more. A hub that cannot be asked proves nothing.
+pub async fn refused(url: &str, key: &Credential) -> Result<()> {
+    let seed = key.keypair().seed();
+    let seed = seed.map_err(|_| anyhow!("invalid credential"))?;
+    let options = async_nats::ConnectOptions::new()
+        .nkey(seed)
+        .max_reconnects(0);
+    match options.connect(url).await {
+        Err(e) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => Ok(()),
+        Err(_) => Err(HubError::Unreachable {
+            url: "hub".into(),
+            reason: "connection failed".into(),
+        }
+        .into()),
+        Ok(_) => anyhow::bail!("the hub still accepts the key of {}", key.identity),
+    }
 }
 
 pub(crate) async fn check_access(hub: &dyn Hub, layout: &Layout) -> Result<()> {
@@ -218,14 +401,96 @@ fn generation(body: &str) -> String {
     format!("hgl-v3-{:x}", Sha256::digest(body))
 }
 
+/// The name of the server that runs `conf`. It is the generation of the body, or
+/// that of an earlier one to which keys were added (`joined`).
 pub fn checked_name(conf: &str) -> Result<String> {
     let (header, body) = conf.split_once('\n').context("unknown config")?;
-    let name = generation(body);
-    ensure!(
-        header == format!("server_name: {name}"),
-        "unmanaged or edited config"
-    );
-    Ok(name)
+    let own = generation(body);
+    let name = header
+        .strip_prefix("server_name: ")
+        .and_then(|names| match names.split_once(MARK) {
+            Some((name, of)) => (of == own && is_generation(name)).then_some(name),
+            None => (names == own).then_some(names),
+        })
+        .context("unmanaged or edited config")?;
+    Ok(name.into())
+}
+
+fn is_generation(name: &str) -> bool {
+    name.strip_prefix("hgl-v3-").is_some_and(|sha| {
+        sha.len() == 64 && sha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Before the identity at the end of a key's line.
+const MARK: &str = "  # ";
+
+/// `conf` for a server that runs `old`, where it is `old` with the keys of new
+/// identities, or another key or other rights of one in `APART`, and nothing else. A
+/// server takes those by a reload, but no reload
+/// changes its name. So the name stays, with the generation of the new body
+/// beside it. `old` itself if nothing changed.
+pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
+    let name = checked_name(old)?;
+    let body = |conf: &'_ str| conf.split_once('\n').map(|(_, body)| body.to_owned());
+    let (was, body) = body(old).zip(body(conf)).context("unknown config")?;
+    if was == body {
+        return Ok(Some(old.into()));
+    }
+    let identity = |line: &str| line.split_once(MARK).map(|(_, id)| id.to_owned());
+    let known: BTreeSet<_> = was.lines().filter_map(identity).collect();
+    let stays = |line: &&str| {
+        identity(line).is_none_or(|id| known.contains(&id) && !APART.contains(&id.as_str()))
+    };
+    let rest = body.lines().filter(stays);
+    Ok(rest
+        .eq(was.lines().filter(stays))
+        .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
+}
+
+/// The seconds that a hub may keep a reply. The most is what the kit's layout gives it,
+/// and what it knew a request for before this was a setting.
+pub const REPLY_AGES: std::ops::RangeInclusive<u32> = 600..=DUPLICATE_WINDOW.as_secs() as u32;
+
+/// What a new hub gets.
+pub const REPLY_AGE: Duration = Duration::from_secs(7200);
+
+/// How long `REPLY` keeps a reply. `REQ` knows a request asked again for the same time: one
+/// whose reply is gone is then a new request, and its unit answers what it did.
+#[derive(Clone, Copy)]
+pub enum ReplyAge {
+    /// Leave it as it is.
+    Keep,
+    Set(Duration),
+    /// Refuse any other.
+    Is(Duration),
+}
+
+fn reply_age_ok(age: Duration) -> bool {
+    age.subsec_nanos() == 0
+        && u32::try_from(age.as_secs()).is_ok_and(|age| REPLY_AGES.contains(&age))
+}
+
+/// The hub takes both changes while it runs. `REQ` must never know a request for longer
+/// than its reply is kept, also between the two writes.
+async fn set_reply_age(js: &jetstream::Context, age: Duration) -> Result<()> {
+    let mut reply = js.get_stream(REPLIES).await?.cached_info().config.clone();
+    let mut req = js.get_stream(REQUESTS).await?.cached_info().config.clone();
+    let shorter = age < reply.max_age;
+    let same = reply.max_age == age && reply.duplicate_window == age;
+    (reply.max_age, reply.duplicate_window) = (age, age);
+    let mut changes = vec![(reply, same)];
+    let same = req.duplicate_window == age;
+    req.duplicate_window = age;
+    changes.insert(if shorter { 0 } else { 1 }, (req, same));
+    for (config, same) in changes {
+        if !same {
+            js.update_stream(&config)
+                .await
+                .with_context(|| format!("cannot set reply_age_seconds on {}", config.name))?;
+        }
+    }
+    Ok(())
 }
 
 fn stream_limits(cfg: &Config) -> bool {
@@ -233,7 +498,6 @@ fn stream_limits(cfg: &Config) -> bool {
         && cfg.max_messages == -1
         && cfg.max_bytes == -1
         && cfg.max_message_size == (nats::MAX_MESSAGE_BYTES + (64 << 10)) as i32
-        && cfg.duplicate_window == DUPLICATE_WINDOW
         && cfg.discard == DiscardPolicy::Old
         && !cfg.no_ack
         && !cfg.sealed
@@ -299,7 +563,8 @@ pub async fn provision(
     js: &jetstream::Context,
     layout: &Layout,
     missing: Missing<'_>,
-) -> Result<()> {
+    age: ReplyAge,
+) -> Result<Duration> {
     if matches!(missing, Missing::Create) {
         let mut made = 0;
         layout
@@ -307,6 +572,9 @@ pub async fn provision(
             .await
             .map_err(anyhow::Error::msg)?;
         report!("layout applied, {made} created");
+    }
+    if let ReplyAge::Set(age) = age {
+        set_reply_age(js, age).await?;
     }
     for row in &layout.streams {
         let stream = js.get_stream(&row.name).await?;
@@ -317,6 +585,7 @@ pub async fn provision(
                 && cfg.max_messages_per_subject == -1
                 && cfg.allow_direct
                 && cfg.subjects == row.subjects
+                && cfg.duplicate_window == DUPLICATE_WINDOW
                 && cfg.max_age == MAX_AGE,
             "common stream drift"
         );
@@ -328,19 +597,32 @@ pub async fn provision(
             && cfg.max_messages_per_subject == -1
             && cfg.retention == RetentionPolicy::WorkQueue
             && cfg.max_age.is_zero()
+            && reply_age_ok(cfg.duplicate_window)
             && cfg.subjects == ["req.>", "_req.>"],
         "request stream drift"
     );
+    let known = cfg.duplicate_window;
     let reply = js.get_stream(REPLIES).await?;
     let cfg = &reply.cached_info().config;
     ensure!(
         stream_limits(cfg)
             && cfg.retention == RetentionPolicy::Limits
             && cfg.max_messages_per_subject == 1
-            && cfg.max_age == DUPLICATE_WINDOW
+            && reply_age_ok(cfg.max_age)
+            && cfg.duplicate_window == cfg.max_age
             && cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
         "reply stream drift"
     );
+    let kept = cfg.max_age;
+    if let ReplyAge::Set(age) | ReplyAge::Is(age) = age {
+        ensure!(
+            kept == age && known == age,
+            "the hub keeps a reply {} s and knows a request {} s, the profile says {} s (reply_age_seconds): run install apply",
+            kept.as_secs(),
+            known.as_secs(),
+            age.as_secs()
+        );
+    }
     let mut to_make = vec![];
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
         if let Missing::Allow(new) | Missing::Add(new) = &missing
@@ -363,7 +645,7 @@ pub async fn provision(
         }
     }
     report!("stream and bucket layout verified");
-    Ok(())
+    Ok(kept)
 }
 
 pub fn endpoint(text: &str) -> Result<String> {
@@ -432,5 +714,35 @@ mod tests {
         assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
         assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
         assert_eq!(connect_host("::"), "::1");
+    }
+
+    /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.
+    #[test]
+    fn the_console_asks_only_once_it_is_let_and_only_with_a_key_of_its_own_login() {
+        let layout = contracts().unwrap();
+        let (admin, key) = (
+            Credential::generate("admin").unwrap(),
+            Credential::generate("console").unwrap(),
+        );
+        let (public, id) = (key.public_key(), key.identity.clone());
+        let ours = Keys {
+            admin,
+            users: vec![key],
+            apart: vec![],
+        };
+        let theirs = Keys {
+            admin: ours.admin.clone(),
+            users: vec![],
+            apart: vec![(id, public)],
+        };
+        let asks = |keys: &Keys, mute: &[&str]| {
+            let conf = keys.accounts_but(&layout, mute).unwrap();
+            let line = conf.lines().find(|l| l.ends_with("  # console")).unwrap();
+            line.contains("req.owner.answer")
+        };
+        assert!(!asks(&ours, ASK_NOTHING) && !asks(&theirs, ASK_NOTHING));
+        assert!(!asks(&ours, &[]) && asks(&theirs, &[]));
+        let conf = theirs.accounts(&layout).unwrap();
+        assert_eq!(conf, theirs.accounts_but(&layout, &["console"]).unwrap());
     }
 }

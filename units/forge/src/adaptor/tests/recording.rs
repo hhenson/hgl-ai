@@ -11,10 +11,11 @@ const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
     let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
-        risk: risk::Risk::new(&repos, Figures::default(), None),
+        docs: risk::Documents::new(&repos, Figures::default(), None),
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
+        later: Default::default(),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -84,7 +85,7 @@ fn contracts() -> tempfile::TempDir {
     dir
 }
 
-/// The pull requests that the examples of `req.forge.refresh-risk` ask for.
+/// The pull requests that the examples of the two refresh requests ask for.
 fn demo() -> Scripted {
     const API: &str = "https://forge.example/api/v1";
     const ASKED: &str = "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60";
@@ -138,9 +139,10 @@ async fn contracts_for_signed_facts_and_read() {
         demo.repo = "demo".into();
         let service = Arc::get_mut(&mut ingress).unwrap();
         service.repos.insert("owner/demo".into(), demo);
-        service.risk = risk::Risk::new(&service.repos, Figures::default(), None);
+        service.docs = risk::Documents::new(&service.repos, Figures::default(), None);
         service.rows = binding::rows(&["demo"]);
-        tokio::spawn(risk::work(ingress.clone()));
+        tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
+        tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
             .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])

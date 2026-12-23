@@ -170,6 +170,9 @@ impl crate::plan::Manager for Host<'_> {
     fn health(&self, paths: &Paths) -> Result<()> {
         health(self.profile, paths)
     }
+    fn loaded(&self) -> Result<String> {
+        loaded(self.profile)
+    }
     fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()> {
         resources(
             self.profile,
@@ -247,20 +250,30 @@ pub(crate) fn vacant(p: &Profile) -> Result<()> {
     Ok(())
 }
 
+fn monitor(p: &Profile, endpoint: &str) -> Result<serde_json::Value> {
+    let url = format!("http://{}/{endpoint}", p.monitor_addr());
+    let response = output(
+        "/usr/bin/curl",
+        &["-q", "-fsS", "--noproxy", "*", "--max-time", "10", &url],
+    )?;
+    Ok(serde_json::from_str(&response)?)
+}
+
+/// The hub sets this time once a reload has worked, and at its start.
+pub fn loaded(p: &Profile) -> Result<String> {
+    let time = monitor(p, "varz")?["config_load_time"].take();
+    Ok(time
+        .as_str()
+        .context("the hub states no config_load_time")?
+        .into())
+}
+
 pub fn health(p: &Profile, paths: &Paths) -> Result<()> {
-    let read = |endpoint: &str| -> Result<serde_json::Value> {
-        let url = format!("http://{}/{endpoint}", p.monitor_addr());
-        let response = output(
-            "/usr/bin/curl",
-            &["-q", "-fsS", "--noproxy", "*", "--max-time", "10", &url],
-        )?;
-        Ok(serde_json::from_str(&response)?)
-    };
     ensure!(
-        read("healthz?js-enabled-only=true")?["status"] == "ok",
+        monitor(p, "healthz?js-enabled-only=true")?["status"] == "ok",
         "JetStream health failed"
     );
-    let varz = read("varz")?;
+    let varz = monitor(p, "varz")?;
     let config = &varz["jetstream"]["config"];
     ensure!(
         config["max_memory"] == p.memory_bytes()
@@ -371,6 +384,9 @@ mod tests {
             monitor: 18003,
             memory_mib: 128,
             file_mib: 256,
+            reload_seconds: 30,
+            reply_age_seconds: None,
+            reload_check_ms: 100,
             other_hosts: vec![],
             remove_hosts: vec![],
         }
@@ -447,5 +463,43 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
         p = profile();
         p.home = "/srv/../elsewhere".into();
         assert!(p.validate().is_err());
+    }
+
+    /// hgl-ai#3940
+    #[test]
+    fn a_reply_age_out_of_range_is_refused_with_the_profile() {
+        let mut p = profile();
+        // The hub's own profile, as `install profile` prints it, names none.
+        assert!(!toml::to_string(&p).unwrap().contains("reply_age_seconds"));
+        p.validate().unwrap();
+        for (age, good) in [(599, false), (600, true), (86400, true), (86401, false)] {
+            p.reply_age_seconds = Some(age);
+            match p.validate() {
+                Ok(()) => assert!(good, "{age}"),
+                Err(e) => {
+                    assert!(!good, "{age}: {e}");
+                    assert_eq!(e.to_string(), "reply_age_seconds must be 600 to 86400");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_profile_from_before_the_reload_wait_has_its_default() {
+        let text = toml::to_string(&profile()).unwrap();
+        let old = text.replace("reload_seconds = 30\nreload_check_ms = 100\n", "");
+        assert_ne!(old, text);
+        let mut p: Profile = toml::from_str(&old).unwrap();
+        assert_eq!((p.reload_seconds, p.reload_check_ms), (30, 100));
+        p.validate().unwrap();
+        for bad in [0, 3601] {
+            p.reload_seconds = bad;
+            assert!(p.validate().is_err());
+        }
+        p.reload_seconds = 30;
+        for bad in [9, 10_001] {
+            p.reload_check_ms = bad;
+            assert!(p.validate().is_err());
+        }
     }
 }

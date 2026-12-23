@@ -857,7 +857,7 @@ family_not_in = ["stage:first"]
     ];
     let j = judge(Ok(&policy), &c, &receipts);
     let final_review = carbon(3, "final");
-    let selected = alternatives_for(&policy, &c, &receipts, &j, |_, stage, refuses| {
+    let selected = alternatives_for(&policy, &c, &receipts, &j, &FREE, |_, stage, refuses| {
         assert_eq!(stage, 1);
         assert!(refuses(&carbon(3, "older")).is_some());
         refuses(&final_review).map_or(Ok(()), Err)
@@ -953,4 +953,98 @@ fn a_stage_says_whether_a_family_that_wrote_the_change_counts() {
     };
     let said = line(&policy(""), 1, &nobody, std::slice::from_ref(&by));
     assert!(said.contains("authors not known (no turns)"), "{said}");
+}
+
+/// #3537: the lander's table for `Judgement::takes`: every condition of a stage but
+/// those on another stage, whoever wrote.
+#[test]
+fn a_stage_of_the_matched_rule_takes_a_receipt_by_its_whole_selector() {
+    let seat = "worker.review.demo.12";
+    let high = || astra(3, seat, "high");
+    let low = || astra(3, seat, "low");
+    let delta = || Receipt {
+        carry: Carry::Delta,
+        ..high()
+    };
+    let stale = || Receipt {
+        main: MainFact::NotCarried("main changed a.rs".into()),
+        ..high()
+    };
+    let found = || Receipt {
+        verdict: "findings".into(),
+        ..high()
+    };
+    for (stage, r, want) in [
+        ("", low(), true),
+        ("", found(), false),
+        ("reviewer = { effort = [\"high\"] }", high(), true),
+        ("reviewer = { effort = [\"high\"] }", low(), false),
+        ("reviewer = { model = [\"*-astra\"] }", high(), true),
+        ("reviewer = { model = [\"*-sol\"] }", high(), false),
+        ("reviewer = { family = [\"gemini\"] }", high(), false),
+        ("reviewer = { seat = [\"worker.review-*\"] }", high(), false),
+        ("reviewer = { runtime = [\"codex\"] }", high(), true),
+        ("reviewer = { runtime = [\"agy\"] }", high(), false),
+        ("", delta(), false),
+        ("carry = [\"delta\"]", delta(), true),
+        ("", stale(), false),
+        // The proof of this one is the sender's.
+        ("", sol(3, seat), false),
+    ] {
+        let text = format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"a\"\n\
+             proof = [\"bridge\"]\nmain = \"current\"\nwriter_family_counts = true\n{stage}"
+        );
+        let doc = doc(&text, 1);
+        for change in [gpt_change(), claude_change()] {
+            let took = takes(doc.rows().ok(), &change, &r, &Tuning::default());
+            assert_eq!(took, want, "{stage} {r:?}");
+        }
+    }
+}
+
+/// #3537: a writer's family counts only in the role that the matched rule opens to it,
+/// and without a rule it never does.
+#[test]
+fn a_writers_receipt_is_taken_only_in_a_role_that_the_matched_rule_opens() {
+    let yes = "writer_family_counts = true\n";
+    let policy = |when: &str, a: &str, b: &str| {
+        let stage = |id: &str, more: &str| {
+            format!(
+                "[[rule.path.stage]]\nid = \"{id}\"\nproof = [\"sender\"]\nmain = \"any\"\n{more}"
+            )
+        };
+        doc(
+            &format!(
+                "[[rule]]\nid = \"r\"\nwhen = {{ {when} }}\n[[rule.path]]\nid = \"p\"\n{}{}",
+                stage("a", a),
+                stage("b", b)
+            ),
+            1,
+        )
+    };
+    let (first, last) = ("worker.review.demo.12", "worker.review-b.demo.12");
+    let ours = "repo = [\"hgl-ai\"]";
+    for (when, a, b, seat, writer, other) in [
+        (ours, "", "", first, false, true),
+        (ours, yes, "", first, true, true),
+        (ours, yes, "", last, false, true),
+        (ours, "", yes, last, true, true),
+        // No stage has this role.
+        (ours, yes, yes, "worker.review-a.demo.12", false, true),
+        // No rule matches.
+        ("repo = [\"other\"]", yes, yes, first, false, true),
+    ] {
+        let doc = policy(when, a, b);
+        for (change, want) in [(gpt_change(), writer), (claude_change(), other)] {
+            let took = takes(doc.rows().ok(), &change, &sol(3, seat), &Tuning::default());
+            assert_eq!(took, want, "{when} {seat}: {a} / {b}");
+        }
+    }
+    for (change, want) in [(gpt_change(), false), (claude_change(), true)] {
+        assert_eq!(
+            takes(None, &change, &sol(3, first), &Tuning::default()),
+            want
+        );
+    }
 }

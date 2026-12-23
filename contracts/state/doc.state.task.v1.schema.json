@@ -564,6 +564,13 @@
         "number"
       ]
     },
+    "headline": {
+      "type": "string",
+      "pattern": "^[^\\n\\r]*$",
+      "minLength": 1,
+      "maxLength": 160,
+      "description": "Added (hgl-ai#3881): the `headline` of the task's newest evt.roles.ready, as it was stated: one plain sentence for the owner. Absent where no Ready of the task has stated one; a reader then shows the issue's title."
+    },
     "round": {
       "type": "integer",
       "minimum": 0,

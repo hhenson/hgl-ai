@@ -347,6 +347,15 @@ impl Job {
         asked.retain(|id| !ended(id));
         asked
     }
+    /// Whether a send-back can hold a reviewer's findings: not one for a conflict or a
+    /// failed pre-check.
+    pub fn findings(&self) -> bool {
+        self.items().iter().any(|i| {
+            i.note["env"]["kind"] == "note.sendback"
+                && conflict(i).is_none()
+                && i.note["body"].get("sendback_class").is_none()
+        })
+    }
     /// The matched release pass of a Ready build.
     pub fn pass(&self) -> Option<&Value> {
         self.items()
@@ -362,6 +371,22 @@ impl Job {
             .filter(|i| i.note["env"]["kind"] == "note.sendback")
             .max_by_key(|i| i.seq)?;
         conflict(newest)?["base"].as_str()
+    }
+    /// Whether the turn starts from the main of the moment (hgl-ai#3793): it begins or
+    /// repairs the work. In any other a Ready build or a review can be running at the head,
+    /// which a new one would lose. A conflict sent back names its own commit.
+    pub fn takes_main(&self) -> bool {
+        self.items().iter().any(|i| {
+            let ready = |m: &Value| m["purpose"] == "ready";
+            match i.note["env"]["kind"].as_str() {
+                Some("note.assign") => true,
+                Some("note.sendback") => conflict(i).is_none(),
+                Some("note.build" | "note.test") => {
+                    i.note["body"]["status"] == "fail" && i.matched.as_ref().is_some_and(ready)
+                }
+                _ => false,
+            }
+        })
     }
     pub fn make(&self) -> Value {
         let user = json!({"kind":"turn","seat":self.seat,"turn":self.turn_id});
@@ -433,5 +458,29 @@ mod tests {
         assert!(Job::parse(&resume).is_ok());
         assert!(Job::parse(&example("round-end-alone")).is_ok());
         assert!(Job::parse(&example("pin-worker")).is_err());
+    }
+
+    #[test]
+    fn only_a_turn_that_begins_or_repairs_the_work_takes_main() {
+        let takes = |v: &Value| Job::parse(v).unwrap().takes_main();
+        assert!(takes(&example("assign")));
+        assert!(!takes(&example("round-end-alone")));
+        let mut failed = example("matched-build-failure");
+        crate::service::sent(&mut failed["notes"][0]["note"]);
+        assert!(takes(&failed));
+        let mut news = failed.clone();
+        news["notes"][0].as_object_mut().unwrap().remove("matched");
+        assert!(!takes(&news));
+        let mut debug = failed;
+        debug["notes"][0]["matched"]["purpose"] = "custom".into();
+        debug["notes"][0]["note"]["body"]["purpose"] = "custom".into();
+        assert!(!takes(&debug));
+        let mut note = example("assign");
+        note["notes"][0]["note"]["env"]["kind"] = "note.said".into();
+        assert!(!takes(&note));
+        note["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
+        assert!(takes(&note));
+        note["notes"][0]["note"]["body"]["conflict"] = json!({"base":"a".repeat(40)});
+        assert!(!takes(&note));
     }
 }

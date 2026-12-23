@@ -13,12 +13,12 @@ use std::{sync::Arc, time::Duration};
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
 
-struct Beside {
-    dir: OwnedDir,
-    p: Profile,
-    base: PathBuf,
+pub(super) struct Beside {
+    pub(super) dir: OwnedDir,
+    pub(super) p: Profile,
+    pub(super) base: PathBuf,
     // The hub ends with it.
-    _manager: FixtureManager,
+    pub(super) manager: FixtureManager,
 }
 
 fn said(program: &str, arg: &str) -> Result<String> {
@@ -34,33 +34,47 @@ fn port() -> Result<u16> {
 
 impl Beside {
     async fn new() -> Result<Self> {
+        Self::with(hub::contracts()?, &[]).await
+    }
+
+    pub(super) async fn with(layout: Layout, others: &[&str]) -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
+        p.other_hosts = others.iter().map(|h| h.to_string()).collect();
         p.client = port()?;
+        p.monitor = port()?;
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
-        run(&p, &manager, Mode::Apply).await?;
+        run_with(&p, &manager, Mode::Apply, layout).await?;
         let base = p.home.join(".local/share/hgl-v3");
-        let _manager = manager;
         Ok(Self {
             dir,
             p,
             base,
-            _manager,
+            manager,
         })
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!("nats://127.0.0.1:{}", self.p.client)
     }
 
-    fn head(&self) -> String {
+    pub(super) fn head(&self) -> String {
         format!(
             "host='one'\nmachine='{}'\nuser='{}'\nendpoint='{}'\n",
             self.p.machine,
             self.p.account,
             self.url()
         )
+    }
+
+    // `unit`'s name in a profile here, and its host where each host has its own.
+    fn role(unit: &str) -> Result<(String, Option<&'static str>)> {
+        let mut units = hub::contracts()?.units.into_iter();
+        Ok(match units.any(|u| u.unit == unit && u.per_host) {
+            true => (format!("{unit}.one"), Some("one")),
+            false => (unit.to_owned(), None),
+        })
     }
 
     // `unit`'s table, with a private copy of `bytes` as its reviewed build.
@@ -77,7 +91,8 @@ impl Beside {
         let manifest = self.dir.path().join(format!("{unit}.toml"));
         write(&manifest, &text)?;
         Ok(format!(
-            "[program.{unit}]\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
+            "[program.'{}']\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
+            Self::role(unit)?.0,
             path.display(),
             manifest.display()
         ))
@@ -88,7 +103,7 @@ impl Beside {
         Host::open_at(self.p.home.clone(), false)?.stage_with(s, |_, _| stopped)
     }
 
-    fn staged(&self, file: &str) -> Result<String> {
+    pub(super) fn staged(&self, file: &str) -> Result<String> {
         Ok(fs::read_to_string(self.base.join("services").join(file))?)
     }
 }
@@ -150,6 +165,48 @@ async fn a_staged_service_is_replaced_only_where_its_table_says_so() -> Result<(
     write(&f.base.join("services/rules.toml"), "changed")?;
     let e = f.stage(&next, true).unwrap_err();
     assert!(e.to_string().contains("artifact drift"), "{e}");
+    Ok(())
+}
+
+#[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "the hub's host is Linux only")]
+async fn doctor_shows_the_running_hubs_store_against_the_figures_in_force() -> Result<()> {
+    use hgl_ai_kit::Level;
+    let f = Beside::new().await?;
+    // As doctor does: each run opens the host and reads the settings again.
+    let row = || -> Result<hgl_ai_kit::Check> {
+        let host = Host::open_at(f.p.home.clone(), false)?;
+        let limits = host.settings()?.limits;
+        Ok(crate::store::check(&crate::sys::RealSystem, &host, &limits))
+    };
+    f.stage("[limits]\nadaptor_seconds=600\n", true)?;
+    let first = row()?;
+    assert_eq!(first.level, Level::Ok, "{}", first.line());
+    assert!(first.detail.contains("of 0.3 GB used"), "{}", first.detail);
+    assert!(first.detail.contains("warns from 60%"), "{}", first.detail);
+
+    // 3 MB of the store's 256 MiB, in the stream that filled the live hub.
+    let host = Host::open_at(f.p.home.clone(), false)?;
+    let (keys, ..) = host.audit(&host.settings()?)?;
+    drop(host);
+    let (_, js) = keys.admin(&f.url()).await?;
+    for n in 0..6 {
+        let subject = format!("{}.fill.{n}", hgl_ai_kit::hub::nats::REPLY_PREFIX);
+        js.publish(subject, vec![b'x'; 500_000].into())
+            .await?
+            .await?;
+    }
+    f.stage(
+        "[limits]\nstore_warn_percent=1\nstore_fail_percent=2\n",
+        true,
+    )?;
+    let warned = row()?;
+    assert_eq!(warned.level, Level::Warn, "{}", warned.line());
+    assert!(warned.detail.contains(", 1%; warns from 1%"));
+
+    // A refused figure leaves those in force.
+    assert!(f.stage("[limits]\nstore_warn_percent=2\n", true).is_err());
+    assert_eq!(row()?.line(), warned.line());
     Ok(())
 }
 
@@ -351,7 +408,11 @@ async fn first_review(
     let turn = Draft::new("evt.bridge.turn", turn).v(2).about(task);
     bridge.publish(turn).await?;
     for name in ["unlabelled", "opened-with-files", "read"] {
-        let body = of(&format!("forge/evt.forge.pr.v1.examples/ok/{name}"))?;
+        let mut body = of(&format!("forge/evt.forge.pr.v1.examples/ok/{name}"))?;
+        // A change to the contracts waits for the designer's read, and nobody plays that.
+        if body["files"].is_array() {
+            body["files"] = json!(["units/demo/src/main.rs"]);
+        }
         let event = Draft::new("evt.forge.pr", body).about(change.clone());
         forge.publish(event).await?;
     }
@@ -405,7 +466,7 @@ const COMMANDS: [&str; 7] = [
     "seat-claude",
     "seat-codex",
 ];
-const SERVICES: [&str; 9] = [
+const SERVICES: [&str; 11] = [
     "rules",
     "state",
     "usage",
@@ -414,6 +475,8 @@ const SERVICES: [&str; 9] = [
     "builder",
     "tester",
     "deploy",
+    "notifier",
+    "console",
     "forge",
 ];
 
@@ -453,8 +516,26 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         private("forge.token", word)?,
         example("**The first task.**", "toml")?
     );
+    let notices = example("**The owner's notices.**", "toml")?;
+    let (_, notices) = notices
+        .split_once("[program.notifier.settings]\n")
+        .context("notices")?;
+    let notices = notices.replace(
+        "/path/to/slack.url",
+        &private("slack.url", "http://127.0.0.1:1/x")?,
+    );
+    let page = port()?;
+    let console = example("**The owner's page.**", "toml")?;
+    // `install console` needs root. Without its sign-in the page also runs from a stage.
+    let (_, console) = console.split_once("[settings]").context("page")?;
+    let (console, _) = console
+        .split_once("[settings.sign_in]")
+        .context("sign-in")?;
+    let console = console.replace("PORT", &page.to_string());
     let settings = |unit: &str| -> Result<String> {
         Ok(match unit {
+            "notifier" => notices.clone(),
+            "console" => console.clone(),
             "forge" => forge.clone(),
             "coordinator" => "bind_seconds=60\n".into(),
             "builder" => "toolchain='fixture'\n".into(),
@@ -492,7 +573,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         tables += &f.program(unit, &fs::read(bin.join(unit))?, includes)?;
         let own = settings(unit)?;
         if !own.is_empty() {
-            tables += &format!("[program.{unit}.settings]\n{own}");
+            tables += &format!("[program.'{}'.settings]\n{own}", Beside::role(unit)?.0);
         }
     }
     f.stage(&tables, true)?;
@@ -504,7 +585,19 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     assert!(!unreachable);
     let bad = |c: &&hgl_ai_kit::Check| c.level == Level::Fail;
     let bad: Vec<_> = rows.iter().filter(bad).map(|c| c.line()).collect();
-    assert!(bad.is_empty(), "{bad:#?}");
+    // With a worker for each host, doctor asks for every reader from the start.
+    let mut waits = vec![];
+    for unit in crate::requests::WORKERS {
+        if Beside::role(unit)?.1.is_some() {
+            waits.push(format!("FAIL req_{unit}: missing shared reader;"));
+            waits.push(format!("FAIL req_{unit}~one: missing addressed reader;"));
+            waits.push(format!("FAIL {unit}: health skipped"));
+        }
+    }
+    assert_eq!(bad.len(), waits.len(), "{bad:#?}");
+    for row in &waits {
+        assert!(bad.iter().any(|b| b.starts_with(row)), "{row} {bad:#?}");
+    }
     drop(host);
 
     let log = |unit: &str| f.dir.path().join(format!("{unit}.log"));
@@ -535,7 +628,8 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         "Error: forge request was not sent\n"
     );
     for (unit, _) in &running.0 {
-        let checks = crate::doctor::service_within(&operator, unit, None, guard).await;
+        let (_, host) = Beside::role(unit)?;
+        let checks = crate::doctor::service_within(&operator, unit, host, guard).await;
         let checks = checks.with_context(|| fs::read_to_string(log(unit)).unwrap_or_default())?;
         for check in checks.iter().filter(|c| c.level == Level::Fail) {
             // Until the rules are in, which the operator sets.
@@ -568,6 +662,43 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     ] {
         front(words)?;
     }
+    // The runbook's list is the one of a new hub, and `set` takes it.
+    let given = example("**The owner's notices.**", "sh")?;
+    let (_, rows) = given.split_once("rules set urgent '").context("urgent")?;
+    let (rows, _) = rows.split_once('\'').context("urgent")?;
+    let rows: serde_json::Value = serde_json::from_str(rows)?;
+    let new = operator
+        .doc_get("doc.rules.rules")
+        .await?
+        .context("rules")?;
+    assert_eq!(new.value["urgent"], rows);
+    front(&[
+        "rules",
+        "set",
+        "urgent",
+        &rows.to_string(),
+        "--reason",
+        "all rows",
+    ])?;
+    let checks = crate::doctor::service_within(&operator, "notifier", None, guard).await?;
+    let row = |name: &str| checks.iter().find(|c| c.name == format!("notifier {name}"));
+    for name in ["settings", "delivery"] {
+        let check = row(name).context(name)?;
+        assert_eq!(check.level, Level::Ok, "{}", check.line());
+    }
+    assert!(row("channels").is_none());
+    let urgent = row("urgent").context("urgent")?.line();
+    assert!(urgent.contains("evt.coordinator.decision"), "{urgent}");
+    // The owner's page is there, with the documents of the services beside it.
+    let checks = crate::doctor::service_within(&operator, "console", None, guard).await?;
+    for name in ["settings", "documents"] {
+        let check = checks.iter().find(|c| c.name == format!("console {name}"));
+        let check = check.context(name)?;
+        assert_eq!(check.level, Level::Ok, "{}", check.line());
+    }
+    let url = format!("http://127.0.0.1:{page}/healthz");
+    let out = Command::new("curl").args(["-fsS", &url]).output()?;
+    assert!(out.status.success(), "{out:?}");
     // Not through the front, which passes its group word on.
     let lander =
         f.p.home

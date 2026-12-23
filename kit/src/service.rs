@@ -3,6 +3,7 @@
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
 //! and records each override once for its id in `doc.<unit>.override.<id>`. Its first
 //! write for an override, before anything is done, is `doc.<unit>.override-claim.<id>`.
+//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`).
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
 //! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
@@ -11,6 +12,7 @@
 //! (`crates/bus/src/upgrade.rs`).
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,10 +25,13 @@ use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
     Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
+use crate::settings;
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
     UNSKIP, Up, WayOutcome,
 };
+
+mod alive;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -156,6 +161,16 @@ pub trait Unit: Send + Sync + 'static {
     async fn way(&self, _ctx: &Ctx, _req: &Message, ov: &Override) -> WayOutcome {
         WayOutcome::Refused(format!("{} is not a way of this unit", ov.way))
     }
+
+    /// [`Self::way`], for a unit with a way that may have to wait: `None`, not yet. The
+    /// kit calls this one. After `None` it writes no record and sends no reply, and asks
+    /// again under the same request after [`Service::retry`], also once the request's
+    /// `until` is over and after a restart, until the way is done or refused. The
+    /// unit's other requests do not wait for it. Nothing else ends it: a way that
+    /// answers `None` says itself when it gives up.
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        Some(self.way(ctx, req, ov).await)
+    }
 }
 
 /// What a running service has done, for a test to wait on. Each list keeps the last
@@ -175,7 +190,7 @@ pub struct Status {
     /// The place of each request settled: answered, passed on or unread.
     pub settled: Vec<Place>,
     /// The ids of the overrides asked again later: another instance or request took
-    /// them, or what they act on, first.
+    /// them, or what they act on, first; or the unit's own way answered not yet.
     pub deferred: Vec<String>,
 }
 
@@ -209,6 +224,7 @@ pub struct Service {
     started: Option<crate::Time>,
     retry: chrono::Duration,
     history: usize,
+    host_file: Option<PathBuf>,
 }
 
 impl Service {
@@ -226,6 +242,7 @@ impl Service {
             started: None,
             retry: chrono::Duration::seconds(30),
             history: 1024,
+            host_file: settings::process_path().ok(),
         }
     }
 
@@ -270,7 +287,7 @@ impl Service {
     }
 
     /// How long a stuck message waits before it is tried again, on the hub's clock; and
-    /// an override left for another instance.
+    /// an override left for another instance, or whose way answered not yet.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
         self.retry = every;
         self
@@ -279,6 +296,13 @@ impl Service {
     /// How many entries each list of [`Status`] keeps (1024).
     pub fn history(mut self, keep: usize) -> Self {
         self.history = keep;
+        self
+    }
+
+    /// The host file whose `[kit]` the service reads, in place of the process's own
+    /// ([`settings::process_path`]).
+    pub fn host_file(mut self, path: &std::path::Path) -> Self {
+        self.host_file = Some(path.to_owned());
         self
     }
 
@@ -320,6 +344,9 @@ impl Service {
         let (stop, stopped) = oneshot::channel::<()>();
         let filters = self.filters.clone();
         let gate = Arc::new(Quiesce::default());
+        let trouble = alive::Trouble::default();
+        let hub = self.hub.clone();
+        let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
         let runner = Runner {
             ctx,
             unit: Arc::new(unit),
@@ -331,6 +358,7 @@ impl Service {
             stuck: None,
             status,
             gate: gate.clone(),
+            alive: trouble,
         };
         let task = tokio::spawn(async move {
             let stop = async {
@@ -341,7 +369,11 @@ impl Service {
             };
             // The runner holds several envelopes across awaits. Box it once per service.
             let work = Box::pin(runner.run(requests, messages));
-            until_stopped(&gate, work, stop).await.unwrap_or(Ok(()))
+            let ended = until_stopped(&gate, work, stop).await.unwrap_or(Ok(()));
+            if let Some(beats) = beats {
+                beats.end().await;
+            }
+            ended
         });
         Ok(Running {
             filters,
@@ -480,7 +512,7 @@ enum Begin {
     Term(Option<(Revision, Held)>),
 }
 
-/// Where a run of `skip` or `unskip` comes to.
+/// Where a run of a way comes to; a unit's own is `Out` or `Later`.
 enum Way {
     Out(WayOutcome),
     /// Refused on what the run read: written to the claim first.
@@ -509,6 +541,7 @@ struct Runner<U> {
     stuck: Option<Stuck>,
     status: watch::Sender<Status>,
     gate: Arc<Quiesce>,
+    alive: alive::Trouble,
 }
 
 /// Remember the first choice even if the shared delivery comes again to a
@@ -986,6 +1019,7 @@ impl<U: Unit> Runner<U> {
             ),
         }];
         checks.extend(self.unit.checks(&self.ctx).await);
+        checks.extend(self.alive.check());
         checks
     }
 
@@ -1025,7 +1059,8 @@ impl<U: Unit> Runner<U> {
     /// the claim: each reads it before the item, and its first write to the item, or its
     /// refusal on what it read, goes through a put of the claim at that revision; one
     /// that finds the claim moved on starts over from it. `None`: not yet, as another
-    /// instance or request has what it acts on; it is asked again.
+    /// instance or request has what it acts on, or as the unit's way says; it is asked
+    /// again.
     async fn override_(&mut self, m: &Message, late: bool) -> Result<Option<Reply>> {
         // The envelope's id is checked as it is read: it is a key.
         let claim_name = self.claim_name(&m.env.id);
@@ -1116,7 +1151,8 @@ impl<U: Unit> Runner<U> {
                 (None, SKIP) => self.skip(&ov, &m.env.id, &at).await?,
                 (None, UNSKIP) => self.unskip(&ov, &m.env.id, &at).await?,
                 (None, w) if self.ways.iter().any(|own| own == w) => {
-                    Way::Out(self.unit.way(&self.ctx, m, &ov).await)
+                    let outcome = self.unit.way_or_later(&self.ctx, m, &ov).await;
+                    outcome.map_or(Way::Later, Way::Out)
                 }
                 (None, w) => Way::Out(WayOutcome::Refused(format!(
                     "{w} is not a way of {}",
@@ -1740,6 +1776,10 @@ impl Hub for Fence {
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
+    }
+
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

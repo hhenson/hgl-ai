@@ -10,16 +10,38 @@ use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
+use hgl_ai_kit::adaptor::stamp::account_fingerprint;
 use serde_json::Value;
+
+/// The CLI's saved login in its configuration directory.
+pub(super) const FILE: &str = ".credentials.json";
+/// The CLI's own settings and notes there.
+const NOTES: &str = ".claude.json";
 
 /// Whether the login's directory holds a saved Claude login.
 pub fn present(dir: &Path) -> bool {
-    let v = json(&dir.join(".credentials.json"));
+    let v = json(&dir.join(FILE));
     token(&v["claudeAiOauth"]["accessToken"]) || token(&v["claudeAiOauth"]["refreshToken"])
 }
 
 fn token(v: &Value) -> bool {
     v.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
+/// The fingerprint of the account that the vendor named to the CLI in `dir`; `None` where
+/// it named none (hgl-ai#3835). `claude auth login` and `claude -p /usage` ask the vendor
+/// and write its answer there; `claude auth status` only reads it (2.1.354). The ids are
+/// the vendor's, so another email address of the account changes nothing.
+pub(super) fn account(dir: &Path) -> Option<String> {
+    const LIMIT: u64 = 16 << 20;
+    let bytes = read_most(&dir.join(NOTES), libc::O_NOFOLLOW, LIMIT)?;
+    let notes: Value = serde_json::from_slice(&bytes).ok()?;
+    let id = |key: &str| {
+        let id = &notes["oauthAccount"][key];
+        token(id).then(|| id.as_str().unwrap_or_default().trim().to_owned())
+    };
+    let (organization, account) = (id("organizationUuid")?, id("accountUuid")?);
+    Some(account_fingerprint(&format!("{organization}/{account}")))
 }
 
 fn json(path: &Path) -> Value {
@@ -29,18 +51,26 @@ fn json(path: &Path) -> Value {
 }
 
 pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
-    const LIMIT: u64 = 256 * 1024;
+    read_with(path, 0)
+}
+
+/// [`read`] with more flags of open(2).
+pub(super) fn read_with(path: &Path, flags: i32) -> Option<Vec<u8>> {
+    read_most(path, flags, 256 * 1024)
+}
+
+fn read_most(path: &Path, flags: i32, limit: u64) -> Option<Vec<u8>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    opts.custom_flags(libc::O_NONBLOCK);
+    opts.custom_flags(libc::O_NONBLOCK | flags);
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > LIMIT {
+    if !meta.is_file() || meta.len() > limit {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= LIMIT).then_some(bytes)
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 #[cfg(test)]
@@ -64,5 +94,31 @@ mod tests {
         assert!(!present(d.path()));
         fs::write(&path, "not json").unwrap();
         assert!(!present(d.path()));
+    }
+
+    #[test]
+    fn an_account_is_the_vendors_two_ids_and_a_missing_one_is_no_account() {
+        let d = tempfile::tempdir().unwrap();
+        let named = |text: &str| {
+            fs::write(d.path().join(NOTES), text).unwrap();
+            account(d.path())
+        };
+        assert_eq!(account(d.path()), None);
+        for none in [
+            "not json",
+            "{}",
+            r#"{"oauthAccount":null}"#,
+            r#"{"oauthAccount":{"accountUuid":"a","emailAddress":"x@y"}}"#,
+            r#"{"oauthAccount":{"organizationUuid":"o","accountUuid":" "}}"#,
+        ] {
+            assert_eq!(named(none), None, "{none}");
+        }
+        let one = named(r#"{"oauthAccount":{"organizationUuid":"o","accountUuid":"a"}}"#);
+        assert_eq!(one, Some(account_fingerprint("o/a")));
+        let moved =
+            r#"{"oauthAccount":{"organizationUuid":"o","accountUuid":"a","emailAddress":"n@y"}}"#;
+        assert_eq!(named(moved), one);
+        let other = named(r#"{"oauthAccount":{"organizationUuid":"p","accountUuid":"a"}}"#);
+        assert!(other.is_some() && other != one);
     }
 }

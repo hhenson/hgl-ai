@@ -139,6 +139,44 @@ async fn an_issue_that_is_gone_or_a_task_that_is_a_pull_request_is_not_complete(
     assert_eq!(doc["read"]["complete"], false);
 }
 
+// Forgejo counts another user's draft, and does not show it.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_draft_review_does_not_make_the_closing_issues_unknown() {
+    let mut world = World::new();
+    world.edit("", DATE);
+    world.reviews = vec![vec![json!({"id":9,"body":"Closes #41"})]];
+    world.hidden = 1;
+    let rig = Rig::unbound(world).await.restarted().await;
+    let read = rig.read().await;
+    assert_eq!(read["complete"], true, "{read:#}");
+    assert_eq!(closing_numbers(&read), [41]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_visible_draft_review_names_no_closing_issue() {
+    let mut world = World::new();
+    world.edit("", DATE);
+    // The forge has a closing record for both issues.
+    world.reviews = vec![
+        vec![json!({"id":9,"body":"Closes #12"})],
+        vec![json!({"id":10,"body":"Closes #41"})],
+    ];
+    world.draft = Some(1);
+    let rig = Rig::unbound(world).await.restarted().await;
+    let read = rig.read().await;
+    assert_eq!(read["complete"], true, "{read:#}");
+    assert_eq!(closing_numbers(&read), [41]);
+    let draft = "pulls/40/reviews/1/comments";
+    assert!(rig.world(|w| w.calls.iter().all(|path| !path.ends_with(draft))));
+}
+
+fn closing_numbers(read: &Value) -> Vec<u64> {
+    let rows = read["closing"]["references"].as_array().unwrap();
+    rows.iter()
+        .map(|r| r["named"]["number"].as_u64().unwrap())
+        .collect()
+}
+
 // v2's only_the_owner_can_clear_risk_high_on_a_pr_or_issue.
 #[tokio::test(start_paused = true)]
 async fn the_latest_transition_names_who_made_it() {

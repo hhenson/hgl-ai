@@ -290,6 +290,10 @@ pub(super) async fn correct(
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
         intent.text = Some(text(hub, &row.task, c, &what, objections, &faults, tuning).await?);
+        let mut newest = faults.iter().rev();
+        intent.conflict = newest
+            .find(|(_, fault)| *fault == Fault::Conflict)
+            .and_then(|(r, _)| r.main.clone());
     }
     Ok(Some(intent))
 }
@@ -342,10 +346,11 @@ impl Unbound {
         }
     }
 
-    // The note's text says nothing of the bind, and can be long.
+    // What the note says is nothing of the bind, and can be long.
     fn plain(intent: &Intent) -> Intent {
         Intent {
             text: None,
+            conflict: None,
             ..intent.clone()
         }
     }
@@ -370,9 +375,11 @@ impl Unbound {
 }
 
 impl Order {
-    /// A send-back that binds nobody. Its decision names the note.
+    /// A send-back that binds nobody, or a contract read. Its decision names
+    /// the note.
     pub(super) fn told_first(&self) -> bool {
-        self.intent.action == "sendback" && self.intent.reviewer.is_none()
+        matches!(self.intent.action.as_str(), "sendback" | "forward")
+            && self.intent.reviewer.is_none()
     }
 
     fn told(&self, t: &Task, note: &Message) -> Draft {
@@ -486,7 +493,8 @@ impl Dispatch {
         Ok(())
     }
 
-    /// Record a send-back whose note is out. False if it is not.
+    /// Record a send-back, a contract read or a repeated review request whose
+    /// note is out. False if it is not.
     pub(in crate::dispatch) async fn record_told(
         &self,
         hub: &dyn Hub,
@@ -495,7 +503,7 @@ impl Dispatch {
     ) -> Result<bool> {
         let note = order
             .note(task, self.notes.as_ref())
-            .context("missing send-back note")?;
+            .context("missing note")?;
         let Some(seq) = published(hub, &note, order.intent.recipient.as_ref()).await? else {
             return Ok(false);
         };
@@ -503,23 +511,29 @@ impl Dispatch {
         Ok(true)
     }
 
-    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<()> {
-        let to = order.intent.recipient.as_ref().context("missing author")?;
+    /// Send an order's note, then its decision. Gives the note's place.
+    pub(super) async fn tell(&self, hub: &dyn Hub, task: &Task, order: &Order) -> Result<u64> {
+        let to = order
+            .intent
+            .recipient
+            .as_ref()
+            .context("missing recipient")?;
         let note = order
             .note(task, self.notes.as_ref())
-            .context("missing send-back note")?;
+            .context("missing note")?;
         let seq = match published(hub, &note, Some(to)).await? {
             Some(seq) => seq,
             None => self.notes.send(hub, to, note).await?,
         };
-        self.decide(hub, task, order, seq).await
+        self.decide(hub, task, order, seq).await?;
+        Ok(seq)
     }
 
     async fn decide(&self, hub: &dyn Hub, task: &Task, order: &Order, seq: u64) -> Result<()> {
         let note = hub
             .read_at(&Place::new(hub::NOTES, seq))
             .await?
-            .context("send-back note unavailable")?;
+            .context("note unavailable")?;
         let decision = order.told(task, &note);
         if published(hub, &decision, None).await?.is_none() {
             hub.publish(decision).await?;

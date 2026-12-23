@@ -4,6 +4,7 @@ use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
         contract,
+        hub_process::OwnedDir,
         player::{Fixtures, Player, UnitToml},
     },
 };
@@ -32,7 +33,8 @@ fn contracts() -> Vec<PathBuf> {
         "usage",
         "rules",
         "roles",
-        "watcher",
+        "builder",
+        "tester",
     ]
     .map(|name| root.join(name))
     .into()
@@ -124,7 +126,47 @@ fn dispatch() -> Dispatch {
 
 #[tokio::test]
 async fn service_plays_examples() {
-    contract::service_with(&contracts(), &manifest(), fixtures, |hub| async move {
+    play_examples(&contracts()).await.assert_clean();
+}
+
+/// The public contracts lack this bad Ready until they can take it (#2958).
+#[tokio::test]
+async fn service_refuses_the_example_of_an_empty_ready_branch() {
+    let dir = OwnedDir::new("coordinator-contracts").unwrap();
+    copy_dir(Path::new(CONTRACTS), dir.path());
+    let mut bad = example("roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json");
+    // The player keeps a bad event's id, and an example of evt.forge.refused.v1
+    // names the good Ready's. That one must not find this.
+    bad["env"]["id"] = json!("ready-empty-branch");
+    bad["body"]["branch"] = json!("");
+    let file = dir
+        .path()
+        .join("roles/evt.roles.ready.v1.examples/bad/empty-branch.json");
+    std::fs::write(&file, bad.to_string()).unwrap();
+    let roots: Vec<_> = contracts()
+        .iter()
+        .map(|root| dir.path().join(root.file_name().unwrap()))
+        .collect();
+    let report = play_examples(&roots).await;
+    report.assert_clean();
+    assert!(report.played.contains(&file.display().to_string()));
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let from = entry.unwrap().path();
+        let to = to.join(from.file_name().unwrap());
+        if from.is_dir() {
+            copy_dir(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+async fn play_examples(roots: &[PathBuf]) -> contract::Report {
+    contract::service_with(roots, &manifest(), fixtures, |hub| async move {
         let now = hub.clock().now();
         dispatch()
             .start(
@@ -135,7 +177,6 @@ async fn service_plays_examples() {
             .await
     })
     .await
-    .assert_clean();
 }
 
 /// The bridge's document for the implementor of the labelled issue.
@@ -539,26 +580,25 @@ async fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
 
 #[tokio::test]
 async fn a_delayed_picture_cannot_free_the_last_slot() {
-    let (p, unit, ctx, m) = setup().await;
+    let (p, unit, ctx, mut m) = setup().await;
+    inject(&p, &mut m);
     let answering = p.answer_requests(&unit).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(1)
     })
     .await;
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(0)
-    })
-    .await;
-    assert!(matches!(
-        dispatch().handle(&ctx, &m).await,
-        Handled::Stuck(_)
-    ));
-    assert!(p.hub.stored().is_empty());
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(1)
-    })
-    .await;
+    // State has the task, but not its label yet.
+    let mut doc = late_state::unwritten(&p, &m).await;
+    let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));
+    late_state::written(&p, doc).await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert!(p.hub.sent_calls().is_empty());
+    revise(&p, "state", "doc.state.task.hgl-ai.2385", |r| {
+        r["folded"] = folded;
+    })
+    .await;
+    let wake = late_state::woken(&p, &ctx).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
     let second = next_task(&p, &m).await;
     assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
     let last = p.hub.stored().pop().unwrap().decode().unwrap();
@@ -574,31 +614,27 @@ async fn a_delayed_picture_cannot_free_the_last_slot() {
 
 #[tokio::test]
 async fn an_unskipped_label_is_ordered_only_against_labels_for_its_task() {
-    let (p, unit, ctx, m) = setup().await;
+    let (p, unit, ctx, mut m) = setup().await;
     let answering = p.answer_requests(&unit).await;
     let d = dispatch();
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(0)
-    })
-    .await;
-    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    inject(&p, &mut m);
+    let doc = late_state::unwritten(&p, &m).await;
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
     let mut close = m.clone();
     close.place.seq = 2;
     close.env.id.push('x');
     close.body = json!({"kind":"issue-closed","number":1234,"closed_at":"2026-12-18T10:00:00Z"});
     assert_eq!(d.handle(&ctx, &close).await, Handled::Done);
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(1)
-    })
-    .await;
-    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    late_state::written(&p, doc).await;
+    let wake = late_state::woken(&p, &ctx).await;
+    assert_eq!(d.handle(&ctx, &wake).await, Handled::Done);
     assert_eq!(
         p.hub.stored().last().unwrap().decode().unwrap().env.kind,
         "note.assign"
     );
 
     let mut ambiguous = m.clone();
-    ambiguous.place.seq = 3;
+    ambiguous.place.seq = 30;
     ambiguous.env.id.push('y');
     ambiguous.body["names"] = json!(["complexity:complex", "complexity:simple", "risk:ordinary"]);
     assert_eq!(d.handle(&ctx, &ambiguous).await, Handled::Done);
@@ -1750,8 +1786,12 @@ impl Drop for HostFile {
     }
 }
 
+#[path = "contracts/allowance.rs"]
+mod allowance;
 #[path = "contracts/landing.rs"]
 mod landing;
+#[path = "contracts/late_state.rs"]
+mod late_state;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]

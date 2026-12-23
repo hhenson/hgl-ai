@@ -6,6 +6,7 @@ use super::{
     ForgejoForge, Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
+    missed::Missed,
     ready,
 };
 use crate::{
@@ -22,6 +23,8 @@ use std::sync::Arc;
 
 pub(super) const SUBJECT: &str = "evt.coordinator.decision";
 const PREFIX: &str = "doc.forge.tier.";
+/// How far the decisions in EVT are saved: a start reads on from there.
+const THROUGH: &str = "doc.forge.tiers";
 
 /// `[forge.tier]` of the host file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -105,6 +108,7 @@ fn wanted(msg: &Message) -> Result<Option<Wanted>, Handled> {
 pub(super) struct Tiers {
     figures: Source<Figures>,
     due: Due,
+    missed: Missed,
 }
 
 impl Tiers {
@@ -112,22 +116,35 @@ impl Tiers {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.tier.valid()),
             due: Due::new("no tier label"),
+            missed: Missed::new(
+                SUBJECT,
+                THROUGH,
+                "a pull request with a tier decision among them may have no tier label",
+            ),
         }
     }
 
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
+        let gone = self.missed.gone();
+        let told = gone.as_ref().map(|gone| format!("; {gone}"));
+        let told = told.unwrap_or_default();
         match (self.due.trouble(), wrong) {
-            (None, None) => Check::ok("tier", figures),
+            (None, None) if gone.is_none() => Check::ok("tier", figures),
+            (None, None) => Check::warn(
+                "tier",
+                format!("{figures}{told}"),
+                "set by hand a tier label that the lander waits for; the next start clears this",
+            ),
             (Some(((pr, why), more)), _) => Check::warn(
                 "tier",
-                format!("{figures}; {pr} has no tier label: {why}; {more} more"),
+                format!("{figures}; {pr} has no tier label: {why}; {more} more{told}"),
                 "define tier-1, tier-2 and tier-3 in the repository and let the forge token set labels",
             ),
             (None, Some(why)) => Check::warn(
                 "tier",
-                format!("{figures}, as last read: {why}"),
+                format!("{figures}, as last read: {why}{told}"),
                 "correct [forge.tier] in the host file",
             ),
         }
@@ -140,19 +157,21 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
         Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
-    // Without a row here the repository is another's to write, as for a Ready.
-    if ours(ingress, &wanted).is_none() {
-        return Handled::Done;
-    }
-    match save(hub, &wanted).await {
-        Ok(due) => {
-            if due {
-                ingress.tiers.due.add(wanted.key(), hub.clock().now());
-            }
+    match take(ingress, hub, &wanted).await {
+        Ok(()) => {
+            ingress.tiers.missed.passed(hub, &msg.place).await;
             Handled::Done
         }
         Err(_) => Handled::Stuck("could not save the tier decision".into()),
     }
+}
+
+async fn take(ingress: &Ingress, hub: &dyn Hub, wanted: &Wanted) -> Result<(), HubError> {
+    // Without a row here the repository is another's to write, as for a Ready.
+    if ours(ingress, wanted).is_some() && save(hub, wanted).await? {
+        ingress.tiers.due.add(wanted.key(), hub.clock().now());
+    }
+    Ok(())
 }
 
 fn ours<'a>(ingress: &'a Ingress, wanted: &Wanted) -> Option<&'a ForgejoForge> {
@@ -177,7 +196,9 @@ async fn save(hub: &dyn Hub, wanted: &Wanted) -> Result<bool, HubError> {
     Ok(true)
 }
 
-/// Before the first event: what a stop left.
+/// Before the first event: what a stop left, and each decision in EVT since the last
+/// one that was saved. The consumer does not give one that it passed before this kind
+/// was among its filters (#3469).
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
     let unread = |_| crate::invalid("could not read the tier decisions");
@@ -187,7 +208,15 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
             ingress.tiers.due.add(key, hub.clock().now());
         }
     }
-    Ok(())
+    let missed = &ingress.tiers.missed;
+    let mut scan = missed.scan(hub).await.map_err(unread)?;
+    while let Some(msg) = scan.next().await.map_err(unread)? {
+        // One that is not valid is refused when it is delivered.
+        if let Ok(Some(wanted)) = wanted(&msg) {
+            take(ingress, hub, &wanted).await.map_err(unread)?;
+        }
+    }
+    scan.finish().await.map_err(unread)
 }
 
 struct Label<'a>(&'a Ingress);

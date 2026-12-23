@@ -3,8 +3,13 @@
 //! that is not valid leaves the last good ones in force, and the health check
 //! `settings` shows those.
 use super::*;
+use tokio::sync::watch;
 
 const BEAT_S: u32 = 30;
+
+pub(super) fn beat() -> chrono::Duration {
+    chrono::Duration::seconds(BEAT_S.into())
+}
 
 /// Whole seconds, or beats of the bridge's 30 s. None may be 0.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -39,6 +44,20 @@ pub struct Tuning {
     /// A note returned at a stop comes again after this, by when the stopping
     /// process no longer pulls it.
     pub return_after_s: u32,
+    /// The load of this machine is read and written this often.
+    pub load_every_s: u32,
+    /// How far apart the rows of its history are, each the mean of its samples.
+    pub load_history_every_s: u32,
+    /// How far back the history goes.
+    pub load_history_s: u32,
+    /// How long after one event of this host's free room and trees the next is
+    /// made. Each walks every tree.
+    pub host_every_s: u32,
+    /// How long the hub's monitor port may take to state how full the hub's store
+    /// is, and at most `load_every_s`.
+    pub hub_store_wait_s: u32,
+    /// The most bytes that its answer may have.
+    pub hub_store_answer_bytes: u32,
 }
 
 impl Default for Tuning {
@@ -55,12 +74,18 @@ impl Default for Tuning {
             usage_age_s: 3600,
             held_notes: 64,
             return_after_s: 1,
+            load_every_s: 30,
+            load_history_every_s: 600,
+            load_history_s: 86400,
+            host_every_s: 600,
+            hub_store_wait_s: 5,
+            hub_store_answer_bytes: 1 << 20,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 11] {
+    fn rows(&self) -> [(&'static str, u32); 17] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -73,19 +98,34 @@ impl Tuning {
             ("usage_age_s", self.usage_age_s),
             ("held_notes", self.held_notes),
             ("return_after_s", self.return_after_s),
+            ("load_every_s", self.load_every_s),
+            ("load_history_every_s", self.load_history_every_s),
+            ("load_history_s", self.load_history_s),
+            ("host_every_s", self.host_every_s),
+            ("hub_store_wait_s", self.hub_store_wait_s),
+            ("hub_store_answer_bytes", self.hub_store_answer_bytes),
         ]
     }
 
     pub(super) fn valid(self) -> kit::settings::Result<Self> {
-        match self.rows().iter().find(|(_, value)| *value == 0) {
-            Some((key, _)) => Err(kit::settings::ConfigError::Invalid(format!(
-                "[bridge.tuning] {key} is 0"
-            ))),
-            None if self.hub_retry_s > BEAT_S => Err(kit::settings::ConfigError::Invalid(format!(
-                "[bridge.tuning] hub_retry_s is over {BEAT_S}, the beat"
-            ))),
-            None => Ok(self),
-        }
+        let zero = self.rows().into_iter().find(|(_, value)| *value == 0);
+        let wrong = if let Some((key, _)) = zero {
+            format!("{key} is 0")
+        } else if self.hub_retry_s > BEAT_S {
+            format!("hub_retry_s is over {BEAT_S}, the beat")
+        } else if self.load_every_s > self.load_history_every_s {
+            "load_every_s is over load_history_every_s, so a row would have no sample".into()
+        } else if self.load_history_s.div_ceil(self.load_history_every_s) > load::MOST_ROWS {
+            format!(
+                "load_history_s is over {} times load_history_every_s, the most rows",
+                load::MOST_ROWS
+            )
+        } else {
+            return Ok(self);
+        };
+        Err(kit::settings::ConfigError::Invalid(format!(
+            "[bridge.tuning] {wrong}"
+        )))
     }
 
     pub(super) fn close_again(&self) -> chrono::Duration {
@@ -104,6 +144,10 @@ impl Tuning {
         chrono::Duration::seconds(self.hub_retry_s.into())
     }
 
+    pub(super) fn host_every(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.host_every_s.into())
+    }
+
     pub(super) fn late_note(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.late_note_s.into())
     }
@@ -116,22 +160,29 @@ impl std::fmt::Display for Tuning {
     }
 }
 
-/// What the health check shows: the figures in force, and why the file's are
-/// not.
+/// The figures in force, and why the file's are not.
+pub(super) type InForce = (Tuning, Option<String>);
+
+/// What the health check shows. A task that goes by the figures follows it.
 #[derive(Clone, Default)]
-pub(super) struct Shown(Arc<Mutex<(Tuning, Option<String>)>>);
+pub(super) struct Shown(Arc<watch::Sender<InForce>>);
 
 impl Shown {
     pub fn set(&self, tuning: Tuning, wrong: Option<String>) {
-        *self.0.lock().unwrap() = (tuning, wrong);
+        self.0.send_replace((tuning, wrong));
     }
 
     pub fn tuning(&self) -> Tuning {
-        self.0.lock().unwrap().0
+        self.0.borrow().0
+    }
+
+    /// It ends when the last `Shown` goes.
+    pub fn follow(&self) -> watch::Receiver<InForce> {
+        self.0.subscribe()
     }
 
     pub fn check(&self) -> kit::Check {
-        let (tuning, wrong) = &*self.0.lock().unwrap();
+        let (tuning, wrong) = &*self.0.borrow();
         match wrong {
             None => kit::Check::ok("settings", tuning.to_string()),
             Some(why) => kit::Check::warn(
@@ -208,6 +259,9 @@ mod tests {
         let set = read("[bridge.tuning]\nquiet_beats=3\n").unwrap();
         assert_eq!(set.quiet_beats, 3);
         assert_eq!(set.close_again_s, 30);
+        let most = "load_every_s=1\nload_history_every_s=60\nload_history_s=17280";
+        let set = read(&format!("[bridge.tuning]\n{most}\n")).unwrap();
+        assert_eq!(set.load_history_s, 288 * 60);
         for bad in [
             "quiet_beats=0",
             "quiet_beats=-1",
@@ -215,6 +269,13 @@ mod tests {
             "hub_retry_s=0",
             "hub_retry_s=31",
             "quite_beats=3",
+            "load_every_s=0",
+            "load_every_s=601",
+            "load_history_every_s=299",
+            "load_history_s=172801",
+            "host_every_s=0",
+            "hub_store_wait_s=0",
+            "hub_store_answer_bytes=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

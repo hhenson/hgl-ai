@@ -217,7 +217,7 @@ fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()>
                 .and_then(|hub| hub.get("credential"))
                 .and_then(|v| v.as_str())
                 == credential.to_str(),
-            "staged {unit} credential incompatible with requested grants, migrate worker pins before changing scope"
+            "staged {unit} credential incompatible with requested grants. Before the grants give each host a worker: install migrate-workers"
         );
     }
     Ok(())
@@ -330,12 +330,19 @@ struct Plan {
     files: Vec<(PathBuf, String)>,
     dirs: Vec<PathBuf>,
     config_changed: bool,
+    /// The change only adds keys, which the running hub takes by a reload.
+    joins: bool,
     old: Option<String>,
     journal: Option<String>,
 }
 
 /// The administrator's connection to the hub that is installed here.
 pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
+    Ok(running(p).await?.1)
+}
+
+/// The same, with the generation that runs.
+pub async fn running(p: &Profile) -> Result<(String, async_nats::jetstream::Context)> {
     let path = p.home.join(".local/share/hgl-v3/nats/admin.cred");
     let text = Managed::new(&p.home, p.uid)
         .read(&path)?
@@ -344,8 +351,9 @@ pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
     let keys = Keys {
         admin,
         users: vec![],
+        apart: vec![],
     };
-    Ok(keys.admin(&p.url()).await?.1)
+    keys.admin(&p.url()).await
 }
 
 /// The record of buckets of the hub that is installed here, for a snapshot.
@@ -421,6 +429,9 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         monitor: monitor.port(),
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
+        reload_seconds: crate::reload_seconds(),
+        reply_age_seconds: None,
+        reload_check_ms: crate::reload_check_ms(),
         other_hosts: text
             .lines()
             .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
@@ -616,7 +627,7 @@ impl Plan {
             intent.validate(paths, active)?;
             retiring.push(intent);
         }
-        let mut users = Vec::new();
+        let (mut users, mut apart) = (Vec::new(), Vec::new());
         let principals = hub::principals(layout, &p.hosts())?;
         if let Some(old) = &old {
             for identity in old
@@ -634,6 +645,12 @@ impl Plan {
             }
         }
         for (principal, id) in principals {
+            if present(&creds)?
+                && let Some(key) = hub::apart(&p.home, &principal)?
+            {
+                apart.push((id, key));
+                continue;
+            }
             let origin = format!("# issued by {} for {principal}\n", admin.public_key());
             let file = creds.join(format!("{principal}.cred"));
             let label = format!("  # {id}");
@@ -670,8 +687,18 @@ impl Plan {
             };
             users.push(c);
         }
-        let keys = Keys { admin, users };
+        let keys = Keys {
+            admin,
+            users,
+            apart,
+        };
         let conf = keys.render(layout, p, root)?;
+        let joined = match &old {
+            Some(old) => hub::joined(old, &conf)?,
+            None => None,
+        };
+        let joins = joined.is_some();
+        let conf = joined.unwrap_or(conf);
         let config_changed = old.as_deref() != Some(&conf);
         let base = root.parent().unwrap();
         let mut dirs = Vec::new();
@@ -724,13 +751,13 @@ impl Plan {
         }
         for role in services() {
             let unit = paths.unit(role);
-            let link = wants.join(unit.file_name().unwrap());
+            let file = unit.file_name().unwrap();
+            let link = wants.join(file);
             if present(&link)? {
+                // What systemd makes for an enabled service (#3864).
                 let target = fs::read_link(&link)?;
                 ensure!(
-                    role == HUB
-                        && existing.is_some()
-                        && (target == unit || target == Path::new("..").join(SERVICE)),
+                    existing.is_some() && (target == unit || target == Path::new("..").join(file)),
                     "enable link collision"
                 );
             }
@@ -760,9 +787,34 @@ impl Plan {
             files,
             dirs,
             config_changed,
+            joins,
             old,
             journal,
         })
+    }
+
+    /// Whether the server that runs as `running` still has to read its
+    /// configuration again. A server of this name was started with the file, or
+    /// with one that had fewer keys. The journal then names it twice, until it
+    /// has shown that it knows them all.
+    fn reloads(&self, running: Option<&str>, name: &str) -> bool {
+        let unread = || {
+            let names = self.journal.as_deref().unwrap_or_default();
+            names.lines().eq([name, name])
+        };
+        running == Some(name) && ((self.joins && self.config_changed) || unread())
+    }
+
+    /// Whether all it writes, beside the configuration, are keys and the
+    /// definitions of services.
+    fn only_joins(&self, paths: &Paths) -> bool {
+        let creds = paths.root.join("credentials");
+        self.dirs.is_empty()
+            && self.adding.is_empty()
+            && self.retiring.is_empty()
+            && self.files.iter().all(|(path, _)| {
+                path.parent() == Some(&creds) || services().any(|role| *path == paths.unit(role))
+            })
     }
 
     fn accepts(&self, running: &str) -> Result<()> {
@@ -861,6 +913,8 @@ pub trait Manager {
     fn busy(&self) -> Vec<String>;
     fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
     fn health(&self, paths: &Paths) -> Result<()>;
+    /// When the running hub last read its configuration.
+    fn loaded(&self) -> Result<String>;
 }
 
 async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Result<()> {
@@ -891,7 +945,17 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         let (running, js) = plan.keys.admin(&host.url()).await?;
         plan.accepts(&running)?;
         if !plan.initializing {
-            hub::provision(&js, &layout, Missing::Allow(&plan.adding)).await?;
+            let keep = hub::ReplyAge::Keep;
+            let now = hub::provision(&js, &layout, Missing::Allow(&plan.adding), keep).await?;
+            if let Some(age) = p.reply_age()
+                && age != now
+            {
+                report!(
+                    "the hub keeps a reply {} s now, apply sets {} s without a restart (reply_age_seconds)",
+                    now.as_secs(),
+                    age.as_secs()
+                );
+            }
         }
         if running != name {
             check_removals(&plan, &js).await?;
@@ -905,7 +969,8 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         );
         (None, 0, 0)
     };
-    let current = before.as_ref() == Some(&name);
+    let reload = plan.reloads(before.as_deref(), &name);
+    let current = before.as_ref() == Some(&name) && !reload;
     if matches!(mode, Mode::Prepare | Mode::Apply) {
         host.capacity(&paths, memory, storage)?;
     }
@@ -932,16 +997,24 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             "stop and disable these v3 services first: {}",
             busy.join(", ")
         );
+        let unchanged = plan.files.is_empty()
+            && plan.dirs.is_empty()
+            && !plan.config_changed
+            && current
+            && plan.adding.is_empty();
         ensure!(
-            plan.files.is_empty()
-                && plan.dirs.is_empty()
-                && !plan.config_changed
-                && current
-                && plan.adding.is_empty(),
+            unchanged || (reload && mode != Mode::Verify && plan.only_joins(&paths)),
             "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first",
             busy.join(", ")
         );
         report!("applications left as they are: {}", busy.join(", "));
+    }
+    if reload {
+        report!(
+            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds) and asks every {} ms (reload_check_ms)",
+            p.reload_seconds,
+            p.reload_check_ms
+        );
     }
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
@@ -972,7 +1045,15 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     host.inspect(&paths, true)? == pid,
                     "service changed before activation"
                 );
-                host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
+                if reload {
+                    let before = host.loaded()?;
+                    host.control(&["kill", "--signal=HUP", SERVICE])?;
+                    let read = || Ok(host.loaded()? != before);
+                    let (seconds, ms) = (p.reload_seconds, p.reload_check_ms);
+                    plan.keys.known(&host.url(), seconds, ms, read).await?;
+                } else {
+                    host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
+                }
             }
         }
         // Recovery can only finish cleanup on a matching running
@@ -1030,7 +1111,17 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         Mode::Apply => Missing::Add(&plan.adding),
         _ => Missing::Refuse,
     };
-    hub::provision(&js, &layout, missing).await?;
+    let age = match (mode, p.reply_age()) {
+        (Mode::Apply, Some(age)) => hub::ReplyAge::Set(age),
+        (Mode::Apply, None) if plan.initializing => hub::ReplyAge::Set(hub::REPLY_AGE),
+        (Mode::Verify, Some(age)) => hub::ReplyAge::Is(age),
+        _ => hub::ReplyAge::Keep,
+    };
+    let age = hub::provision(&js, &layout, missing, age).await?;
+    report!(
+        "the hub keeps a reply {} s (reply_age_seconds)",
+        age.as_secs()
+    );
     if mode == Mode::Apply {
         crate::forge::check_established(&paths.root.join("store"), &layout, &Default::default())?;
         let mut names = plan.given.clone();
@@ -1086,7 +1177,17 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             per_host_workers(&layout),
             "singleton contracts still installed"
         );
-        crate::requests::retire(&req).await?;
+        // The readers that go belong to these keys.
+        for unit in crate::requests::WORKERS {
+            let path = paths.root.join(format!("credentials/{unit}.cred"));
+            if let Some(text) = paths.managed.read(&path)? {
+                let key = Credential::parse(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                hub::refused(&host.url(), &key).await?;
+                report!("the hub refuses the key of the fleet's one {unit}");
+            }
+        }
+        crate::requests::retire(&js, &req).await?;
     }
     Ok(())
 }

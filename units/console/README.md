@@ -1,0 +1,317 @@
+# Console
+
+One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
+Everybody who reaches it reads it. It sends one thing, the answer to a question, for an owner
+who signed in with a passkey.
+
+- Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
+- Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
+  only the fields that it shows (`SOURCES` in `src/feed.rs`).
+- Commands: `hgl-ai console serve`, `health`, `passkeys [remove ID]`,
+  `override skip|unskip MESSAGE --reason ...`.
+
+## The page
+
+- **Now**, the first screen:
+  - The status, from the documents alone: what moves and what landed on the last day with a
+    landing, by part; what waits and for what; what is next; what waits for a person.
+  - The active tasks, each with its title, its place on the way (write, build, test, review,
+    land), the step in words, the round from the second on, and since when. First those that
+    wait for a person, then the nearest to landing. A hold or a question does not state the
+    place, so none is marked.
+  - Each build and test run that goes on: what it is for, its machine and step, its time
+    against the usual one where that is stated. Then those that wait, with the reason.
+  - The queue in its order, and what landed that day by project.
+  - Each account in short: its longest window, with a mark at the use that lasts until the
+    reset at an even pace, the other windows, how many workers of open tasks are bound to
+    it, and whether it is spent or is forecast to be.
+  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use. The hub's
+    machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
+    states it, which is `doctor`'s.
+- **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
+  from each, which is recommended and why. Those that hold up a task come first, then the
+  oldest; the first one stands beside the status. An answered one says who took the answer
+  and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
+  is not in the page's data, since reading needs no sign-in. A signed-in reader answers an
+  open one on its card (below).
+- **Landed**: each day in the reader's zone, by project, with a link to the pull request.
+- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
+  first, each step with how long it took, what it waited for before, how it ended and what
+  the reviews found; and where the time went. The lengths are between the hub's own times.
+  The raw events are one click further. It is read again when the task's document changes.
+  Of the task's thread the page is given the title and, for this, the reviews of the pull
+  request; no comment and no issue text.
+- **Health**, `#health`. Each build and test run that has not ended: for how long, how long
+  it usually takes, the step that runs and what was left out as not needed. Of the steps
+  that it runs, how many are done (`total_steps`). One that waits has its place in the line
+  of its host and the reason. Then each service on each host, as it was last stated. Then
+  each machine: all figures of its last sample, and CPU, memory and disk use over the time
+  that its document holds. A gap in a line is a time without a row. A machine whose last
+  sample is older than three times its `every_s` is silent: the page says since when, and
+  shows none of its figures of then as those of now. Of the hub's machine the last state of
+  the hub's store stays, with its time and marked as old: a hub that is full refuses the
+  record that would say so. A machine that states no `hub_store` has none shown.
+- **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
+  and when it is forecast to be spent.
+
+It derives nothing. A row is put in a group by its own fields and in the queue in the order
+of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
+issues that it names. The unit stands behind it. A landed one whose title has a priority
+(`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
+never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
+coordinator parked it, and its words stand beside it. Open issues that are not labelled ready are counted, not
+listed. A state, a reason or an event that this version does not know is shown as it is
+stated. A document that is not as its contract has it is named on the page and not shown.
+Known secrets and home paths are masked.
+
+Missing in the documents, asked for on hgl-ai#3825:
+
+- `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
+  place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
+  stands in the queue too.
+- How long a step usually takes, so no task is marked as late (hgl-ai#3880).
+- What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
+  A fault without a priority in its title is not marked as fixed: no document of a landed
+  task has the issue's labels, and no contract has a pull request's title.
+- Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+- How full the hub's store is. Doctor's `hub store` row has it (hgl-ai#3941), but no
+  document does, and doctor needs the hub's admin key.
+- `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
+  installed it, and `units` holds only that it started, without the time.
+
+## Live
+
+The service follows the documents with one watch for each source and holds them in memory,
+a build or a test run until it has ended.
+`api/live` is one stream (server-sent events) for each open page: all there is, then each
+change. A slow page is given the last of several changes. A beat comes where nothing changes.
+
+- **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
+  when, and keeps what it had.
+- **A change moves the page smoothly** (`web/smooth.js`, hgl-ai#4072). A row is known by its
+  `data-row` and keeps its element; only what differs is written. Changes that come within
+  `draw_ms` are drawn as one, the first after a quiet time at once. What moved glides for
+  `glide_ms`; with `prefers-reduced-motion` nothing does. A reader further down stays where he
+  is. The list under the pointer, or with what he writes or has selected, keeps its rows and
+  their places until he leaves it; the header says that something waits.
+- **The console is lost:** no beat for three times `beat_seconds`, or the connection ended.
+  The page says so and connects again by itself.
+
+## Reach
+
+Plain HTTP on loopback, behind the TLS proxy of the private network, as v2's console without
+a certificate. **Who reaches the proxy reads the page, without a sign-in.** A request
+must name the console in `Host`, by `url` or its loopback address, so a page of another site
+cannot read it through a name of its own. All links in the page are relative, so the proxy
+may give it a path. A sign-in needs the root of an origin. The `port` is below 1024, or
+another login of the host could take it while the console is down and be the page.
+
+**A sign-in also needs two things of the host that the console cannot check** (hgl-ai#4030):
+
+- **The proxy's HTTPS port serves the console alone,** with no second path. All paths of a
+  port share what the browser keeps for the page. So the console does not take over v2's port
+  while that serves anything else. Other ports of the same name may serve what they like.
+- **No login with agents may change the proxy:** it could point the console's own port
+  elsewhere.
+
+## Sign-in
+
+A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
+`session_days`.
+
+- **A new device** is let in by GitHub, Sign in with Apple or Google, as in v2, each only if
+  it is set up, or by a passkey that is known already: sign in with the phone's, then "Add a
+  passkey for this device". That is offered for `pending_minutes` after such a sign-in, not
+  for the whole session. **No header of the network lets anyone in.**
+- **Only `users`** get in. One who is taken off the list is out at once. But a `users` with a
+  mistake in it is not taken, and the list before stays: look at the health check `settings`.
+- **A lost device:**
+  1. "Passkeys" in the page's header lists the user's own, each with when it was added and
+     last used. Remove the lost one, and any that was added since the loss.
+     **A session knows its passkey, not its device.** If the lost device has the one that is in
+     use here, since the platform syncs it or since the phone's signed that device in, remove
+     that one too. It signs this device out as well.
+  2. The passkey and every sign-in that began with it are over at once, without a restart. So
+     they are when it is taken out of `passkeys.json` by hand.
+  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them, or
+     be given a new one that is synced.
+  4. Then sign in with another passkey, or by a provider and add a new one. While no provider
+     is set up, the page does not remove the user's last passkey.
+
+  Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
+  the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
+- **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
+  `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
+  v2's own code wrote and a passkey in software; not with the owner's.
+- **The cookie alone is no session** (hgl-ai#4030). A browser sends it to every port of the
+  host name, so to v2's console and to whatever else is served there. A request also carries
+  the **page key** in the header `X-HGL-Page-Key`. Only the answer to a passkey gives it, once.
+  The page keeps it in `localStorage`, which a browser keeps for each port by itself, and
+  deletes it at the sign-out. A browser that lost it signs in again; one that keeps no site
+  data for the page cannot sign in, and is told so. Of several session cookies the one that
+  belongs to the page key counts, since another port can set an old one again. The ticket that lets a new
+  device register a passkey is in no cookie either: it is in the page after a provider, and
+  after "Add a passkey for this device" in the tab's `sessionStorage`.
+- **A new sign-in ends the browser's earlier one** (hgl-ai#4067): each session of the same user
+  that its cookies name, and another user's if the page key came too. A session whose cookie
+  the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
+  `session_days`, or until its passkey is removed.
+- **A route that acts for the user** calls `signin::poster` first. It gives the user, or
+  refuses: without the cookie and its page key, or another page's request. One that only reads
+  for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
+  which adds the key, and hears by `onSession(act)` when a sign-in is known or has ended.
+- **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
+  `doc.console.session.<hash>`, without what the cookie holds and without the page key, which
+  is computed from it with the cookie key. So a restart keeps them. A
+  sign-out is written to `dir` first, so it holds after a restart that the hub does not hear
+  of it before.
+- **The login:** who can read or write `dir` as the service, or change the host file, can sign
+  in as anyone. So the service belongs to a login **under which no agent runs**, which
+  `hgl-ai install console` sets up (`units/install`). The console cannot check that. It
+  refuses a `dir` or a file in it that group or others may open. While
+  the host file or its directory can be written by group or others, or belongs to a login other
+  than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
+  This login is one condition of several for the right to send: see "The owner's answer".
+- The cookies have names of their own, since v2's console on the same host name gets them too.
+- Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
+  what is missing.
+
+## The owner's answer
+
+`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
+the one thing that the page sends: `req.owner.answer` to unit owner, which checks and records
+it. The card then shows the record.
+
+- **What was tapped is what is sent:** the option by its label, also the recommended one;
+  none of them; or the owner's own words. A note can go with the first two. An answer is
+  final, so choosing and sending are two steps.
+- **Under the handle, never the email,** since the record is read without a sign-in. A user
+  without a handle cannot answer.
+- **Once:** unit owner takes one answer to an open question. Each try is a request of its
+  own, so one that got no reply within `answer_seconds` is safe to send again.
+- **A failure stays on the card** with its reason, and what was written stays in the tab, also
+  over a sign-in.
+- **The right to send it** is in the contracts, but a session speaks for the owner. So
+  `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
+  has found that all of these hold (hgl-ai#3931):
+  1. The console has a login of its own, under which no agent runs, and which alone holds its
+     key and `dir`.
+  2. A lost device can be taken off, and its sign-ins end, without a restart.
+  3. A sign-out holds after a restart.
+  4. Nobody is let in while others can write the host file.
+  5. No other login can take the console's port while it is down.
+  6. The session's cookie, which every port of the host name is sent, opens nothing alone
+     (hgl-ai#4030).
+  7. The host holds to the two points under "Reach": the console's HTTPS port serves it alone,
+     and no login with agents may change the proxy.
+
+  `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 and 6 ("Sign-in"),
+  and the operator sees to 7. Until then each answer fails as "not sent".
+
+## Settings
+
+`[console]` of the host file. It is read again at each check of the hub, so no change needs a
+restart, but for `port`. A bad value keeps the last good one of its key. The health check
+`settings` shows the values in force and what is wrong.
+
+```toml
+[console]
+port = PORT                                                   # required; on loopback
+url = "https://console.example"                               # the proxy's name for it
+issue_url = "https://forge.example/owner/{repo}/issues/{n}"   # optional
+pr_url = "https://forge.example/owner/{repo}/pulls/{n}"       # optional
+
+[console.hub]
+url = "nats://hub.example"
+credential = "/path/to/console.nk"
+
+[console.sign_in]                                             # optional
+dir = "/path/to/private/directory"                            # made with 0700
+users = [{ email = "owner@example.com", handle = "Owner", github = "login" }]
+
+[console.sign_in.github]                                      # each provider is optional
+client_id = "ID"
+secret_file = "/path/to/github.secret"                        # 0600
+authorize_url = "https://github.example/authorize"
+token_url = "https://github.example/token"
+api_url = "https://api.github.example"
+
+[console.sign_in.apple]
+client_id = "com.example.console"
+team_id = "TEAM"
+key_id = "KEY"
+key_file = "/path/to/apple.p8"                                # 0600
+issuer = "https://apple.example"
+authorize_url = "https://apple.example/authorize"
+token_url = "https://apple.example/token"
+jwks_url = "https://apple.example/keys"
+```
+
+A user is found by `github`, else by an email that GitHub has verified, and by `apple` or
+`google`, else by `email`. A provider sends the browser back to
+`<url>/auth/<github, apple or google>/callback`, which must be entered there. Its addresses
+are `https`, or on this host.
+`[console.sign_in.google]` has
+`client_id`, `secret_file` and Apple's last four. The providers' real addresses are the
+defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of its
+`token_url`, Google's that of its `authorize_url`.
+
+| `[console.tuning]` | Default | Range | |
+| --- | --- | --- | --- |
+| `landed_hours` | 168 | 1 to 720 | How long a task that landed is shown |
+| `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
+| `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
+| `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+| `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
+| `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
+
+| `[console.sign_in]` | Default | Range | |
+| --- | --- | --- | --- |
+| `session_days` | 30 | 1 to 365 | How long a sign-in lasts; v2 has 7 |
+| `pending_minutes` | 10 | 1 to 60 | How long a started sign-in stays valid, and how long after one another passkey can be added |
+| `pending_most` | 1000 | 10 to 100000 | How many started sign-ins of a kind are kept; one more ends the oldest |
+| `provider_seconds` | 15 | 1 to 120 | How long a provider's answer is waited for |
+| `keys_hours` | 24 | 1 to 168 | How long a provider's signing keys are kept at most |
+| `keys_unstated_minutes` | 60 | 1 to 1440 | The same where the provider states no time |
+| `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
+| `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
+| `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
+
+## Source in v2
+
+Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
+`d49ccf71e86ca2f504d45e37093c7f5c6cd6c22e`.
+
+| From | To | Changed |
+| --- | --- | --- |
+| The headers and the embedded files of `crates/console/src/lib.rs` | `src/web.rs` | No route of an owner action |
+| The rule for `listen` in `crates/config/src/console.rs` | `src/settings.rs` | `port`: loopback alone, with no certificate of its own |
+| The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
+| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
+| `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
+| `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path; a page key in place of `csrf`, and no ticket in a cookie |
+| `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |
+| The users and providers of `crates/config/src/console.rs` | `src/signin/settings.rs` | No address and no file has a default |
+| `web/public/passkey.js`, `signin.css` there | `web/` | The page key and the ticket (`key.js`); the list of passkeys is made by the script |
+| `crates/console/tests/signin.rs`, `tests/common/mod.rs` | `tests/signin.rs`, `tests/support/signin.rs` | |
+
+**Not taken of the sign-in:** the two earlier forms of an entry in `users`, without an email,
+which only old files have, with their test; and the two tests of the forge links in
+`/api/session`, which the page has from its settings.
+
+**Not taken:** `hub.ts`, `store.ts` and `tables.ts`, by which v2's page reads the hub's
+buckets itself with a viewer's key. v3 has no such key, and the documents already say what
+those files join. What is left is two tables, so the page is plain files with no build step,
+and the unit's gate needs no npm. The pages of hgl-ai#2403 that take input can bring v2's
+React sources when they move.
+
+From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the shape of
+`settings.rs` from the notifier.
+
+Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
+on a live hub and the page's own tests, which need `node`.
+
+How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
+tests out and says so.

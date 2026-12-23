@@ -31,6 +31,12 @@ pub struct Managed {
     pinned: RefCell<BTreeMap<PathBuf, File>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many files are still written before a run is cut off.
+    pub static CUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl Managed {
     pub fn new(home: &Path, uid: u32) -> Self {
         Self {
@@ -153,6 +159,11 @@ impl Managed {
             } else {
                 RenameFlags::NOREPLACE
             };
+            #[cfg(test)]
+            if let Some(left) = CUT.get() {
+                ensure!(left > 0, "cut off");
+                CUT.set(Some(left - 1));
+            }
             renameat_with(&stage, tmp.as_str(), &dir, path.file_name().unwrap(), flags)?;
             dir.sync_all()?;
             Ok(())

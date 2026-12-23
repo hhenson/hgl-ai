@@ -294,7 +294,7 @@ async fn a_request_is_answered_by_a_read_that_began_after_it() {
         commit.reached().await;
         let late = rig.ask(&late);
         let (late, ()) = tokio::join!(late, async {
-            rig.ingress.risk.asked(1).await;
+            rig.ingress.docs.risk.asked(1).await;
             commit.open();
         });
         late
@@ -368,11 +368,11 @@ async fn a_refresh_names_at_most_64_requests() {
         .collect::<Vec<_>>();
     // Requests that arrive while one read is under way wait together.
     let begin = rig.bus.gate(&format!("put:{DOC}"));
-    rig.ingress.risk.read_asked("alpha", 40, "first");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "first");
     begin.reached().await;
     let replies = futures::future::join_all(asks.iter().map(|m| rig.ask(m)));
     let (replies, ()) = tokio::join!(replies, async {
-        rig.ingress.risk.asked(70).await;
+        rig.ingress.docs.risk.asked(70).await;
         begin.open();
     });
     // The first 64 share one refresh, and the others the next.
@@ -401,6 +401,32 @@ async fn an_explicit_read_is_an_ask_of_the_next_refresh() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_explicit_read_that_was_published_before_a_stop_is_still_an_ask() {
+    let rig = Rig::new().await;
+    let read = async |rig: &Rig, number: u64, id: &str| {
+        let repo = &rig.ingress.repos[HERE];
+        let hub = rig.ingress.hub.as_ref();
+        rig.ingress.read(hub, repo, number, Some(id)).await.unwrap();
+        rig.idle().await;
+    };
+    read(&rig, 40, "ov-1").await;
+    read(&rig, 41, "ov-2").await;
+    let rig = rig.restarted().await;
+    rig.idle().await;
+    let asks = async |rig: &Rig| {
+        let doc = rig.doc().await.unwrap().value;
+        doc["read"]["refresh"]["asks"].clone()
+    };
+    assert_eq!(asks(&rig).await, Value::Null);
+    read(&rig, 40, "ov-1").await;
+    assert_eq!(asks(&rig).await, json!(["ov-1"]));
+    // An issue has no such document.
+    read(&rig, 41, "ov-2").await;
+    let hub = rig.bus.connect(ROLE);
+    assert_eq!(hub.doc_keys("doc.forge.risk.").await.unwrap(), [DOC]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_forge_that_is_down_is_tried_again_and_refuses_who_asked() {
     let rig = Rig::new().await;
     let whole = rig.read().await;
@@ -414,13 +440,13 @@ async fn a_forge_that_is_down_is_tried_again_and_refuses_who_asked() {
         (&doc["state"], &doc["read"]),
         (&json!("refreshing"), &whole)
     );
-    let shown = rig.ingress.risk.check().line();
+    let shown = rig.ingress.docs.risk.check().line();
     assert!(shown.contains("alpha#40"), "{shown}");
     rig.world(|w| w.down.clear());
     rig.clock.advance(chrono::Duration::seconds(30));
     let doc = rig.when(|v| v["state"] == "read").await.value;
     assert_eq!(doc["read"]["refresh"]["causes"], json!(["reconcile"]));
-    assert!(rig.ingress.risk.check().line().starts_with("ok"));
+    assert!(rig.ingress.docs.risk.check().line().starts_with("ok"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -460,16 +486,24 @@ fn figures_change_without_a_restart_and_a_bad_one_changes_nothing() {
         std::fs::write(&file, text).unwrap();
     };
     host("");
-    let risk = risk::Risk::new(&BTreeMap::new(), Figures::default(), Some(file.clone()));
+    let docs = risk::Documents::new(&BTreeMap::new(), Figures::default(), Some(file.clone()));
+    let risk = &docs.risk;
     let line = risk.check().line();
     assert!(line.starts_with("ok") && line.contains("references 64, retry_s 30"));
-    host("[forge.risk]\nreferences=2\n");
-    assert!(risk.check().line().contains("references 2, retry_s 30"));
+    assert!(line.contains("hub_retry_s 1, asks 64, result_bytes 1097728"));
+    host("[forge.risk]\nreferences=2\nhub_retry_s=4\nasks=3\nresult_bytes=5000\n");
+    let line = risk.check().line();
+    assert!(line.contains("references 2, retry_s 30, hub_retry_s 4, asks 3, result_bytes 5000"));
     for bad in [
         "references=0",
         "retry_s=-1",
         "reference=3",
         "references='x'",
+        "hub_retry_s=0",
+        "asks=0",
+        "asks=65",
+        "result_bytes=0",
+        "result_bytes=1097729",
     ] {
         host(&format!("[forge.risk]\n{bad}\n"));
         let line = risk.check().line();

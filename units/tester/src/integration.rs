@@ -104,6 +104,58 @@ async fn builder(p: &Player, files: BTreeMap<String, Vec<u8>>) -> tokio::task::J
     })
 }
 
+/// hgl-ai#3897: the builder's limit can be higher than what a tester takes.
+#[tokio::test]
+async fn a_build_larger_than_the_tester_takes_is_refused_by_size_and_limit() {
+    let e = Examples::new();
+    let p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let contracts = dir.path().join("contracts");
+    Examples::write(&contracts);
+    let cfg = json!({"host":"test-a","root":dir.path(),"contracts":contracts,
+        "build_artifacts_gib":1});
+    let w = Worker::new(Lane::new(serde_json::from_value(cfg).unwrap()).unwrap());
+    let ctx = Ctx {
+        unit: "tester".into(),
+        hub: p.connect("tester"),
+    };
+    w.start(ctx.hub.clone()).await.unwrap();
+    let tester = Tester::new(Contracts::open(&e.roots()).unwrap(), w.clone());
+    let mut built = fixture(&p, "evt.builder.built.v1", "gate-task.json");
+    built["body"]["steps"] =
+        json!([{"name":"pack","status":"pass","artifacts":["artifacts/build/tests.tar"]}]);
+    built["body"]["platform"] = std::env::consts::OS.into();
+    built["body"]["arch"] = std::env::consts::ARCH.into();
+    let hub = p.connect("builder");
+    let mut taken = hub.requests("builder").await.unwrap();
+    let serving = tokio::spawn(async move {
+        while let Some(delivery) = taken.next().await {
+            let d = delivery.unwrap();
+            let m = d.message.as_ref().unwrap();
+            let (from, to) = m.body["bytes"].as_str().unwrap().split_once('-').unwrap();
+            let part = to.parse::<usize>().unwrap() - from.parse::<usize>().unwrap();
+            let data = STANDARD.encode(vec![0; part]);
+            let reply = Reply::value(json!({"size":3u64 << 29,"mode":0o644,"data":data}));
+            hub.answer(m, reply.body(&m.env.id)).await.unwrap();
+            d.ack().await.unwrap();
+        }
+    });
+    let b = build_doc(&p, &built);
+    let name = format!("doc.builder.build.{}", b["id"].as_str().unwrap());
+    p.connect("builder").doc_create(&name, b).await.unwrap();
+    assert_eq!(tester.handle(&ctx, &message(&built)).await, Handled::Done);
+    w.drained().await;
+    let ended = events(&p, "evt.tester.not_run");
+    assert_eq!(ended.len(), 1);
+    let why = ended[0].body["reason"].as_str().unwrap();
+    let want = "artifacts/build/tests.tar (1.5G): this tester takes 1G of one build \
+                (tester.build_artifacts_gib)";
+    assert!(why.contains(want), "{why}");
+    // Refused at the first part.
+    assert_eq!(events(&p, "req.builder.artifact").len(), 1);
+    serving.abort();
+}
+
 #[tokio::test]
 async fn packed_release_reuse_replacement_and_named_runs() {
     let e = Examples::new();

@@ -1,10 +1,10 @@
 //! v2 Check, Level, line and any_fail moved to the kit. Unit-specific
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
-    client::{Host, Policy, Role, Settings, digest, mac},
+    client::{Host, Limits, Policy, Role, Settings, digest, mac},
     components::{self, Local, Units},
     hub, plan, requests,
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, System},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -263,9 +263,15 @@ fn summary(unit: &str, value: &Value) -> Result<Vec<Check>> {
     Ok(checks)
 }
 
-pub(crate) async fn service(hub: &dyn Hub, unit: &str, host: Option<&str>) -> Result<Vec<Check>> {
-    service_within(hub, unit, host, Duration::from_secs(20)).await
+/// A service did not report its health in time.
+#[derive(Debug)]
+struct Silent(u64);
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no health report within {} s", self.0)
+    }
 }
+impl std::error::Error for Silent {}
 
 /// The request waits on the hub until the service takes it.
 pub(crate) async fn service_within(
@@ -279,7 +285,7 @@ pub(crate) async fn service_within(
         draft = draft.host(h);
     }
     let Answer::Reply(m) = hub.request(draft, hub.clock().now() + wait).await? else {
-        anyhow::bail!("missing health")
+        return Err(Silent(wait.as_secs()).into());
     };
     check_sender(&m.env.sender, unit, host)?;
     ensure!(m.body["state"] == "done" && m.env.v == 1, "health refused");
@@ -307,7 +313,21 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
     // A disconnected process can leave a pull behind until its expiry.
     let local = components::watch(before, |unit| components::read(host, &[unit]));
     let mut checks = components::records(&js, s, &local).await?;
-    checks.extend(service_checks(&req, &client, &layout, &hosts, s, local).await?);
+    let reply = js.get_stream("REPLY").await?.cached_info().clone();
+    checks.push(Check::ok(
+        "hub replies",
+        format!(
+            "kept {} s (reply_age_seconds of the hub's profile), {} MiB now",
+            reply.config.max_age.as_secs(),
+            reply.state.bytes >> 20
+        ),
+    ));
+    // What runs under a login of its own is not staged here, and answers all the same.
+    let mut asked = s.clone();
+    for app in components::apart(host) {
+        asked.program.entry(app.into()).or_default();
+    }
+    checks.extend(service_checks(&req, &client, &layout, &hosts, &asked, local).await?);
     Ok(checks)
 }
 
@@ -417,19 +437,30 @@ pub(crate) async fn service_checks(
                     continue;
                 }
             } else if u.per_host && target != &s.host {
-                // As for a worker. An ask would wait in REQ if it is stopped.
-                checks.push(Check::warn(
-                    format!("{target} {}", u.unit),
-                    "remote service unverified, health skipped",
-                    "check the service on its host",
-                ));
-                continue;
+                // An ask to one that is stopped would wait in REQ. Its pull on its own
+                // route shows that it runs, for as long as the hub keeps the pull.
+                if !requests::waits(req, &u.unit, target).await? {
+                    checks.push(Check::warn(
+                        format!("{target} {}", u.unit),
+                        "not seen waiting for requests on the hub, health skipped",
+                        "check the service on its host",
+                    ));
+                    continue;
+                }
             } else {
                 match local(&u.unit) {
                     Local::Running => {}
                     // Its component row says so. An ask would wait in REQ for
                     // its next start.
                     Local::Stopped => continue,
+                    Local::Failed => {
+                        checks.push(Check::fail(
+                            &u.unit,
+                            "not running: it failed, health skipped",
+                            "read the service's log, then start it again",
+                        ));
+                        continue;
+                    }
                     Local::Unsure => {
                         checks.push(Check::fail(
                             &u.unit,
@@ -440,15 +471,23 @@ pub(crate) async fn service_checks(
                     }
                 }
             }
-            let mut result =
-                match service(client, &u.unit, u.per_host.then_some(target.as_str())).await {
-                    Ok(mut checks) => {
-                        components::evidence(&u.unit, &mut checks);
-                        checks
-                    }
-                    Err(e) if crate::offline(&e) => return Err(e),
-                    Err(_) => vec![unavailable(&u.unit)],
-                };
+            let at = u.per_host.then_some(target.as_str());
+            let wait = Duration::from_secs(s.limits.health_seconds.into());
+            let mut result = match service_within(client, &u.unit, at, wait).await {
+                Ok(mut checks) => {
+                    components::evidence(&u.unit, &mut checks);
+                    checks
+                }
+                Err(e) if crate::offline(&e) => return Err(e),
+                Err(e) => vec![match e.downcast_ref::<Silent>() {
+                    Some(silent) => Check::fail(
+                        &u.unit,
+                        format!("{silent} (limits.health_seconds)"),
+                        "read the service's log",
+                    ),
+                    None => unavailable(&u.unit),
+                }],
+            };
             if u.per_host {
                 for check in &mut result {
                     check.name = format!("{target} {}", check.name);
@@ -479,17 +518,19 @@ fn check_help(value: &Value, mut expected: BTreeMap<String, String>) -> bool {
 // CLI and cap currently have no health command. Exercise their supported
 // interfaces and identify the limited probe separately from health.v1.
 fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
+    let time = s.limits.cap_time();
     let (name, args) = if unit == "cap" {
         (
             "cap",
             &[
-                "cap", "2G", "--time", "45s", "--", "/bin/sh", "-c", "exit 0",
+                "cap", "2G", "--time", &time, "--", "/bin/sh", "-c", "exit 0",
             ][..],
         )
     } else {
         ("cli", &["--json", "help"][..])
     };
-    let passed = RealSystem
+    let passed = host
+        .system()
         .run(&cmd.clone().args(args.iter().copied()))
         .is_ok_and(|o| {
             o.ok()
@@ -537,9 +578,10 @@ pub(crate) fn unavailable(unit: &str) -> Check {
 
 pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     let mut unreachable = false;
+    let system = host.system();
     let s = host.checked()?;
     let mut checks = vec![];
-    let disk = RealSystem.run(
+    let disk = system.run(
         &Cmd::new("df")
             .args(["-Pk", &host.home.display().to_string()])
             .bounded_output(8192),
@@ -548,6 +590,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         Some(n) if disk.ok() && n > 0 => Check::ok("disk", format!("{n} GB available")),
         _ => Check::fail("disk", "missing or exhausted", "check free space"),
     });
+    if host.role == Role::Hub {
+        checks.push(crate::store::check(&system, host, &s.limits));
+    }
     if let Ok(limits) = fs::read_to_string("/proc/self/limits")
         && let Some((soft, hard)) = parse_nofile_limits(&limits)
         && soft < hard
@@ -560,7 +605,13 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     }
     if host.role == Role::Hub {
         let units = components::read(host, hub::APPLICATIONS);
-        checks.extend(components::rows(&s, &units));
+        let apart = components::apart(host);
+        checks.extend(components::rows(&s, &units, &apart));
+        checks.extend(
+            apart
+                .iter()
+                .map(|app| crate::console::closed(&system, app, &s.user)),
+        );
         match hub_checks(host, &s, &units).await {
             Ok(mut c) => checks.append(&mut c),
             Err(e) => {
@@ -570,7 +621,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         }
     } else {
         if host.role == Role::Build {
-            checks.extend(mac::rows(&RealSystem, host, &s));
+            checks.extend(mac::rows(&system, host, &s));
         }
         checks.push(Check::warn(
             "services",
@@ -603,15 +654,11 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         });
     }
     checks.extend(crate::isolation::worker_checks(host, &s));
-    checks.extend(crate::tools::checks(&RealSystem, host, &s));
+    checks.extend(crate::tools::checks(&system, host, &s));
     if s.program.contains_key("forge") {
-        checks.extend(main_rules(&RealSystem, host));
-        checks.extend(crate::worker::checks(&RealSystem, host, &s));
+        checks.extend(main_rules(&system, host));
+        checks.extend(crate::worker::checks(&system, host, &s));
     }
-    checks.push(Check::ok(
-        "adaptor limit",
-        format!("{} s (limits.adaptor_seconds)", s.limits.adaptor_seconds),
-    ));
     if s.program.contains_key("bridge") {
         checks.extend(crate::isolation::checks(host, &s));
     }
@@ -634,14 +681,59 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
         {
             continue;
         }
-        let result = RealSystem
+        let result = system
             .run(&cmd.args(["health", "--json"]))
             .ok()
             .filter(|o| matches!(o.code, Some(0 | 1)) && !o.stdout_invalid)
             .and_then(|o| command_summary(unit, &o).ok());
         checks.extend(result.unwrap_or_else(|| vec![unavailable(unit)]));
     }
+    checks.extend(limits(host.role, &s.limits, &host.expired.borrow()));
     Ok((checks, unreachable))
+}
+
+/// The figures in force that act here, and the commands of this run that one ended. The
+/// two of the hub's store are in its own row.
+fn limits(role: Role, limits: &Limits, expired: &[String]) -> Vec<Check> {
+    let shown = |name: &str, figure: u32, what: &str| Check::ok(name, format!("{figure} {what}"));
+    let mut out = vec![
+        shown(
+            "adaptor limit",
+            limits.adaptor_seconds,
+            "s (limits.adaptor_seconds)",
+        ),
+        if expired.is_empty() {
+            shown(
+                "command limit",
+                limits.command_seconds,
+                "s (limits.command_seconds)",
+            )
+        } else {
+            Check::fail(
+                "command limit",
+                expired.join(", "),
+                "see why it hangs, or stage a higher figure",
+            )
+        },
+        shown(
+            "usage age limit",
+            limits.usage_age_seconds,
+            "s (limits.usage_age_seconds)",
+        ),
+        shown(
+            "program limit",
+            limits.program_mib,
+            "MiB (limits.program_mib)",
+        ),
+    ];
+    if role == Role::Hub {
+        out.push(shown(
+            "health limit",
+            limits.health_seconds,
+            "s (limits.health_seconds)",
+        ));
+    }
+    out
 }
 pub(super) fn parse_df(out: &str) -> Option<u64> {
     let line = out.lines().nth(1)?;
@@ -699,6 +791,44 @@ mod tests {
             assert!(!valid(&bad));
         }
         assert!(!valid(&serde_json::json!({"groups":[]})));
+    }
+    #[tokio::test]
+    async fn a_service_that_stays_silent_is_named_with_the_limit_in_force() {
+        let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
+        hub.unit("rules", "rules", false);
+        hub.unit("operator", "operator", false);
+        hub.only("req.rules.health", &["operator"]);
+        let client = hub.connect("operator");
+        let ask = service_within(&client, "rules", None, Duration::from_secs(7));
+        let pass = async {
+            // The question was polled first, so its wait has begun.
+            let now = hgl_ai_kit::Clock::now(&clock);
+            clock.advance(now + Duration::from_secs(8) - now);
+        };
+        let (answer, ()) = tokio::join!(ask, pass);
+        let why = answer.unwrap_err();
+        assert_eq!(why.to_string(), "no health report within 7 s");
+        assert!(why.is::<Silent>());
+    }
+    #[test]
+    fn doctor_shows_the_limits_in_force_and_what_one_ended() {
+        let own = Limits {
+            command_seconds: 90,
+            health_seconds: 30,
+            ..Limits::default()
+        };
+        let lines = |role, expired: &[String]| -> Vec<String> {
+            let rows = limits(role, &own, expired);
+            rows.iter().map(Check::line).collect()
+        };
+        let hub = lines(Role::Hub, &[]);
+        assert!(hub.contains(&"ok   command limit: 90 s (limits.command_seconds)".into()));
+        assert!(hub.contains(&"ok   health limit: 30 s (limits.health_seconds)".into()));
+        assert!(hub.contains(&"ok   program limit: 512 MiB (limits.program_mib)".into()));
+        let seat = lines(Role::Seat, &["df ran out of time after 90 s".into()]);
+        assert!(!seat.iter().any(|l| l.contains("health limit")));
+        let ended = "FAIL command limit: df ran out of time after 90 s; fix: ";
+        assert!(seat.iter().any(|l| l.starts_with(ended)), "{seat:?}");
     }
     #[test]
     fn health_requires_expected_sender_and_successful_exit() {

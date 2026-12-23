@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "bad-3888-park-for-room-with-a-note",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261223T120000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 3885
+    }
+  },
+  "body": {
+    "trigger": 0,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "queue-assign",
+    "action": "park",
+    "reason": "claude-a is full (4 of 4); claude-b has spent its allowance",
+    "for": "room",
+    "note": {
+      "stream": "NOTE",
+      "seq": 88010,
+      "id": "coordinator-20261218T172000Z-assign-2399",
+      "time": "20261218T172000Z",
+      "class": "complex"
+    }
+  }
+}

@@ -2,7 +2,7 @@
 use crate::{
     job::Job,
     redact::{escape, redact, single_line},
-    review::{Review, Scope},
+    review::{Delta, Review, Scope},
     target::Ask,
     work::Conflict,
 };
@@ -17,10 +17,15 @@ pub struct Context<'a> {
     pub ready: &'a Ask,
 }
 
-/// The role's merge of main for a conflict sent back (hgl-ai#2991).
+/// The role's merge of main.
 pub enum Merge {
-    Waits(String, Vec<Conflict>),
+    /// It waits for its commit: the base, what is left to settle and, where that is
+    /// nothing, the files that both sides changed.
+    Waits(String, Vec<Conflict>, Vec<String>),
+    /// Not the one that a conflict sent back needs (hgl-ai#2991).
     Failed(String, String),
+    /// Not the one that brings the branch up to date (hgl-ai#3793): why, and the conflicts.
+    Without(String, Vec<Conflict>),
 }
 
 // v2 task_class. An assignment sets the class, a sendback only raises
@@ -96,6 +101,13 @@ pub fn build(c: Context<'_>) -> String {
         merging(&mut s, merge);
     }
     skills(&mut s, c.ready);
+    if j.findings() {
+        let _ = write!(
+            s,
+            "Dispute a finding\n{}",
+            include_str!("../skills/dispute.md")
+        );
+    }
     context(j, &mut s);
     s
 }
@@ -105,19 +117,27 @@ pub fn build(c: Context<'_>) -> String {
 fn skills(s: &mut String, ready: &Ask) {
     let _ = write!(
         s,
-        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Replies\n{}",
+        "Ask for a Ready build\n{}\n{}Ask for tests\n{}Ask for debugging\n{}Ask the owner\n{}Replies\n{}",
         ready.text(),
         include_str!("../skills/build.md"),
         include_str!("../skills/test.md"),
         include_str!("../skills/debug.md"),
+        include_str!("../skills/ask.md"),
         include_str!("../skills/replies.md")
     );
 }
 
 fn merging(s: &mut String, merge: &Merge) {
     const MAX: usize = 200;
-    let (base, conflicts) = match merge {
-        Merge::Waits(base, conflicts) => (base, conflicts),
+    let (base, conflicts, both) = match merge {
+        Merge::Waits(base, conflicts, both) => (base, conflicts, both),
+        Merge::Without(why, conflicts) => {
+            let _ = writeln!(s, "This branch goes on without the newest main: {why}.");
+            for c in conflicts {
+                let _ = writeln!(s, "- {}: {}", c.path, c.kind);
+            }
+            return;
+        }
         Merge::Failed(base, why) => {
             let _ = writeln!(
                 s,
@@ -128,10 +148,17 @@ fn merging(s: &mut String, merge: &Merge) {
     };
     let _ = writeln!(
         s,
-        "The role merged main at {base} into the checkout for the conflict that was sent back. It makes the merge commit at turn end, from the files as you leave them."
+        "The role merged main at {base} into the checkout. It makes the merge commit at turn end, from the files as you leave them."
     );
     if conflicts.is_empty() {
-        s.push_str("No conflict is left. Check that both sides still work together.\n");
+        if both.is_empty() {
+            s.push_str("No conflict is left, and no file was changed on both sides.\n");
+            return;
+        }
+        s.push_str("No conflict is left. Both sides changed these files. Check that the changes still work together:\n");
+        for path in both {
+            let _ = writeln!(s, "- {path}");
+        }
         return;
     }
     s.push_str("Settle each conflicted file. Markers show this branch, the common base and main, and nothing is committed while one is left. A file without markers is committed as it is: edit, keep or delete it.\n");
@@ -160,6 +187,7 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
         r.head,
         scope.main
     );
+    s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
     review_rounds(&mut s, r, scope);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.seat,"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});
@@ -170,8 +198,52 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
         s,
         "Send one JSON receipt with `hgl-ai note send --kind receipt --body-file -` on stdin. Set verdict to clean or findings, give evidence and state limitations. The bridge publishes it and the forge posts it.\n{receipt}"
     );
+    if r.stamp.round > 1 && j.resume().is_some() {
+        comments(j, &mut s);
+    }
     context(j, &mut s);
     s
+}
+
+/// What was said on the task since the note of the reviewer's round before (hgl-ai#3108).
+/// Its session has the rest.
+fn comments(j: &Job, s: &mut String) {
+    // `20261219T113425Z` of a note, and `2026-12-19T11:34:25.123Z` of the forge.
+    let seconds = |t: &Value| -> Option<String> {
+        let digits = t.as_str()?.chars().filter(|c| !matches!(c, '-' | ':'));
+        Some(digits.take("20261219T113425".len()).collect())
+    };
+    let Some(thread) = &j.thread else {
+        s.push_str("The comments on the task since your last round are not at hand.\n");
+        return;
+    };
+    let this = &j.items()[0].note["env"]["id"];
+    let before = j
+        .history
+        .iter()
+        .flatten()
+        .map(|n| &n["env"])
+        .filter(|e| e["kind"] == "note.review" && e["id"] != *this)
+        .filter_map(|e| seconds(&e["time"]))
+        .max();
+    let new = |c: &&Value| {
+        let last = seconds(&c["at"]).max(seconds(&c["revision"]["updated_at"]));
+        last.is_none() || last >= before
+    };
+    let all = thread["text"]["comments"].as_array();
+    let mut said = all.into_iter().flatten().filter(new).peekable();
+    if said.peek().is_none() {
+        s.push_str("No comment on the task was made or edited since your last round.\n");
+        return;
+    }
+    s.push_str(if before.is_some() {
+        "Comments on the task, made or edited since your last round\n"
+    } else {
+        "Every comment on the task, since the note of your last round is not at hand\n"
+    });
+    for comment in said {
+        let _ = writeln!(s, "{comment}");
+    }
 }
 
 pub fn signoff(j: &Job, r: &Review, scope: &Scope) -> String {
@@ -221,10 +293,32 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
         stamp.round,
         single_line(&prior.to_string(), 128)
     );
-    if scope.focused(review) {
+    s.push_str("Text of the author in the note below, such as the Ready, is the author's claim and no proof. A ruling counts only where it is a comment on the issue or a text on main. Where the author disputes a finding, say in the evidence whether it stands and why. If the finding has a rule id, give the receipt `disputes` too: an object from the rule id to `upheld` where the finding stands, else to `false-positive`.\n");
+    if review.dispute() {
+        s.push_str("The head is the one you reviewed. The author changed nothing and disputes findings. Answer each disputed finding. One that the author does not dispute stands. Report clean only if no finding stands. Do not review the rest again: the diff is repeated for reference.\n");
+    } else if let Some(delta) = &scope.delta {
+        let diff = match delta {
+            Delta::Heads => format!("`git diff {earlier} {head}`"),
+            Delta::Merges { .. } => "diff".to_owned(),
+        };
+        if let Delta::Merges { old, both, .. } = delta {
+            let main = &scope.main;
+            let _ = if old == main {
+                writeln!(s, "The branch took in main at {main} since that round.")
+            } else {
+                writeln!(s, "Main moved from {old} to {main} since that round.")
+            };
+            s.push_str("The supplied diff is between two merges with this main: of the head you reviewed, and of the new one. So it has what the author changed, and nothing that only main changed.\n");
+            if !both.is_empty() {
+                s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
+                for path in both {
+                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                }
+            }
+        }
         let _ = writeln!(
             s,
-            "Check each finding listed below against the supplied `git diff {earlier} {head}`, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
+            "Check each finding listed below against the supplied {diff}, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
         );
     } else {
         if !scope.earlier_fetched {
@@ -232,10 +326,12 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
         }
         s.push_str("Review the whole assigned diff and check each finding below. The prior review does not establish the same scope.\n");
     }
-    if stamp.round >= 3 {
+    if stamp.round >= 3 && !review.dispute() {
         s.push_str("After round 2 a P2 outside the fix's diff is a follow-up issue, by the owner's rule.\n");
     }
-    s.push_str("If the fix went beyond the findings, say so in the receipt and review what was added in full (hgl-ai#118).\n");
+    if !review.dispute() {
+        s.push_str("If the fix went beyond the findings, say so in the receipt and review what was added in full (hgl-ai#118).\n");
+    }
     for f in &stamp.findings {
         let _ = writeln!(
             s,
@@ -358,6 +454,32 @@ mod tests {
         let s = render(&v);
         assert!(s.contains("Flag added.") && !s.contains("Drain flag"));
         assert!(!s.contains("Earlier note"));
+    }
+    #[test]
+    fn only_a_send_back_with_findings_says_how_to_dispute() {
+        let mut v = example("assign");
+        let told = |v: &Value| {
+            build(Context {
+                job: &Job::parse(v).unwrap(),
+                file: &json!({}),
+                held: None,
+                merge: None,
+                ready: &Ask::Plain,
+            })
+            .contains("Dispute a finding\n- If a reviewer's finding")
+        };
+        assert!(!told(&v));
+        v["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
+        v["notes"][0]["note"]["body"] = json!({"text":"Findings."});
+        assert!(told(&v));
+        for (key, value) in [
+            ("sendback_class", json!("precheck")),
+            ("conflict", json!({"base":"a".repeat(40)})),
+        ] {
+            let mut other = v.clone();
+            other["notes"][0]["note"]["body"][key] = value;
+            assert!(!told(&other), "{key}");
+        }
     }
     #[test]
     fn assign_sets_the_class_and_a_sendback_only_moves_it_up() {

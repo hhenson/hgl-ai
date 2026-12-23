@@ -28,14 +28,7 @@ fn linux() -> Peer {
 impl Two {
     fn new() -> Self {
         let e = Examples::new();
-        let rights = e.roots()[0].join("tester/hub.toml");
-        let text = std::fs::read_to_string(&rights).unwrap();
-        let own = "identity = \"tester\"\n";
-        std::fs::write(
-            &rights,
-            text.replace(own, &format!("{own}per_host = true\n")),
-        )
-        .unwrap();
+        Examples::per_host(&e.roots()[0], "tester", true);
         let p = Player::new(&e.roots()).unwrap();
         Self {
             e,
@@ -244,7 +237,9 @@ async fn only_the_owner_ends_replaces_or_finishes_a_run() {
     w.finish(h.as_ref(), OLD, &Err(anyhow::anyhow!("ended")))
         .await
         .unwrap();
-    w.run_job(h.clone(), OLD, &Cancel::default()).await.unwrap();
+    w.run_job(h.clone(), OLD, &Cancel::default(), &Default::default())
+        .await
+        .unwrap();
     assert_eq!(two.p.hub.writes().len(), writes);
     assert!(two.p.hub.stored().is_empty());
 }

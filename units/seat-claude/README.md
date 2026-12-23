@@ -27,11 +27,92 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 | `program` | `claude` on `PATH` | |
 | `host` | the host name | a usage record's `host` |
 | `max_line` | 16 MiB | the longest line of the CLI's output kept |
-| `usage_timeout` | `2m` | one usage or version probe |
+| `usage_timeout` | `2m` | one usage or version probe, one renewal, or one question for its account |
+| `renew_before` | `30m` | how long before its end a login's sign-in is renewed, at most `4h` |
+| `usage_every` | `15m` | the bridge's `usage_every_s`: set both |
+| `keep_transcripts` | `14d` | how long the transcript of an ended task is kept |
+
+Each command reads the file afresh. `renew_before` is at least `usage_every`,
+`usage_timeout` and 5 minutes together (22m), or no reading of the bridge comes before a
+worker's CLI renews by itself. A bad value stops no worker: the default is in force, or
+that least where it is more. `health` shows the value in force, the least, and what is
+wrong with the ones written.
 
 A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<number>`.
-It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and links the login's saved
-credentials, so a binding signs in as its login and holds no other binding's session.
+It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and holds a copy of the
+login's saved credentials, so a binding signs in as its login and holds no other binding's
+session.
+
+## The transcript of an ended task
+
+`forget` moves the CLI's `projects/` of the binding to
+`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the copy
+of the sign-in too (hgl-ai#3765). A person reads the `.jsonl` files there. No run continues
+them, and links that a worker left among them are gone.
+
+- `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or longer. The
+  bridge calls `usage` for each login every 15m. A new time holds for what is there already;
+  `0d` keeps nothing.
+- With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
+  `health` shows both.
+- An earlier version refuses the key and deletes none of these: before a roll back, take the
+  key out of the host file and remove `sessions/.ended/`.
+
+## One sign-in for a login's bindings
+
+A sign-in lasts 8 hours. The CLI (2.1.354) renews it from 5 minutes before its end, by a
+file renamed over `.credentials.json`, and that uses the old refresh token up. A run in
+`cap`'s sandbox can write its binding's directory alone, so what it renews stays there
+until a command outside does the rest (hgl-ai#3797, `src/claude/renewal.rs`).
+
+- `where`, `usage` and `forget` do it under one lock per login, and so does `run` where it
+  is not in a sandbox. They give the login's file to every binding, each in one step.
+- A binding's copy is only an offer: a worker can write anything there, also a far end
+  (hgl-ai#3826). One that says it is newer is renewed by the vendor first, outside the
+  sandbox, and what comes of that is the login's. A refused one changes nothing and is
+  overwritten. While the vendor does not answer the offer stays, and `forget` refuses to
+  delete its binding.
+- `where` and `usage` also renew a login once that ends within `renew_before`. A renewal is
+  `claude auth status` in `<login>/renewal`, with a copy that says it has ended.
+- A running CLI reads its file again before each request, so a worker goes on under the
+  new sign-in, also when the old access token is no longer good.
+- The copy is no link. `cap` would grant the link's target by its inode, and a running
+  worker could not read the file that takes its place. Do not put a link back.
+- `.renewal.refused` holds the hashes of the refresh tokens that the vendor refused, which
+  are not tried again. A login with no `.credentials.json` is signed out, and no copy
+  changes that. One whose file is cleared, empty or cut off is signed in from a binding.
+- `seat-claude login` gives the new sign-in to every binding, whatever it holds.
+- A login is bound to the account of its sign-in (hgl-ai#3835): `.renewal.account` in its
+  directory, which no worker can write, holds a fingerprint of the vendor's two ids
+  (`organizationUuid`, `accountUuid`).
+  - What the vendor renewed of an offer must name that account. Another one is refused, the
+    offer is overwritten, and a warning says so without a name. The login's own renewal is
+    not checked: no worker can write that file.
+  - The name is the vendor's answer to `claude -p /usage` in `<login>/renewal.offer`, which
+    the CLI writes to `.claude.json` (`oauthAccount`). `claude auth status` there names
+    nobody: it only reads that file (2.1.354).
+  - With no name the renewed sign-in stays in `renewal.offer`, neither taken nor lost, and
+    each command asks again. Until then no other offer is renewed. It goes once the login
+    has a newer one.
+  - A login without a record is bound, with a warning, to the account it has at the first
+    command. If that is the wrong one, `seat-claude login` repairs it.
+  - `seat-claude login` binds the login anew, also to another account. Do not sign in with
+    `claude auth login` in its directory: the record would stay the old account's.
+
+Roll back to a version before hgl-ai#3804, whose bindings need links, in this order:
+
+1. Stop the bridge and end every Claude worker. One started here cannot read a link.
+2. Run `seat-claude usage --account A` for each account.
+3. Remove each binding's copy that is the login's, in each login's directory:
+   `for c in sessions/*/.credentials.json; do cmp -s .credentials.json "$c" && rm "$c"; done`
+   A copy that is left holds a sign-in that the login has not: go back to 2.
+4. Remove `sessions/*/.credentials.json.hgl`, `.credentials.json.hgl`, `renewal/`,
+   `renewal.offer/`, `.renewal.account`, `.renewal.lock` and `.renewal.refused` there, and `renew_before` and `usage_every` from
+   the host file: an earlier version refuses a key it does not know.
+5. Install the earlier version and start the bridge. Its `where` makes each link.
+
+In `cap` a binding that keeps its copy under the earlier version ends "not signed in".
+Without a sandbox it runs on that copy until the next renewal, which reaches no other.
 
 ## MCP servers
 
@@ -174,7 +255,7 @@ from the credentials that would override a login; a login is placed by its accou
 - `--capture` writes v2's `Captured` to `<binding dir>/captures/<uuid>.json`, and the
   result line names it as `capture` (#2395). run.v1 names no field for it, and the
   adaptor keeps the file in the binding directory even when given `HGL_AI_TASK_DIR`.
-- For #2450, on the real CLI: that it refreshes credentials through the link, signs in
-  without a terminal, and finds a session moved into its cwd's project for `--resume`.
+- For #2450, on the real CLI: that it signs in without a terminal, and finds a session
+  moved into its cwd's project for `--resume`.
 - On macOS a login's own directory is not available (v2: login profiles need Linux).
 - `recipe.toml` and `tests.toml` have no settled format yet.

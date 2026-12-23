@@ -2,7 +2,9 @@
 //! to the processes that take deliveries.
 use anyhow::{Result, ensure};
 use async_nats::jetstream::{
+    Context,
     consumer::{AckPolicy, Info},
+    context::ConsumerInfoErrorKind,
     stream::Stream,
 };
 use futures::TryStreamExt;
@@ -58,6 +60,17 @@ fn overlaps(c: &Info, unit: &str) -> bool {
         may_match(&cfg.filter_subject)
     } else {
         cfg.filter_subjects.iter().any(|f| may_match(f))
+    }
+}
+
+/// Whether the `unit` of `host` waits for requests, as the hub sees it. Before its first
+/// start it has no reader.
+pub async fn waits(req: &Stream, unit: &str, host: &str) -> Result<bool> {
+    let name = format!("{}~{host}", request_consumer(unit));
+    match req.consumer_info(&name).await {
+        Ok(reader) => Ok(reader.num_waiting > 0),
+        Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -146,13 +159,17 @@ pub fn diagnose(
 // Called with the installer lock and only after the old principals have lost
 // access. External effects cannot be inferred from an empty work queue. The
 // operator must attest them separately, including on retry.
-async fn retirement(req: &Stream) -> Result<Vec<Info>> {
+//
+// A worker that never ran has no reader yet. One that ran left state, and has lost its
+// shared reader if that is missing.
+async fn retirement(js: &Context, req: &Stream) -> Result<Vec<Info>> {
     let rows = readers(req).await?;
     let mut obsolete = vec![];
     for unit in WORKERS {
         let shared = request_consumer(unit);
         ensure!(
-            rows.iter().any(|c| c.name == shared),
+            rows.iter().any(|c| c.name == shared)
+                || (unread(&rows, unit) && !crate::components::written(js, unit).await?),
             "missing shared reader"
         );
         for c in &rows {
@@ -189,10 +206,17 @@ async fn retirement(req: &Stream) -> Result<Vec<Info>> {
     Ok(obsolete)
 }
 
-pub async fn retire(req: &Stream) -> Result<()> {
-    for old in retirement(req).await? {
+/// Whether both workers are drained and nothing waits for them, before their settings
+/// leave the singletons. It changes nothing.
+pub async fn settled(js: &Context) -> Result<()> {
+    let req = js.get_stream(REQUESTS).await?;
+    retirement(js, &req).await.map(drop)
+}
+
+pub async fn retire(js: &Context, req: &Stream) -> Result<()> {
+    for old in retirement(js, req).await? {
         ensure!(
-            retirement(req)
+            retirement(js, req)
                 .await?
                 .iter()
                 .any(|c| c.name == old.name && c.created == old.created),
@@ -203,7 +227,10 @@ pub async fn retire(req: &Stream) -> Result<()> {
             "consumer retirement failed"
         );
     }
-    ensure!(retirement(req).await?.is_empty(), "legacy reader restarted");
+    ensure!(
+        retirement(js, req).await?.is_empty(),
+        "legacy reader restarted"
+    );
     Ok(())
 }
 
@@ -352,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn singleton_health_keeps_builder_results_with_absent_or_unready_tester() -> Result<()> {
-        let layout = crate::hub::contracts()?;
+        let layout = crate::hub::workers(false)?;
         let hub = LaidOut::start(&layout, &["operator", "builder"]).await;
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let builder = hub.connect("builder", Arc::new(UtcClock)).await?;
@@ -445,14 +472,75 @@ mod tests {
         }
     }
 
+    // The hub sees which bridge of another host waits. An ask to the other would stay.
+    #[tokio::test]
+    async fn the_running_bridge_of_another_host_is_asked_and_a_stopped_one_is_not() -> Result<()> {
+        let layout = crate::hub::contracts()?;
+        let all = ["operator", "bridge.one", "bridge.two", "bridge.three"];
+        let hub = LaidOut::start(&layout, &all).await;
+        let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
+        let two = hub.connect("bridge.two", Arc::new(UtcClock)).await?;
+        // That of `two` ran before. That of `three` never did.
+        drop(two.requests("bridge").await?);
+        let req = hub.admin().get_stream(REQUESTS).await?;
+        let hosts = ["one", "two", "three"].map(str::to_owned);
+        let mut settings = crate::client::Settings::default();
+        settings.host = "one".into();
+        settings.program.insert("bridge".into(), String::new());
+        let ask = || {
+            let stopped = |_: &str| Local::Stopped;
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, stopped)
+        };
+        let waits = async || -> Result<u64> {
+            Ok(hub
+                .admin()
+                .get_stream(REQUESTS)
+                .await?
+                .cached_info()
+                .state
+                .messages)
+        };
+        let skipped = |checks: &[Check]| -> Vec<String> {
+            let warned = checks
+                .iter()
+                .filter(|c| c.detail.contains("not seen waiting"));
+            warned.map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(skipped(&ask().await?), ["two bridge", "three bridge"]);
+        assert_eq!(waits().await?, 0);
+
+        let subject = "_req.bridge.two.health".to_owned();
+        let mut stream = waiting_pull(hub.admin(), &req, "req_bridge~two", subject).await?;
+        let doctor = ask();
+        tokio::pin!(doctor);
+        let d = tokio::select! {
+            out = &mut doctor => anyhow::bail!("the bridge was not asked: {:?}", out?),
+            d = stream.try_next() => d.unwrap().context("missing delivery")?,
+        };
+        let place = hgl_ai_kit::Place::new(REQUESTS, d.info().unwrap().stream_sequence);
+        let m = hgl_ai_kit::hub::Message::decode(&d.payload, place).map_err(anyhow::Error::msg)?;
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
+        ))?;
+        let answer = serde_json::json!({"id": m.env.id, "state": "done", "value": value});
+        two.answer(&m, answer).await?;
+        d.double_ack().await.unwrap();
+        let checks = doctor.await?;
+        // Its own report, with the check that fails there.
+        let failed = checks.iter().find(|c| c.name == "two bridge forge");
+        assert_eq!(
+            failed.map(|c| c.level),
+            Some(hgl_ai_kit::Level::Fail),
+            "{checks:?}"
+        );
+        assert_eq!(skipped(&checks), ["three bridge"]);
+        assert_eq!(waits().await?, 0);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn stopped_singletons_block_both_hosts_until_retired() -> Result<()> {
-        let mut layout = crate::hub::contracts()?;
-        for u in &mut layout.units {
-            if WORKERS.contains(&u.unit.as_str()) {
-                u.per_host = true;
-            }
-        }
+        let layout = crate::hub::workers(true)?;
         let hosts = ["one".to_owned(), "two".to_owned()];
         let hub = LaidOut::start(
             &layout,
@@ -490,7 +578,7 @@ mod tests {
         let stopped = crate::doctor::service_checks(
             &req,
             &operator,
-            &crate::hub::contracts()?,
+            &crate::hub::workers(false)?,
             &hosts,
             &staged,
             |_| Local::Running,
@@ -519,7 +607,7 @@ mod tests {
         js.publish("_req.tester.one.ask.run", "wait".into())
             .await?
             .await?;
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         assert_eq!(readers(&req).await?.len(), 4);
         let consumer = req
             .get_consumer::<pull::Config>("req_tester~")
@@ -534,10 +622,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         msg.double_ack().await.map_err(|_| anyhow::anyhow!("ack"))?;
         // Crash after just the first deletion. The shared durables survive.
-        let first = retirement(&req).await?.remove(0);
+        let first = retirement(js, &req).await?.remove(0);
         req.delete_consumer(&first.name).await?;
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let config = crate::client::stage_workers(&layout)?;
@@ -563,16 +651,16 @@ mod tests {
             .unwrap()
             .trim_end_matches('~');
         req.delete_consumer(&request_consumer(unit)).await?;
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         req.create_consumer(singleton(unit, false)).await?;
         let mut foreign = singleton(unit, true);
         foreign.durable_name = Some("unknown".into());
         req.create_consumer(foreign).await?;
         assert!(diagnose(&readers(&req).await?, unit, &hosts, true).is_err());
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         req.delete_consumer("unknown").await?;
-        retire(&req).await?;
-        retire(&req).await?;
+        retire(js, &req).await?;
+        retire(js, &req).await?;
         for unit in WORKERS {
             for host in &hosts {
                 let client = hub
@@ -642,7 +730,7 @@ mod tests {
         Ok(())
     }
 
-    use anyhow::Context;
+    use anyhow::Context as _;
 
     #[tokio::test]
     async fn removal_preserves_other_hosts_and_shared_work() -> Result<()> {

@@ -18,6 +18,9 @@ read are [below](#workers-in-place-of-standing-seats).
 for each task and a timeline behind it (hgl-ai#2449). It rests on the workers above and
 is read [below](#the-fleet-seen-by-task).
 
+**Agreed by the owner, 2026-12-23:** a chat with the system, on [page 9](9-chat.md)
+(hgl-ai#3857). Pages 2, 3, 4 and 7 have it.
+
 **v3 starts from [`design/`](../README.md).** `design/` is the reference: a good starting
 point that is itself not yet agreed. The code is not the design. It is where `design/` has
 not yet been reached. So v3 keeps what holds in `design/`, draws again what does not, and
@@ -55,7 +58,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Fourteen sequence diagrams.
+4. [The key workflows](4-workflows.md). Sixteen sequence diagrams.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -64,6 +67,8 @@ The owner asked for this on 2026-12-18:
 8. [The rehearsal, v3's hub and the switch](8-rehearsal-and-switch.md). It followed the
    agreement. The owner decided its four choices on 2026-12-18 (hgl-ai#2413), and the
    architect read the rest (hgl-ai#2417).
+9. [The chat with the system](9-chat.md). The role that answers the owner, the one gate for
+   what it may do, search, and the order in which it is built.
 
 ## Against the owner's standing priorities
 
@@ -82,12 +87,12 @@ From hgl-ai#2356, 2026-12-18.
 - **Kept.** The mission, the objectives O1 to O8, the seven lines that always hold (the
   third with the tester named, the fourth with the operator's override and the sixth with
   one gap, all stated), and the thirteen parts of the system diagram. Of the 133 numbered
-  features and requirements, 103 hold in v3 as `design/` writes them.
+  features and requirements, 101 hold in v3 as `design/` writes them.
 - **Added.** What `design/` does not have: a unit is also the unit of build, test and
   deploy; contracts are schemas with examples; one change touches one unit; the whole is
   proven at a rehearsal. Thirteen units are added. Eleven of them are work that `design/`
   describes inside a component page, and two are new: **kit** and **checks**.
-- **Drawn again.** Thirty features, which are these nine matters:
+- **Drawn again.** Thirty-two features, which are these ten matters:
 
 | `design/` | v3 | Why |
 | --- | --- | --- |
@@ -100,6 +105,7 @@ From hgl-ai#2356, 2026-12-18.
 | A seat stands: a model set by configuration, under a name, which waits for work. A review starts fresh each round, in a fresh worktree. | A worker is bound to one task and cleared with it. The coordinator chooses its account and model for that task, inside the account's limit, and starts a task only inside the fleet's one count of tasks in hand. One reviewer keeps its context for a pull request, and reads the task's one tree in its turn. The control seats still stand. | The owner's decision of 2026-12-19 (hgl-ai#2445): no seat is tied to an account "just in case". |
 | A release is a landing: the version change goes through the gate. | A release publishes a landed commit, once every unit's whole recipe has passed there. No version is bumped by hand. | A unit's version is its commit. |
 | An owner's decision is not a rule until it is recorded on the forge. | A change to the rules document takes effect at once and is recorded on the forge just after. A record that fails is tried again and reported. | A hold must work in one step, also when the forge is slow or down. |
+| Slack equals the console. What the owner says that is not about design reaches the controller. | Both show the same threads, but what changes something is tapped on the page only. The deputy, a role of its own, answers the owner. | The owner's decision of 2026-12-23 (hgl-ai#3857). Slack has no passkey, so a tap there does not prove who tapped. |
 
 Three pages change form. Review is a workflow across units, with every feature of the
 review page kept but review 5, which names the builder for the tests. The seats page

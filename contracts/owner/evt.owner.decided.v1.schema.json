@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.owner.decided: a decision of the owner in one line, its correction, or its strike. New (#3947); v2 has no such event. The owner unit publishes it on `evt.>` once doc.owner.thread has the decision; the forge adaptor writes it on its issue. An answer to a question keeps evt.owner.answer and has none of these.",
+  "type": "object",
+  "required": ["id", "thread", "what", "line", "by"],
+  "properties": {
+    "id": { "description": "The decision's id in its thread. A correction and a strike have the id of the decision that they are of.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+    "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" },
+    "what": { "type": "string", "enum": ["decided", "corrected", "struck"] },
+    "line": { "description": "The decision in one line: as it holds now; for `struck`, as it was.", "type": "string", "minLength": 1, "maxLength": 300, "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$" },
+    "by": { "description": "Who wrote the line: `owner`, `operator` or a seat, as it is written. The line is not the owner's own words unless it is `owner`.", "type": "string", "minLength": 1 },
+    "issue": { "description": "The issue it is about, `repo#n`. Absent: the thread states none, and the reader does not choose one from the thread.", "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$" },
+    "was_issue": { "description": "Only for `corrected`, where the correction changes the issue: the issue it was about.", "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$" },
+    "message": {
+      "description": "The owner's own message that it rests on, whole, to be quoted apart from the line.",
+      "type": "object",
+      "required": ["id", "text", "at"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+        "text": { "type": "string" },
+        "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+        "handle": { "type": "string" }
+      }
+    },
+    "replaces": {
+      "description": "The older decision that this one replaces, with its thread.",
+      "type": "object",
+      "required": ["thread", "id"],
+      "properties": { "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" }, "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" } }
+    }
+  },
+  "oneOf": [
+    { "properties": { "what": { "const": "corrected" } } },
+    { "properties": { "what": { "enum": ["decided", "struck"] }, "was_issue": { "description": "Not here.", "enum": [] } } }
+  ]
+}

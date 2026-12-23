@@ -343,6 +343,49 @@ async fn a_base_changed_in_the_second_of_a_text_edit_is_stated_too() {
     assert_eq!(edits[0].body["revision"], edits[1].body["revision"]);
 }
 
+/// The comparison of the binding is against main, and the opening that a start
+/// states replaces none (hgl-ai#3744).
+#[tokio::test(start_paused = true)]
+async fn a_base_changed_while_the_adaptor_was_down_is_stated_once_at_the_start() {
+    for (base, heard, expected) in [
+        ("next", false, vec!["opened", "edited", "read"]),
+        // Its webhook came before the stop.
+        ("next", true, vec!["opened", "read"]),
+        ("main", false, vec!["opened", "read"]),
+    ] {
+        let mut rig = Rig::bound().await;
+        rig.pull(|p| {
+            p["title"] = json!("Task");
+            p["body"] = json!("Refs #12");
+            p["base"]["ref"] = json!(base);
+            p["updated_at"] = json!(LATER);
+        });
+        if heard {
+            rig.edited(json!({"ref": {"from": base}})).await;
+        }
+        let before = rig.events().len();
+        rig.restart().await;
+        let events = rig.events().split_off(before);
+        assert_eq!(kinds(&events), expected, "{base} {heard}");
+        assert!(events[0].body.get("files").is_none());
+        if let Some(edit) = events
+            .iter()
+            .find(|m| m.body["kind"] == "pull-request-edited")
+        {
+            assert_eq!(edit.body["base_changed"], true);
+            let about = edit.env.about.as_ref().unwrap();
+            assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
+            let dir = contracts();
+            let errors =
+                contract::check(&[dir.path().to_owned()], "evt.forge.pr.v1", &edit.to_json());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        // The next start finds nothing new.
+        rig.restart().await;
+        assert_eq!(rig.events().len(), before + expected.len());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_moved_or_closed_during_the_read_is_not_published() {
     fn edit(f: &mut Forge, change: impl FnOnce(&mut Value)) {
@@ -528,6 +571,41 @@ async fn an_explicit_read_publishes_once_for_each_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_reads_that_come_before_the_worker_takes_one_have_a_read_each() {
+    for fails in [false, true] {
+        let mut rig = Rig::bound().await;
+        rig.work.abort();
+        let hub = rig.ingress.hub.clone();
+        // The last one repeats a request that still waits.
+        for id in ["first", "second", "first"] {
+            let repo = rig.ingress.repos.values().next().unwrap();
+            let read = rig.ingress.read(hub.as_ref(), repo, 40, Some(id));
+            read.await.unwrap();
+        }
+        let before = ["opened", "read", "opened", "opened"];
+        assert_eq!(kinds(&rig.events()), before);
+        if fails {
+            rig.pull(|p| p["draft"] = Value::Null);
+        }
+        rig.work = working(&rig.ingress);
+        rig.idle().await;
+        if fails {
+            // A read that found no answer loses none of them.
+            assert_eq!(kinds(&rig.events()), before);
+            rig.pull(|p| p["draft"] = json!(false));
+            rig.later(30).await;
+        }
+        let events = rig.events();
+        assert_eq!(kinds(&events[..4]), before, "{fails}");
+        assert_eq!(kinds(&events[4..]), ["read", "read"], "{fails}");
+        assert_ne!(events[4].env.id, events[5].env.id);
+        // Both are answered: the next read is one of the period.
+        rig.later(300).await;
+        assert_eq!(rig.events().len(), 6, "{fails}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_binding_that_is_not_saved_gives_no_task() {
     let rig = Rig::new();
     rig.forge(|f| f.lose_reply = true);
@@ -535,7 +613,13 @@ async fn a_binding_that_is_not_saved_gives_no_task() {
     assert!(matches!(apply(&rig.ingress, &msg).await, Handled::Stuck(_)));
     let hub = rig.ingress.hub.clone();
     // The risk document holds it from before it is saved.
-    drop(rig.ingress.risk.bind(hub.as_ref(), "demo", 40, 12).await);
+    drop(
+        rig.ingress
+            .docs
+            .risk
+            .bind(hub.as_ref(), "demo", 40, 12)
+            .await,
+    );
     rig.hook("opened").await;
     assert_eq!(issue_of(&rig.reads()[0]), None);
 }

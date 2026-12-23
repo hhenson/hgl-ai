@@ -9,7 +9,8 @@ row read by `coordinator/src/rotation.rs`.
   `evt.usage.override` via `override-record.v1`).
 - Commands: `hgl-ai usage serve`, `show [--all]`, `label ACCOUNT LABEL`,
   `forget ACCOUNT` (`collect` belongs to the bridge and seat adaptors), and
-  `override` (below).
+  `override` (below). `hgl-ai usage` alone prints the usage text and exits 2; the
+  program with no words at all serves.
 
 ## Ways out
 

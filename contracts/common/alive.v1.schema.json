@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "alive.v1: the value of `doc.<unit>.alive.<host>`: that a service of the unit runs on that host (hgl-ai#3880, hgl-ai#3889). The kit writes it at the start and again every `every_s` seconds. A service has stopped, or cannot reach the hub, where `at` is older than three times `every_s`. `<host>` stands in the key in key-token.v1's form. No event tells of it: a service that has died sends none. New: v2 has no such record.",
+  "properties": {
+    "unit": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "The unit."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The host it runs on, as its `up.v1` has it."
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The unit's version: `running_version` of its `up.v1`."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "The process's instance id: the `id` of its `up.v1`. Another id is another start."
+    },
+    "started_at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When the process started, UTC: `started_at` of its `up.v1`."
+    },
+    "at": {
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$",
+      "description": "When this was written, UTC."
+    },
+    "every_s": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many seconds lie between two writes, by the setting in force."
+    }
+  },
+  "required": [
+    "unit",
+    "host",
+    "version",
+    "id",
+    "started_at",
+    "at",
+    "every_s"
+  ]
+}

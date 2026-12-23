@@ -161,13 +161,15 @@ impl Drop for Fleet {
 
 fn memory(clock: impl Clock + 'static) -> MemoryHub {
     let hub = MemoryHub::new(Arc::new(clock));
+    let builder = include_str!("../../../../contracts/builder/hub.toml");
+    let tester = include_str!("../../../../contracts/tester/hub.toml");
     for text in [
+        &jetstream::scoped(builder, false),
+        &jetstream::scoped(tester, false),
         include_str!("../../../../contracts/common/hub.toml"),
         include_str!("../../../../contracts/lander/hub.toml"),
         include_str!("../../../../contracts/coordinator/hub.toml"),
         include_str!("../../../../contracts/rules/hub.toml"),
-        include_str!("../../../../contracts/builder/hub.toml"),
-        include_str!("../../../../contracts/tester/hub.toml"),
         include_str!("../../../../contracts/forge/hub.toml"),
         include_str!("../../../../contracts/bridge/hub.toml"),
         include_str!("../../../../contracts/owner/hub.toml"),
@@ -541,13 +543,17 @@ async fn answer_gate(
     run["recipe_rev"] = json!(recipe_rev(tests));
     if let Some(rows) = ran {
         run["steps"] = rows;
+        run["test_plan"] = built["test_plan"].clone();
     }
     if work == Work::TestsFail {
         run["status"] = json!("fail");
         run["steps"][0]["status"] = json!("fail");
     }
     let mut verdict = run.clone();
-    verdict.as_object_mut().unwrap().remove("asked");
+    // The tester's record has these, its verdict does not.
+    for k in ["asked", "test_plan"] {
+        verdict.as_object_mut().unwrap().remove(k);
+    }
     verdict["word"] = run["status"].clone();
     tester
         .doc_create(&format!("doc.tester.run.{run_id}"), run)
@@ -567,7 +573,17 @@ fn recipe_rev(text: &str) -> u64 {
 
 #[tokio::test]
 async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
-    let live = jetstream::start().await?;
+    lands_through_its_gate(false).await
+}
+
+/// hgl-ai#3839: the build of one host, tested on another.
+#[tokio::test]
+async fn an_ask_lands_through_the_gate_of_two_hosts_on_jetstream() -> Result<()> {
+    lands_through_its_gate(true).await
+}
+
+async fn lands_through_its_gate(per_host: bool) -> Result<()> {
+    let live = jetstream::start_as(per_host).await?;
     let clock = ScriptedClock::at_epoch();
     let mut hubs = std::collections::BTreeMap::<String, Arc<NatsHub>>::new();
     for who in [
@@ -580,7 +596,9 @@ async fn an_ask_lands_through_its_gate_on_jetstream() -> Result<()> {
         "forge",
         "bridge.host-a",
     ] {
-        let hub = live.connect(who, Arc::new(clock.clone())).await?;
+        let id = jetstream::identity(who, per_host);
+        let hub = live.connect(&id, Arc::new(clock.clone())).await?;
+        assert_eq!(hub.identity(), id);
         hubs.insert(who.into(), Arc::new(hub));
     }
     let connect: Connect = Box::new(move |who| hubs[who].clone());
@@ -1997,6 +2015,82 @@ async fn a_review_under_unusable_rules_is_not_shown_as_a_missing_one() -> Result
 }
 
 #[tokio::test]
+async fn a_shorter_review_text_acts_on_the_running_lander() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let rules = fleet.hub("rules");
+    let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+    let mut doc = earlier_credit_rules()?;
+    let stage = &mut doc["review"]["rule"][0]["path"][0]["stage"][0];
+    stage["reviewer"] = json!({"model":["a-model-that-nobody-runs"]});
+    rules.doc_update("doc.rules.rules", doc, old).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let review = |hub: &MemoryHub, text: &str| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| {
+            let (status, why) = row(&m, 2);
+            status == "missing" && why.contains(text)
+        })
+    };
+    until(&lander, &hub, |hub| {
+        review(hub, "is not one of a-model-that-nobody-runs")
+    })
+    .await;
+
+    fleet.figures("review_value_bytes=16")?;
+    assert!(health(&fleet).await?.contains("review_value_bytes 16,"));
+    fleet.clock.advance(seconds(40));
+    // The status is ASCII: a space stands for the mark of the cut.
+    until(&lander, &hub, |hub| {
+        review(hub, "is not one of a-model-that- ")
+    })
+    .await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+/// Two stages and a receipt for each need two assignments.
+#[tokio::test]
+async fn a_raised_search_limit_lets_the_running_lander_land() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let rules = fleet.hub("rules");
+    let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+    let mut doc = earlier_credit_rules()?;
+    let stages = &mut doc["review"]["rule"][0]["path"][0]["stage"];
+    let mut second = stages[0].clone();
+    second["id"] = json!("second");
+    stages.as_array_mut().unwrap().push(second);
+    rules.doc_update("doc.rules.rules", doc, old).await?;
+    let mut facts = fleet.facts().await?;
+    let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+    let other = second_review(clean.unwrap(), "other-clean", 21, "clean")?;
+    facts.push(other);
+    fleet.publish(&facts).await?;
+    fleet.figures("review_search_limit=1")?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| {
+            let (status, why) = row(&m, 2);
+            status == "missing" && why.contains("search limit of 1 assignments")
+        })
+    })
+    .await;
+    assert!(health(&fleet).await?.contains("review_search_limit 1,"));
+
+    fleet.figures("review_search_limit=2")?;
+    assert!(health(&fleet).await?.contains("review_search_limit 2,"));
+    fleet.clock.advance(seconds(40));
+    until(&lander, &hub, |hub| ended(hub) || landed(hub)).await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_writers_own_clean_receipt_answers_no_finding() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
     let mut facts = fleet.facts().await?;
@@ -2107,7 +2201,8 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
 }
 
 /// #3526: a later clean that saw another `main` answers no finding where the stage needs
-/// the current one, and the ask waits for the next review.
+/// the current one. The status shows the review as missing (#3551), and the ask waits for
+/// the next one.
 #[tokio::test]
 async fn a_finding_answered_on_another_main_waits_for_a_review_of_this_one() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
@@ -2129,10 +2224,13 @@ async fn a_finding_answered_on_another_main_waits_for_a_review_of_this_one() -> 
     fleet.ask("coordinator", fleet.landing()).await?;
     until(&lander, &hub, |hub| {
         let last = stated(hub, STATUS).pop();
-        last.is_some_and(|m| row(&m, 2).0 == "holds" && row(&m, 4).0 != "holds")
+        last.is_some_and(|m| row(&m, 2).1.contains("after the findings at EVT "))
     })
     .await;
     let last = stated(&hub, STATUS).pop().unwrap();
+    // With line 1 unmet too, the coordinator takes the review as not judged.
+    assert_eq!(row(&last, 1).0, "holds", "{}", last.body);
+    assert_eq!(row(&last, 2).0, "missing", "{}", last.body);
     let (status, why) = row(&last, 4);
     assert_eq!(status, "missing");
     assert!(why.starts_with("review findings at EVT "), "{why}");

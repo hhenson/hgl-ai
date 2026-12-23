@@ -2,10 +2,11 @@
 //! reviewed entry point is an input, never a command line from the profile.
 mod launch;
 pub(crate) mod mac;
+mod pins;
 use crate::{
     files,
     managed::Managed,
-    sys::{Cmd, RealSystem, System, shell_quote},
+    sys::{Cmd, RealSystem, System, Within, shell_quote},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -22,11 +23,13 @@ use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unli
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Keep a secret that `install landing` made. An existing file stays, and this
@@ -67,29 +70,127 @@ pub struct Stage {
     tree: Option<Tree>,
     #[serde(default)]
     skills: BTreeMap<String, Policy>,
-    limits: Option<Limits>,
+    limits: Option<Figures>,
     /// The workers' forge user, from `install landing` alone.
     worker: Option<crate::worker::Worker>,
     /// The contract tree of the workers' build, in a Mac's build home.
     contracts: Option<Policy>,
 }
-/// Figures of the host that the owner can stage. Each command reads those in force.
+/// Figures of the host that the owner can stage. Each command reads those in force. All but
+/// the first are written only where staged, so that an installer from before them reads the
+/// rest.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// How long an adaptor's `describe` or `usage` may run. The adaptor must end its CLI itself:
     /// a CLI outlives an adaptor that is killed first, and keeps the account's login.
     pub adaptor_seconds: u32,
+    /// How long any other command may run.
+    #[serde(skip_serializing_if = "is_command")]
+    pub command_seconds: u32,
+    /// How long doctor waits for a service's health report.
+    #[serde(skip_serializing_if = "is_health")]
+    pub health_seconds: u32,
+    /// The oldest reading of a login's usage that doctor accepts.
+    #[serde(skip_serializing_if = "is_usage_age")]
+    pub usage_age_seconds: u32,
+    /// The largest program or manifest that stage takes.
+    #[serde(skip_serializing_if = "is_program")]
+    pub program_mib: u32,
+    /// From how full the hub's store is doctor warns, and from where it fails.
+    #[serde(skip_serializing_if = "is_store_warn")]
+    pub store_warn_percent: u32,
+    #[serde(skip_serializing_if = "is_store_fail")]
+    pub store_fail_percent: u32,
+}
+const LIMITS: Limits = Limits {
+    adaptor_seconds: 300,
+    command_seconds: crate::sys::TIME_LIMIT.as_secs() as u32,
+    health_seconds: 20,
+    usage_age_seconds: 300,
+    program_mib: 512,
+    store_warn_percent: 60,
+    store_fail_percent: 85,
+};
+fn is_command(seconds: &u32) -> bool {
+    *seconds == LIMITS.command_seconds
+}
+fn is_health(seconds: &u32) -> bool {
+    *seconds == LIMITS.health_seconds
+}
+fn is_usage_age(seconds: &u32) -> bool {
+    *seconds == LIMITS.usage_age_seconds
+}
+fn is_program(mib: &u32) -> bool {
+    *mib == LIMITS.program_mib
+}
+fn is_store_warn(percent: &u32) -> bool {
+    *percent == LIMITS.store_warn_percent
+}
+fn is_store_fail(percent: &u32) -> bool {
+    *percent == LIMITS.store_fail_percent
+}
+/// `[limits]` of a stage. A figure that it does not name stays as it is.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Figures {
+    adaptor_seconds: Option<u32>,
+    command_seconds: Option<u32>,
+    health_seconds: Option<u32>,
+    usage_age_seconds: Option<u32>,
+    program_mib: Option<u32>,
+    store_warn_percent: Option<u32>,
+    store_fail_percent: Option<u32>,
+}
+impl Figures {
+    fn any(self) -> bool {
+        let figures = [
+            self.adaptor_seconds,
+            self.command_seconds,
+            self.health_seconds,
+            self.usage_age_seconds,
+            self.program_mib,
+            self.store_warn_percent,
+            self.store_fail_percent,
+        ];
+        figures.iter().any(Option::is_some)
+    }
+
+    fn over(self, now: Limits, role: Role) -> Result<Limits> {
+        let hubs = [
+            self.health_seconds,
+            self.store_warn_percent,
+            self.store_fail_percent,
+        ];
+        ensure!(
+            role == Role::Hub || hubs.iter().all(Option::is_none),
+            "limits.health_seconds, limits.store_warn_percent and limits.store_fail_percent act on the hub's host alone"
+        );
+        let limits = Limits {
+            adaptor_seconds: self.adaptor_seconds.unwrap_or(now.adaptor_seconds),
+            command_seconds: self.command_seconds.unwrap_or(now.command_seconds),
+            health_seconds: self.health_seconds.unwrap_or(now.health_seconds),
+            usage_age_seconds: self.usage_age_seconds.unwrap_or(now.usage_age_seconds),
+            program_mib: self.program_mib.unwrap_or(now.program_mib),
+            store_warn_percent: self.store_warn_percent.unwrap_or(now.store_warn_percent),
+            store_fail_percent: self.store_fail_percent.unwrap_or(now.store_fail_percent),
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
 }
 /// What a seat adaptor allows itself at most, by its own defaults: two probes of its CLI, each of
-/// 120 s, then 5 s for the CLI to go and 2 s for its output. A staged adaptor has no other
-/// settings, so a lower limit could only cut one short.
-const ADAPTOR_SECONDS_LEAST: u32 = 2 * (120 + 5 + 2);
+/// 120 s, then the kit's grace for the CLI to go and 2 s for its output. A staged adaptor has no
+/// other settings, so a lower limit could only cut one short.
+fn adaptor_seconds_least() -> u32 {
+    let grace = hgl_ai_kit::adaptor::proc::Limits::default().kill_grace;
+    2 * (120 + grace.as_secs() as u32 + 2)
+}
+/// Less would leave the probes of cap no time to start.
+const COMMAND_SECONDS_LEAST: u32 = 10;
 impl Default for Limits {
     fn default() -> Self {
-        Self {
-            adaptor_seconds: 300,
-        }
+        LIMITS
     }
 }
 impl Limits {
@@ -97,11 +198,33 @@ impl Limits {
         *self == Self::default()
     }
     fn validate(&self) -> Result<()> {
+        let least = adaptor_seconds_least();
         ensure!(
-            self.adaptor_seconds >= ADAPTOR_SECONDS_LEAST,
-            "limits.adaptor_seconds must be at least {ADAPTOR_SECONDS_LEAST}, the adaptors' own limits together"
+            self.adaptor_seconds >= least,
+            "limits.adaptor_seconds must be at least {least}, the adaptors' own limits together"
+        );
+        ensure!(
+            self.command_seconds >= COMMAND_SECONDS_LEAST,
+            "limits.command_seconds must be at least {COMMAND_SECONDS_LEAST}"
+        );
+        for (name, figure) in [
+            ("health_seconds", self.health_seconds),
+            ("usage_age_seconds", self.usage_age_seconds),
+            ("program_mib", self.program_mib),
+        ] {
+            ensure!(figure > 0, "limits.{name} must be at least 1");
+        }
+        let (warn, fail) = (self.store_warn_percent, self.store_fail_percent);
+        ensure!(
+            1 <= warn && warn < fail && fail <= 100,
+            "limits.store_warn_percent ({warn}) must be at least 1 and below limits.store_fail_percent ({fail}), which is at most 100"
         );
         Ok(())
+    }
+
+    /// The time that a probe gives cap. The rest is cap's own, to end the step.
+    pub fn cap_time(&self) -> String {
+        format!("{}s", u64::from(self.command_seconds) * 3 / 4)
     }
 }
 #[derive(Deserialize)]
@@ -233,6 +356,8 @@ pub struct Host {
     pub tables: toml::Table,
     /// Each open reads the host file whole.
     record_limit: usize,
+    /// The commands of this run that `limits.command_seconds` ended.
+    pub expired: RefCell<Vec<String>>,
 }
 
 fn identity(tool: &str, arg: &str) -> Result<String> {
@@ -245,9 +370,10 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-const MAX: u64 = 512 << 20;
-
-fn image(path: &Path, installed: bool) -> Result<Vec<u8>> {
+/// A program or a file beside it. Stage takes one of at most `limit` MiB. An installed one
+/// has none, for stage took it.
+fn image(path: &Path, limit: Option<u32>) -> Result<Vec<u8>> {
+    let installed = limit.is_none();
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -257,9 +383,16 @@ fn image(path: &Path, installed: bool) -> Result<Vec<u8>> {
     }
     let m = file.metadata()?;
     ensure!(
-        m.is_file() && m.len() > 0 && m.len() <= MAX && m.mode() & 0o022 == 0,
+        m.is_file() && m.len() > 0 && m.mode() & 0o022 == 0,
         "unsafe program"
     );
+    if let Some(mib) = limit {
+        ensure!(
+            m.len() <= u64::from(mib) << 20,
+            "{} is larger than {mib} MiB (limits.program_mib)",
+            path.display()
+        );
+    }
     if installed {
         ensure!(
             m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o700 && m.nlink() == 1,
@@ -267,7 +400,7 @@ fn image(path: &Path, installed: bool) -> Result<Vec<u8>> {
         );
     }
     let mut bytes = vec![];
-    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    file.take(m.len() + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 == m.len(), "program changed");
     Ok(bytes)
 }
@@ -349,7 +482,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     Ok(())
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos-arm64"
     } else if cfg!(target_arch = "aarch64") {
@@ -369,6 +502,40 @@ fn unit_manifest(text: &str) -> Result<UnitToml> {
     value
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid manifest"))
+}
+
+/// The manifest beside the program that `install console` is given.
+pub fn console_manifest(text: &str) -> Result<()> {
+    let unit = unit_manifest(text)?;
+    ensure!(
+        unit.name == crate::console::NAME && unit.platforms.iter().any(|p| p == platform()),
+        "program.manifest is not the console's for this host"
+    );
+    Ok(())
+}
+
+/// Its CLI keeps one login for each user, so its host settings name the account.
+const AGY: &str = "seat-agy";
+
+/// The one account of this user that a stage selects for AGY, before its sign-in. It
+/// registers nothing. What an earlier stage selected stays.
+fn native_account(given: &toml::Table, now: Option<&toml::Value>) -> Result<Option<String>> {
+    let Some(value) = given.get("account") else {
+        ensure!(given.is_empty(), "{AGY} takes the setting account alone");
+        return Ok(None);
+    };
+    ensure!(given.len() == 1, "{AGY} takes the setting account alone");
+    let account = value
+        .as_str()
+        .filter(|name| hgl_ai_kit::adaptor::binding::account_ok(name))
+        .with_context(|| format!("{AGY}: account is no name of an account"))?;
+    let old = now.and_then(|t| t.get("account")).and_then(|v| v.as_str());
+    ensure!(
+        old.is_none_or(|old| old == account),
+        "{AGY} has the account {}, and this user can have no second one",
+        old.unwrap_or_default()
+    );
+    Ok(Some(account.into()))
 }
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
@@ -435,7 +602,25 @@ impl Host {
             previous,
             tables,
             record_limit: crate::managed::READ_LIMIT,
+            expired: RefCell::default(),
         })
+    }
+
+    /// The figures in force: the defaults before the first stage.
+    pub fn limits(&self) -> Limits {
+        let staged = self.tables.get("install").and_then(|v| v.get("limits"));
+        let staged = staged.and_then(|v| v.clone().try_into().ok());
+        staged.unwrap_or_default()
+    }
+
+    /// Runs the commands of this host, each within the limit in force.
+    pub fn system(&self) -> Within<'_> {
+        Within {
+            system: RealSystem,
+            limit: Duration::from_secs(self.limits().command_seconds.into()),
+            setting: "limits.command_seconds",
+            expired: &self.expired,
+        }
     }
 
     pub fn settings(&self) -> Result<Settings> {
@@ -538,6 +723,11 @@ impl Host {
                 .context("invalid bridge settings")?;
             bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
         }
+        // Not under `[bridge]`, which refuses a key that an older bridge does not know.
+        if self.role == Role::Hub {
+            let store = crate::store::table(self, &settings.limits)?;
+            tables.insert("hub_store".into(), store.into());
+        }
         tables.insert("install".into(), toml::Value::try_from(settings)?);
         let text = toml::to_string(tables)?;
         ensure!(
@@ -591,7 +781,7 @@ impl Host {
             .get(unit)
             .context("missing reviewed program")?;
         ensure!(
-            &digest(&image(&path, true)?) == wanted,
+            &digest(&image(&path, None)?) == wanted,
             "program digest mismatch"
         );
         let mut cmd = Cmd::new(path.to_str().context("bad program path")?)
@@ -637,11 +827,23 @@ impl Host {
         Ok(c)
     }
 
+    /// The public key of a service that runs under a login of its own.
+    pub fn apart(&self, role: &str) -> Result<Option<String>> {
+        crate::hub::apart(&self.home, role)
+    }
+
     // v2 users/audit: the exact layout now comes from the contract renderer.
     // Compare the whole account block including imports, exports, placement,
     // identity marks and both directions of every user's permissions.
     pub fn audit(&self, s: &Settings) -> Result<(crate::hub::Keys, Vec<String>, String)> {
-        let layout = crate::hub::contracts()?;
+        self.audit_on(&crate::hub::contracts()?, s)
+    }
+
+    fn audit_on(
+        &self,
+        layout: &hgl_ai_kit::testing::layout::Layout,
+        s: &Settings,
+    ) -> Result<(crate::hub::Keys, Vec<String>, String)> {
         for &role in crate::hub::APPLICATIONS {
             if s.program.contains_key(role) {
                 crate::plan::check_app(&self.home, &self.managed, role, true)?;
@@ -670,12 +872,19 @@ impl Host {
             hosts.first() == Some(&s.host),
             "wrong local bridge identity"
         );
-        let mut users = vec![];
-        for (role, id) in crate::hub::principals(&layout, &hosts)? {
-            users.push(self.credential(&role, &id)?);
+        let (mut users, mut apart) = (vec![], vec![]);
+        for (role, id) in crate::hub::principals(layout, &hosts)? {
+            match self.apart(&role)? {
+                Some(key) => apart.push((id, key)),
+                None => users.push(self.credential(&role, &id)?),
+            }
         }
-        let keys = crate::hub::Keys { admin, users };
-        keys.audit(&layout, &conf)?;
+        let keys = crate::hub::Keys {
+            admin,
+            users,
+            apart,
+        };
+        keys.audit(layout, &conf)?;
         Ok((keys, hosts, name))
     }
 
@@ -747,7 +956,7 @@ impl Host {
             if host.role == Role::Hub {
                 crate::components::stopped(&crate::components::read(host, &[app]), app)
             } else {
-                mac::stopped(&RealSystem, host, app)
+                mac::stopped(&host.system(), host, app)
             }
         })
     }
@@ -786,7 +995,7 @@ impl Host {
             "invalid hub endpoint"
         );
         ensure!(
-            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some(),
+            !s.program.is_empty() || !s.manifests.is_empty() || s.limits.is_some_and(Figures::any),
             "no reviewed programs, manifests or limits"
         );
         let mut settings = if self.tables.contains_key("install") {
@@ -810,7 +1019,7 @@ impl Host {
                     == Some(&s.host),
                 "bootstrap host mismatch"
             );
-            self.audit(&settings)?;
+            self.audit_on(layout, &settings)?;
         }
         if let Some(policy) = s.landing.clone() {
             ensure!(
@@ -822,8 +1031,7 @@ impl Host {
             settings.landing = Some(policy);
         }
         if let Some(limits) = s.limits {
-            limits.validate()?;
-            settings.limits = limits;
+            settings.limits = limits.over(settings.limits, self.role)?;
         }
         if let Some(worker) = s.worker.clone() {
             ensure!(
@@ -931,6 +1139,17 @@ impl Host {
                     crate::hub::APPLICATIONS.contains(&name),
                     "no staged launch definition"
                 );
+                if crate::hub::APART.contains(&name) {
+                    ensure!(
+                        self.apart(name)?.is_none(),
+                        "{name} has a login of its own here: install {name} FILE"
+                    );
+                    // An agent of this login could read the sign-in's keys.
+                    ensure!(
+                        !input.settings.contains_key("sign_in"),
+                        "a sign-in needs a login under which no agent runs: install {name} FILE"
+                    );
+                }
                 if self.role == Role::Hub {
                     let app = local_service(name, role);
                     crate::plan::check_app(
@@ -971,9 +1190,15 @@ impl Host {
                     bridge.insert("hub".into(), hub.into());
                 }
             }
-            if !service || name == "bridge" {
-                ensure!(input.settings.is_empty(), "unexpected program settings");
-            }
+            let account = if name == AGY {
+                native_account(&input.settings, self.tables.get(name))?
+            } else {
+                ensure!(
+                    service && name != "bridge" || input.settings.is_empty(),
+                    "unexpected program settings"
+                );
+                None
+            };
             if name.starts_with("seat-") {
                 bundle.program(self.commands().join("bin").join(name), input)?;
                 let t = self
@@ -987,6 +1212,9 @@ impl Host {
                     self.base.join("logins").display().to_string().into(),
                 );
                 t.insert("host".into(), s.host.clone().into());
+                if let Some(account) = account {
+                    t.insert("account".into(), account.into());
+                }
             }
             if matches!(name, "tree" | "cap" | "checks") {
                 ensure!(
@@ -1100,6 +1328,129 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stage_changes_the_limits_that_it_names_and_no_others() {
+        let stage = |text: &str, now, role| {
+            toml::from_str::<Figures>(text)
+                .map_err(anyhow::Error::from)
+                .and_then(|f| f.over(now, role))
+        };
+        let first = Limits::default();
+        assert_eq!(
+            (first.store_warn_percent, first.store_fail_percent),
+            (60, 85)
+        );
+        let own = stage("adaptor_seconds=600", first, Role::Seat).unwrap();
+        let own = stage("store_warn_percent=70", own, Role::Hub).unwrap();
+        let own = stage("store_fail_percent=90", own, Role::Hub).unwrap();
+        let own = stage(
+            "command_seconds=90\nhealth_seconds=30\nusage_age_seconds=600\nprogram_mib=64",
+            own,
+            Role::Hub,
+        )
+        .unwrap();
+        let wanted = Limits {
+            adaptor_seconds: 600,
+            command_seconds: 90,
+            health_seconds: 30,
+            usage_age_seconds: 600,
+            program_mib: 64,
+            store_warn_percent: 70,
+            store_fail_percent: 90,
+        };
+        assert_eq!(own, wanted);
+        assert_eq!(
+            (own.cap_time(), first.cap_time()),
+            ("67s".into(), "45s".into())
+        );
+        for bad in [
+            "store_warn_percent=0",
+            "store_warn_percent=90",
+            "store_fail_percent=70",
+            "store_fail_percent=101",
+            "store_fail_percent=-1",
+            "store_warn_percent='60%'",
+            "store_warn_percent=60.5",
+            "store_percent=60",
+            "command_seconds=9",
+            "health_seconds=0",
+            "usage_age_seconds=0",
+            "usage_age_seconds='5m'",
+            "program_mib=0",
+        ] {
+            assert!(stage(bad, own, Role::Hub).is_err(), "{bad}");
+        }
+        for hubs in ["store_warn_percent=50", "health_seconds=30"] {
+            assert!(stage(hubs, own, Role::Seat).is_err(), "{hubs}");
+        }
+        // What is kept, by this installer and by one from before the store's figures.
+        let kept = toml::to_string(&own).unwrap();
+        assert_eq!(toml::from_str::<Limits>(&kept).unwrap(), own);
+        let before = Limits {
+            adaptor_seconds: 600,
+            ..first
+        };
+        let old = "adaptor_seconds = 600\n";
+        assert_eq!(toml::to_string(&before).unwrap(), old);
+        assert_eq!(toml::from_str::<Limits>(old).unwrap(), before);
+    }
+
+    // The store's figures for the bridge (hgl-ai#4021).
+    #[test]
+    fn each_save_on_the_hubs_host_alone_states_the_store_and_the_figures_in_force() {
+        let home = mac::home::Home::new(mac::home::SEAT_DIRS).unwrap();
+        let mut host = home.open().unwrap();
+        let mut settings = Settings::bootstrap("one", "svc", "nats://127.0.0.1:4322");
+        for role in [Role::Seat, Role::Build] {
+            host.role = role;
+            let text = host.record(&mut toml::Table::new(), &settings).unwrap();
+            assert!(!text.contains("hub_store"), "{text}");
+        }
+        host.role = Role::Hub;
+        let mut tables = toml::Table::new();
+        // No hub, no save: the bridge would take the host for another one.
+        assert!(host.record(&mut tables, &settings).is_err());
+        files::directory(&home.path.join("nats"), true).unwrap();
+        let conf = "server_name: hgl-v3-1\nhttp: \"127.0.0.1:8323\"\n";
+        mac::home::put(&home.path.join("nats/nats.conf"), conf, 0o600).unwrap();
+        for (warn, fail) in [(60, 85), (70, 90), (60, 85)] {
+            settings.limits.store_warn_percent = warn;
+            settings.limits.store_fail_percent = fail;
+            let text = host.record(&mut tables, &settings).unwrap();
+            let saved: toml::Table = toml::from_str(&text).unwrap();
+            let wanted = format!(
+                "monitor = '127.0.0.1:8323'\nwarn_percent = {warn}\nfail_percent = {fail}\n"
+            );
+            let wanted: toml::Table = toml::from_str(&wanted).unwrap();
+            assert_eq!(saved["hub_store"], wanted.into());
+            assert!(saved["bridge"].get("hub_store").is_none());
+        }
+    }
+
+    #[test]
+    fn a_stage_selects_one_agy_account_and_keeps_it() {
+        let table = |text: &str| -> toml::Table { toml::from_str(text).unwrap() };
+        let now: toml::Value = table("account='agy-a'\nhost='one'").into();
+        let ask = |given: &str, now| native_account(&table(given), now);
+        assert_eq!(ask("", None).unwrap(), None);
+        assert_eq!(ask("", Some(&now)).unwrap(), None);
+        for before in [None, Some(&now)] {
+            let selected = ask("account='agy-a'", before).unwrap();
+            assert_eq!(selected.as_deref(), Some("agy-a"));
+        }
+        let why = ask("account='agy-b'", Some(&now)).unwrap_err().to_string();
+        assert!(why.contains("agy-a"), "{why}");
+        for bad in [
+            "account='../a'",
+            "account=''",
+            "account=1",
+            "program='/bin/sh'",
+            "account='agy-a'\nprogram='/bin/sh'",
+        ] {
+            assert!(ask(bad, None).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_secret_is_replaced_only_when_told_so() {

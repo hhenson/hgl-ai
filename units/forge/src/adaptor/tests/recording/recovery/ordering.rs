@@ -55,7 +55,7 @@ async fn completed_read_replays_through_the_kit_without_touching_a_later_webhook
             hub.doc_get(&key).await.unwrap().unwrap().revision,
             pending.revision
         );
-        record::resume(hub.as_ref(), &ingress.risk, &key)
+        record::resume(hub.as_ref(), &ingress.docs, &key)
             .await
             .unwrap();
     };
@@ -388,7 +388,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             )
         };
         let key = record::key("alpha", 40);
-        let resume = || record::resume(ingress.hub.as_ref(), &ingress.risk, &key);
+        let resume = || record::resume(ingress.hub.as_ref(), &ingress.docs, &key);
         if already_closed {
             delivery(&ingress, terminal()).await.unwrap();
             // Stop on both sides of the history write. Recovery must retain
@@ -604,7 +604,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
             );
             record::resume(
                 ingress.hub.as_ref(),
-                &ingress.risk,
+                &ingress.docs,
                 &record::key("alpha", 40),
             )
             .await

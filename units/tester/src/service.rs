@@ -8,7 +8,10 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 type Bus = Arc<dyn Hub>;
 const PREFIX: &str = "doc.tester.run.";
@@ -20,19 +23,22 @@ const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 /// of the build's plan, which readers compare with it.
 const KEPT: [&str; 5] = ["name", "status", "flaky", "selection", "trigger_skip"];
 
-fn fit_result(run: &mut Value) -> Result<()> {
+/// Whether the run fits a message, if need be with only the kept part of its
+/// rows: every suite's identity and outcome, even for verbose recipes.
+fn fit_rows(run: &mut Value) -> Result<bool> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
-        return Ok(());
+        return Ok(true);
     }
-    // Preserve every suite's identity and outcome even for verbose recipes.
-    if let Some(rows) = run["steps"].as_array_mut() {
-        for row in rows {
-            if let Some(row) = row.as_object_mut() {
-                row.retain(|k, _| KEPT.contains(&k.as_str()));
-            }
+    for row in run["steps"].as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            row.retain(|k, _| KEPT.contains(&k.as_str()));
         }
     }
-    if serde_json::to_vec(run)?.len() > RUN_LIMIT {
+    Ok(serde_json::to_vec(run)?.len() <= RUN_LIMIT)
+}
+
+fn fit_result(run: &mut Value) -> Result<()> {
+    if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
         run["steps"] = json!([]);
@@ -96,7 +102,7 @@ async fn amend(
 /// A step of the job itself. It stops when the run already has an outcome.
 async fn advance(h: &dyn Hub, id: &str, change: impl Fn(&mut Value)) -> Result<Doc> {
     amend(h, id, |r| {
-        ensure!(r["status"] == "running", "ended");
+        ensure!(pending(r), "ended");
         change(r);
         Ok(true)
     })
@@ -323,6 +329,7 @@ mod admission;
 mod hosts;
 #[cfg(test)]
 mod hosts_tests;
+mod line;
 mod nightly;
 mod progress;
 mod publish;
@@ -378,7 +385,7 @@ fn unreachable(e: &anyhow::Error) -> bool {
 
 // A delivery can resume after a write took effect but before the
 // kit recorded its answer. Retry reads and idempotent operations only.
-async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
+pub(crate) async fn retry_unreachable<T, F: Future<Output = Result<T>>>(
     h: &dyn Hub,
     id: &str,
     operation: impl Fn() -> F,
@@ -447,6 +454,7 @@ pub struct Worker {
     lane: Arc<Lane>,
     active: Active,
     slots: Arc<tokio::sync::Semaphore>,
+    line: Arc<tokio::sync::watch::Sender<line::Line>>,
     tasks: KeyLocks,
     queues: KeyLocks,
     // A replacement owns its id from the leader write through creation,
@@ -457,6 +465,8 @@ pub struct Worker {
     binding_reads: Arc<tokio::sync::Semaphore>,
     binding_retries: Arc<Mutex<tokio::task::JoinSet<()>>>,
     stop: tokio::sync::watch::Sender<bool>,
+    // Set by a stop: no run begins, and those that have begun go on.
+    quiet: tokio::sync::watch::Sender<bool>,
     // Only the worker's startup connection may outlive a delivery. The kit
     // fences the hub passed to an unskip handler as soon as it returns.
     serving: Arc<Mutex<Option<Bus>>>,
@@ -472,6 +482,7 @@ impl Worker {
             active: Default::default(),
             tasks: Default::default(),
             queues: Default::default(),
+            line: Arc::new(tokio::sync::watch::channel(Default::default()).0),
             slots: Arc::new(tokio::sync::Semaphore::new(slots)),
             intake: Default::default(),
             discovery: Default::default(),
@@ -479,6 +490,7 @@ impl Worker {
             binding_retries: Default::default(),
             serving: Default::default(),
             stop: tokio::sync::watch::channel(false).0,
+            quiet: tokio::sync::watch::channel(false).0,
         }
     }
     pub async fn start(&self, h: Bus) -> Result<()> {
@@ -583,6 +595,41 @@ impl Worker {
         }
     }
 
+    /// Begin no run from now on (hgl-ai#4091). One that waits leaves its place
+    /// and stays `queued` in its record, for the next start to take up.
+    pub fn quiesce(&self) {
+        self.quiet.send_replace(true);
+    }
+    async fn quieted(&self) {
+        let mut quiet = self.quiet.subscribe();
+        let _ = quiet.wait_for(|q| *q).await;
+    }
+    /// The outcome of a run's `work`, or `None` if a stop came before it had
+    /// `begun`.
+    async fn unless_quiet<T>(
+        &self,
+        begun: &AtomicBool,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = self.quieted() => {}
+            done = &mut work => return Some(done),
+        }
+        // This task alone polls the work, so it cannot begin in between.
+        match begun.load(Ordering::Relaxed) {
+            true => Some(work.await),
+            false => None,
+        }
+    }
+    /// The work that a stop waits for.
+    pub(crate) fn at_work(&self) -> Vec<String> {
+        let active = self.active.lock().unwrap();
+        let mut ids: Vec<_> = active.keys().cloned().collect();
+        ids.sort_unstable();
+        ids
+    }
     pub async fn drained(&self) {
         loop {
             let next = self.active.lock().unwrap().values().next().cloned();
@@ -598,6 +645,7 @@ impl Worker {
             tracing::error!(%e, "request discovery failed");
         }
     }
+    /// End what is left, as not run.
     pub async fn shutdown(&self) {
         self.stop.send_replace(true);
         *self.serving.lock().unwrap() = None;
@@ -725,7 +773,9 @@ impl Worker {
     }
     fn dispatch(&self, id: String) {
         self.activate(id, |worker, h, id, cancel| async move {
-            if let Err(e) = worker.run_job(h.clone(), &id, &cancel).await {
+            let begun = AtomicBool::new(false);
+            let job = worker.run_job(h.clone(), &id, &cancel, &begun);
+            if let Some(Err(e)) = worker.unless_quiet(&begun, job).await {
                 tracing::warn!(%id,%e,"test run needs recovery");
                 worker.finish_job(h, &id, Err(e)).await;
             }
@@ -755,29 +805,13 @@ impl Worker {
             tx.send_replace(true);
         });
     }
-    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel) -> Result<()> {
+    /// `begun` is set before the record says that the run runs.
+    async fn run_job(&self, h: Bus, id: &str, cancel: &Cancel, begun: &AtomicBool) -> Result<()> {
         let mut d = get(h.as_ref(), id).await?;
         if d.value["status"] != "queued" || !self.owns(&d.value) {
             return Ok(());
         }
         let _live = self.lane.live.register(id, d.revision.0)?;
-        let mut started = false;
-        d = amend(h.as_ref(), id, |r| {
-            started = r["status"] == "queued";
-            if started {
-                r["status"] = "running".into();
-                r["starting"] = true.into();
-                r["started_at"] = utc_stamp(h.clock().now()).into();
-            }
-            Ok(started)
-        })
-        .await?;
-        if !started {
-            // Something else took the run on, or ended it.
-            return Ok(());
-        }
-        publish::started(h.as_ref(), &d.value).await?;
-        d = advance(h.as_ref(), id, |r| r["sent_start"] = true.into()).await?;
         let r = &d.value;
         ensure!(r["kind"] != "rehearsal", "rehearsals retired");
         ensure!(self.lane.here.runs(r), "no tester for this platform");
@@ -808,6 +842,11 @@ impl Worker {
             if let Some((leader, how)) =
                 admission::admit(h.as_ref(), &d.value, &name, cancel).await?
             {
+                // Only the answer starts it: until then it waited for the leader.
+                begun.store(true, Ordering::Relaxed);
+                let Some(d) = self.begin(h.as_ref(), id).await? else {
+                    return Ok(());
+                };
                 let own: Summary = serde_json::from_value(d.value)?;
                 let answer = crate::admit::answer(own, &leader, how, h.clock().now());
                 self.finish_job(h, id, Ok(answer)).await;
@@ -815,13 +854,24 @@ impl Worker {
             }
         }
         let r = &d.value;
-        let lock = task(r).map(|t| self.tasks.get(t.to_string()));
+        let of = task(r).map(|t| t.to_string());
+        let lock = of.clone().map(|t| self.tasks.get(t));
+        let turn = self.enter(id, of);
         let _task = match &lock {
-            Some(l) => Some(acquire(l, cancel).await?),
+            Some(l) => Some(self.wait_for(h.as_ref(), id, l, cancel).await?),
             None => None,
         };
-        let _slot = acquire(&self.slots, cancel).await?;
+        if lock.is_some() {
+            turn.step(line::At::Place);
+        }
+        let _slot = self.wait_for(h.as_ref(), id, &self.slots, cancel).await?;
+        turn.step(line::At::Runs);
         ensure!(!cancel.is_cancelled(), "ended");
+        begun.store(true, Ordering::Relaxed);
+        let Some(d) = self.begin(h.as_ref(), id).await? else {
+            return Ok(());
+        };
+        let r = &d.value;
         let lane = self.lane.clone();
         let record = r.clone();
         // Persist ownership before any filesystem work. A missing index
@@ -853,6 +903,29 @@ impl Worker {
         .await;
         self.finish_job(h, id, result).await;
         Ok(())
+    }
+
+    /// A queued run starts: its record says so, and then its event. `None`
+    /// when something else took the run on, or ended it.
+    async fn begin(&self, h: &dyn Hub, id: &str) -> Result<Option<Doc>> {
+        let mut started = false;
+        let d = amend(h, id, |r| {
+            started = r["status"] == "queued";
+            if started {
+                line::clear(r);
+                r["status"] = "running".into();
+                r["starting"] = true.into();
+                r["started_at"] = utc_stamp(h.clock().now()).into();
+            }
+            Ok(started)
+        })
+        .await?;
+        if !started {
+            return Ok(None);
+        }
+        publish::started(h, &d.value).await?;
+        let d = advance(h, id, |r| r["sent_start"] = true.into()).await?;
+        Ok(Some(d))
     }
 
     // A failed write or release is not a new test outcome. Retry the same
@@ -904,10 +977,16 @@ impl Worker {
                 .unwrap()
                 .get(id)
                 .is_some_and(|(c, _)| c.is_cancelled());
+        // What it waited for is no reason of its end.
+        line::clear(&mut r);
         let ended = anyhow::anyhow!("ended");
         let result = if cancelled {
             if let Ok(summary) = result {
-                r["tests"] = json!(crate::summary::bounded(summary).tests);
+                let bounded = crate::summary::bounded(summary);
+                r["tests"] = json!(bounded.tests);
+                r["steps"] = json!(bounded.steps);
+                r["errors"] = json!(bounded.errors);
+                r["errors_total"] = json!(bounded.errors_total);
             }
             Err(&ended)
         } else {
@@ -965,6 +1044,12 @@ impl Worker {
                     r["not_run_cause"] = "no-tester".into()
                 }
                 r["reason"] = reason.into();
+                // The rows are the last ones stated, and nothing runs now.
+                for row in r["steps"].as_array_mut().into_iter().flatten() {
+                    if row["status"] == "running" {
+                        row["status"] = "stopped".into();
+                    }
+                }
             }
         }
         r["ended_at"] = utc_stamp(h.clock().now()).into();

@@ -226,12 +226,27 @@ pub struct Seen {
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,
     pub seen: &'a mut ArtifactVersions,
+    pub limit: ArtifactLimit,
 }
 #[derive(Default)]
 pub struct Collected {
     /// Complete copies and their original byte counts.
     pub files: Vec<(PathBuf, u64)>,
     pub reports_incomplete: bool,
+    /// The files that match and were not kept, each with the reason.
+    pub left_out: Vec<String>,
+}
+impl Collected {
+    /// The first of the files that were left out, and how many more.
+    pub fn why(&self) -> Option<String> {
+        const SHOWN: usize = 3;
+        let shown = self.left_out.get(..SHOWN).unwrap_or(&self.left_out);
+        let more = match self.left_out.len() - shown.len() {
+            0 => String::new(),
+            n => format!("; and {n} more"),
+        };
+        (!shown.is_empty()).then(|| format!("{}{more}", shown.join("; ")))
+    }
 }
 
 pub trait Executor: Send + Sync {
@@ -338,8 +353,15 @@ pub fn wildcard(pattern: &str, name: impl AsRef<[u8]>) -> bool {
     go(pattern.as_bytes(), name.as_ref())
 }
 
-/// Bound on the artifacts kept of one step.
-pub const ARTIFACT_LIMIT: u64 = 256 << 20;
+/// The bytes of the files kept of one step (`step_artifacts_mib`).
+#[derive(Debug, Clone, Copy)]
+pub struct ArtifactLimit(pub u64);
+impl Default for ArtifactLimit {
+    fn default() -> Self {
+        crate::config::Figures::default().step_artifacts()
+    }
+}
+/// The most files kept of one step.
 pub const ARTIFACT_FILES: usize = 100;
 
 #[cfg(test)]

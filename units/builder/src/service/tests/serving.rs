@@ -25,6 +25,7 @@ impl Site {
     async fn with(recipe: &str, set: impl FnOnce(&mut crate::config::Builder)) -> Self {
         let recipe = format!("repo='hgl-ai'\nunit='demo'\n{recipe}");
         let mut fixture = LinkedFixture::with_recipe(&recipe).await;
+        fixture.change();
         let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
         fixture.play("make", PLACE, &src);
         let free = json!({"key":PLACE,"freed":true});
@@ -69,6 +70,24 @@ impl Site {
     async fn submit(&self, id: &str) {
         let ask = self.ask(id);
         self.worker.submit(self.h.clone(), ask).await.unwrap();
+    }
+
+    /// The hub does not take the first write after the build's inputs are known.
+    async fn submit_and_lose_the_next_write(&self, id: &str, ask: Value) {
+        let wrote = format!("wrote:{}", key(id));
+        let mut gate = self.memory.gate(&wrote);
+        self.worker.submit(self.h.clone(), ask).await.unwrap();
+        loop {
+            gate.reached().await;
+            if self.saved(id).await["fingerprint"].is_string() {
+                self.memory.cut(&key(id), 0);
+                gate.open();
+                return;
+            }
+            let next = self.memory.gate(&wrote);
+            gate.open();
+            gate = next;
+        }
     }
 
     async fn saved(&self, id: &str) -> Value {
@@ -134,6 +153,121 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     let follower = site.saved(SECOND).await;
     assert_eq!(follower["status"], "pass", "{follower}");
     assert_eq!(follower["reused"]["from"], THIRD);
+}
+
+/// hgl-ai#3877: all of it from the record, as the console reads it.
+#[tokio::test(start_paused = true)]
+async fn a_record_follows_its_build_from_the_queue_to_the_end() {
+    let recipe = "[[step]]\nname='lint'\nrun='true'\n\
+         [[step]]\nname='night'\non=['nightly']\nrun='true'\n\
+         [[step]]\nname='test'\nneeds=['step:lint']\nrun='true'\n";
+    let site = Site::new(recipe).await;
+    let example = std::path::Path::new("../../contracts");
+    let mut contracts = Contracts::open(&[example.to_owned()]).unwrap();
+    let slot = site.worker.slots.acquire().await.unwrap();
+    let mut rows = site.h.doc_watch(&key(FIRST)).await.unwrap();
+    site.submit(FIRST).await;
+    let (mut slot, mut seen) = (Some(slot), Vec::new());
+    let last = loop {
+        let row = rows.next().await.unwrap().unwrap().value;
+        if row["status"] == "queued" && !row["queue_position"].is_null() {
+            assert_eq!(row["queue_position"], 1);
+            let why = "waits for its turn on host-a, which runs one build at a time";
+            assert_eq!(row["reason"], why);
+            drop(slot.take().expect("one place in the queue"));
+        }
+        if row["status"] == "running" {
+            assert!(
+                row["queue_position"].is_null() && row["reason"].is_null(),
+                "{row}"
+            );
+        }
+        if !pending(&row) {
+            break row;
+        }
+        // The site's request has not the whole envelope.
+        let mut errors = contracts.check("doc.builder.build.v2", &row);
+        errors.retain(|e| !e.starts_with("/asked/request/env"));
+        assert!(errors.is_empty(), "{errors:?} {row}");
+        seen.push(row);
+    };
+    assert!(slot.is_none(), "the queue was never stated");
+    assert_eq!(last["status"], "pass", "{last}");
+    let steps = |r: &Value| r["steps"].as_array().unwrap().clone();
+    let runs = |r: &Value| {
+        let all = steps(r).into_iter();
+        all.filter(|s| s["trigger_skip"].is_null())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(last["total_steps"], steps(&last).len());
+    let total = runs(&last).len();
+    assert_eq!(steps(&last).len(), total + 1);
+    for name in ["lint", "test", "pack"] {
+        let at = |r: &&Value| {
+            let mut now = runs(r).into_iter();
+            now.any(|s| s["name"] == name && s["status"] == "running")
+        };
+        let row = seen.iter().find(at).unwrap_or_else(|| panic!("no {name}"));
+        assert_eq!(row["total_steps"], total, "{row}");
+        assert!(steps(row).iter().all(|s| s["log"].is_null()), "{row}");
+    }
+    let night = |r: &Value| {
+        let mut all = steps(r).into_iter();
+        all.any(|s| s["name"] == "night" && s["status"] == "skipped")
+    };
+    assert!(seen.iter().any(night), "left out only at the end");
+}
+
+/// hgl-ai#3877: the usual length is in the record before the first step, and with the
+/// steps where that write was lost.
+#[tokio::test(start_paused = true)]
+async fn a_record_states_how_long_such_a_build_usually_takes() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    let mut times = Vec::new();
+    for (id, lost) in [(FIRST, false), (SECOND, false), (THIRD, true)] {
+        // The median, the upper one of two.
+        times.sort_unstable();
+        let usual = times
+            .get(times.len() / 2)
+            .map_or(Value::Null, |ms| json!(ms));
+        let mut rows = site.h.doc_watch(&key(id)).await.unwrap();
+        // A cold build does the work itself.
+        let mut ask = site.ask(id);
+        ask["asked"]["request"]["body"]["cold"] = true.into();
+        if lost {
+            site.submit_and_lose_the_next_write(id, ask).await;
+        } else {
+            site.worker.submit(site.h.clone(), ask).await.unwrap();
+        }
+        let mut early = false;
+        let last = loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            if row["steps"].as_array().unwrap().is_empty() {
+                early |= !row["usual_ms"].is_null();
+            } else {
+                assert_eq!(row["usual_ms"], usual, "{row}");
+            }
+            if !pending(&row) {
+                break row;
+            }
+        };
+        assert_eq!(last["status"], "pass", "{last}");
+        assert!(last["reused"].is_null(), "{last}");
+        assert_eq!(early, !usual.is_null() && !lost, "{id}");
+        times.push(last["wall_ms"].as_u64().unwrap());
+        site.worker.drained().await;
+    }
+}
+
+/// hgl-ai#3877: what the hub does not take of the steps costs the build nothing.
+#[tokio::test(start_paused = true)]
+async fn a_build_outlives_a_step_that_its_record_does_not_take() {
+    let site = Site::new("[[step]]\nname='lint'\nrun='true'\n").await;
+    site.submit_and_lose_the_next_write(FIRST, site.ask(FIRST))
+        .await;
+    let row = site.ended(FIRST).await;
+    assert_eq!(row["status"], "pass", "{row}");
+    site.worker.drained().await;
 }
 
 /// hgl-ai#3025
@@ -280,7 +414,11 @@ async fn a_retry_keeps_its_new_file_and_one_budget() {
         .execute_job(&job, &Cancel::default(), &mut |_| {})
         .unwrap();
     let step = s.steps.iter().find(|s| s.name == "check").unwrap();
-    assert!(step.flaky, "{step:?}");
+    // hgl-ai#3897: the retry passes, and what it could not keep fails the step.
+    assert_eq!((step.exit, step.flaky), (Some(0), false), "{step:?}");
+    let why = step.reason.as_deref().unwrap();
+    assert!(why.contains(": a step keeps at most 100 files"), "{why}");
+    assert!(why.ends_with("; and 18 more"), "{why}");
     let saved = job.opts.log_dir.join("artifacts/check");
     let report = fs::read_to_string(saved.join("report.txt")).unwrap();
     assert_eq!(report, "second\n");
@@ -726,6 +864,79 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     shown.0.abort();
 }
 
+/// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.
+#[tokio::test(start_paused = true)]
+async fn the_rules_document_changes_what_a_step_may_keep() {
+    let recipe = "[[step]]\nname='compile'\nartifacts=['$HGL_AI_BUILD_DIR/tests.tar']\n\
+         run='dd if=/dev/zero of=\"$HGL_AI_BUILD_DIR/tests.tar\" bs=1048576 count=2'\n";
+    let site = Site::with(recipe, |r| r.concurrency = 0).await;
+    let rules = site.memory.connect("rules");
+    let set = async |limit: Value| {
+        let name = "doc.rules.rules";
+        let value = json!({"builder":{"step_artifacts_mib":{"host-a":limit}}});
+        match rules.doc_get(name).await.unwrap() {
+            Some(d) => rules.doc_update(name, value, d.revision).await,
+            None => rules.doc_create(name, value).await,
+        }
+        .unwrap();
+    };
+    let follow = site.worker.follow_resources(site.h.clone()).await;
+    let mut rows = site
+        .h
+        .doc_watch("doc.builder.resources.host-a")
+        .await
+        .unwrap();
+    let mut next = async || rows.next().await.unwrap().unwrap().value;
+    let limit = |row: &Value| row["in_force"]["figures"]["step_artifacts_mib"].clone();
+    let row = next().await;
+    assert_eq!(
+        (limit(&row), &row["in_force"]["pool_bytes"]),
+        (json!(256), &Value::Null)
+    );
+    let lane = &site.worker.lane;
+    // Prepared once: a running build follows the figure too.
+    let job = lane
+        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .unwrap();
+    let compile = || {
+        let s = lane
+            .execute_job(&job, &Cancel::default(), &mut |_| {})
+            .unwrap();
+        s.steps.into_iter().find(|s| s.name == "compile").unwrap()
+    };
+    set(json!(1)).await;
+    assert_eq!(limit(&next().await), 1);
+    let step = compile();
+    let log = fs::read_to_string(job.opts.log_dir.join("compile.log")).unwrap();
+    assert_eq!(
+        (step.status, step.exit),
+        (crate::build::StepStatus::Fail, Some(0)),
+        "{log}"
+    );
+    assert_eq!(
+        step.reason.as_deref().unwrap(),
+        "artifact left out: tests.tar (2M): a step keeps 1M of artifacts (step_artifacts_mib)"
+    );
+    assert!(step.first_attempt.is_none() && step.artifacts.is_empty());
+
+    // A bad value keeps the last good one.
+    set(json!("2")).await;
+    let row = next().await;
+    assert_eq!(limit(&row), 1);
+    let why = row["refused"]["error"].as_str().unwrap();
+    assert!(
+        why.starts_with("step_artifacts_mib must be from 0 to "),
+        "{why}"
+    );
+
+    set(json!(2)).await;
+    assert_eq!(limit(&next().await), 2);
+    let step = compile();
+    assert_eq!(step.status, crate::build::StepStatus::Pass, "{step:?}");
+    assert_eq!(step.artifacts, ["artifacts/compile/tests.tar"]);
+    follow.abort();
+}
+
 /// The hub refuses a write of the row that shows the figures. The changes to the figures
 /// count all the same, and the row is written again after the wait in force.
 #[tokio::test(start_paused = true)]
@@ -846,7 +1057,8 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         }
         let root = &site.fixture.root;
         let main = "host-a=hgl-ai";
-        let src = site.fixture.linked("main", "main", &site.fixture.head);
+        let landed = crate::integration::git(&root.join("origin"), &["rev-parse", "main"]);
+        let src = site.fixture.linked("main", "main", &landed);
         site.fixture.play("make", main, &src);
         let free = json!({"key":main,"freed":true});
         fs::write(root.join("free.json"), free.to_string()).unwrap();
@@ -878,7 +1090,7 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             arch => arch,
         };
         let platform = format!("{}-{arch}", std::env::consts::OS);
-        event["body"]["merge"]["resulting_main"] = site.fixture.head.clone().into();
+        event["body"]["merge"]["resulting_main"] = landed.clone().into();
         event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
         let bytes = serde_json::to_vec(&event).unwrap();
         let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();

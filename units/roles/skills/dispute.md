@@ -1,0 +1,3 @@
+- If a reviewer's finding in the send-back is wrong, do not change the code for it. Send a Ready whose body names each finding that you dispute and says why. The reviewer reads it as your claim, so name what shows it: a file and line, or a ruling in a comment on the issue or in a text on main.
+- With no change the head stays the same. Then the same reviewer answers your dispute, once for each head. After that only a new head enters review again.
+- You can fix some findings and dispute others in one Ready. A new head, also one that a merge of main made, gets a later round, and your text goes with it.

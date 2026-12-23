@@ -4,6 +4,9 @@ Status: agreed by the owner, 2026-12-18. Workers that are bound to a task, in pl
 standing seats: decided by the owner, 2026-12-19 (hgl-ai#2445, decisions 1 to 15).
 Workflows 1, 2, 3, 4, 5, 9, 10 and 11 are changed to it, and workflows 12 and 13 are new.
 Workflow 14, the fleet seen by task, was asked by the owner on 2026-12-19 (hgl-ai#2449).
+Workflow 15, the chat, and the last point of workflow 8 were agreed by the owner on 2026-12-23
+(hgl-ai#3857). In workflow 6, the rights before a roll and the standby follow the architect's
+ruling of 2026-12-23 (hgl-ai#4065).
 
 Each workflow shows the units it crosses and the contract at each crossing. Names are those
 of [the contracts](3-contracts.md): `evt.` is an event, `req.` a request, `note.` a note to
@@ -474,6 +477,7 @@ sequenceDiagram
     participant Bu as builder
     participant Te as tester
     participant D as deploy
+    participant I as install (the hub's host)
     participant H as deploy agent (each host)
     participant X as the unit
     participant N as notifier
@@ -483,20 +487,23 @@ sequenceDiagram
     Te-->>D: evt.tester.verdict (the artifact, at the landed commit)
     D->>Te: req.tester.run (rehearsal, the release set with the new version, each unit by its build, the build of deploy that carries the recipe)
     Te-->>D: evt.tester.verdict (the rehearsal)
+    D->>I: runs install rights (the files of each version in use)
+    I-->>D: the hub has the rights that this version needs
     D->>H: req.deploy.roll (unit, version)
-    H->>X: installs the version, restarts that unit only
+    H->>X: installs the version, starts it beside the old process
     X-->>H: health (version, checks)
     alt healthy
+        H->>X: tells the old process to stop
         H->>D: evt.deploy.rolled
     else not healthy
-        H->>X: installs the version before, restarts
+        H->>X: installs the version before, stops the new process
         H->>D: evt.deploy.rolled_back
         D->>D: pins the unit at what was put back, by version and build (req.rules.set, with the reason)
         H->>N: evt.deploy.rolled_back, which the notifier pushes to the owner
     end
 ```
 
-- Crosses: lander, builder, tester, deploy, the unit itself, rules, notifier.
+- Crosses: lander, builder, tester, deploy, install, the unit itself, rules, notifier.
 - After a roll-back the unit stays pinned at what was put back, by version and build.
   The pin is a row of the rules document: the owner sees it with its reason and lifts it
   in one command.
@@ -512,8 +519,11 @@ sequenceDiagram
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
   a landing touches one unit. One by an override can touch more: each is proven so, they
   are rehearsed together, and they are rolled one at a time.
-- Deploy rolls what runs: services and commands. A change to **contracts** or the **kit**
-  has nothing to roll. It reaches a host inside the next unit built with it.
+- Deploy rolls what runs: services and commands, but for **install**, which a person
+  renews ([its card](3-contracts.md#install)). A change to **contracts** or the **kit**
+  has nothing to roll. It reaches a host inside the next unit built with it. So a newer
+  kit reaches a unit by a landing of that unit: one line in its directory names the kit's
+  commit. For an urgent fix the operator orders those landings.
 - A version that stops providing a contract is rolled only when no installed version of
   another unit, and none kept for roll-back, still consumes it. So a pin or a kept version
   holds a retirement back.
@@ -531,6 +541,74 @@ sequenceDiagram
   both. So a test host needs nothing but the request, and a roll of deploy itself is
   rehearsed under its own new recipe.
 - A change to the rules document is not a deploy.
+
+### Rights before the version that needs them
+
+- A unit's rights on the hub are made from its `unit.toml` and the `hub.toml` files of
+  **contracts**. The build's record carries them, as they stand at the landed commit.
+- Before a roll, deploy runs `install rights` on the hub's host. The hub reads its file
+  again, and no connection closes. The unit waits until the hub has the new rights. If
+  the hub refuses them, it keeps the old ones, and `hgl-ai deploy status` says why.
+- **A right comes with the first version that has it and goes with the last.** The
+  versions that count are those in use: wanted, installed or kept for roll-back. So the
+  version before finds its rights when it is put back.
+- **A version brings the rights of its own unit and of no other.** Example: a landing
+  takes `req.forge.find` from the bridge. The right goes when no bridge in use has it,
+  after two rolls of the bridge. If each version brought the rights of all units, it
+  would stay until every unit had rolled twice.
+- **A landing cannot give every right.** The [install card](3-contracts.md#install) lists
+  what `install rights` may give. All else stays a person's step, `install apply`.
+  Otherwise one landed line could give an agent the operator's ways or the owner's word.
+  Example: a landing lets the bridge send `req.rules.set`. The new bridge waits,
+  `hgl-ai deploy status` names the right, and all other units roll.
+
+### A roll with work under way
+
+A stop of the bridge would cut its turns, one of the builder its builds, and one of the
+tester its tests. So their new process starts as a standby, and the old one finishes. This
+is between two processes of one unit. The handover of a worker is
+[workflow 12](#12-a-worker-is-bound-again).
+
+```mermaid
+sequenceDiagram
+    participant H as deploy agent
+    participant Old as the old bridge
+    participant New as the new bridge
+    participant D as deploy
+    H->>New: starts it beside the old one
+    New-->>H: ready, evt.bridge.up, health (a standby, with no seat, note or request)
+    alt healthy
+        H->>Old: stop (to the bridge alone, not to its turns)
+        H->>D: evt.deploy.rolled
+        Old->>New: each seat, when it is idle
+        New->>New: takes notes and requests, starts turns
+        Old->>Old: finishes its turns, publishes each end, then ends
+    else not healthy
+        H->>H: installs the version before
+        H->>New: stop
+        H->>D: evt.deploy.rolled_back
+        Old->>Old: goes on and has lost nothing
+    end
+```
+
+- **Until the old process is told to stop, nothing has changed for it.** A new version
+  that fails its health is stopped, and the old process goes on without a restart. In a
+  unit with no standby it is restarted there. One case differs. Both processes start from
+  one file, so an old one that crashed in that time was started again as the new version.
+  Its `up` says so, and it is restarted on the version that was put back.
+- **The roll does not wait for the old process to end.** On linux192 v2's old bridge
+  needed 2.5 to 111 minutes to end. If the roll waited for that, no other unit could roll
+  in that time. Only the next roll of the same unit waits, and it then takes the newest
+  landing.
+- **Health proves that a standby starts, not that it works.** If a new bridge fails with
+  its first turns, the roll is over, and the next one would wait for the old bridge. So
+  `hgl-ai deploy rollback bridge` does not wait: the new process is restarted on the
+  version before. That cuts the turns that it runs, and the old bridge finishes its own.
+- **An old process that crashes after the stop is not started again.** The new bridge
+  then takes its seats and reports their turns as failed (restart), and the coordinator
+  decides.
+- The builder does the same with its builds. The tester's standby waits until the old
+  tester has ended, so for that time the host starts no test.
 
 ## 7. Restart and recovery
 
@@ -572,6 +650,10 @@ sequenceDiagram
   the rest of that boot: it starts no turn there, whatever the rules document says later,
   and also if the bridge itself restarts. A turn that runs too long is the operator's to
   end or to wait for.
+- During a roll of the bridge the host has two bridge processes. The old one answers until
+  it is told to stop, and from then on the new one answers for both. It says stopped only
+  when the old one has ended and it has no turn of its own. Otherwise the host would go
+  down under the old bridge's turns.
 - Deploy acts on that answer alone and never on its own reading of the hold. So a clear
   of the hold by another hand has two possible orders, in the order the bridge reads
   them, and no third. The clear first: the bridge answers not stopped and goes on as
@@ -601,7 +683,8 @@ sequenceDiagram
   bridge acknowledges a note when it has published the turn's end, clean or failed. When
   it starts, it finds each note whose turn it had started and not ended, reports that turn
   as failed (restart), and does not start it again. So the hub's redelivery and the
-  coordinator cannot both run a turn.
+  coordinator cannot both run a turn. After a roll it does this for each seat as it takes
+  it, so a turn that the old bridge still runs is not reported as failed.
 - Nothing is lost, because a unit acknowledges a message only after it has published the
   result. Nothing is done twice, because every handler keys its work by the message's id.
 - A unit keeps nothing only in memory that another unit needs. **state** can be deleted and
@@ -651,6 +734,9 @@ sequenceDiagram
   and gate settings stay in a root-owned file that the lander and the coordinator read and
   no agent can write, and changing them
   is an owner step with sudo.
+- With the chat, what the owner changes on a page goes to unit **owner**, which asks
+  **rules** for it. So `console` and `slack` in the picture become **owner**, and the
+  operator's command stays as drawn ([workflow 15](#15-the-owner-asks-in-the-chat)).
 
 ## 9. A custom test
 
@@ -848,6 +934,7 @@ What is stuck, and the step that gets past it:
 | An account shows as spent and is not. | `hgl-ai usage override rewrite ACCOUNT` | Rewrite |
 | A question that nothing will answer blocks a change. | `hgl-ai thread override close THREAD` | Rewrite |
 | A roll waits for a proof that cannot be given. | `hgl-ai deploy override roll UNIT VERSION` | Override |
+| A roll under way is broken on its host, or its host is gone, and no other roll starts. | `hgl-ai deploy override end FLIGHT` | Rewrite |
 | A release waits for a step that cannot pass. | `hgl-ai release override publish COMMIT`, at the owner's tag | Override |
 | The picture is behind, or wrong. | `hgl-ai state override rebuild KEY` | Rewrite |
 | The hub lacks a fact of the forge. | `hgl-ai forge override read REPO N` | Rewrite |
@@ -1146,6 +1233,63 @@ sequenceDiagram
   status report. So the three never differ.
 - A timeline is history and no record. It is kept for as long after its task as the
   rules document says.
+
+## 15. The owner asks in the chat
+
+[Page 9](9-chat.md#one-message-from-the-owner-to-the-change) follows one message.
+This picture has every way that an act can go.
+
+```mermaid
+sequenceDiagram
+    participant Ow as Owner
+    participant P as console
+    participant O as owner
+    participant B as bridge
+    participant D as roles (the deputy)
+    participant X as the unit that the act asks
+    participant A as forge adaptor
+    Ow->>P: a message, with the model for it
+    P->>O: req.owner.answer
+    O->>B: note.deputy said
+    B->>D: runs roles turn (the base layers, the thread's record)
+    D-->>O: evt.roles.question (the answer, with its links)
+    D-->>O: evt.roles.proposed (an act, to which the bridge adds the id of the note)
+    O->>O: did that note carry the owner's words? reads the act's row in doc.rules
+    alt at once
+        O->>X: the act's request
+        X-->>O: the reply
+    else on the owner's tap
+        O->>P: doc.owner.thread (a card with the sentence, the value now and then)
+        Ow->>P: taps
+        P->>O: req.owner.answer (accept, with the passkey session)
+        O->>X: the act's request
+        X-->>O: the reply
+    else never, or no row
+        O->>O: refuses it
+    end
+    O->>P: doc.owner.thread (done with its link, or refused and why)
+    O-->>A: evt.owner.decided (where the owner decided something)
+    A->>A: writes it on its issue, the owner's message quoted
+```
+
+- Crosses: console, owner, bridge, roles, rules, forge adaptor, and the unit that the act
+  asks: rules, forge adaptor, lander, deploy, builder, tester or bridge.
+- **The deputy changes nothing itself.** Its bridge refuses it every request that writes. What
+  it wants done is a proposal, and unit **owner** makes the request.
+- **The model does not say who asked.** The bridge names the note that started the turn, and
+  **owner** finds in its own record whether that note carried the owner's words.
+- **A rule can need the tap where the table says at once.** **rules** refuses a key that it
+  keeps from the controller when the request does not say that the owner tapped. Then **owner**
+  shows a card, and the picture goes on at the tap.
+- **A landing goes through the same gate as any other** (workflow 5), and a deploy by the
+  rules of workflow 6. The tap stands for the owner's word and for no evidence.
+- **A stop loses nothing.** The request's id is made from the proposal's, so what was begun is
+  finished once, by **owner** at its start.
+- A turn of the deputy keeps no session, so a restart in the middle of a chat needs no
+  handover.
+- Later an event can start the turn as well: **notifier** sends a `wake` note for it, by a row
+  of the rules. Then no words of the owner are behind an act, and the column "on its own" of
+  the table holds.
 
 ## What a feature looks like across these workflows
 

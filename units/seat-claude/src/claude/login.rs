@@ -203,6 +203,10 @@ pub async fn login(
     if !ok || !auth::present(&dir) {
         return Err(failed("refused", "the CLI did not sign the login in"));
     }
+    // The running workers of the account go on under the new sign-in.
+    if let Err(e) = super::renewal::signed_in(&dir) {
+        tracing::warn!("giving the bindings the new sign-in: {e}");
+    }
     Ok(json!({"account": account, "signed_in": true, "code": shown}))
 }
 

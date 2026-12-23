@@ -280,6 +280,10 @@ impl Skipped {
     }
 }
 
+/// The arguments that ask for the usage, which is no turn of a model. Nor does this start
+/// load the MCP servers of the login's directory (hgl-ai#3686).
+pub(super) const USAGE: [&str; 3] = ["-p", "/usage", "--strict-mcp-config"];
+
 /// Where the sources are: the CLI and the login's directory.
 pub struct Sources<'a> {
     pub env: &'a [(std::ffi::OsString, std::ffi::OsString)],
@@ -296,8 +300,7 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
     }
     let account =
         claude_login(&run_claude(src, &["auth", "status"]).await?).map_err(|e| Skipped::new(&e))?;
-    // Nor does this start load the MCP servers of the login's directory (hgl-ai#3686).
-    let text = run_claude(src, &["-p", "/usage", "--strict-mcp-config"]).await?;
+    let text = run_claude(src, &USAGE).await?;
     let now = Utc::now();
     let parsed = claude_usage(&text, now);
     Ok(UsageRecord {
@@ -319,7 +322,7 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
 /// Run the CLI (stdin closed, in the home directory) under the login and return its
 /// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
 /// credential.
-async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
+pub(super) async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
     use super::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
     let mut cmd = unattended::command(src.claude, src.env, super::UNATTENDED)

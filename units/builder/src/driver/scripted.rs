@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{Driven, Meta, Options, Trigger, drive_at_width};
 use crate::build::{BuildStatus, Platform, StepStatus, Summary};
@@ -85,12 +85,17 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         _: &Workspace,
         _: &str,
-        _: &[String],
+        patterns: &[String],
         _: &[(String, String)],
-        _: crate::exec::ArtifactTarget<'_>,
+        target: crate::exec::ArtifactTarget<'_>,
         _: &Cancel,
-    ) -> Vec<PathBuf> {
-        Vec::new()
+    ) -> crate::exec::Collected {
+        let mut got = crate::exec::Collected::default();
+        // Files of these names are never kept.
+        for name in patterns.iter().filter(|p| p.ends_with(".large")) {
+            got.leave(name, format!("is over {}", target.limit));
+        }
+        got
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
         let answer = |code: i32, stdout: String| {
@@ -677,6 +682,57 @@ fn retry_republishes_the_running_step_with_one_attempt_budget() {
     check::<2>();
 }
 
+/// hgl-ai#3897: the reason names the files, and a second run would only leave out the same.
+#[test]
+fn a_step_whose_artifact_is_left_out_fails_without_a_retry() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    for (exit, artifacts, runs, reason) in [
+        (0, vec!["a.txt"], 1, None),
+        (
+            0,
+            vec!["a.large"],
+            1,
+            Some("artifact left out: a.large is over 7"),
+        ),
+        (
+            0,
+            vec!["a.large", "b.large", "c.large", "d.large", "e.large"],
+            1,
+            Some(
+                "artifact left out: a.large is over 7; b.large is over 7; c.large is over 7; and 2 more",
+            ),
+        ),
+        // It failed on its own, so it has its retry.
+        (
+            1,
+            vec!["a.large"],
+            2,
+            Some("artifact left out: a.large is over 7"),
+        ),
+    ] {
+        let mut build = Build::new(&[("test", &[])]);
+        build.recipe.steps[0].artifacts = artifacts.into_iter().map(String::from).collect();
+        build.opts.artifact_limit.set(7);
+        let ran = AtomicU32::new(0);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            StepRun {
+                exit: Some(exit),
+                ..pass()
+            }
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let step = &done.summary.steps[0];
+        let status = match reason {
+            None => StepStatus::Pass,
+            Some(_) => StepStatus::Fail,
+        };
+        assert_eq!((step.status, step.reason.as_deref()), (status, reason));
+        assert_eq!((ran.into_inner(), step.exit), (runs, Some(exit)));
+        assert!(!step.flaky);
+    }
+}
+
 #[test]
 fn gate_retries_before_fail_fast_and_keeps_both_logs() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -880,6 +936,89 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(s.steps[0].first_attempt.is_none());
         assert!(!s.steps[0].flaky);
+    }
+}
+
+/// hgl-ai#3823: `exit` is what cap reports for a retry that it stopped, and nothing for one
+/// that was stopped before its launch.
+#[test]
+fn a_stop_that_cuts_off_a_retry_leaves_the_first_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (exit, by_user, gate) in [
+        (Some(143), false, false),
+        (Some(143), false, true),
+        (None, false, false),
+        (Some(143), true, false),
+        (None, true, false),
+    ] {
+        let mut build = Build::new(&[("unit", &[]), ("other", &[])]);
+        build.opts.gate = gate;
+        let external = Cancel::default();
+        let (retried, calls) = (Gate::new(), AtomicUsize::new(0));
+        let exec = Script(|step: &StepSpec, log: &Path, cancel: &Cancel| {
+            let failed = StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+            if step.name == "other" {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    retried.wait();
+                }
+                if by_user {
+                    external.cancel();
+                    return StepRun {
+                        stopped: true,
+                        ..Default::default()
+                    };
+                }
+                std::fs::write(log, "error: other").unwrap();
+                return failed;
+            }
+            if !log.with_file_name("unit@first.log").exists() {
+                std::fs::write(log, "error: first").unwrap();
+                return failed;
+            }
+            std::fs::write(log, "error: cut off").unwrap();
+            let stop = Gate::new();
+            let tx = stop.tx.clone();
+            let _hook = cancel.hook(move || tx.send(()).unwrap());
+            retried.open();
+            stop.wait();
+            StepRun {
+                exit,
+                stopped: true,
+                ..Default::default()
+            }
+        });
+        let s = build.run::<2>(&exec, &external, |_| {}).summary;
+        let unit = &s.steps[0];
+        let status = if by_user {
+            StepStatus::Stopped
+        } else {
+            StepStatus::Fail
+        };
+        assert_eq!((unit.status, unit.exit), (status, Some(1)));
+        assert_eq!(unit.reason.as_deref(), Some("the retry was stopped"));
+        assert!(unit.first_attempt.is_none());
+        let build_status = if by_user {
+            BuildStatus::Stopped
+        } else {
+            BuildStatus::Fail
+        };
+        assert_eq!(s.status, build_status);
+        assert_eq!(
+            (s.errors[0].step.as_str(), s.errors[0].message.as_str()),
+            ("unit", "first")
+        );
+        assert_eq!(s.errors_total, if by_user { 1 } else { 2 });
+        let text = crate::summary::render(&s);
+        let failed = if by_user { 0 } else { 2 };
+        assert!(text.contains(&format!("{failed} failed")), "{text}");
+        assert!(text.contains("  first  [unit.log 0-12]"), "{text}");
+        assert!(!text.contains("cut off"), "{text}");
+        // The ranges of the errors are of this log.
+        let log = crate::log::read(&build.opts.log_dir, &s, Some("unit"), None).unwrap();
+        assert_eq!(log, b"error: first");
     }
 }
 

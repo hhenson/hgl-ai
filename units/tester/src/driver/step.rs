@@ -149,6 +149,22 @@ impl Completion {
         self.summary.reason =
             Some("retry refused: tracked inputs changed or could not be verified".into());
     }
+
+    /// Add `why` there is no result of a retry to this result of the first attempt.
+    fn no_retry(&mut self, why: &str) {
+        let reason = &mut self.summary.reason;
+        let failed = reason.take().map(|r| format!("{r}; ")).unwrap_or_default();
+        *reason = Some(format!("{failed}{why}"));
+    }
+
+    /// The first attempt's failure stands when a stop cuts off its retry. Only a stop of
+    /// the whole run leaves the step without a verdict.
+    fn retry_stopped(&mut self, run: bool) {
+        if run {
+            self.summary.status = StepStatus::Stopped;
+        }
+        self.no_retry("the retry was stopped");
+    }
 }
 
 impl StepContext<'_> {
@@ -231,6 +247,7 @@ impl StepContext<'_> {
             let target = crate::exec::ArtifactTarget {
                 dir: copies.path(),
                 seen: &mut seen,
+                limit: self.opts.artifact_limit,
             };
             let env = &attempt.spec.env;
             self.exec
@@ -502,11 +519,16 @@ impl StepContext<'_> {
         // Verification and the second execution share a fresh attempt budget.
         retrying();
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(spec, cancel, started) {
-            first.verification_failed(*check);
+            if check.stopped && !check.unreachable {
+                first.retry_stopped(self.build_stop.is_cancelled());
+            } else {
+                first.verification_failed(*check);
+            }
             return first;
         }
         // The first attempt has its result and reports. Its workspace goes.
@@ -518,6 +540,7 @@ impl StepContext<'_> {
             Ok((at, seen))
         });
         if cancel.is_cancelled() {
+            first.no_retry("the retry was stopped");
             return first;
         }
         let mut at = match clean {
@@ -553,8 +576,11 @@ impl StepContext<'_> {
             self.exec
                 .run_step(&at.ws, &at.spec, &self.log(step), cancel)
         };
-        if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
-            // A launch refused after rotation is not a second execution.
+        // A stopped retry has no result, even where cap reports its exit. Nor has a launch
+        // refused after rotation.
+        let stopped = run.stopped && !run.unreachable;
+        if stopped || run.exit.is_none() && run.limit.is_some() {
+            // The first attempt is the step's result, so STEP.log is its log again.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 return first.rotation_failed(
                     st,
@@ -563,10 +589,14 @@ impl StepContext<'_> {
                     format!("could not restore the first log: {e}"),
                 );
             }
-            first.summary.limit = run.limit.map(String::from);
-            if run.stopped {
-                first.summary.status = StepStatus::Stopped;
-                first.summary.reason = Some("stopped before retry".into());
+            if !saved {
+                let _ = std::fs::remove_file(self.log(step));
+            }
+            let result = &mut first.summary;
+            result.limit = run.limit.map(String::from);
+            if stopped {
+                result.wall_ms = result.wall_ms.saturating_add(run.wall.as_millis() as u64);
+                first.retry_stopped(self.build_stop.is_cancelled());
             }
             return first;
         }
@@ -685,6 +715,7 @@ impl StepContext<'_> {
         // Artifacts, then the parse (which may read XML reports among them).
         let uses_xml = uses_xml(step);
         let mut reports_incomplete = false;
+        let mut left_out = None;
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if *own && !step.artifacts.is_empty() {
             let mut dest = log_dir.join("artifacts").join(&step.name);
@@ -694,9 +725,14 @@ impl StepContext<'_> {
             let target = crate::exec::ArtifactTarget {
                 dir: &dest,
                 seen: versions,
+                limit: self.opts.artifact_limit,
             };
             let collected = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
             reports_incomplete = collected.reports_incomplete;
+            left_out = collected.why();
+            if let Some(why) = &left_out {
+                tracing::warn!(step = %step.name, "artifact left out: {why}");
+            }
             for (p, size) in collected.files {
                 let rel = p
                     .strip_prefix(log_dir)
@@ -739,7 +775,8 @@ impl StepContext<'_> {
             st.reason = Some("test report contains failures".into());
         } else if st.status == StepStatus::Pass && uses_xml && parsed.incomplete_xml {
             st.status = StepStatus::NotRun;
-            st.reason = Some(INCOMPLETE_XML.into());
+            let why = left_out.map(|why| format!(": {why}")).unwrap_or_default();
+            st.reason = Some(format!("{INCOMPLETE_XML}{why}"));
         } else if st.status == StepStatus::Pass && output_incomplete {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
@@ -1667,7 +1704,7 @@ fn rejected_artifact_directory_only_affects_possible_xml_globs() {
 #[cfg(all(test, feature = "integration"))]
 #[test]
 fn lost_xml_report_prevents_a_zero_exit_pass() {
-    use crate::exec::{ARTIFACT_FILES, ARTIFACT_LIMIT, launch::PIPED_LOG_BYTES};
+    use crate::exec::{ARTIFACT_FILES, ArtifactLimit, launch::PIPED_LOG_BYTES};
     for parser in ["junit", "catch2"] {
         let recipe = Recipe::parse(&format!("repo='fixture'\n[[step]]\nname='suite'\nrun='tests/check'\nparser='{parser}'\nartifacts=['*.xml']")).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1687,19 +1724,25 @@ echo '<testsuite><testcase name="lost"><failure/></testcase></testsuite>' >z.xml
         assert_eq!(result.exit, Some(0), "{result:?}");
         assert_eq!(result.artifacts.len(), ARTIFACT_FILES);
         assert_eq!(result.status, StepStatus::NotRun);
-        assert!(result.reason.unwrap().contains("XML"));
+        let why = result.reason.unwrap();
+        assert!(why.contains("XML reports for verdict: z.xml ("), "{why}");
+        assert!(why.ends_with("): a step keeps at most 100 files"), "{why}");
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("pack")).unwrap();
         std::fs::File::create(root.join("pack/large.xml"))
             .unwrap()
-            .set_len(ARTIFACT_LIMIT + 1)
+            .set_len(ArtifactLimit::default().0 + 1)
             .unwrap();
         let result = packed_suite(root, &recipe, "#!/bin/sh\nexit 0\n", 1, PIPED_LOG_BYTES);
         assert_eq!(result.exit, Some(0), "{result:?}");
         assert_eq!(result.status, StepStatus::NotRun);
-        assert!(result.reason.unwrap().contains("XML"));
+        assert_eq!(
+            result.reason.unwrap(),
+            "incomplete XML reports for verdict: large.xml (257M): \
+             a step keeps 256M of artifacts (tester.step_artifacts_mib)"
+        );
     }
 }
 

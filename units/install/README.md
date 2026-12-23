@@ -19,7 +19,14 @@ the command line.
 
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
-   `client`, `local`, `monitor`, `memory_mib` and `file_mib`. Keep the
+   `client`, `local`, `monitor`, `memory_mib` and `file_mib`.
+   `reply_age_seconds` (600 to 86400) is how long the hub keeps a reply and
+   knows a request that is asked again. A new hub gets 7200. Without the field
+   a hub that is there keeps its own age, so the commands that apply its own
+   profile (`install profile` names none) do not change it. Apply sets it on
+   the running hub without a restart, also while v3 services run; a bad value
+   is refused before anything is written. `prepare` names a change, and
+   `doctor` shows the age in force. Keep the
    running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
@@ -64,6 +71,28 @@ the command line.
    adaptor's own default limits together, since the adaptor must end its
    CLI itself. It can be staged alone and acts from the next command. A
    refused value leaves the last one in force, which doctor shows.
+   The other figures of `[limits]` work the same way:
+
+   | Figure | Default | Acts on |
+   | --- | --- | --- |
+   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
+   | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
+   | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
+   | `program_mib` | 512 | The largest program that stage takes. It counts in the stage that names it. |
+
+   What ends at one names it. Two sizes are no settings: 16 MiB for a managed
+   file, since the host file has to be read before any setting in it is known, and
+   64 MiB for a backup's manifest, on which the host that writes it and the one
+   that restores it must agree.
+   `store_warn_percent` (60) and `store_fail_percent` (85) are from how full
+   the hub's store is doctor warns and fails, see "Health". They go to the
+   hub's host alone, are 1 to 100, and the first is below the second. A
+   figure that `[limits]` does not name stays as it is.
+   Each save on the hub's host also writes them, with the hub's monitor
+   address, to `[hub_store]` of the host file. The bridge takes them from
+   there (#4021). Set them in `[limits]` alone. A host that was staged
+   before this has the table from its next stage on: `[limits]` with one
+   figure is enough.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -153,7 +182,17 @@ the command line.
    file write also generates `[bridge.logins.<account>]` for discovery.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
-   user and runtime. The host file is
+   user and runtime. AGY needs `--pasted`, and its one account selected before
+   the sign-in, by a stage of `seat-agy` with this:
+
+   ```toml
+   [program.seat-agy.settings]
+   account = "agy-a"
+   ```
+
+   No seat program takes another setting. The selection registers nothing, and
+   later stages keep it with or without the table. Another account is refused.
+   The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
@@ -261,10 +300,11 @@ For each component, one at a time:
 4. Run `doctor` once more. The service row says `running` and the health rows
    are ok.
 
-Doctor sends no health ask to a service that is stopped, or whose state is
-unknown or changed during the check, for the ask would wait in `REQ`. The
-latter two fail. It cannot see a bridge on another host, reports it as
-unverified and does not ask it: check it there.
+Doctor sends no health ask to a service that is stopped or failed, or whose state
+is unknown or changed during the check, for the ask would wait in `REQ`. All but
+the first fail. It asks a bridge on another host if the hub shows that it waits
+for requests. If not, it warns and does not ask: check the service there. Only
+doctor on the hub's host can ask, since the operator's key is there alone.
 
 | Component | Before its first start on a live hub | `includes` |
 | --- | --- | --- |
@@ -273,6 +313,8 @@ unverified and does not ask it: check it there.
 | builder, tester, deploy | The contract tree of the build is in `.local/share/hgl-v3/contracts`, directories 0700 and files 0600. | |
 | coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
+| notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
+| console | It has a login of its own and a command of its own, see "The owner's page". | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -331,6 +373,129 @@ meanwhile, and reads the rows again at each Ready. A new repository also joins
 user, its number is known only then: correct `writer_id` the same way before the
 first task, and in the file of `install landing` too. Until then a Ready is
 refused, and the health check `ready` says why.
+
+**The owner's notices.** The notifier (units/notifier) sends what the rules'
+`urgent` names: a `p1` question, an escalation, a roll-back, a landing that a
+person must look at. One runs in the fleet, on the hub's host. Its settings name
+at least one channel, tried in their order:
+
+```toml
+[program.notifier.settings]
+issue_url = "https://forge.example/owner/{repo}/issues/{n}" # the link of a notice
+[[program.notifier.settings.notify]]
+kind = "slack"                      # or ntfy or email, as units/notifier has them
+webhook_file = "/path/to/slack.url" # 0600, the service login's own
+```
+
+Put the secret in its file first. Stage and doctor neither read nor print it.
+Without one the notifier runs, and its health rows `settings`, `channels` and
+`delivery` say what is missing. It reads its settings again for each notice, so a
+channel changed by a stage with `replace = true` needs no restart.
+
+A hub from before #3782 keeps its rules, which send no escalation. `set` replaces
+the whole list, so give every row. First compare `rules show`: a row of your own
+there has to be in the list too.
+
+```sh
+HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
+  {"event": "evt.roles.question", "when": {"priority": ["p1"]}},
+  {"event": "evt.watcher.stall", "when": {"kind": ["disk"], "level": ["critical"]}},
+  {"event": "evt.watcher.stall", "when": {"kind": ["ready_stalled"], "on": ["landing"]}},
+  {"event": "evt.coordinator.decision", "when": {"action": ["escalate"], "state": ["applied"]}},
+  {"event": "evt.deploy.rolled_back"},
+  {"event": "evt.receiver.report"}
+]' --reason 'escalations, roll-backs and receiver reports reach the owner (#3782)'
+```
+
+**The owner's page.** The console (units/console) shows the tasks, the health and the
+accounts. One runs in the fleet, on the hub's host, **under a login of its own**: every
+agent runs under the hub's login or a further user's, and one there could read the cookie
+key or add a passkey, so the sign-in would prove nothing (#3931). `install console FILE`,
+run as root, puts it there:
+
+```toml
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-console"            # the default: the console's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
+health_wait = "60s"                 # the default
+step_wait = "10m"                   # the default, for each step
+restart_wait = "10s"                # the default, before a failed console starts again
+reload_seconds = 30                 # the default, for the hub to read its file again
+reload_check_ms = 100               # the default, between two questions whether it has
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-console"
+sha256 = "..."
+manifest = "/reviewed/console/unit.toml"
+
+[settings]                          # [console], as units/console has it
+port = PORT                         # below 1024 and free
+url = "https://hub.example:HTTPS"   # the proxy's name for it
+issue_url = "https://forge.example/owner/{repo}/issues/{n}"
+pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
+[settings.sign_in]                  # with a user; `hub` and `dir` are the command's to set
+users = [{ email = "owner@example.com", handle = "Owner" }]
+```
+
+Before the first run, as root. `$dir` is the login's home, such as `hgl-v3-console` in
+`/var/lib`, and only root may write its parents. The two lines with `sign-in` keep v2's
+passkeys:
+
+```sh
+useradd --system --user-group --no-create-home --home-dir "$dir" \
+  --shell /usr/sbin/nologin hgl-v3-console
+own="-o hgl-v3-console -g hgl-v3-console"
+install -d -m 0700 $own "$dir" "$dir/sign-in"
+install -m 0600 $own "$v2_data/console/passkeys.json" "$dir/sign-in/"
+tailscale serve --bg --https=HTTPS PORT
+hgl-ai-install install console FILE
+```
+
+The proxy goes first: the command stops an earlier console of the hub's login for good, and
+its port, which any program can then take, must no longer be served. Two conditions of the
+proxy are yours to check before the command, which cannot see them (#4030):
+
+- **The console's HTTPS port serves the console alone**, at `/` and with no second path:
+  `tailscale serve status`. Paths of one port share what the page keeps in the browser. So
+  never put the console on v2's port while another path, such as `/forge`, is on it.
+- **No login with agents may change the proxy**, or it could point this port elsewhere:
+  `tailscale debug prefs | grep OperatorUser`. No line, or an empty name, is right: then root
+  alone may. Else take it away with `tailscale set --operator=`. A sudo rule for `tailscale`
+  is among the commands as root that the command prints.
+
+- **It checks first.** The login has no further group and its home is its own. sudo lets none
+  of the logins with agents run commands as it: the hub's, those in `agents`, and each user
+  as whom one of these may run any. The command reads their lists of rules. It refuses a rule
+  for all users, one whose users it cannot tell, such as an alias or a group, and an answer
+  of sudo that is not clear. It prints each command that one of them may run as root: judge
+  those yourself. A refusal has changed nothing.
+- **The key** is made by the console's login and never leaves it. Root keeps the public half
+  in `/etc/hgl-v3/console-key.toml`, with the hub's login and its home. The installer takes
+  the console's key from there alone, so no file of the hub's login says whose it is, and
+  only for that home: another v3 home of this host keeps its own console. The host has one
+  `hgl-v3-console.service`, so the command refuses to take it over for another hub: to
+  move it, remove that file first. The hub's login gives up its earlier key.
+  The hub takes the change by a reload, so no v3 service stops.
+- **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
+  `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
+  a key under its own login may, and the command puts none there without a user in
+  `sign_in`. One that the hub's login holds only reads.
+- **The port is below 1024**, so no agent can take this one and stand in for the page while
+  the console is stopped. That is all it holds. The session's cookie also goes to every other
+  HTTPS port of the same name, and an agent behind one of those gets it. #4030 makes the
+  cookie alone worth nothing.
+- **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
+  log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
+  second fails if the hub's login can open the console's files.
+- **Again** for a new program or other settings, with the whole file. It restarts the
+  console, and nobody has to sign in again. After a failure run it again too.
+- For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
+  the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
+- `install login` and `install root` refuse the console's login for an agent.
+
+**Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
+`tailscale funnel`. `install stage` still takes the console, under the hub's login and
+without `sign_in`, for a page that is only read.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -448,11 +613,13 @@ noticed.
 - A guard's stops and age count for its `model` alone, so a login that runs two
   models has two guards.
 - After a change of account the login takes no turn until its guard has the new
-  fingerprint.
+  fingerprint. That counts from the bridge's next reading of the login. Until then
+  it can still take one, so hold the login first.
 
 ### Later: Codex and AGY
 
-Once their logins are signed in, add them the same way, from a second file.
+Before its sign-in AGY needs its account selected, see step 5. Once their logins
+are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
 reviewer is of another family. Wait until no review is open: one that is moves
 to a reviewer of the new rules:
@@ -546,12 +713,17 @@ disposable files under the cap profiles. For a local Claude login with a
 login directory, doctor creates a disposable binding and sibling under
 `sessions`. It checks the selected credential grant and sibling isolation.
 The separate bridge usage probe runs as the login user outside the turn
-sandbox. It requires available buckets and observations no older than five
-minutes. Other confined login profiles and further-user bindings report
+sandbox. It requires available buckets and observations no older than
+`limits.usage_age_seconds`. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
 
 More rows name what would stop or harm a task later:
 
+- `hub store`, on the hub's host: used and limit of the hub's file store, and the two
+  `[limits]` figures in force (#3941). A full store refuses every write, so the services
+  stop. It is read from the hub's monitor port, with no key and no request, and so shows
+  on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
+  row for a program that watches the hub.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
@@ -758,6 +930,32 @@ the names of the readers: correct the cause and run the same command again. Unti
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
 
+## A new service on a running hub
+
+A service that is new in this installer, such as the notifier (#3787) or the console
+(#3825), needs a key
+on a hub from before it. Until the hub has it, `doctor` and `stage` of the new
+installer refuse. No v3 service has to stop for it:
+
+1. `install profile` prints the profile of the hub that runs here. Feed it to
+   `install prepare`. It must say `the hub takes new keys by a reload`.
+2. Feed it to `install apply`, then to `install verify`.
+3. Stage and start the service as in "First start beside v2". For the console run
+   `install console FILE` in place of all three, see "The owner's page".
+
+Apply writes the key, the definition of the service and the hub's configuration,
+and lets the hub read that again (SIGHUP). The process, its connections and what
+waits on them stay. No reload changes the server's name, so the file keeps it, with
+the generation of the new text beside it. Apply ends once the hub knows every key.
+It waits `reload_seconds` of the profile for that, 30 if not set, asks every
+`reload_check_ms`, 100 if not set, and prints both.
+If it is interrupted, or the hub refuses the reload, repeat it.
+
+The console's key may also change, or go to a login of its own, this way.
+This holds only where keys are all that is new. For any other change of the
+configuration, such as a new unit in the contracts or another limit, `prepare`
+names the services that must stop first, and apply restarts the hub.
+
 ## Host changes
 
 List other host labels in `other_hosts`. To revoke one, remove it from
@@ -781,18 +979,37 @@ health ask requires both a waiting pull on that route and an active local
 service. Doctor reports remote worker liveness as unverified and skips
 those asks. During a per-host switch it requires the complete reader set
 for both workers before sending asks.
-A staged singleton pins its credential in the private service file. Changing
-its scope needs a separate reviewed migration. This installer refuses the
-change before withdrawing grants or retiring readers.
+A staged singleton pins its credential in the private service file. `prepare`
+and `apply` refuse grants that this file does not fit, before they withdraw a
+grant or retire a reader.
 
-Before a future switch, quiesce asks and automatic work, settle effects
-and replies, drain and disable both workers and prevent restarts. Apply
-the reviewed per-host layout and keys for both hosts first. Only then run
-`install switch --quiesced --effects-settled` with the profile. It refuses
-singleton contracts, ambiguous ownership, outstanding pulls or work.
-Run it again after interruption before starting any new reader. Preserve
-the shared consumers. Verify addressed filters and grants and require the
-worker replay proofs (#2677, #2678, #2680) before admission.
+### One builder and tester for each host
+
+This applies once the contracts give each host's builder and tester an identity of
+its own (`per_host`). On the hub's host, with the installer that has those contracts:
+
+1. Quiesce asks and automatic work. Settle effects and replies and drain both
+   workers. Then `systemctl --user disable --now hgl-v3-builder.service
+   hgl-v3-tester.service`.
+2. `install migrate-workers` states the change and makes none: for each staged
+   worker the path of its key and the SHA-256 of its settings, before and after.
+3. `install migrate-workers --quiesced --effects-settled` makes it. It changes just
+   that path and the recorded digest. It refuses if a worker runs or can restart, if
+   work or a pull is outstanding, if a reader is unknown, if the hub does not run the
+   recorded generation, or if the settings name any other key.
+4. `install prepare`, then `install apply`, with the profile that lists both hosts.
+   Prepare names the services that must stop first. Apply makes the new keys and
+   changes the grants.
+5. `install switch --quiesced --effects-settled` with the same profile. It proves
+   that the hub refuses each old key, then removes the old addressed readers. The
+   shared readers and the requests stay.
+6. Start the new workers. Verify addressed filters and grants, and require the worker
+   replay proofs (#2677, #2678, #2680) before admission.
+
+After an interruption repeat the same step. Start no worker before step 6. To give up
+before step 4, stage both workers again with the earlier installer and
+`replace = true`. The old key files stay, without access. Workers that were staged but
+never ran go the same way.
 
 ## Offline checks and validation
 

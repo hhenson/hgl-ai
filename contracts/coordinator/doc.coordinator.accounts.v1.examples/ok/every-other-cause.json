@@ -1,0 +1,84 @@
+{
+  "at": "20261223T130000Z",
+  "accounts": {
+    "claude-b": {
+      "host": "build-2",
+      "runtime": "claude",
+      "usage": "claude.3456789abcde",
+      "open": false,
+      "cause": "off",
+      "detail": "no row of the mix offers it",
+      "workers": 1,
+      "models": {}
+    },
+    "codex-b": {
+      "host": "build-1",
+      "runtime": "codex",
+      "usage": "codex.456789abcdef",
+      "open": false,
+      "cause": "hold",
+      "until": "20261223T200000Z",
+      "detail": "disk check",
+      "workers": 1,
+      "models": {
+        "gpt-6.2-sol": {
+          "open": false,
+          "cause": "hold",
+          "until": "20261223T200000Z",
+          "detail": "disk check",
+          "workers": 1
+        }
+      }
+    },
+    "codex-c": {
+      "host": "build-2",
+      "runtime": "codex",
+      "usage": "codex.56789abcdef0",
+      "open": false,
+      "cause": "reserved",
+      "until": "20261224T000000Z",
+      "detail": "account reserved",
+      "workers": 0,
+      "models": {
+        "gpt-6.2-sol": {
+          "open": false,
+          "cause": "reserved",
+          "until": "20261224T000000Z",
+          "detail": "account reserved",
+          "workers": 0
+        }
+      }
+    },
+    "kimi-a": {
+      "host": "build-1",
+      "runtime": "kimi",
+      "open": false,
+      "cause": "unread",
+      "detail": "no collected usage",
+      "workers": 0,
+      "models": {
+        "kimi-code/k3.1-pro": {
+          "open": false,
+          "cause": "unread",
+          "detail": "no collected usage",
+          "workers": 0
+        }
+      }
+    },
+    "kimi-b": {
+      "host": "build-2",
+      "runtime": "kimi",
+      "usage": "kimi.6789abcdef01",
+      "open": false,
+      "cause": "signed-out",
+      "workers": 0,
+      "models": {
+        "kimi-code/k3.1-pro": {
+          "open": false,
+          "cause": "signed-out",
+          "workers": 0
+        }
+      }
+    }
+  }
+}

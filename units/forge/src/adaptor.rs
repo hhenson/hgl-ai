@@ -27,6 +27,8 @@ mod due;
 mod figures;
 mod landings;
 pub use landings::Figures as LandedFigures;
+mod later;
+mod missed;
 mod pulls;
 pub use pulls::Figures as ReadFigures;
 mod read;
@@ -94,11 +96,12 @@ struct Ingress {
     repos: BTreeMap<String, ForgejoForge>,
     hub: Arc<dyn Hub>,
     order: [Mutex<()>; 64],
-    risk: risk::Risk,
+    docs: risk::Documents,
     deferred: read::Deferred,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     landings: landings::Landings,
+    later: later::Later,
     stats: Arc<Stats>,
 }
 
@@ -208,10 +211,11 @@ impl Receiver {
                 claims: Default::default(),
                 queues: Default::default(),
                 review_bot: cfg.review_bot.clone(),
-                risk: risk::Risk::new(&repos, figures, file),
+                docs: risk::Documents::new(&repos, figures, file),
                 pulls,
                 tiers,
                 landings,
+                later: Default::default(),
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -235,11 +239,14 @@ impl Receiver {
             }
             risk::start(&ingress).await?;
             let mut workers = ready::workers(&ingress);
-            workers.spawn(risk::work(ingress.clone()));
+            workers.spawn(risk::work(ingress.clone(), risk::Kind::Risk));
+            workers.spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
-            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
+            workers.spawn(later::work(ingress.clone()));
+            let hub = Arc::new(later::LaterHub::new(ingress.clone()));
+            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
                 .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
@@ -423,23 +430,31 @@ async fn record_delivery(
     }
     // Before anything replaces or drops what the hook shows: its labels are a
     // sighting that the forge may not repeat. A changed inline comment can name
-    // a closing issue, and no event says so.
+    // a closing issue, and no event says so, nor of a review that was withdrawn.
     let names = delivery.shown(&payload);
-    let _fence = if !names.is_empty() || matches!(delivery, Delivery::Threads) {
-        let fence = ingress.risk.before(hub, &repo.repo, about, &names).await;
-        fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    let silent = matches!(delivery, Delivery::Threads | Delivery::ReviewChanged(_));
+    let _fences = if !names.is_empty() || silent {
+        let docs = &ingress.docs;
+        let fences = docs.before(hub, &repo.repo, about, &names, silent).await;
+        Some(fences.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
     } else {
         None
     };
     if let Delivery::Comment { pull } = delivery
         && payload["action"] != "deleted"
     {
-        record::resume(hub, &ingress.risk, &key).await?;
+        record::resume(hub, &ingress.docs, &key).await?;
         if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
     }
     let (delivery, payload, pushes) = delivery.current(ingress, repo, number, payload).await?;
+    // These two have the live issue now, and a comment has the one of its own time.
+    if matches!(delivery, Delivery::Issue | Delivery::IssueLabel)
+        && payload["issue"]["state"] == "closed"
+    {
+        ingress.landings.closed(&repo.repo, number);
+    }
     let events = ingress
         .observations(
             repo,
@@ -451,7 +466,7 @@ async fn record_delivery(
         .await?;
     record::publish(
         ingress.hub.as_ref(),
-        &ingress.risk,
+        &ingress.docs,
         repo,
         events,
         &payload,

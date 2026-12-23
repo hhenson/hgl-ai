@@ -298,7 +298,7 @@ async fn a_bridge_that_refuses_the_bind_refuses_the_step_and_the_task_waits_on()
 }
 
 /// The note does not go out, or goes out and the unit stops at once.
-struct CutNote(bool);
+pub(super) struct CutNote(pub(super) bool);
 #[async_trait::async_trait]
 impl Notes for CutNote {
     async fn send(
@@ -482,6 +482,13 @@ async fn a_bind_with_no_answer_is_tried_again_by_the_timer_and_shown_until_then(
 
 #[tokio::test]
 async fn a_late_refusal_is_told_and_frees_the_place_for_the_others() {
+    for cut in [false, true] {
+        late_refusal(cut).await;
+    }
+}
+
+/// With `cut`, the unit stops before the refusal is on record.
+async fn late_refusal(cut: bool) {
     let (mut p, unit, ctx) = unanswered().await;
     // The step holds the second place.
     revise(&p, "rules", "doc.rules.rules", |r| {
@@ -500,6 +507,11 @@ async fn a_late_refusal_is_told_and_frees_the_place_for_the_others() {
     let _answering = p.answer_requests(&unit).await;
     p.clock.advance(RETRY);
     let again = watched(&p, &ctx, 1).await.remove(0);
+    if cut {
+        p.hub.cut("evt.coordinator.decision", 0);
+        let first = dispatch().handle(&ctx, &again).await;
+        assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+    }
     assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
     let mut told = sent(&p, "evt.coordinator.decision");
     told.retain(|m| m.body["reason"] == "bind refused: tree in use");
@@ -591,9 +603,22 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         said.contains("refused ov-2: state has no such task"),
         "{said}"
     );
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let review = format!("override step hgl-ai#999 review --pr 3 --head {head} --reason now");
+    let (code, said) = ask(&format!("{review} --id ov-3")).await;
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("refused ov-3: state has no such task"),
+        "{said}"
+    );
 
     let before = p.hub.stored().len();
+    let on_an_account = format!("{review} --account codex-b");
     for args in [
+        on_an_account.as_str(),
+        "override step hgl-ai#66 review --reason r",
+        "override step hgl-ai#66 review --pr 3 --head abc --reason r",
+        "override step hgl-ai#66 assign --pr 3 --reason r",
         "override",
         "override unblock hgl-ai#66 --at 3 --reason r",
         "override step hgl-ai#66 debug --reason r",

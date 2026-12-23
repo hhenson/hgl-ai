@@ -683,7 +683,7 @@ async fn is_published(
     let _guard = ingress.lock(&pending).await;
     for attempt in [Attempt::Delivery, Attempt::Unskip] {
         let request = attempt.request(id);
-        if record::completed(hub, &ingress.risk, &pending, &request)
+        if record::completed(hub, &ingress.docs, &pending, &request)
             .await
             .map_err(|e| failed(e, "the last publication", &intent.branch))?
         {
@@ -837,13 +837,13 @@ async fn publish(
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
         if attempt == Attempt::Delivery
-            && record::completed(hub, &ingress.risk, &pending, &request)
+            && record::completed(hub, &ingress.docs, &pending, &request)
                 .await
                 .map_err(|e| failed(e, "the last publication", &work.branch))?
         {
             return Ok(());
         }
-        record::resume(hub, &ingress.risk, &pending)
+        record::resume(hub, &ingress.docs, &pending)
             .await
             .map_err(|e| failed(e, "the last publication", &work.branch))?;
         let verifying_claim = intent.pr.is_none();
@@ -992,7 +992,7 @@ async fn publish(
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
     ingress.pulls.due(name, number, hub.clock().now());
-    record::resume(hub, &ingress.risk, &pending)
+    record::resume(hub, &ingress.docs, &pending)
         .await
         .map_err(|e| failed(e, "the last publication", &work.branch))?;
     let pull = ready.current(&intent, number).await?;
@@ -1034,7 +1034,7 @@ async fn publish(
     // No attempt with another task ends well from here. A binding that is saved
     // already can be one whose answer was lost.
     let binding = ingress
-        .risk
+        .docs
         .bind(hub, name, number, issue)
         .await
         .map_err(|_| hub_away())?;
@@ -1045,7 +1045,8 @@ async fn publish(
             .await
             .map_err(|_| hub_away())?;
     }
-    drop(binding);
+    // Where the save failed, the next attempt at the evidence asks the hub.
+    binding.saved();
     let sync::Position {
         push: position,
         updates,
@@ -1085,7 +1086,7 @@ async fn publish(
     if let Some(held) = held {
         held.writing().await?;
     }
-    let result = record::publish(hub, &ingress.risk, repo, events, &payload, Some(&request)).await;
+    let result = record::publish(hub, &ingress.docs, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip
         && result == Err(StatusCode::SERVICE_UNAVAILABLE)

@@ -44,8 +44,8 @@ const DECLARED: [&str; 5] = ["runtime", "version", "login_dir", "proven", "fork"
 /// Why a reading gave nothing: this file's words and an adaptor's short code,
 /// never its output.
 #[derive(Debug)]
-struct Fault {
-    why: String,
+pub(super) struct Fault {
+    pub why: String,
     /// The answer was malformed or not of this login: what was read before it
     /// does not stand either. A command that failed leaves that as it is.
     wrong: bool,
@@ -59,7 +59,7 @@ impl Fault {
         }
     }
 
-    fn of(self, command: &str) -> Self {
+    pub fn of(self, command: &str) -> Self {
         Self {
             why: format!("{command} {}", self.why),
             ..self
@@ -76,13 +76,13 @@ impl<T: Into<String>> From<T> for Fault {
     }
 }
 
-struct Said {
-    exit: i32,
-    result: Value,
+pub(super) struct Said {
+    pub exit: i32,
+    pub result: Value,
 }
 
 #[async_trait::async_trait]
-trait Adaptor: Send + Sync {
+pub(super) trait Adaptor: Send + Sync {
     async fn ask(&self, words: &[&str]) -> Result<Said, Fault>;
 }
 
@@ -98,7 +98,7 @@ impl Adaptor for Scripted {
 
 /// The words before an adaptor's own.
 #[derive(Debug, PartialEq)]
-struct Program(PathBuf, Vec<String>);
+pub(super) struct Program(pub PathBuf, pub Vec<String>);
 
 impl Program {
     fn of(opts: &Options, login: &Login, own: Option<&str>) -> Self {
@@ -241,11 +241,14 @@ impl Shown {
         }
     }
 
-    /// No reading of the login stands, for a fault that may pass.
-    fn nothing(&self, name: &str) -> bool {
+    /// No turn can start under the login before its next reading: none stands, for a
+    /// fault that may pass, or it is signed out and may be signed in again (#3803).
+    fn waits(&self, name: &str) -> bool {
         let seen = self.0.lock().unwrap();
-        seen.get(name)
-            .is_some_and(|s| s.found.is_none() && s.shared.is_empty())
+        seen.get(name).is_some_and(|s| {
+            let out = |found: &Value| found["signed_in"] == false;
+            s.found.as_ref().is_none_or(out) && s.shared.is_empty()
+        })
     }
 
     /// Something was read since this last returned.
@@ -653,11 +656,10 @@ impl Reader {
                 Err(fault) => self.fault(fault),
             }
             let ended = clock.now();
-            // No turn can start before the next reading.
-            let nothing = self.shown.nothing(&self.name);
+            let waits = self.shown.waits(&self.name);
             loop {
                 let next = pace.borrow_and_update().clone();
-                let soon = nothing || next.beside != now.beside;
+                let soon = waits || next.beside != now.beside;
                 tokio::select! {
                     biased;
                     turned = turns.changed(), if !soon => {
@@ -806,14 +808,14 @@ impl Reader {
     }
 }
 
-fn picked(value: &Value, keys: &[&str]) -> Value {
+pub(super) fn picked(value: &Value, keys: &[&str]) -> Value {
     keys.iter()
         .filter_map(|key| Some(((*key).to_owned(), value.get(key)?.clone())))
         .collect()
 }
 
 /// A failure by its code, where that is a short word.
-fn refusal(command: &str, said: &Said) -> Fault {
+pub(super) fn refusal(command: &str, said: &Said) -> Fault {
     let word = |c: &&str| {
         !c.is_empty() && c.len() <= 24 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
     };

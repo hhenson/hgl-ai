@@ -1,6 +1,6 @@
-//! The other answers to a land ask: where it stands, an operator's drop and
-//! the watcher's report of a gate that was not run. `refusal.rs` reads a
-//! refusal. Read typed fields only: a line of text never decides a step.
+//! The other answers to a land ask: where it stands, and an operator's drop.
+//! `refusal.rs` reads a refusal. Read typed fields only: a line of text never
+//! decides a step.
 use crate::events::commit;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -20,7 +20,7 @@ pub(crate) struct Answer {
     /// Absent only where the lander has not read the head.
     pub head: Option<String>,
     pub seq: u64,
-    /// The request whose ask this is about. The watcher names none.
+    /// The request whose ask this is about.
     pub request: Option<String>,
     pub what: What,
 }
@@ -32,9 +32,6 @@ pub(crate) enum What {
     /// The operator took the ask out of the queue: the entry's issue, or its
     /// PR where that is its own task. `None` if the record does not say.
     Dropped(Option<u64>),
-    /// The watcher reports a gate that waits as not run (workflow 4): the
-    /// builds and test runs that the attempt lacked.
-    NotRun { ids: Vec<String> },
 }
 
 /// What the lander says of the review.
@@ -156,22 +153,6 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             let task = entry.map(|e| e.get("issue").and_then(Value::as_u64).unwrap_or(t.1));
             (t, text(&item["id"]), What::Dropped(task))
         }
-        ("evt.watcher.stall", 1) => {
-            ensure!(
-                m.env.sender == "watcher" && crate::schema::accepts("evt.watcher.stall.v1", b),
-                "invalid stall"
-            );
-            if b["kind"] != "not_run_wait" || b["target"] != "gate" {
-                return Ok(None);
-            }
-            let t = target(b)?;
-            ensure!(named(&t, &about), "stall names another change");
-            let ids = b["ids"].as_array().into_iter().flatten();
-            let what = What::NotRun {
-                ids: ids.filter_map(text).collect(),
-            };
-            (t, None, what)
-        }
         _ => anyhow::bail!("unsupported event"),
     };
     let (repo, pr, head) = target;
@@ -245,7 +226,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_and_a_gate_stall_name_the_change_and_others_say_nothing() {
+    fn a_drop_names_the_change_and_others_say_nothing() {
         let mut drop = example("common/override-record.v1.examples/ok/rewrite-done.json");
         drop["env"]["kind"] = json!("evt.lander.override");
         drop["env"]["sender"] = json!("lander");
@@ -266,27 +247,12 @@ mod tests {
         drop["body"]["outcome"] = json!("refused");
         drop["body"]["refusal"] = json!("entry changed");
         assert_eq!(answer(&drop).unwrap(), None);
-
-        let mut stall = example("watcher/evt.watcher.stall.v1.examples/ok/not-run-wait-gate.json");
-        let a = answer(&stall).unwrap().unwrap();
-        let ids = ["20261218-172959-0c1d2e", "20261218-172240-4b5c6d"];
-        let ids = ids.map(str::to_owned).to_vec();
-        assert_eq!((a.pr, a.what), (2420, What::NotRun { ids }));
-        stall["env"]["about"]["pr"] = json!(2421);
-        assert!(answer(&stall).is_err());
-        let build = example("watcher/evt.watcher.stall.v1.examples/ok/not-run-wait.json");
-        assert_eq!(answer(&build).unwrap(), None);
     }
 
     #[test]
     fn another_sender_cannot_answer_for_the_lander() {
-        for path in [
-            "lander/evt.lander.status.v1.examples/ok/ready.json",
-            "watcher/evt.watcher.stall.v1.examples/ok/not-run-wait-gate.json",
-        ] {
-            let mut v = example(path);
-            v["env"]["sender"] = json!("forge");
-            assert!(answer(&v).is_err(), "{path}");
-        }
+        let mut v = example("lander/evt.lander.status.v1.examples/ok/ready.json");
+        v["env"]["sender"] = json!("forge");
+        assert!(answer(&v).is_err());
     }
 }

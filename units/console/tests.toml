@@ -1,0 +1,44 @@
+repo = "hgl-ai"
+unit = "console"
+
+# Cargo's target names, which the pack keeps. Stable libtest takes no --format=json.
+[[step]]
+name = "library"
+run = "tests/hgl_ai_console"
+parser = "cargo"
+time = "10m"
+
+[[step]]
+name = "unit"
+run = "tests/unit"
+parser = "cargo"
+needs = ["step:library"]
+time = "10m"
+
+[[step]]
+name = "signin"
+run = "tests/signin"
+parser = "cargo"
+needs = ["step:unit"]
+time = "10m"
+
+[[step]]
+name = "answer"
+run = "tests/answer"
+parser = "cargo"
+needs = ["step:signin"]
+time = "10m"
+
+[[step]]
+name = "contracts"
+run = "tests/contracts"
+parser = "cargo"
+needs = ["step:answer"]
+time = "10m"
+
+[[step]]
+name = "integration"
+run = "tests/integration"
+parser = "cargo"
+needs = ["step:contracts", "tool:nats-server", "tool:node"]
+time = "10m"

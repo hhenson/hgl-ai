@@ -8,7 +8,7 @@ use hgl_ai_kit::{
     About, Answer, Clock, Deliveries, Draft, Hub, Message, Place, UtcClock,
     hub::{EventStep, Seat, nats::NatsHub},
     testing::{
-        hub_process::OwnedDir,
+        hub_process::{HubOptions, OwnedDir, TestHub},
         layout::{LaidOut, Layout},
     },
 };
@@ -20,6 +20,8 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::Arc,
 };
+
+mod scope;
 
 const HOST: &str = "host-a";
 /// Where a worker is bound over a turn that runs on [`HOST`].
@@ -79,6 +81,14 @@ usage)
 esac
 "#;
 
+/// The front, as the bridge finds it on the PATH: `tree list` of a host with one
+/// tree. It waits while the pipe `trees` is there and not written to.
+const FRONT: &str = r#"#!/usr/bin/env bash
+[ "$*" = "tree list --local --json" ] || exit 2
+if [ -p "DIR/trees" ]; then read -r _ < "DIR/trees"; fi
+echo '[{"host":"HOST","key":"HOST=demo=12","kind":"task","task":{"repo":"demo","issue":12},"path":"DIR/work/demo-12","branch":null,"created_at":"20261217T000000Z","size_bytes":912,"build_bytes":null,"age_secs":60}]'
+"#;
+
 /// The pack's program, one level above this test, else the one that Cargo
 /// names as it runs the test (pack.sh).
 fn program() -> PathBuf {
@@ -118,8 +128,32 @@ impl Drop for Program {
     }
 }
 
+const STORE_LIMIT: u64 = 1 << 30;
+
+/// A hub and the address of its monitor port, which the server chose.
+fn monitored(dir: &Path) -> (TestHub, String) {
+    let conf = format!(
+        "host: 127.0.0.1\nport: -1\nhttp: \"127.0.0.1:-1\"\n\
+         jetstream {{\n  store_dir: \"{}\"\n  max_file_store: {STORE_LIMIT}\n}}\n",
+        dir.join("store").display()
+    );
+    let hub = HubOptions::conf(conf).dir(dir).start();
+    let log = fs::read_to_string(hub.ports_dir().join("nats-server.stderr")).unwrap();
+    let at = log.lines().find_map(|l| {
+        Some(
+            l.split_once("Starting http monitor on ")?
+                .1
+                .trim()
+                .to_owned(),
+        )
+    });
+    (hub, at.unwrap_or_else(|| panic!("no monitor port: {log}")))
+}
+
 struct Rig {
     live: LaidOut,
+    /// A hub with a monitor port, which that of `live` has not.
+    _monitored: TestHub,
     dir: OwnedDir,
     coordinator: NatsHub,
     operator: NatsHub,
@@ -127,7 +161,10 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
-        let layout = Layout::read("../../contracts".as_ref()).unwrap();
+        let dir = OwnedDir::new("bridge").unwrap();
+        let single = dir.path().join("contracts");
+        let contracts = scope::scoped("../../contracts".as_ref(), single, false);
+        let layout = Layout::read(&contracts).unwrap();
         let bridge = format!("bridge.{HOST}");
         let other = format!("bridge.{OTHER}");
         let units = [
@@ -156,10 +193,9 @@ impl Rig {
             .await
             .unwrap();
 
-        let dir = OwnedDir::new("bridge").unwrap();
         let at = dir.path().to_str().unwrap().to_owned();
         fs::create_dir(dir.path().join("bin")).unwrap();
-        for (name, text) in [("roles", ROLES), ("seat-codex", ADAPTOR)] {
+        for (name, text) in [("roles", ROLES), ("seat-codex", ADAPTOR), ("hgl-ai", FRONT)] {
             let file = dir.path().join("bin").join(name);
             let text = text.replace("DIR", &at).replace("HOST", HOST);
             let text = text.replace("BUILD", BUILD).replace("HEAD_SHA", HEAD);
@@ -167,11 +203,13 @@ impl Rig {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.path().join("key"), live.credential(&bridge).render()).unwrap();
-        let contracts = fs::canonicalize("../../contracts").unwrap();
+        let (monitored, monitor) = monitored(&dir.path().join("monitored"));
         let file = format!(
             "[bridge]\nhost = '{HOST}'\nroles = '{at}/bin/roles'\ndata_dir = '{at}/bridge'\n\
              contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
              [bridge.logins.login]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n\
+             [tree]\nwork_root = '{at}/work'\n\
+             [hub_store]\nmonitor = '{monitor}'\nwarn_percent = 60\nfail_percent = 85\n\
              [install]\nbase = '{at}'\n[seat-codex]\nhost = '{HOST}'\n",
             contracts.display(),
             live.url(),
@@ -181,6 +219,7 @@ impl Rig {
         let (coordinator, operator) = (connect("coordinator").await, connect("operator").await);
         Self {
             live,
+            _monitored: monitored,
             dir,
             coordinator,
             operator,
@@ -287,10 +326,12 @@ impl Rig {
             self.dir.path().join("bin-b/roles"),
         )
         .unwrap();
-        let adaptor = self.dir.path().join("bin-b/seat-codex");
-        let text = ADAPTOR.replace("DIR", at).replace("HOST", OTHER);
-        fs::write(&adaptor, text).unwrap();
-        fs::set_permissions(&adaptor, fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, text) in [("seat-codex", ADAPTOR), ("hgl-ai", FRONT)] {
+            let program = self.dir.path().join("bin-b").join(name);
+            let text = text.replace("DIR", at).replace("HOST", OTHER);
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let key = self.live.credential(&format!("bridge.{OTHER}")).render();
         fs::write(self.dir.path().join("key-b"), key).unwrap();
         let file = fs::read_to_string(self.dir.path().join("host.toml")).unwrap();
@@ -307,7 +348,11 @@ impl Rig {
 
     /// The pipe that the turn of the note `gated` reads before it ends.
     fn gate(&self) -> PathBuf {
-        let path = self.dir.path().join("go");
+        self.pipe("go")
+    }
+
+    fn pipe(&self, name: &str) -> PathBuf {
+        let path = self.dir.path().join(name);
         let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: `name` is a C string that lives through the call.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
@@ -346,13 +391,15 @@ impl Rig {
 }
 
 impl Drop for Rig {
-    /// A test that failed can leave a turn at the gate, and no program to end it.
+    /// A test that failed can leave a script at its pipe, and no program to end it.
     fn drop(&mut self) {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let mut open = fs::OpenOptions::new();
         let open = open.write(true).custom_flags(libc::O_NONBLOCK);
-        if let Ok(mut gate) = open.open(self.dir.path().join("go")) {
-            let _ = gate.write_all(b"go\n");
+        for name in ["go", "trees"] {
+            if let Ok(mut pipe) = open.open(self.dir.path().join(name)) {
+                let _ = pipe.write_all(b"go\n");
+            }
         }
     }
 }
@@ -391,6 +438,7 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let mut turns = rig.events("turns", "evt.bridge.turn").await;
     let mut seats = rig.events("seats", "evt.bridge.seat").await;
     let mut accounts = rig.events("accounts", "evt.bridge.account").await;
+    let mut rooms = rig.events("rooms", "evt.bridge.host").await;
     let running = Program::start(&rig);
     let up = next(&mut ups, |_| true).await;
     assert_eq!(up.env.sender, format!("bridge.{HOST}"));
@@ -410,10 +458,40 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let health = rig.ask(&rig.operator, "req.bridge.health", json!({})).await;
     assert_eq!(health["value"]["id"], up.body["id"], "{health}");
     let checks = health["value"]["checks"].as_array().unwrap();
-    for name in ["seats", "settings", "programs", "login login"] {
+    for name in [
+        "seats",
+        "settings",
+        "programs",
+        "load",
+        "host",
+        "login login",
+    ] {
         let check = checks.iter().find(|c| c["name"] == name);
         assert_eq!(check.unwrap()["level"], "ok", "{health}");
     }
+
+    // The load of this very machine.
+    let reader = rig.connect(&format!("bridge.{HOST}")).await;
+    let mut loads = reader
+        .doc_watch(&format!("doc.bridge.load.{HOST}"))
+        .await
+        .unwrap();
+    let load = loads.next().await.unwrap().unwrap().value;
+    assert_eq!(load["host"], HOST);
+    for figure in ["cores", "load_1", "mem_used_bytes", "disk_total_bytes"] {
+        assert!(load["now"][figure].is_number(), "{figure}: {load}");
+    }
+    let store = json!({"used_bytes":0,"limit_bytes":STORE_LIMIT,"level":"ok"});
+    assert_eq!(load["hub_store"], store, "{load}");
+
+    // Its free room and its trees, as `tree list` has them.
+    let room = next(&mut rooms, |_| true).await;
+    assert_eq!(room.env.sender, format!("bridge.{HOST}"));
+    assert!(room.body["work_root_free_gb"].is_u64(), "{}", room.body);
+    let expected = json!({"host":HOST,"work_root_free_gb":room.body["work_root_free_gb"],
+        "free_measured":true,"trees":[{"key":format!("{HOST}=demo=12"),"kind":"task",
+            "task":{"repo":"demo","issue":12},"size_bytes":912,"build_bytes":null}]});
+    assert_eq!(room.body, expected);
 
     // One data directory has one bridge, and it does not wait for the place.
     let second = rig.command().output().unwrap();
@@ -458,6 +536,27 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     let bridge = rig.connect(&format!("bridge.{HOST}")).await;
     let doc = bridge.doc_get(DOC).await.unwrap().unwrap();
     assert_eq!(doc.value["cleared"], true);
+    assert!(running.stop().success());
+}
+
+/// The listing walks every tree of the host, and the seat loop does not wait for it.
+#[tokio::test]
+async fn a_listing_that_does_not_end_delays_no_turn() {
+    let rig = Rig::new().await;
+    let trees = rig.pipe("trees");
+    let mut turns = rig.events("turns", "evt.bridge.turn").await;
+    let mut rooms = rig.events("rooms", "evt.bridge.host").await;
+    let running = Program::start(&rig);
+    rig.bind().await;
+    rig.note("first", "note.assign").await;
+    let ended = next(&mut turns, |b| b["phase"] == "ended").await;
+    assert_eq!(ended.body["outcome"], "clean", "{}", ended.body);
+    assert!(rig.published("evt.bridge.host").await.is_empty());
+    // Opened once the script reads it, so the listing did run meanwhile.
+    fs::write(&trees, "go\n").unwrap();
+    let room = next(&mut rooms, |_| true).await;
+    assert_eq!(room.body["trees"][0]["key"], format!("{HOST}=demo=12"));
+    rig.bind().await;
     assert!(running.stop().success());
 }
 

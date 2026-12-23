@@ -61,8 +61,9 @@ struct Entry {
     due: Option<Time>,
     /// Something was published or asked. Those go first.
     told: bool,
-    /// An explicit `read`, which publishes also what did not change.
-    asked: Option<String>,
+    /// The explicit `read`s, the oldest first. Each publishes also what did not
+    /// change, and has a read of its own.
+    asked: Vec<String>,
     trouble: Option<&'static str>,
 }
 
@@ -113,15 +114,17 @@ impl Pulls {
             entry.due = Some(now);
             entry.told = true;
         }
-        if let Some(id) = asked {
-            entry.asked = Some(id.to_owned());
+        if let Some(id) = asked
+            && !entry.asked.iter().any(|a| a == id)
+        {
+            entry.asked.push(id.to_owned());
         }
         drop(entries);
         self.wake.notify_one();
     }
 
-    // The next one, or until when there is none.
-    fn take(&self, now: Time) -> Result<(Target, Option<String>), Option<Time>> {
+    // The next one with all that asked for it, or until when there is none.
+    fn take(&self, now: Time) -> Result<(Target, Vec<String>), Option<Time>> {
         let mut entries = self.entries.lock().unwrap();
         let next = entries
             .iter_mut()
@@ -130,12 +133,13 @@ impl Pulls {
         if let Some((target, entry)) = next {
             entry.due = None;
             entry.told = false;
-            return Ok((target.clone(), entry.asked.take()));
+            return Ok((target.clone(), std::mem::take(&mut entry.asked)));
         }
         Err(entries.values().filter_map(|e| e.due).min())
     }
 
-    fn settle(&self, target: &Target, asked: Option<String>, outcome: Outcome, now: Time) {
+    // A read answers the first of `asked`. The others wait for the next one.
+    fn settle(&self, target: &Target, mut asked: Vec<String>, outcome: Outcome, now: Time) {
         let figures = self.figures.now().0;
         let mut entries = self.entries.lock().unwrap();
         let entry = entries.entry(target.clone()).or_default();
@@ -148,9 +152,20 @@ impl Pulls {
             Outcome::Read => (figures.every_s, None),
             Outcome::Failed(why) => (figures.retry_s, Some(why)),
         };
-        if !matches!(outcome, Outcome::Read) && entry.asked.is_none() {
-            entry.asked = asked;
+        if matches!(outcome, Outcome::Read) && !asked.is_empty() {
+            asked.remove(0);
+            if !asked.is_empty() {
+                entry.due = Some(now);
+                entry.told = true;
+            }
         }
+        // They came before what was asked meanwhile.
+        for id in std::mem::take(&mut entry.asked) {
+            if !asked.contains(&id) {
+                asked.push(id);
+            }
+        }
+        entry.asked = asked;
         if let Some(why) = trouble
             && entry.trouble != trouble
         {
@@ -201,7 +216,7 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
     loop {
         match pulls.take(clock.now()) {
             Ok((target, asked)) => {
-                let outcome = read(&ingress, &target, asked.as_deref()).await;
+                let outcome = read(&ingress, &target, asked.first().map(String::as_str)).await;
                 pulls.settle(&target, asked, outcome, clock.now());
             }
             Err(until) => {
@@ -336,9 +351,9 @@ async fn publish(
     asked: Option<&str>,
 ) -> Result<bool, StatusCode> {
     let hub = ingress.hub.as_ref();
-    let risk = &ingress.risk;
+    let docs = &ingress.docs;
     let key = record::key(&repo.repo, pr);
-    record::resume(hub, risk, &key).await?;
+    record::resume(hub, docs, &key).await?;
     let published = record::published(hub, repo, pr).await?;
     if published.and_then(|p| p.head).as_deref() != Some(head) {
         return Ok(false);
@@ -346,7 +361,7 @@ async fn publish(
     // ':' is in no request's id, so this is not the receipt of the snapshot.
     let request = asked.map(|id| format!("pull:{id}"));
     if let Some(request) = &request
-        && record::completed(hub, risk, &key, request).await?
+        && record::completed(hub, docs, &key, request).await?
     {
         return Ok(true);
     }
@@ -354,7 +369,7 @@ async fn publish(
     let mut event = fact
         .into_event(&repo.repo, Some(pr), Some(head))
         .map_err(|_| fail)?;
-    if let Some(issue) = risk.task(&repo.repo, pr)
+    if let Some(issue) = docs.risk.task(&repo.repo, pr)
         && ready::is_bound(hub, repo, pr, issue)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -362,6 +377,6 @@ async fn publish(
         event.task = Some(issue);
     }
     let payload = json!({"pull_request":pull});
-    record::publish(hub, risk, repo, vec![event], &payload, request.as_deref()).await?;
+    record::publish(hub, docs, repo, vec![event], &payload, request.as_deref()).await?;
     Ok(true)
 }

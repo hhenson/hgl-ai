@@ -3,8 +3,8 @@
 //! starts every service. Nothing here starts, stops or writes.
 use crate::{
     client::{Host, Settings},
-    hub::APPLICATIONS,
-    sys::{Cmd, RealSystem, System},
+    hub::{APART, APPLICATIONS},
+    sys::{Cmd, System},
 };
 use anyhow::{Context as _, Result, ensure};
 use async_nats::jetstream::{Context, stream::State as Stream};
@@ -92,7 +92,7 @@ pub fn first_time<'a>(
         .collect()
 }
 
-async fn written(js: &Context, unit: &str) -> Result<bool> {
+pub(crate) async fn written(js: &Context, unit: &str) -> Result<bool> {
     let name = format!("KV_{}", nats::bucket(unit));
     let bucket = js.get_stream(name).await?;
     Ok(bucket.cached_info().state.last_sequence > 0)
@@ -125,6 +125,7 @@ enum File {
 pub struct Unit {
     active: bool,
     stopped: bool,
+    failed: bool,
     file: File,
 }
 
@@ -133,6 +134,8 @@ pub struct Unit {
 pub enum Local {
     Running,
     Stopped,
+    /// It ended with an error, and nothing starts it again.
+    Failed,
     /// Unknown, between two states, or changed since it was first read.
     Unsure,
 }
@@ -150,6 +153,7 @@ pub fn units(text: &str) -> Units {
                 Unit {
                     active: *state == "active",
                     stopped: *state == "inactive",
+                    failed: *state == "failed",
                     file: match *fields.get("UnitFileState")? {
                         "enabled" => File::Enabled,
                         "" | "disabled" => File::Disabled,
@@ -161,9 +165,31 @@ pub fn units(text: &str) -> Units {
         .collect()
 }
 
-/// The state of each application on this host. Empty if the manager does not
-/// answer.
+/// The services of this host that have a login of their own.
+pub fn apart(host: &Host) -> Vec<&'static str> {
+    let apart = APART.iter().copied();
+    apart
+        .filter(|app| !matches!(host.apart(app), Ok(None)))
+        .collect()
+}
+
+/// The state of each application on this host. One is missing if its manager does
+/// not answer.
 pub fn read(host: &Host, apps: &[&str]) -> Units {
+    let apart = apart(host);
+    let (system, user): (Vec<&str>, Vec<_>) = apps.iter().partition(|app| apart.contains(*app));
+    let mut all = if user.is_empty() {
+        Units::new()
+    } else {
+        read_user(host, &user)
+    };
+    if !system.is_empty() {
+        all.extend(show(host, Cmd::new("/usr/bin/systemctl"), &system));
+    }
+    all
+}
+
+fn read_user(host: &Host, apps: &[&str]) -> Units {
     let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
     let cmd = Cmd::new("/usr/bin/systemctl")
         .env("HOME", host.home.display().to_string())
@@ -172,11 +198,17 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={runtime}/bus"),
         )
-        .args(["--user", "--no-pager", "--no-ask-password"])
+        .arg("--user");
+    show(host, cmd, apps)
+}
+
+fn show(host: &Host, cmd: Cmd, apps: &[&str]) -> Units {
+    let cmd = cmd
+        .args(["--no-pager", "--no-ask-password"])
         .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
         .args(apps.iter().map(|app| service(app)))
         .bounded_output(1 << 16);
-    RealSystem
+    host.system()
         .run(&cmd)
         .ok()
         .filter(|o| o.ok() && !o.stdout_invalid)
@@ -187,6 +219,11 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
 /// Whether `app` is known to be stopped. Nothing known is no.
 pub fn stopped(units: &Units, app: &str) -> bool {
     units.get(&service(app)).is_some_and(|u| u.stopped)
+}
+
+/// Whether `app` is known to be stopped, and nothing starts it by itself.
+pub fn off(units: &Units, app: &str) -> bool {
+    stopped(units, app) && units[&service(app)].file == File::Disabled
 }
 
 /// Reads the state of an application again at each question. Once a read was
@@ -216,16 +253,21 @@ fn local(app: &str, before: &Units, now: &Units) -> Local {
         (Some(a), Some(b)) if a.file != b.file => Local::Unsure,
         (Some(a), Some(b)) if a.active && b.active => Local::Running,
         (Some(a), Some(b)) if a.stopped && b.stopped => Local::Stopped,
+        (Some(a), Some(b)) if a.failed && b.failed => Local::Failed,
         _ => Local::Unsure,
     }
 }
 
 /// One row for each application of the hub host, with the operator's next step.
-pub fn rows(s: &Settings, found: &Units) -> Vec<Check> {
+/// Those in `apart` belong to the host's own manager.
+pub fn rows(s: &Settings, found: &Units, apart: &[&str]) -> Vec<Check> {
     APPLICATIONS
         .iter()
         .map(|app| {
             let stated = s.includes.get(*app).map_or(&[][..], Vec::as_slice);
+            if apart.contains(app) {
+                return own_login(app, found.get(&service(app)));
+            }
             component(
                 app,
                 s.program.contains_key(*app),
@@ -234,6 +276,30 @@ pub fn rows(s: &Settings, found: &Units) -> Vec<Check> {
             )
         })
         .collect()
+}
+
+fn own_login(app: &str, unit: Option<&Unit>) -> Check {
+    let name = format!("{app} service");
+    let service = service(app);
+    match unit {
+        None => Check::fail(
+            name,
+            "state unknown, the host's manager did not answer",
+            format!("systemctl status {service}"),
+        ),
+        Some(unit) if unit.active && unit.file == File::Enabled => {
+            Check::ok(name, "running under its own login")
+        }
+        Some(unit) => Check::fail(
+            name,
+            if unit.active {
+                "running, but a restart of the host leaves it stopped"
+            } else {
+                "not running"
+            },
+            format!("as root: install {app} FILE again, or journalctl -u {service}"),
+        ),
+    }
 }
 
 fn component(app: &str, staged: bool, unit: Option<&Unit>, lacking: &[Need]) -> Check {
@@ -379,11 +445,13 @@ mod tests {
     const ON: Unit = Unit {
         active: true,
         stopped: false,
+        failed: false,
         file: File::Enabled,
     };
     const OFF: Unit = Unit {
         active: false,
         stopped: true,
+        failed: false,
         file: File::Disabled,
     };
 
@@ -398,7 +466,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let all = rows(&s, &units(&show));
+        let all = rows(&s, &units(&show), &[]);
         assert_eq!(all.len(), APPLICATIONS.len());
         for (app, row) in APPLICATIONS.iter().zip(&all) {
             assert_eq!(row.name, format!("{app} service"));
@@ -409,10 +477,38 @@ mod tests {
             assert_eq!((row.level, row.detail.as_str()), (level, detail), "{app}");
         }
         // A manager that does not answer says nothing about any of them.
-        assert!(rows(&s, &units("")).iter().all(|c| c.level == Level::Fail));
+        assert!(
+            rows(&s, &units(""), &[])
+                .iter()
+                .all(|c| c.level == Level::Fail)
+        );
         // A unit file that was never written has no file state.
         let absent = "Id=a.service\nActiveState=inactive\nUnitFileState=";
         assert_eq!(units(absent)["a.service"], OFF);
+    }
+
+    #[test]
+    fn one_with_a_login_of_its_own_must_run_and_is_asked_of_the_host() {
+        let row = |unit: Option<&Unit>| {
+            let found = unit.map(|u| (service("console"), u.clone()));
+            let all = rows(
+                &Settings::default(),
+                &found.into_iter().collect(),
+                &["console"],
+            );
+            all.into_iter().find(|c| c.name == "console service")
+        };
+        let ok = row(Some(&ON)).unwrap();
+        assert_eq!((ok.level, ok.detail.as_str()), {
+            (Level::Ok, "running under its own login")
+        });
+        let forgotten = Unit {
+            file: File::Disabled,
+            ..ON
+        };
+        for bad in [None, Some(&OFF), Some(&forgotten)] {
+            assert_eq!(row(bad).unwrap().level, Level::Fail);
+        }
     }
 
     #[test]
@@ -463,6 +559,7 @@ mod tests {
         let local = |a, b| super::local("rules", a, b);
         assert_eq!(local(&on, &on), Local::Running);
         assert_eq!(local(&off, &off), Local::Stopped);
+        assert_eq!(local(&failed, &failed), Local::Failed);
         let none = Units::new();
         // Enabled or disabled since, with the same ActiveState.
         let disabled = |units: &Units| {
@@ -479,7 +576,7 @@ mod tests {
             (&on, &off),
             (&off, &on),
             (&on, &failed),
-            (&failed, &failed),
+            (&failed, &off),
             (&on, &none),
             (&none, &none),
         ] {
@@ -503,7 +600,7 @@ mod tests {
             s.program.insert(unit.into(), "sha".into());
             let row = |s: &Settings, state| {
                 let found = [(service(unit), state)].into();
-                let all = rows(s, &found);
+                let all = rows(s, &found, &[]);
                 let name = format!("{unit} service");
                 all.into_iter().find(|c| c.name == name).unwrap()
             };

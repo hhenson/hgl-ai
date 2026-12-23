@@ -2,7 +2,7 @@
 //! on the evidence so far, push once and state the outcome. A restart settles
 //! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
 use crate::{
-    builds::Change,
+    builds::{Change, is_service},
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
@@ -1005,6 +1005,7 @@ impl Lander {
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels: &|| s.hold_labels.clone(),
+            limits: s.figures.review(),
             unit: &unit,
             rows: Some(&j.rows),
             work: &j.work,
@@ -1123,7 +1124,7 @@ impl Lander {
                 anyhow::bail!("no builder answered gate request {id}");
             };
             let (_, reply) = Reply::of(&m.body)
-                .filter(|(of, _)| *of == id && m.env.sender == "builder")
+                .filter(|(of, _)| *of == id && is_service(&m.env.sender, "builder"))
                 .context("invalid reply to a gate request")?;
             let again = self.now() + seconds(s.figures.retry_seconds);
             let told = match (reply.state, reply.reason) {
@@ -1196,6 +1197,7 @@ impl Lander {
             risk_wait: seconds(s.figures.risk_seconds),
             // Of now, at each check: an owner's new hold stops this attempt.
             hold_labels: &|| self.settings.current().hold_labels,
+            limits: s.figures.review(),
             unit,
             rows: Some(&judged.rows),
             work: &judged.work,

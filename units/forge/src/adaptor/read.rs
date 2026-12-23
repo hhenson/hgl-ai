@@ -20,7 +20,8 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
-        checks.push(self.0.risk.check());
+        checks.push(self.0.docs.risk.check());
+        checks.push(self.0.docs.review.check());
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
@@ -39,7 +40,7 @@ impl Unit for Reader {
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
-        if msg.env.kind != risk::REQUEST {
+        if risk::Kind::of(&msg.env.kind).is_none() {
             return Reply::refused(format!("{} is not a request of this unit", msg.env.kind));
         }
         risk::answer(&self.0, ctx.hub.as_ref(), msg).await
@@ -72,7 +73,11 @@ impl Unit for Reader {
             Ok(()) => true,
             Err(StatusCode::SERVICE_UNAVAILABLE) => {
                 let key = record::key(&repo.repo, number);
-                self.0.finish_request(hub, &key, id).await.unwrap_or(false)
+                let done = self.0.finish_request(hub, &key, id).await.unwrap_or(false);
+                while done && self.0.asked(hub, repo, number, id).await.is_err() {
+                    backoff(hub).await;
+                }
+                done
             }
             Err(_) => false,
         };
@@ -169,7 +174,7 @@ impl Ingress {
         loop {
             let outcome = {
                 let _guard = self.lock(key).await;
-                record::completed(hub, &self.risk, key, id).await
+                record::completed(hub, &self.docs, key, id).await
             };
             match outcome {
                 Err(StatusCode::SERVICE_UNAVAILABLE) => backoff(hub).await,
@@ -190,7 +195,7 @@ impl Ingress {
             let _guard = self.lock(&key).await;
             // Start the kit even if a prior unskip lost its lease. Its
             // redelivered override must finish that PR on a fenced hub.
-            match record::resume(hub, &self.risk, &key).await {
+            match record::resume(hub, &self.docs, &key).await {
                 Ok(_) | Err(StatusCode::LOCKED) => (),
                 Err(_) => return Err(invalid("could not replay pending forge records")),
             }
@@ -220,11 +225,12 @@ impl Ingress {
                 .map(|item| item["number"].as_u64().filter(|n| *n > 0))
                 .collect::<Option<BTreeSet<_>>>()
                 .ok_or_else(|| invalid("invalid open issue number"))?;
+            self.landings.listed(&repo.repo, &listed);
             for item in &rows {
                 if item["pull_request"].is_object()
                     && let Some(number) = item["number"].as_u64()
                 {
-                    self.risk.found_open(&repo.repo, number);
+                    self.docs.found_open(&repo.repo, number);
                 }
             }
             let mut missed = tracked
@@ -378,17 +384,17 @@ impl Ingress {
         };
         let _guard = self.lock(&key).await;
         if let Some(id) = request
-            && record::completed(hub, &self.risk, &key, id).await?
+            && record::completed(hub, &self.docs, &key, id).await?
         {
-            // A stop can have come before the read of the pull request. It is
-            // published once for this request.
-            self.pulls.asked(&repo.repo, number, id, hub.clock().now());
-            return Ok(());
+            return self.asked(hub, repo, number, id).await;
         }
         let issue = match initial {
             Some((before, row)) if before == revision().await? => row,
             _ => fetch().await?,
         };
+        if issue["number"] == number && issue["state"] == "closed" {
+            self.landings.closed(&repo.repo, number);
+        }
         let pull = issue["pull_request"].is_object();
         if pull {
             // Its read waits for this lock, so it follows the snapshot.
@@ -405,9 +411,35 @@ impl Ingress {
         {
             facts.retain(|fact| !opened(fact));
         }
-        record::publish(hub, &self.risk, repo, facts, &payload, request).await?;
+        record::publish(hub, &self.docs, repo, facts, &payload, request).await?;
         if pull && let Some(id) = request {
-            self.risk.read_asked(&repo.repo, number, id);
+            self.docs.read_asked(&repo.repo, number, id);
+            self.pulls.asked(&repo.repo, number, id, hub.clock().now());
+        }
+        Ok(())
+    }
+
+    // An earlier try published the snapshot of this explicit `read`. A stop or a
+    // failure can have come before the reads that follow it. Only a pull request
+    // has those, and its cursor is there by now. Err: the hub is away.
+    async fn asked(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+        id: &str,
+    ) -> std::result::Result<(), StatusCode> {
+        let pull = match record::published(hub, repo, number).await {
+            Ok(cursor) => cursor.is_some(),
+            Err(StatusCode::SERVICE_UNAVAILABLE) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(status) => {
+                tracing::warn!(repo=%repo.repo, number, %status, "could not repeat an explicit read");
+                false
+            }
+        };
+        if pull {
+            self.docs.read_asked(&repo.repo, number, id);
+            // It is published once for this request.
             self.pulls.asked(&repo.repo, number, id, hub.clock().now());
         }
         Ok(())
@@ -455,10 +487,37 @@ impl Ingress {
         }
         let mut payload = json!({"action":action,"number":number,"repository":{"full_name":repo.full(&repo.repo)}});
         payload[if pull { "pull_request" } else { "issue" }] = item;
-        let facts = self
+        let mut facts = self
             .observations(repo, kind, &payload, None, vec![])
             .await?;
+        if pull && action == "opened" {
+            let moved = self.moved_base(repo, number, &payload["pull_request"]);
+            facts.extend(moved.map_err(|_| fail)?);
+        }
         Ok((facts, payload))
+    }
+
+    // The base can have changed while no webhook was heard, and a bare opening
+    // replaces no comparison (hgl-ai#3744). This is the edit that the webhook
+    // states, so the recorder drops it if that one was published.
+    fn moved_base(
+        &self,
+        repo: &ForgejoForge,
+        number: u64,
+        pull: &Value,
+    ) -> std::result::Result<Option<Event>, StatusCode> {
+        if pull["base"]["ref"]
+            .as_str()
+            .is_none_or(|base| base == self.main_branch)
+        {
+            return Ok(None);
+        }
+        let revision = super::normalize::pull_revision(pull)?;
+        let mut edit = ForgeFact::PullRequestEdited { revision }
+            .into_event(&repo.repo, Some(number), crate::sha_at(pull, "/head/sha"))
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        edit.base_changed = Some(true);
+        Ok(Some(edit))
     }
 
     // Forgejo can open or reopen a labelled item without a separate
@@ -512,7 +571,7 @@ impl Ingress {
         repo: &ForgejoForge,
         number: u64,
     ) -> std::result::Result<(Value, Origin), StatusCode> {
-        record::resume(hub, &self.risk, &record::key(&repo.repo, number)).await?;
+        record::resume(hub, &self.docs, &record::key(&repo.repo, number)).await?;
         let item = repo
             .pr_value(&repo.repo, number, MAX_JSON)
             .await

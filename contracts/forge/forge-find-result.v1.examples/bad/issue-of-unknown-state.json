@@ -1,0 +1,25 @@
+{
+  "issues": [
+    {
+      "repo": "demo",
+      "issue": 12,
+      "title": "The release cadence",
+      "state": "merged",
+      "updated_at": "20261223T160500Z",
+      "hits": [
+        {
+          "before": "Sign in with a ",
+          "hit": "passkey",
+          "after": " first."
+        },
+        {
+          "comment": 901,
+          "hit": "Passkeys",
+          "after": " are per device."
+        }
+      ]
+    }
+  ],
+  "next": "n-0001",
+  "as_of": "20261223T165900Z"
+}

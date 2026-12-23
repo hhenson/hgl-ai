@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "req-3948-0009",
+    "kind": "req.owner.find",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "console",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "thread": "c-39470001",
+    "before": 10
+  }
+}

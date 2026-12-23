@@ -268,3 +268,71 @@ async fn a_label_from_before_the_lifetime_began_here_gets_its_worker() {
         assert!(answering.findings().is_empty());
     }
 }
+
+/// The task is offered the room of its own event, so the redelivery finds the
+/// open step before it looks for others.
+#[tokio::test]
+async fn a_cut_offer_to_the_task_that_was_opened_again_records_its_refusal() {
+    const REFUSED: &str = "bind refused: tree in use";
+    let mut late = 0;
+    for after in 0.. {
+        let (mut p, unit, ctx, labelled) = setup().await;
+        let answering = p.answer_requests(&unit).await;
+        let own = |mut m: Message| {
+            m.env.about = labelled.env.about.clone();
+            m.body["number"] = labelled.body["number"].clone();
+            m
+        };
+        let mut again = labelled.clone();
+        again.env.id = "labelled-again".into();
+        let [first, closed, opened, again] = store(
+            &p,
+            [
+                labelled.clone(),
+                own(issue(120, "issue-closed")),
+                own(issue(121, "issue-opened")),
+                again,
+            ],
+        );
+        fold(&p, &first).await;
+        play(&ctx, &first).await;
+        play(&ctx, &closed).await;
+        fold(&p, &again).await;
+        drop(answering);
+        p.fixtures = p
+            .fixtures
+            .reply("req.bridge.bind.v1", Reply::refused("tree in use"));
+        let _answering = p.answer_requests(&unit).await;
+        let parks = |p: &Player| {
+            let mut found = decisions(p, "park");
+            found.retain(|m| m.body["reason"] == REFUSED);
+            found.len()
+        };
+        assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+        p.hub.cut("doc.coordinator.pool", after);
+        let outcome = service().handle(&ctx, &opened).await;
+        if outcome == Handled::Done {
+            break;
+        }
+        let binds = all(&p, "req.bridge.bind");
+        if binds.len() > 1 {
+            late += usize::from(parks(&p) == 0);
+            // The bridge made the number of the open bind void.
+            let last = &binds.last().unwrap().body;
+            let doc = json!({"seat":last["worker"],"repo":"hgl-ai",
+                "issue":labelled.body["number"],"bindings":[],"voided":[last["number"]]});
+            let bridge = p.connect("bridge.host-a");
+            bridge.doc_create(IMPL_DOC, doc).await.unwrap();
+        }
+        for _ in 0..2 {
+            play(&ctx, &opened).await;
+        }
+        assert_eq!(parks(&p), 1, "{after}");
+        // The first lifetime's bind. Then the offer's, the one under its later
+        // label, and the one that the cut left open once more.
+        let sent = all(&p, "req.bridge.bind").len();
+        assert!(sent <= 4, "{after}: {sent}");
+        assert_eq!(all(&p, "note.assign").len(), 1, "{after}");
+    }
+    assert!(late >= 1, "no cut between a refusal and its record");
+}

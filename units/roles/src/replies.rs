@@ -220,6 +220,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The examples have the sender of a unit with one identity. The tree's own rows
+    /// may give each host one (hgl-ai#2680).
+    fn check(
+        seat: &Value,
+        asked: Option<&Value>,
+        note: &Value,
+        wait: Option<&Value>,
+    ) -> Result<()> {
+        check_in(&identities(false), seat, asked, note, wait)
+    }
+
+    #[test]
+    fn the_trees_rows_name_both_services() {
+        let layout = layout().unwrap();
+        for unit in ["builder", "tester"] {
+            let own = layout.units.iter().find(|u| u.unit == unit).unwrap();
+            assert_eq!(own.identity.as_deref(), Some(unit));
+        }
+    }
+
     fn identities(per_host: bool) -> Layout {
         let unit = |name: &str| {
             (

@@ -37,7 +37,7 @@ fn failed(p: &Player, id: &str, edit: impl FnOnce(&mut Message)) -> Message {
     turn(p, "failed", id, edit)
 }
 
-fn blocked(p: &Player, id: &str, seat: Option<Value>) -> Message {
+pub(super) fn blocked(p: &Player, id: &str, seat: Option<Value>) -> Message {
     let mut m = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
     m.env.id = id.into();
     if let Some(seat) = seat {
@@ -190,7 +190,7 @@ async fn an_idle_end_counts_only_without_a_ready_in_hand() {
 }
 
 /// The bridge's document of the reviewer that this request went to.
-async fn seated(p: &Player, ask: &Message) {
+pub(super) async fn seated(p: &Player, ask: &Message) {
     let seat = ask.env.recipient().unwrap();
     let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
     let step = ask.env.about.as_ref().unwrap().step.as_ref();
@@ -210,8 +210,16 @@ async fn seated(p: &Player, ask: &Message) {
 }
 
 /// A reviewer's idle end, which has no `end_head`, with the note of `ask`.
-fn reviewer_idle(p: &Player, id: &str, ask: &Message) -> Message {
-    turn(p, "ended-idle-nothing-refused", id, |m| {
+pub(super) fn reviewer_idle(p: &Player, id: &str, ask: &Message) -> Message {
+    reviewer_turn(p, "ended-idle-nothing-refused", id, ask)
+}
+
+pub(super) fn reviewer_failed(p: &Player, id: &str, ask: &Message) -> Message {
+    reviewer_turn(p, "failed", id, ask)
+}
+
+fn reviewer_turn(p: &Player, example: &str, id: &str, ask: &Message) -> Message {
+    turn(p, example, id, |m| {
         let b = &mut m.body;
         b["seat"] = json!(ask.env.recipient().unwrap());
         b["role"] = json!("reviewer");
@@ -528,3 +536,6 @@ async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
         }
     }
 }
+
+#[path = "rerun.rs"]
+mod rerun;

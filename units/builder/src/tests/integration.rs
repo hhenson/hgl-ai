@@ -9,6 +9,8 @@ use hgl_ai_kit::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
+pub(crate) mod sdk;
+
 pub(crate) fn git(src: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
@@ -114,6 +116,10 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     git(&src, &["commit", "-m", "demo"]);
     git(&src, &["remote", "add", "origin", "."]);
     git(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let base = git(&src, &["rev-parse", "HEAD"]);
+    git(&src, &["switch", "-c", "topic"]);
+    fs::write(unit.join("src/lib.rs"), "// A change of the unit.\n").unwrap();
+    git(&src, &["commit", "-am", "change"]);
     let head = git(&src, &["rev-parse", "HEAD"]);
     let support = Path::new("tests/support").canonicalize().unwrap();
     let tree = root.join("tree");
@@ -348,8 +354,11 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
             next["env"]["about"]["head"] = head.clone().into();
             next["env"]["about"]["pr"] = 12.into();
             next["body"]["issue"] = 12.into();
-            next["body"]["base"] = head.clone().into();
+            next["body"]["base"] = base.clone().into();
         } else {
+            // An artifact is of main.
+            git(&src, &["update-ref", "refs/heads/main", &head]);
+            git(&src, &["update-ref", "refs/remotes/origin/main", &head]);
             next["body"]["cold"] = false.into();
         }
         let asked = ask(&mut p, &next).await["id"].clone();
@@ -361,7 +370,8 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
             .unwrap()
             .unwrap();
         assert_eq!(d.value["status"], "pass", "{}", d.value);
-        assert_eq!(d.value["base_sha"], head);
+        let expected = if purpose == "gate" { &base } else { &head };
+        assert_eq!(&d.value["base_sha"], expected);
         assert_eq!(d.value["head"], head);
         assert_eq!(d.value["purpose"], purpose);
         if purpose == "gate" {
@@ -423,7 +433,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     gate["body"]["repo"] = "hgl-ai".into();
     gate["env"]["about"]["repo"] = "hgl-ai".into();
     gate["body"]["unit"] = "demo".into();
-    gate["body"]["base"] = head.clone().into();
+    gate["body"]["base"] = base.clone().into();
     gate["body"]["head"] = head.clone().into();
     gate["body"]["platform"] = std::env::consts::OS.into();
     gate["body"]["arch"] = std::env::consts::ARCH.into();
@@ -439,7 +449,7 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     let copy: Value = serde_json::from_slice(&fs::read(root.join("copy.json")).unwrap()).unwrap();
     assert_eq!(copy["purpose"], "gate");
     assert_eq!(copy["task"]["issue"], 12);
-    assert_eq!(copy["merge"], json!({"head":head,"base":head}));
+    assert_eq!(copy["merge"], json!({"head":head,"base":base}));
     let events: Vec<_> = p
         .hub
         .stored()
@@ -494,9 +504,14 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
             .any(|r| r["name"] == "lint" || r["name"].as_str().unwrap().starts_with("checks-"))
     );
     // No change to the unit or to its directly named contract. A
-    // transitive input did change, so it must do new work.
+    // transitive input did change on main, so it must do new work. Here main has the
+    // contract and not yet the unit's change.
+    git(&src, &["switch", "-C", "main", &base]);
     fs::write(imported, r#"{"title":"other"}"#).unwrap();
     git(&src, &["commit", "-am", "new contract"]);
+    git(&src, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&src, &["switch", "topic"]);
+    git(&src, &["merge", "-m", "main", "main"]);
     let changed = git(&src, &["rev-parse", "HEAD"]);
     req["body"]["head"] = changed.clone().into();
     req["env"]["about"]["head"] = changed.into();
@@ -731,6 +746,19 @@ impl LinkedFixture {
         }
     }
 
+    /// The head becomes a branch with a change of the unit, which a Ready build needs.
+    pub fn change(&mut self) {
+        let origin = self.root.join("origin");
+        git(&origin, &["switch", "-c", "topic"]);
+        fs::write(origin.join("units/demo/change"), "a").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-m", "change"]);
+        self.head = git(&origin, &["rev-parse", "HEAD"]);
+        git(&origin, &["switch", "main"]);
+        let fetch = ["-c", "fetch.unpackLimit=100", "fetch", "origin"];
+        git(&self.common, &fetch);
+    }
+
     // Register a detached worktree of the fixture's bare repository.
     // Git reads the backlinks and shares objects and remote-tracking refs.
     pub fn linked(&self, name: &str, dir: &str, head: &str) -> std::path::PathBuf {
@@ -930,8 +958,8 @@ async fn linked_gate_verifies_merge_with_read_only_objects() {
     let fixture = LinkedFixture::new().await;
     let origin = fixture.root.join("origin");
     git(&origin, &["switch", "-c", "candidate"]);
-    fs::write(origin.join("candidate"), "new file").unwrap();
-    git(&origin, &["add", "candidate"]);
+    fs::write(origin.join("units/demo/candidate"), "new file").unwrap();
+    git(&origin, &["add", "."]);
     git(&origin, &["commit", "-m", "candidate"]);
     let head = git(&origin, &["rev-parse", "HEAD"]);
     git(&origin, &["switch", "main"]);
@@ -1151,17 +1179,18 @@ async fn tree_is_not_asked_to_change_a_checkout_that_is_not_proven_free() {
 /// a program named `hgl-ai`, and there it would take this one's place (hgl-ai#3445).
 #[cfg(target_os = "linux")]
 pub(crate) fn real_cap() -> String {
+    real_program("cap", "hgl-ai")
+}
+
+/// The program `bin` of `units/<unit>` of this tree, built apart as the cap is.
+#[cfg(target_os = "linux")]
+pub(crate) fn real_program(unit: &str, bin: &str) -> String {
     let test = std::env::current_exe().unwrap();
-    let own = test.parent().unwrap().join("real-cap");
+    let own = test.parent().unwrap().join(format!("real-{unit}"));
     let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args([
-            "build",
-            "--locked",
-            "--bin",
-            "hgl-ai",
-            "--message-format=json",
-        ])
-        .args(["--manifest-path", "../cap/Cargo.toml"])
+        .args(["build", "--locked", "--bin", bin, "--message-format=json"])
+        .arg("--manifest-path")
+        .arg(format!("../{unit}/Cargo.toml"))
         .env("CARGO_TARGET_DIR", &own)
         .env("CARGO_BUILD_BUILD_DIR", &own)
         .output()
@@ -1252,6 +1281,61 @@ denied 'cat "$common/../../../secret"'
     let built = Path::new(&job.ws.build).join("out");
     assert_eq!(fs::read_to_string(built).unwrap(), "built\n");
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
+}
+
+/// hgl-ai#3101: a compiler cache's server runs outside the sandbox and starts what its
+/// client names. A step gets no wrapper, also where the former setting names one and a
+/// server listens where the builder looked for it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_gives_a_step_no_compiler_wrapper() {
+    use sha2::{Digest, Sha256};
+    use std::os::fd::AsRawFd;
+    let recipe = "repo='hgl-ai'\nunit='demo'\n[[step]]\nname='seen'\n\
+                  run='env > \"$HGL_AI_BUILD_DIR/env\"'\n";
+    let mut fixture = LinkedFixture::with_recipe(recipe).await;
+    fixture.use_real_cap();
+    let service = fixture.root.join("service");
+    let cfg = serde_json::from_value(json!({"host":"host-a","root":service,"contracts":"unused",
+        "tree":fixture.root.join("tree"),"checks":fixture.lane.cfg.checks,"toolchain":"fixture",
+        "sccache":"/usr/bin/true"}))
+    .unwrap();
+    fixture.lane = Lane::new(cfg).await.unwrap();
+    // A socket's address is short, whatever the length of the test's directory.
+    let open = fs::File::open(&service).unwrap();
+    let short = format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd());
+    fixture.lane.cfg.root = short.into();
+    let namespace = Sha256::digest(format!("{}\0fixture\0", fixture.lane.platform()));
+    let cache = fixture.lane.cfg.root.join("sccache");
+    let cache = cache.join(hex::encode(namespace));
+    fs::create_dir_all(&cache).unwrap();
+    let _server = std::os::unix::net::UnixListener::bind(cache.join("socket")).unwrap();
+
+    let task = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
+    fixture.play("make", "host-a=hgl-ai=12", &task);
+    let record = json!({"id":"20261218-163500-4c2a41","repo":"hgl-ai","issue":12,
+        "head":fixture.head,"unit":"demo","purpose":"iterate","asked":{"request":{"body":{
+        "issue":12,"repo":"hgl-ai","head":fixture.head,"unit":"demo","purpose":"iterate"}}}});
+    let lane = &fixture.lane;
+    let job = lane
+        .prepare(&record, Value::Null, &Default::default())
+        .unwrap();
+    let summary = lane
+        .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(
+        summary.status,
+        crate::build::BuildStatus::Pass,
+        "{summary:?}"
+    );
+    let env = fs::read_to_string(Path::new(&job.ws.build).join("env")).unwrap();
+    let names: Vec<_> = env
+        .lines()
+        .filter_map(|l| Some(l.split_once('=')?.0))
+        .collect();
+    assert!(names.contains(&"HGL_AI_BUILD_DIR"), "{names:?}");
+    let wrapper = |name: &&str| crate::cache::sets_rust_wrapper(name);
+    assert!(!names.iter().any(wrapper), "{names:?}");
 }
 
 /// A crate of a registry unpacks into the Cargo home. The account's is closed to a step,

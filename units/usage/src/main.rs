@@ -20,6 +20,8 @@ impl command::Command for Usage {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        // Before the settings are read: the group word alone needs none.
+        let serve = hgl_ai_usage::command::serves(&ctx.args)?;
         let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
         let args = args.strip_prefix(&["usage"]).unwrap_or(&args);
         // A way out is read whole before the hub is reached, and its list needs no hub.
@@ -48,7 +50,7 @@ impl command::Command for Usage {
                 if let Some(order) = order {
                     return order.send(&hub).await;
                 }
-                if args.is_empty() || args == ["serve"] {
+                if serve {
                     hgl_ai_usage::start(Arc::new(hub)).await?.join().await?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 }

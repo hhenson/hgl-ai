@@ -1,4 +1,6 @@
 use super::*;
+use crate::hub::ReplyAge;
+use futures::StreamExt as _;
 use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
 use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
 use std::collections::BTreeSet;
@@ -11,6 +13,8 @@ use std::{
 mod beside;
 #[path = "tests/first.rs"]
 mod first;
+#[path = "tests/pins.rs"]
+mod pins;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -45,6 +49,9 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         monitor: 0,
         memory_mib: 128,
         file_mib: 256,
+        reload_seconds: 30,
+        reply_age_seconds: None,
+        reload_check_ms: 100,
         other_hosts: vec![],
         remove_hosts: vec![],
     };
@@ -91,7 +98,8 @@ async fn isolated_jetstream() -> Result<()> {
     p.monitor = 0;
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
-    hub::provision(&js, &layout, Missing::Create).await?;
+    let age = hub::REPLY_AGE;
+    hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
     // The streams of the common file, requests and replies, and a bucket for each
     // unit with an identity. A new contract changes the count, not this test.
     let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
@@ -114,13 +122,31 @@ async fn isolated_jetstream() -> Result<()> {
         )
         .await;
     assert!(matches!(denied,Err(HubError::Denied{ref subject,..}) if subject=="req.lander.land"));
+    // The console's key reads, and asks for nothing that the contracts let it ask.
+    let key = Credential::load("console", &paths.root.join("credentials/console.cred"))?;
+    let console = NatsHub::connect_with(hub.url(), &key, clock.clone()).await?;
+    assert!(console.doc_get("doc.state.check").await?.is_none());
+    let may = |r: &&hgl_ai_kit::testing::layout::RequestRow| r.senders.contains(&"console".into());
+    let asks: Vec<_> = layout.requests.iter().filter(may).collect();
+    for name in ["req.rules.set", "req.lander.land", "req.deploy.roll"] {
+        assert!(asks.iter().any(|r| r.name == name), "{name}");
+    }
+    for request in asks {
+        let draft = Draft::new(request.name.replace('*', "rules"), serde_json::json!({}));
+        let answer = console.request(draft, clock.now()).await;
+        assert!(
+            matches!(answer, Err(HubError::Denied { .. })),
+            "{}: {answer:?}",
+            request.name
+        );
+    }
     assert_eq!(js.get_stream("REQ").await?.cached_info().state.messages, 0);
     let kv = js.get_key_value("doc_builder").await?;
     kv.put("keep", "data".into()).await?;
     let again = Plan::build(&p, &paths, &server, &layout)?;
     assert!(again.files.is_empty() && !again.config_changed);
-    hub::provision(&js, &layout, Missing::Create).await?;
-    hub::provision(&js, &layout, Missing::Refuse).await?;
+    hub::provision(&js, &layout, Missing::Create, ReplyAge::Set(age)).await?;
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age)).await?;
     assert_eq!(kv.get("keep").await?, Some("data".into()));
     for name in ["EVT", "REQ", "KV_doc_builder"] {
         let original = js.get_stream(name).await?.cached_info().config.clone();
@@ -132,16 +158,61 @@ async fn isolated_jetstream() -> Result<()> {
         }
         js.update_stream(&drift).await?;
         assert!(
-            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age))
+                .await
+                .is_err(),
             "{name}"
         );
         assert!(
-            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age))
+                .await
+                .is_err(),
             "verify must not repair"
         );
         js.update_stream(&original).await?;
     }
-    hub::provision(&js, &layout, Missing::Refuse).await?;
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Is(age)).await?;
+    Ok(())
+}
+
+/// hgl-ai#3940
+#[tokio::test]
+async fn the_age_of_a_reply_changes_while_the_hub_runs() -> Result<()> {
+    let (dir, mut p, _paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let paths = Paths::open(&p)?;
+    let layout = hub::contracts()?;
+    let keys = Plan::build(&p, &paths, &manager.server, &layout)?.keys;
+    let (_, js) = keys.admin(&manager.url()).await?;
+    let ages = async || -> Result<[u64; 3]> {
+        let reply = js.get_stream("REPLY").await?.cached_info().config.clone();
+        let req = js.get_stream("REQ").await?.cached_info().config.clone();
+        let ages = [reply.max_age, reply.duplicate_window, req.duplicate_window];
+        Ok(ages.map(|age| age.as_secs()))
+    };
+    assert_eq!(ages().await?, [7200; 3]);
+
+    // A hub from before the setting: only apply changes it, and restarts nothing.
+    let old = std::time::Duration::from_secs(86400);
+    hub::provision(&js, &layout, Missing::Refuse, ReplyAge::Set(old)).await?;
+    p.reply_age_seconds = Some(7200);
+    run(&p, &manager, Mode::Prepare).await?;
+    let error = run(&p, &manager, Mode::Verify).await.unwrap_err();
+    assert!(error.to_string().contains("run install apply"), "{error}");
+    assert_eq!(ages().await?, [86400; 3]);
+    for age in [7200, 14400, 600] {
+        p.reply_age_seconds = Some(age);
+        run(&p, &manager, Mode::Apply).await?;
+        run(&p, &manager, Mode::Verify).await?;
+        assert_eq!(ages().await?, [u64::from(age); 3]);
+    }
+    // A profile that names none, as other commands apply the hub's own, leaves it.
+    p.reply_age_seconds = None;
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!(ages().await?, [600; 3]);
+    assert_eq!(manager.starts.get(), 1);
     Ok(())
 }
 
@@ -209,8 +280,8 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
     let mut layout = hub::contracts()?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server, None)?;
-    let builder = paths.root.join("credentials/builder.cred");
-    let original = fs::read(&builder)?;
+    let key = paths.root.join("credentials/state.cred");
+    let original = fs::read(&key)?;
     layout.requests.retain(|r| r.name != "req.builder.run");
     let next = Plan::build(&p, &paths, &server, &layout)?;
     assert!(next.config_changed);
@@ -229,9 +300,9 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
         hub::checked_name(&next.conf)?
     );
     next.install(&paths, &server, None)?;
-    assert!(fs::read(&builder)? == original);
+    assert!(fs::read(&key)? == original);
     assert!(!Plan::build(&p, &paths, &server, &layout)?.config_changed);
-    fs::write(&builder, Credential::generate("builder")?.render())?;
+    fs::write(&key, Credential::generate("state")?.render())?;
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
     Ok(())
 }
@@ -239,7 +310,7 @@ fn changing_contracts_reconciles_grants_without_rotating_keys() -> Result<()> {
 #[test]
 fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
     let (_dir, mut p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
     let plan = Plan::build(&p, &paths, &server, &layout)?;
     let base = paths.root.parent().unwrap();
     assert!(!base.join("bin/bridge").exists());
@@ -292,11 +363,13 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
         [
             "bridge.one",
             "builder",
+            "console",
             "coordinator",
             "deploy",
             "deploy",
             "forge",
             "lander",
+            "notifier",
             "operator",
             "receiver",
             "rules",
@@ -318,7 +391,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
         .find(|l| l.ends_with("# bridge.one"))
         .unwrap();
     assert!(line.contains("req.builder.run") && !line.contains("req.lander.land"));
-    assert!(plan.conf.contains("\"console\" {\n    users: [\n    ]"));
+    assert!(plan.conf.contains("\"slack\" {\n    users: [\n    ]"));
     p.host = "other".into();
     assert!(Plan::build(&p, &paths, &server, &layout).is_err());
     p.host = "one".into();
@@ -398,6 +471,7 @@ struct FixtureManager {
     profile: Profile,
     hub: std::cell::RefCell<Option<hgl_ai_kit::testing::hub_process::TestHub>>,
     starts: std::cell::Cell<usize>,
+    reloads: std::cell::Cell<usize>,
     interrupt: std::cell::Cell<bool>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
@@ -412,6 +486,7 @@ impl FixtureManager {
             profile: p.clone(),
             hub: Default::default(),
             starts: Default::default(),
+            reloads: Default::default(),
             interrupt: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
@@ -429,6 +504,37 @@ impl FixtureManager {
         self.hub.replace(Some(hub));
         self.starts.set(self.starts.get() + 1);
     }
+
+    /// The profile with the port that the running server chose for its monitor.
+    fn monitored(&self) -> Result<Profile> {
+        let mut profile = self.profile.clone();
+        let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
+        let addr = logs
+            .lines()
+            .find_map(|l| l.split_once("Starting http monitor on ").map(|(_, a)| a))
+            .context("monitor")?;
+        profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
+        Ok(profile)
+    }
+
+    /// The running server reads `conf`, with what `launch` changed in its file.
+    fn reload(&self, conf: &str) -> Result<()> {
+        let hub = self.hub.borrow();
+        let hub = hub.as_ref().context("no hub")?;
+        let old = fs::read_to_string(hub.conf_path())?;
+        let ports = old.lines().find(|l| l.starts_with("ports_file_dir"));
+        let conf = conf
+            .replace("127.0.0.1:0", "127.0.0.1:-1")
+            .replace("\nport: 0\n", "\nport: -1\n");
+        fs::write(
+            hub.conf_path(),
+            format!("{conf}\n{}\n", ports.context("ports file")?),
+        )?;
+        self.reloads.set(self.reloads.get() + 1);
+        // SAFETY: the hub is a child of this process and not reaped yet.
+        ensure!(unsafe { libc::kill(hub.pid() as libc::pid_t, libc::SIGHUP) } == 0);
+        Ok(())
+    }
 }
 
 impl Manager for FixtureManager {
@@ -438,15 +544,11 @@ impl Manager for FixtureManager {
     fn url(&self) -> String {
         self.hub.borrow().as_ref().unwrap().url().into()
     }
+    fn loaded(&self) -> Result<String> {
+        crate::linux::loaded(&self.monitored()?)
+    }
     fn health(&self, paths: &Paths) -> Result<()> {
-        let mut profile = self.profile.clone();
-        let logs = fs::read_to_string(self.dir.join("nats-server.stderr"))?;
-        let addr = logs
-            .lines()
-            .find_map(|l| l.split_once("Starting http monitor on ").map(|(_, a)| a))
-            .context("monitor")?;
-        profile.monitor = addr.parse::<std::net::SocketAddr>()?.port();
-        crate::linux::health(&profile, paths)
+        crate::linux::health(&self.monitored()?, paths)
     }
     fn inspect(&self, paths: &Paths, installed: bool) -> Result<Option<u32>> {
         if installed {
@@ -472,6 +574,10 @@ impl Manager for FixtureManager {
             ["start" | "restart", SERVICE] => {
                 let paths = Paths::open(&self.profile)?;
                 self.launch(&fs::read_to_string(paths.root.join("nats.conf"))?);
+            }
+            ["kill", "--signal=HUP", SERVICE] => {
+                let paths = Paths::open(&self.profile)?;
+                self.reload(&fs::read_to_string(paths.root.join("nats.conf"))?)?;
             }
             _ => anyhow::bail!("unexpected control call"),
         }
@@ -741,6 +847,7 @@ async fn connection_refusal_survives_context() -> Result<()> {
     let keys = Keys {
         admin: Credential::generate("admin")?,
         users: vec![],
+        apart: vec![],
     };
     let error = keys
         .admin("nats://127.0.0.1:0")
@@ -843,7 +950,7 @@ async fn removal_checks_deliveries_before_revocation_and_recovers_after_restart(
 #[test]
 fn installed_worker_pins_block_scope_change_before_grant_updates() -> Result<()> {
     let (_dir, p, paths, server) = setup()?;
-    let layout = hub::contracts()?;
+    let layout = hub::workers(false)?;
     let first = Plan::build(&p, &paths, &server, &layout)?;
     first.install(&paths, &server, None)?;
     let host = crate::client::Host::open_at(p.home.clone(), false)?;
@@ -899,13 +1006,13 @@ async fn dropped_hub_during_access_and_account_checks_exits_ten() -> Result<()> 
     let clock = Arc::new(hgl_ai_kit::UtcClock);
     let operator =
         NatsHub::connect_with(&manager.url(), &connect("operator")?, clock.clone()).await?;
-    let builder = NatsHub::connect_with(&manager.url(), &connect("builder")?, clock).await?;
+    let state = NatsHub::connect_with(&manager.url(), &connect("state")?, clock).await?;
     hub::check_access(&operator, &layout).await?;
-    hub::check_access(&builder, &layout).await?;
+    hub::check_access(&state, &layout).await?;
     manager.hub.take().unwrap().stop_graceful();
     let (denial, read, account) = tokio::join!(
         hub::check_access(&operator, &layout),
-        hub::check_access(&builder, &layout),
+        hub::check_access(&state, &layout),
         js.query_account()
     );
     for e in [
@@ -965,9 +1072,9 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
         list.split(", ").map(str::to_owned).collect::<BTreeSet<_>>()
     };
     let old_conf = fs::read_to_string(paths.root.join("nats.conf"))?;
-    hub_of("builder")
+    hub_of("state")
         .await?
-        .doc_create("doc.builder.keep", serde_json::json!({"n": 1}))
+        .doc_create("doc.state.keep", serde_json::json!({"n": 1}))
         .await?;
 
     // A hub from before the record of buckets: its configuration names them.
@@ -994,6 +1101,7 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
     let admin = Keys {
         admin,
         users: vec![],
+        apart: vec![],
     };
     {
         let (_, js) = admin.admin(&manager.url()).await?;
@@ -1002,10 +1110,10 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
         assert!(js.get_stream("KV_doc_usage").await.is_err());
         // A hub that was stopped at the start meets this check first.
         let new = BTreeSet::from(["receiver".to_owned()]);
-        let late = hub::provision(&js, &layout, Missing::Add(&new)).await;
+        let late = hub::provision(&js, &layout, Missing::Add(&new), ReplyAge::Keep).await;
         assert!(late.is_err());
         assert!(js.get_stream("KV_doc_receiver").await.is_err());
-        hub::provision(&js, &before("receiver")?, Missing::Create).await?;
+        hub::provision(&js, &before("receiver")?, Missing::Create, ReplyAge::Keep).await?;
     }
 
     // Stopped after the config change, on a hub that had no record. The next run still knows what is new.
@@ -1034,7 +1142,7 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
             assert!(grants(&conf, &key.identity).is_superset(&grants(&old_conf, &key.identity)));
         }
     }
-    let kept = hub_of("builder").await?.doc_get("doc.builder.keep").await?;
+    let kept = hub_of("state").await?.doc_get("doc.state.keep").await?;
     assert_eq!(kept.context("lost document")?.value["n"], 1);
 
     // The bucket is as the layout makes it.
@@ -1095,9 +1203,17 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
     assert!(profile(dir.path()).is_err());
 
     manager.busy.replace(vec!["rules".into()]);
+    let link = enabled(&paths, "rules")?;
     for mode in [Mode::Prepare, Mode::Apply, Mode::Verify] {
         run_with(&p, &manager, mode, before("receiver")?).await?;
     }
+    // Not a link to its own definition.
+    fs::remove_file(&link)?;
+    symlink(paths.unit("state"), &link)?;
+    let why = run_with(&p, &manager, Mode::Prepare, before("receiver")?).await;
+    assert_eq!(why.unwrap_err().to_string(), "enable link collision");
+    fs::remove_file(&link)?;
+    enabled(&paths, "rules")?;
     for mode in [Mode::Switch, Mode::RecoverRemoval] {
         let result = run_with(&p, &manager, mode, before("receiver")?).await;
         let why = result.unwrap_err().to_string();
@@ -1111,5 +1227,321 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
     }
     assert_eq!(fs::read(paths.root.join("nats.conf"))?, conf);
     assert_eq!(manager.starts.get(), 1);
+    Ok(())
+}
+
+/// The link that `systemctl --user enable` makes for a service.
+fn enabled(paths: &Paths, unit: &str) -> Result<PathBuf> {
+    let file = paths.unit(unit);
+    let wants = paths.units.join("default.target.wants");
+    if !wants.exists() {
+        paths.managed.mkdir(&wants)?;
+    }
+    let link = wants.join(file.file_name().unwrap());
+    symlink(&file, &link)?;
+    Ok(link)
+}
+
+/// The hub as an installer left it that knew no service `unit`: no key, no line
+/// in the configuration and no service definition. Its bucket was made.
+fn without(paths: &Paths, unit: &str) -> Result<String> {
+    let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    let (_, body) = conf.split_once('\n').context("header")?;
+    let mark = format!("  # {unit}");
+    let lines = body.lines().filter(|l| !l.ends_with(&mark));
+    let body: String = lines.map(|l| format!("{l}\n")).collect();
+    use sha2::Digest;
+    let name = format!("hgl-v3-{:x}", sha2::Sha256::digest(&body));
+    let old = format!("server_name: {name}\n{body}");
+    write(&paths.root.join("nats.conf"), &old)?;
+    write(&paths.root.join("generation"), &name)?;
+    fs::remove_file(paths.root.join(format!("credentials/{unit}.cred")))?;
+    fs::remove_file(paths.unit(unit))?;
+    Ok(old)
+}
+
+#[tokio::test]
+async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    without(&paths, "console")?;
+    let old = without(&paths, "notifier")?;
+    manager.launch(&old);
+    let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
+    let name = hub::checked_name(&old)?;
+    manager.busy.replace(vec!["state".into(), "rules".into()]);
+    enabled(&paths, "state")?;
+    enabled(&paths, "rules")?;
+
+    // Services that wait on the hub all the while, as they do.
+    let creds = paths.root.join("credentials");
+    let connect = async |name: &str| -> Result<NatsHub> {
+        let key = Credential::load(name, &creds.join(format!("{name}.cred")))?;
+        let clock = std::sync::Arc::new(hgl_ai_kit::UtcClock);
+        Ok(NatsHub::connect_with(&manager.url(), &key, clock).await?)
+    };
+    let raw = Credential::load("rules", &creds.join("rules.cred"))?;
+    let raw = async_nats::ConnectOptions::new()
+        .nkey(raw.keypair().seed()?)
+        .custom_inbox_prefix(raw.inbox_prefix())
+        .connect(manager.url())
+        .await?;
+    let connects = || {
+        let connects = &raw.statistics().connects;
+        connects.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(connects(), 1);
+    let state = connect("state").await?;
+    let operator = connect("operator").await?;
+    let mut asks = state.requests("state").await?;
+    let waiting = tokio::spawn(async move { asks.next().await });
+
+    // Another change still needs them stopped, also together with a new key.
+    p.file_mib += 1;
+    let why = run(&p, &manager, Mode::Apply).await.unwrap_err();
+    assert!(why.to_string().contains("must change while"), "{why}");
+    p.file_mib -= 1;
+    let read = || fs::read_to_string(paths.root.join("nats.conf"));
+    assert_eq!(read()?, old);
+
+    run(&p, &manager, Mode::Prepare).await?;
+    let why = run(&p, &manager, Mode::Verify).await.unwrap_err();
+    assert!(why.to_string().contains("must change while"), "{why}");
+    assert_eq!(read()?, old);
+
+    // Stopped after the new file, before the hub read it. The next run knows.
+    manager.interrupt.set(true);
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert_eq!(manager.reloads.get(), 0);
+    assert_ne!(read()?, old);
+    assert!(connect("notifier").await.is_err());
+    assert!(connect("console").await.is_err());
+    assert!(run(&p, &manager, Mode::Verify).await.is_err());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (1, starts));
+    assert_eq!(manager.inspect(&paths, true)?, pid);
+    assert_eq!(hub::checked_name(&read()?)?, name);
+    assert_eq!(fs::read_to_string(paths.root.join("generation"))?, name);
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!(manager.reloads.get(), 1);
+
+    // The one that waited gets its request, and no connection was lost.
+    connect("console").await?;
+    let notifier = connect("notifier").await?;
+    notifier
+        .doc_create("doc.notifier.begun", serde_json::json!({}))
+        .await?;
+    let now = operator.clock().now();
+    let health = Draft::new("req.state.health", serde_json::json!({}));
+    let ask = operator.request(health, now + std::time::Duration::from_secs(60));
+    let (answer, got) = tokio::join!(ask, async {
+        let taken = waiting.await?.context("no request")??;
+        let request = taken.message.as_ref().ok().context("malformed")?;
+        assert_eq!(request.env.kind, "req.state.health");
+        state
+            .answer(
+                request,
+                serde_json::json!({"id": request.env.id, "state": "done"}),
+            )
+            .await?;
+        taken.ack().await?;
+        anyhow::Ok(())
+    });
+    got?;
+    assert!(matches!(answer?, hgl_ai_kit::Answer::Reply(_)));
+    assert_eq!(connects(), 1);
+
+    // An edited header is refused, and a full change gives a name of its own.
+    let conf = read()?;
+    let edited = conf.replacen(&name, "hgl-v3-other", 1);
+    assert!(hub::checked_name(&edited).is_err());
+    manager.busy.replace(vec![]);
+    p.file_mib += 1;
+    let next = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
+    assert!(!next.joins && next.config_changed);
+    assert_ne!(hub::checked_name(&next.conf)?, name);
+    Ok(())
+}
+
+/// hgl-ai#3931: the console's key moves to a login of its own while the services run. It
+/// asks nothing there either, until `ASK_NOTHING` lets it.
+#[tokio::test]
+async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Result<()> {
+    use crate::console::{self, Files, Handover};
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run(&p, &manager, Mode::Apply).await?;
+    let creds = paths.root.join("credentials");
+    let earlier = Credential::load("console", &creds.join("console.cred"))?;
+    let conf = || fs::read_to_string(paths.root.join("nats.conf"));
+    let old = conf()?;
+    let clock = || std::sync::Arc::new(hgl_ai_kit::UtcClock);
+    let connect =
+        async |key: &Credential| NatsHub::connect_with(&manager.url(), key, clock()).await;
+    let ask = async |key: &Credential, name: &str| -> Result<_> {
+        let hub = connect(key).await?;
+        let draft = Draft::new(name, serde_json::json!({}));
+        Ok(hub.request(draft, hub.clock().now()).await)
+    };
+    let denied = |answer: &hgl_ai_kit::hub::Result<_>| {
+        matches!(
+            answer,
+            Err::<hgl_ai_kit::Answer, _>(HubError::Denied { .. })
+        )
+    };
+    assert!(denied(&ask(&earlier, "req.lander.land").await?));
+
+    // A service that stays connected all the while, and one that is enabled.
+    let rules = Credential::load("rules", &creds.join("rules.cred"))?;
+    let raw = async_nats::ConnectOptions::new()
+        .nkey(rules.keypair().seed()?)
+        .custom_inbox_prefix(rules.inbox_prefix())
+        .connect(manager.url())
+        .await?;
+    manager.busy.replace(vec!["rules".into()]);
+    enabled(&paths, "rules")?;
+
+    // The console's login makes its key once, and nobody else can read it.
+    let own = dir.path().join("console");
+    DirBuilder::new().mode(0o700).create(&own)?;
+    let key = console::key(&own)?;
+    assert_eq!(console::key(&own)?, key);
+    let file = own.join("console.cred");
+    assert_eq!(file.metadata()?.mode() & 0o7777, 0o600);
+    let given = Credential::load("console", &file)?;
+    assert_eq!(given.public_key(), key);
+
+    // The old console runs under the hub's login, and stops.
+    let runs = std::cell::Cell::new(true);
+    let control = |args: &[&str]| -> Result<String> {
+        Ok(match args[0] {
+            "show" if runs.get() => "active",
+            "show" => "inactive",
+            "disable" => {
+                runs.set(false);
+                ""
+            }
+            _ => "disabled",
+        }
+        .into())
+    };
+    let handover = |key: &str| Handover {
+        login: "page".into(),
+        key: key.into(),
+    };
+    // What root keeps. A file of the hub's login says nothing.
+    let by_root = p.home.join("by-root");
+    DirBuilder::new().mode(0o755).create(&by_root)?;
+    let kept = by_root.join("console-key.toml");
+    let keep_for = |home: &Path, key: &str| -> Result<()> {
+        let text = toml::to_string(&hub::Kept {
+            account: "svc".into(),
+            home: home.into(),
+            key: key.into(),
+        })?;
+        fs::write(&kept, text)?;
+        Ok(fs::set_permissions(
+            &kept,
+            fs::Permissions::from_mode(0o644),
+        )?)
+    };
+    let keep = |key: &str| keep_for(&p.home, key);
+    {
+        let host = crate::client::Host::open_at(p.home.clone(), false)?;
+        let seed = given.keypair().seed()?;
+        assert!(console::hand_over(&host, &handover(&seed), control).is_err());
+        // Neither does what root keeps for the hub of another home.
+        keep_for(&p.home.join("other"), &key)?;
+        let own = creds.join("console-key.toml");
+        fs::write(&own, fs::read_to_string(&kept)?.replace("/other", ""))?;
+        assert_eq!(host.apart("console")?, None);
+        assert!(crate::components::apart(&host).is_empty());
+        fs::remove_file(own)?;
+        assert!(console::hand_over(&host, &handover(&key), control).is_err());
+        let agents = Credential::generate("console")?.public_key();
+        keep(&agents)?;
+        assert!(console::hand_over(&host, &handover(&key), control).is_err());
+        assert!(runs.get() && creds.join("console.cred").exists());
+        keep(&key)?;
+        for (path, mode) in [(&kept, 0o664), (&by_root, 0o777)] {
+            let before = path.metadata()?.permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            let said = host.apart("console").unwrap_err().to_string();
+            assert!(said.contains("only root can change"), "{said}");
+            fs::set_permissions(path, before)?;
+        }
+        console::hand_over(&host, &handover(&key), control)?;
+        console::hand_over(&host, &handover(&key), control)?;
+    }
+    assert!(!runs.get() && !creds.join("console.cred").exists());
+
+    let (starts, pid) = (manager.starts.get(), manager.inspect(&paths, false)?);
+    run(&p, &manager, Mode::Prepare).await?;
+    manager.interrupt.set(true);
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (1, starts));
+    assert_eq!(manager.inspect(&paths, true)?, pid);
+    let connects = &raw.statistics().connects;
+    assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // The earlier key is nobody's now. The new one reads, and asks nothing.
+    assert!(connect(&earlier).await.is_err());
+    let layout = hub::contracts()?;
+    let console = "console".to_owned();
+    let asks = layout.requests.iter();
+    let asks: Vec<_> = asks.filter(|r| r.senders.contains(&console)).collect();
+    assert!(asks.iter().any(|r| r.name == "req.owner.answer"));
+    for request in asks {
+        let answer = ask(&given, &request.name.replace('*', "rules")).await?;
+        assert!(denied(&answer), "{}: {answer:?}", request.name);
+    }
+
+    // No other line of the hub's file is another one, but its name.
+    let now = conf()?;
+    let others = |conf: &str| -> Vec<String> {
+        let lines = conf.lines().skip(1).filter(|l| !l.ends_with("  # console"));
+        lines.map(str::to_owned).collect()
+    };
+    assert_eq!(others(&now), others(&old));
+    let line = |conf: &str| {
+        conf.lines()
+            .find(|l| l.ends_with("  # console"))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(!line(&now).contains("req.lander.land") && !line(&old).contains("req.lander.land"));
+
+    // Its settings, where only it reads them, and its key on the hub.
+    let files = Files {
+        url: manager.url(),
+        settings: toml::from_str("port = 900\n[sign_in]\nusers = [{ email = 'o@example.com' }]")?,
+    };
+    console::files(&own, &files).await?;
+    assert_eq!(own.join("host.toml").metadata()?.mode() & 0o7777, 0o600);
+    assert_eq!(own.join("sign-in").metadata()?.mode() & 0o7777, 0o700);
+
+    // The installer's other commands take the hub as it is now. A lost key is made anew.
+    {
+        let host = crate::client::Host::open_at(p.home.clone(), false)?;
+        let settings =
+            crate::client::Settings::bootstrap(&p.host, &p.account, &hub::endpoint(&now)?);
+        let (keys, _, _) = host.audit(&settings)?;
+        assert_eq!(keys.apart, [("console".to_owned(), key.clone())]);
+        assert_eq!(crate::components::apart(&host), ["console"]);
+        fs::remove_file(&file)?;
+        assert!(console::files(&own, &files).await.is_err());
+        let again = console::key(&own)?;
+        assert_ne!(again, key);
+        keep(&again)?;
+        console::hand_over(&host, &handover(&again), control)?;
+    }
+    run(&p, &manager, Mode::Apply).await?;
+    console::files(&own, &files).await?;
+    assert!(connect(&given).await.is_err());
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (2, starts));
     Ok(())
 }

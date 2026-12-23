@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 mod examples;
 mod real;
+mod renewal;
 mod support;
 
 const OPUS: &str = "claude-opus-5-5";
@@ -81,6 +82,12 @@ impl Host {
             })
             .collect();
         std::fs::write(&self.host_file, text).unwrap();
+    }
+
+    /// The host file, with `line` after what is there.
+    fn set(&self, line: &str) {
+        let text = std::fs::read_to_string(&self.host_file).unwrap();
+        std::fs::write(&self.host_file, format!("{text}{line}\n")).unwrap();
     }
 
     /// Run the program with `args`, `input` on stdin, and wait for its exit.
@@ -545,6 +552,18 @@ fn two_bindings_keep_two_copies_and_forgetting_one_keeps_the_other() {
     let kept = h.run("claude-a", 2, OPUS, Some(&id2), "go on");
     assert_eq!(kept.result()["session_id"], id2.as_str());
     assert_eq!(kept.code, 0);
+
+    // hgl-ai#3765: its transcript can still be read, until its time is up.
+    let ended = h.root.join("logins/claude-a/sessions/.ended");
+    let list = || {
+        std::fs::read_dir(&ended)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+    };
+    assert!(session_text(&list().next().unwrap(), &id1).contains("prompt 1"));
+    h.set("keep_transcripts = \"0d\"");
+    h.where_("claude-a", 2);
+    assert_eq!(list().count(), 0);
 }
 
 /// Item 12 of the #2416 ruling: a session replayed to another model of the same
@@ -885,6 +904,14 @@ fn describe_and_health_read_the_cli() {
     let health = h.call(&["health", "--json"], b"");
     assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
     assert_eq!(health.result()["unit"], "seat-claude");
+    // hgl-ai#3765: the time in force is shown, and a bad one stops nothing.
+    let shown = "the transcript of an ended task is kept for 14d";
+    assert!(health.stdout.contains(shown), "{}", health.stdout);
+    h.set("keep_transcripts = \"soon\"");
+    let health = h.call(&["health", "--json"], b"");
+    assert_eq!(health.code, 0, "{}{}", health.stdout, health.stderr);
+    let shown = format!("{shown}: keep_transcripts is not a duration");
+    assert!(health.stdout.contains(&shown), "{}", health.stdout);
 }
 
 #[test]
