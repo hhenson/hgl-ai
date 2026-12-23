@@ -249,6 +249,7 @@ impl Dispatch {
                 request: request.into(),
                 reason: single_line(&ask.reason, tuning.step_reason_bytes),
                 supersedes: None,
+                conflict: None,
             };
             let dropped = !j.row.refusals.drops(&now, task.issue).is_empty();
             if let Err(why) = j.row.routing.want_landing(&now, dropped, asked) {
@@ -402,6 +403,7 @@ impl Dispatch {
             request: request.into(),
             reason: single_line(&ask.reason, tuning.step_reason_bytes),
             supersedes: None,
+            conflict: None,
         };
         if let Some((pr, head)) = &ask.review {
             let change = (*pr, head.as_str());
@@ -419,6 +421,10 @@ impl Dispatch {
             };
             return Box::pin(self.take_up(hub, j, rev, step)).await;
         }
+        let visit = j.row.review.visit();
+        asked.conflict = visit
+            .and_then(|now| j.row.refusals.conflicted(&now, task.issue))
+            .map(Box::new);
         let worker = task.worker("impl");
         if s.pending.contains_key(&worker) {
             return refused("a bind of its worker is still open".into());
