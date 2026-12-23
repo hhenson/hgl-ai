@@ -290,6 +290,10 @@ pub(super) async fn correct(
     intent.rule = Some((*rule).into());
     if intent.action == "sendback" {
         intent.text = Some(text(hub, &row.task, c, &what, objections, &faults, tuning).await?);
+        let mut newest = faults.iter().rev();
+        intent.conflict = newest
+            .find(|(_, fault)| *fault == Fault::Conflict)
+            .and_then(|(r, _)| r.main.clone());
     }
     Ok(Some(intent))
 }
@@ -342,10 +346,11 @@ impl Unbound {
         }
     }
 
-    // The note's text says nothing of the bind, and can be long.
+    // What the note says is nothing of the bind, and can be long.
     fn plain(intent: &Intent) -> Intent {
         Intent {
             text: None,
+            conflict: None,
             ..intent.clone()
         }
     }
