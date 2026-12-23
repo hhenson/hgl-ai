@@ -78,6 +78,43 @@ no hub the words wait, the command says so in one line and fails (10 where the h
 reached), and the next `record` sends them first, under their id and day. The time on a message is
 when the hub got it, and after such a gap the order can differ. `thread health` says how many wait.
 
+### The mod of the operator's session
+
+`terminal/` is a mod for Claude Code, 2.1.333 or newer, that hands the words to `thread record`. It
+is loaded with the session and records nothing until it is switched on, which holds for the next
+sessions too:
+
+```
+claude --plugin-dir units/owner/terminal
+/terminal-words on       switches it on
+/terminal-words off      switches it off
+/terminal-words          says which, what it counted, and how the last message is recorded
+```
+
+**Before it is switched on for the first time,** the owner types a few words, pastes one and types
+on, in the terminal that will be used, and `/terminal-words` shows what it would record. If the
+paste shows as typed there, it stays off, and the operator enters decisions by command
+(hgl-ai#3978).
+
+| In the terminal | Handed over |
+| --- | --- |
+| The owner types a message | The words that one key each brought; the mark in place of all else |
+| Nothing in it is known to be typed, or it comes from another app | One message with the mark alone |
+| A choice in a form of the session | The question and the options chosen; the mark for any other text |
+| The operator's last text, in a turn that the owner's words began | The text |
+| Text between two steps, a turn that something else began, an interrupted turn, a slash command | Nothing |
+
+- **Where it is not sure it leaves out,** and counts: a text from the history, one cut and put back,
+  a completion, keys that come in one bundle.
+- **It holds up nothing.** A failure is one line. What the command could not even keep stays in the
+  session's memory and goes with the next words; it is lost where the session ends before.
+- **Options** in the settings of Claude Code, `pluginConfigs` under `owner-terminal`: `command`
+  (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words.
+- **Tests:** `tests/terminal.mjs` plays a session, with 14 cases of the box, in the integration tier
+  (node). The program itself is not run there. Tried by hand in 2.1.354 with a stand-in for the
+  model and for `hgl-ai`: typed words, a short and a long paste, a line break, the history, a
+  message that waits for a running turn, a form.
+
 ## Documents of its own
 
 A record is bounded. What it shortens or drops is kept whole beside it, since the hub holds

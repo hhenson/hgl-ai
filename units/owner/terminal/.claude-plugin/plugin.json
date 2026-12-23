@@ -1,0 +1,22 @@
+{
+  "name": "owner-terminal",
+  "version": "0.1.0",
+  "description": "Records what the owner types in the operator's session, without what is pasted. Off until /terminal-words on.",
+  "author": { "name": "HGL" },
+  "userConfig": {
+    "command": {
+      "type": "string",
+      "title": "Command",
+      "description": "The program that takes `thread record`.",
+      "default": "hgl-ai"
+    },
+    "undo_steps": {
+      "type": "number",
+      "title": "Undo steps",
+      "description": "The texts of one message for which it is remembered what was typed, so that an undo keeps the words.",
+      "default": 5000,
+      "min": 0,
+      "max": 100000
+    }
+  }
+}

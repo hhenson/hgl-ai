@@ -340,3 +340,16 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     let bad: Vec<_> = checks.filter(|c| c["level"] != "ok").collect();
     assert!(bad.is_empty(), "{bad:?}");
 }
+
+/// The mod of the operator's session (`terminal/`) in a played session, in node.
+#[test]
+fn the_terminals_mod() {
+    let dir = OwnedDir::new("owner-terminal").unwrap();
+    let (module, script) = (dir.path().join("register.mjs"), dir.path().join("test.mjs"));
+    fs::write(&module, include_str!("../terminal/hooks/register.js")).unwrap();
+    fs::write(&script, include_str!("terminal.mjs")).unwrap();
+    let run = Command::new("node").arg(script).arg(module).output();
+    let run = run.expect("node");
+    let text = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{text}");
+}

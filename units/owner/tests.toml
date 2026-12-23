@@ -26,5 +26,5 @@ time = "10m"
 name = "integration"
 run = "tests/integration"
 parser = "cargo"
-needs = ["step:contracts", "tool:nats-server"]
+needs = ["step:contracts", "tool:nats-server", "tool:node"]
 time = "10m"
