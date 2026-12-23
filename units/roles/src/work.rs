@@ -15,6 +15,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::child::Stop;
+use crate::limits::{CHECKOUT_GIT, CHECKOUT_GIT_RETRY, Limits};
 use crate::redact::single_line;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -269,6 +271,8 @@ pub enum Refused {
     /// HEAD is off the tree's branch, an operation is in progress, or the branch no longer
     /// holds what origin has (rewritten history).
     Blocked(String),
+    /// Another git holds the checkout for now: the same step can pass once it ends.
+    Busy(String),
     /// Unmerged paths, or conflict markers in a merge's resolution.
     Conflict(Named),
     /// Files or added lines `[github] hygiene_*` match.
@@ -384,7 +388,7 @@ impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refused::Message(why) => write!(f, "no commit: {why}"),
-            Refused::Blocked(why) => write!(f, "no commit: {why}"),
+            Refused::Blocked(why) | Refused::Busy(why) => write!(f, "no commit: {why}"),
             Refused::Conflict(n) => write!(f, "no commit: unresolved conflict: {n}"),
             Refused::Hygiene(hits) => write!(f, "no commit: hygiene: {hits}"),
             Refused::Size(n) => write!(f, "no commit: over [bridge] max_file_bytes: {n}"),
@@ -393,6 +397,35 @@ impl fmt::Display for Refused {
                 "push refused, the commit stays local: local {local}, origin {}: {why}",
                 remote.as_deref().unwrap_or("(no branch)")
             ),
+        }
+    }
+}
+
+/// Try a step again while another git holds the checkout (hgl-ai#4242), for as long as
+/// `[roles] checkout_git` and until a controller's end.
+pub(crate) async fn while_busy<T>(
+    stop: &Stop,
+    mut step: impl AsyncFnMut() -> Result<std::result::Result<T, Refused>>,
+) -> Result<std::result::Result<T, Refused>> {
+    let since = tokio::time::Instant::now();
+    loop {
+        let mut out = step().await;
+        let (Ok(Err(Refused::Busy(why))) | Err(TreeError::Busy(why))) = &mut out else {
+            return out;
+        };
+        let limits = Limits::read(&stop.env);
+        let left = limits.get(&CHECKOUT_GIT).saturating_sub(since.elapsed());
+        if left.is_zero() {
+            *why = format!(
+                "{why}, and the wait for it is over: {}",
+                limits.shown(&CHECKOUT_GIT)
+            );
+            return out;
+        }
+        tracing::warn!("{why}; trying again");
+        tokio::select! {
+            () = stop.asked() => return out,
+            () = tokio::time::sleep(left.min(limits.get(&CHECKOUT_GIT_RETRY))) => {}
         }
     }
 }
@@ -771,9 +804,9 @@ impl Trees {
         let Some(mut locks) = CheckoutLocks::take(&git_dir)? else {
             let why = "the index is locked by a running git";
             return if rec.committing.is_some() {
-                Err(TreeError::Invalid(format!("{why}; the journal is kept")))
+                Err(TreeError::Busy(format!("{why}; the journal is kept")))
             } else {
-                Ok(Err(Refused::Blocked(why.into())))
+                Ok(Err(Refused::Busy(why.into())))
             };
         };
         // A commit a stopped step journaled: finished, or found never applied.
@@ -868,17 +901,21 @@ impl Trees {
         // merge: nothing is published while one runs. The step lets the locks go, so the
         // writer can finish, and is deferred to the next one.
         let verified = if !locks.hold_head()? {
-            Some("HEAD is locked by a running git".to_string())
+            Some(Refused::Busy("HEAD is locked by a running git".into()))
         } else if !locks.on_branch(local)? {
-            Some("HEAD left the task branch during the step".to_string())
+            Some(Refused::Blocked(
+                "HEAD left the task branch during the step".into(),
+            ))
         } else if merge_heads(&git_dir)? != merge {
-            Some("the merge state changed during the step".to_string())
+            Some(Refused::Blocked(
+                "the merge state changed during the step".into(),
+            ))
         } else {
             git_running(&src, rules)?
         };
         if let Some(why) = verified {
             let _ = std::fs::remove_file(&staged);
-            return Ok(Err(Refused::Blocked(why)));
+            return Ok(Err(why));
         }
         let commit = journal.as_ref().map(|j| j.commit.clone());
         let head = match &journal {
@@ -1105,11 +1142,7 @@ impl Trees {
             return Ok(Err("the tree no longer holds the commit's changes".into()));
         }
         // A replay staged without `HEAD.lock`: HEAD is verified now, under it.
-        if !locks.hold_head()? || !locks.on_branch(local)? {
-            return Err(TreeError::Invalid(
-                "HEAD is locked or off the task branch; the journal is kept".into(),
-            ));
-        }
+        locks.keep_head(local)?;
         locks.release_head();
         let moved = self.git.output(
             src,
@@ -1141,7 +1174,7 @@ impl Trees {
             return Err(TreeError::Invalid("stopped after the branch moved".into()));
         }
         if !locks.retake_head()? {
-            return Err(TreeError::Invalid(
+            return Err(TreeError::Busy(
                 "HEAD is locked by a running git after the branch moved; the journal is kept"
                     .into(),
             ));
@@ -1226,13 +1259,15 @@ impl Trees {
         rules: &Rules,
     ) -> Result<()> {
         let head = self.rev(src, format!("refs/heads/{local}"))?;
-        if head == j.commit && (!locks.hold_head()? || !locks.on_branch(local)?) {
-            return Err(TreeError::Invalid(
-                "HEAD is locked or off the task branch; the journal is kept".into(),
-            ));
+        if head == j.commit {
+            locks.keep_head(local)?;
         }
-        if let Some(why) = git_running(src, rules)? {
-            return Err(TreeError::Invalid(format!("{why}; the journal is kept")));
+        match git_running(src, rules)? {
+            None => {}
+            Some(Refused::Busy(why)) => {
+                return Err(TreeError::Busy(format!("{why}; the journal is kept")));
+            }
+            Some(why) => return Err(TreeError::Invalid(format!("{why}; the journal is kept"))),
         }
         // On the branch already, or applied again now from its parent.
         let on_branch = head == j.commit
@@ -2216,22 +2251,22 @@ impl Drop for MarkedLock {
 /// Why the step defers: a git process whose working directory is in the checkout `src`
 /// (not this process). `None` when there is none. A listing that cannot be read is an
 /// error: the step defers then too.
-fn git_running(src: &Path, rules: &Rules) -> Result<Option<String>> {
+fn git_running(src: &Path, rules: &Rules) -> Result<Option<Refused>> {
     // Linux: only in the bridge's PID namespace is every process of the checkout visible;
     // a command sandboxed in a namespace of its own (Codex runs each in one) cannot see a
     // sibling's git. The decision is then the bridge's, at turn end.
     if cfg!(target_os = "linux") {
         let own = own_pid_ns();
         if own.is_none() || rules.pid_ns != own {
-            return Ok(Some(
+            return Ok(Some(Refused::Blocked(
                 "this command cannot see every process of the checkout (its PID namespace is not the bridge's); deferred to the bridge's step at turn end".into(),
-            ));
+            )));
         }
     }
     let pids = git_processes_in(src)?;
     Ok(pids
         .first()
-        .map(|pid| format!("a git (pid {pid}) is running in the checkout; deferred until it ends")))
+        .map(|pid| Refused::Busy(format!("a git (pid {pid}) is running in the checkout"))))
 }
 
 /// This process's PID namespace (`pid:[<inode>]`), on Linux.
@@ -2366,6 +2401,19 @@ impl CheckoutLocks {
         let p = self.git_dir.join("HEAD");
         let text = crate::read_regular(&p).map_err(|e| TreeError::io(&p, e))?;
         Ok(text.trim_end() == format!("ref: refs/heads/{local}"))
+    }
+
+    /// Hold `HEAD.lock` with HEAD on the task branch, or keep the journal for a later step.
+    fn keep_head(&mut self, local: &str) -> Result<()> {
+        if !self.hold_head()? {
+            let why = "HEAD is locked by a running git; the journal is kept";
+            return Err(TreeError::Busy(why.into()));
+        }
+        if !self.on_branch(local)? {
+            let why = "HEAD is off the task branch; the journal is kept";
+            return Err(TreeError::Invalid(why.into()));
+        }
+        Ok(())
     }
 
     fn release_head(&mut self) {
