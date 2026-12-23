@@ -3,6 +3,7 @@
 //! (`skip`, `unskip`). Keeps `doc.<unit>.aside.<id>`, publishes `evt.<unit>.override`
 //! and records each override once for its id in `doc.<unit>.override.<id>`. Its first
 //! write for an override, before anything is done, is `doc.<unit>.override-claim.<id>`.
+//! While it runs it writes `doc.<unit>.alive.<host>` (`alive`).
 //!
 //! A message that the unit cannot get past stays where it is and is tried again on the
 //! hub's clock, so nothing behind it is lost; `skip` sets it aside (v2's dead-letter
@@ -11,6 +12,7 @@
 //! (`crates/bus/src/upgrade.rs`).
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -23,10 +25,13 @@ use crate::hub::{
     Answer, Deliveries, Delivery, Doc, Draft, Hub, HubError, Message, Place, Result, Revision,
     Revisions, Seat, SendReceipt, binding, is_host, is_id, new_id,
 };
+use crate::settings;
 use crate::way::{
     self, Aside, Changed, Check, Claim, NO_REASON, Outcome, Override, Record, Reply, SKIP, Taken,
     UNSKIP, Up, WayOutcome,
 };
+
+mod alive;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {
@@ -209,6 +214,7 @@ pub struct Service {
     started: Option<crate::Time>,
     retry: chrono::Duration,
     history: usize,
+    host_file: Option<PathBuf>,
 }
 
 impl Service {
@@ -226,6 +232,7 @@ impl Service {
             started: None,
             retry: chrono::Duration::seconds(30),
             history: 1024,
+            host_file: settings::process_path().ok(),
         }
     }
 
@@ -282,6 +289,13 @@ impl Service {
         self
     }
 
+    /// The host file whose `[kit]` the service reads, in place of the process's own
+    /// ([`settings::process_path`]).
+    pub fn host_file(mut self, path: &std::path::Path) -> Self {
+        self.host_file = Some(path.to_owned());
+        self
+    }
+
     /// Take the requests, publish `up` and run until stopped or the hub's streams end.
     pub async fn start<U: Unit>(self, unit: U) -> Result<Running> {
         let ctx = Ctx {
@@ -320,6 +334,9 @@ impl Service {
         let (stop, stopped) = oneshot::channel::<()>();
         let filters = self.filters.clone();
         let gate = Arc::new(Quiesce::default());
+        let trouble = alive::Trouble::default();
+        let hub = self.hub.clone();
+        let beats = alive::start(&self.unit, &up, hub, self.host_file, trouble.clone());
         let runner = Runner {
             ctx,
             unit: Arc::new(unit),
@@ -331,6 +348,7 @@ impl Service {
             stuck: None,
             status,
             gate: gate.clone(),
+            alive: trouble,
         };
         let task = tokio::spawn(async move {
             let stop = async {
@@ -341,7 +359,11 @@ impl Service {
             };
             // The runner holds several envelopes across awaits. Box it once per service.
             let work = Box::pin(runner.run(requests, messages));
-            until_stopped(&gate, work, stop).await.unwrap_or(Ok(()))
+            let ended = until_stopped(&gate, work, stop).await.unwrap_or(Ok(()));
+            if let Some(beats) = beats {
+                beats.end().await;
+            }
+            ended
         });
         Ok(Running {
             filters,
@@ -509,6 +531,7 @@ struct Runner<U> {
     stuck: Option<Stuck>,
     status: watch::Sender<Status>,
     gate: Arc<Quiesce>,
+    alive: alive::Trouble,
 }
 
 /// Remember the first choice even if the shared delivery comes again to a
@@ -986,6 +1009,7 @@ impl<U: Unit> Runner<U> {
             ),
         }];
         checks.extend(self.unit.checks(&self.ctx).await);
+        checks.extend(self.alive.check());
         checks
     }
 

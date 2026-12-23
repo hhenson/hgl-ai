@@ -92,7 +92,7 @@ pub fn first_time<'a>(
         .collect()
 }
 
-async fn written(js: &Context, unit: &str) -> Result<bool> {
+pub(crate) async fn written(js: &Context, unit: &str) -> Result<bool> {
     let name = format!("KV_{}", nats::bucket(unit));
     let bucket = js.get_stream(name).await?;
     Ok(bucket.cached_info().state.last_sequence > 0)
@@ -215,6 +215,11 @@ fn show(cmd: Cmd, apps: &[&str]) -> Units {
 /// Whether `app` is known to be stopped. Nothing known is no.
 pub fn stopped(units: &Units, app: &str) -> bool {
     units.get(&service(app)).is_some_and(|u| u.stopped)
+}
+
+/// Whether `app` is known to be stopped, and nothing starts it by itself.
+pub fn off(units: &Units, app: &str) -> bool {
+    stopped(units, app) && units[&service(app)].file == File::Disabled
 }
 
 /// Reads the state of an application again at each question. Once a read was

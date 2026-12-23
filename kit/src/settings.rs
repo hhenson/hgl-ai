@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -57,6 +58,19 @@ pub fn host_file_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf>
         None => set("HOME").ok_or(ConfigError::NoHome)?.join(".config"),
     };
     Ok(config.join("hgl-ai").join("host.toml"))
+}
+
+static NAMED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep the host file that the process's command line names; the first one stays.
+pub(crate) fn name_process_path(path: &Path) {
+    let _ = NAMED.set(path.to_owned());
+}
+
+/// The host file of this process: the one its command line named (`--host-file`), else
+/// [`default_path`].
+pub fn process_path() -> Result<PathBuf> {
+    NAMED.get().map_or_else(default_path, |p| Ok(p.clone()))
 }
 
 /// Read `[<unit>]` of the host file. A missing table is an empty one: the unit's own

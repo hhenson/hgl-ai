@@ -2,6 +2,7 @@
 //! to the processes that take deliveries.
 use anyhow::{Result, ensure};
 use async_nats::jetstream::{
+    Context,
     consumer::{AckPolicy, Info},
     stream::Stream,
 };
@@ -146,13 +147,17 @@ pub fn diagnose(
 // Called with the installer lock and only after the old principals have lost
 // access. External effects cannot be inferred from an empty work queue. The
 // operator must attest them separately, including on retry.
-async fn retirement(req: &Stream) -> Result<Vec<Info>> {
+//
+// A worker that never ran has no reader yet. One that ran left state, and has lost its
+// shared reader if that is missing.
+async fn retirement(js: &Context, req: &Stream) -> Result<Vec<Info>> {
     let rows = readers(req).await?;
     let mut obsolete = vec![];
     for unit in WORKERS {
         let shared = request_consumer(unit);
         ensure!(
-            rows.iter().any(|c| c.name == shared),
+            rows.iter().any(|c| c.name == shared)
+                || (unread(&rows, unit) && !crate::components::written(js, unit).await?),
             "missing shared reader"
         );
         for c in &rows {
@@ -189,10 +194,17 @@ async fn retirement(req: &Stream) -> Result<Vec<Info>> {
     Ok(obsolete)
 }
 
-pub async fn retire(req: &Stream) -> Result<()> {
-    for old in retirement(req).await? {
+/// Whether both workers are drained and nothing waits for them, before their settings
+/// leave the singletons. It changes nothing.
+pub async fn settled(js: &Context) -> Result<()> {
+    let req = js.get_stream(REQUESTS).await?;
+    retirement(js, &req).await.map(drop)
+}
+
+pub async fn retire(js: &Context, req: &Stream) -> Result<()> {
+    for old in retirement(js, req).await? {
         ensure!(
-            retirement(req)
+            retirement(js, req)
                 .await?
                 .iter()
                 .any(|c| c.name == old.name && c.created == old.created),
@@ -203,7 +215,10 @@ pub async fn retire(req: &Stream) -> Result<()> {
             "consumer retirement failed"
         );
     }
-    ensure!(retirement(req).await?.is_empty(), "legacy reader restarted");
+    ensure!(
+        retirement(js, req).await?.is_empty(),
+        "legacy reader restarted"
+    );
     Ok(())
 }
 
@@ -352,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn singleton_health_keeps_builder_results_with_absent_or_unready_tester() -> Result<()> {
-        let layout = crate::hub::contracts()?;
+        let layout = crate::hub::workers(false)?;
         let hub = LaidOut::start(&layout, &["operator", "builder"]).await;
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let builder = hub.connect("builder", Arc::new(UtcClock)).await?;
@@ -447,12 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_singletons_block_both_hosts_until_retired() -> Result<()> {
-        let mut layout = crate::hub::contracts()?;
-        for u in &mut layout.units {
-            if WORKERS.contains(&u.unit.as_str()) {
-                u.per_host = true;
-            }
-        }
+        let layout = crate::hub::workers(true)?;
         let hosts = ["one".to_owned(), "two".to_owned()];
         let hub = LaidOut::start(
             &layout,
@@ -490,7 +500,7 @@ mod tests {
         let stopped = crate::doctor::service_checks(
             &req,
             &operator,
-            &crate::hub::contracts()?,
+            &crate::hub::workers(false)?,
             &hosts,
             &staged,
             |_| Local::Running,
@@ -519,7 +529,7 @@ mod tests {
         js.publish("_req.tester.one.ask.run", "wait".into())
             .await?
             .await?;
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         assert_eq!(readers(&req).await?.len(), 4);
         let consumer = req
             .get_consumer::<pull::Config>("req_tester~")
@@ -534,10 +544,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         msg.double_ack().await.map_err(|_| anyhow::anyhow!("ack"))?;
         // Crash after just the first deletion. The shared durables survive.
-        let first = retirement(&req).await?.remove(0);
+        let first = retirement(js, &req).await?.remove(0);
         req.delete_consumer(&first.name).await?;
         let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
         let config = crate::client::stage_workers(&layout)?;
@@ -563,16 +573,16 @@ mod tests {
             .unwrap()
             .trim_end_matches('~');
         req.delete_consumer(&request_consumer(unit)).await?;
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         req.create_consumer(singleton(unit, false)).await?;
         let mut foreign = singleton(unit, true);
         foreign.durable_name = Some("unknown".into());
         req.create_consumer(foreign).await?;
         assert!(diagnose(&readers(&req).await?, unit, &hosts, true).is_err());
-        assert!(retire(&req).await.is_err());
+        assert!(retire(js, &req).await.is_err());
         req.delete_consumer("unknown").await?;
-        retire(&req).await?;
-        retire(&req).await?;
+        retire(js, &req).await?;
+        retire(js, &req).await?;
         for unit in WORKERS {
             for host in &hosts {
                 let client = hub
@@ -642,7 +652,7 @@ mod tests {
         Ok(())
     }
 
-    use anyhow::Context;
+    use anyhow::Context as _;
 
     #[tokio::test]
     async fn removal_preserves_other_hosts_and_shared_work() -> Result<()> {

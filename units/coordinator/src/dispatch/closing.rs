@@ -46,7 +46,8 @@ struct End {
     recipients: Vec<Recipient>,
     // Binds asked before the end, with no known outcome.
     binds: Vec<Asked>,
-    // A send-back whose note may be out with no decision that names it.
+    // A send-back or a repeated review request whose note may be out with no
+    // decision that names it.
     told: Option<routing::Order>,
     // The same of a contract read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,7 +386,11 @@ impl Journal {
             decided: false,
             recipients: Vec::new(),
             binds,
-            told: row.routing.told().cloned(),
+            told: row
+                .routing
+                .told()
+                .or_else(|| row.stepped.as_ref()?.open_review())
+                .cloned(),
             read: row.routing.untold_read().cloned().map(Box::new),
         };
         for (key, doc) in keyed(hub, SEATS).await? {

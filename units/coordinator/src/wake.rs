@@ -164,6 +164,13 @@ pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -
     once(hub, task, id, at, "queue-assign", "park", reason).await
 }
 
+/// Report that an operator's repeat of a review request did not go out.
+pub(crate) async fn unasked(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
+    let id = format!("unasked-{at}-{}", crate::review::scope(task));
+    let reason = format!("the reviewer is not asked again: {why}");
+    once(hub, task, id, at, "override", "park", reason).await
+}
+
 /// Report a proof that earns no credit because its history is incomplete.
 pub(crate) async fn unproved(
     hub: &dyn Hub,

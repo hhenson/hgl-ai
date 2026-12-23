@@ -416,7 +416,16 @@ hgl-ai-install install console FILE
 ```
 
 The proxy goes first: the command stops an earlier console of the hub's login for good, and
-its port, which any program can then take, must no longer be served.
+its port, which any program can then take, must no longer be served. Two conditions of the
+proxy are yours to check before the command, which cannot see them (#4030):
+
+- **The console's HTTPS port serves the console alone**, at `/` and with no second path:
+  `tailscale serve status`. Paths of one port share what the page keeps in the browser. So
+  never put the console on v2's port while another path, such as `/forge`, is on it.
+- **No login with agents may change the proxy**, or it could point this port elsewhere:
+  `tailscale debug prefs | grep OperatorUser`. No line, or an empty name, is right: then root
+  alone may. Else take it away with `tailscale set --operator=`. A sudo rule for `tailscale`
+  is among the commands as root that the command prints.
 
 - **It checks first.** The login has no further group and its home is its own. sudo lets none
   of the logins with agents run commands as it: the hub's, those in `agents`, and each user
@@ -434,8 +443,8 @@ its port, which any program can then take, must no longer be served.
   `sign_in`. One that the hub's login holds only reads.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
-  HTTPS port of the same name, and an agent behind one of those gets it (#4030). So does one
-  whose login may change the proxy.
+  HTTPS port of the same name, and an agent behind one of those gets it. #4030 makes the
+  cookie alone worth nothing.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
@@ -929,18 +938,37 @@ health ask requires both a waiting pull on that route and an active local
 service. Doctor reports remote worker liveness as unverified and skips
 those asks. During a per-host switch it requires the complete reader set
 for both workers before sending asks.
-A staged singleton pins its credential in the private service file. Changing
-its scope needs a separate reviewed migration. This installer refuses the
-change before withdrawing grants or retiring readers.
+A staged singleton pins its credential in the private service file. `prepare`
+and `apply` refuse grants that this file does not fit, before they withdraw a
+grant or retire a reader.
 
-Before a future switch, quiesce asks and automatic work, settle effects
-and replies, drain and disable both workers and prevent restarts. Apply
-the reviewed per-host layout and keys for both hosts first. Only then run
-`install switch --quiesced --effects-settled` with the profile. It refuses
-singleton contracts, ambiguous ownership, outstanding pulls or work.
-Run it again after interruption before starting any new reader. Preserve
-the shared consumers. Verify addressed filters and grants and require the
-worker replay proofs (#2677, #2678, #2680) before admission.
+### One builder and tester for each host
+
+This applies once the contracts give each host's builder and tester an identity of
+its own (`per_host`). On the hub's host, with the installer that has those contracts:
+
+1. Quiesce asks and automatic work. Settle effects and replies and drain both
+   workers. Then `systemctl --user disable --now hgl-v3-builder.service
+   hgl-v3-tester.service`.
+2. `install migrate-workers` states the change and makes none: for each staged
+   worker the path of its key and the SHA-256 of its settings, before and after.
+3. `install migrate-workers --quiesced --effects-settled` makes it. It changes just
+   that path and the recorded digest. It refuses if a worker runs or can restart, if
+   work or a pull is outstanding, if a reader is unknown, if the hub does not run the
+   recorded generation, or if the settings name any other key.
+4. `install prepare`, then `install apply`, with the profile that lists both hosts.
+   Prepare names the services that must stop first. Apply makes the new keys and
+   changes the grants.
+5. `install switch --quiesced --effects-settled` with the same profile. It proves
+   that the hub refuses each old key, then removes the old addressed readers. The
+   shared readers and the requests stay.
+6. Start the new workers. Verify addressed filters and grants, and require the worker
+   replay proofs (#2677, #2678, #2680) before admission.
+
+After an interruption repeat the same step. Start no worker before step 6. To give up
+before step 4, stage both workers again with the earlier installer and
+`replace = true`. The old key files stay, without access. Workers that were staged but
+never ran go the same way.
 
 ## Offline checks and validation
 

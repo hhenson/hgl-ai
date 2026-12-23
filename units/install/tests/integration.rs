@@ -123,6 +123,16 @@ fn root_steps_are_printed_not_run() {
     }
 }
 
+// The name of a unit's program and key on host `one`.
+fn role(unit: &str) -> String {
+    let layout = hgl_ai_kit::testing::layout::Layout::read(Path::new("../../contracts")).unwrap();
+    let per_host = |u: &hgl_ai_kit::testing::layout::UnitRights| u.unit == unit && u.per_host;
+    match layout.units.iter().any(per_host) {
+        true => format!("{unit}.one"),
+        false => unit.to_owned(),
+    }
+}
+
 struct Fixture {
     _dir: OwnedDir,
     home: PathBuf,
@@ -197,6 +207,7 @@ impl Fixture {
             let mut layout =
                 hgl_ai_kit::testing::layout::Layout::read(Path::new("../../contracts")).unwrap();
             let mut users = vec![];
+            let (builder, tester) = (role("builder"), role("tester"));
             for role in [
                 "operator",
                 "rules",
@@ -205,8 +216,8 @@ impl Fixture {
                 "forge",
                 "coordinator",
                 "lander",
-                "builder",
-                "tester",
+                &builder,
+                &tester,
                 "bridge.one",
                 "deploy",
                 "deploy-agent",
@@ -259,7 +270,7 @@ impl Fixture {
     }
 
     fn stage(&self, unit: &str, script: &str) -> String {
-        let role = if unit == "bridge" { "bridge.one" } else { unit };
+        let role = role(unit);
         let src = self.home.join("entry");
         let manifest = self.home.join("manifest");
         write(&src, script);
@@ -1224,7 +1235,7 @@ fn a_first_start_condition_is_stated_before_the_program_is_staged() {
         let before = fs::read(&f.file).unwrap();
         let out = run(&f.home, &["install", "stage"], &profile);
         assert_eq!(fs::read(&f.file).unwrap(), before);
-        assert!(!f.base.join("bin").join(unit).exists());
+        assert!(!f.base.join("bin").join(role(unit)).exists());
         (out.status.code(), String::from_utf8(out.stderr).unwrap())
     };
     for includes in ["", "includes=['hgl-ai#3192']\n"] {
@@ -1419,7 +1430,7 @@ cat "$(dirname "$(command -v hgl-ai)")/../skills/worker/SKILL.md"
     assert!(
         !fs::read_to_string(&f.file)
             .unwrap()
-            .contains("builder.cred")
+            .contains("credentials/builder")
     );
 
     let p = f.stage("install", "#!/bin/sh\nexec \"$INSTALL_BINARY\" \"$@\"\n");

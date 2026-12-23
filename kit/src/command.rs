@@ -272,6 +272,9 @@ pub fn parse(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
 pub fn parse_process(args: &[String], stdin: &mut dyn Read) -> anyhow::Result<Ctx> {
     let mut ctx = parse(args, stdin)?;
     ctx.env = std::env::vars_os().collect();
+    if let Some(path) = &ctx.host_file {
+        settings::name_process_path(path);
+    }
     Ok(ctx)
 }
 

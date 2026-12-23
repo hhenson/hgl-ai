@@ -495,10 +495,15 @@ mod fixtures {
         );
         let write = |name: &str, text: &str| host.managed.write(&home.join(name), text, None);
         write("logins/selected/.credentials.json", "fixture")?;
-        for name in ["bridge.one", "builder", "tester"] {
+        let layout = crate::hub::contracts()?;
+        let own = |name: &str| match layout.units.iter().any(|u| u.unit == name && u.per_host) {
+            true => format!("{name}.one"),
+            false => name.to_owned(),
+        };
+        for name in ["bridge.one".into(), own("builder"), own("tester")] {
             write(
                 &format!("credentials/{name}.cred"),
-                &Credential::generate(name)?.render(),
+                &Credential::generate(&name)?.render(),
             )?;
         }
         for name in ["builder", "tester"] {
@@ -578,7 +583,7 @@ echo confined
         for worker in crate::requests::WORKERS {
             worker_check(&host, &s, worker)?;
         }
-        fs::remove_file(home.join("credentials/builder.cred"))?;
+        fs::remove_file(home.join(format!("credentials/{}.cred", own("builder"))))?;
         assert!(worker_check(&host, &s, "builder").is_err());
         fs::remove_file(home.join("credentials/bridge.one.cred"))?;
         assert!(role_check(&host, &s, "reviewer", Some("selected")).is_err());

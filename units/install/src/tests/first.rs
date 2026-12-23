@@ -13,12 +13,12 @@ use std::{sync::Arc, time::Duration};
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
     [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
 
-struct Beside {
-    dir: OwnedDir,
-    p: Profile,
-    base: PathBuf,
+pub(super) struct Beside {
+    pub(super) dir: OwnedDir,
+    pub(super) p: Profile,
+    pub(super) base: PathBuf,
     // The hub ends with it.
-    _manager: FixtureManager,
+    pub(super) manager: FixtureManager,
 }
 
 fn said(program: &str, arg: &str) -> Result<String> {
@@ -34,34 +34,47 @@ fn port() -> Result<u16> {
 
 impl Beside {
     async fn new() -> Result<Self> {
+        Self::with(hub::contracts()?, &[]).await
+    }
+
+    pub(super) async fn with(layout: Layout, others: &[&str]) -> Result<Self> {
         let (dir, mut p, _, server) = setup()?;
+        p.other_hosts = others.iter().map(|h| h.to_string()).collect();
         p.client = port()?;
         p.monitor = port()?;
         p.account = said("id", "-un")?;
         p.machine = said("uname", "-n")?;
         let manager = FixtureManager::new(&dir, server, &p);
-        run(&p, &manager, Mode::Apply).await?;
+        run_with(&p, &manager, Mode::Apply, layout).await?;
         let base = p.home.join(".local/share/hgl-v3");
-        let _manager = manager;
         Ok(Self {
             dir,
             p,
             base,
-            _manager,
+            manager,
         })
     }
 
-    fn url(&self) -> String {
+    pub(super) fn url(&self) -> String {
         format!("nats://127.0.0.1:{}", self.p.client)
     }
 
-    fn head(&self) -> String {
+    pub(super) fn head(&self) -> String {
         format!(
             "host='one'\nmachine='{}'\nuser='{}'\nendpoint='{}'\n",
             self.p.machine,
             self.p.account,
             self.url()
         )
+    }
+
+    // `unit`'s name in a profile here, and its host where each host has its own.
+    fn role(unit: &str) -> Result<(String, Option<&'static str>)> {
+        let mut units = hub::contracts()?.units.into_iter();
+        Ok(match units.any(|u| u.unit == unit && u.per_host) {
+            true => (format!("{unit}.one"), Some("one")),
+            false => (unit.to_owned(), None),
+        })
     }
 
     // `unit`'s table, with a private copy of `bytes` as its reviewed build.
@@ -78,7 +91,8 @@ impl Beside {
         let manifest = self.dir.path().join(format!("{unit}.toml"));
         write(&manifest, &text)?;
         Ok(format!(
-            "[program.{unit}]\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
+            "[program.'{}']\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
+            Self::role(unit)?.0,
             path.display(),
             manifest.display()
         ))
@@ -89,7 +103,7 @@ impl Beside {
         Host::open_at(self.p.home.clone(), false)?.stage_with(s, |_, _| stopped)
     }
 
-    fn staged(&self, file: &str) -> Result<String> {
+    pub(super) fn staged(&self, file: &str) -> Result<String> {
         Ok(fs::read_to_string(self.base.join("services").join(file))?)
     }
 }
@@ -394,7 +408,11 @@ async fn first_review(
     let turn = Draft::new("evt.bridge.turn", turn).v(2).about(task);
     bridge.publish(turn).await?;
     for name in ["unlabelled", "opened-with-files", "read"] {
-        let body = of(&format!("forge/evt.forge.pr.v1.examples/ok/{name}"))?;
+        let mut body = of(&format!("forge/evt.forge.pr.v1.examples/ok/{name}"))?;
+        // A change to the contracts waits for the designer's read, and nobody plays that.
+        if body["files"].is_array() {
+            body["files"] = json!(["units/demo/src/main.rs"]);
+        }
         let event = Draft::new("evt.forge.pr", body).about(change.clone());
         forge.publish(event).await?;
     }
@@ -509,9 +527,9 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     let page = port()?;
     let console = example("**The owner's page.**", "toml")?;
     // `install console` needs root. Without its sign-in the page also runs from a stage.
-    let (_, console) = console.split_once("[settings]\n").context("page")?;
+    let (_, console) = console.split_once("[settings]").context("page")?;
     let (console, _) = console
-        .split_once("[settings.sign_in]\n")
+        .split_once("[settings.sign_in]")
         .context("sign-in")?;
     let console = console.replace("PORT", &page.to_string());
     let settings = |unit: &str| -> Result<String> {
@@ -555,7 +573,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         tables += &f.program(unit, &fs::read(bin.join(unit))?, includes)?;
         let own = settings(unit)?;
         if !own.is_empty() {
-            tables += &format!("[program.{unit}.settings]\n{own}");
+            tables += &format!("[program.'{}'.settings]\n{own}", Beside::role(unit)?.0);
         }
     }
     f.stage(&tables, true)?;
@@ -567,7 +585,19 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
     assert!(!unreachable);
     let bad = |c: &&hgl_ai_kit::Check| c.level == Level::Fail;
     let bad: Vec<_> = rows.iter().filter(bad).map(|c| c.line()).collect();
-    assert!(bad.is_empty(), "{bad:#?}");
+    // With a worker for each host, doctor asks for every reader from the start.
+    let mut waits = vec![];
+    for unit in crate::requests::WORKERS {
+        if Beside::role(unit)?.1.is_some() {
+            waits.push(format!("FAIL req_{unit}: missing shared reader;"));
+            waits.push(format!("FAIL req_{unit}~one: missing addressed reader;"));
+            waits.push(format!("FAIL {unit}: health skipped"));
+        }
+    }
+    assert_eq!(bad.len(), waits.len(), "{bad:#?}");
+    for row in &waits {
+        assert!(bad.iter().any(|b| b.starts_with(row)), "{row} {bad:#?}");
+    }
     drop(host);
 
     let log = |unit: &str| f.dir.path().join(format!("{unit}.log"));
@@ -598,7 +628,8 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         "Error: forge request was not sent\n"
     );
     for (unit, _) in &running.0 {
-        let checks = crate::doctor::service_within(&operator, unit, None, guard).await;
+        let (_, host) = Beside::role(unit)?;
+        let checks = crate::doctor::service_within(&operator, unit, host, guard).await;
         let checks = checks.with_context(|| fs::read_to_string(log(unit)).unwrap_or_default())?;
         for check in checks.iter().filter(|c| c.level == Level::Fail) {
             // Until the rules are in, which the operator sets.
