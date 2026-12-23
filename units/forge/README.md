@@ -777,7 +777,8 @@ same batch when the corresponding label subscription is enabled.
 An open item that is read, at the start or later, also states the plain comments
 that it has already, oldest first and before its labels (#4079): each creation
 that is not published yet, and the last edit if that is not. An explicit `read`
-repeats none. A reopening webhook does the same. If it cannot read them, the
+repeats none. A reopening webhook does the same when the
+corresponding comment subscription is enabled. If it cannot read them, the
 item is read again. A comment that was deleted while the adaptor was down gets no
 event.
 A webhook of a creation that comes after an edit is dropped, and a delete receipt

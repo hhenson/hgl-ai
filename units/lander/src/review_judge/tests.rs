@@ -771,6 +771,35 @@ fn search_prunes_starved_stages_and_names_a_cut_search() {
     );
 }
 
+/// hgl-ai#2693, as the coordinator judges it: a review from before the designer's
+/// read can fill an earlier stage and never the last.
+#[test]
+fn an_early_receipt_takes_no_last_stage() {
+    let text = "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
+                [[rule.path.stage]]\nid = \"one\"\nproof = [\"bridge\"]\nmain = \"any\"\n\
+                [[rule.path.stage]]\nid = \"two\"\nproof = [\"bridge\"]\nmain = \"any\"\n";
+    let receipts = [neon(10, "r1"), neon(20, "r2")];
+    let judged_in = |limit: usize, early: &[u64]| {
+        let early = early.iter().copied().collect();
+        let limits = searches(limit);
+        judge_early(Ok(&doc(text, 1)), &gpt_change(), &receipts, &limits, &early)
+    };
+    let judged = |early: &[u64]| judged_in(100, early);
+    for (early, last) in [(&[][..], 10), (&[10], 20), (&[20], 10)] {
+        let j = judged(early);
+        let Outcome::Holds { stages, .. } = &j.outcome else {
+            panic!("{early:?}: {j}");
+        };
+        assert_eq!(stages[1].seq, last, "{early:?}");
+    }
+    let j = judged(&[10, 20]).to_string();
+    assert!(j.contains("path p: two missing"), "{j}");
+    assert!(j.contains("not begun after the designer's read"), "{j}");
+    // The limits in force hold here too.
+    let j = judged_in(1, &[]);
+    assert!(matches!(j.outcome, Outcome::SearchLimit { .. }), "{j}");
+}
+
 /// A miss names the stage after the longest prefix some assignment fills: here the
 /// first stage takes the neon receipt so the carbon one fills the second, and the third
 /// is the missing stage (not the second, which would ask for another carbon review).

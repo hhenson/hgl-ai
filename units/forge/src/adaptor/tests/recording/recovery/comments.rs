@@ -224,3 +224,43 @@ async fn a_reopened_issue_gets_the_comments_of_when_it_was_closed() {
         assert_eq!(ingress.deferred.items().len(), usize::from(!readable));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_reopening_brings_comments_only_when_they_are_subscribed() {
+    let mut item = issue(12);
+    item["comments"] = json!(1);
+    let mut pull = pr();
+    pull["comments"] = json!(1);
+    for (header, key, row, path, list, subscription) in [
+        ("issues", "issue", item, ISSUE, COMMENTS, "issue_comment"),
+        (
+            "pull_request",
+            "pull_request",
+            pull,
+            PR,
+            PR_COMMENTS,
+            "pull_request_comment",
+        ),
+    ] {
+        for subscribed in [true, false] {
+            let (bus, _) = MemoryHub::scripted();
+            let rows = json!([comment(8, "first", EARLIER)]).to_string();
+            let script = Arc::new(
+                Scripted::new(API)
+                    .ok(path, &row.to_string())
+                    .page(list, &rows, 1, None),
+            );
+            let mut ingress = fixture(Arc::new(bus.connect(ROLE)), provider(script.clone()));
+            if !subscribed {
+                let service = Arc::get_mut(&mut ingress).unwrap();
+                service.subscriptions.retain(|s| s != subscription);
+            }
+            let mut hook = json!({"action":"reopened"});
+            hook[key] = row.clone();
+            delivery(&ingress, signed(header, hook)).await.unwrap();
+            assert_eq!(comments(&bus).len(), usize::from(subscribed), "{header}");
+            assert_eq!(script.calls().iter().any(|c| c == list), subscribed);
+            assert!(ingress.deferred.items().is_empty());
+        }
+    }
+}

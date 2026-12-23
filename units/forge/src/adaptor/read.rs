@@ -581,10 +581,11 @@ impl Ingress {
         let fail = StatusCode::BAD_GATEWAY;
         let pull = matches!(kind, Delivery::PullRequest);
         let item = &payload[if pull { "pull_request" } else { "issue" }];
+        let wanted = subscriptions.is_none_or(|subs| {
+            payload["action"] == "reopened" && Delivery::Comment { pull }.in_scope(None, subs)
+        });
         // Forgejo always gives the count.
-        if item["comments"].as_u64().is_none_or(|count| count == 0)
-            || (subscriptions.is_some() && payload["action"] != "reopened")
-        {
+        if !wanted || item["comments"].as_u64().is_none_or(|count| count == 0) {
             return Ok(vec![]);
         }
         let number = kind.number(payload)?;
