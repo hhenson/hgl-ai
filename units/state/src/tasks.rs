@@ -693,7 +693,7 @@ impl Work {
                     let priority = has("priority");
                     self.row["priority"] = json!(priority);
                     if !self.done
-                        && (priority || has("ready"))
+                        && has("ready")
                         && !["claimed", "blocked", "needs-owner", "pr-ready"]
                             .into_iter()
                             .any(has)
