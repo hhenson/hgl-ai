@@ -523,7 +523,7 @@ impl History {
             pull.add(&new);
             let open = matches!(pull.told(), Some(Some(_)));
             let key = pull_key(OPEN, &repo, Some(pr));
-            changes.insert(key, open.then(|| json!(true)));
+            changes.insert(key, open.then_some(Value::Bool(true)));
             changes.insert(pull_key(PULL, &repo, Some(pr)), Some(json!(pull)));
         }
         let (root, old) = self.index.update(head.root.as_ref(), changes).await?;
