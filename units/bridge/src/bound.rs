@@ -453,9 +453,11 @@ impl Bound {
         // The bridge can stop between a bind's write and its statement, and
         // another bind, also to another host, can follow before the retry:
         // the binding's host states each, in order, under its one id.
+        // Those of a life that is over were its own to state.
+        let life = bindings::life(&self.seen);
         let unstated: Vec<_> = list(&self.seen, "bindings")
             .iter()
-            .filter(|b| b.get("step").is_some())
+            .filter(|b| b.get("step").is_some() && b["number"].as_u64() >= Some(life))
             .filter(|b| {
                 b["number"]
                     .as_u64()
@@ -734,7 +736,12 @@ impl Bound {
     }
 
     /// A cleared worker starts no turn. Each note that comes for it is dropped.
+    /// The live document says so: a bind on any host can have opened its next
+    /// life before a note that is for that.
     async fn drop_notes(&mut self, bus: &Bus) -> Result<()> {
+        if !self.pending.is_empty() && self.seen.get("cleared_by").is_some() {
+            self.look(bus).await?;
+        }
         if let Some(at) = self.seen["cleared_by"]["revision"].as_u64() {
             while let Some(d) = self.pending.front() {
                 let msg = d.message.as_ref().unwrap();
@@ -1470,6 +1477,20 @@ impl Bridge {
         let void = body["void"] == true;
         let now = self.bus.hub.clock().now();
         let record = self.bus.bound.open(&name);
+        if body["again"] == true {
+            // What is left of the life before goes first: its clearing is
+            // stated, and the notes that came for it here are dropped.
+            {
+                let mut doc = record.lock().await;
+                doc.reload(&self.bus).await?;
+                let rules = &self.state.rules;
+                chores::state_clearing(&self.bus, &name, &mut doc, rules).await?;
+            }
+            if let Some(bound) = self.bound.get_mut(&name) {
+                bound.look(&self.bus).await?;
+                bound.drop_notes(&self.bus).await?;
+            }
+        }
         {
             let mut doc = record.lock().await;
             loop {

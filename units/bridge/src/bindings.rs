@@ -6,6 +6,8 @@ use super::*;
 pub(super) const FIRST: &str = "first binding: no session before it";
 pub(super) const LATER: &str = "no session carried: this bridge hands over the task's state only";
 
+pub(super) const REOPENED: &str = "the task was opened again: no session of its last life";
+
 pub(super) fn list<'a>(value: &'a Value, field: &str) -> &'a [Value] {
     value[field].as_array().map_or(&[], Vec::as_slice)
 }
@@ -16,6 +18,23 @@ pub(super) fn in_force(value: &Value) -> Option<&Value> {
         .iter()
         .rev()
         .find(|b| b["void"] != true)
+}
+
+/// The first binding of the worker's life now: the last that a bind with
+/// `again` wrote, and 0 where the task was never opened again. What the
+/// document keeps from before it (bindings, turns) is a record only.
+pub(super) fn life(value: &Value) -> u64 {
+    list(value, "bindings")
+        .iter()
+        .rev()
+        .find(|b| b["again"] == true)
+        .and_then(|b| b["number"].as_u64())
+        .unwrap_or(0)
+}
+
+/// Whether a turn ran in the worker's life that began with binding `life`.
+pub(super) fn of_life(turn: &Value, life: u64) -> bool {
+    life == 0 || turn["body"]["binding"].as_u64() >= Some(life)
 }
 
 pub(super) fn host(value: &Value) -> Option<&str> {
@@ -49,10 +68,12 @@ pub(super) fn owing<'a>(value: &'a Value, host: &str) -> impl Iterator<Item = &'
     debts(value).filter(move |t| t["owed"]["host"] == host)
 }
 
+/// What `--over` left behind in a life that is over is owed by nobody.
 fn debts(value: &Value) -> impl Iterator<Item = &Value> {
-    list(value, "turns")
-        .iter()
-        .filter(|t| t["owed"].is_object() && t["owed"].get("done").is_none())
+    let life = life(value);
+    list(value, "turns").iter().filter(move |t| {
+        t["owed"].is_object() && t["owed"].get("done").is_none() && of_life(t, life)
+    })
 }
 
 /// A debt that no later `--over` left behind on its host.
@@ -130,14 +151,17 @@ pub(super) fn unreleased(value: &Value) -> impl Iterator<Item = &Value> {
         .filter(|b| b["account"].is_string() && b["released"] != true)
 }
 
-/// A copy goes at the task's end, when its binding is void, or when a later
-/// binding is proven and no push is owed. Until then it is the way back.
+/// A copy goes at the task's end, also where the task was opened again since,
+/// when its binding is void, or when a later binding is proven and no push is
+/// owed. Until then it is the way back.
 pub(super) fn releasable<'a>(value: &'a Value, host: &str) -> impl Iterator<Item = &'a Value> {
+    let life = life(value);
     unreleased(value).filter(move |b| {
         b["host"] == host
             && (value.get("ended").is_some()
                 || value["cleared"] == true
                 || b["void"] == true
+                || b["number"].as_u64().is_some_and(|n| n < life)
                 || (debt(value).is_none()
                     && list(value, "bindings").iter().any(|n| {
                         n["void"] != true && n["proven"] == true && later(n, &b["number"])
@@ -198,9 +222,12 @@ pub(super) fn bind(
         };
     }
     let over = request["over"] == true;
+    // The task's issue was opened again, and the clearing of the life before
+    // is done. On any other worker `again` changes nothing.
+    let again = request["again"] == true && old["cleared"] == true;
     // A task that ended with a debt is cleared where it is paid. Only `--over`
     // takes it to another host.
-    if old["cleared"] == true || (old.get("ended").is_some() && !over) {
+    if !again && (old["cleared"] == true || (old.get("ended").is_some() && !over)) {
         return refused("the worker's task is over".into());
     }
     if list(old, "voided").contains(number) {
@@ -211,6 +238,21 @@ pub(super) fn bind(
         return refused(format!("the next binding is {expected}"));
     }
     let mut binding = json!({"number":number,"host":host,"step":request["step"],"request":id});
+    if again {
+        binding["again"] = json!(true);
+        let fields = next.as_object_mut().context("invalid seat")?;
+        // An ask of the life before would hold the notes of this one.
+        for key in [
+            "cleared",
+            "cleared_by",
+            "ended",
+            "closing",
+            "handoff",
+            "asks",
+        ] {
+            fields.remove(key);
+        }
+    }
     if let Some(turn) = old.get("turn") {
         let runs_on = turn["start"]["host"].as_str().or(self::host(old));
         let turn_id = turn["id"].as_str().context("missing turn id")?;
@@ -256,20 +298,28 @@ pub(super) fn bind(
     Ok(Bind::Write(next))
 }
 
-/// Add a binding. An unproven one before it is void, and a session starts new.
+/// Add a binding. An unproven one before it is void, but one of a life that is
+/// over stays as it is, and a session starts new.
 pub(super) fn append(value: &mut Value, mut binding: Value) -> Result<()> {
     let bindings = value["bindings"]
         .as_array_mut()
         .context("invalid bindings")?;
     if binding["account"].is_string() {
         binding["level"] = json!("task-only");
-        binding["level_reason"] = json!(if bindings.is_empty() { FIRST } else { LATER });
+        binding["level_reason"] = json!(if bindings.is_empty() {
+            FIRST
+        } else if binding["again"] == true {
+            REOPENED
+        } else {
+            LATER
+        });
         binding["proven"] = json!(false);
         binding["released"] = json!(false);
     } else {
         binding["proven"] = json!(true);
     }
-    if let Some(last) = bindings.iter_mut().rev().find(|b| b["void"] != true)
+    if binding["again"] != true
+        && let Some(last) = bindings.iter_mut().rev().find(|b| b["void"] != true)
         && last["proven"] != true
     {
         last["void"] = json!(true);
@@ -416,6 +466,88 @@ mod tests {
         assert!(!attempted(&doc, &json!("end")));
         doc["turns"][1]["body"]["ending"] = json!({"kind":"crashed"});
         assert!(attempted(&doc, &json!("end")));
+    }
+
+    /// Bound to `one` and `--over` to `two`, which left a debt on `one`. The
+    /// task ended and the worker was cleared.
+    fn cleared() -> Value {
+        let mut over = request(2, "two");
+        over["over"] = json!(true);
+        let mut doc = write(Some(&owes()), &over);
+        doc["voided"] = json!([3]);
+        doc["ended"] = json!({"seq":9,"ended_at":"20261217T230000Z"});
+        doc["cleared"] = json!(true);
+        doc["cleared_by"] = json!({"revision":4,"drained":true});
+        doc["asks"] = json!([{"id":"q-0123abcd","kind":"question"}]);
+        doc
+    }
+
+    #[test]
+    fn a_cleared_worker_is_bound_again_only_where_the_bind_says_so() {
+        let old = cleared();
+        // A bind of the life before that comes late.
+        assert!(refusal(&old, &request(4, "one")).contains("over"));
+        let mut over = request(4, "one");
+        over["over"] = json!(true);
+        assert!(refusal(&old, &over).contains("over"));
+
+        let mut again = request(4, "one");
+        again["again"] = json!(true);
+        let doc = write(Some(&old), &again);
+        for key in ["cleared", "cleared_by", "ended", "closing", "asks"] {
+            assert!(doc.get(key).is_none(), "{key}");
+        }
+        assert_eq!(doc["voided"], old["voided"]);
+        assert_eq!(doc["turns"], old["turns"]);
+        // The old bindings stand as they were, an unproven one too.
+        for n in 0..2 {
+            assert_eq!(doc["bindings"][n], old["bindings"][n]);
+        }
+        let new = in_force(&doc).unwrap();
+        assert_eq!(new["number"], 4);
+        assert_eq!(new["level"], "task-only");
+        assert_eq!(new["level_reason"], REOPENED);
+        assert!(new.get("session").is_none());
+        assert_eq!(life(&doc), 4);
+        // Asked again for the step, it is done. The late one still is not written.
+        let same = bind(Some(&doc), &again, "again", "one", true, now()).unwrap();
+        assert!(matches!(same, Bind::Done));
+        let mut late = request(3, "one");
+        assert!(refusal(&doc, &late).contains("void"));
+        late["number"] = json!(4);
+        assert!(refusal(&doc, &late).contains("next binding is 5"));
+        // The next bind of this life needs no `again`, and voids as ever.
+        let next = write(Some(&doc), &request(5, "two"));
+        assert_eq!(next["bindings"][2]["void"], true);
+        assert_eq!(life(&next), 4);
+    }
+
+    #[test]
+    fn a_new_life_releases_the_old_copies_and_owes_nothing_of_the_old_debts() {
+        let mut again = request(4, "one");
+        again["again"] = json!(true);
+        let doc = write(Some(&cleared()), &again);
+        assert_eq!(owing(&doc, "one").count(), 0);
+        assert!(debt(&doc).is_none());
+        let of = |host: &str| -> Vec<_> {
+            let over = releasable(&doc, host);
+            over.map(|b| b["number"].as_u64().unwrap()).collect()
+        };
+        assert_eq!((of("one"), of("two")), (vec![1], vec![2]));
+    }
+
+    #[test]
+    fn again_changes_nothing_on_a_worker_that_is_not_cleared() {
+        let mut first = request(1, "one");
+        first["again"] = json!(true);
+        let doc = write(None, &first);
+        assert_eq!(doc, write(None, &request(1, "one")));
+        // Over and not cleared yet: refused as without it.
+        let mut over = doc;
+        over["ended"] = json!({"seq":1,"ended_at":"20261217T230000Z"});
+        let mut next = request(2, "one");
+        next["again"] = json!(true);
+        assert!(refusal(&over, &next).contains("over"));
     }
 
     /// Bound to `one`, with a turn there whose note is the task's closure.

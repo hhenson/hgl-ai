@@ -206,8 +206,9 @@ fn saved(
     }
     turn["prepared"] = p.clone();
     if let Some(cp) = p.get("checkpoint") {
+        let life = bindings::life(value);
         let turns = next["turns"].as_array_mut().context("no turns")?;
-        work::pay(turns, &host, cp)?;
+        work::pay(turns, life, &host, cp)?;
         let revision = handoff.context("no handoff record")?.0;
         next["handoff"] = json!({"revision":revision,"turn":cp["handoff"]["role"]["turn"]});
     }
