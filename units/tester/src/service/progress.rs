@@ -54,6 +54,55 @@ async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver
     }
 }
 
+/// How long a run like `r` usually takes: the median of the passes that this
+/// host has of the same tests, by the recipe that `r` is about to follow.
+fn usual_ms(r: &Value, recipe: Option<u64>, runs: &[Value]) -> Option<u64> {
+    // What runs. A record that cannot tell is like no other.
+    let scope = |v: &Value| {
+        let named = plan::selectors(v).ok()?.map(BTreeSet::from_iter);
+        let trigger = match &v["worktree_trigger"] {
+            Value::Null => json!("full"),
+            trigger => trigger.clone(),
+        };
+        let left_out = v["test_plan"].clone();
+        Some((named, plan::times(&v["times"]).ok()?, trigger, left_out))
+    };
+    let own = scope(r)?;
+    let like = |v: &&Value| {
+        let same = ["host", "repo", "unit", "platform", "arch", "kind"];
+        v["status"] == "pass"
+            && v["reused"].is_null()
+            && v["replaced"].is_null()
+            && v["recipe_rev"].as_u64() == recipe
+            && same.iter().all(|k| v[k] == r[k])
+            // A role's own tests can have one name and differ in each build.
+            && (r["purpose"] != "custom" || v["build"] == r["build"])
+            && scope(v).as_ref() == Some(&own)
+    };
+    let mut times: Vec<_> = runs
+        .iter()
+        .filter(like)
+        .filter_map(|v| v["wall_ms"].as_u64())
+        .collect();
+    times.sort_unstable();
+    times.get(times.len() / 2).copied()
+}
+
+/// State the usual length once. It is for readers alone, so nothing waits for
+/// it: a run that ends first goes without.
+async fn state_usual(h: &dyn Hub, r: &Value, recipe: Option<u64>) {
+    let id = r["id"].as_str().unwrap_or_default();
+    let state = || async {
+        if let Some(ms) = usual_ms(r, recipe, &records(h).await?) {
+            advance(h, id, |r| r["usual_ms"] = ms.into()).await?;
+        }
+        Ok(())
+    };
+    if let Err(e) = retry_unreachable(h, id, state).await {
+        tracing::warn!(%id, %e, "usual length not stated");
+    }
+}
+
 impl Worker {
     pub(super) async fn execute(
         &self,
@@ -67,6 +116,7 @@ impl Worker {
         let id = field(r, "id")?;
         let record = h.clone();
         let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
+        let recipe = job.meta.recipe_rev;
         let (rows, stated) = tokio::sync::watch::channel(None);
         let running = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
@@ -132,7 +182,11 @@ impl Worker {
             Ok(d.summary)
         });
         // The result has every row, so its write need not wait for these.
-        let result = line::beside(running, keep_rows(record.as_ref(), id, stated)).await;
+        let stating = async {
+            let rows = keep_rows(record.as_ref(), id, stated);
+            tokio::join!(rows, state_usual(record.as_ref(), r, recipe));
+        };
+        let result = line::beside(running, stating).await;
         // No progress may follow the run's end, nor hold it back for long.
         over.send_replace(true);
         let _ = telling.await;
@@ -193,6 +247,61 @@ async fn tell(
         _ = send_all => {}
         _ = late => tracing::warn!(%id, "progress dropped: the hub did not take it in time"),
     }
+}
+
+#[test]
+fn the_usual_length_is_the_median_of_the_passes_of_the_same_tests() {
+    let run = json!({"host":"test-a","repo":"demo","unit":"builder","platform":"linux",
+        "arch":"x86_64","kind":"release","purpose":"gate","worktree_trigger":"full","build":"b1",
+        "asked":{"event":{}}});
+    let pass = |ms: u64, change: &dyn Fn(&mut Value)| {
+        let mut v = run.clone();
+        v["status"] = "pass".into();
+        v["recipe_rev"] = 7.into();
+        v["wall_ms"] = ms.into();
+        change(&mut v);
+        v
+    };
+    let of = |r: &Value, runs: &[Value]| usual_ms(r, Some(7), runs);
+    assert_eq!(of(&run, &[]), None);
+    // The purpose and the build do not change what a whole recipe runs.
+    let mut runs = vec![
+        pass(900, &|_| {}),
+        pass(100, &|v| v["purpose"] = "artifact".into()),
+        pass(300, &|v| v["build"] = "b2".into()),
+    ];
+    let others: [&dyn Fn(&mut Value); 11] = [
+        &|v| v["status"] = "fail".into(),
+        &|v| v["reused"] = json!({"from":"x"}),
+        &|v| v["replaced"] = json!({"by":"x"}),
+        &|v| v["recipe_rev"] = 8.into(),
+        &|v| v["host"] = "test-b".into(),
+        &|v| v["unit"] = "tester".into(),
+        &|v| v["times"] = 2.into(),
+        &|v| v["worktree_trigger"] = "nightly".into(),
+        &|v| v["test_plan"] = json!([{"name":"unit","selection":"unrelated"}]),
+        &|v| v["asked"]["event"]["steps"] = json!(["unit"]),
+        &|v| v["asked"]["event"]["steps"] = "unreadable".into(),
+    ];
+    for other in others {
+        let other = pass(1, other);
+        assert_eq!(of(&run, std::slice::from_ref(&other)), None, "{other}");
+        runs.push(other);
+    }
+    assert_eq!(of(&run, &runs), Some(300));
+    // The names of a role's own tests say nothing beyond their build.
+    let custom = |v: &mut Value| {
+        v["kind"] = "custom".into();
+        v["purpose"] = "custom".into();
+        v["asked"]["event"]["steps"] = json!(["probe"]);
+    };
+    let mut probe = run.clone();
+    custom(&mut probe);
+    let here = pass(50, &custom);
+    let mut elsewhere = here.clone();
+    elsewhere["build"] = "b2".into();
+    assert_eq!(of(&probe, &[elsewhere]), None);
+    assert_eq!(of(&probe, &[here]), Some(50));
 }
 
 #[cfg(all(test, feature = "integration"))]
