@@ -277,3 +277,53 @@ async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
     assert_eq!(played(false).handle(&ctx, &third).await, Handled::Done);
     assert_eq!(all(&p, "note.escalate").len(), 1);
 }
+
+#[tokio::test]
+async fn the_same_refusal_at_the_same_head_goes_to_the_controller() {
+    let (p, _, ctx) = coding().await;
+    for id in ["ready-1", "ready-2"] {
+        let ready = sent(&p, &ctx, id).await;
+        play(&ctx, &refused(&p, &ready, "worker")).await;
+    }
+    let said = handed(&p);
+    let actions: Vec<_> = said.iter().map(|m| m.body["action"].clone()).collect();
+    assert_eq!(actions, ["sendback", "escalate"]);
+    let why = said[1].body["reason"].as_str().unwrap();
+    assert!(why.contains("told of this cause"), "{why}");
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+
+    // Another head is another matter.
+    let mut next = super::ready(0, NEXT, None);
+    next.env.id = "ready-3".into();
+    inject(&p, &mut next);
+    play(&ctx, &next).await;
+    play(&ctx, &refused(&p, &next, "worker")).await;
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+}
+
+#[tokio::test]
+async fn causes_that_take_turns_at_one_head_give_one_send_back_each() {
+    let (p, _, ctx) = coding().await;
+    for (id, cause, to) in [
+        ("ready-1", "outside", "worker"),
+        ("ready-2", "comparison", "worker"),
+        ("ready-3", "not-served", "operator"),
+        ("ready-4", "outside", "worker"),
+        ("ready-5", "comparison", "worker"),
+    ] {
+        let ready = sent(&p, &ctx, id).await;
+        let mut m = refused(&p, &ready, to);
+        m.body["cause"] = json!(cause);
+        if cause != "outside" {
+            m.body.as_object_mut().unwrap().remove("paths");
+        }
+        m.env.id.push_str("-played");
+        inject(&p, &mut m);
+        play(&ctx, &m).await;
+    }
+    let said = handed(&p);
+    let actions: Vec<_> = said.iter().map(|m| m.body["action"].clone()).collect();
+    let (back, up) = ("sendback", "escalate");
+    assert_eq!(actions, [back, back, up, up, up]);
+    assert_eq!(all(&p, "note.sendback").len(), 2);
+}

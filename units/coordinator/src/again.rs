@@ -55,8 +55,9 @@ pub(crate) enum Later {
     Held(Time),
     /// The lander's record has yet to move on.
     Record(Time),
-    /// The lander could not take it for a fault of its own.
-    Fault(Time),
+    /// The lander could not take it for a fault of its own: `failing` if that
+    /// was its answer to the try before as well.
+    Fault { at: Time, failing: bool },
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -100,19 +101,14 @@ impl Asks {
             }
             return;
         };
-        let mut failing = false;
-        let (at, unanswered) = match later {
+        let (at, unanswered, failing) = match later {
             Later::Unanswered(at) => {
                 self.quiet_until = Some(at);
-                (at, true)
+                (at, true, false)
             }
-            Later::Held(at) => (at, true),
-            Later::Record(at) => (at, false),
-            // A push that is under way refuses an ask too, but not for long.
-            Later::Fault(at) => {
-                failing = old.is_some();
-                (at, false)
-            }
+            Later::Held(at) => (at, true, false),
+            Later::Record(at) => (at, false, false),
+            Later::Fault { at, failing } => (at, false, failing),
         };
         let since = old.map_or(now, |i| self.asks[i].since);
         let ask = Ask {

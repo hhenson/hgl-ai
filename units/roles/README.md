@@ -17,9 +17,10 @@ a new turn answers `in-use` and a round end stays owed. If release fails, the ro
 the commit and push facts and restores the previous waits.
 The implementor can write the checkout and the session directory from
 the adaptor's `where` under cap.
-The waits are durations in `[roles]` of the host file, read again
-whenever one acts. A bad table is refused whole, the last good one stays
-in force, and the message of what a wait ended names the value.
+The settings are `[roles]` of the host file, read again whenever one
+acts. A bad table is refused whole, the last good one stays in force, and
+the message of what a wait ended names the value. All but `merge_main`
+are durations.
 
 | Setting | Default | Range | What it is |
 | --- | --- | --- | --- |
@@ -29,6 +30,7 @@ in force, and the message of what a wait ended names the value.
 | `child_grace` | `5s` | 1 s to 60 s | between TERM and KILL for a command that is ended, so that Git removes its lock files |
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
+| `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
 
 A journal beside the checkout records the writer and starting head before
 launch. The bridge supplies the end envelope ID in `owed.turn` to finish an
@@ -94,8 +96,30 @@ conflicted file and its kind. The round end stages what the model left and
 makes the merge commit. It refuses while a conflict marker is left. A
 conflict without markers takes the file as it stands, or its deletion.
 Hygiene and size rules skip what comes unchanged from `main`. A merge that
-no model was shown, or that a failed run left untouched, is undone. The role
-does not merge where a submodule conflicts, and the prompt says so.
+no model was shown, or that a failed run left untouched, is undone. One
+whose commit is in the journal stays, and the next step finishes that commit.
+The role does not merge where a submodule conflicts, and the prompt says so.
+
+The role also brings the branch up to date with the tip of origin's `main`
+(#3793):
+
+- At the start of a turn with an assignment, a send-back without
+  `conflict.base`, or the matched failure of a Ready build or its test. The
+  prompt names the commit and the files that both sides changed.
+- At the round end of a turn that asks for a Ready build, between the
+  commit of the work and the push. The build, the Ready and the review are
+  then at one head.
+
+No other turn does it: a build or a review can be running at the head. Only
+a clean merge stays. Otherwise the branch goes on without it, and at a
+start the prompt gives the reason and the conflicted files. `merge_main =
+false` turns this off, and the prompt says so. A conflict that was sent back
+is merged all the same.
+
+No merge replaces an untracked local file. Git would overwrite an ignored
+one silently, so the role looks first and names what is in the way. Nor does
+a merge of its own stay where `main` stops ignoring a file that is there:
+the round end would commit it.
 
 ## Asking for a Ready build
 
@@ -136,6 +160,10 @@ v2's skill is not needed. Where the branch has changed one unit since
 Where it has changed only what `repository` covers, the prompt names that.
 The prompts of a review and a sign-off have none of this.
 
+After a send-back that can hold a reviewer's findings, the prompt also says
+how to dispute one (#3108): a Ready whose body names the finding and says why,
+once for each head.
+
 ## Replies
 
 The handoff's `asked` holds envelope IDs that the bridge supplied, less
@@ -156,7 +184,8 @@ states. A note without a match is news and ends nothing.
 Ready needs the matched release pass of a Ready build at the clean pushed
 head of the last round end, with nothing owed. It runs no model. It names
 the remote branch that was checked, and a pull request only where the
-tester's note has one. A failure ends its wait and goes to the model.
+tester's note has one. It ends with the author's text from the ask at that
+head, which the journal keeps, since a later turn makes the Ready. A failure ends its wait and goes to the model.
 
 ## Review
 
@@ -164,7 +193,19 @@ A reviewer takes the task by issue at the head of one `note.review.v2`.
 The PR number comes from the note. Only the binding's session directory
 is writable. A later round can resume that worker's session. It checks
 the delta only when the earlier commit is available, the head changed
-and both main and the stack predecessor match the earlier scope.
+and the stack predecessor is the same. Where nothing of `main` came between,
+that is the diff of the two heads. Where `main` moved, or the branch took it
+in, it is the diff between two merges with the `main` of this round, of the
+earlier head and of the new one (#3794): what the author changed, and
+nothing that only `main` changed. The prompt names both mains and the files
+of the change that `main` changed too, and says if the delta is empty. If
+either merge conflicts, the review is a full one.
+A round at the head that was already reviewed is a dispute (#3082): the
+reviewer answers each disputed finding and does not review the rest again.
+With a saved session a later round also gets each comment on the task that
+was made or edited since the note of that reviewer's round before, or all of
+them where `history` has no such note. The prompt says that the author's text
+is a claim, and that a ruling is a comment on the issue or a text on `main`.
 Roles returns run proof even when the receipt fails. Round one always
 starts fresh with the task thread, including a retry with that binding.
 

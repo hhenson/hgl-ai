@@ -49,7 +49,8 @@ has a task of its own, so a slow one holds up nothing else. A login that
 install adds or removes is taken at the next beat.
 
 - The figures and their times are the adaptor's, whole. `no-login` and
-  `not-signed-in` give `signed_in: false` with no figures.
+  `not-signed-in` give `signed_in: false` with no figures. No turn can start under such
+  a login, so it is read again after `usage_min_s`, until it is signed in (#3803).
 - Any other failure publishes nothing, so older figures only get older. So does
   an answer for another host, runtime or login, one that the contract refuses,
   and a command that takes more than `usage_limit_s`. Health warns with the

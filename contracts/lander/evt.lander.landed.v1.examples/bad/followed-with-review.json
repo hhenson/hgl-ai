@@ -1,0 +1,64 @@
+{
+  "env": {
+    "id": "merged-3109c0c1e2f3a4b5c6d7e8f9",
+    "kind": "evt.lander.landed",
+    "v": 1,
+    "time": "20261223T140000Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl-ai",
+      "pr": 2412,
+      "head": "2e1f00112233445566778899aabbccddeeff0011"
+    }
+  },
+  "body": {
+    "merge": {
+      "merge_commit": "3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d",
+      "resulting_main": "3a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d"
+    },
+    "units": [
+      {
+        "unit": "release",
+        "platforms": [
+          "linux-x86_64"
+        ]
+      }
+    ],
+    "mark": "followed",
+    "review": {
+      "revision": 17,
+      "rule": "gpt-only",
+      "path": "first-then-carbon",
+      "stages": [
+        {
+          "stage": "first",
+          "seq": 41,
+          "seat": {
+            "kind": "worker",
+            "role": "review",
+            "repo": "demo",
+            "issue": 12
+          },
+          "family": "gemini",
+          "model": "gemini-4-neon",
+          "proof": "bridge",
+          "carry": "exact"
+        },
+        {
+          "stage": "final",
+          "seq": 53,
+          "seat": {
+            "kind": "worker",
+            "role": "review-final",
+            "repo": "demo",
+            "issue": 12
+          },
+          "family": "gemini",
+          "model": "gemini-4-carbon",
+          "proof": "bridge",
+          "carry": "exact"
+        }
+      ]
+    }
+  }
+}

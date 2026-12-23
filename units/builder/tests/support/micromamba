@@ -1,0 +1,11 @@
+#!/bin/sh
+# Plays micromamba for the installer of units/builder/src/tests/sdk.rs. It notes whether it
+# could write beside the prefix.
+set -eu
+while [ "$1" != --prefix ]; do shift; done
+mkdir -p "$2/bin"
+for tool in cmake ninja; do
+  printf '#!/bin/sh\necho played\n' > "$2/bin/$tool"
+  chmod +x "$2/bin/$tool"
+done
+if (: > "$2/../beside") 2>/dev/null; then echo yes; else echo no; fi > "$2/wrote-beside"

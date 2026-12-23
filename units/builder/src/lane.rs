@@ -2,6 +2,7 @@
 //! publication. A tree is taken through its command, never a second clone.
 pub(crate) mod compare;
 mod placement;
+mod reviewed;
 mod site;
 mod whole;
 use crate::{
@@ -17,6 +18,8 @@ use crate::{
     request,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use reviewed::Reviewed;
+pub(crate) use reviewed::WrongTarget;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,7 +32,7 @@ use std::{
 };
 
 /// The Ready reuse policy a stored `ready_key` was written under.
-const READY_POLICY: &str = "ready.v2";
+const READY_POLICY: &str = "ready.v3";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Settings {
@@ -249,6 +252,8 @@ pub struct Prepared {
     pub packed: Value,
     /// The plan of both recipe files, for a gate or Ready build of a whole repository.
     pub whole: Option<whole::Whole>,
+    /// The plan of a target without a recipe on main.
+    pub reviewed: Option<Reviewed>,
 }
 
 /// Deploy knows a started service only by the version in its `up` (hgl-ai#3467).
@@ -806,7 +811,8 @@ impl Lane {
     // A Ready result can pre-empt a gate checkout only when the merge
     // would keep the exact tree that passed, against this exact base.
     // The policy version keeps a key written before base markers bound
-    // Ready reuse (hgl-ai#2913) from answering a gate.
+    // Ready reuse (hgl-ai#2913), or before the change chose the target
+    // (hgl-ai#2688), from answering a gate. The base pins a reviewed plan.
     pub(crate) fn ready_key(&self, b: &Value, base: &str) -> Option<String> {
         let mut input = json!([READY_POLICY, self.ready_input(b, base)?]);
         // A pass from before hgl-ai#3595 has no plan of the tests, and `full` decides it.
@@ -896,7 +902,6 @@ impl Lane {
         let tree = self.git(&ws.src, &["rev-parse", "HEAD^{tree}"])?;
         driver::verify_input(self.exec.as_ref(), &ws, &meta, &sha, &tree)
             .map_err(|_| anyhow::anyhow!("tree failed checkout proof"))?;
-        let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         if matches!(purpose, "artifact" | "release") {
             meta.base_sha = Some(head.into());
         }
@@ -908,8 +913,34 @@ impl Lane {
         } else {
             &fetched_main
         };
-        let landed = self.landed_recipe(&ws.src, repo, unit, main, false)?;
-        let candidate = self.read_recipe(&ws, unit, "HEAD")?;
+        let proof = matches!(purpose, "gate" | "ready");
+        if proof && repo == crate::unit::HOME {
+            self.check_target(&ws, (unit, purpose), main, &tree)?;
+        }
+        let version = self.version(&ws.src, &crate::unit::dir(unit))?;
+        let package = crate::unit::package(unit);
+        let reviewed = if self.planned_by_main(&ws.src, repo, unit, main)? {
+            let plan = self.reviewed(&ws.src, repo, unit, main)?;
+            ensure!(
+                !matches!(purpose, "artifact" | "release"),
+                "{unit} has no artifact on main"
+            );
+            ensure!(
+                !proof || b["steps"].is_null(),
+                "a gate or Ready build of {unit} runs every step"
+            );
+            self.follows(&ws.src, unit, &plan)?;
+            Some(plan)
+        } else {
+            None
+        };
+        let (landed, candidate) = match &reviewed {
+            Some(plan) => (plan.recipe.clone(), plan.recipe.clone()),
+            None => (
+                self.landed_recipe(&ws.src, repo, unit, main, false)?,
+                self.read_recipe(&ws, unit, "HEAD")?,
+            ),
+        };
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         let omissions = candidate.left_out.clone();
         let whole = whole::planned(unit, purpose)
@@ -948,7 +979,7 @@ impl Lane {
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
-            step.cwd = crate::unit::path(unit, &step.cwd);
+            step.cwd = crate::unit::path(package, &step.cwd);
             if whole.is_none() {
                 step.paths = None;
             }
@@ -980,6 +1011,10 @@ impl Lane {
         }
         if let Some(input) = whole.as_ref().and_then(|w| w.input.as_ref()) {
             inputs["plan"] = input.clone();
+        }
+        // It is of main, so the tree does not cover it: neither its tests nor its scripts.
+        if let Some(plan) = &reviewed {
+            inputs["reviewed"] = plan.tree.clone().into();
         }
         let lane = LaneFacts {
             label: self.cfg.host.clone(),
@@ -1022,8 +1057,8 @@ impl Lane {
                     "--",
                     "rust-toolchain",
                     "rust-toolchain.toml",
-                    &crate::unit::path(unit, "rust-toolchain"),
-                    &crate::unit::path(unit, "rust-toolchain.toml"),
+                    &crate::unit::path(package, "rust-toolchain"),
+                    &crate::unit::path(package, "rust-toolchain.toml"),
                 ],
             )?;
             let compiler = format!("{}\0{}", self.cfg.toolchain, pins);
@@ -1082,11 +1117,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: self.admission.as_ref().map(|a| a.build()),
-            sdk_authority: if matches!(purpose, "artifact" | "release") {
-                driver::SdkAuthority::Current
-            } else {
-                Default::default()
-            },
+            sdk_authority: self.sdk_authority(repo, unit, purpose),
             ..planning
         };
         Ok(Prepared {
@@ -1105,8 +1136,28 @@ impl Lane {
             stamp,
             packed,
             whole,
+            reviewed,
         })
     }
+
+    /// Whose installer pins may write the SDK cache (hgl-ai#3811). A build of main has its
+    /// own. A proof of a whole repository has those of the recipe that `recipe activate`
+    /// installed from main, never the change's.
+    fn sdk_authority(&self, repo: &str, unit: &str, purpose: &str) -> driver::SdkAuthority {
+        if matches!(purpose, "artifact" | "release") {
+            return driver::SdkAuthority::Current;
+        }
+        if !whole::planned(unit, purpose) {
+            return Default::default();
+        }
+        fs::read_to_string(self.cfg.installed_recipes(repo).join(unit))
+            .ok()
+            .and_then(|text| Recipe::parse(&text).ok())
+            .filter(|r| r.repo == repo && r.unit.as_deref() == Some(unit))
+            .filter(|r| r.steps.iter().any(driver::needs_hgraph) && r.hgraph_repo().is_some())
+            .map_or_else(Default::default, |r| driver::SdkAuthority::Active(r.into()))
+    }
+
     pub fn execute_job(
         &self,
         job: &Prepared,
@@ -1256,7 +1307,12 @@ impl Lane {
         refresh: bool,
     ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
-        let file = crate::unit::path(unit, "recipe.toml");
+        let file = if self.planned_by_main(src, repo, unit, rev)? {
+            self.reviewed(src, repo, unit, rev)?;
+            format!("{}/recipe.toml", crate::unit::plan(repo, unit))
+        } else {
+            crate::unit::path(unit, "recipe.toml")
+        };
         let object = self.git(src, &["rev-parse", &format!("{rev}:{file}")])?;
         crate::check_head(&object)?;
         // By Git object, so units of one name in two repositories do not meet here.

@@ -1,0 +1,513 @@
+//! `doc.owner.thread.<id>` (`doc.owner.thread.v1`): one record per question or
+//! conversation, which this unit alone writes. v2's `crates/owner/src/model.rs`.
+
+use std::fmt;
+use std::str::FromStr;
+
+use hgl_ai_kit::clock::parse_stamp;
+use serde::{Deserialize, Serialize};
+
+pub const OWNER: &str = "owner";
+pub const OPERATOR: &str = "operator";
+
+macro_rules! word_enum {
+    ($(#[$m:meta])* $name:ident, $what:literal, { $($var:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        pub enum $name { $($var),+ }
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$var),+];
+            pub fn as_str(self) -> &'static str { match self { $($name::$var => $s),+ } }
+        }
+        impl FromStr for $name {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, String> {
+                match s { $($s => Ok($name::$var),)+ _ => Err(format!("unknown {} {s:?}", $what)) }
+            }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+        }
+    };
+}
+
+word_enum!(
+    /// A question from the controller or triage, or a conversation the owner started.
+    ThreadKind, "thread kind", { Question => "question", Conversation => "conversation" });
+
+word_enum!(
+    /// `p1` blocks work now, `p2` blocks work soon, `p3` whenever (OWN-2).
+    Priority, "priority", { P1 => "p1", P2 => "p2", P3 => "p3" });
+
+word_enum!(
+    /// A question is open until answered or withdrawn; a conversation until closed.
+    ThreadState, "thread state", {
+    Open => "open", Answered => "answered", Withdrawn => "withdrawn", Closed => "closed" });
+
+word_enum!(
+    /// How the owner answered (OWN-2).
+    Choice, "answer", { Accept => "accept", Option => "option", Reject => "reject", Other => "other" });
+
+/// One option of a question: a short label and its line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QOption {
+    pub label: String,
+    pub line: String,
+}
+
+impl QOption {
+    /// `a:Use the first rule` (the `--option` form).
+    pub fn parse(s: &str) -> Result<QOption, String> {
+        let (label, line) = s
+            .split_once(':')
+            .ok_or_else(|| format!("option {s:?}: expected LABEL:LINE"))?;
+        let (label, line) = (label.trim(), line.trim());
+        if !valid_label(label) {
+            return Err(format!(
+                "option label {label:?}: use [A-Za-z0-9_-], at most 16"
+            ));
+        }
+        if line.is_empty() {
+            return Err(format!("option {label}: empty line"));
+        }
+        Ok(QOption {
+            label: label.to_string(),
+            line: line.to_string(),
+        })
+    }
+}
+
+pub fn valid_label(l: &str) -> bool {
+    !l.is_empty()
+        && l.len() <= 16
+        && l.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The owner's answer to a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub choice: Choice,
+    /// The option taken: the suggested one for `accept`, the picked one for `option`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<String>,
+    /// The owner's own answer, for `other`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The signed-in user who answered (`github:<login>`, `apple:<email>`, `google:<email>`).
+    pub user: String,
+    /// Their handle (OWN-10), when `[console] users` gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub at: String,
+    /// The operator relayed it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
+}
+
+/// One message of a thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// The id of the event or request that it came by, so that it is recorded once. A
+    /// field that the contract does not name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// A seat, `owner`, or `operator` for the way out `close`.
+    pub sender: String,
+    /// For the owner's messages, the signed-in user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// For the owner's messages, the user's handle (OWN-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    pub at: String,
+    pub body: String,
+    /// The operator relayed the owner's words.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relayed: bool,
+}
+
+impl Message {
+    /// `HPH, 27 Nov 14:05` for the owner's words; the seat and time for an agent's.
+    pub fn signature(&self) -> String {
+        signed(self.author(), &self.at)
+    }
+
+    pub fn author(&self) -> &str {
+        self.handle
+            .as_deref()
+            .or(self.user.as_deref())
+            .unwrap_or(&self.sender)
+    }
+}
+
+/// `<who>, 27 Nov 14:05` from a compact UTC stamp (OWN-10); another text as it is.
+pub fn signed(who: &str, stamp: &str) -> String {
+    let short = parse_stamp(stamp)
+        .map(|t| t.format("%-d %b %H:%M").to_string())
+        .unwrap_or_else(|| stamp.to_string());
+    format!("{who}, {short}")
+}
+
+/// `2026-11-27` from a compact UTC stamp: the date an agent quotes with a handle.
+pub fn quote_date(stamp: &str) -> String {
+    parse_stamp(stamp)
+        .map(|t| t.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| stamp.to_string())
+}
+
+/// `doc.owner.thread.<id>`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub kind: ThreadKind,
+    pub title: String,
+    /// The issue it concerns (`repo#number`) or another identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    pub state: ThreadState,
+    /// The seat that asked; for a conversation, the seat the owner talks to.
+    pub seat: String,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub context: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
+    /// The newest messages; [`Thread::older`] more are in documents of their own.
+    #[serde(default)]
+    pub messages: Vec<Message>,
+    /// The place in the events' stream of the last event folded in.
+    pub seq: u64,
+    /// Messages left out of this record (the oldest), each in `doc.owner.whole.<id>.`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub older: u64,
+    /// Some text of this record is shortened; a document of its own has it whole.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// The bounds of a record and of what a note quotes ([`crate::settings::Tuning`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The newest messages a record keeps.
+    pub messages: usize,
+    /// A message body, the context or the question in a record, at most (bytes).
+    pub text: usize,
+    /// A record's size at most, encoded: well inside the bucket's value limit.
+    pub record: usize,
+    /// The agent's text an owner note quotes (the question, the option chosen), at most
+    /// (bytes): the owner's own words keep the rest of a note's room.
+    pub quote: usize,
+}
+
+/// An option's line in a record, at most (bytes).
+const LINE_MAX: usize = 1024;
+
+/// What a record leaves out, to be kept whole beside it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Left {
+    /// Messages whose text the record shortens, whole.
+    pub cut: Vec<Message>,
+    /// Messages that the record no longer holds, as it held them, by their number.
+    pub dropped: Vec<(u64, Message)>,
+    /// The answer, where the record shortens it.
+    pub answer: Option<Answer>,
+}
+
+const SHORTENED: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
+/// The marker of text a note or a log line shortens.
+pub const CLIPPED: &str = " [... shortened; `hgl-ai thread show` reads it whole]";
+
+/// `s` cut to at most `max` bytes on a character boundary, with a marker; whether cut.
+fn shorten(s: &mut String, max: usize) -> bool {
+    shorten_with(s, max, SHORTENED)
+}
+
+/// [`shorten`] with this `marker`.
+pub fn shorten_with(s: &mut String, max: usize, marker: &str) -> bool {
+    if s.len() <= max {
+        return false;
+    }
+    let mut end = max.saturating_sub(marker.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str(marker);
+    true
+}
+
+/// `s`, or at most `max` bytes of it marked as shortened.
+pub fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+    if s.len() <= max {
+        return s.into();
+    }
+    let mut c = s.to_string();
+    shorten_with(&mut c, max, CLIPPED);
+    c.into()
+}
+
+impl Thread {
+    /// Keep the record within `limits`: long texts shortened, the newest messages, fewer
+    /// if they are still too large, and always the last one. Returns what is left out.
+    pub fn bound(&mut self, limits: &Limits) -> Left {
+        let mut left = Left::default();
+        let mut cut = false;
+        cut |= shorten(&mut self.context, limits.text);
+        cut |= shorten(&mut self.question, limits.text);
+        for o in &mut self.options {
+            cut |= shorten(&mut o.line, LINE_MAX);
+        }
+        if let Some(a) = &mut self.answer {
+            let whole = a.clone();
+            if shorten(&mut a.text, limits.text) | shorten(&mut a.note, limits.text) {
+                cut = true;
+                left.answer = Some(whole);
+            }
+        }
+        for m in &mut self.messages {
+            let whole = m.clone();
+            if shorten(&mut m.body, limits.text) {
+                cut = true;
+                left.cut.push(whole);
+            }
+        }
+        while self.messages.len() > 1
+            && (self.messages.len() > limits.messages || self.encoded_len() > limits.record)
+        {
+            left.dropped.push((self.older, self.messages.remove(0)));
+            self.older += 1;
+        }
+        self.cut |= cut;
+        left
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        serde_json::to_vec(self).map_or(usize::MAX, |v| v.len())
+    }
+
+    /// Whether there is more of this thread than the record.
+    pub fn partial(&self) -> bool {
+        self.older > 0 || self.cut
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state == ThreadState::Open
+    }
+
+    pub fn option(&self, label: &str) -> Option<&QOption> {
+        self.options.iter().find(|o| o.label == label)
+    }
+
+    /// `repo#number` split, when the issue is one.
+    pub fn repo_issue(&self) -> Option<(String, u64)> {
+        parse_issue(self.issue.as_deref()?)
+    }
+
+    /// Whether `q` matches the description, issue or id (any case).
+    pub fn matches(&self, q: &str) -> bool {
+        let q = q.to_lowercase();
+        self.title.to_lowercase().contains(&q)
+            || self.id.to_lowercase().contains(&q)
+            || self
+                .issue
+                .as_deref()
+                .is_some_and(|i| i.to_lowercase().contains(&q))
+    }
+
+    /// One line: `id state kind priority issue title`.
+    pub fn line(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            self.id,
+            self.state,
+            self.kind,
+            self.priority.map_or("-", Priority::as_str),
+            self.issue.as_deref().unwrap_or("-"),
+            self.title
+        )
+    }
+
+    /// Whether the event or request `id` is recorded.
+    pub fn has(&self, id: &str) -> bool {
+        self.messages.iter().any(|m| m.id.as_deref() == Some(id))
+    }
+
+    /// The whole thread as text, for `thread show`.
+    pub fn render(&self) -> String {
+        let mut s = format!(
+            "{} {} ({}{}), {} {}\n",
+            self.kind,
+            self.id,
+            self.state,
+            self.priority.map(|p| format!(", {p}")).unwrap_or_default(),
+            self.issue.as_deref().unwrap_or("no issue"),
+            self.title
+        );
+        s.push_str(&format!("seat {}, opened {}\n", self.seat, self.created_at));
+        if !self.context.is_empty() {
+            s.push_str(&format!("\nContext:\n{}\n", self.context.trim_end()));
+        }
+        if !self.question.is_empty() {
+            s.push_str(&format!("\nQuestion: {}\n", self.question.trim_end()));
+        }
+        for o in &self.options {
+            let mark = if self.suggested.as_deref() == Some(o.label.as_str()) {
+                " (suggested)"
+            } else {
+                ""
+            };
+            s.push_str(&format!("  {}: {}{mark}\n", o.label, o.line));
+        }
+        if let Some(a) = &self.answer {
+            s.push_str(&format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
+        }
+        for m in &self.messages {
+            let who = if m.sender == OWNER {
+                let relayed = if m.relayed {
+                    ", relayed by the operator"
+                } else {
+                    ""
+                };
+                format!("{} (owner{relayed})", m.signature())
+            } else {
+                m.signature()
+            };
+            s.push_str(&format!("\n{who}:\n{}\n", m.body.trim_end()));
+        }
+        if self.partial() {
+            s.push_str(&format!(
+                "\nNot all of it: {} older messages are left out, and long texts are shortened.\n",
+                self.older
+            ));
+        }
+        s
+    }
+
+    /// `accept a: <line>`, `option b: <line>`, `reject`, `other: <text>`, then the note.
+    pub fn answer_text(&self, a: &Answer, quote: usize) -> String {
+        let mut s = self.answer_content(a, quote);
+        let who = a.handle.as_deref().unwrap_or(&a.user);
+        s.push_str(&format!(" [{}]", signed(who, &a.at)));
+        s
+    }
+
+    /// The answer and its note, without a signature.
+    pub fn answer_content(&self, a: &Answer, quote: usize) -> String {
+        let mut s = match (a.choice, a.option.as_deref()) {
+            (Choice::Accept | Choice::Option, Some(l)) => format!(
+                "{} {l}: {}",
+                a.choice,
+                clipped(self.option(l).map_or("", |o| o.line.as_str()), quote)
+            ),
+            (Choice::Other, _) => format!("other: {}", a.text.trim()),
+            (c, _) => c.to_string(),
+        };
+        if !a.note.trim().is_empty() {
+            s.push_str(&format!(" (note: {})", a.note.trim()));
+        }
+        s
+    }
+}
+
+/// `repo#number` → `(repo, number)`.
+pub fn parse_issue(s: &str) -> Option<(String, u64)> {
+    let (r, n) = s.rsplit_once('#')?;
+    let ok = !r.is_empty()
+        && r.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    let n: u64 = n.parse().ok()?;
+    (ok && n > 0).then(|| (r.to_string(), n))
+}
+
+/// Thread ids: `q-` or `c-` and eight hex digits; also a subject token and a bucket key.
+pub fn check_id(id: &str) -> Result<(), String> {
+    let ok = id.len() == 10
+        && (id.starts_with("q-") || id.starts_with("c-"))
+        && id[2..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "thread id {id:?}: expected q-XXXXXXXX or c-XXXXXXXX"
+        ))
+    }
+}
+
+/// The id of the conversation that the request `request` starts: the same one however often
+/// the request is given. `salt` gives another where an id is taken.
+pub fn conversation_id(request: &str, salt: u32) -> String {
+    format!(
+        "c-{}",
+        &derived(&format!("conversation-{salt}"), request)[..8]
+    )
+}
+
+/// An id that follows from the message `of`, so that what is made of it is made once.
+pub fn derived(what: &str, of: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{what}:{of}"));
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn options_ids_issues() {
+        let o = QOption::parse("a: Use the first rule").unwrap();
+        assert_eq!(
+            (o.label.as_str(), o.line.as_str()),
+            ("a", "Use the first rule")
+        );
+        assert!(QOption::parse("nolabel").is_err());
+        assert!(QOption::parse("a b:x").is_err());
+        assert!(QOption::parse("a:").is_err());
+        let id = conversation_id("r-1", 0);
+        check_id(&id).unwrap();
+        assert!(id.starts_with("c-"));
+        assert_eq!(id, conversation_id("r-1", 0));
+        assert_ne!(id, conversation_id("r-1", 1));
+        assert_ne!(id, conversation_id("r-2", 0));
+        assert!(check_id("q-1234").is_err() && check_id("x-12345678").is_err());
+        assert!(check_id("q-1234567G").is_err());
+        assert_eq!(parse_issue("demo#980"), Some(("demo".into(), 980)));
+        assert_eq!(parse_issue("spec/rule-7"), None);
+        assert_eq!(parse_issue("a#0"), None);
+        assert!("p2".parse::<Priority>().unwrap() < Priority::P3);
+        let mut s = "é".repeat(100);
+        assert!(shorten(&mut s, 120));
+        assert!(s.len() <= 120 && s.ends_with("reads it whole]"));
+        assert_eq!(signed("HPH", "20261127T140500Z"), "HPH, 27 Nov 14:05");
+        assert_eq!(signed("HPH", "20260105T090000Z"), "HPH, 5 Jan 09:00");
+        assert_eq!(quote_date("20261127T140500Z"), "2026-11-27");
+        // A malformed time is shown as it is, never sliced.
+        assert_eq!(
+            signed("H", "aaa\u{e9}105T090000Z"),
+            "H, aaa\u{e9}105T090000Z"
+        );
+        assert_eq!(
+            quote_date("\u{e9}\u{e9}\u{e9}\u{e9}xxxxxxxx"),
+            "\u{e9}\u{e9}\u{e9}\u{e9}xxxxxxxx"
+        );
+    }
+}

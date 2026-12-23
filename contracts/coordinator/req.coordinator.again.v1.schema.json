@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "description": "req.coordinator.again: the controller gives the worker of a task one more turn, in answer to an escalation (the owner's decision of 23 December on hgl-ai#3654). The task is the envelope's about.repo and about.issue. The rule, which the coordinator holds: one turn for each escalation, for the same worker in the binding that it has, and never twice at one head; after that the owner decides. It is no override: an operator's is `override step TASK assign` (override.coordinator). v2 has no message. The reply is `accepted` with `{\"id\"}`, the decision that gives the turn (evt.coordinator.decision: `assign` for an implementor, `review` for a reviewer), or `refused` with the reason. Reader check: the envelope names the task, and the escalation is of that task.",
+  "properties": {
+    "escalation": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "The escalation that it answers: the id of the applied evt.coordinator.decision whose action is `escalate`. Its note.escalate carries it in about.step."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "Why one more turn helps: for the record, and for the worker, whose note has it."
+    },
+    "account": {
+      "enum": [],
+      "description": "Absent: no value passes an empty enum. The worker keeps its binding; another account is another worker's."
+    },
+    "model": {
+      "enum": [],
+      "description": "Absent, as `account`."
+    }
+  },
+  "required": [
+    "escalation",
+    "reason"
+  ]
+}

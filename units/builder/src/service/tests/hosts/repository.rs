@@ -61,6 +61,8 @@ mod execution {
     use super::*;
     use crate::integration::git;
     mod planned;
+    mod sdk;
+    mod target;
 
     fn write(root: &Path, path: &str, text: &str) {
         let path = root.join(path);

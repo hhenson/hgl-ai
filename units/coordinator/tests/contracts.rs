@@ -539,26 +539,25 @@ async fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
 
 #[tokio::test]
 async fn a_delayed_picture_cannot_free_the_last_slot() {
-    let (p, unit, ctx, m) = setup().await;
+    let (p, unit, ctx, mut m) = setup().await;
+    inject(&p, &mut m);
     let answering = p.answer_requests(&unit).await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(1)
     })
     .await;
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(0)
-    })
-    .await;
-    assert!(matches!(
-        dispatch().handle(&ctx, &m).await,
-        Handled::Stuck(_)
-    ));
-    assert!(p.hub.stored().is_empty());
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(1)
-    })
-    .await;
+    // State has the task, but not its label yet.
+    let mut doc = late_state::unwritten(&p, &m).await;
+    let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));
+    late_state::written(&p, doc).await;
     assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert!(p.hub.sent_calls().is_empty());
+    revise(&p, "state", "doc.state.task.hgl-ai.2385", |r| {
+        r["folded"] = folded;
+    })
+    .await;
+    let wake = late_state::woken(&p, &ctx).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
     let second = next_task(&p, &m).await;
     assert_eq!(dispatch().handle(&ctx, &second).await, Handled::Done);
     let last = p.hub.stored().pop().unwrap().decode().unwrap();
@@ -574,31 +573,27 @@ async fn a_delayed_picture_cannot_free_the_last_slot() {
 
 #[tokio::test]
 async fn an_unskipped_label_is_ordered_only_against_labels_for_its_task() {
-    let (p, unit, ctx, m) = setup().await;
+    let (p, unit, ctx, mut m) = setup().await;
     let answering = p.answer_requests(&unit).await;
     let d = dispatch();
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(0)
-    })
-    .await;
-    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    inject(&p, &mut m);
+    let doc = late_state::unwritten(&p, &m).await;
+    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
     let mut close = m.clone();
     close.place.seq = 2;
     close.env.id.push('x');
     close.body = json!({"kind":"issue-closed","number":1234,"closed_at":"2026-12-18T10:00:00Z"});
     assert_eq!(d.handle(&ctx, &close).await, Handled::Done);
-    revise(&p, "state", "doc.state.task.ready", |r| {
-        r["folded"]["place"] = json!(1)
-    })
-    .await;
-    assert_eq!(d.handle(&ctx, &m).await, Handled::Done);
+    late_state::written(&p, doc).await;
+    let wake = late_state::woken(&p, &ctx).await;
+    assert_eq!(d.handle(&ctx, &wake).await, Handled::Done);
     assert_eq!(
         p.hub.stored().last().unwrap().decode().unwrap().env.kind,
         "note.assign"
     );
 
     let mut ambiguous = m.clone();
-    ambiguous.place.seq = 3;
+    ambiguous.place.seq = 30;
     ambiguous.env.id.push('y');
     ambiguous.body["names"] = json!(["complexity:complex", "complexity:simple", "risk:ordinary"]);
     assert_eq!(d.handle(&ctx, &ambiguous).await, Handled::Done);
@@ -1750,8 +1745,12 @@ impl Drop for HostFile {
     }
 }
 
+#[path = "contracts/allowance.rs"]
+mod allowance;
 #[path = "contracts/landing.rs"]
 mod landing;
+#[path = "contracts/late_state.rs"]
+mod late_state;
 #[path = "contracts/review.rs"]
 mod review;
 #[path = "contracts/room.rs"]

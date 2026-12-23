@@ -990,6 +990,61 @@ async fn a_finding_nobody_asked_for_holds_the_ask_and_is_told() {
     }
 }
 
+/// #3537: an earlier clean fills the only stage. The later one answers the finding
+/// only where that stage takes it too, as the lander has it.
+#[tokio::test]
+async fn a_clean_review_that_the_stage_refuses_answers_no_finding() {
+    let both = json!(["gemini-*-neon*", "gemini-*-carbon*"]);
+    for (reviewer, effort, answers) in [
+        (json!({"model":["gemini-*-neon*"]}), "high", false),
+        (json!({"model":both}), "high", true),
+        (json!({"model":both,"effort":["high"]}), "low", false),
+        (json!({"model":both,"effort":["high"]}), "high", true),
+    ] {
+        let (p, unit, ctx, m) = setup_route(19, true, false).await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for stage in r["review"]["rule"][0]["path"][0]["stage"]
+                .as_array_mut()
+                .unwrap()
+            {
+                stage.as_object_mut().unwrap().remove("after_findings");
+            }
+        })
+        .await;
+        let _a = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 2);
+        // Nobody asked for this finding.
+        let mut finding = receipt(&asks(&p)[0], 42, NEON, "findings");
+        finding.body["reviewer"]["role"] = json!("review-final");
+        let body = finding.body.as_object_mut().unwrap();
+        body.remove("receipt_checkout");
+        give(&ctx, &finding).await;
+        assert!(asked(&p).is_empty(), "{reviewer} {effort}");
+        // The second review is out when the policy comes to need only the first.
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            r["review"] = policy(14);
+            let path = &mut r["review"]["rule"][0]["path"][0];
+            let stage = path["stage"][0].as_object_mut().unwrap();
+            stage.remove("after_findings");
+            stage.insert("reviewer".into(), reviewer.clone());
+        })
+        .await;
+        let mut later = receipt(&asks(&p)[1], 43, CARBON, "clean");
+        later.body["receipt_effort"] = json!(effort);
+        give(&ctx, &later).await;
+        assert_eq!(asked(&p).len(), usize::from(answers), "{reviewer} {effort}");
+        // An open finding is told once, and no review is asked for again.
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), usize::from(!answers), "{reviewer} {effort}");
+        for m in said {
+            assert!(m.body["reason"].to_string().contains("EVT 42"));
+        }
+        assert_eq!(asks(&p).len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn no_request_goes_out_under_rules_that_changed_after_the_judgement() {
     // The rules were judged before the queue is read and the step saved.

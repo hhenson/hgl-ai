@@ -1021,6 +1021,19 @@ async fn rewrite_recovers_from_pending_journal_and_is_idempotent() {
     assert_eq!(lifted.operator.unwrap().windows[0].place, 12);
 }
 
+#[test]
+fn the_group_word_alone_does_not_start_the_service() {
+    for line in ["", "serve", "usage serve"] {
+        assert!(command::serves(&words(line)).unwrap(), "{line:?}");
+    }
+    for line in ["show", "usage show", "usage override", "serve now"] {
+        assert!(!command::serves(&words(line)).unwrap(), "{line:?}");
+    }
+    let err = command::serves(&words("usage")).unwrap_err();
+    assert_eq!(exit_code_for(&err), 2);
+    assert!(err.to_string().starts_with("usage: hgl-ai usage <serve|"));
+}
+
 #[tokio::test]
 async fn signed_in_false_and_cli_commands() {
     let clock = Arc::new(ScriptedClock::new(parse_stamp("20261218T170000Z").unwrap()));

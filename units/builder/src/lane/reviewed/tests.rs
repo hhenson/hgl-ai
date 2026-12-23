@@ -1,0 +1,147 @@
+use super::*;
+
+/// The examples of `cmd.checks.change.v1` (hgl-ai#2686), each with its one target.
+#[test]
+fn the_answer_of_checks_change_names_one_target_or_none() {
+    macro_rules! example {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../../../../contracts/checks/cmd.checks.change.v1.examples/ok/",
+                $name,
+                ".json"
+            ))
+        };
+    }
+    for (example, target) in [
+        (example!("one-unit"), Some("tree")),
+        (example!("removes-a-unit"), Some("tree")),
+        (example!("kit-dependencies-with-locks"), Some("kit")),
+        (example!("kit-dependencies-and-source"), None),
+        (example!("kit-and-the-rest"), None),
+        (example!("nothing-changed"), None),
+        (example!("two-units"), None),
+        (example!("unit-and-contracts"), None),
+        (example!("unit-name"), None),
+    ] {
+        let run: Value = serde_json::from_str(example).unwrap();
+        let exit = run["exit"].as_i64().map(|code| code as i32);
+        let found = primary(exit, &run["result"]);
+        assert_eq!(found.as_deref().ok(), target, "{run}");
+        // The exit and the areas count together.
+        for exit in [None, Some(1), Some(3), Some(10)] {
+            assert!(primary(exit, &run["result"]).is_err());
+        }
+    }
+}
+
+#[test]
+fn areas_that_no_target_has_are_refused_also_with_exit_0() {
+    let of = |areas: Value| primary(Some(0), &json!({"areas":areas}));
+    for (areas, target) in [
+        (json!(["contracts"]), "contracts"),
+        (json!(["kit"]), "kit"),
+        (json!(["other"]), "repository"),
+        // The row of recipes and their examples (units/checks/one-area.tsv).
+        (json!(["contracts", "other"]), "repository"),
+    ] {
+        assert_eq!(of(areas).unwrap(), target);
+    }
+    for areas in [
+        Value::Null,
+        json!("kit"),
+        json!([]),
+        json!([1]),
+        json!(["units/a", "units/b"]),
+        json!(["units/a", "other"]),
+        json!(["units/a", "contracts"]),
+        json!(["kit", "contracts"]),
+        json!(["kit", "other"]),
+        json!(["kit", "units/kit"]),
+        json!(["units/kit"]),
+        json!(["units/contracts"]),
+        json!(["units/repository"]),
+        json!(["units/"]),
+        json!(["units/a/b"]),
+        json!(["crates"]),
+    ] {
+        assert!(of(areas.clone()).is_err(), "{areas}");
+    }
+    let refused = json!({"areas":["kit"],"findings":[{"message":"two areas"}]});
+    let why = primary(Some(3), &refused).unwrap_err().to_string();
+    assert_eq!(why, "checks change refuses the change: two areas");
+}
+
+fn files(paths: &[&str]) -> Files {
+    let file = ("100644".to_owned(), "a".repeat(40));
+    paths.iter().map(|p| ((*p).into(), file.clone())).collect()
+}
+
+#[test]
+fn a_step_names_no_file_that_its_plan_does_not_hold() {
+    let own = files(&["pack.sh", "sub/run", "Cargo.toml", "src/main.rs"]);
+    let named = |cwd: &str, run: &str, plan: &[&str]| {
+        let step = json!({"name":"a","cwd":cwd,"run":run});
+        let step: Step = serde_json::from_value(step).unwrap();
+        unreviewed(&[step], &own, &files(plan)).map(|(_, path)| path.to_owned())
+    };
+    for (cwd, run, path) in [
+        (".", "sh pack.sh", "pack.sh"),
+        (".", "sh ./pack.sh --fast", "pack.sh"),
+        (".", "set -e;(. \"./pack.sh\")", "pack.sh"),
+        (".", "X=pack.sh true", "pack.sh"),
+        (".", "sub/run", "sub/run"),
+        ("sub", "./run", "sub/run"),
+        ("sub", "../pack.sh", "pack.sh"),
+    ] {
+        assert_eq!(named(cwd, run, &[]).as_deref(), Some(path), "{run}");
+        assert_eq!(named(cwd, run, &[path]), None, "{run}");
+    }
+    for run in ["cargo build --tests", "sh other.sh", "cd sub"] {
+        assert_eq!(named(".", run, &[]), None, "{run}");
+    }
+}
+
+/// The two plans as they are here, by the rules that a build holds them to.
+#[test]
+fn the_plans_of_the_kit_and_the_contracts_build_and_run_whole_suites() {
+    macro_rules! plan {
+        ($unit:literal) => {
+            [
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/recipe.toml")),
+                include_str!(concat!("../../../plans/hgl-ai/", $unit, "/tests.toml")),
+            ]
+        };
+    }
+    let suite = [
+        "tests/hgl_ai_kit",
+        "tests/contracts",
+        "tests/harness",
+        "tests/sample_unit",
+        "tests/nats",
+        "tests/proc",
+    ];
+    for (unit, texts, programs) in [
+        (KIT, plan!("kit"), &suite[..]),
+        (CONTRACTS, plan!("contracts"), &["tests/contracts"][..]),
+    ] {
+        let [recipe, tests] = texts.map(|text| Recipe::parse(text).unwrap());
+        for file in [&recipe, &tests] {
+            assert_eq!(
+                (file.repo.as_str(), file.unit.as_deref()),
+                ("hgl-ai", Some(unit))
+            );
+            assert!(file.left_out.is_empty() && file.release.is_none());
+            for step in &file.steps {
+                assert!(step.on.is_none() && step.paths.is_none() && step.arch.is_none());
+                assert!(step.platforms.is_none() && step.cwd == ".", "{}", step.name);
+            }
+        }
+        let run = |step: &Step| match &step.run {
+            Run::One(run) => run.clone(),
+            Run::PerPlatform(_) => panic!("{} differs by platform", step.name),
+        };
+        // Each step of the build is Cargo's own, and no script of the kit's.
+        assert!(recipe.steps.iter().all(|s| run(s).starts_with("cargo ")));
+        assert_eq!(tests.steps.iter().map(run).collect::<Vec<_>>(), programs);
+    }
+}

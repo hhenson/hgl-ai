@@ -319,7 +319,7 @@ pub async fn collect(src: &Sources<'_>, host: &str, login: &str) -> Result<Usage
 /// Run the CLI (stdin closed, in the home directory) under the login and return its
 /// standard output. Never relay a CLI diagnostic, which may contain an OAuth URL or
 /// credential.
-async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
+pub(super) async fn run_claude(src: &Sources<'_>, args: &[&str]) -> Result<String, Skipped> {
     use super::child::{Failure, output};
     const LIMIT: usize = 128 * 1024;
     let mut cmd = unattended::command(src.claude, src.env, super::UNATTENDED)

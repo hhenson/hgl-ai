@@ -252,8 +252,10 @@ fn byte_range(bytes: Option<&str>, len: u64) -> Result<Range<u64>, String> {
 fn is_dependency_log(name: &str) -> bool {
     let log_name =
         |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
-    name == "provision-hgraph-sdk.log"
-        || log_name(name)
+    matches!(
+        name,
+        "provision-hgraph-sdk.log" | "provision-hgraph-deps.log"
+    ) || log_name(name)
         || name
             .strip_prefix("fetch-git-")
             .and_then(|rest| rest.split_once('/'))

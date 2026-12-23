@@ -38,12 +38,37 @@ events, the coordinator checks the task timeline and reads intervening
 issue events for the latest labels. Missing evidence leaves the trigger
 for redelivery.
 
+State reads the same events and can be behind. A task whose document is not
+there yet, or not yet folded through its label, waits in
+`doc.coordinator.waits`, and its label is done: no other task stops (#3559).
+The watcher follows the document and publishes a `task-caught-up` decision
+once state has folded that far. The coordinator then picks the worker. The
+health check `task-documents` names the tasks that wait, and does not fail.
+
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
-later event of its own. So the end of any task, and a change of the rules,
-offers the room to those that wait: by `queue_priority`, then by label place,
+later event of its own. Neither has one whose first bind the bridge refuses
+while no turn runs. So the end of any task, a helper's finished ask, a change of
+the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
-cap.
+cap. A pull request that an end is known to have closed does not, even while
+state still shows it open: nothing offers the room again once state catches up.
+A bind that such an offer began holds its place, so a redelivery finishes it
+before it looks for more. A refusal is saved with the end of its step, and its
+`park` follows from there. The same event does not offer that task the room
+again: only a later one does.
+
+An allowance comes back with no event of a task (#2994). A task that is refused
+while N and its repository have room is listed in `doc.coordinator.allowances`
+with each account and model of the mix that usage holds back. The watcher
+follows `doc.usage.account.*`, and the times at which a spent window resets or a
+reservation ends. When a listed account can be used again it publishes one
+`allowance-reset` decision. The coordinator then routes the waiting reviews and
+offers the room. A task that is refused again is listed anew, so nothing repeats
+until the next reset. While N is full nothing is listed, since the end that makes
+a place offers it to every task. `evt.bridge.account` names the document of an
+account before usage has written it. The list keeps that name, so the watcher
+sees the first reading of an account too.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
@@ -199,8 +224,8 @@ must agree on account, runtime and start time as well as model and family.
 Contradictory pin stamps and invalid heads block the chain.
 A slice 2 row publishes one task-scoped `park` decision after the upgrade.
 Its place follows all history slice 2 saw, so the row parks until the task
-timeline is folded through it. `doc.coordinator.waits` lists parked rows.
-A watcher follows those timelines and publishes a wake decision, which the
+timeline is folded through it. `doc.coordinator.waits` lists these rows too.
+The watcher follows those timelines and publishes a wake decision, which the
 coordinator consumes in EVT order to route the row again. State indexes
 an event ID once, so recovery then reads every EVT place from the task's
 first turn through the migration decision. A contradicting copy blocks the
@@ -244,7 +269,8 @@ for runtime evidence that receipt readers can authenticate.
 
 A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
-alone and names each original receipt's EVT place.
+alone and names each original receipt's EVT place. It has at least one stage,
+and no two stages share a name or a receipt.
 The mark `followed` is read in the shape of `owner`. The line `followed` of
 a repository in the landing settings is read, and changes nothing until #3110.
 
@@ -322,7 +348,9 @@ Both have the rule `ready-refused` and go by the task, since there is often no
 pull request yet. What to say is saved in the task's row before anything goes
 out. Until it is out, a newer Ready or the task's end takes it back. A note
 that is out still gets its decision. If EVT no longer holds the Ready, the
-refusal counts if its head is that of the newest Ready in the row. A refusal
+refusal counts if its head is that of the newest Ready in the row. If the
+worker already has a note of the same cause at the same head, the next such
+refusal goes to the controller, whatever other causes came in between. A refusal
 does not stop the review of a pull request that is open at the same head.
 
 ### A worker that stands still
@@ -414,10 +442,13 @@ answer, with the time since when and that of the next try.
 
 A refusal marked `"value": {"again": true}` is a fault of the lander, such as
 a write that failed, and says nothing of the change (#3407). Nobody is told.
-The ask waits in that list and holds back no other change. The lander did not
-take it and keeps its answer to the id, so the next try has a new one. A drop
+The ask waits in that list and holds back no other change. No event tries it
+again before its time. The lander did not
+take it and keeps its answer to the id, so the next try has a new one: the
+first id with `-try-N`. An earlier copy can still reach the lander, so the row
+knows every try, by the one entry of the first id. A drop
 meanwhile still holds, since the lander keeps that too (#3384). From the
-second such answer in a row `land-asks` warns.
+second such answer in a row to one step `land-asks` warns.
 
 If `doc.lander.queue.<repo>` already lists the change for this task, adopt
 that request in the step's first save, before anything is sent: a drop can
@@ -493,7 +524,8 @@ waits or escalates until a lander event names `main`. A finding from a
 reviewer that was not asked holds the ask and goes to the controller, unless
 the policy asks for another review after it. That holds at a tier that waives
 the review too, as do contradictory answers. Only a clean review of the same
-head, by a family that may review it, answers a finding at this head.
+head that a stage of the matched rule takes, by the lander's own test, answers
+a finding at this head.
 
 Not moved from v2: the tests of the forge poll, Git merge proof, train and
 Land note text. The lander owns the proof and the queue (#2410), and the
@@ -563,8 +595,10 @@ begins, whatever comes first (#3389). Events after it can have come before it, t
 the landing at an earlier place, to the row of the lifetime that this ends.
 The new row reads EVT again from the opening to its tail and folds what is of
 the task. It saves its place after each event, so a cut goes on from there.
-Nothing is sent on the way: one step and one offer of room follow. What EVT
-no longer holds is lost to it.
+Nothing is sent on the way: one step and one offer of room follow, at
+whichever event of the task finishes the reading. What EVT no longer holds is
+lost to it. A PR first seen after a landing is of the next lifetime, also if
+that landing had to wait for the forge.
 
 An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.

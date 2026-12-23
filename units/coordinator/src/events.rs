@@ -9,6 +9,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// What a landing's own note says of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,6 +63,10 @@ pub(crate) enum Fact {
     Wake(Task),
     /// A land ask is due again.
     Again(Task),
+    /// An account can be used again, for a task that waits.
+    Allowance,
+    /// A bridge read an account. Usage keeps the reading in this document.
+    Reading(String),
     /// An operator's step is still open.
     StepAgain(Task),
     Done(Worker, String),
@@ -86,6 +91,8 @@ impl Fact {
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules
+            | Self::Allowance
+            | Self::Reading(_)
             | Self::Other
             | Self::Pull(_)
             | Self::Refusal(_)
@@ -215,6 +222,20 @@ fn landed(b: &Value, about: &About) -> Result<()> {
         crate::schema::accepts("evt.lander.landed.v1", owner.as_ref().unwrap_or(b)),
         "invalid landing"
     );
+    // One distinct original receipt for each stage of the path, as in the
+    // lander's valid_success. The body's schema cannot say it.
+    if let Some(review) = b.get("review") {
+        let stages = review["stages"].as_array().context("missing stages")?;
+        let (mut names, mut receipts) = (BTreeSet::new(), BTreeSet::new());
+        ensure!(
+            !stages.is_empty()
+                && stages.iter().all(|s| {
+                    s["stage"].as_str().is_some_and(|n| names.insert(n))
+                        && s["seq"].as_u64().is_some_and(|n| receipts.insert(n))
+                }),
+            "inconsistent landing review"
+        );
+    }
     Ok(())
 }
 
@@ -296,6 +317,19 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 "wrong seat task"
             );
             Ok(Fact::Seat(w))
+        }
+        ("evt.bridge.account", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.bridge.account.v1", b),
+                "invalid account event"
+            );
+            let account = b["account"].as_str().filter(|_| b["signed_in"] == true);
+            Ok(match (b["runtime"].as_str(), account) {
+                (Some(runtime), Some(account)) => {
+                    Fact::Reading(crate::allowance::account(runtime, account))
+                }
+                _ => Fact::Other,
+            })
         }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
@@ -496,12 +530,14 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 crate::schema::accepts("evt.coordinator.decision.v2", b),
                 "invalid decision"
             );
-            if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
+            if crate::wake::wakes_by(&b["rule"]) && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
             } else if b["rule"] == crate::again::LAND.rule && b["state"] == "not-acted" {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Allowance)
             } else {
                 Ok(Fact::Other)
             }

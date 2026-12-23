@@ -10,6 +10,7 @@ mod child;
 pub mod command;
 pub mod login;
 pub mod parser;
+pub mod renewal;
 pub mod run;
 pub mod session;
 pub mod usage;
@@ -103,6 +104,72 @@ pub struct Settings {
     pub max_line: Option<usize>,
     /// How long one usage probe may take (`2m`).
     pub usage_timeout: Option<String>,
+    /// How long before its end a login's sign-in is renewed (`30m`). Any value is read: a
+    /// bad one must not stop the workers ([`Renewal`]).
+    pub renew_before: Option<serde_json::Value>,
+    /// The bridge's `usage_every_s`, where that is not its default (`15m`).
+    pub usage_every: Option<serde_json::Value>,
+}
+
+/// How often the bridge reads each login's usage, which renews it in time: the default of
+/// its own `usage_every_s`.
+const USAGE_EVERY: Duration = Duration::from_secs(15 * 60);
+const RENEW_BEFORE: Duration = Duration::from_secs(30 * 60);
+/// More of the 8 hours of a sign-in would be given away.
+const RENEW_BEFORE_MOST: Duration = Duration::from_secs(4 * 3600);
+
+/// When a login is renewed, and what is wrong with the settings, where another value is
+/// used in place of the one written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Renewal {
+    before: Duration,
+    /// The least that leaves a reading of the bridge in the window: its interval, the
+    /// time of one probe, and what the CLI of a worker leaves.
+    least: Duration,
+    bad: Option<String>,
+}
+
+impl Renewal {
+    fn of(s: &Settings, probe: Duration) -> Self {
+        let mut bad = Vec::new();
+        let mut read = |key: &str,
+                        written: &Option<serde_json::Value>,
+                        default,
+                        ok: &dyn Fn(Duration) -> bool,
+                        range: String| {
+            let Some(v) = written else { return default };
+            match v.as_str().and_then(hgl_ai_kit::settings::parse_duration) {
+                Some(d) if ok(d) => d,
+                _ => {
+                    bad.push(format!("{key} is not a duration {range}: {v}"));
+                    default
+                }
+            }
+        };
+        let beside = probe + renewal::CLI_RENEWS;
+        let every = read(
+            "usage_every",
+            &s.usage_every,
+            USAGE_EVERY,
+            &|d| !d.is_zero() && d + beside <= RENEW_BEFORE_MOST,
+            "that fits in 4h".into(),
+        );
+        let least = every + beside;
+        let default = RENEW_BEFORE.max(least);
+        let range = format!("from {}s to 4h", least.as_secs());
+        let before = read(
+            "renew_before",
+            &s.renew_before,
+            default,
+            &|d| (least..=RENEW_BEFORE_MOST).contains(&d),
+            range,
+        );
+        Renewal {
+            before,
+            least,
+            bad: (!bad.is_empty()).then(|| bad.join("; ")),
+        }
+    }
 }
 
 /// The settings, resolved.
@@ -116,6 +183,10 @@ pub struct Config {
     pub host: String,
     pub limits: Limits,
     pub usage_timeout: Duration,
+    pub renew_before: Duration,
+    pub renew_before_least: Duration,
+    /// Why a value in force is not the one written.
+    pub renew_before_bad: Option<String>,
 }
 
 impl Config {
@@ -147,6 +218,7 @@ impl Config {
                 .ok_or_else(|| anyhow::anyhow!("[{UNIT}] usage_timeout: not a duration: {t}"))?,
             None => Duration::from_secs(120),
         };
+        let renewal = Renewal::of(s, usage_timeout);
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
             limits.max_line = n;
@@ -173,6 +245,9 @@ impl Config {
             },
             limits,
             usage_timeout,
+            renew_before: renewal.before,
+            renew_before_least: renewal.least,
+            renew_before_bad: renewal.bad,
         })
     }
 
@@ -326,6 +401,32 @@ mod tests {
         assert_eq!(c.logins.root, PathBuf::from("/l"));
         assert_eq!(c.host, "h");
         assert_eq!(c.usage_timeout, Duration::from_secs(30));
+        // A bad value stops no worker: the default is in force, and health says so.
+        assert_eq!((c.renew_before, c.renew_before_bad), (RENEW_BEFORE, None));
+        // With a probe of 2m, a reading each 15m and the CLI's 5m, 22m is the least.
+        for (written, minutes, bad) in [
+            ("renew_before = \"1h\"", 60, false),
+            ("renew_before = \"22m\"", 22, false),
+            ("renew_before = \"21m\"", 30, true),
+            ("renew_before = \"9h\"", 30, true),
+            ("renew_before = \"soon\"", 30, true),
+            ("renew_before = 20", 30, true),
+            // The bridge reads less often: the default follows it.
+            ("usage_every = \"30m\"", 37, false),
+            ("usage_every = \"30m\"\nrenew_before = \"30m\"", 37, true),
+            ("usage_every = \"5m\"\nrenew_before = \"12m\"", 12, false),
+            ("usage_every = \"0s\"", 30, true),
+            ("usage_every = \"9h\"", 30, true),
+        ] {
+            std::fs::write(&host, format!("[seat-claude]\n{written}\n")).unwrap();
+            let c = Config::load(&host, &ctx).unwrap();
+            assert_eq!(
+                c.renew_before,
+                Duration::from_secs(minutes * 60),
+                "{written}"
+            );
+            assert_eq!(c.renew_before_bad.is_some(), bad, "{written}");
+        }
         std::fs::write(&host, "[seat-claude]\nlogin = \"/l\"\n").unwrap();
         assert!(Config::load(&host, &ctx).is_err());
         std::fs::write(&host, "[seat-claude]\nhost = \"\"\n").unwrap();

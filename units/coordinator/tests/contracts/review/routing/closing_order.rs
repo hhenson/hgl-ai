@@ -530,3 +530,108 @@ async fn an_end_with_nobody_to_tell_is_recorded_once() {
     assert_eq!(decisions(&p, "closed").len(), 1);
     assert!(all(&p, "note.closed").is_empty());
 }
+
+/// The landing at 20 waits for the forge, and PR 41 is first seen after it.
+/// When the merge comes says nothing of whose PR that is.
+#[tokio::test]
+async fn a_pr_from_after_a_kept_landing_is_of_the_next_lifetime() {
+    for opened_first in [true, false] {
+        let (p, _, ctx, _) = setup_route(19, true, false).await;
+        play(&ctx, &at(landed(20, Some(12), Some(40)), NEXT)).await;
+        refused(&ctx, &second(pr(25, "opened-with-files", HEAD, Some(12)))).await;
+        let mut ends = [
+            issue(30, "issue-opened"),
+            at(pull(31, 40, "pull-request-merged"), NEXT),
+        ];
+        if !opened_first {
+            ends.reverse();
+        }
+        for m in &ends {
+            play(&ctx, m).await;
+        }
+        assert_eq!(told(&p, "note.landed").len(), 1);
+        assert!(!ended(&ctx).await);
+        play(&ctx, &second(pr(32, "read", HEAD, Some(12)))).await;
+        assert_eq!(one(&ctx).await.pr, Some(41), "{opened_first}");
+        play(&ctx, &landed(33, Some(12), Some(41))).await;
+        assert!(ended(&ctx).await);
+        assert_eq!(told(&p, "note.landed").len(), 2);
+    }
+}
+
+/// The merge ends one lifetime and begins the next in one delivery.
+#[tokio::test]
+async fn an_end_that_a_reopening_hides_still_gives_its_room() {
+    let (p, unit, ctx, m) = crate::room::full().await;
+    let answering = p.answer_requests(&unit).await;
+    let first = m.body["number"].as_u64().unwrap();
+    let own = |mut m: Message| {
+        let about = m.env.about.as_mut().unwrap();
+        about.repo = Some("hgl-ai".into());
+        about.issue = about.issue.map(|_| first);
+        if m.body.get("number").is_some() {
+            m.body["number"] = json!(first);
+        }
+        m
+    };
+    play(&ctx, &own(pr(10, "opened-with-files", HEAD, Some(12)))).await;
+    play(&ctx, &own(at(landed(20, Some(12), Some(40)), NEXT))).await;
+    play(&ctx, &own(issue(21, "issue-closed"))).await;
+    play(&ctx, &own(issue(22, "issue-opened"))).await;
+    assert_eq!(crate::room::assigned(&p), [first]);
+    let merged = own(at(pull(23, 40, "pull-request-merged"), NEXT));
+    for _ in 0..2 {
+        play(&ctx, &merged).await;
+        assert_eq!(crate::room::assigned(&p), [first, 77]);
+    }
+    assert!(answering.findings().is_empty());
+}
+
+/// The next event of the task finishes the reading of its new lifetime, and
+/// is refused for itself.
+#[tokio::test]
+async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
+    let mut given = 0;
+    for after in 0.. {
+        let (p, unit, ctx, m) = crate::room::full().await;
+        let answering = p.answer_requests(&unit).await;
+        let first = m.body["number"].as_u64().unwrap();
+        let own = |mut m: Message| {
+            let about = m.env.about.as_mut().unwrap();
+            about.repo = Some("hgl-ai".into());
+            about.issue = about.issue.map(|_| first);
+            if m.body.get("number").is_some() {
+                m.body["number"] = json!(first);
+            }
+            m
+        };
+        play(&ctx, &own(pr(10, "opened-with-files", HEAD, Some(12)))).await;
+        play(&ctx, &own(at(landed(20, Some(12), Some(40)), NEXT))).await;
+        play(&ctx, &own(issue(21, "issue-closed"))).await;
+        play(&ctx, &own(issue(22, "issue-opened"))).await;
+        let next = second(pr(24, "opened-with-files", HEAD, Some(12)));
+        refused(&ctx, &own(next)).await;
+        let merged = own(at(pull(25, 40, "pull-request-merged"), NEXT));
+        p.hub.cut("doc.coordinator.pool", after);
+        if service().handle(&ctx, &merged).await == Handled::Done {
+            break;
+        }
+        // The cut can also come once the merge itself has given the room.
+        let before = crate::room::assigned(&p);
+        // Neither PR of the task is 77.
+        let other = own(landed(26, Some(12), Some(77)));
+        let outcome = service().handle(&ctx, &other).await;
+        assert!(
+            !matches!(outcome, Handled::Stuck(_)),
+            "{after}: {outcome:?}"
+        );
+        // An ended row takes it without a word, and begins the lifetime.
+        let was_refused = matches!(outcome, Handled::Refused(_));
+        let now = crate::room::assigned(&p);
+        given += usize::from(was_refused && before == [first] && now == [first, 77]);
+        play(&ctx, &merged).await;
+        assert_eq!(crate::room::assigned(&p), [first, 77], "{after}");
+        assert!(answering.findings().is_empty());
+    }
+    assert!(given >= 1, "no refused landing finished the reading");
+}

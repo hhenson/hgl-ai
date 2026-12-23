@@ -1,0 +1,368 @@
+//! What the page shows: the documents as the hub has them, followed live. The feed holds
+//! each document as its unit wrote it, less secrets, and derives nothing.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use futures::StreamExt;
+use hgl_ai_kit::{
+    Check, Doc, Hub, HubError, Time,
+    clock::{parse_stamp, utc_stamp},
+};
+use serde_json::{Map, Value, json};
+use tokio::sync::watch;
+
+use crate::{
+    redact::{redact, single_line},
+    schema,
+    settings::{Live, Settings},
+};
+
+/// What is asked for at each check that the hub answers. The console may read it.
+const PROBE: &str = "doc.state.task.>";
+
+/// Documents that the feed follows: every one under `of`, or the one of that name.
+#[derive(Clone, Copy, Debug)]
+pub struct Source {
+    pub of: &'static str,
+    pub contract: &'static str,
+    /// The only fields that the page is given, where it does not need the whole.
+    fields: &'static [&'static str],
+}
+
+pub const SOURCES: [Source; 2] = [
+    Source {
+        of: "doc.state.task.",
+        contract: "doc.state.task.v1",
+        fields: &[],
+    },
+    Source {
+        of: "doc.rules.rules",
+        contract: "doc.rules.v2",
+        fields: &["queue_priority"],
+    },
+];
+
+impl Source {
+    fn holds(&self, name: &str) -> bool {
+        match self.of.ends_with('.') {
+            true => name.starts_with(self.of),
+            false => name == self.of,
+        }
+    }
+
+    /// The document as the page has it. `Ok(None)`: it is no longer there.
+    fn read(&self, value: Value) -> Result<Option<Value>, String> {
+        if value.is_null() || value["withdrawn"] == true {
+            return Ok(None);
+        }
+        let mut value = read(self.contract, value)?;
+        if let (Value::Object(m), false) = (&mut value, self.fields.is_empty()) {
+            m.retain(|k, _| self.fields.contains(&k.as_str()));
+        }
+        Ok(Some(value))
+    }
+}
+
+/// `value` as its contract has it, with known secrets masked.
+pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
+    if !schema::accepts(contract, &value) {
+        return Err(format!("not {contract}"));
+    }
+    mask(&mut value);
+    Ok(value)
+}
+
+fn mask(v: &mut Value) {
+    match v {
+        Value::Object(m) => m.values_mut().for_each(mask),
+        Value::Array(a) => a.iter_mut().for_each(mask),
+        Value::String(s) => *s = redact(s),
+        _ => {}
+    }
+}
+
+struct Entry {
+    /// The feed's own count at which it changed.
+    at: u64,
+    /// `None`: it is no longer there.
+    value: Option<Value>,
+}
+
+#[derive(Default)]
+struct State {
+    at: u64,
+    docs: BTreeMap<String, Entry>,
+    /// Each source: `None` once it is read whole and followed, else why not. And the check
+    /// of the hub, under what it asks for.
+    sources: BTreeMap<&'static str, Option<String>>,
+    /// The documents that are not as their contract has them. They are not shown.
+    refused: BTreeSet<String>,
+    lost: Option<Time>,
+    shown: Settings,
+    /// When any of the four fields before this one last changed.
+    status_at: u64,
+}
+
+pub struct Feed {
+    state: Mutex<State>,
+    changed: watch::Sender<u64>,
+}
+
+impl Default for Feed {
+    fn default() -> Self {
+        let sources = (SOURCES.iter().map(|s| s.of))
+            .chain([PROBE])
+            .map(|of| (of, Some("not read yet".to_owned())));
+        let state = State {
+            at: 1,
+            sources: sources.collect(),
+            status_at: 1,
+            ..State::default()
+        };
+        Self {
+            state: Mutex::new(state),
+            changed: watch::channel(1).0,
+        }
+    }
+}
+
+impl Feed {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    fn change(&self, change: impl FnOnce(&mut State, u64) -> bool) {
+        let mut state = self.state();
+        let at = state.at + 1;
+        if change(&mut state, at) {
+            state.at = at;
+            self.changed.send_replace(at);
+        }
+    }
+
+    fn status(&self, change: impl FnOnce(&mut State) -> bool) {
+        self.change(|state, at| {
+            let changed = change(state);
+            if changed {
+                state.status_at = at;
+            }
+            changed
+        });
+    }
+
+    /// What changed after `from`, a count that this gave before, or all of it for 0; and
+    /// the count to ask from next. Several changes of one document are given as the last.
+    pub fn since(&self, from: u64, now: Time) -> (u64, Value) {
+        let state = self.state();
+        let mut update = json!({ "now": utc_stamp(now) });
+        if from == 0 {
+            update["all"] = json!(true);
+        }
+        if state.status_at > from {
+            let s = &state.shown;
+            update["status"] = json!({
+                "lost": state.lost.map(utc_stamp),
+                "sources": state.sources,
+                "refused": state.refused,
+                "issue_url": s.issue_url,
+                "pr_url": s.pr_url,
+                "landed_hours": s.tuning.landed_hours,
+                "beat_seconds": s.tuning.beat_seconds,
+            });
+        }
+        let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
+        let docs: Map<String, Value> = (state.docs.iter())
+            .filter(|(_, e)| e.at > from)
+            .filter(|(_, e)| from > 0 || e.value.as_ref().is_some_and(|v| !over(v, old)))
+            .map(|(name, e)| (name.clone(), e.value.clone().unwrap_or_default()))
+            .collect();
+        if !docs.is_empty() {
+            update["docs"] = docs.into();
+        }
+        (state.at, update)
+    }
+
+    fn put(&self, source: &Source, doc: Doc) {
+        let read = source.read(doc.value);
+        self.change(|state, at| {
+            let refused = match &read {
+                Ok(_) => state.refused.remove(&doc.name),
+                Err(why) => {
+                    tracing::warn!(document = doc.name, "not shown: {why}");
+                    state.refused.insert(doc.name.clone())
+                }
+            };
+            if refused {
+                state.status_at = at;
+            }
+            let value = read.unwrap_or_default();
+            state.docs.insert(doc.name, Entry { at, value });
+            true
+        });
+    }
+
+    fn source(&self, source: &Source, why: Option<String>) {
+        self.status(|state| {
+            let changed = state.sources.get(source.of) != Some(&why);
+            state.sources.insert(source.of, why);
+            changed
+        });
+    }
+
+    /// Follow one source for good. A watch that ends is begun again.
+    pub async fn follow(&self, hub: &dyn Hub, live: &Live, source: &Source) {
+        loop {
+            let why = match self.watch(hub, source).await {
+                Ok(()) => "the watch ended".into(),
+                Err(e) => single_line(&e.to_string(), 300),
+            };
+            tracing::warn!(source = source.of, "{why}");
+            self.source(source, Some(why));
+            tokio::time::sleep(live.now().tuning.hub_check()).await;
+        }
+    }
+
+    async fn watch(&self, hub: &dyn Hub, source: &Source) -> Result<(), HubError> {
+        let (names, mut watch) = if source.of.ends_with('.') {
+            let names = hub.doc_keys(source.of).await?;
+            (names, hub.doc_watch_all(source.of).await?)
+        } else {
+            let doc = hub.doc_get(source.of).await?;
+            let names = doc.into_iter().map(|d| d.name).collect();
+            (names, hub.doc_watch(source.of).await?)
+        };
+        let mut unread: BTreeSet<String> = names.into_iter().collect();
+        // Gone while no watch was open, as from a bucket that was made again.
+        self.change(|state, at| {
+            let mut changed = false;
+            for (name, e) in &mut state.docs {
+                if source.holds(name) && e.value.is_some() && !unread.contains(name) {
+                    *e = Entry { at, value: None };
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if unread.is_empty() {
+            self.source(source, None);
+        }
+        while let Some(doc) = watch.next().await {
+            let doc = doc?;
+            let last = unread.remove(&doc.name) && unread.is_empty();
+            self.put(source, doc);
+            if last {
+                self.source(source, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the hub at each check whether it is there: a watch waits out a lost hub and
+    /// does not tell. The settings are read again too.
+    pub async fn check_hub(&self, hub: &dyn Hub, live: &Live) {
+        loop {
+            let settings = live.refresh();
+            let wait = settings.tuning.hub_check();
+            // The client itself waits longer for an answer.
+            let answer = hub.stream_state(PROBE);
+            let answer = tokio::time::timeout(settings.tuning.hub_answer(), answer).await;
+            let (away, why) = match answer {
+                Err(_) | Ok(Err(HubError::Unreachable { .. })) => (true, None),
+                Ok(Err(e)) => (false, Some(single_line(&e.to_string(), 300))),
+                Ok(Ok(_)) => (false, None),
+            };
+            let now = hub.clock().now();
+            self.status(|state| {
+                let lost = away.then(|| state.lost.unwrap_or(now));
+                let changed = state.lost != lost
+                    || state.shown != settings
+                    || state.sources.get(PROBE) != Some(&why);
+                (state.lost, state.shown) = (lost, settings);
+                state.sources.insert(PROBE, why);
+                changed
+            });
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    pub fn check(&self) -> Check {
+        let state = self.state();
+        let mut wrong: Vec<String> = (state.sources.iter())
+            .filter_map(|(of, why)| Some(format!("{of} is not followed: {}", why.as_ref()?)))
+            .collect();
+        if let Some(at) = state.lost {
+            wrong.push(format!("no answer from the hub since {}", utc_stamp(at)));
+        }
+        if let Some(first) = state.refused.first() {
+            let n = state.refused.len();
+            wrong.push(format!(
+                "{n} documents not as their contract, first {first}"
+            ));
+        }
+        if wrong.is_empty() {
+            let n = state.docs.values().filter(|e| e.value.is_some()).count();
+            return Check::ok("documents", format!("{n} followed"));
+        }
+        let fix = "a source comes back by itself; the unit that writes a document corrects it";
+        Check::warn("documents", wrong.join("; "), fix)
+    }
+}
+
+/// A task that ended before `old`, which the page does not show.
+fn over(task: &Value, old: Time) -> bool {
+    let state = &task["state"];
+    state["name"] == "DONE"
+        && (state["since"].as_str())
+            .and_then(parse_stamp)
+            .is_some_and(|at| at < old)
+}
+
+/// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
+/// key as in `doc.state.task.<key>`. `None`: there is none.
+pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, HubError> {
+    const CONTRACT: &str = "doc.state.timeline.v1";
+    let part = async |name: String| -> Result<Option<Value>, HubError> {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            return Ok(None);
+        };
+        if doc.value["withdrawn"] == true {
+            return Ok(None);
+        }
+        let read = read(CONTRACT, doc.value);
+        read.map(Some)
+            .map_err(|why| HubError::Invalid(format!("{name} is {why}")))
+    };
+    let first = format!("doc.state.timeline.{key}");
+    let Some(mut head) = part(first.clone()).await? else {
+        return Ok(None);
+    };
+    let take = |v: &mut Value| match v["rows"].take() {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    let mut rows = take(&mut head);
+    for n in 2..=head["parts"].as_u64().unwrap_or(1) {
+        let name = format!("{first}.{n}");
+        let missing = || HubError::Invalid(format!("{name} is missing"));
+        rows.append(&mut take(
+            &mut part(name.clone()).await?.ok_or_else(missing)?,
+        ));
+    }
+    Ok(Some(rows))
+}
+
+/// Everything that keeps the feed as the hub is. It does not end.
+pub async fn run(feed: Arc<Feed>, hub: Arc<dyn Hub>, live: Arc<Live>) {
+    let sources = SOURCES.iter().map(|s| feed.follow(hub.as_ref(), &live, s));
+    tokio::join!(
+        futures::future::join_all(sources),
+        feed.check_hub(hub.as_ref(), &live)
+    );
+}

@@ -25,6 +25,7 @@ impl Site {
     async fn with(recipe: &str, set: impl FnOnce(&mut crate::config::Builder)) -> Self {
         let recipe = format!("repo='hgl-ai'\nunit='demo'\n{recipe}");
         let mut fixture = LinkedFixture::with_recipe(&recipe).await;
+        fixture.change();
         let src = fixture.linked("task", ".tasks/hgl-ai#12", &fixture.head);
         fixture.play("make", PLACE, &src);
         let free = json!({"key":PLACE,"freed":true});
@@ -846,7 +847,8 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
         }
         let root = &site.fixture.root;
         let main = "host-a=hgl-ai";
-        let src = site.fixture.linked("main", "main", &site.fixture.head);
+        let landed = crate::integration::git(&root.join("origin"), &["rev-parse", "main"]);
+        let src = site.fixture.linked("main", "main", &landed);
         site.fixture.play("make", main, &src);
         let free = json!({"key":main,"freed":true});
         fs::write(root.join("free.json"), free.to_string()).unwrap();
@@ -878,7 +880,7 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             arch => arch,
         };
         let platform = format!("{}-{arch}", std::env::consts::OS);
-        event["body"]["merge"]["resulting_main"] = site.fixture.head.clone().into();
+        event["body"]["merge"]["resulting_main"] = landed.clone().into();
         event["body"]["units"] = json!([{"unit":"demo","platforms":[platform]}]);
         let bytes = serde_json::to_vec(&event).unwrap();
         let landed = Message::decode(&bytes, hgl_ai_kit::Place::new("EVT", 1)).unwrap();
