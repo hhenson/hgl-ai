@@ -477,6 +477,27 @@ grep -x 'v3-gate: units/other: ends' "$work/out"
 export HGL_AI_V3_TEST_SILENCE_SECONDS RUST_TEST_THREADS
 reject 'v3-gate: FAIL units/first: test deep::stuck' --integration first)
 grep -x 'test after ... ok' "$work/out"
+# A doc example that exits 0 does not hide a failing one after it, in either tier (#3583).
+# Rust 2024 merges the examples into one program; one thread runs them by name.
+sed 's/2021/2024/' units/first/Cargo.toml >"$work/manifest"
+cp "$work/manifest" units/first/Cargo.toml
+cat >units/first/src/lib.rs <<'RUST'
+/// ```
+/// std::process::exit(0);
+/// ```
+pub fn a_exits() {}
+/// ```
+/// assert_eq!(1, 2);
+/// ```
+pub fn b_fails() {}
+RUST
+for tier in '' --integration; do
+  # shellcheck disable=SC2086 # No tier is no argument.
+  (RUST_TEST_THREADS=1 && export RUST_TEST_THREADS &&
+    reject 'v3-gate: FAIL units/first: cargo test --locked' $tier first)
+  grep -x 'test src/lib.rs - a_exits (line 1) ... ok' "$work/out"
+  grep -x 'test src/lib.rs - b_fails (line 5) ... FAILED' "$work/out"
+done
 unset REAL_TESTS
 git restore --source="$good" --staged --worktree .
 for bad in x 05 100000; do
