@@ -58,6 +58,9 @@ pub(super) struct Routing {
     // The findings that the author disputes or has disputed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disputes: Vec<dispute::Dispute>,
+    // The allowance that the reviewer of an open dispute waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispute_short: Option<Short>,
     waiting: Option<Waiting>,
     #[serde(default)]
     blocked: Option<(Revision, Intent)>,
@@ -352,34 +355,6 @@ impl Order {
     }
 }
 
-/// The clean receipt that this binding could give.
-fn prospect(
-    row: &Row,
-    pool: &Pool<'_>,
-    w: &Worker,
-    key: &str,
-    b: &Binding,
-) -> Result<Receipt, String> {
-    let model = b.model.as_deref().ok_or("no reviewer model")?;
-    let family = pool.rules.family(model)?;
-    b.account.as_ref().ok_or("no reviewer account")?;
-    Ok(Receipt {
-        seq: u64::MAX,
-        seat: key.into(),
-        family: family.into(),
-        model: model.into(),
-        effort: row.proofs.effort(w, b, family, pool.snapshot),
-        runtime: KnownFact::Unknown("not recorded by receipt".into()),
-        proof: ProofFact::Proven {
-            kind: Proof::Bridge,
-            note: None,
-        },
-        main: MainFact::Current,
-        carry: Carry::Exact,
-        verdict: "clean".into(),
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn plan_item(
     row: &Row,
@@ -450,7 +425,24 @@ fn plan_item(
             let seat = w.seat();
             let key = seat.key()?;
             let b = pool.pick_reviewer(&w, c.class.complexity, |b| {
-                let prospective = prospect(row, pool, &w, &key, b)?;
+                let model = b.model.as_deref().ok_or("no reviewer model")?;
+                let family = pool.rules.family(model)?;
+                b.account.as_ref().ok_or("no reviewer account")?;
+                let prospective = Receipt {
+                    seq: u64::MAX,
+                    seat: key.clone(),
+                    family: family.into(),
+                    model: model.into(),
+                    effort: row.proofs.effort(&w, b, family, pool.snapshot),
+                    runtime: KnownFact::Unknown("not recorded by receipt".into()),
+                    proof: ProofFact::Proven {
+                        kind: Proof::Bridge,
+                        note: None,
+                    },
+                    main: MainFact::Current,
+                    carry: Carry::Exact,
+                    verdict: "clean".into(),
+                };
                 refuses(&prospective).map_or(Ok(()), Err)
             })?;
             let mut reason = format!("rule {rule} path {} stage {stage}", path.id);
@@ -788,6 +780,12 @@ impl Dispatch {
             let dispute = checked.as_ref().ok();
             let dispute = dispute.and_then(|f| j.row.routing.dispute(visit.as_ref(), task, f));
             said_at = dispute.map_or(c.ready_at, |d| d.ready);
+            if let Some(d) = dispute {
+                // No other account can answer it.
+                let own = d.offer(task, &snapshot);
+                spent = rules.spent(&usage, hub.clock().now());
+                spent.retain(|o| own.as_ref() == Some(o));
+            }
             if let Ok(facts) = &checked {
                 known_reviewers = facts.reviewers();
             }
@@ -930,7 +928,7 @@ impl Dispatch {
                 review = Some(stop);
             }
         }
-        if j.row.routing.quota.is_some() {
+        if j.row.routing.waits_for_account() || !spent.is_empty() {
             // It waits for an account only while no reviewer can be picked.
             let refused = |i: &Intent| i.action == "escalate" && i.missing.is_some();
             if !review.as_ref().is_some_and(refused) {

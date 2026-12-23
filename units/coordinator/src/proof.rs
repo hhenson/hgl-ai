@@ -868,6 +868,15 @@ impl Checked<'_> {
             .any(|r| r.carry == Carry::Exact && r.seq > at && Some(&r.seat) == key.as_ref())
     }
 
+    /// Whether this reviewer gave one of these findings under this binding.
+    pub fn found_by(&self, reviewer: &Seat, b: &Binding, findings: &BTreeSet<u64>) -> bool {
+        let mut mine = self.past.iter().filter(|s| findings.contains(&s.seq));
+        mine.any(|s| {
+            let request = s.request.and_then(|q| self.requests.get(&q));
+            s.reviewer.as_ref() == Some(reviewer) && request.is_some_and(|r| &r.binding == b)
+        })
+    }
+
     /// The round in which this reviewer answers a dispute of these findings of
     /// its own, at the head where it found them.
     pub fn stamp_dispute(

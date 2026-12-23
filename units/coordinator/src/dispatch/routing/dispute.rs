@@ -8,7 +8,7 @@
 //! restart neither loses the round nor gives a second one.
 use super::sendback::{CUT, Item, encoded, fit};
 use super::*;
-use crate::{redact::quoted, review::Visit, review_judge::takes};
+use crate::{allowance::Offered, redact::quoted, review::Visit};
 use hgl_ai_kit::{Place, hub};
 
 /// The findings of one reviewer at one head. It is kept once it is answered:
@@ -32,6 +32,16 @@ impl Dispute {
             && self.head == now.head
             && now.holds(self.ready)
             && !facts.answered_after(&task.worker(&self.role).seat(), last)
+    }
+
+    /// The account and model that its reviewer is bound to.
+    pub(super) fn offer(&self, task: &Task, snapshot: &Snapshot) -> Option<Offered> {
+        let history = snapshot.workers.get(&task.worker(&self.role))?;
+        let binding = history.current.clone()?;
+        Some(Offered {
+            account: binding.account?,
+            model: binding.model?,
+        })
     }
 }
 
@@ -110,8 +120,8 @@ impl Row {
 }
 
 /// The request for the answer: a delta at the same head, to the reviewer in the
-/// binding that it has. The policy does not choose here, but a binding whose
-/// receipt could take no stage is not asked.
+/// binding that gave the findings. No other one has read the change, so while
+/// that one cannot be used the dispute waits, and the controller is told.
 pub(super) fn ask(
     row: &Row,
     c: &Candidate,
@@ -122,16 +132,28 @@ pub(super) fn ask(
 ) -> Intent {
     let w = row.task.worker(&d.role);
     let seat = w.seat();
-    let policy = pool.rules.review.as_ref();
-    let picked = seat.key().and_then(|key| {
-        pool.pick_reviewer(&w, c.class.complexity, |b| {
-            let answer = prospect(row, pool, &w, &key, b)?;
-            if takes(policy, &facts.change, &answer, tuning) {
-                Ok(())
-            } else {
-                Err(format!("{} could take no stage", answer.model))
-            }
-        })
+    let stamp = facts.stamp_dispute(&seat, c, &row.task, &d.findings);
+    // A request that is out stands, whatever becomes of its account, unless
+    // its turn ran out with no answer.
+    let out = row.routing.review.as_ref().filter(|o| {
+        o.sent
+            && o.intent.recipient.as_ref() == Some(&seat)
+            && o.intent.stamp.as_ref() == Some(&stamp)
+            && row.reviews_now(o)
+            && !row.routing.unread(Some(*o))
+    });
+    if let Some(order) = out {
+        return order.intent.planned();
+    }
+    let picked = pool.pick_reviewer(&w, c.class.complexity, |b| {
+        if facts.found_by(&seat, b, &d.findings) {
+            Ok(())
+        } else {
+            Err(
+                "only the binding that gave the findings can answer, and it cannot be used now"
+                    .into(),
+            )
+        }
     });
     let places: Vec<_> = d.findings.iter().map(u64::to_string).collect();
     let what = format!(
@@ -144,7 +166,7 @@ pub(super) fn ask(
             let reason = format!("{what}: the same reviewer answers them, once for this head");
             let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
             ask.answered = facts.latest(&seat, &c.head, &b);
-            ask.stamp = Some(facts.stamp_dispute(&seat, c, &row.task, &d.findings));
+            ask.stamp = Some(stamp);
             ask.reviewer = Some((w, b));
             ask
         }

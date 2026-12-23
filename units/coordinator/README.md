@@ -77,7 +77,8 @@ after the turn's end: the bridge holds the login back by the same rule. The list
 keeps the time by login (`ran_out`). The request then goes out again, once:
 
 - a review that stands and has no receipt is planned anew. The next account that
-  the mix offers and the review rule allows gets it under a new binding;
+  the mix offers and the review rule allows gets it under a new binding. The
+  answer to a dispute waits for its own account;
 - an implementor with no Ready in hand gets the coordinator's last note to it
   again, with the rule `allowance-spent`. If its own account has room by a later
   reading, it keeps its binding and so its session. Else another account is
@@ -437,7 +438,7 @@ If the next head conflicts with a newer `main`, its own send-back names that one
 The first Ready at a head that was sent back for findings there disputes them
 (#3107; the owner's ruling is in #3082). The send-back gives way to one
 `note.review` at that head, to the reviewer that found them, in the binding that
-it has. Its stamp has that head as `earlier` and that reviewer's findings. The
+gave them. Its stamp has that head as `earlier` and that reviewer's findings. The
 `review` decision for the head says what is disputed.
 
 | The Ready or the answer | Next |
@@ -447,6 +448,11 @@ it has. Its stamp has that head as `earlier` and that reviewer's findings. The
 | a Ready while the reviewer has the dispute | nothing |
 | a Ready after findings that followed a dispute | one wait |
 | a Ready while a failed gate or a conflict of this head stands | one wait |
+
+No other binding is asked: none has read the change. While that one cannot be
+used, one `escalate` says so, and each later event that routes the task tries
+again. If its allowance is spent, the task is listed for the `allowance-reset`
+of that account, also where the dispute's own turn ran out.
 
 Each head and stage has one dispute, also if a push returns to the head. It is
 saved in the task's row before the request, so a restart asks once. A final

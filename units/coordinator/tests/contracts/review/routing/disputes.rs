@@ -241,3 +241,35 @@ async fn a_round_at_a_new_head_has_the_authors_words_or_says_that_they_are_gone(
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
 }
+
+/// The policy wants the first review after every finding, also after one that
+/// the final reviewer took back, and the final one after that.
+#[tokio::test]
+async fn a_final_reviewers_clean_answer_goes_through_both_reviews_to_the_lander() {
+    let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+    upgrade(&p, 20);
+    let _a = p.answer_requests(&unit).await;
+    give(&ctx, &said(&p, "ready-1", HEAD, "Ready")).await;
+    give(&ctx, &answer(&p, &asks(&p)[0], "first", NEON, "clean")).await;
+    give(
+        &ctx,
+        &answer(&p, &asks(&p)[1], "finding", CARBON, "findings"),
+    )
+    .await;
+    give(&ctx, &said(&p, "ready-2", HEAD, WORDS)).await;
+    let models = [CARBON, NEON, CARBON];
+    for (n, model) in models.into_iter().enumerate() {
+        let notes = asks(&p);
+        assert_eq!(notes.len(), n + 3);
+        // The first note went to the first reviewer, the second to the final.
+        let to = usize::from(model == CARBON);
+        assert_eq!(notes[n + 2].env.recipient(), notes[to].env.recipient());
+        assert!(asked(&p).is_empty(), "{n}");
+        let clean = answer(&p, &notes[n + 2], &format!("clean-{n}"), model, "clean");
+        give(&ctx, &clean).await;
+    }
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 5));
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    assert!(decisions(&p, "escalate").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
