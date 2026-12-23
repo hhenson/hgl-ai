@@ -9,14 +9,15 @@ use crate::{
     git::{GitWorkspace, full_head},
     history::{History, View, is_fact},
     hygiene,
-    journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
+    journal::{Asked, Gate, GateUnit, Journal, Works},
     landing::{MAIN, Remotes, Staged, pull_ref},
     plan::{self, State, Told},
     queue::{LandAsk, NotNow, Withdrawal, public_key},
     redact::redact,
+    required::Source,
     risk, schema,
     settings::{Figures, Live, Settings, seconds},
-    standing::{End, Standing, Unmet, blocked, on, refused},
+    standing::{End, Standing, Unmet, blocked, of_target, on, refused},
     visits::{self, Visits},
 };
 use anyhow::{Context, Result, ensure};
@@ -108,13 +109,15 @@ const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start"
 struct Judged {
     standing: Standing,
     main: Option<String>,
-    unit: Option<GateUnit>,
+    /// All that the change has to prove, the changed target first.
+    targets: Vec<GateUnit>,
     staged: Option<Staged>,
-    scope: String,
+    /// The paths that the change can have.
+    scope: Vec<String>,
     /// The owner's rows that chose the unit.
     rows: Value,
-    work: BTreeMap<String, Work>,
-    /// Gate requests still to send, by platform.
+    work: Works,
+    /// Gate requests still to send, one for each target and platform.
     open: Vec<Draft>,
     /// Why the builder did not take the last one, while the next is not due.
     held: Option<String>,
@@ -126,7 +129,7 @@ struct Judged {
 impl Judged {
     fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
         let main = self.main.as_deref();
-        let body = self.standing.status(ask, main, self.unit.as_ref(), place);
+        let body = self.standing.status(ask, main, &self.targets, place);
         ensure!(
             schema::accepts("evt.lander.status.v1", &body),
             "invalid land status"
@@ -979,34 +982,36 @@ impl Lander {
         let Some((unit, file)) = j.standing.take(1, chosen) else {
             return Ok(j);
         };
-        j.scope = match unit.as_str() {
-            plan::REPOSITORY => crate::tier::WHOLE.into(),
-            unit => plan::directory(unit),
-        };
         j.rows = plan::rows(&file, &ask.repo).clone();
-        let named = platforms(&file, &ask.repo, &unit);
-        let gate = match named {
-            Ok(platforms) => {
-                j.unit = Some(GateUnit {
-                    unit: unit.clone(),
-                    platforms,
-                });
+        j.scope = plan::scope(&unit, &j.rows);
+        let source = Source {
+            ws,
+            file: &file,
+            repo: &ask.repo,
+            staged: &staged,
+            checks: s.checks.as_deref(),
+        };
+        let gate = match Box::pin(source.targets(&unit)).await {
+            Ok(targets) => {
+                j.targets = targets;
                 self.gate(lane, ask, asked, view, &staged, &mut j).await
             }
             Err(e) => Err(e),
         };
+        let scope: Vec<_> = j.scope.iter().map(String::as_str).collect();
         let judge = Gate {
             asked,
             events: &view.events,
             passed: &view.passed,
             settings: &s.landing,
-            scope: &[&j.scope],
+            scope: &scope,
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels: &|| s.hold_labels.clone(),
             unit: &unit,
             rows: Some(&j.rows),
+            checks: s.checks.as_deref(),
             work: &j.work,
             revoked: &|_, _| false,
             news: &|| false,
@@ -1028,7 +1033,8 @@ impl Lander {
         Ok(j)
     }
 
-    /// Each platform's pass into `work`, and what is still to ask for.
+    /// The pass of each target on each platform into `work`, and what is still
+    /// to ask for.
     async fn gate(
         &self,
         lane: &Lane,
@@ -1038,7 +1044,8 @@ impl Lander {
         staged: &Staged,
         j: &mut Judged,
     ) -> Result<()> {
-        let unit = j.unit.as_ref().context("missing gate unit")?;
+        let targets = j.targets.clone();
+        let changed = targets.first().context("missing gate target")?;
         let target = Target {
             repo: &ask.repo,
             issue: ask.task(),
@@ -1051,53 +1058,89 @@ impl Lander {
         let after = crate::tier::from_originals(target, &originals)?.after;
         let after = after.max(asked.map_or(0, |a| a.after));
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
-        let recipe = format!("{}:{}tests.toml", staged.merge, plan::directory(&unit.unit));
-        let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
-        let recipe = recipe.ok().context("missing tests.toml in the merge")?;
+        let files: Vec<_> = targets
+            .iter()
+            .map(|t| plan::tests_file(&ask.repo, &t.unit, staged))
+            .collect();
+        let recipes = remotes.ws.texts(&files).await?;
         // Without it no pass of a whole repository counts, so none is asked for.
-        let change = match unit.unit.as_str() {
+        let change = match changed.unit.as_str() {
             plan::REPOSITORY => Some(Change::read(&remotes.ws, staged).await?),
             _ => None,
         };
-        let gate = plan::Gate {
-            ask,
-            staged,
-            unit: &unit.unit,
-            test_recipe: plan::recipe_rev(recipe.as_bytes()),
-            change: change.as_ref(),
-            originals: &originals,
-            after,
-            asked: &lane.asked,
-        };
-        let past = |platform: &str| {
-            let past = gate.earlier(platform);
-            past.map_or(String::new(), |why| format!(" ({why})"))
-        };
+        let many = targets.len() > 1;
         let mut waits = Vec::new();
-        for platform in &unit.platforms {
-            match gate.state(self.hub.as_ref(), platform).await? {
-                State::Pass(work) => {
-                    j.work.insert(platform.clone(), work);
-                }
-                State::Testing(id) => {
-                    j.gating = true;
-                    waits.push(format!("{platform}: tests of {id} not in"));
-                }
-                State::Building(id) => {
-                    j.gating = true;
-                    waits.push(format!("{platform}: build {id} asked{}", past(platform)));
-                }
-                State::Held(why) => {
-                    j.gating = true;
-                    j.held = Some(why);
-                    waits.push(format!("{platform}: no build yet{}", past(platform)));
-                }
-                State::Open(request) => {
-                    j.gating = true;
-                    j.open.push(*request);
-                    waits.push(format!("{platform}: no build yet{}", past(platform)));
+        for (target, recipe) in targets.iter().zip(recipes) {
+            let unit = target.unit.as_str();
+            let recipe = recipe.with_context(|| match plan::is_area(unit) {
+                true => format!("main has no reviewed plan of the tests of {unit}"),
+                false => "missing tests.toml in the merge".into(),
+            })?;
+            let gate = plan::Gate {
+                ask,
+                staged,
+                unit,
+                test_recipe: plan::recipe_rev(recipe.as_bytes()),
+                change: change.as_ref(),
+                originals: &originals,
+                after,
+                asked: &lane.asked,
+            };
+            for platform in &target.platforms {
+                let on = match many {
+                    true => format!("{unit} {platform}"),
+                    false => platform.clone(),
+                };
+                let past = || {
+                    let past = gate.earlier(platform);
+                    past.map_or(String::new(), |why| format!(" ({why})"))
+                };
+                let state = match gate.state(self.hub.as_ref(), platform).await {
+                    Ok(state) => state,
+                    Err(e) if !many => return Err(e),
+                    Err(e) => {
+                        let e = of_target(unit, e);
+                        if e.downcast_ref::<Unmet>().is_some_and(Unmet::is_end) {
+                            return Err(e);
+                        }
+                        // The other proofs are asked for and shown all the same.
+                        waits.push(e.to_string());
+                        continue;
+                    }
+                };
+                match state {
+                    State::Pass(work) => {
+                        j.work.insert((unit.to_owned(), platform.clone()), work);
+                    }
+                    State::Testing(id) => {
+                        j.gating = true;
+                        waits.push(format!("{on}: tests of {id} not in"));
+                    }
+                    State::Building(id) => {
+                        j.gating = true;
+                        waits.push(format!("{on}: build {id} asked{}", past()));
+                    }
+                    State::Held(why) => {
+                        j.gating = true;
+                        j.held = Some(why);
+                        waits.push(format!("{on}: no build yet{}", past()));
+                    }
+                    State::Open(request) => {
+                        j.gating = true;
+                        j.open.push(*request);
+                        waits.push(format!("{on}: no build yet{}", past()));
+                    }
                 }
             }
+        }
+        if many && !waits.is_empty() {
+            // The status line can cut the list, never the count.
+            let all: usize = targets.iter().map(|t| t.platforms.len()).sum();
+            anyhow::bail!(
+                "{} of {all} proofs missing: {}",
+                waits.len(),
+                waits.join("; ")
+            );
         }
         ensure!(waits.is_empty(), "{}", waits.join("; "));
         Ok(())
@@ -1175,7 +1218,8 @@ impl Lander {
         place: (usize, usize),
     ) -> Result<Next> {
         let staged = judged.staged.take().context("nothing staged")?;
-        let unit = &judged.unit.as_ref().context("no gate unit")?.unit;
+        let unit = &judged.targets.first().context("no gate target")?.unit;
+        let scope: Vec<_> = judged.scope.iter().map(String::as_str).collect();
         let remotes = lane.remotes.as_ref().context("no Git remotes")?;
         let told = Cell::new(false);
         let held = || -> LocalBoxFuture<'_, Result<()>> {
@@ -1190,7 +1234,7 @@ impl Lander {
             events: &view.events,
             passed: &view.passed,
             settings: &s.landing,
-            scope: &[&judged.scope],
+            scope: &scope,
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
@@ -1198,6 +1242,7 @@ impl Lander {
             hold_labels: &|| self.settings.current().hold_labels,
             unit,
             rows: Some(&judged.rows),
+            checks: s.checks.as_deref(),
             work: &judged.work,
             revoked: &|_, _| false,
             news: &|| {

@@ -1,0 +1,366 @@
+//! The gate of the kit and of the contracts (hgl-ai#2695): each target on each
+//! platform, from real Git and the owner's rows, against played peers.
+use super::repository::{begin, set_up, with_text};
+use super::*;
+use std::collections::BTreeSet;
+
+const LINUX: &str = "['linux-x86_64']";
+const BOTH: &str = "['linux-x86_64','macos-arm64']";
+const ROWS: [(&str, &str); 5] = [
+    ("builder", BOTH),
+    ("contracts", LINUX),
+    ("demo", LINUX),
+    ("kit", BOTH),
+    ("next", BOTH),
+];
+/// Of a change of the kit: itself and every unit.
+const PROOFS: [(&str, &str); 7] = [
+    ("builder", "linux"),
+    ("builder", "macos"),
+    ("demo", "linux"),
+    ("kit", "linux"),
+    ("kit", "macos"),
+    ("next", "linux"),
+    ("next", "macos"),
+];
+
+fn rows(without: &str) -> String {
+    ROWS.iter()
+        .filter(|(target, _)| *target != without)
+        .map(|(target, on)| format!("[github.gate.demo.units.{target}]\nverdicts={on}\n"))
+        .collect()
+}
+
+/// A main with three units, the kit, the contracts and the plans of both, and a
+/// head that writes these files.
+async fn rig(files: &[&str]) -> Result<Rig> {
+    let mut r = Rig::new().await?;
+    let ws = r.primary.clone();
+    let mut base = unit_commit(&ws, &[], "", &[("a", "1\n")]).await?;
+    let mut there: Vec<(String, String)> = Vec::new();
+    for unit in ["builder", "demo", "next"] {
+        // No proof depends on what the change's own manifest says of platforms.
+        let manifest = format!("name='{unit}'\nplatforms=['linux-x86_64']\n");
+        for (file, text) in [
+            ("unit.toml", manifest.as_str()),
+            ("recipe.toml", TESTS),
+            ("tests.toml", TESTS),
+            ("Cargo.lock", "1\n"),
+        ] {
+            there.push((format!("units/{unit}/{file}"), text.into()));
+        }
+    }
+    for area in ["kit", "contracts"] {
+        let plan = format!("units/builder/plans/demo/{area}/tests.toml");
+        there.push((plan, TESTS.into()));
+    }
+    for path in ["kit/Cargo.toml", "kit/Cargo.lock", "contracts/a.json"] {
+        there.push((path.into(), "1\n".into()));
+    }
+    for (path, text) in &there {
+        base = with_text(&ws, &base, path, text).await?;
+    }
+    let mut head = base.clone();
+    for path in files {
+        head = with_text(&ws, &head, path, "2\n").await?;
+    }
+    for (name, to) in [(MAIN, &base), (SOURCE, &head), ("refs/pull/34/head", &head)] {
+        ws.run_checked(&["update-ref", name, to], None, None)
+            .await?;
+    }
+    r.staged = r.remote.stage(34, &base, &head, Time::UNIX_EPOCH).await?;
+    Ok(r)
+}
+
+/// Install the played `checks` and name it in the host's settings.
+fn install_checks(fleet: &Fleet) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let program = fleet.dir.path().join("checks");
+    std::fs::write(&program, include_str!("checks.sh"))?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+    let host = fleet.dir.path().join("host.toml");
+    let text = std::fs::read_to_string(&host)?;
+    Ok(std::fs::write(
+        &host,
+        format!("{text}checks='{}'\n", program.display()),
+    )?)
+}
+
+fn asked(fleet: &Fleet) -> Vec<(String, String)> {
+    let gates = fleet.gates.lock().unwrap();
+    let text = |m: &Message, key: &str| m.body[key].as_str().unwrap().to_owned();
+    let mut asked: Vec<_> = gates
+        .iter()
+        .map(|m| (text(m, "unit"), text(m, "platform")))
+        .collect();
+    asked.sort();
+    asked
+}
+
+fn proofs() -> Vec<(String, String)> {
+    PROOFS.map(|(unit, os)| (unit.into(), os.into())).into()
+}
+
+/// Whether a status says this on that line.
+fn says(hub: &MemoryHub, item: usize, what: &str) -> bool {
+    stated(hub, STATUS)
+        .iter()
+        .any(|m| row(m, item).1.contains(what))
+}
+
+#[tokio::test]
+async fn a_change_of_the_kit_lands_on_every_proof_and_rolls_nothing() -> Result<()> {
+    for files in [
+        &["kit/src/lib.rs"][..],
+        // Its dependencies, with the locks of the units that have them.
+        &["kit/Cargo.toml", "kit/Cargo.lock", "units/next/Cargo.lock"],
+    ] {
+        let (fleet, hub) = set_up(rig(files).await?, &rows(""), Work::Pass).await?;
+        install_checks(&fleet)?;
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+        assert!(stated(&hub, REFUSED).is_empty(), "{files:?}");
+        let event = &stated(&hub, LANDED)[0];
+        assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
+        assert_eq!(event.body["units"], json!([]));
+        assert_eq!(asked(&fleet), proofs());
+        for gate in fleet.gates.lock().unwrap().iter() {
+            assert_eq!(gate.body["full"], true);
+            assert_eq!(gate.body["base"], json!(fleet.rig.staged.main));
+        }
+        // The status names what is to be proved, the record what proved it.
+        let ready = stated(&hub, STATUS).pop().unwrap();
+        let named = ready.body["units"].as_array().unwrap().iter();
+        let named: Vec<_> = named.map(|u| u["unit"].as_str().unwrap()).collect();
+        assert_eq!(named, ["kit", "builder", "demo", "next"]);
+        let saved = fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+        assert_eq!(saved["attempt"]["unit"]["unit"], "kit");
+        let kept = saved["attempt"]["proofs"].as_array().unwrap();
+        assert_eq!(kept.len(), PROOFS.len());
+        let builds: BTreeSet<_> = kept.iter().map(|p| p["build"].as_u64()).collect();
+        assert_eq!(builds.len(), PROOFS.len());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// One Mac result is withheld. Then `main` moves, which leaves none.
+#[tokio::test]
+async fn one_missing_proof_of_the_kit_holds_main() -> Result<()> {
+    let rig = rig(&["kit/src/lib.rs"]).await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Without("next", "macos")).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || says(hub, 5, "1 of 7 proofs missing: next macos-arm64")
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub));
+    assert_eq!(asked(&fleet), proofs());
+    let main = &fleet.rig.staged.main;
+    assert_eq!(fleet.on(MAIN).await?, *main);
+    let ws = &fleet.rig.primary;
+    let moved = with_text(ws, main, "docs/a", "1\n").await?;
+    ws.run_checked(&["update-ref", MAIN, &moved], None, None)
+        .await?;
+    // The loops start again, as after a restart.
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || says(hub, 5, "7 of 7 proofs missing")
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub));
+    assert_eq!(fleet.on(MAIN).await?, moved);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pass_of_another_test_recipe_proves_no_target_of_the_kit() -> Result<()> {
+    let rig = rig(&["kit/src/lib.rs"]).await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Swapped("demo")).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub) || ended(hub) || says(hub, 5, "1 of 7 proofs missing: demo")
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub));
+    assert!(says(&hub, 5, "does not prove this gate"));
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// A failed proof of any target ends the ask.
+#[tokio::test]
+async fn a_failed_target_of_the_kit_ends_the_ask() -> Result<()> {
+    let rig = rig(&["kit/src/lib.rs"]).await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::TestsFail).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+    let refused = stated(&hub, REFUSED);
+    assert_eq!(refused[0].body["failure"], "build_failed");
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}
+
+/// Each holds the ask, without a gate, until the host or the owner puts it right.
+#[tokio::test]
+async fn an_unproved_inventory_asks_for_no_gate() -> Result<()> {
+    let other = Some("{\"areas\":[\"contracts\"],\"findings\":[]}");
+    for (units, installed, answer, said) in [
+        (rows("next"), true, None, "no row for next"),
+        (
+            rows("") + "[github.gate.demo.units.gone]\nverdicts=['linux-x86_64']\n",
+            true,
+            None,
+            "not in the tree: gone",
+        ),
+        (rows(""), false, None, "needs the installed checks"),
+        (rows(""), true, other, "see a change of contracts"),
+        (rows(""), true, Some("no JSON"), "could not judge"),
+    ] {
+        let rig = rig(&["kit/src/lib.rs"]).await?;
+        let (fleet, hub) = set_up(rig, &units, Work::Pass).await?;
+        if installed {
+            install_checks(&fleet)?;
+        }
+        let answered = fleet.dir.path().join("checks-answer");
+        if let Some(answer) = answer {
+            std::fs::write(&answered, answer)?;
+        }
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| !stated(hub, STATUS).is_empty()).await;
+        let status = stated(&hub, STATUS).pop().unwrap();
+        let (state, why) = row(&status, 1);
+        assert!(state != "holds" && why.contains(said), "{state}: {why}");
+        assert!(stated(&hub, REFUSED).is_empty() && asked(&fleet).is_empty());
+        Fleet::rows(fleet.dir.path(), &rows(""))?;
+        if !installed {
+            install_checks(&fleet)?;
+        }
+        if answer.is_some() {
+            std::fs::remove_file(&answered)?;
+        }
+        until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+        assert_eq!(stated(&hub, LANDED)[0].body["units"], json!([]));
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// The owner's row opens an area. Without it the ask ends, as before.
+#[tokio::test]
+async fn an_area_without_a_row_has_no_gate() -> Result<()> {
+    for (area, file) in [("kit", "kit/src/lib.rs"), ("contracts", "contracts/b.json")] {
+        let (fleet, hub) = set_up(rig(&[file]).await?, &rows(area), Work::Pass).await?;
+        install_checks(&fleet)?;
+        let (lander, running) = begin(&fleet).await?;
+        until(&lander, &hub, |hub| landed(hub) || ended(hub)).await;
+        let refused = stated(&hub, REFUSED);
+        let line = refused[0].body["line"].as_str().unwrap();
+        assert!(line.contains(&format!("no gate yet for {area}/")), "{line}");
+        assert!(asked(&fleet).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+const STEP: &str = "read-3-7-demo-12";
+
+/// A turn of a seat that writes nothing, with the note that it took in.
+fn turn(example: &str, seat: Value, role: &str, note: Value) -> Draft {
+    let mut event: Value = serde_json::from_str(example).unwrap();
+    let body = &mut event["body"];
+    body["id"] = json!(format!("20261219T083000Z-host-a-{role}-demo-12-1-1"));
+    body["seat"] = seat;
+    body["role"] = json!(role);
+    body["can_write"] = json!(false);
+    body["notes"] = json!([note]);
+    let phase = body["phase"].as_str().unwrap().to_owned();
+    Draft::new("evt.bridge.turn", body.take())
+        .v(2)
+        .id(format!("{role}-{phase}"))
+        .about(About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        })
+}
+
+#[tokio::test]
+async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> Result<()> {
+    let started =
+        include_str!("../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/started.json");
+    let ended_turn =
+        include_str!("../../../../contracts/bridge/evt.bridge.turn.v2.examples/ok/ended.json");
+    let rig = rig(&["contracts/b.json"]).await?;
+    let (fleet, hub) = set_up(rig, &rows(""), Work::Pass).await?;
+    install_checks(&fleet)?;
+    let facts = fleet.facts().await?;
+    let (lander, running) = begin(&fleet).await?;
+    let over = |hub: &MemoryHub| landed(hub) || ended(hub);
+    until(&lander, &hub, |hub| {
+        over(hub) || says(hub, 1, "the designer's read of the contract")
+    })
+    .await;
+    assert!(!over(&hub) && asked(&fleet).is_empty());
+
+    let review = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+    let mut review = review.unwrap().clone();
+    let bridge = fleet.hub("bridge.host-a");
+    let designer = json!({"kind":"topic","name":"designer","repo":"demo","issue":12});
+    let seat = serde_json::from_value(designer.clone())?;
+    let done = Draft::new("evt.roles.done", json!({"text":"The contract is right."}))
+        .v(2)
+        .id("designer-done")
+        .about(About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            pr: Some(34),
+            head: Some(fleet.rig.staged.head.clone()),
+            step: Some(STEP.into()),
+            ..Default::default()
+        })
+        .from_parts(seat, "designer");
+    bridge.publish(done).await?;
+    let note = json!({"id":format!("note-{STEP}"),"seq":19,"kind":"assign","from":"coordinator"});
+    bridge
+        .publish(turn(ended_turn, designer, "designer", note))
+        .await?;
+    // The review that was there began before the read.
+    until(&lander, &hub, |hub| {
+        over(hub) || says(hub, 2, "not begun after the designer's read")
+    })
+    .await;
+    assert!(!over(&hub) && asked(&fleet).is_empty());
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+
+    let note = json!({"id":"note-review","seq":21,"kind":"review","from":"coordinator"});
+    let reviewer = review.body["reviewer"].clone();
+    bridge
+        .publish(turn(started, reviewer, "reviewer", note))
+        .await?;
+    review.body["receipt_checkout"]["request"] = json!(21);
+    bridge
+        .publish(jetstream::draft(&review).id("later-review"))
+        .await?;
+    until(&lander, &hub, over).await;
+    assert!(stated(&hub, REFUSED).is_empty());
+    let event = &stated(&hub, LANDED)[0];
+    assert_eq!(fleet.on(MAIN).await?, event.body["merge"]["merge_commit"]);
+    assert_eq!(event.body["units"], json!([]));
+    let gates = vec![("contracts".to_owned(), "linux".to_owned())];
+    assert_eq!(asked(&fleet), gates);
+    // The receiver compares the places of the read too.
+    let attempt = attempts(&fleet.rig.primary)[0].to_string();
+    for kind in ["evt.roles.done", "evt.roles.blocked"] {
+        assert!(attempt.contains(kind), "{attempt}");
+    }
+    let saved = fleet.hub("lander").doc_get(KEY).await?.unwrap().value;
+    assert_eq!(saved["attempt"]["read"]["step"], STEP);
+    running.stop().await?;
+    Ok(())
+}

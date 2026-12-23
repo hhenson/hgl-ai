@@ -15,13 +15,24 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct GateUnit {
     pub unit: String,
     pub platforms: Vec<String>,
+}
+
+/// The work that proved one target on one platform: its EVT places and the
+/// revision of each record behind them.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+struct Proof {
+    unit: String,
+    platform: String,
+    build: u64,
+    verdict: u64,
+    records: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -33,7 +44,15 @@ pub struct Record {
     pub mark: String,
     /// The attempt's own name, in its mark commit and in the forge's log.
     pub nonce: String,
+    /// What changed. The landed event names it, if it is a unit.
     pub unit: GateUnit,
+    /// All that was proved, which can be more than what changed. A record from
+    /// before this field has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proofs: Vec<Proof>,
+    /// The designer's read, of a change of the contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<crate::contract_read::Read>,
     pub review: Judgement,
     state: State,
 }
@@ -69,6 +88,22 @@ impl Record {
             })
     }
 
+    /// Each target on each platform once, with the changed one on all of its own.
+    fn valid_proofs(&self) -> bool {
+        let named: BTreeSet<_> = self.proofs.iter().map(|p| (&p.unit, &p.platform)).collect();
+        let changed = &self.unit;
+        self.proofs.is_empty()
+            || named.len() == self.proofs.len()
+                && self
+                    .proofs
+                    .iter()
+                    .all(|p| p.build > 0 && p.verdict > p.build && !p.records.is_empty())
+                && changed
+                    .platforms
+                    .iter()
+                    .all(|platform| named.contains(&(&changed.unit, platform)))
+    }
+
     fn outstanding(&self) -> bool {
         matches!(self.state, State::Dispatched | State::Landed)
     }
@@ -93,6 +128,7 @@ impl Record {
                 && [&s.merge, &s.main, &s.head, &s.tree, &self.mark]
                     .iter()
                     .all(|id| crate::git::full_head(id))
+                && self.valid_proofs()
                 && self.valid_success(),
             "invalid landing record"
         );
@@ -103,7 +139,7 @@ impl Record {
 
 mod gate;
 mod landed;
-pub use gate::{Asked, Gate, Work};
+pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
@@ -547,7 +583,9 @@ impl Journal {
             mark,
             nonce: hub::new_id(),
             review: decision.review.clone(),
-            unit: decision.unit.clone(),
+            unit: decision.changed()?.clone(),
+            proofs: decision.proofs(),
+            read: decision.read.clone(),
             state: State::Dispatched,
         };
         record.validate(&self.repo)?;

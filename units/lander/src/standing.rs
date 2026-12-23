@@ -88,6 +88,18 @@ pub(crate) fn not_run(why: String) -> Unmet {
     }
 }
 
+/// The same reason, of this one of several targets.
+pub(crate) fn of_target(unit: &str, e: anyhow::Error) -> anyhow::Error {
+    match e.downcast::<Unmet>() {
+        Ok(unmet) => Unmet {
+            why: format!("{unit} {}", unmet.why),
+            ..unmet
+        }
+        .into(),
+        Err(e) => anyhow::anyhow!("{unit} {e:#}"),
+    }
+}
+
 /// Missing, at another item than the one being judged.
 pub(crate) fn on(item: usize, why: impl Into<String>) -> anyhow::Error {
     Unmet {
@@ -257,7 +269,7 @@ impl Standing {
         &self,
         ask: &LandAsk,
         main: Option<&str>,
-        unit: Option<&GateUnit>,
+        units: &[GateUnit],
         place: (usize, usize),
     ) -> Value {
         let rows: Vec<_> = (1..=9)
@@ -308,8 +320,8 @@ impl Standing {
             "request":ask.request,
             "queue":{"place":place.0,"of":place.1}
         });
-        if let Some(unit) = unit {
-            body["units"] = json!([unit]);
+        if !units.is_empty() {
+            body["units"] = json!(units);
         }
         if let Some(review) = &self.review {
             body["review"] = review.clone();

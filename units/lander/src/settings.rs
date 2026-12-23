@@ -176,6 +176,10 @@ pub struct Settings {
     pub forge: Remote,
     /// The second host, which holds the staged merge.
     pub mirror: Remote,
+    /// The installed `hgl-ai-checks`. Without it no change of the kit or of the
+    /// contracts has a gate.
+    #[serde(default)]
+    pub checks: Option<PathBuf>,
     /// A pull request with one of these labels does not land. In whatever case.
     #[serde(default = "hold_labels")]
     pub hold_labels: Vec<String>,
@@ -201,6 +205,10 @@ impl Settings {
         );
         without_secret(&settings.forge.url).context("forge")?;
         without_secret(&settings.mirror.url).context("mirror")?;
+        ensure!(
+            settings.checks.as_ref().is_none_or(|p| p.is_absolute()),
+            "checks is not an absolute path"
+        );
         // Other names can be set, but no setting lets a held change land.
         ensure!(
             !settings.hold_labels.is_empty()
@@ -307,6 +315,21 @@ mod tests {
             write(&format!("hold_labels={bad}\n"))?;
             assert_eq!(live.current().hold_labels, ["wait"], "{bad}");
             assert!(live.shown().1.is_some(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_checks_program_is_named_by_an_absolute_path() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        for (line, good) in [
+            ("", true),
+            ("checks='/opt/checks'\n", true),
+            ("checks='checks'\n", false),
+            ("checks=''\n", false),
+        ] {
+            std::fs::write(file.path(), format!("{FILE}{line}"))?;
+            assert_eq!(Settings::read(file.path()).is_ok(), good, "{line}");
         }
         Ok(())
     }

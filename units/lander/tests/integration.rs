@@ -300,7 +300,7 @@ use hgl_ai_kit::hub::memory::MemoryHub;
 use hgl_ai_lander::{
     attempt::{Attempt, Bound, By, Evidence, Land},
     evidence::{Checked, Target},
-    journal::{Asked, Gate, Journal, Work},
+    journal::{Asked, Gate, Journal, Work, Works},
     queue::Withdrawal,
     review_facts::MainFact,
     review_judge::judge,
@@ -315,7 +315,7 @@ struct Peers {
     events: Vec<Message>,
     settings: tempfile::NamedTempFile,
     asked: Asked,
-    work: std::collections::BTreeMap<String, Work>,
+    work: Works,
     /// What the played adaptor reads: the events of the last gate.
     given: Arc<std::sync::Mutex<Vec<Message>>>,
     adaptor: adaptor::Adaptor,
@@ -340,6 +340,7 @@ impl Peers {
             hold_labels: &|| HOLD_LABELS.to_vec(),
             unit: "demo",
             rows: None,
+            checks: None,
             work: &self.work,
             revoked: &|_, _| false,
             news: &|| false,
@@ -474,7 +475,7 @@ async fn gate_inputs<'a>(
         "[landing]\noverriders=[]\n[github.gate.demo]\ntier3_paths=[]\n[github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n",
     )?;
     let work = [(
-        "linux-x86_64".into(),
+        ("demo".into(), "linux-x86_64".into()),
         Work {
             build: 7,
             verdict: 8,

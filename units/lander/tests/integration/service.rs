@@ -15,6 +15,7 @@ use hgl_ai_lander::{
 use std::sync::Mutex;
 
 mod attempt;
+mod matrix;
 mod repository;
 
 pub(super) const LANDED: &str = "evt.lander.landed";
@@ -138,6 +139,10 @@ pub(super) enum Work {
     /// Passes by this plan of this `tests.toml`: each step, and whether its
     /// `on` leaves it out.
     Planned(&'static str, &'static [(&'static str, bool)]),
+    /// Passes all but this target on this system, which stays silent.
+    Without(&'static str, &'static str),
+    /// Passes, with another test recipe for this target.
+    Swapped(&'static str),
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -448,7 +453,12 @@ async fn play_gate(
             .is_some();
         builder.answer(&m, reply.body(&m.env.id)).await?;
         delivery.ack().await?;
-        if !known && work != Work::Silent {
+        let silent = match work {
+            Work::Silent => true,
+            Work::Without(unit, os) => m.body["unit"] == unit && m.body["platform"] == os,
+            _ => false,
+        };
+        if !known && !silent {
             answer_gate(builder.as_ref(), tester.as_ref(), work, &m, &id, &tree).await?;
         }
     }
@@ -482,7 +492,7 @@ async fn answer_gate(
         "../../../../contracts/builder/evt.builder.built.v2.examples/ok/gate.json"
     ))?;
     let mut built = example["body"].clone();
-    for k in ["id", "repo", "head", "unit"] {
+    for k in ["id", "repo", "head", "unit", "platform", "arch"] {
         built[k] = m.body[k].clone();
     }
     built["base_sha"] = m.body["base"].clone();
@@ -537,10 +547,17 @@ async fn answer_gate(
     run["asked"]["event"]["build"] = json!(id);
     run["asked"]["event"]["unit"] = built["unit"].clone();
     run["asked"]["event"]["id"] = json!(format!("built-{id}"));
-    for k in ["repo", "head", "unit", "base_sha", "tree"] {
+    for k in [
+        "repo", "head", "unit", "base_sha", "tree", "platform", "arch",
+    ] {
         run[k] = built[k].clone();
     }
     run["recipe_rev"] = json!(recipe_rev(tests));
+    if let Work::Swapped(unit) = work
+        && run["unit"] == unit
+    {
+        run["recipe_rev"] = json!(recipe_rev("another recipe"));
+    }
     if let Some(rows) = ran {
         run["steps"] = rows;
         run["test_plan"] = built["test_plan"].clone();

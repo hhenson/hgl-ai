@@ -33,14 +33,19 @@ const FACTS: [&str; 11] = [
     "evt.tester.verdict",
 ];
 const NOT_RUN: &str = "evt.tester.not_run";
+/// The designer's word on a contract. Only a change of the contracts rests on it.
+const READS: [&str; 2] = ["evt.roles.done", "evt.roles.blocked"];
 
-/// The kinds that a landing rests on, each a subject of EVT.
-pub(crate) fn kinds() -> impl Iterator<Item = &'static str> {
-    FACTS.into_iter().chain([NOT_RUN])
+/// The kinds that a landing rests on, each a subject of EVT. `contracts`: it
+/// changes them.
+pub(crate) fn kinds(contracts: bool) -> impl Iterator<Item = &'static str> {
+    let reads = READS.into_iter().filter(move |_| contracts);
+    FACTS.into_iter().chain([NOT_RUN]).chain(reads)
 }
 
 pub fn is_fact(m: &Message) -> bool {
-    FACTS.contains(&m.env.kind.as_str()) || m.env.kind == NOT_RUN
+    let kind = m.env.kind.as_str();
+    FACTS.contains(&kind) || kind == NOT_RUN || READS.contains(&kind)
 }
 
 /// Whether a fact can bear on this change. One that names other work only
