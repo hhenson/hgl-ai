@@ -9,6 +9,9 @@ const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
+    // No worker of the copy runs here, and nothing can be written at this place.
+    let place = Some("/dev/null/copy".into());
+    let find = find::Texts::new(vec![repo.clone()], place, FindFigures::default(), None);
     let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
         docs: risk::Documents::new(&repos, Figures::default(), None),
@@ -16,7 +19,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
         receipts: receipts::Receipts::new(ReceiptFigures::default(), None),
-        find: find::Texts::new(vec![], None, FindFigures::default(), None),
+        find,
         later: Default::default(),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
