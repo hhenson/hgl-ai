@@ -12,9 +12,12 @@ use std::path::Path;
 
 use serde_json::Value;
 
+/// The CLI's saved login in its configuration directory.
+pub(super) const FILE: &str = ".credentials.json";
+
 /// Whether the login's directory holds a saved Claude login.
 pub fn present(dir: &Path) -> bool {
-    let v = json(&dir.join(".credentials.json"));
+    let v = json(&dir.join(FILE));
     token(&v["claudeAiOauth"]["accessToken"]) || token(&v["claudeAiOauth"]["refreshToken"])
 }
 
@@ -29,10 +32,15 @@ fn json(path: &Path) -> Value {
 }
 
 pub(crate) fn read(path: &Path) -> Option<Vec<u8>> {
+    read_with(path, 0)
+}
+
+/// [`read`] with more flags of open(2).
+pub(super) fn read_with(path: &Path, flags: i32) -> Option<Vec<u8>> {
     const LIMIT: u64 = 256 * 1024;
     let mut opts = OpenOptions::new();
     opts.read(true);
-    opts.custom_flags(libc::O_NONBLOCK);
+    opts.custom_flags(libc::O_NONBLOCK | flags);
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > LIMIT {

@@ -5,15 +5,15 @@
 //! A binding's directory (`where`) is the CLI's configuration directory for that
 //! binding's runs (`CLAUDE_CONFIG_DIR`). The CLI keeps a session there as
 //! `projects/<the cwd, each character not a letter or a digit as ->/<id>.jsonl`. The
-//! login's saved credentials are the login directory's: the binding's directory links
-//! to them, so a binding signs in as its login and keeps no other binding's session.
+//! login's saved credentials are the login directory's: the binding's directory holds a
+//! copy (`renewal`), so a binding signs in as its login and keeps no other binding's
+//! session.
 //! Beside the CLI's files the adaptor keeps the session's tag, `hgl-session.json`: its
 //! name (`<model>-[<serves>]`), its id, its model and the CLI's version. That is the
 //! session's, under the account's login; nothing of a seat.
 //!
-//! What #2450's probes of the real CLI settle is open here: whether the CLI writes its
-//! refreshed credentials through the link, and that `--resume` finds a session moved
-//! into the project directory of the run's cwd. The stand-in of the integration tier
+//! What #2450's probes of the real CLI settle is open here: that `--resume` finds a session
+//! moved into the project directory of the run's cwd. The stand-in of the integration tier
 //! behaves as this module expects.
 
 use std::io::Write as _;
@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::{auth, renewal};
 use hgl_ai_kit::adaptor::binding::Binding;
 use hgl_ai_kit::adaptor::login::{binding_dir, forgotten_mark, private_dir};
 use hgl_ai_kit::adaptor::stamp::sha256_hex;
@@ -85,14 +86,13 @@ pub fn project_name(cwd: &Path) -> String {
         .collect()
 }
 
-/// The binding's directory, made ready for a run: private, and linked to the login's
-/// saved credentials.
+/// The binding's directory, made ready for a run: private, and with a copy of
+/// the login's saved credentials.
 pub fn prepare(login: &Path, b: &Binding) -> std::io::Result<PathBuf> {
     let dir = binding_dir(login, b);
     private_dir(&dir)?;
-    let link = dir.join(".credentials.json");
-    if std::fs::symlink_metadata(&link).is_err() {
-        std::os::unix::fs::symlink(login.join(".credentials.json"), &link)?;
+    if std::fs::symlink_metadata(dir.join(auth::FILE)).is_err() {
+        renewal::gather(login)?;
     }
     Ok(dir)
 }

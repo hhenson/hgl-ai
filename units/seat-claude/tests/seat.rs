@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 mod examples;
 mod real;
+mod renewal;
 mod support;
 
 const OPUS: &str = "claude-opus-5-5";

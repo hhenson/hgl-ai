@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use super::command::{TurnInput, command};
 use super::parser::Parser;
 use super::session::{self, Tag};
-use super::{Config, SECRET_KEYS, UNATTENDED};
+use super::{Config, SECRET_KEYS, UNATTENDED, auth, renewal};
 use hgl_ai_kit::adaptor::binding::{Binding, account_ok, model_ok};
 use hgl_ai_kit::adaptor::capture::{Capture, Captured};
 use hgl_ai_kit::adaptor::login::{LoginError, binding_dir, private_dir};
@@ -135,7 +135,10 @@ pub fn check(cfg: &Config, a: &Args) -> Result<Ready, String> {
         Err(LoginError::Missing(_)) => return Err(format!("no login for the account {account}")),
         Err(e) => return Err(format!("the login of {account}: {e}")),
     };
-    if !super::auth::present(&login) {
+    // In a run's sandbox only the binding's own copy can be read.
+    let signed_in = login.join(auth::FILE).exists()
+        && (auth::present(&login) || auth::present(&binding_dir(&login, &binding)));
+    if !signed_in {
         return Err(format!("the login of {account} is not signed in"));
     }
     Ok(Ready {
@@ -173,7 +176,22 @@ pub fn cannot_start(why: &str) -> Value {
 }
 
 /// Send progress as it arrives and return the success flag and final result to the kit.
-pub async fn run(
+/// A sign-in that the CLI renews reaches the login here, or from a sandbox by the next
+/// `where`, `usage` or `forget` of the login ([`renewal`]).
+pub async fn run(cfg: &Config, r: &Ready, prompt: &[u8], out: impl FnMut(&Value)) -> (bool, Value) {
+    let said = |settled: std::io::Result<()>| match settled {
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => {
+            tracing::warn!("the login's sign-in: {e}");
+        }
+        _ => {}
+    };
+    said(renewal::settle(cfg, &r.login, renewal::now()).await);
+    let ended = turn(cfg, r, prompt, out).await;
+    said(renewal::gather(&r.login));
+    ended
+}
+
+async fn turn(
     cfg: &Config,
     r: &Ready,
     prompt: &[u8],
