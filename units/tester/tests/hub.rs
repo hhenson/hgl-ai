@@ -15,6 +15,10 @@ use std::{
     process::{Child, Command},
     sync::Arc,
 };
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::unix::pipe,
+};
 
 #[allow(dead_code)]
 #[path = "support/examples.rs"]
@@ -48,8 +52,27 @@ fn daemon(
 ) -> Daemon {
     let place = |name: &str| dir.join(name);
     fs::write(place("key"), live.credential(identity).render()).unwrap();
-    fs::write(place("cap"), include_str!("support/cap")).unwrap();
-    fs::set_permissions(place("cap"), fs::Permissions::from_mode(0o755)).unwrap();
+    // A tester that runs here already reads it.
+    if !place("cap").exists() {
+        // As the real cap, it ends all that it started. It leads their session.
+        let (one, all) = (r#"'kill "$child""#, r#"'trap "" TERM; kill 0"#);
+        let double = include_str!("support/cap").replace(one, all);
+        assert!(double.contains(all));
+        fs::write(place("double"), double).unwrap();
+        // The tester starts cap with SIGTERM ignored. Cap then sets a handler of
+        // its own, which a shell cannot.
+        let env = match cfg!(target_os = "linux") {
+            true => "env --default-signal=TERM",
+            false => "",
+        };
+        let double = place("double");
+        let cap = format!(
+            "#!/bin/sh\nexec {env} /bin/sh '{}' \"$@\"\n",
+            double.display()
+        );
+        fs::write(place("cap"), cap).unwrap();
+        fs::set_permissions(place("cap"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
     fs::write(
         place("settings.toml"),
         format!(
@@ -61,7 +84,8 @@ fn daemon(
         ),
     )
     .unwrap();
-    let log = fs::File::create(place("log")).unwrap();
+    let mut log = fs::OpenOptions::new();
+    let log = log.create(true).append(true).open(place("log")).unwrap();
     let program = Command::new(program())
         .args(["test", "serve"])
         .env("HGL_AI_HOST_FILE", place("settings.toml"))
@@ -260,73 +284,257 @@ async fn two_testers_test_each_build_once_and_answer_each_request_once() {
     .await;
 }
 
-/// hgl-ai#4091: the service manager stops the program while a test runs.
-#[tokio::test]
-async fn a_sigterm_lets_the_running_test_finish_and_then_ends_the_program() {
-    guarded(async {
+type Events = hgl_ai_kit::Deliveries;
+/// Both ends, held open.
+type Fifo<R> = (R, fs::File);
+
+/// One host whose builds have a test that says when it runs and waits for a word.
+struct Site {
+    live: LaidOut,
+    root: PathBuf,
+    /// The contracts' files.
+    _contracts: examples::Examples,
+    dir: tempfile::TempDir,
+    /// The test reads a line here before it ends, and has written one there.
+    gate: Fifo<pipe::Receiver>,
+    reached: Fifo<BufReader<pipe::Receiver>>,
+    builder: Arc<NatsHub>,
+    operator: NatsHub,
+    results: Events,
+    starts: Events,
+    ups: Events,
+    serving: tokio::task::JoinHandle<()>,
+}
+impl Drop for Site {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+impl Site {
+    async fn new() -> Self {
         let contracts = examples::Examples::new();
         let [root] = contracts.roots();
         let layout = Layout::read(&root).unwrap();
         let live = LaidOut::start(&layout, &["tester", "builder", "operator"]).await;
-        let example = |path: &str| -> Value {
-            serde_json::from_slice(&fs::read(root.join("builder").join(path)).unwrap()).unwrap()
-        };
-        let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
-        let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
-
         let dir = tempfile::tempdir().unwrap();
-        // The packed test ends once this has a line. Open at both ends, so that
-        // neither side waits for the other to open.
-        let gate = dir.path().join("gate");
-        let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
-        // SAFETY: a valid path that ends in NUL.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let mut both = fs::OpenOptions::new();
-        let mut line = both.read(true).write(true).open(&gate).unwrap();
+        let fifo = |name: &str| {
+            let place = dir.path().join(name);
+            let path = std::ffi::CString::new(place.to_str().unwrap()).unwrap();
+            // SAFETY: a valid path that ends in NUL.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            // Open at both ends, so that neither side waits for the other to open.
+            let end = pipe::OpenOptions::new().open_receiver(&place).unwrap();
+            (
+                end,
+                fs::OpenOptions::new().write(true).open(&place).unwrap(),
+            )
+        };
+        let (gate, reached) = (fifo("gate"), fifo("reached"));
+        // Each test fails if the one before it still runs.
         let mut pack = packed();
         pack[1].1 = format!(
-            "#!/bin/sh\nread line <'{}'\necho 'test packed ... ok'\n",
-            gate.display()
+            "#!/bin/sh\ncd '{}' || exit 1\n\
+             if [ -e pid ] && kill -0 \"$(cat pid)\"; then echo 'test packed ... FAILED'; exit 1; fi\n\
+             echo $$ >pid\necho up >reached\nread line <gate\necho 'test packed ... ok'\n",
+            dir.path().display()
         );
-
         let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
         let serving = tokio::spawn(serve_artifacts(builder.clone(), pack));
         let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
-        let mut results = operator
-            .consume(
-                "results",
-                &["evt.tester.verdict", "evt.tester.not_run"].map(String::from),
-            )
-            .await
-            .unwrap();
-        let mut starts = operator
-            .consume("starts", &["evt.tester.run".into()])
-            .await
-            .unwrap();
-        let mut daemon = daemon(&live, "tester", "test-a", dir.path(), &root, "");
-
-        let id = "20261219-090500-ab12cd";
-        build(&builder, &event, &record, id).await;
-        let started = starts.next().await.unwrap().unwrap();
-        started.ack().await.unwrap();
-        let run = started.message.as_ref().unwrap().body["run"].clone();
-        let run = run.as_str().unwrap();
-        let mut rows = operator
-            .doc_watch(&format!("doc.tester.run.{run}"))
-            .await
-            .unwrap();
-        while rows.next().await.unwrap().unwrap().value["steps"][0]["status"] != "running" {}
-
-        let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
-        // SAFETY: the test has not waited for this child, so the pid is its own.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-        std::io::Write::write_all(&mut line, b"go\n").unwrap();
+        let read = async |name, kinds: &[&str]| {
+            let kinds: Vec<_> = kinds.iter().map(|k| k.to_string()).collect();
+            operator.consume(name, &kinds).await.unwrap()
+        };
+        Self {
+            results: read("results", &["evt.tester.verdict", "evt.tester.not_run"]).await,
+            starts: read("starts", &["evt.tester.run"]).await,
+            ups: read("ups", &["evt.tester.up"]).await,
+            live,
+            root,
+            _contracts: contracts,
+            dir,
+            gate,
+            reached: (BufReader::new(reached.0), reached.1),
+            builder,
+            operator,
+            serving,
+        }
+    }
+    /// Start the program and wait until it is up. Its `id` tells it from others.
+    async fn start(&mut self) -> (Daemon, Value) {
+        let dir = self.dir.path();
+        let daemon = daemon(&self.live, "tester", "test-a", dir, &self.root, "");
+        (daemon, next(&mut self.ups).await["id"].clone())
+    }
+    async fn build(&self, id: &str) {
+        let example = |path: &str| -> Value {
+            let file = self.root.join("builder").join(path);
+            serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+        };
+        let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
+        let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
+        build(&self.builder, &event, &record, id).await;
+    }
+    /// The next run, once its test program runs.
+    async fn running(&mut self) -> String {
+        // A run also says when it has ended.
+        let run = loop {
+            let event = next(&mut self.starts).await;
+            if event["event"] == "started" {
+                break event["run"].as_str().unwrap().to_owned();
+            }
+        };
+        self.reached.0.read_line(&mut String::new()).await.unwrap();
+        run
+    }
+    /// Let one test go on to its end.
+    fn go(&mut self) {
+        std::io::Write::write_all(&mut self.gate.1, b"go\n").unwrap();
+    }
+    /// The health of the process that came up as `id`, asked for as deploy does:
+    /// another can answer, and one that stops can take a request with it.
+    async fn health(&self, id: &Value) -> Value {
+        loop {
+            let until = chrono::Utc::now() + chrono::Duration::seconds(3);
+            let ask = Draft::new("req.tester.health", json!({}));
+            let Answer::Reply(m) = self.operator.request(ask, until).await.unwrap() else {
+                continue;
+            };
+            let value = Reply::of(&m.body).unwrap().1.value.unwrap();
+            if value["id"] == *id {
+                return value;
+            }
+        }
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.path().join("log")).unwrap()
+    }
+    async fn ended(&self, mut daemon: Daemon) {
         let ended = tokio::task::spawn_blocking(move || daemon.0.wait().unwrap());
         let ended = ended.await.unwrap();
-        let log = fs::read_to_string(dir.path().join("log")).unwrap();
-        assert!(ended.success(), "{ended}: {log}");
-        assert_eq!(passed(&mut results, id).await, run);
-        serving.abort();
+        assert!(ended.success(), "{ended}: {}", self.log());
+    }
+}
+
+async fn next(events: &mut Events) -> Value {
+    let d = events.next().await.unwrap().unwrap();
+    d.ack().await.unwrap();
+    d.message.as_ref().unwrap().body.clone()
+}
+
+fn sigterm(daemon: &Daemon) {
+    let pid = libc::pid_t::try_from(daemon.0.id()).unwrap();
+    // SAFETY: the test has not waited for this child, so the pid is its own.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+}
+
+fn is_standby(health: &Value) -> bool {
+    let checks = health["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| c["level"] == "ok"), "{health}");
+    checks.iter().any(|c| c["name"] == "standby")
+}
+
+const BUILDS: [&str; 2] = ["20261219-090500-ab12cd", "20261219-090501-ab12cd"];
+
+/// hgl-ai#4091: the service manager stops the program while a test runs.
+#[tokio::test]
+async fn a_sigterm_lets_the_running_test_finish_and_then_ends_the_program() {
+    guarded(async {
+        let mut site = Site::new().await;
+        let (daemon, _) = site.start().await;
+        site.build(BUILDS[0]).await;
+        let run = site.running().await;
+        sigterm(&daemon);
+        site.go();
+        site.ended(daemon).await;
+        assert_eq!(passed(&mut site.results, BUILDS[0]).await, run);
+    })
+    .await;
+}
+
+/// hgl-ai#4091: a roll while a test runs.
+#[tokio::test]
+async fn in_a_roll_the_old_tester_ends_its_test_and_the_new_one_runs_the_next() {
+    guarded(async {
+        let mut site = Site::new().await;
+        let (old, id) = site.start().await;
+        site.build(BUILDS[0]).await;
+        let first = site.running().await;
+        assert!(!is_standby(&site.health(&id).await));
+
+        // A roll that is taken back ends the standby and leaves the old one alone.
+        let (undone, id) = site.start().await;
+        assert!(is_standby(&site.health(&id).await));
+        sigterm(&undone);
+        site.ended(undone).await;
+
+        let (new, id) = site.start().await;
+        assert!(is_standby(&site.health(&id).await));
+        // The old one still takes builds, and answers what the standby does not.
+        site.build(BUILDS[1]).await;
+        let mut rows = site
+            .operator
+            .doc_watch_all("doc.tester.run.")
+            .await
+            .unwrap();
+        let second = loop {
+            let row = rows.next().await.unwrap().unwrap().value;
+            if row["build"] == BUILDS[1] {
+                break row["id"].clone();
+            }
+        };
+        let until = chrono::Utc::now() + chrono::Duration::seconds(120);
+        let log = Draft::new("req.tester.log", json!({"id":first,"step":"unit"}));
+        let log = site.operator.request(log, until).await.unwrap();
+        assert!(matches!(log, Answer::Reply(_)));
+
+        sigterm(&old);
+        assert!(is_standby(&site.health(&id).await));
+        let name = format!("doc.tester.run.{}", second.as_str().unwrap());
+        let row = site.operator.doc_get(&name).await.unwrap().unwrap().value;
+        assert_eq!(row["status"], "queued", "{row}");
+        site.go();
+        site.ended(old).await;
+        assert_eq!(passed(&mut site.results, BUILDS[0]).await, first);
+
+        assert_eq!(site.running().await, second);
+        assert!(!is_standby(&site.health(&id).await));
+        site.go();
+        assert_eq!(passed(&mut site.results, BUILDS[1]).await, second);
+        sigterm(&new);
+        site.ended(new).await;
+    })
+    .await;
+}
+
+/// hgl-ai#4091: a roll that is taken back kills the new tester, but not its test.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_start_after_a_kill_ends_the_test_that_was_left_before_the_next_one() {
+    guarded(async {
+        let mut site = Site::new().await;
+        let (old, _) = site.start().await;
+        let (mut new, id) = site.start().await;
+        assert!(is_standby(&site.health(&id).await));
+        sigterm(&old);
+        site.ended(old).await;
+        site.build(BUILDS[0]).await;
+        let cut = site.running().await;
+        new.0.kill().unwrap();
+        new.0.wait().unwrap();
+
+        // The packed test itself fails if the one before it still runs.
+        let (_last, _) = site.start().await;
+        site.build(BUILDS[1]).await;
+        let lost = next(&mut site.results).await;
+        assert_eq!(
+            (&lost["id"], &lost["build"]),
+            (&json!(cut), &json!(BUILDS[0]))
+        );
+        site.running().await;
+        site.go();
+        passed(&mut site.results, BUILDS[1]).await;
     })
     .await;
 }
