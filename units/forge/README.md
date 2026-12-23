@@ -113,8 +113,8 @@ changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
 refused before creation. An HTTP 200 that is not the answer asked for,
 such as a proxy's error page, a truncated body or a missing count, proves
-nothing and is retried. The v2 branch cases use all states here because
-even a closed PR spends the branch. The comparison cases cover range
+nothing and is retried. A PR of the branch in any state counts, because
+even a closed one spends the branch. The comparison cases cover range
 parents and recursive trees. Merge commit verification, statuses
 and root-only reads are outside this slice.
 
@@ -132,7 +132,7 @@ replies and server or gateway failures that may follow creation.
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
 number and current PR fields. The start finds one that closed meanwhile the
-same way, and publishes its closure. An empty list cannot rule out an in-flight
+same way, and publishes its closure. No answer can rule out an in-flight
 write. A crash before sending or before recording a rejection requires
 operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
@@ -220,11 +220,21 @@ PR. The rows of the newest page are read again, since a row can appear
 late. If the read limit comes before the saved place, the timeline must
 show no closure since then and no push that the feed rows do not explain.
 A PR that was bound before this place was saved needs one full read.
+Rows that arrive during a read do not end it. A read with no saved place ends
+at the PR's creation if the PR's own row is missing, and at the creation of its
+task if the branch has no earlier row. A task's branch must not be older.
+
+Ready asks the forge for the PR by base and branch, which also finds a closed
+one. If that finds none, it reads the PR by its saved number. The forge names only
+one, so Ready also reads the list, newest first, for a second PR or one to another
+base. It ends at the saved number or, without one, at the task's own number. So it
+reads one page for each 50 PRs made since then, whatever the repository's age. A
+PR made during the read does not end it (#4211).
 
 Both histories can lag the live branch. Tracking starts on the claimed
 branch even if a scan or hook published the opening before the first
 binding. Until the PR is verified, Ready saves exact task branch tips
-on the create claim before listing PRs, even if the create reply supplied
+on the create claim before looking for the PR, even if the create reply supplied
 a number. A create response with identical head and base establishes
 an empty opening. Forgejo can record the corresponding branch action
 after creation without an opening timeline row. The adaptor checks
@@ -240,7 +250,7 @@ Any other first push defers.
 
 Forgejo leaves out of the feed, without an error, the rows of an account whose
 activity the adaptor's user may not see: one that is `private` or hides its
-activity (#3657). If the feed was read to its end and has no push of the branch,
+activity (#3657). If the feed has no push of the branch, back to the start of its task,
 the Ready waits and its reason says this. Set the account to `limited`, or let it
 show its activity. The Ready then goes on by itself. `install landing` names such
 accounts beforehand.
