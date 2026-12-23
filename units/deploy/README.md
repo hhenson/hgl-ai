@@ -279,7 +279,9 @@ switch and starts the new slot on the version put back. If the helper cannot
 do so within `health_seconds`, the unit is broken, with the reason. A macOS
 installation needs a native helper implementing the same verbs and receipts.
 The agent checks a fresh up event for the host and boot, then requests health
-from that host. During a hand-over the old process can answer too, so only an
+from that host. Two records are of one boot if their `boot_id` is equal, also
+after the clock was set. Only where a side has none is the time in `boot`
+compared. This holds for a planned restart, too. During a hand-over the old process can answer too, so only an
 answer with the `id` of that up event counts. The agent asks again every
 `health_every_seconds` until `health_seconds` after the hand-over, then the roll
 has failed, also when the agent was away meanwhile. A version put back whose

@@ -1676,7 +1676,8 @@ mod tests {
             answers.insert(id, json!({"outcome":"stopped"}));
             host.restarts.insert(id, Restart::Done);
         }
-        host.restarts.insert(3, Restart::Waiting(boot.clone()));
+        host.restarts
+            .insert(3, Restart::Waiting(boot.clone().into()));
         // The set goes first. The agent would act on an answer again.
         host.drop_restarts(&Set::new(), p.drains.get("demo"));
         assert_eq!(host.restarts.len(), 40);

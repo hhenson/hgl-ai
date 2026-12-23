@@ -94,6 +94,7 @@ impl Deploy {
         self,
         h: Arc<dyn Hub>,
         boot: hgl_ai_kit::Time,
+        boot_id: Option<&str>,
     ) -> hgl_ai_kit::hub::Result<Running> {
         if h.identity() != "deploy" {
             return Err(hgl_ai_kit::HubError::Invalid(
@@ -105,8 +106,12 @@ impl Deploy {
         if let Err(e) = self.reduce(h.as_ref()).await {
             tracing::warn!(error = %e, "cannot prune the deploy set");
         }
-        Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
-            .boot(boot, Some(&self.options.host))
+        let mut service = Service::new("deploy", env!("CARGO_PKG_VERSION"), h.clone())
+            .boot(boot, Some(&self.options.host));
+        if let Some(id) = boot_id {
+            service = service.boot_id(id);
+        }
+        service
             .started(h.clock().now())
             .consume(&[
                 "evt.lander.landed",

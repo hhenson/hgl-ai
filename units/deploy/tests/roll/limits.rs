@@ -617,7 +617,11 @@ pub(super) async fn start(f: &Fleet, key: &Credential) -> hgl_ai_kit::Running {
     };
     Deploy::new(opts, key.keypair())
         .unwrap()
-        .start(f.clients["deploy"].clone(), parse_stamp(BOOT).unwrap())
+        .start(
+            f.clients["deploy"].clone(),
+            parse_stamp(BOOT).unwrap(),
+            None,
+        )
         .await
         .unwrap()
 }
@@ -885,8 +889,9 @@ async fn a_running_agent_takes_new_limits_and_keeps_the_last_good_ones() {
         let checks = checks(&f).await;
         assert!(checks.iter().any(|c| c.name == "set-limits"));
     };
+    let boot = BOOT.to_owned().into();
     tokio::select! {
-        end = hgl_ai_deploy::serve(deploy.clone(), &f.opts, BOOT) => panic!("{end:?}"),
+        end = hgl_ai_deploy::serve(deploy.clone(), &f.opts, &boot) => panic!("{end:?}"),
         () = story => {}
     }
 }
