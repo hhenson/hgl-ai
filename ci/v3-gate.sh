@@ -77,6 +77,7 @@ root=$(git rev-parse --show-toplevel 2>/dev/null) || usage "not in a git checkou
 cd "$root" || exit 2
 list=ci/v3-hub-units.txt
 [ -f "$list" ] || usage "$list is missing"
+toolchain=rust-toolchain.toml
 
 failed=
 fail_file=
@@ -97,6 +98,24 @@ die() {
   fail "$@"
   stop_on_failure
 }
+
+# The tree names its Rust in rust-toolchain.toml, and rustup takes it from there whatever
+# the host's default is. A RUSTUP_TOOLCHAIN, or a rustc that is no rustup proxy, would
+# override it: the gate states the compiler in force and refuses another (hgl-ai#3907).
+if [ -f "$toolchain" ]; then
+  named=$(sed -n 's/^channel = "\([0-9][0-9]*\(\.[0-9][0-9]*\)\{1,2\}\)"$/\1/p' "$toolchain")
+  [ -n "$named" ] || usage "$toolchain: no line channel = \"N.N\""
+  verbose=$(rustc -vV) || usage "cannot run rustc, which $toolchain names as $named"
+  release=$(printf '%s\n' "$verbose" | sed -n 's/^release: //p')
+  case $release in
+    "$named" | "$named".*) say "rustc $release ($toolchain names $named)" ;;
+    *)
+      printf 'v3-gate: FAIL rustc %s is not the %s of %s: RUSTUP_TOOLCHAIN, or a rustc that is no rustup proxy, overrides it\n' \
+        "$release" "$named" "$toolchain" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 # Each list the script reads is a file here, so that every command's status is
 # checked: a failed read never becomes an empty list.
@@ -260,8 +279,8 @@ else
     say "the change adds the gate script: the change rule does not apply; every target is gated"
     added=1
     all=1
-  elif matches -q '^ci/v3-' "$scratch/changed"; then
-    say "the change edits the gate's list or script: every target is gated"
+  elif matches -q -e '^ci/v3-' -e '^rust-toolchain\.toml$' "$scratch/changed"; then
+    say "the change edits the gate's list or script, or the toolchain: every target is gated"
     all=1
   fi
   # The arguments are parsed: they now hold the areas, which hold no glob characters.

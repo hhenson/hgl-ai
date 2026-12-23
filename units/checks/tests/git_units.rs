@@ -103,34 +103,3 @@ fn leading_checks_group_matches_direct_for_units() {
         &["lock-source", "units/tree/Cargo.lock"],
     );
 }
-
-/// The `rust-floor` rule asks the host's own `rustc` (hgl-ai#3907): no host is as old as
-/// 1.0.0 and none as new as 9999.0.0.
-#[test]
-fn the_hosts_rustc_is_held_to_the_floor_of_the_checkout() {
-    let repo = repo();
-    repo.write(
-        "units/checks/unit.toml",
-        "name = \"checks\"\njob = \"x\"\nplatforms = []\n",
-    );
-    for file in ["recipe.toml", "tests.toml"] {
-        repo.write(
-            &format!("units/checks/{file}"),
-            "repo = \"demo\"\n[[step]]\nname = \"unit\"\nrun = \"tests/unit\"\n",
-        );
-    }
-    repo.write("units/checks/rust-floor", "1.0.0\n");
-    repo.commit();
-    assert_output(
-        repo.check("units", &[]),
-        0,
-        &["rust floor 1.0.0; this host has rustc ", "units: pass"],
-    );
-    repo.write("units/checks/rust-floor", "9999.0.0\n");
-    repo.commit();
-    assert_output(
-        repo.check("units", &[]),
-        3,
-        &["units/checks/rust-floor:1: rust-floor: rustc "],
-    );
-}

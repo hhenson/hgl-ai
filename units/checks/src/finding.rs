@@ -64,7 +64,6 @@ pub struct Report {
     label: &'static str,
     findings: Vec<Finding>,
     extra: Map<String, Value>,
-    notes: Vec<String>,
 }
 
 impl Report {
@@ -73,7 +72,6 @@ impl Report {
             label,
             findings: Vec::new(),
             extra: Map::new(),
-            notes: Vec::new(),
         }
     }
 
@@ -88,11 +86,6 @@ impl Report {
     /// A field of the result beside the findings (`areas`, `compared`).
     pub fn set(&mut self, key: &str, value: Value) {
         self.extra.insert(key.to_owned(), value);
-    }
-
-    /// A line of the text that is no finding: a figure in force.
-    pub fn note(&mut self, line: String) {
-        self.notes.push(line);
     }
 
     pub fn findings(&self) -> &[Finding] {
@@ -120,19 +113,19 @@ impl Report {
         value.extend(self.extra);
         let value = Value::Object(value);
         let failing = self.findings.iter().filter(|f| !f.advisory).count();
-        let mut lines = self.notes;
-        lines.extend(self.findings.iter().map(Finding::line_text));
+        let mut lines: Vec<String> = self.findings.iter().map(Finding::line_text).collect();
         if failing == 0 {
-            lines.push(if self.findings.is_empty() {
+            let text = if lines.is_empty() {
                 format!("{}: pass", self.label)
             } else {
-                format!(
+                lines.push(format!(
                     "{}: pass, with {} advisory finding(s)",
                     self.label,
                     self.findings.len()
-                )
-            });
-            return Ok(Done::new(value, lines.join("\n")));
+                ));
+                lines.join("\n")
+            };
+            return Ok(Done::new(value, text));
         }
         lines.push(format!("{}: {failing} finding(s)", self.label));
         let n = failing;

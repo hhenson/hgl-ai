@@ -12,7 +12,7 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 | --- | --- |
 | `change` | `one-area`, `unit-name` |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag`, `rust-floor` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
 
 `closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
@@ -21,11 +21,6 @@ value. A branch beside one that matches everything only rules out, so it may com
 list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b`; a reader
 takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
 `ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
-
-`rust-floor` holds one version: the oldest Rust that a gate runs on (hgl-ai#3907). It is
-a floor and no pin, so a newer Rust passes, and it is raised to the newest release once
-every builder host has that release. `units` refuses a host whose `rustc` is older, and a
-file that states no release version; its output shows the floor and the host's version.
 
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
