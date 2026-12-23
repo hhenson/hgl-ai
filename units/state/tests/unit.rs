@@ -6673,6 +6673,8 @@ async fn a_late_push_after_a_close_keeps_the_closing_head() {
 }
 
 const HELD: &str = "held by the pull request's label hold";
+// The record as a detail: one line for a person, with its quote escaped.
+const HELD_DETAIL: &str = r"held by the pull request\'s label hold";
 
 // A status of demo#18 with a place in the queue. The named lines get the
 // status given, and every other line holds.
@@ -6716,11 +6718,11 @@ async fn a_held_landing_waits_on_the_hold_until_a_status_without_it() {
                 let task = get(&c, "task.demo.17").await;
                 assert_eq!(task["state"]["name"], "WAITING");
                 assert_eq!(task["state"]["for"], "hold");
-                assert_eq!(task["state"]["detail"], HELD);
+                assert_eq!(task["state"]["detail"], HELD_DETAIL);
                 assert_eq!(task["waits"]["on"], "hold");
                 let pr = get(&c, "pr.demo.18").await;
                 assert_eq!(pr["waits"]["on"], "hold");
-                assert_eq!(pr["waits"]["detail"], HELD);
+                assert_eq!(pr["waits"]["detail"], HELD_DETAIL);
             }
             apply(&p, &c, landing_status("not_ready", &[missing]), 3).await;
             assert_eq!(get(&c, "task.demo.17").await["state"]["for"], "review");
@@ -6760,6 +6762,8 @@ async fn a_held_landing_goes_before_a_gate_that_was_not_run() {
     let held = landing_status("not_ready", &[("holds", "fails", HELD)]);
     let mut attempt = example("evt.builder.not_run.v1", "no-builder");
     attempt["env"]["about"] = held["env"]["about"].clone();
+    attempt["body"]["repo"] = json!("demo");
+    attempt["body"]["head"] = held["body"]["head"].clone();
     attempt["body"]["base_sha"] = held["body"]["main"].clone();
     apply(&p, &c, ready(18, &"a".repeat(40)), 1).await;
     apply(&p, &c, held, 2).await;
