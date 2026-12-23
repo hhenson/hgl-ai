@@ -568,6 +568,107 @@ async fn controller_topics_are_distinct_request_senders() {
     refuse(&ctx, &m).await;
 }
 
+/// The last change's actor, and each hold's id and author.
+async fn actors(ctx: &Ctx) -> (Value, Value) {
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    let doc = current(ctx).await;
+    let holds = doc["dispatch_hold"]["holds"].as_array();
+    let by = holds
+        .into_iter()
+        .flatten()
+        .map(|h| json!([h["id"], h["by"]]))
+        .collect();
+    (event["by"].clone(), by)
+}
+
+#[tokio::test]
+async fn a_controllers_change_and_its_holds_carry_its_seats_name() {
+    let (_, ctx) = fixture();
+    let by = |name: &str, mut m: Message| {
+        m.body["by"] = json!(name);
+        m
+    };
+    let hold = |id: u64, by: &str| json!({"id":id,"host":"build-1","reason":"disk","by":by,"at":"20261218T160000Z"});
+
+    let cap = controller(set("cap", "tasks_in_hand", json!(2)));
+    ok(&ctx, &by("owner", cap)).await;
+    assert_eq!(actors(&ctx).await, (json!("control"), json!([])));
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert!(
+        !event["line"].as_str().unwrap().contains("owner"),
+        "{event}"
+    );
+
+    // The operator's request keeps its own names.
+    ok(&ctx, &set("h1", "dispatch_hold.1", hold(1, "lead"))).await;
+    assert_eq!(actors(&ctx).await, (json!("op"), json!([[1, "lead"]])));
+
+    let one = controller(set("h2", "dispatch_hold.2", hold(2, "deploy")));
+    let added = ok(&ctx, &by("deploy", one)).await;
+    let both = json!([[1, "lead"], [2, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), both.clone()));
+
+    // In a whole section no `by` of the body counts, for a hold in force or an added one.
+    let mut section = json!({"next":3,"holds":[hold(1, "owner"), hold(2, "deploy")]});
+    let same = controller(set("same", "dispatch_hold", section.clone()));
+    assert_eq!(ok(&ctx, &same).await["state"], "unchanged");
+    assert_eq!(actors(&ctx).await.1, both);
+    section["holds"]
+        .as_array_mut()
+        .unwrap()
+        .push(hold(3, "deploy"));
+    ok(&ctx, &controller(set("more", "dispatch_hold", section))).await;
+    let three = json!([[1, "lead"], [2, "control"], [3, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), three));
+
+    // A clear leaves the other holds as they were.
+    let before = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    let clear = controller(set("clear", "dispatch_hold.2", Value::Null));
+    ok(&ctx, &by("owner", clear)).await;
+    assert_eq!(actors(&ctx).await.0, json!("control"));
+    let left = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(left, json!([before[0], before[2]]));
+
+    // A revert adds the holds that it restores. The one in force keeps its author.
+    ok(&ctx, &set("lift", "dispatch_hold.3", Value::Null)).await;
+    let undo = controller(revert("undo", &added["revision"]));
+    ok(&ctx, &by("owner", undo)).await;
+    let restored = json!([[1, "lead"], [4, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), restored));
+    ok(&ctx, &set("gone", "dispatch_hold.1", Value::Null)).await;
+    let undo = controller(revert("again", &added["revision"]));
+    ok(&ctx, &undo).await;
+    let holds = actors(&ctx).await.1;
+    let holds = holds.as_array().unwrap();
+    assert_eq!(holds.len(), 2);
+    assert!(holds.iter().all(|h| h[1] == "control"), "{holds:?}");
+
+    // A topic's name has its task, in at most 64 bytes.
+    for (n, repo, name) in [
+        (5, "demo".to_string(), "control-demo#7".to_string()),
+        (6, "r".repeat(100), format!("control-{}…", "r".repeat(53))),
+    ] {
+        let mut m = controller(set(&format!("topic{n}"), "tasks_in_hand", json!(n)));
+        m.env.seat = None;
+        m.env.seat_parts = Some(
+            hub::Seat::Topic {
+                name: "control".into(),
+                repo,
+                issue: 7,
+            }
+            .into(),
+        );
+        ok(&ctx, &m).await;
+        assert_eq!(actors(&ctx).await.0, json!(name));
+    }
+
+    let review = controller(set("review", "review", json!({})));
+    let refused = Rules.request(&ctx, &by("owner", review)).await;
+    assert_eq!(refused.state, State::Refused);
+    let why = "only the owner and the operator may set review";
+    assert!(format!("{refused:?}").contains(why), "{refused:?}");
+}
+
 #[tokio::test]
 async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     let (_, ctx) = fixture();
@@ -581,6 +682,8 @@ async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     let mut hold = fleet()["dispatch_hold"]["holds"][1].clone();
     hold["id"] = json!(1);
     ok(&ctx, &deploy("restart", "dispatch_hold.1", hold.clone())).await;
+    let own = (json!("deploy"), json!([[1, "deploy"]]));
+    assert_eq!(actors(&ctx).await, own);
     let pin = fleet()["pins"]["bridge"].clone();
     ok(&ctx, &deploy("pin", "pins.bridge", pin.clone())).await;
     refuse(&ctx, &deploy("lift", "pins.bridge", Value::Null)).await;
@@ -685,6 +788,38 @@ async fn hold_clears_are_recorded_as_an_unset_of_what_they_clear() {
     let before = ctx.hub.doc_get(RULES).await.unwrap();
     assert_eq!(hold_command(&operator, &all).await.unwrap(), json!([]));
     assert_eq!(ctx.hub.doc_get(RULES).await.unwrap(), before);
+    service.stop().await.unwrap();
+}
+
+/// Rules, where each request comes from the controller's seat.
+struct FromController;
+#[async_trait::async_trait]
+impl Unit for FromController {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        Rules.request(ctx, &controller(m.clone())).await
+    }
+}
+
+#[tokio::test]
+async fn hold_set_answers_with_the_hold_as_recorded() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let hub = Arc::new(bus.connect("rules"));
+    store::apply(hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let service = Service::new("rules", "0", hub)
+        .start(FromController)
+        .await
+        .unwrap();
+    let args = ["hold", "set", "--all", "--reason", "disk", "--by", "deploy"].map(String::from);
+    let done = command::run(&bus.connect("operator"), &args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["by"], "control");
+    assert!(done.text.contains("(by control at "), "{}", done.text);
+    let holds = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(holds, json!([done.value]));
     service.stop().await.unwrap();
 }
 
