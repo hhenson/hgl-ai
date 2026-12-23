@@ -119,46 +119,66 @@ fn reserved(name: &Seat) -> bool {
             .any(|p| name.as_str().starts_with(p))
 }
 
-/// The deputy's section (hgl-ai#3954), against the rows that it names. Without it there
-/// is no deputy. No row states a model's runtime, and a family does not tell it: so all
-/// accounts that the menu gives one model must be of one runtime.
-fn deputy(doc: &Value) -> Result<()> {
+/// What is wrong with the deputy's section (hgl-ai#3954), against the rows that it names.
+/// Without it there is no deputy. No row states a model's runtime, and a family does not
+/// tell it: so all accounts that the menu gives one model must be of one runtime.
+fn deputy_faults(doc: &Value) -> Vec<String> {
+    let mut faults = Vec::new();
     let Some(deputy) = doc.get("deputy") else {
-        return Ok(());
+        return faults;
     };
     let name = deputy["name"].as_str().unwrap_or("deputy");
-    let seat = Seat::new(name).map_err(anyhow::Error::msg)?;
-    ensure!(!reserved(&seat), "deputy.name is reserved: {name}");
-    ensure!(
-        rows(&doc["seat"]).all(|row| row["name"] != name),
-        "deputy.name is the name of another seat: {name}"
-    );
+    if Seat::new(name).is_ok_and(|seat| reserved(&seat)) {
+        faults.push(format!("deputy.name is reserved: {name}"));
+    }
+    if rows(&doc["seat"]).any(|row| row["name"] == name) {
+        faults.push(format!("deputy.name is the name of another seat: {name}"));
+    }
     let default = text(&deputy["default"]);
-    ensure!(
-        deputy["models"].get(default).is_some(),
-        "deputy.default is no row of deputy.models: {default}"
-    );
+    if deputy["models"].get(default).is_none() {
+        faults.push(format!(
+            "deputy.default is no row of deputy.models: {default}"
+        ));
+    }
     let mut runtimes = BTreeMap::new();
     for (row, offer) in map(&deputy["models"]) {
+        let at = format!("deputy.models.{row} names an");
         let model = text(&offer["model"]);
-        ensure!(
-            doc["models"].get(model).is_some(),
-            "deputy.models.{row} names an unknown model: {model}"
-        );
-        for account in rows(&offer["accounts"]).map(text) {
-            let login = doc["accounts"].get(account).with_context(|| {
-                format!("deputy.models.{row} names an unknown account: {account}")
-            })?;
-            ensure!(
-                login["host"] == deputy["host"],
-                "deputy.models.{row} names an account that is not on the host of the deputy: {account}"
-            );
-            let runtime = &login["runtime"];
-            ensure!(
-                *runtimes.entry(model).or_insert(runtime) == runtime,
-                "deputy.models.{row} names an account of another runtime for {model}: {account}"
-            );
+        if doc["models"].get(model).is_none() {
+            faults.push(format!("{at} unknown model: {model}"));
         }
+        for account in rows(&offer["accounts"]).map(text) {
+            let Some(login) = doc["accounts"].get(account) else {
+                faults.push(format!("{at} unknown account: {account}"));
+                continue;
+            };
+            if login["host"] != deputy["host"] {
+                faults.push(format!(
+                    "{at} account that is not on the host of the deputy: {account}"
+                ));
+            }
+            let runtime = &login["runtime"];
+            if *runtimes.entry(model).or_insert(runtime) != runtime {
+                faults.push(format!(
+                    "{at} account of another runtime for {model}: {account}"
+                ));
+            }
+        }
+    }
+    faults
+}
+
+/// Earlier versions stored the section unchecked. As with [`changed_rows`], a stored one
+/// stays until it is corrected or removed, and its faults block no other change. A change
+/// of the section must leave none, and no other change may add one.
+fn deputy(doc: &Value, old: &Value) -> Result<()> {
+    let stored = if doc.get("deputy") == old.get("deputy") {
+        deputy_faults(old)
+    } else {
+        vec![]
+    };
+    if let Some(fault) = deputy_faults(doc).into_iter().find(|f| !stored.contains(f)) {
+        anyhow::bail!(fault);
     }
     Ok(())
 }
@@ -214,7 +234,7 @@ fn bindings(doc: &Value) -> Result<()> {
             }
         }
     }
-    deputy(doc)
+    Ok(())
 }
 
 /// A builder reads its figures by its host's name, so no builder uses another key.
@@ -476,6 +496,7 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     typed(doc)?;
     builder_hosts(doc, old)?;
     changed_rows(doc, old)?;
+    deputy(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =

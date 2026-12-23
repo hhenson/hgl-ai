@@ -81,6 +81,10 @@ Null removes it. Every edit and revert checks it against the whole document:
 So an account or a model that the menu names cannot be removed, nor such an
 account moved to another host.
 
+Earlier versions stored the section unchecked. Such a one can be corrected or
+removed, and its faults block no other edit, hold expiry or recovery. A change
+of the section must leave no fault, and no other change may add one.
+
 ## Screen rules
 
 A rule starts in shadow. `validate::document` holds each edit, replacement and

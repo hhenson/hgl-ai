@@ -176,3 +176,41 @@ async fn the_first_document_has_no_deputy() {
         .unwrap();
     assert!(current(&ctx).await.get("deputy").is_none());
 }
+
+/// Earlier versions stored the section unchecked.
+#[tokio::test]
+async fn a_stored_faulty_section_blocks_nothing_else() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let stored = json!({
+        "accounts":{"a":{"host":"host-a","user":"hgl","runtime":"claude"}},
+        "models":{"m":{"family":"claude"}},
+        "deputy":{
+            "host":"host-a",
+            "models":{"quick":{"model":"m","accounts":["gone","a"]}},
+            "default":"quick",
+        },
+        "dispatch_hold":fleet()["dispatch_hold"],
+    });
+    h.doc_create(RULES, stored.clone()).await.unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let end = hgl_ai_kit::clock::parse_stamp("20261218T180000Z").unwrap();
+    store::expire(h, end).await.unwrap();
+    let now = current(&ctx).await;
+    assert_eq!(now["dispatch_hold"]["holds"].as_array().unwrap().len(), 1);
+    assert_eq!(now["deputy"], stored["deputy"]);
+    recover_latest(&ctx).await;
+
+    // Another change may not add a fault, and a change of the section must leave none.
+    let drop = set("drop", "accounts.a", Value::Null);
+    refused(&ctx, &drop, "names an unknown account: a").await;
+    let gone = "names an unknown account: gone";
+    let limit = set("limit", "deputy.limits.task", json!(5));
+    refused(&ctx, &limit, gone).await;
+    let row = json!({"model":"m","accounts":["a"]});
+    ok(&ctx, &set("settle", "deputy.models.quick", row)).await;
+    // A revert may not bring the fault back.
+    refused(&ctx, &revert("back", &kept["revision"]), gone).await;
+    ok(&ctx, &set("none", "deputy", Value::Null)).await;
+}
