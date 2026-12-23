@@ -784,6 +784,7 @@ impl Lane {
                 || r["asked"]["request"]["body"]["keep_going"] == true,
             env,
             artifact_limit: self.figures().step_artifacts(),
+            failed: self.figures().failed,
             log_dir: dir,
             ..Default::default()
         };

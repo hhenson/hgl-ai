@@ -183,6 +183,16 @@ keeps the exit, errors, tests and log of its first attempt, and its reason ends
 in `the retry was stopped`. It counts as failed if another step's failure
 stopped it, and as `stopped` if the whole run was stopped (hgl-ai#3856).
 
+The result of a failed step names its failed tests in `tests.failures`, also where the
+recipe names no `parser` or the wrong one: the log is then read as `cargo test`, `ctest`,
+`pytest` and `hgl test` output (hgl-ai#4205). A `message` is the reason, and below it the
+last lines of what the test printed, masked as a log reply is. If no failed test can be
+read, the step itself is the one failure, under its own name and with its own last lines.
+So `tests.failed` is never 0 in a run that failed by a step; for such a step it is the
+least that failed. A result names up to 20 tests of each step. `start` and `end` say where
+the whole output is, for `hgl-ai test log`. A result too large for a hub message gives up
+these lines first.
+
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
 readiness closes the permit pipe. Later cancellation signals cap.
@@ -281,12 +291,15 @@ how long an ended run waits for its last progress events.
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
 1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
 to 300, default 2) is after how long a request that a standby gave back is given
-again. The builder has its own
+again. `failed_tests` (1 to 20, default 10) is how many failed tests of a step show the
+end of their output, `failed_lines` (1 to 1000, default 40) how many lines each, and
+`failed_line_bytes` (40 to 4096, default 300) how much of a line. One test shows at most
+64 KiB. The builder has its own
 `step_artifacts_mib` for what a build step leaves, so a build can be larger
 than a tester takes. The refusal then names the file, its size and this limit.
-The running service reads these six, and `peers`, again before each use, so a
-change needs no restart. A run keeps the `step_artifacts_mib` that it started
-with. A value out of range, or a file that does not load, keeps the last
+The running service reads these nine, and `peers`, again before each use, so a
+change needs no restart. A run keeps the `step_artifacts_mib` and the `failed_`
+figures that it started with. A value out of range, or a file that does not load, keeps the last
 good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs

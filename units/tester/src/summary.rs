@@ -8,7 +8,7 @@ pub use crate::render::{SHOWN, TEXT_LIMIT, render};
 
 use crate::parse::{Found, Outcome, Parsed};
 
-/// Errors and failing tests kept in `summary.json` and receipts.
+/// Errors, and failing tests of each step, kept in `summary.json` and receipts.
 pub const KEEP: usize = 200;
 
 /// Everything the steps reported, deduplicated across steps.
@@ -84,7 +84,6 @@ impl Collect {
         s.tests.failures = steps
             .iter()
             .flat_map(|step| &step.failures)
-            .take(KEEP)
             .cloned()
             .collect();
     }
