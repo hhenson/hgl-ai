@@ -76,6 +76,9 @@ the original inbox and the admission identifies that exact ask.
 A close that the bridge runs again starts with no notes. State takes that
 start only from a worker or topic whose last admission was its task's
 closure, and admits nothing again. Any other start with no notes is refused.
+Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
+README and the comment on `state_reads` in its `tests/contracts/workers.rs`
+still say that State sets this start aside. Correct both, then remove this note.
 
 ## Recovery and limits
 
