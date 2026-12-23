@@ -24,6 +24,8 @@ use std::{
     time::Duration,
 };
 
+mod console;
+
 /// Set by a signal to stop. A run then ends at its next step, and still
 /// deletes its temporary administrator and starts what it stopped.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -341,16 +343,21 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().context("a path is not UTF-8")
 }
 
+/// The file that the owner gives a command, which nobody else may change.
+fn owners_file<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let m = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    ensure!(
+        m.is_file() && m.len() <= 1 << 20 && m.mode() & 0o022 == 0,
+        "{} can be changed by others",
+        path.display()
+    );
+    toml::from_str(&fs::read_to_string(path)?)
+        .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.message()))
+}
+
 impl Plan {
     fn read(path: &Path) -> Result<Self> {
-        let m = fs::metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-        ensure!(
-            m.is_file() && m.len() <= 1 << 20 && m.mode() & 0o022 == 0,
-            "{} can be changed by others",
-            path.display()
-        );
-        let plan: Self = toml::from_str(&fs::read_to_string(path)?)
-            .map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e.message()))?;
+        let plan: Self = owners_file(path)?;
         ensure!(account_ok(&plan.account), "invalid account");
         for unit in ["lander", "rules", "forge"] {
             ensure!(

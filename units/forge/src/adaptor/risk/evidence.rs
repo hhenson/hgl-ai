@@ -285,6 +285,7 @@ pub(super) async fn read(
     let mut seen = Vec::new();
     let mut watched = BTreeSet::new();
     let mut led = Vec::new();
+    let mut pulls = BTreeSet::new();
     let mut resolve = async |named: IssueRef, may_be_pull: bool| {
         let (value, to, labels) = resolve(repo, &named).await;
         complete &= match value["is"].as_str() {
@@ -300,6 +301,9 @@ pub(super) async fn read(
             seen.push((to.clone().unwrap_or(who), label));
         }
         watched.extend(found);
+        if value["is"] == "pull-request" {
+            pulls.insert(named.clone());
+        }
         if let Some(to) = to {
             subjects.insert(to.clone());
             seen.extend(labels.into_iter().map(|label| (to.clone(), label)));
@@ -333,9 +337,11 @@ pub(super) async fn read(
     for (named, closes, glimpse) in glimpses {
         let to = led.iter().find(|(from, _)| *from == named);
         let to = to.map_or(&named, |(_, to)| to).clone();
-        // An issue that is only mentioned is no subject. Where the set is not
-        // known, one that closes was not looked up.
-        if subjects.contains(&to) || outside.contains(&to) || (closes && !known) {
+        // One that closes, or can, and that was not found to be an issue keeps
+        // it under its own name. One that is only mentioned is no subject, and
+        // neither is a pull request.
+        let open = closes != Some(false) && !pulls.contains(&named);
+        if subjects.contains(&to) || outside.contains(&to) || open {
             showed.entry(to).or_default().push((named, glimpse));
         }
     }
@@ -807,13 +813,13 @@ pub(in crate::adaptor) async fn closes(
 
 // v2's closing: the title, the description, the comments and the code
 // comments name the candidates. What the timeline of each showed comes with
-// whether it closes.
+// whether it closes. None: that could not be told.
 async fn closing(
     repo: &ForgejoForge,
     number: u64,
     pull: &Value,
     references: usize,
-    glimpses: &mut Vec<(IssueRef, bool, Glimpse)>,
+    glimpses: &mut Vec<(IssueRef, Option<bool>, Glimpse)>,
 ) -> std::result::Result<BTreeSet<IssueRef>, &'static str> {
     const TEXTS: &str = "a text that can name a closing issue could not be read";
     let full = repo.full(&repo.repo).to_ascii_lowercase();
@@ -844,7 +850,7 @@ async fn closing(
     for issue in candidates {
         let mut glimpse = Glimpse::default();
         let closes = recorded(repo, number, &issue, &mut glimpse).await;
-        glimpses.push((issue.clone(), matches!(closes, Ok(true)), glimpse));
+        glimpses.push((issue.clone(), closes.as_ref().ok().copied(), glimpse));
         if closes.map_err(|_| "the record of a closing reference could not be read")? {
             out.insert(issue);
         }

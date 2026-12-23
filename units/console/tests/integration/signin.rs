@@ -67,6 +67,25 @@ async fn a_restart_keeps_the_sign_in_and_a_sign_out_ends_it() {
     let mut fresh = Browser::new(&base);
     assert_eq!(sign_in(&mut fresh, &mut passkey).await.status(), 200);
 
+    // A lost device's passkey is taken off beside the service, and its sign-in ends.
+    let (mut lost, _) = signed_in(&base).await;
+    let passkeys = |args: &[&str]| {
+        let run = Command::new(program())
+            .env("HGL_AI_HOST_FILE", &h.file)
+            .args(["--json", "passkeys"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        serde_json::from_slice::<serde_json::Value>(&run.stdout).unwrap()
+    };
+    let all = passkeys(&[]);
+    assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+    assert_eq!(lost.get("/api/session").await.status(), 200);
+    passkeys(&["remove", all[1]["id"].as_str().unwrap()]);
+    assert_eq!(lost.get("/api/session").await.status(), 401);
+    assert_eq!(b.get("/api/session").await.status(), 200);
+
     let r = b
         .post_form("/auth/signout", &[("csrf", &csrf)], Some(ORIGIN))
         .await;

@@ -6,6 +6,7 @@ mod jwt;
 pub mod keep;
 mod pages;
 pub mod settings;
+mod store;
 
 use std::sync::Arc;
 
@@ -17,6 +18,8 @@ use axum::{
 
 pub use auth::{Auth, Session};
 pub use pages::{Refused, poster, session};
+pub(crate) use store::guarded;
+pub use store::{Known, passkeys, remove_passkey};
 
 use crate::web::App;
 
@@ -55,5 +58,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/auth/passkey/login/finish", post(pages::login_finish))
         .route("/auth/passkey/enrol", post(pages::enrol_known))
         .route("/auth/device", get(pages::device))
+        .route("/auth/passkeys", get(pages::passkeys))
+        .route("/auth/passkey/remove", post(pages::remove))
         .route("/auth/signout", post(pages::signout))
 }

@@ -135,3 +135,40 @@ async fn a_label_that_an_event_shows_before_the_attempt_finds_the_issue_is_remem
         rig = rig.restarted().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_record_of_a_closing_issue_that_could_not_be_looked_up_is_remembered() {
+    // The issue itself is not read, or its closing action cannot be told.
+    for (down, malformed) in [(true, false), (false, true)] {
+        let rig = Rig::new().await;
+        rig.idle().await;
+        rig.world(|w| {
+            let row = event(335, false, "risk-high", DATE, dev());
+            w.item(41).timeline.push(row);
+            if malformed {
+                let row = json!({"id":336,"type":"pull_ref","ref_action":"closes"});
+                w.item(41).timeline.push(row);
+            }
+            if down {
+                w.down = vec!["alpha/issues/41"];
+            }
+            // After the closing set is read, the records are gone.
+            w.at("issues/40/labels", 1, |w| w.item(41).timeline.truncate(1));
+        });
+        let doc = asked(&rig, "a").await;
+        let closing = &doc["read"]["closing"];
+        if down {
+            let references = closing["references"].as_array().unwrap();
+            let one = references.iter().find(|r| r["named"]["number"] == 41);
+            assert_eq!(one.unwrap()["is"], "unknown");
+        } else {
+            assert_eq!(closing["state"], "unknown");
+        }
+        assert_eq!(seen(&doc), high(41, 335), "{down}");
+        rig.world(|w| w.down.clear());
+        let rig = rig.restarted().await;
+        let doc = asked(&rig, "b").await;
+        assert_eq!(state(&doc, 41), "unknown", "{down}");
+        assert_eq!(seen(&doc), high(41, 335), "{down}");
+    }
+}

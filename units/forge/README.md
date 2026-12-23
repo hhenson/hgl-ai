@@ -467,11 +467,13 @@ partial reads, discarded attempts and restarts:
   An event that shows a label is published only after the documents that
   name the issue have its row.
 - Label records count too from the timelines that are read for the closing set,
-  and from the PR's own at the start and the end of the attempt.
+  and from the PR's own at the start and the end of the attempt. Where a closing
+  issue then cannot be read, they are kept under the name that the PR gives it.
 - An issue out of the set that still shows a label is a new sighting, with an
   order from its timeline.
 - A label that an event shows during an attempt on an issue that the attempt
-  finds only later counts too.
+  finds only later counts too. This one is in memory alone until an attempt finds
+  the issue: no document names it before, so a stop until then loses the sighting.
 - A signed webhook of any kind counts with the labels it came with. They are
   written before the forge is read again for it, also if that read shows
   none, fails, or nothing is published. If the label went in the meantime,

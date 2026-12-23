@@ -34,7 +34,7 @@ const said = { choice: "option", option: "a" };
 test("a watcher hears of the sign-in, whether it came before it or after", () => {
   assert.deepEqual(early, ["one"]);
   assert.deepEqual(seen, ["one"]);
-  assert.equal(header(), "Owner Sign out");
+  assert.equal(header(), "Owner Passkeys Sign out");
 });
 
 test("what is sent has the token, and the answer comes back", async () => {

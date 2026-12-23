@@ -108,7 +108,8 @@ struct Entry {
     /// that shows a label on one of them is remembered.
     known: BTreeSet<IssueRef>,
     /// Labels that events showed during an attempt on issues that it had not
-    /// found. They stay until an attempt finds the issue or the whole set.
+    /// found. They stay until an attempt finds the issue or the whole set. No
+    /// document names the issue yet, so none has them: a stop loses them.
     passed: BTreeSet<(IssueRef, String)>,
     trouble: Option<&'static str>,
 }
@@ -478,7 +479,7 @@ impl Risk {
     }
 
     /// The wait before a call of the hub that failed is made again.
-    async fn wait(&self, hub: &dyn Hub) {
+    pub async fn wait(&self, hub: &dyn Hub) {
         pause(hub, self.figures.now().0.hub_retry_s.into()).await;
     }
 
