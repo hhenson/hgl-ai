@@ -218,7 +218,7 @@ pub(super) async fn start(
         }
     });
     // The service ends with the seat loop, in its error: joining it joins both.
-    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.clone()))
+    let running = Service::new("bridge", env!("CARGO_PKG_VERSION"), Arc::new(link.beside()))
         .boot(boot, Some(&host))
         .started(bus.hub.clock().now())
         .start(Inbox {
