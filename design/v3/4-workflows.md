@@ -519,7 +519,8 @@ sequenceDiagram
   platforms of that unit's gate, and each artifact is built on each of them. By the rules
   a landing touches one unit. One by an override can touch more: each is proven so, they
   are rehearsed together, and they are rolled one at a time.
-- Deploy rolls what runs: services and commands. A change to **contracts** or the **kit**
+- Deploy rolls what runs: services and commands, but for **install**, which a person
+  renews ([its card](3-contracts.md#install)). A change to **contracts** or the **kit**
   has nothing to roll. It reaches a host inside the next unit built with it. So a newer
   kit reaches a unit by a landing of that unit: one line in its directory names the kit's
   commit. For an urgent fix the operator orders those landings.
@@ -556,10 +557,10 @@ sequenceDiagram
   after two rolls of the bridge. If each version brought the rights of all units, it
   would stay until every unit had rolled twice.
 - **A landing cannot give every right.** The [install card](3-contracts.md#install) lists
-  what stays a person's step, `install apply`. Otherwise one landed line could give an
-  agent the operator's ways or the owner's word. Example: a landing lets the bridge send
-  `req.rules.set`. The new bridge waits, `hgl-ai deploy status` names the right, and all
-  other units roll.
+  what `install rights` may give. All else stays a person's step, `install apply`.
+  Otherwise one landed line could give an agent the operator's ways or the owner's word.
+  Example: a landing lets the bridge send `req.rules.set`. The new bridge waits,
+  `hgl-ai deploy status` names the right, and all other units roll.
 
 ### A roll with work under way
 
