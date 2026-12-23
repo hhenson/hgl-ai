@@ -6,6 +6,7 @@ use crate::{
     closing,
     count::Counted,
     evidence::{Target, complete_originals},
+    follow,
     git::{GitWorkspace, full_head},
     history::{History, Remade, View, is_fact},
     hygiene,
@@ -99,6 +100,8 @@ struct Lane {
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
     unproven: BTreeMap<String, String>,
+    /// The last settings that could be read serve the repository.
+    served: bool,
 }
 
 /// Line 1 until the forge has read the risk again for the attempt.
@@ -380,6 +383,7 @@ impl Lander {
             landing["github"]["gate"].get(repo).is_some(),
             "no landing settings for this repository"
         );
+        ensure!(!follow::is_followed(&landing, repo), follow::REFUSED);
         let (task, made) = {
             let mut history = self.history.lock().await;
             (history.task_of(repo, pr).await, history.made())
@@ -491,6 +495,7 @@ impl Lander {
         );
         ensure!(ov.way == "drop", CLOSED);
         let repo = ov.item.repo.as_deref().context("missing repository")?;
+        ensure!(!follow::is_followed(&file, repo), follow::REFUSED);
         let r = self.repo(repo);
         let mut slot = r.slot.lock().await;
         // The kit records this answer for good, so give it only once the
@@ -528,8 +533,8 @@ impl Lander {
         })
     }
 
-    /// The served repositories: those of the landing settings, and any whose
-    /// journal can still owe a settlement.
+    /// The repositories with a loop: those of the landing settings, served or
+    /// followed, and any whose journal can still owe a settlement.
     async fn served(&self, s: &Settings) -> Result<BTreeSet<String>> {
         let mut names: BTreeSet<String> = landing_file(s)?["github"]["gate"]
             .as_object()
@@ -624,6 +629,7 @@ impl Lander {
             told: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
+            served: false,
         };
         loop {
             news.borrow_and_update();
@@ -666,6 +672,30 @@ impl Lander {
             .ws
             .set_timeout(std::time::Duration::from_secs(s.figures.git_seconds.into()));
         let remotes = &*remotes;
+        let file = landing_file(&s);
+        // Unreadable settings do not say whose `main` it is. A repository that was
+        // served stays so: no push gets past them, and an earlier one is settled.
+        let followed = match &file {
+            Ok(file) => follow::is_followed(file, &lane.repo),
+            Err(_) => !lane.served,
+        };
+        if followed {
+            let file = file?;
+            lane.served = false;
+            {
+                let mut slot = r.slot.lock().await;
+                if slot.journal.is_some() {
+                    self.let_go(&lane.repo, &mut slot).await;
+                }
+            }
+            // No question to the receiver and no mark either: both are pushes.
+            Box::pin(follow::look(self.hub.as_ref(), remotes, &file, &lane.repo)).await?;
+            return Ok((false, None));
+        }
+        if !lane.served {
+            follow::end(self.hub.as_ref(), &lane.repo).await?;
+            lane.served = true;
+        }
         let mut trouble = None;
         let asks = {
             let mut slot = r.slot.lock().await;

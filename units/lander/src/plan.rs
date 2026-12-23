@@ -94,6 +94,29 @@ fn unit_lock(path: &str) -> bool {
         .is_some_and(|unit| !unit.is_empty() && !unit.contains('/'))
 }
 
+/// The kit's dependencies, with the locks of the units that have them
+/// (`only_dependencies` in units/checks/src/change.rs).
+fn refresh(paths: &BTreeSet<String>) -> bool {
+    paths.iter().any(|p| kit_dependency(p))
+        && paths.iter().all(|p| kit_dependency(p) || unit_lock(p))
+}
+
+/// The units that these paths of a merge by another lander touch, which can be
+/// several. As after a landing by the rules, a refresh of the kit is none.
+pub fn units(paths: &BTreeSet<String>) -> BTreeSet<String> {
+    if refresh(paths) {
+        return BTreeSet::new();
+    }
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
+    let below = paths.iter().filter_map(|p| p.strip_prefix("units/"));
+    below
+        .filter_map(|rest| rest.split_once('/'))
+        .map(|(unit, _)| unit)
+        .filter(|unit| is_unit(unit) && unit.bytes().all(plain))
+        .map(String::from)
+        .collect()
+}
+
 /// One change, one target (V6). The owner's rows choose it, never the change.
 /// What else it has to prove is `required::targets`.
 /// A fault of the settings leaves the ask waiting: they are read at each look.
@@ -115,10 +138,7 @@ pub fn unit_of(repo: &str, rows: &Value, paths: &BTreeSet<String>) -> Result<Str
             listed => listed.is_null(),
         })
     };
-    // The kit's dependencies, with the locks of the units that have them
-    // (`only_dependencies` in units/checks/src/change.rs).
-    let refresh = paths.iter().any(|p| kit_dependency(p))
-        && paths.iter().all(|p| kit_dependency(p) || unit_lock(p));
+    let refresh = refresh(paths);
     let mut units = BTreeSet::new();
     for path in paths {
         let unit = match path.split_once('/') {
@@ -513,6 +533,22 @@ mod tests {
 
     fn paths(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_followed_merge_names_each_unit_that_it_touches() {
+        for (touched, named) in [
+            (&["units/b/x", "units/a/x/y", "docs/a"][..], &["a", "b"][..]),
+            (&["docs/a", "kit/src/a.rs", "contracts/a/b"], &[]),
+            (&["units/a/x", "kit/Cargo.toml"], &["a"]),
+            // The kit's refresh deploys nothing.
+            (&["kit/Cargo.lock", "units/a/Cargo.lock"], &[]),
+            (&["units/a/Cargo.lock"], &["a"]),
+            // A file beside the units, and names that no unit has.
+            (&["units/README.md", "units/kit/x", "units/A b/x"], &[]),
+        ] {
+            assert_eq!(units(&paths(touched)), paths(named), "{touched:?}");
+        }
     }
 
     fn ends_ask(e: &anyhow::Error) -> bool {
