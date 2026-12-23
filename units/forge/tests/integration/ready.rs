@@ -1,6 +1,6 @@
 //! The installed binary consumes a bridge Ready on the actual hub.
 use super::*;
-use hgl_ai_kit::{About, Draft};
+use hgl_ai_kit::{About, Draft, Seat};
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
@@ -108,7 +108,23 @@ fn ready() -> Draft {
         head: Some(HEAD.into()),
         ..Default::default()
     })
-    .from_seat("seat-a", "implementor")
+    .from_parts(worker(), "implementor")
+}
+
+fn worker() -> Seat {
+    Seat::Worker {
+        role: "impl".into(),
+        repo: "demo".into(),
+        issue: 99,
+    }
+}
+
+/// The bridge's record of the worker, as it is before the first turn.
+pub(super) async fn bind(bridge: &dyn Hub) {
+    let key = format!("doc.bridge.seat.{}", worker().key().unwrap());
+    let doc = json!({"seat":worker(),"repo":"demo","issue":99,
+        "bindings":[{"number":1,"host":"host-a"}]});
+    bridge.doc_create(&key, doc).await.unwrap();
 }
 
 pub(super) async fn observe(bridge: &dyn Hub, events: &mut Deliveries) {

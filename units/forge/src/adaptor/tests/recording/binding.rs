@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::{Method, Reply};
 use futures::FutureExt;
-use hgl_ai_kit::{About, Draft, Handled, Message, Place};
+use hgl_ai_kit::{About, Draft, Handled, Message, Place, Seat};
 use std::sync::Mutex as StdMutex;
 
 const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -9,6 +9,14 @@ const NEXT: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const BRANCH: &str = "tasks/demo-12";
 const API: &str = "https://forge.example/api/v1";
 const REPO: &str = "Owner/demo";
+
+fn worker(repo: &str, issue: u64) -> Seat {
+    Seat::Worker {
+        role: "impl".into(),
+        repo: repo.into(),
+        issue,
+    }
+}
 
 fn ready_note(ingress: &Ingress) -> Message {
     let (env, body) = Draft::new(
@@ -21,7 +29,7 @@ fn ready_note(ingress: &Ingress) -> Message {
         head: Some(HEAD.into()),
         ..Default::default()
     })
-    .from_seat("seat-a", "implementor")
+    .from_parts(worker("demo", 12), "implementor")
     .stamp("bridge.host-a", ingress.hub.clock().as_ref());
     Message {
         env,
@@ -38,7 +46,40 @@ fn pull(number: u64, branch: &str) -> Value {
 
 type Change = (&'static str, usize, fn(&mut Forge));
 
+/// The task that the forge answers for.
+#[derive(Clone, Copy)]
+struct Task {
+    issue: u64,
+    branch: &'static str,
+    pr: u64,
+}
+
+impl Task {
+    /// The path as the first task has it.
+    fn path(self, path: &str) -> String {
+        let Self { issue, branch, pr } = self;
+        if (issue, pr) == (12, 40) {
+            return path.to_owned();
+        }
+        for (own, first) in [
+            (format!("issues/{issue}"), "issues/12".to_owned()),
+            (format!("issues/{pr}"), "issues/40".to_owned()),
+            (format!("pulls/{pr}"), "pulls/40".to_owned()),
+            (
+                format!("git/refs/heads/{branch}"),
+                format!("git/refs/heads/{BRANCH}"),
+            ),
+        ] {
+            if let Some(rest) = path.strip_prefix(&own) {
+                return first + rest;
+            }
+        }
+        path.to_owned()
+    }
+}
+
 struct Forge {
+    task: Task,
     pulls: Vec<Value>,
     open_items: Value,
     timeline: Value,
@@ -93,6 +134,11 @@ struct Forge {
 impl Default for Forge {
     fn default() -> Self {
         Self {
+            task: Task {
+                issue: 12,
+                branch: BRANCH,
+                pr: 40,
+            },
             pulls: vec![pull(39, "another")],
             open_items: json!([{"number":40}]),
             timeline: json!([push(81, HEAD)]),
@@ -172,15 +218,16 @@ impl Forge {
 
 fn activities(f: &Forge) -> Vec<Value> {
     let actor = f.activity_actor;
+    let Task { issue, branch, pr } = f.task;
     let action = |id: usize, before: &str, after: &str| {
-        json!({"id":id, "op_type":"commit_repo","act_user_id":actor,"ref_name":format!("refs/heads/{BRANCH}"),
+        json!({"id":id, "op_type":"commit_repo","act_user_id":actor,"ref_name":format!("refs/heads/{branch}"),
             "content":json!({"CompareURL":format!("{REPO}/compare/{before}...{after}"),
                 "HeadCommit":{"Sha1":after}}).to_string()})
     };
     let mut feed = vec![
         action(11, BASE, f.opening),
         json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
-            "content":json!(["40","Task #12"]).to_string()}),
+            "content":json!([pr.to_string(),format!("Task #{issue}")]).to_string()}),
     ];
     if f.late_branch {
         feed.swap(0, 1);
@@ -226,21 +273,24 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
         let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
+        let task = f.task;
+        let path = task.path(path);
+        let path = path.as_str();
         if req.method == Method::Post && path == "issues/40/labels" {
             return f.add_label(req.body.unwrap());
         }
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
             let input = req.body.unwrap();
-            assert_eq!(input["head"], BRANCH);
+            assert_eq!(input["head"], task.branch);
             assert_eq!(input["base"], "main");
-            assert_eq!(input["title"], "Task #12");
+            assert_eq!(input["title"], format!("Task #{}", task.issue));
             assert!(!input["body"].as_str().unwrap().contains("#999"));
             f.posts += 1;
             if let Some(rejection) = f.rejected.take() {
                 return rejection;
             }
-            let mut made = pull(40, BRANCH);
+            let mut made = pull(task.pr, task.branch);
             for side in ["base", "head"] {
                 made[side]["repo"]["full_name"] = json!(format!("Owner/{name}"));
             }
@@ -298,7 +348,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
-            "issues/40" => json!({"number":40,"pull_request":{}}),
+            "issues/40" => json!({"number":task.pr,"pull_request":{}}),
             "issues/40/timeline?page=0" if f.timeline_unavailable => {
                 return Ok(Reply::new(503, ""));
             }
@@ -334,7 +384,10 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
             "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
-            "pulls/40" => f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone(),
+            "pulls/40" => {
+                let mut pulls = f.pulls.iter();
+                pulls.find(|p| p["number"] == task.pr).unwrap().clone()
+            }
             "git/refs/pull/40/head" => {
                 json!([{"ref":"refs/pull/40/head","object":{"type":"commit","sha":head}}])
             }
@@ -345,11 +398,13 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             "git/refs/heads/main" => {
                 json!([{"ref":&path[4..],"object":{"type":"commit","sha":f.main}}])
             }
+            "git/refs/heads/another" => json!([]),
             "git/refs/heads/tasks/demo-12" => {
                 if let Some((status, refs)) = &f.task_refs {
                     return Ok(Reply::new(*status, refs.to_string()));
                 }
-                json!([{"ref":&path[4..],"object":{"type":"commit","sha":head}}])
+                let name = format!("refs/heads/{}", task.branch);
+                json!([{"ref":name,"object":{"type":"commit","sha":head}}])
             }
             _ if path.starts_with("commits?") && f.unavailable => return Ok(Reply::new(503, "")),
             _ if path.starts_with("commits?") && f.capped => {
@@ -411,19 +466,43 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
     let mut repo = provider(Arc::new(script));
     repo.repo = name.into();
     let mut ingress = fixture(Arc::new(bus.connect(ROLE)), repo);
-    let row = serde_json::from_value(json!({"repo":name,"issue":12,"bridge":"bridge.host-a",
-        "branch":BRANCH,"paths":["units/demo/"],"label":"unit:demo","writer_id":7}))
-    .unwrap();
-    Arc::get_mut(&mut ingress).unwrap().ready.push(row);
+    Arc::get_mut(&mut ingress).unwrap().rows = rows(&[name]);
+    bind(bus, name, 12, "host-a").now_or_never().unwrap();
     // As at the start of the program. The memory hub answers at once.
     ready::load(&ingress).now_or_never().unwrap().unwrap();
     ingress
 }
 
-/// As [`start`], after the task's row has left the settings.
+/// The row of each repository.
+pub(super) fn rows(repos: &[&str]) -> ready::Rows {
+    let scope = json!([{"label":"unit:{unit}","paths":["units/{unit}/"]}]);
+    let row = |repo: &&str| json!({"repo":repo,"writer_id":7,"scope":scope});
+    table(repos.iter().map(row).collect())
+}
+
+fn table(rows: Vec<Value>) -> ready::Rows {
+    let rows = rows.into_iter().map(serde_json::from_value);
+    let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
+    ready::Rows::new(Arc::new(rows.unwrap()), None)
+}
+
+/// The bridge binds the task's worker on a host, unless it has a record.
+async fn bind(bus: &MemoryHub, repo: &str, issue: u64, host: &str) {
+    let seat = worker(repo, issue);
+    let key = format!("doc.bridge.seat.{}", seat.key().unwrap());
+    let doc = json!({"seat":seat,"bindings":[{"number":1,"host":host}]});
+    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    let made = bus.connect("bridge.host-a").doc_create(&key, doc).await;
+    assert!(matches!(
+        made,
+        Ok(_) | Err(hgl_ai_kit::HubError::Conflict { .. })
+    ));
+}
+
+/// As [`start`], after the repository's row has left the settings.
 fn unlisted(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>) -> Arc<Ingress> {
     let mut ingress = start(bus, state);
-    Arc::get_mut(&mut ingress).unwrap().ready.clear();
+    Arc::get_mut(&mut ingress).unwrap().rows = rows(&[]);
     ingress
 }
 
@@ -668,7 +747,7 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
 // The body that units/roles::note_send::stamp_ready writes before a PR
 // exists. evt.roles.ready.v1 requires only `text`.
 #[tokio::test(start_paused = true)]
-async fn a_ready_without_a_branch_opens_and_binds_the_assigned_one() {
+async fn a_ready_without_a_branch_goes_by_the_saved_claims() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
     let service = start(&bus, &state);
@@ -684,11 +763,15 @@ async fn a_ready_without_a_branch_opens_and_binds_the_assigned_one() {
         &msg.to_json(),
     );
     assert!(errors.is_empty(), "{errors:?}");
-    // Without a branch the head must still be the assigned branch's tip.
-    state.lock().unwrap().head = NEXT;
+    // Nothing names the branch of a task that has no claim yet.
     assert!(matches!(apply(&service, &msg).await, Handled::Refused(_)));
     assert_eq!(state.lock().unwrap().posts, 0);
-    state.lock().unwrap().head = HEAD;
+    // The answer to its create is lost, so only the hub has the claim's branch.
+    state.lock().unwrap().lose_reply = true;
+    let first = ready_note(&service);
+    assert!(matches!(apply(&service, &first).await, Handled::Stuck(_)));
+    let service = start(&bus, &state);
+    msg.env.id = "again".into();
     assert_eq!(apply(&service, &msg).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 1);
     let bound = bus
@@ -760,6 +843,7 @@ mod claim;
 mod feed;
 mod reads;
 mod recovery;
+mod taken;
 mod tier_label;
 
 pub(super) mod skip;

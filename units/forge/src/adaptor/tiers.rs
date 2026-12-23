@@ -197,8 +197,8 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
         Ok(None) => return Handled::Done,
         Err(refused) => return refused,
     };
-    // Without an assignment here the forge is another's to write, as for a Ready.
-    if assignment(ingress, &wanted).is_none() {
+    // Without a row here the repository is another's to write, as for a Ready.
+    if ours(ingress, &wanted).is_none() {
         return Handled::Done;
     }
     match save(hub, &wanted).await {
@@ -212,9 +212,8 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     }
 }
 
-fn assignment<'a>(ingress: &'a Ingress, wanted: &Wanted) -> Option<&'a ForgejoForge> {
-    let rows = &mut ingress.ready.iter();
-    rows.find(|row| row.is_for(&wanted.repo, wanted.issue))?;
+fn ours<'a>(ingress: &'a Ingress, wanted: &Wanted) -> Option<&'a ForgejoForge> {
+    ingress.rows.of(&wanted.repo)?;
     ingress.repos.values().find(|r| r.repo == wanted.repo)
 }
 
@@ -289,8 +288,8 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), (String, String)> {
         return Ok(());
     }
     let failed = |why: String| (wanted.name(), why);
-    // The assignment can have left the settings since.
-    if let Some(repo) = assignment(ingress, &wanted) {
+    // The row can have left the settings since.
+    if let Some(repo) = ours(ingress, &wanted) {
         let bound = ready::is_bound(hub, repo, wanted.pr, wanted.issue).await;
         if bound.map_err(|_| failed(HUB.into()))? {
             label(repo, &wanted).await.map_err(failed)?;
