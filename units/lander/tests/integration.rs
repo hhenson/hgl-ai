@@ -337,7 +337,7 @@ impl Peers {
             full_repo: "acme/demo",
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
-            hold_labels: &*HOLD_LABELS,
+            hold_labels: &|| HOLD_LABELS.to_vec(),
             unit: "demo",
             rows: None,
             work: &self.work,

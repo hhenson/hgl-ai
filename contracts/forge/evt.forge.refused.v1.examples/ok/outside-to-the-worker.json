@@ -1,0 +1,24 @@
+{
+  "env": {
+    "id": "refused-ready-first-issue",
+    "kind": "evt.forge.refused",
+    "v": 1,
+    "time": "20261223T090200Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    }
+  },
+  "body": {
+    "ready": "ready-first-issue",
+    "cause": "outside",
+    "to": "worker",
+    "line": "2 changed paths are outside units/state/, which the label unit:state allows. Take them out of the change and send Ready again.",
+    "paths": [
+      "kit/src/hub.rs",
+      "units/forge/src/ready.rs"
+    ]
+  }
+}

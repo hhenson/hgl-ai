@@ -558,7 +558,8 @@ impl Proofs {
 
     /// With `carry`, also judge what the lander may count (#2409): receipts
     /// after that place whatever `main` they saw, and those of the head
-    /// reviewed before this one as if a merge carried them.
+    /// reviewed before this one as if a merge carried them. No signoff through
+    /// `signoff_after` counts.
     #[allow(clippy::too_many_arguments)]
     pub fn check<'a>(
         &'a self,
@@ -569,6 +570,7 @@ impl Proofs {
         settings: &LandingSettings,
         main: Option<&str>,
         carry: Option<u64>,
+        signoff_after: u64,
     ) -> Result<Checked<'a>, String> {
         if self.conflict {
             return Err("conflicting review evidence".into());
@@ -675,7 +677,9 @@ impl Proofs {
             if let Seat::Control { name } = reviewer {
                 if here && s.base.is_none() && s.architect(rules, name) {
                     signers.insert(s.family.clone());
-                    signed_at = s.seq;
+                    if s.seq > signoff_after {
+                        signed_at = s.seq;
+                    }
                 }
                 continue;
             }
@@ -723,7 +727,7 @@ impl Proofs {
             }
             receipts.sort_by_key(|r| r.seq);
         }
-        let signed = !signers.is_empty();
+        let signed = signed_at > 0;
         let change = Change {
             repo: Fact::Known(task.repo.clone()),
             authors: Fact::Known(c.writers.iter().cloned().collect()),

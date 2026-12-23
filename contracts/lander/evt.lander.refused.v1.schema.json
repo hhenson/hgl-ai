@@ -46,6 +46,15 @@
       },
       "description": "v2's missing_platforms, each a platform: v2's OS-only name is mapped as file.lander.landing's verdicts has it. v2 fills it only on a WAIT for a verdict not yet given (gate.rs, waiting_for_verdict); a build_not_run names its platform in line, not here."
     },
+    "ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$",
+        "description": "summary.v1 id."
+      },
+      "description": "Added (#3389): with build_not_run, the builds and test runs of this ask's own gate that were not run and that ended it, by the ids that evt.watcher.stall's ids name later. The report of one of them renews this ask's attempt and no other's, on whatever main. Absent or empty where the builder refused the gate's request: then no work is on record and no report will come."
+    },
     "main": {
       "type": "string",
       "pattern": "^[0-9a-f]{40}$",

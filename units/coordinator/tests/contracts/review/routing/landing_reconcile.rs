@@ -24,9 +24,6 @@ fn on_main(mut m: Message, main: &str) -> Message {
     m.body["main"] = json!(main);
     m
 }
-fn not_run(seq: u64) -> Message {
-    refusal(seq, "build_not_run", "BLOCKED", false)
-}
 
 #[tokio::test]
 async fn a_replaced_entrys_failed_gate_goes_back_to_nobody() {
@@ -78,7 +75,7 @@ async fn an_answer_before_the_signoff_counts_when_the_step_starts() {
         let (mut p, unit, ctx, _a) = console_asked().await;
         queue(&p, None).await;
         unrun(&p, 43, MAIN, Some(44)).await;
-        give(&ctx, &names(not_run(43), "console-ask")).await;
+        give(&ctx, &names(no_gate(43, 44), "console-ask")).await;
         if reported_first {
             give(&ctx, &stall(44)).await;
         }
@@ -120,7 +117,7 @@ async fn an_answer_kept_before_the_signoff_survives_a_cut_at_each_write() {
             let (mut p, unit, ctx, _a) = console_asked().await;
             queue(&p, None).await;
             unrun(&p, 43, MAIN, Some(46)).await;
-            give(&ctx, &names(not_run(43), "console-ask")).await;
+            give(&ctx, &names(no_gate(43, 46), "console-ask")).await;
             let signed = arch(45, HEAD);
             p.hub.cut(point, after);
             if lands().handle(&ctx, &signed).await == Handled::Done {
@@ -137,8 +134,8 @@ async fn an_answer_kept_before_the_signoff_survives_a_cut_at_each_write() {
     assert!(cuts >= 2, "{cuts}");
 }
 
-/// Our ask joined a console's entry between two reads of the queue. The
-/// lander says its place, as `units/lander` does, and no request.
+/// Our ask joined a console's entry between two reads of the queue. This
+/// lander says its place alone, as before #3389.
 async fn joined() -> (Player, UnitToml, Ctx, Answering) {
     let (mut p, unit, ctx, m) = setup_route(14, true, false).await;
     revise(&p, "rules", "doc.rules.rules", carries).await;
@@ -159,7 +156,7 @@ async fn joined() -> (Player, UnitToml, Ctx, Answering) {
 async fn the_answer_to_an_entry_that_our_ask_joined_ends_the_step() {
     let (mut p, unit, ctx, _a) = joined().await;
     unrun(&p, 42, MAIN, Some(43)).await;
-    let no = names(not_run(42), "console-ask");
+    let no = names(no_gate(42, 43), "console-ask");
     give(&ctx, &no).await;
     give(&ctx, &no).await;
     let step = land(&ctx).await;
@@ -184,7 +181,7 @@ async fn the_queue_corrects_a_step_that_took_an_older_entrys_answer() {
     let (mut p, unit, ctx, _a) = joined().await;
     // That entry had ended before ours was made, whose view came late.
     unrun(&p, 42, MAIN, Some(50)).await;
-    give(&ctx, &names(not_run(42), "console-ask")).await;
+    give(&ctx, &names(no_gate(42, 50), "console-ask")).await;
     queue(&p, asked(&p).first()).await;
     give(&ctx, &changed(43)).await;
     let step = land(&ctx).await;
@@ -192,7 +189,7 @@ async fn the_queue_corrects_a_step_that_took_an_older_entrys_answer() {
         (&step["state"], &step["entry"]),
         (&json!("Queued"), &json!(asked(&p)[0].env.id))
     );
-    give(&ctx, &names(not_run(42), "console-ask")).await;
+    give(&ctx, &names(no_gate(42, 50), "console-ask")).await;
     assert_eq!(
         (land(&ctx).await["state"].clone(), asked(&p).len()),
         (json!("Queued"), 1)
@@ -204,7 +201,7 @@ async fn the_queue_corrects_a_step_that_took_an_older_entrys_answer() {
 async fn a_report_renews_only_the_attempt_that_it_names() {
     let (mut p, unit, ctx, _a) = queued(carries).await;
     unrun(&p, 42, MAIN, Some(43)).await;
-    give(&ctx, &re(&p, not_run(42))).await;
+    give(&ctx, &re(&p, no_gate(42, 43))).await;
     queue(&p, None).await;
     give(&ctx, &stall(43)).await;
     assert_eq!(asked(&p).len(), 2);
@@ -214,7 +211,7 @@ async fn a_report_renews_only_the_attempt_that_it_names() {
     give(&ctx, &stall(45)).await;
     queue(&p, None).await;
     unrun(&p, 46, LATER, Some(48)).await;
-    give(&ctx, &re(&p, on_main(not_run(46), LATER))).await;
+    give(&ctx, &re(&p, on_main(no_gate(46, 48), LATER))).await;
     give(&ctx, &changed(47)).await;
     assert_eq!(asked(&p).len(), 2);
     give(&ctx, &on_main(stall(48), LATER)).await;
@@ -229,7 +226,7 @@ async fn a_report_renews_only_the_attempt_that_it_names() {
     give(&ctx, &changed(43)).await;
     queue(&p, None).await;
     unrun(&p, 44, MAIN, Some(45)).await;
-    give(&ctx, &names(not_run(44), "console-ask")).await;
+    give(&ctx, &names(no_gate(44, 45), "console-ask")).await;
     assert_eq!(asked(&p).len(), 1);
     give(&ctx, &stall(45)).await;
     assert_eq!(asked(&p).len(), 2);
@@ -238,25 +235,29 @@ async fn a_report_renews_only_the_attempt_that_it_names() {
 
 #[tokio::test]
 async fn a_gate_that_leaves_nothing_to_report_goes_to_the_controller_once() {
-    // The builder refused the gate's request, so no build is on record. Or
-    // only a build is there that the watcher has reported before.
+    // The builder refused the gate's request, so the refusal names no build.
+    // Or state shows only an earlier attempt's, and none of this one.
     for again in [false, true] {
         let (mut p, unit, ctx, _a) = queued(carries).await;
         if again {
             unrun(&p, 38, MAIN, Some(39)).await;
-            give(&ctx, &re(&p, not_run(38))).await;
+            give(&ctx, &re(&p, no_gate(38, 39))).await;
             queue(&p, None).await;
             give(&ctx, &stall(39)).await;
             queue(&p, asked(&p).last()).await;
         }
         let before = asked(&p).len();
-        let no = re(&p, not_run(42));
+        let mut no = re(&p, no_gate(42, 45));
         queue(&p, None).await;
-        // State has not come to this refusal yet, so nothing is known.
         unrun(&p, 41, MAIN, again.then_some(39)).await;
-        let early = lands().handle(&ctx, &no).await;
-        assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
-        assert!(told(&p).is_empty());
+        if again {
+            // State has not come to this refusal yet, so nothing is known.
+            let early = lands().handle(&ctx, &no).await;
+            assert!(matches!(early, Handled::Stuck(_)), "{early:?}");
+            assert!(told(&p).is_empty());
+        } else {
+            no.body.as_object_mut().unwrap().remove("ids");
+        }
         unrun(&p, 42, MAIN, again.then_some(39)).await;
         for m in [&no, &no, &changed(43), &ready(44, HEAD, Some(40))] {
             give(&ctx, m).await;

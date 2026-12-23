@@ -13,6 +13,10 @@ folds one document again. `skip` and `unskip` take a message ID. Without
 arguments it lists the ways. The hub takes the request from the operator's
 identity alone. If no answer comes, ask again with the printed ID.
 
+A task is in the queue only with the label `ready`. `priority` only orders it
+(hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
+next label event, or by `override rebuild`.
+
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
 The rules contract lacks that order, so ties use repository name and issue

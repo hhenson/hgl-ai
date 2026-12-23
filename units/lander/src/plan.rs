@@ -7,7 +7,7 @@ use crate::{
     journal::{Work, current_visit},
     landing::Staged,
     queue::LandAsk,
-    standing::{Status, blocked, ends, fails},
+    standing::{self, Status, Unmet, blocked, ends, fails},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Draft, Hub, Message};
@@ -351,17 +351,21 @@ fn failed(what: &str, platform: &str, id: &str) -> anyhow::Error {
 }
 
 fn not_run(what: &str, platform: &str, b: &Value) -> anyhow::Error {
-    unasked(
-        platform,
-        what,
-        b["reason"].as_str().unwrap_or("no reason given"),
-    )
+    let reason = b["reason"].as_str().unwrap_or("no reason given");
+    let unmet = lacks(platform, what, reason);
+    match b["id"].as_str() {
+        Some(id) => unmet.lacking(id).into(),
+        None => unmet.into(),
+    }
+}
+
+fn lacks(platform: &str, what: &str, reason: &str) -> Unmet {
+    standing::not_run(format!("{platform}: {what} not run: {reason}"))
 }
 
 /// The status shows it as missing. The ask ends: a new one asks again.
 pub fn unasked(platform: &str, what: &str, reason: &str) -> anyhow::Error {
-    let why = format!("{platform}: {what} not run: {reason}");
-    ends(Status::Missing, "build_not_run", "BLOCKED", why)
+    lacks(platform, what, reason).into()
 }
 
 #[cfg(test)]

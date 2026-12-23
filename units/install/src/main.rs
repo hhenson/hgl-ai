@@ -279,7 +279,9 @@ async fn install(args: &[&str]) -> Result<()> {
             "--quiesced",
             "--effects-settled",
         ] => Mode::RecoverRemoval,
-        ["install", "landing", file, rest @ ..] if matches!(rest, [] | ["--undo"]) => {
+        ["install", "landing", file, rest @ ..]
+            if matches!(rest, [] | ["--undo"] | ["--policy"]) =>
+        {
             let owner = owner::Owner {
                 sys: &sys::RealSystem,
                 uid: 0,
@@ -287,6 +289,9 @@ async fn install(args: &[&str]) -> Result<()> {
                 installer: std::env::current_exe()?,
             };
             owner::stop_by_signals();
+            if rest == ["--policy"] {
+                return owner.replace_policy(file.as_ref());
+            }
             return owner.landing(file.as_ref(), !rest.is_empty());
         }
         // The parts of `landing`, each run as the user whose files it handles.
@@ -355,6 +360,17 @@ async fn install(args: &[&str]) -> Result<()> {
             let home = home()?;
             return start::hub(verb, |args| linux::control(&home, args));
         }
+        ["install", "policy-pin"] => return whole(client::Host::open()?.repin(&request()?)),
+        ["install", "readers", verb @ ("running" | "stop")] => {
+            let host = client::Host::open()?;
+            let settings = host.settings()?;
+            let staged = |name: &str| settings.program.contains_key(name);
+            let control = |args: &[&str]| linux::control(&host.home, args);
+            for name in start::readers(verb, staged, control)? {
+                report!("{name}");
+            }
+            return Ok(());
+        }
         ["install", "start", wait, names @ ..] => {
             let wait = hgl_ai_kit::settings::parse_duration(wait).context("invalid wait")?;
             let host = client::Host::open()?;
@@ -394,7 +410,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo] (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

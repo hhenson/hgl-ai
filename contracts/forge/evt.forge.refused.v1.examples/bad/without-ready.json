@@ -1,0 +1,19 @@
+{
+  "env": {
+    "id": "refused-without-ready",
+    "kind": "evt.forge.refused",
+    "v": 1,
+    "time": "20261223T090200Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    }
+  },
+  "body": {
+    "cause": "unbound",
+    "to": "operator",
+    "line": "The worker of demo#31 has no binding on host-b, which sent the Ready. Look at the worker's record, doc.bridge.seat."
+  }
+}

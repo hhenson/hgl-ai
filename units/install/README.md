@@ -134,8 +134,9 @@ the command line.
    replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
    while it is not seen stopped. Settings alone may change while it runs, and
    those that it reads only at its start need a restart. The word may stay in
-   the table. The contracts tree, the landing policy (#3260), the skills and
-   `[tree]` cannot be replaced this way.
+   the table. The contracts tree, the landing policy, the skills and
+   `[tree]` cannot be replaced this way. The owner replaces the policy, see
+   "Other landing rules".
 
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
@@ -187,7 +188,7 @@ the command line.
 7. Before landing, stage the contract tree under `contracts` and supply
    `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
    v3 policy outside the service home and the legacy policy directory.
-   Staging pins one digest and path. Each reader must declare
+   Staging pins one digest and path, and refuses another policy. Each reader must declare
    `file.lander.landing.v1` and accept the landing setting. The lander
    provides that contract, the coordinator consumes it. Doctor checks
    both installed settings. Check remote login, hook and Git rights through their health
@@ -266,14 +267,30 @@ It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
-**The first task.** The adaptor opens a pull request only for a task with a
-`[[forge.ready]]` row (units/forge), and reads the rows at its start. Stage the
-forge again with the row and `replace = true`, then restart it. If its token was
-made without rows, it cannot write: see "Rights" below.
+**The first task.** The adaptor opens pull requests only in a repository with a
+`[[forge.ready]]` row (units/forge). Give one row for each repository at the
+first stage, in the forge's settings:
+
+```toml
+[[program.forge.settings.ready]]
+repo = "demo"
+writer_id = 7                       # the number of the adaptor's forge user
+[[program.forge.settings.ready.scope]]
+label = "unit:{unit}"               # an issue with this label
+paths = ["units/{unit}/"]           # may change these paths
+```
+
+A task needs no edit and no restart: its worker and branch come from its Ready.
+For another scope, stage the forge again with `replace = true`. It may run
+meanwhile, and reads the rows again at each Ready. A new repository also joins
+`repositories`, which needs a restart. If `install landing` makes the adaptor's
+user, its number is known only then: correct `writer_id` the same way before the
+first task, and in the file of `install landing` too. Until then a Ready is
+refused, and the health check `ready` says why.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
-their own, with doctor, the operator's commands, a first review by the rules below,
-its clean receipt up to the lander's ask, and a later row. It joins units, so no
+their own, with the row above, doctor, the operator's commands, a first review by
+the rules below and its clean receipt up to the lander's ask. It joins units, so no
 suite runs it. Run it before a first start from a new release set.
 
 ## First rules
@@ -571,6 +588,7 @@ manifest = "/reviewed/forge/unit.toml"
 secret_file = "~/example/hook.secret" # made here
 token_file = "~/example/forge.token"  # made here
 # url, events, api_base, owner, repositories, ... as units/forge has them
+[[program.forge.settings.ready]]     # one for each repository, see "The first task"
 
 [receiver]
 path = "/reviewed/hgl-ai-forge"
@@ -613,6 +631,31 @@ service = "forgejo.service"         # the default
   judgement (#2410, comment 122886, item 1). `includes` is the reviewer's
   statement of that: without it the command refuses before its first change, but
   it cannot see it in the build. `--undo` does not ask for it.
+
+### Other landing rules
+
+`install landing FILE --policy`, run as root, replaces the landing rules in force
+(#3260), and nothing else. It is the owner's step: the v3 user can pin only what
+root has put there. In FILE, the file of the first landing, give `landing.path` and
+`landing.sha256` of the new reviewed rules. Nothing else in it needs to change.
+
+1. It checks the new rules against their contract, the file in force against the
+   pin, and that each staged reader (lander, coordinator) names that path. Each
+   must run and be enabled, or be stopped. A refusal has changed nothing.
+2. It stops the readers. Then it replaces the file at `policy`, and then the pin.
+3. It starts the readers that ran, the lander first. Each has `health_wait` to
+   report its health.
+
+The coordinator reads the rules only at its start, so no reader runs while they
+change: each has the new ones, or is stopped. The receiver reads the file at each
+push. It refuses a landing that was judged by the rules before, and the lander
+judges it again. v2's landings need not stop.
+
+After a failure the old rules, their pin and the readers come back. If that
+fails too, or the run was killed, `/etc/hgl-v3/policy-change` keeps the old rules and
+the names of the readers: correct the cause and run the same command again. Until
+then `install landing FILE` refuses. To go back later, give the earlier
+reviewed file the same way.
 
 ## Host changes
 

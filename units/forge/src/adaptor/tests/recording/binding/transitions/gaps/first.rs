@@ -90,7 +90,7 @@ async fn a_newer_snapshot_of_the_published_head_survives_restart() {
 #[tokio::test(start_paused = true)]
 async fn a_scan_at_the_claim_tip_cannot_retire_the_unverified_move() {
     let (bus, state) = undiscovered().await;
-    let restarted = start(&bus, &state);
+    let restarted = unlisted(&bus, &state);
     restarted.reconcile().await.unwrap();
     let events = snapshots(&bus);
     assert_eq!(events.len(), 1);

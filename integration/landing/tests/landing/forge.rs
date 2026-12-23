@@ -1,6 +1,7 @@
 //! A Forgejo of its own, its users and one repository.
 use crate::{ok, private};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
     os::fd::AsRawFd,
@@ -164,23 +165,36 @@ impl Forge {
             .stdin(Stdio::from(std::fs::File::open(stdin).unwrap())))
     }
 
-    /// A commit of `units/demo/` with these files.
-    pub fn commit(&self, who: &str, parents: &[&str], files: &[(&str, &str)]) -> String {
-        let mut rows = String::new();
-        for (name, text) in files {
+    /// A commit that sets these files, by their whole paths, on top of `parent`.
+    pub fn commit(&self, who: &str, parent: Option<&str>, files: &[(&str, &str)]) -> String {
+        self.git(who, &["read-tree", parent.unwrap_or("--empty")]);
+        for (path, text) in files {
             let blob = self.git_with(who, &["hash-object", "-w", "--stdin"], text);
-            rows += &format!("100644 blob {blob}\t{name}\n");
+            let entry = format!("100644,{blob},{path}");
+            self.git(who, &["update-index", "--add", "--cacheinfo", &entry]);
         }
-        for name in ["demo", "units"] {
-            let tree = self.git_with(who, &["mktree"], &rows);
-            rows = format!("040000 tree {tree}\t{name}\n");
-        }
-        let tree = self.git_with(who, &["mktree"], &rows);
+        let tree = self.git(who, &["write-tree"]);
         let mut args = vec!["commit-tree", &tree, "-m", "work"];
-        for p in parents {
-            args.extend(["-p", p]);
-        }
+        args.extend(parent.iter().flat_map(|p| ["-p", p]));
         self.git(who, &args)
+    }
+
+    pub fn tree(&self, commit: &str) -> String {
+        self.git("writer", &["rev-parse", &format!("{commit}^{{tree}}")])
+    }
+
+    /// The revision of the unit's `tests.toml` in this commit, as the lander has it.
+    pub fn recipe(&self, commit: &str, unit: &str) -> u64 {
+        let file = format!("{commit}:units/{unit}/tests.toml");
+        let blob = self.git("writer", &["show", &file]) + "\n";
+        let digest = Sha256::digest(blob);
+        u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 1
+    }
+
+    /// Bring a ref of the forge into the work repository.
+    pub fn fetch(&self, who: &str, name: &str) {
+        let url = format!("http://{}/owner/demo.git", self.at);
+        self.git(who, &["fetch", "-q", &url, name]);
     }
 
     pub fn push(&self, who: &str, commit: &str, name: &str) {
@@ -198,5 +212,10 @@ impl Forge {
     /// The repository as Forgejo stores it.
     pub fn bare(&self) -> PathBuf {
         self.root.join("repos/owner/demo.git")
+    }
+
+    /// The lander's second host: a bare repository.
+    pub fn second(&self) -> PathBuf {
+        self.root.join("second/demo.git")
     }
 }

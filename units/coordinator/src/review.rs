@@ -103,7 +103,8 @@ pub struct ReviewDecision {
     pub choice: Result<Candidate, String>,
     supersedes: Option<String>,
     // One trigger can fold several tasks, for a same-ID writer conflict.
-    // Each task then needs its own decision ID.
+    // Each task then needs its own decision ID, and so does a new lifetime
+    // whose trigger the one before can have used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope: Option<String>,
 }
@@ -177,6 +178,12 @@ impl History {
 
     pub fn numbers(&self) -> impl Iterator<Item = u64> {
         self.pulls().map(|p| p.number)
+    }
+
+    /// The PRs that were first seen before this place.
+    pub fn first_before(&self, at: u64) -> impl Iterator<Item = u64> {
+        let old = self.pulls().filter(move |p| p.first() < at);
+        old.map(|p| p.number)
     }
 
     pub fn knows(&self, pr: u64) -> bool {
@@ -424,7 +431,7 @@ impl History {
         &mut self,
         task: &Task,
         trigger: u64,
-        shared: bool,
+        scope: Option<String>,
         rules: &Rules,
         settings: &LandingSettings,
     ) {
@@ -457,7 +464,7 @@ impl History {
             pr,
             choice,
             supersedes: self.step.as_ref().map(ReviewDecision::id),
-            scope: shared.then(|| scope(task)),
+            scope,
         });
     }
 

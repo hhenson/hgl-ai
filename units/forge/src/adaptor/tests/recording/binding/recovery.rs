@@ -1,5 +1,4 @@
 use super::*;
-use hgl_ai_kit::hub::Seat;
 
 #[tokio::test(start_paused = true)]
 async fn only_matching_structured_implementor_may_write() {
@@ -28,7 +27,12 @@ async fn only_matching_structured_implementor_may_write() {
             assert_eq!(state.lock().unwrap().posts, 1);
         } else {
             assert!(matches!(outcome, Handled::Refused(_)));
-            assert!(ingress.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+            let saved = ingress.hub.doc_keys("doc.forge.").await.unwrap();
+            assert!(
+                saved
+                    .iter()
+                    .all(|key| key.starts_with("doc.forge.refused."))
+            );
             assert_eq!(state.lock().unwrap().posts, 0);
         }
     }
@@ -203,7 +207,12 @@ async fn whole_comparison_must_fit_after_escaping_before_claim() {
     let outcome = ready::handle(&service, service.hub.as_ref(), &ready_note(&service)).await;
     assert!(matches!(outcome,Handled::Refused(reason) if reason.contains("event limit")));
     assert_eq!(state.lock().unwrap().posts, 0);
-    assert!(service.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+    let saved = service.hub.doc_keys("doc.forge.").await.unwrap();
+    assert!(
+        saved
+            .iter()
+            .all(|key| key.starts_with("doc.forge.refused."))
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -229,7 +238,7 @@ async fn lagging_bound_pr_retries_only_while_live_ref_matches() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
-fn two_repos(
+pub(super) fn two_repos(
     bus: &MemoryHub,
     demo: &Arc<StdMutex<Forge>>,
     other: &Arc<StdMutex<Forge>>,
@@ -237,7 +246,7 @@ fn two_repos(
     let mut service = start(bus, demo);
     let second = Arc::into_inner(start_repo(bus, other, "other")).unwrap();
     let both = Arc::get_mut(&mut service).unwrap();
-    both.ready.extend(second.ready);
+    both.rows = rows(&["demo", "other"]);
     both.repos.extend(second.repos);
     service
 }
@@ -357,7 +366,7 @@ async fn a_created_pr_closed_before_its_first_publication_is_found_by_its_claim(
         f.pulls[1]["closed_at"] = json!(DATE);
     }
     for _ in 0..2 {
-        let restarted = start(&bus, &state);
+        let restarted = unlisted(&bus, &state);
         assert!(restarted.reconcile().await.unwrap().is_empty());
         let events = bus.stored();
         assert_eq!(events.len(), 1);

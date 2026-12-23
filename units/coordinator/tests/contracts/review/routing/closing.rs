@@ -563,3 +563,6 @@ async fn a_pin_is_told_and_so_is_the_implementor_bound_late_to_take_it_over() {
 
 #[path = "closing_order.rs"]
 mod order;
+
+#[path = "closing_replay.rs"]
+mod replay;

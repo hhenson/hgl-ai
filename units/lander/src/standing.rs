@@ -44,9 +44,19 @@ pub struct Unmet {
     status: Status,
     end: Option<End>,
     why: String,
+    /// The build or test run that was not run.
+    lacked: Option<String>,
 }
 
 impl Unmet {
+    /// Name the work of the gate that was not run.
+    pub(crate) fn lacking(self, id: &str) -> Self {
+        Self {
+            lacked: Some(id.into()),
+            ..self
+        }
+    }
+
     pub(crate) fn is_end(&self) -> bool {
         self.end.is_some()
     }
@@ -64,6 +74,20 @@ impl std::fmt::Display for Unmet {
 
 impl std::error::Error for Unmet {}
 
+/// The gate's work was not run. A new ask is needed for it.
+pub(crate) fn not_run(why: String) -> Unmet {
+    Unmet {
+        item: None,
+        status: Status::Missing,
+        end: Some(End {
+            failure: "build_not_run",
+            kind: "BLOCKED",
+        }),
+        why,
+        lacked: None,
+    }
+}
+
 /// Missing, at another item than the one being judged.
 pub(crate) fn on(item: usize, why: impl Into<String>) -> anyhow::Error {
     Unmet {
@@ -71,6 +95,7 @@ pub(crate) fn on(item: usize, why: impl Into<String>) -> anyhow::Error {
         status: Status::Missing,
         end: None,
         why: why.into(),
+        lacked: None,
     }
     .into()
 }
@@ -82,6 +107,7 @@ pub(crate) fn fails(item: usize, why: impl Into<String>) -> anyhow::Error {
         status: Status::Fails,
         end: None,
         why: why.into(),
+        lacked: None,
     }
     .into()
 }
@@ -98,6 +124,7 @@ pub(crate) fn ends(
         status,
         end: Some(End { failure, kind }),
         why: why.into(),
+        lacked: None,
     }
     .into()
 }
@@ -132,6 +159,7 @@ struct Row {
     status: Status,
     record: String,
     end: Option<End>,
+    lacked: Option<String>,
 }
 
 #[derive(Default)]
@@ -151,6 +179,7 @@ impl Standing {
                     status: Status::Holds,
                     record: "ok".into(),
                     end: None,
+                    lacked: None,
                 });
                 return Some(v);
             }
@@ -165,6 +194,7 @@ impl Standing {
                 e.to_string()
             }),
             end: unmet.and_then(|u| u.end),
+            lacked: unmet.and_then(|u| u.lacked.clone()),
         };
         if let Some(Broken(at)) = e.downcast_ref()
             && full_head(at)
@@ -193,6 +223,7 @@ impl Standing {
             status: Status::Missing,
             record: "not judged: an earlier prerequisite is unmet".into(),
             end: None,
+            lacked: None,
         })
     }
 
@@ -212,6 +243,13 @@ impl Standing {
         })
     }
 
+    /// The gate's work whose lack ends the ask, by the ids that the watcher
+    /// reports.
+    pub fn lacked(&self) -> Vec<String> {
+        let ended = (1..=7).map(|n| self.row(n)).find(|r| r.end.is_some());
+        ended.and_then(|r| r.lacked).into_iter().collect()
+    }
+
     /// `evt.lander.status.v1`, its body.
     pub fn status(
         &self,
@@ -226,11 +264,13 @@ impl Standing {
                     status: Status::Holds,
                     record: format!("asked {} by {}", utc_stamp(ask.asked_at), ask.request),
                     end: None,
+                    lacked: None,
                 },
                 9 => Row {
                     status: Status::Holds,
                     record: "land singly".into(),
                     end: None,
+                    lacked: None,
                 },
                 n => self.row(n),
             })

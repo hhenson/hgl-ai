@@ -138,7 +138,12 @@ async fn permanent_rejection_releases_the_task_for_a_corrected_ready() {
         let result = ready::handle(&service, hub, &ready_note(&service)).await;
         assert!(matches!(result, Handled::Refused(why) if !why.contains("private")));
         assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
-        assert!(bus.stored().is_empty());
+        assert_eq!(bus.stored().len(), 1);
+        let refusal = &super::refused::events(&bus)[0].body;
+        assert_eq!(
+            (&refusal["cause"], &refusal["to"]),
+            (&json!("forge"), &json!("operator"))
+        );
         drop(service);
 
         let restarted = start(&bus, &state);

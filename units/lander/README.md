@@ -48,7 +48,10 @@ One loop for each repository of the landing settings, beside the kit's service:
 before it is stated. After an interruption that same refusal is stated, even
 if its reason has gone, and the ask cannot land. What can still change
 (a missing review, a freeze, a hold label, an open question) is a status and the
-ask waits.
+ask waits. Where the gate's work was not run, `ids` names the build or test run.
+
+The reply to an accepted ask names the entry that took it, `request`: its own,
+or the older one for the same head that it joined.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
@@ -116,7 +119,9 @@ document shows its removal by the owner of the pull request's repository.
 - A pull request with a label of `hold_labels`, in whatever case, does not land:
   line 7 `fails` and names the label. The ask waits, asks for no gate, and goes on
   once the label is off. Both checks of an attempt read the labels from this
-  document, and its revision is the last read before the push. `owner_question_labels`
+  document, and its revision is the last read before the push. Each check also
+  reads `hold_labels` as it is then, and a list that changed after the second
+  check stops the push (#3389). `owner_question_labels`
   does not change this. Unknown labels leave line 7 `missing`. As in v2, the labels
   of the task do not count here.
 - The task counts for `risk-high` and for owner questions, also where it moved to

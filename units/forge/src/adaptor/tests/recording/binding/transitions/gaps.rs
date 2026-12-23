@@ -678,7 +678,7 @@ async fn failed_discovery(hook_first: bool) {
     assert!(matches!(apply(&ingress, &c).await, Handled::Stuck(_)));
     state.lock().unwrap().fail_after_post = false;
     if hook_first {
-        let restarted = start(&bus, &state);
+        let restarted = unlisted(&bus, &state);
         at(&restarted, &state, RETURN);
         {
             let mut f = state.lock().unwrap();
@@ -713,11 +713,12 @@ async fn lagging_index(scan: bool) {
     let restarted = start(&bus, &state);
     if scan {
         let before = bus.stored().len();
-        let deferred = restarted.reconcile().await.unwrap();
+        let scan = unlisted(&bus, &state);
+        let deferred = scan.reconcile().await.unwrap();
         assert_eq!(deferred.len(), 1);
         assert_eq!(deferred[0].1, 40);
         assert_eq!(
-            delivery(&restarted, sync_hook(&state)).await,
+            delivery(&scan, sync_hook(&state)).await,
             Err(StatusCode::BAD_GATEWAY)
         );
         assert_eq!(bus.stored().len(), before);
@@ -903,7 +904,8 @@ async fn thread_refresh_keeps_the_live_reversal_across_restart() {
 
 #[tokio::test(start_paused = true)]
 async fn unbound_scan_and_thread_refresh_preserve_moves_before_ready() {
-    let (bus, state, ingress) = unbound_opening().await;
+    let (bus, state, _) = unbound_opening().await;
+    let ingress = unlisted(&bus, &state);
     thread_reversal(bus, state, ingress).await;
 }
 
