@@ -182,7 +182,7 @@ documents to the kit. Publication retries release the PR
 lock during backoff so other deliveries for that PR can receive HTTP 423.
 The adaptor reads the item of such a delivery again once the unskip has
 finished, once for any number of them. The read supplies the item's
-state, not a comment or a push ID that the delivery carried.
+state and its existing comments, not a push ID that the delivery carried.
 During startup, an unfinished unskip or a provider read failure for an
 individual open item defers that item while the workers start. The
 adaptor waits for any required completion receipt and rereads current
@@ -774,7 +774,13 @@ base is not `main_branch` it also states `pull-request-edited` with
 forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.
-Comment edits supersede creation and a delete receipt
+An open item that is read, at the start or later, also states the plain comments
+that it has already, oldest first and before its labels (#4079): each creation
+that is not published yet, and the last edit if that is not. An explicit `read`
+repeats none. A reopening webhook does the same. If it cannot read them, the
+item is read again. A comment that was deleted while the adaptor was down gets no
+event.
+A webhook of a creation that comes after an edit is dropped, and a delete receipt
 prevents resurrection. A same-repository sync records proved pushes at
 the signed revision followed by the current PR if it differs. If a later
 push, close or merge is already on the stream, the late push goes only in
