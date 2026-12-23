@@ -4,6 +4,7 @@ mod deputy;
 mod fault;
 mod lifecycle;
 mod review;
+mod tap;
 
 use super::*;
 use futures::FutureExt;
@@ -284,6 +285,12 @@ fn from(sender: &str, mut m: Message) -> Message {
     m.env.sender = sender.into();
     m
 }
+/// Asked by unit owner, after the owner's tap.
+fn tapped(m: Message) -> Message {
+    let mut m = from("owner", m);
+    m.body["tapped"] = json!(true);
+    m
+}
 fn revert(id: &str, revision: &Value) -> Message {
     message(
         "operator",
@@ -348,9 +355,9 @@ async fn each_owner_field_changes_only_through_an_owner_channel() {
     for (i, (key, value)) in cases.into_iter().enumerate() {
         let m = set(&format!("c{i}"), key, value);
         refuse_intact(&ctx, &controller(m.clone())).await;
-        let sender = ["operator", "console", "slack"][i % 3];
-        let done = ok(&ctx, &from(sender, m)).await;
-        assert_eq!(done["state"], "changed", "{key} from {sender}");
+        let m = if i % 2 == 0 { m } else { tapped(m) };
+        let done = ok(&ctx, &m).await;
+        assert_eq!(done["state"], "changed", "{key} from {}", m.env.sender);
     }
     // Every owner field is now set: a controller may neither clear nor
     // replace one, and an owner's identical write is no revision.
@@ -493,7 +500,7 @@ async fn a_controller_revert_keeps_the_owner_fields_or_is_refused() {
     let log = store::log(ctx.hub.as_ref()).await.unwrap();
     assert_eq!(log.last().unwrap()["keys"], json!(["tasks_in_hand"]));
     // The owner may revert the screen rule away.
-    ok(&ctx, &from("console", revert("owner", &first["revision"]))).await;
+    ok(&ctx, &tapped(revert("owner", &first["revision"]))).await;
     assert!(current(&ctx).await.get("screen_rules").is_none());
 }
 
@@ -586,7 +593,7 @@ async fn controller_fleet_edits_compare_owner_fields_by_effective_value() {
     let same = ok(&ctx, &controller(set("defaults", "fleet", defaults))).await;
     assert_eq!(same["state"], "changed");
     let host = set("host", "fleet.bridge_hosts.build-a", json!(["b", "a"]));
-    ok(&ctx, &from("slack", host)).await;
+    ok(&ctx, &tapped(host)).await;
     // Seats are a set: their order is no change.
     let reordered = json!({"feature_intake":false,"bridge_hosts":{"build-a":["a","b"]}});
     ok(&ctx, &controller(set("order", "fleet", reordered))).await;
@@ -1268,7 +1275,7 @@ async fn login_belongs_to_its_bridge_runtime_and_user_and_must_still_be_signed_i
     refuse(&ctx, &set("again", "accounts.a", row)).await;
     // A signed-out login cannot prevent another account's removal by revert,
     // unrelated edits or its own removal.
-    ok(&ctx, &from("slack", revert("undo", &rev["revision"]))).await;
+    ok(&ctx, &tapped(revert("undo", &rev["revision"]))).await;
     assert!(current(&ctx).await["accounts"].get("b").is_none());
     ok(&ctx, &set("cap", "tasks_in_hand", json!(1))).await;
     ok(&ctx, &set("remove", "accounts.a", Value::Null)).await;
