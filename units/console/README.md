@@ -134,6 +134,7 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   refuses a `dir` or a file in it that group or others may open. While
   the host file or its directory can be written by group or others, or belongs to a login other
   than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
+  This login is one condition of several for the right to send: see "The owner's answer".
 - The cookies have names of their own, since v2's console on the same host name gets them too.
 - Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
   what is missing.
@@ -153,8 +154,18 @@ it. The card then shows the record.
   own, so one that got no reply within `answer_seconds` is safe to send again.
 - **A failure stays on the card** with its reason, and what was written stays in the tab, also
   over a sign-in.
-- **The right to send it** is in the contracts. The console's key has it once the console
-  has a login of its own (hgl-ai#3931). Until then each answer fails as "not sent".
+- **The right to send it** is in the contracts, but a session speaks for the owner. So
+  `units/install` withholds it from the console's key (`ASK_NOTHING`) until a security read
+  has found that all of these hold (hgl-ai#3931):
+  1. The console has a login of its own, under which no agent runs, and which alone holds its
+     key and `dir`.
+  2. A lost device can be taken off, and its sign-ins end, without a restart.
+  3. A sign-out holds after a restart.
+  4. Nobody is let in while others can write the host file.
+  5. No other login can take the console's port while it is down.
+
+  `hgl-ai install console` sets up 1 and 5, the console itself does 2 to 4 ("Sign-in"). Until
+  then each answer fails as "not sent".
 
 ## Settings
 

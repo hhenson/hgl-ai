@@ -27,7 +27,7 @@ const { onSession, send, signedIn } = await import("./session.js");
 const seen = [];
 const early = [];
 onSession(() => early.push(signedIn()?.csrf ?? null));
-while (!signedIn()) await Promise.resolve();
+await new Promise((heard) => onSession(heard));
 onSession(() => seen.push(signedIn()?.csrf ?? null));
 const said = { choice: "option", option: "a" };
 
