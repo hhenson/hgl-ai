@@ -99,6 +99,12 @@ hold a roll, as a reader can land before its provider. Deploy status names it
 in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
+A version that stops providing a contract waits until no installed or kept
+version of another unit consumes it. Another installed provider does not count
+here, as two providers may each do a part: `roles` forms `evt.roles.ready` and
+the bridge publishes it. To move a contract to another unit, use
+`hgl-ai deploy override roll`.
+
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
