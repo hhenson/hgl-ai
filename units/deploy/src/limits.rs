@@ -1,5 +1,6 @@
 //! `[deploy.limits]` of the host file: the figures that keep both documents
-//! small, and those of the health check after a hand-over. The file is read again at each use, so a change needs no restart.
+//! small, and those of the orders and the health check after a hand-over. The
+//! file is read again at each use, so a change needs no restart.
 //! The document that the figures act on holds those in force. They are shown
 //! there, and outlive a restart with a file that is refused.
 use super::*;
@@ -26,7 +27,9 @@ pub struct Limits {
     pub retire: f64,
     pub rest: f64,
     /// Attempts kept beyond those in use: builds at each version and
-    /// platform, passing ones apart, and displaced runs of each build.
+    /// platform, passing ones apart, displaced runs of each build, and builds
+    /// of each unit with no known landing. So many landings of a unit stay
+    /// known.
     pub attempts: usize,
     /// Rolls that can wait, and the places more that an override has.
     pub asks: usize,
@@ -37,6 +40,9 @@ pub struct Limits {
     pub signed: usize,
     /// Finished restarts kept for each host.
     pub restarts: usize,
+    /// Orders in a row that end interrupted, before their install, and then
+    /// end their request. An override holds up the ordinary rolls meanwhile.
+    pub interruptions: usize,
     /// Between two questions to a process that has started, until the one to
     /// verify answers.
     pub health_every_seconds: u64,
@@ -57,6 +63,7 @@ impl Default for Limits {
             requests: 512,
             signed: 1024,
             restarts: 16,
+            interruptions: 10,
             health_every_seconds: 2,
             health_restored_seconds: 30,
         }
@@ -96,6 +103,7 @@ impl Limits {
             ("requests", self.requests),
             ("signed", self.signed),
             ("restarts", self.restarts),
+            ("interruptions", self.interruptions),
         ] {
             ensure!(n > 0, "{key} must be at least 1");
         }

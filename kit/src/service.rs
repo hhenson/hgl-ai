@@ -1682,6 +1682,10 @@ impl Hub for Fence {
         self.hub.note_inbox(durable, seat).await
     }
 
+    async fn control_inbox(&self, durable: &str, name: &str) -> Result<crate::NoteInbox> {
+        self.hub.control_inbox(durable, name).await
+    }
+
     async fn fetch(&self, id: &str) -> Result<Option<Message>> {
         self.hub.fetch(id).await
     }
@@ -1692,6 +1696,10 @@ impl Hub for Fence {
 
     async fn events_tail(&self) -> Result<Place> {
         self.hub.events_tail().await
+    }
+
+    async fn stream_state(&self, of: &str) -> Result<crate::StreamState> {
+        self.hub.stream_state(of).await
     }
 
     async fn event_next(
@@ -1773,6 +1781,26 @@ mod tests {
             Err(HubError::Invalid(reason)) if reason.contains("unskip")
         ));
         assert_eq!(fence.doc_get(name).await.unwrap().unwrap().revision, next);
+    }
+
+    #[tokio::test]
+    async fn a_fence_passes_on_the_state_of_a_stream() {
+        let (hub, clock) = crate::hub::memory::MemoryHub::scripted();
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect("worker"));
+        let fence = Fence {
+            hub: hub.clone(),
+            until: std::sync::Mutex::new(Some(clock.now())),
+        };
+        hub.doc_create("doc.worker.part", Value::Null)
+            .await
+            .unwrap();
+        for of in ["evt.>", "doc.worker.part"] {
+            let state = fence.stream_state(of).await.unwrap();
+            assert_eq!(state, hub.stream_state(of).await.unwrap());
+        }
+        // A read, so also once the fence is closed.
+        fence.close();
+        assert_eq!(fence.stream_state("doc.worker.>").await.unwrap().last, 1);
     }
 
     /// v2's `main.rs::version_only_abbreviates_a_stamped_build`.

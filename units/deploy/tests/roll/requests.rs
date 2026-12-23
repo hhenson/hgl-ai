@@ -1,0 +1,505 @@
+//! A request ends: with its roll, or in `closed` with the reason.
+use super::*;
+
+const LONG_AGO: &str = "20200101T000000Z";
+
+async fn ask(f: &Fleet, body: Value) -> Reply {
+    let h = f.hub("deploy");
+    let until = h.clock().now() + chrono::Duration::seconds(30);
+    let request = Draft::new("req.deploy.roll", body).id("ask");
+    let answer = h.request(request, until).await.unwrap();
+    let hgl_ai_kit::Answer::Reply(reply) = answer else {
+        panic!()
+    };
+    Reply::of(&reply.body).unwrap().1
+}
+
+async fn change(f: &Fleet, name: &str, change: impl FnOnce(&mut Value)) {
+    let h = f.hub("deploy");
+    let mut d = h.doc_get(name).await.unwrap().unwrap();
+    change(&mut d.value);
+    h.doc_update(name, d.value, d.revision).await.unwrap();
+}
+
+// As after a roll by request to builder@OLD.
+fn want_old(set: &mut Value) {
+    let at = set["seq"].clone();
+    set["wanted"]["builder"] = json!(OLD);
+    set["places"]["wanted"]["builder"] = at.clone();
+    set["places"]["rolls"]["builder"] = json!([OLD, at]);
+}
+
+// builder@OLD landed too, and has no artifact.
+async fn wait_for_old(f: &Fleet) -> Plan {
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    change(f, SET, |set| {
+        set["landed"]["builder"][OLD] = json!(["linux-x86_64"]);
+        set["asks"] = json!({});
+    })
+    .await;
+    let reply = ask(f, json!({"unit":"builder","version":OLD})).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none() && p.asks.contains_key("ask"));
+    assert_eq!(p.wanted["builder"], OLD);
+    assert!(p.stalled["builder"].contains("waiting for artifact"));
+    p
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_to_a_prior_that_never_landed_is_refused_at_once() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.tick().await;
+    let bootstrap = "9999999999999999999999999999999999999999";
+    change(&f, HOST, |host| {
+        host["units"]["builder"]["prior"] = json!(bootstrap);
+    })
+    .await;
+    let args = ["deploy", "rollback", "builder"].map(String::from);
+    let error = hgl_ai_deploy::command(f.hub("deploy"), &args)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("has not landed"), "{error}");
+    let unknown = ask(&f, json!({"unit":"nobody","version":MAIN})).await;
+    assert_eq!(unknown.state, hgl_ai_kit::State::Refused);
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.flight.is_some());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_request_that_can_never_roll_ends_and_lets_others_go() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    // An older service queued it. It sorts before every other request.
+    change(&f, SET, |set| {
+        let gone = "9999999999999999999999999999999999999999";
+        set["asks"]["0"] = json!({"unit":"builder","version":gone});
+    })
+    .await;
+    f.pin(&[]).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    let closed = &p.closed[0];
+    assert_eq!((closed.id.as_str(), closed.unit.as_str()), ("0", "builder"));
+    assert!(closed.reason.contains("has not landed"));
+    assert_eq!(p.flight.as_ref().unwrap().op().unit, "builder");
+    let args = ["deploy", "status"].map(String::from);
+    let status = hgl_ai_deploy::command(f.hub("deploy"), &args).await;
+    assert_eq!(status.unwrap()["set"]["closed"][0]["id"], "0");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_waits_a_day_for_its_proof_and_then_gives_the_unit_back() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = wait_for_old(&f).await;
+    assert!(p.closed.is_empty());
+    assert_eq!(p.asks["ask"].instead_of.as_deref(), Some(MAIN));
+    change(&f, SET, |set| set["asks"]["ask"]["since"] = json!(LONG_AGO)).await;
+    f.pin(&["builder", "deploy"]).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    let reason = &p.closed[0].reason;
+    assert!(
+        reason.contains("waited for 24h: waiting for artifact"),
+        "{reason}"
+    );
+    assert_eq!(p.wanted["builder"], MAIN);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_that_end_together_leave_what_was_wanted_before_them() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    wait_for_old(&f).await;
+    for next in ["0", "later"] {
+        change(&f, SET, |set| {
+            set["asks"][next] = json!({"unit":"builder","version":OLD,"since":LONG_AGO});
+            set["asks"]["ask"]["since"] = json!(LONG_AGO);
+        })
+        .await;
+        f.pin(&["builder", "deploy"]).await;
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && p.closed.len() == 2);
+        assert_eq!(p.wanted["builder"], MAIN);
+        change(&f, SET, |set| {
+            set["closed"] = json!([]);
+            want_old(set);
+            set["asks"]["ask"] = json!({"unit":"builder","version":OLD,"set_at":set["seq"],
+                "instead_of":MAIN,"since":LONG_AGO});
+        })
+        .await;
+    }
+    running.stop().await.unwrap();
+}
+
+// The unit wants OLD, and a request for MAIN has an order.
+async fn order_main(f: &Fleet) -> Plan {
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    change(f, SET, want_old).await;
+    f.pin(&["deploy"]).await;
+    let reply = ask(f, json!({"unit":"builder","version":MAIN})).await;
+    assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+    let p = f.tick().await;
+    assert_eq!(p.asks["ask"].instead_of.as_deref(), Some(OLD));
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    p
+}
+
+fn refusing() -> Fake {
+    let mut local = Fake::new(false);
+    local.refuse = true;
+    local
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_cancelled_at_the_host_is_not_ordered_again() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = order_main(&f).await;
+    f.apply(&p, &refusing()).await.unwrap();
+    assert_eq!(f.report().await["units"]["builder"]["build"], BASE);
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.flight.is_none());
+    assert_eq!((p.closed[0].id.as_str(), p.closed.len()), ("ask", 1));
+    assert_eq!(p.wanted["builder"], OLD);
+    assert!(f.tick().await.flight.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_request_does_not_turn_back_the_host_that_it_moved() {
+    let (mut f, running) = memory().await;
+    f.seed().await;
+    let other = f.report().await;
+    let h = f.hub("deploy");
+    h.doc_create("doc.deploy.host.other", other).await.unwrap();
+    let p = order_main(&f).await;
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+    assert!(p.asks["ask"].adopted);
+    f.opts.host = "other".into();
+    f.apply(&p, &refusing()).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.len() == 1);
+    assert_eq!(p.wanted["builder"], MAIN);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_signed_order_leaves_its_reason() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    assert_eq!(p.flight.as_ref().unwrap().id(), signed.order.id);
+    f.apply(&p, &refusing()).await.unwrap();
+    f.pin(&["builder", "deploy"]).await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.flight.is_none());
+    assert_eq!(p.closed[0].id, signed.order.id);
+    assert_eq!(Some(&p.closed[0].reason), p.blocked.as_ref());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_roll_that_ended_well_after_its_wait_is_no_failure() {
+    for forced in [false, true] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = if forced {
+            f.pin(&["builder", "deploy"]).await;
+            f.tick().await;
+            override_builder(&f, MAIN).await.unwrap();
+            f.tick().await
+        } else {
+            order_main(&f).await
+        };
+        let id = p.flight.as_ref().unwrap().request.clone().unwrap();
+        // The host took longer than the whole wait.
+        change(&f, SET, |set| set["asks"][&id]["since"] = json!(LONG_AGO)).await;
+        let (p, _) = Plan::load(f.hub("deploy")).await.unwrap();
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+        assert_eq!(p.wanted["builder"], MAIN);
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_from_an_older_service_waits_from_the_upgrade_on() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    wait_for_old(&f).await;
+    change(&f, SET, |set| {
+        set["asks"]["ask"].as_object_mut().unwrap().remove("since");
+    })
+    .await;
+    let p = f.tick().await;
+    assert!(parse_stamp(&p.asks["ask"].since).is_some());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_for_a_replaced_build_ends_with_its_reason() {
+    let key = Credential::generate("signer").unwrap();
+    let (f, running) = signed_memory(&key).await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    f.tick().await;
+    let signed = request_signed_roll(&f, &key, "builder", BUILD).await;
+    change(&f, SET, |set| {
+        set["retried"][BUILD] = json!("20261218-191000-abcdef");
+    })
+    .await;
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.flight.is_none());
+    assert_eq!(p.closed[0].id, signed.order.id);
+    assert!(p.closed[0].reason.contains("was replaced"));
+    // The signature stays spent.
+    assert!(p.seen.contains(&signed.order.id));
+    running.stop().await.unwrap();
+}
+
+fn settings(f: &Fleet, text: &str) {
+    let text = format!("[deploy]\nhost = 'demo'\n{text}");
+    std::fs::write(f.dir.path().join("host.toml"), text).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_and_the_list_follow_the_host_file_without_a_restart() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = wait_for_old(&f).await;
+    assert_eq!((p.requests.wait.as_str(), p.requests.closed), ("24h", 32));
+    let since = f.hub("deploy").clock().now() - chrono::Duration::hours(2);
+    let since = hgl_ai_kit::clock::utc_stamp(since);
+    change(&f, SET, |set| set["asks"]["ask"]["since"] = json!(since)).await;
+    assert!(f.tick().await.asks.contains_key("ask"));
+    settings(&f, "[deploy.requests]\nwait = \"90m\"\n");
+    let p = f.tick().await;
+    assert!(p.asks.is_empty());
+    assert!(p.closed[0].reason.starts_with("waited for 90m: "));
+    // The one left out has its default.
+    assert_eq!(p.requests.closed, 32);
+    settings(&f, "[deploy.requests]\nclosed = 0\n");
+    let p = f.tick().await;
+    assert!(p.closed.is_empty());
+    assert_eq!(p.requests.wait, "24h");
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_setting_keeps_the_last_good_ones_and_deploy_status_says_why() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    settings(&f, "[deploy.requests]\nwait = \"3d\"\nclosed = 5\n");
+    let good = f.tick().await.requests;
+    assert_eq!((good.wait.as_str(), good.closed), ("3d", 5));
+    for (bad, why) in [
+        ("[deploy.requests]\nwait = \"0h\"\nclosed = 9\n", "wait"),
+        ("[deploy.requests]\nwait = \"soon\"\n", "wait"),
+        ("[deploy.requests]\nclosed = -1\n", "invalid value"),
+        ("[deploy.requests]\nwiat = \"1h\"\n", "unknown field"),
+        ("[deploy", ""),
+    ] {
+        settings(&f, bad);
+        let p = f.tick().await;
+        assert_eq!(p.requests, good, "{bad}");
+        let error = p.settings_error.unwrap();
+        assert!(error.contains(why) && !error.contains('\n'), "{error}");
+    }
+    std::fs::remove_file(f.dir.path().join("host.toml")).unwrap();
+    assert_eq!(f.tick().await.requests, good);
+    let args = ["deploy", "status"].map(String::from);
+    let status = hgl_ai_deploy::command(f.hub("deploy"), &args).await;
+    let set = &status.unwrap()["set"];
+    assert_eq!(set["requests"], json!({"wait":"3d","closed":5}));
+    assert!(set["settings_error"].is_string());
+    settings(&f, "");
+    let p = f.tick().await;
+    assert_eq!(p.requests, hgl_ai_deploy::Requests::default());
+    assert!(p.settings_error.is_none());
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_request_does_not_turn_back_what_another_one_rolled() {
+    // The other host has no order yet, or there is no other host.
+    for other in [false, true] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        if other {
+            let mut report = f.report().await;
+            report["units"].as_object_mut().unwrap().remove("deploy");
+            let h = f.hub("deploy");
+            h.doc_create("doc.deploy.host.other", report).await.unwrap();
+        }
+        // "ask" changed the target. "a" sorts before it and gives the order.
+        order_main(&f).await;
+        change(&f, SET, |set| {
+            set["asks"]["a"] = json!({"unit":"builder","version":MAIN,"since":LONG_AGO});
+            set["flight"]["request"] = json!("a");
+            set["asks"]["ask"]["since"] = json!(LONG_AGO);
+        })
+        .await;
+        let (p, _) = Plan::load(f.hub("deploy")).await.unwrap();
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.closed.is_empty(), "{:?}", p.closed);
+        assert_eq!(p.wanted["builder"], MAIN);
+        assert_eq!(p.asks.len(), if other { 2 } else { 0 });
+        if other {
+            assert_eq!(p.flight.as_ref().unwrap().op().host, "other");
+            change(&f, SET, |set| {
+                set["flight"] = Value::Null;
+                for id in ["a", "ask"] {
+                    set["asks"][id]["since"] = json!(LONG_AGO);
+                }
+            })
+            .await;
+            f.pin(&["builder", "deploy"]).await;
+            let p = f.tick().await;
+            assert_eq!(p.closed.len(), 2);
+            assert_eq!(p.wanted["builder"], MAIN);
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_during_the_wait_is_wanted_once_the_request_ends() {
+    const NEXT: &str = "3333333333333333333333333333333333333333";
+    // It comes before the request ends, after that, or not at all. It landed
+    // before the request took effect, or after that and is then wanted at once.
+    for (before_end, before_roll) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = wait_for_old(&f).await;
+        let places = json!(p.places);
+        let roll = places["wanted"]["builder"].as_u64().unwrap();
+        let landed = places["landings"]["builder"][MAIN].as_u64().unwrap();
+        let at = if before_roll { landed + 1 } else { roll + 1 };
+        let land = async || {
+            let (mut p, rev) = Plan::load(f.hub("deploy")).await.unwrap();
+            let late = replay::Stream::new().land(at, NEXT, &["builder"]);
+            p.ingest(&late, "hgl-ai");
+            p.save(f.hub("deploy"), rev).await.unwrap();
+        };
+        f.pin(&["builder", "deploy"]).await;
+        if before_end {
+            land().await;
+        }
+        change(&f, SET, |set| set["asks"]["ask"]["since"] = json!(LONG_AGO)).await;
+        let p = f.tick().await;
+        assert_eq!(p.closed.len(), 1);
+        if !before_end {
+            assert_eq!(p.wanted["builder"], MAIN);
+            land().await;
+        }
+        let wanted = f.tick().await.wanted["builder"].clone();
+        assert_eq!(wanted, NEXT, "{before_end} {before_roll}");
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rollback_queued_behind_an_order_for_its_version_still_sets_the_target() {
+    let key = Credential::generate("signer").unwrap();
+    for forced in [false, true] {
+        let (f, running) = signed_memory(&key).await;
+        f.seed().await;
+        f.pin(&["builder", "deploy"]).await;
+        f.tick().await;
+        change(&f, SET, want_old).await;
+        if forced {
+            override_builder(&f, MAIN).await.unwrap();
+        } else {
+            request_signed_roll(&f, &key, "builder", BUILD).await;
+        }
+        f.pin(&["deploy"]).await;
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().op().version, MAIN);
+        let reply = ask(&f, json!({"unit":"builder","version":MAIN})).await;
+        assert_eq!(reply.state, hgl_ai_kit::State::Accepted);
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert_eq!(p.wanted["builder"], MAIN, "forced {forced}");
+        assert!(p.asks.is_empty() && p.closed.is_empty() && p.flight.is_none());
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_for_a_target_in_doubt_takes_effect() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    f.pin(&["builder", "deploy"]).await;
+    let landed = json!(f.tick().await.places)["wanted"]["builder"].clone();
+    let landed = landed.as_u64().unwrap();
+    // A later landing was dropped before events were given again.
+    change(&f, SET, |set| {
+        set["fences"]["landings"]["builder"] = json!([[landed + 1, landed + 1]]);
+    })
+    .await;
+    f.pin(&["deploy"]).await;
+    let p = f.tick().await;
+    assert!(p.flight.is_none());
+    assert!(p.stalled["builder"].contains("roll it by request"));
+    ask(&f, json!({"unit":"builder","version":MAIN})).await;
+    let p = f.tick().await;
+    assert_eq!(p.wanted["builder"], MAIN);
+    assert_eq!(p.flight.as_ref().unwrap().op().build, BUILD);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_during_an_order_stays_wanted_once_the_order_is_done() {
+    const NEXT: &str = "3333333333333333333333333333333333333333";
+    let (f, running) = memory().await;
+    f.seed().await;
+    let p = order_main(&f).await;
+    f.apply(&p, &Fake::new(false)).await.unwrap();
+    // Before deploy reads the host's answer.
+    let (mut set, rev) = Plan::load(f.hub("deploy")).await.unwrap();
+    let next = replay::Stream::new().land(set.seq + 1, NEXT, &["builder"]);
+    set.ingest(&next, "hgl-ai");
+    set.save(f.hub("deploy"), rev).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+    assert_eq!(p.wanted["builder"], NEXT);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_a_later_landing_replaces_ends_with_the_reason() {
+    const NEXT: &str = "3333333333333333333333333333333333333333";
+    let (f, running) = memory().await;
+    f.seed().await;
+    wait_for_old(&f).await;
+    let (mut set, rev) = Plan::load(f.hub("deploy")).await.unwrap();
+    let next = replay::Stream::new().land(set.seq + 1, NEXT, &["builder"]);
+    set.ingest(&next, "hgl-ai");
+    set.save(f.hub("deploy"), rev).await.unwrap();
+    let p = f.tick().await;
+    assert!(p.asks.is_empty() && p.closed.len() == 1);
+    let reason = &p.closed[0].reason;
+    assert!(reason.contains(&format!("{NEXT} landed")), "{reason}");
+    assert_eq!(p.wanted["builder"], NEXT);
+    running.stop().await.unwrap();
+}

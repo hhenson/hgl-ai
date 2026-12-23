@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.forge.refresh-owner-review: read the forge again for one pull request and commit doc.forge.owner-review of it (hgl-ai#2960, hgl-ai#3292). v2 has no such request: its lander read the forge itself. The lander sends it. The target is the envelope's about, repo, pr and head, all three, with the visit in the body. It decides nothing and gives no forge data in the reply.\n\nWhen to ask. The lander asks under its landing lease, for this one dispatch, before it counts the owner's approval, for the owner's bar or for a new platform omission. It asks again on each retry or restart before the push. Each time the id is new, and nothing read for an earlier ask is proof. Where the lander relies on the risk too, it sends req.forge.refresh-risk as well, with an id of its own.\n\nThe rest is as req.forge.refresh-risk.v1 states it, with doc.forge.owner-review as the document: what the adaptor does, the reply and its refusals, the six steps of the proof, what is no proof, and the limit. done: `value` is {\"revision\": 91, \"refresh\": \"rv-0020\"}: that document's revision in the bucket of the unit forge after the result, and the refresh. The last hub read before the push covers the revision of each document that the lander relies on.",
+  "type": "object",
+  "properties": {
+    "visit": {
+      "$ref": "doc.forge.risk.v1.schema.json#/properties/read/properties/visit",
+      "properties": {
+        "by": {
+          "enum": [
+            "opened",
+            "push"
+          ]
+        }
+      },
+      "description": "The stay at about.head that the asker judges."
+    }
+  },
+  "required": [
+    "visit"
+  ]
+}

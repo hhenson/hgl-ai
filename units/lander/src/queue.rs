@@ -12,6 +12,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const OVERDUE_AFTER: u64 = 30 * 60;
 
+/// Why the lander cannot take an ask now. It says nothing of the ask, which can
+/// be taken later (#3407).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotNow(pub &'static str);
+
+impl std::fmt::Display for NotNow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for NotNow {}
+
+const PENDING: NotNow = NotNow("settle the pending push first");
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandAsk {
     pub repo: String,
@@ -301,15 +316,14 @@ impl Queue {
         );
         ensure!(
             asks.windows(2)
-                .all(|w| accepted[&w[0].request].seq < accepted[&w[1].request].seq)
-                && !asks.iter().skip(1).any(|a| a.under_way),
+                .all(|w| accepted[&w[0].request].seq < accepted[&w[1].request].seq),
             "invalid dispatch order"
         );
         let drop_state = value.get("dropping").context("missing drop state")?;
         let dropping = Option::<LandAsk>::deserialize(drop_state)?;
         if let Some(target) = &dropping {
             ensure!(
-                drop_state.is_object() && target.under_way && asks.first() == Some(target),
+                drop_state.is_object() && target.under_way && asks.contains(target),
                 "drop target changed"
             );
         }
@@ -330,6 +344,18 @@ impl Queue {
 
     pub fn document(&self) -> Value {
         json!({"repo":self.repo,"asks":self.display_order()})
+    }
+
+    /// Whether this very request was taken, even if its entry has left since.
+    pub fn accepted(&self, m: &Message) -> bool {
+        self.accepted
+            .get(&m.env.id)
+            .is_some_and(|a| a.fixed == m.env.fixed() && a.body == m.body)
+    }
+
+    /// The entry whose push is not settled yet.
+    pub fn active(&self) -> Option<&LandAsk> {
+        self.asks.iter().find(|a| a.under_way)
     }
 
     /// Fold each accepted ID once. While a push is unresolved, settle it
@@ -364,13 +390,11 @@ impl Queue {
             return Ok(());
         }
         ensure!(m.place.seq > self.through, "invalid REQ position");
+        // Before the ask is judged: the push can end the entry it would meet.
+        ensure!(!self.asks.iter().any(|a| a.under_way), PENDING);
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
             ensure!(current.issue == issue, "task binding changed");
         }
-        ensure!(
-            !self.asks.iter().any(|a| a.under_way),
-            "settle the pending push first"
-        );
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
             current.bump()?;
         } else {
@@ -400,39 +424,58 @@ impl Queue {
         Ok(())
     }
 
-    pub fn begin(&mut self, expected: &LandAsk) -> Result<()> {
-        let first = self.asks.first_mut().context("empty queue")?;
-        ensure!(first == expected && !first.under_way, "queue front changed");
-        first.bump()?;
-        first.under_way = true;
+    /// One attempt at a time. An entry that waits for evidence does not hold
+    /// up a later one that has it.
+    pub fn begin(&mut self, expected: &LandAsk) -> Result<LandAsk> {
+        ensure!(self.active().is_none(), "queue front changed");
+        let i = self.position(expected)?;
+        self.asks[i].bump()?;
+        self.asks[i].under_way = true;
+        Ok(self.asks[i].clone())
+    }
+
+    fn position(&self, expected: &LandAsk) -> Result<usize> {
+        self.asks
+            .iter()
+            .position(|a| a == expected)
+            .context("queue entry changed")
+    }
+
+    /// Whether this entry can be refused. A push must be settled first.
+    pub fn refusable(&self, expected: &LandAsk) -> Result<()> {
+        ensure!(!expected.under_way, PENDING);
+        self.position(expected).map(drop)
+    }
+
+    /// A refused entry leaves the queue.
+    pub fn refuse(&mut self, expected: &LandAsk) -> Result<()> {
+        self.refusable(expected)?;
+        self.asks.retain(|a| a != expected);
         Ok(())
     }
 
     /// Reconcile against fenced Git history before this transition. A
     /// successful move still owes its landed event even if a drop arrived.
     pub fn settle(&mut self, expected: &LandAsk, landed: bool) -> Result<Settlement> {
-        ensure!(
-            expected.under_way && self.asks.first() == Some(expected),
-            "attempt changed"
-        );
+        ensure!(expected.under_way, "attempt changed");
+        let i = self.position(expected).context("attempt changed")?;
         if landed || self.dropping.is_some() {
             self.dropping = None;
-            self.asks.remove(0);
+            self.asks.remove(i);
             Ok(if landed {
                 Settlement::Landed
             } else {
                 Settlement::Dropped
             })
         } else {
-            let first = &mut self.asks[0];
-            first.bump()?;
-            first.under_way = false;
+            self.asks[i].bump()?;
+            self.asks[i].under_way = false;
             Ok(Settlement::Retry)
         }
     }
 
     /// Match before reconciliation, while the revision is still the one
-    /// named by the operator. Save the obligation with the active front.
+    /// named by the operator. Save the obligation with the active entry.
     pub fn withdraw(&mut self, item: &Value) -> Result<Withdrawal> {
         let i = self
             .asks

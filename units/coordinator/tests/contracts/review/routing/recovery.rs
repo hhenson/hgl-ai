@@ -138,7 +138,7 @@ async fn landing_frees_the_reviewer_account_before_rerouting_other_prs() {
         issue: 77,
     };
     p.connect("bridge.host-b").doc_create(&format!("doc.bridge.seat.{}",worker.key().unwrap()),
-        json!({"seat":worker,"bindings":[{"number":1,"model":NEON,"account":"codex-b","host":"host-b"}]})).await.unwrap();
+        json!({"seat":worker,"repo":"demo","issue":77,"bindings":[{"number":1,"model":NEON,"account":"codex-b","host":"host-b"}]})).await.unwrap();
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
     assert!(asks(&p).is_empty());
@@ -154,11 +154,16 @@ async fn landing_frees_the_reviewer_account_before_rerouting_other_prs() {
 
 #[tokio::test]
 async fn a_different_missing_stage_on_the_same_head_can_escalate() {
-    let (p, unit, ctx, m) = setup_with_main(14, false, false, None).await;
+    let (p, unit, ctx, m) = setup_route(14, false, false).await;
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
+    // Nobody can take the first stage again once `main` has moved.
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["mix"][0]["models"] = json!([{"model":CARBON,"accounts":["codex-b"]}]);
+    })
+    .await;
     let first = receipt(&asks(&p)[0], 41, SOL, "clean");
-    for event in [first, status(42, MAIN)] {
+    for event in [first, status(42, NEXT)] {
         for _ in 0..2 {
             assert_eq!(played(false).handle(&ctx, &event).await, Handled::Done);
         }
@@ -169,13 +174,13 @@ async fn a_different_missing_stage_on_the_same_head_can_escalate() {
         passes[0].body["reason"]
             .as_str()
             .unwrap()
-            .contains("stage first")
+            .contains("stage final")
     );
     assert!(
         passes[1].body["reason"]
             .as_str()
             .unwrap()
-            .contains("stage final")
+            .contains("stage first")
     );
     assert_eq!(passes[1].body["supersedes"], passes[0].env.id);
     assert_eq!(all(&p, "note.escalate").len(), 2);

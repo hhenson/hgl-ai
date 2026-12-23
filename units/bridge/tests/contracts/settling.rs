@@ -4,6 +4,7 @@ use super::*;
 use hgl_ai_kit::hub::{self, NoteInbox, Revision, Revisions, SendReceipt};
 use hgl_ai_kit::{Deliveries, Doc, Hub, HubError, Time};
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 const OTHER: &str = "req-0205-aaaa";
 
@@ -14,6 +15,10 @@ struct Lossy {
     gone: Vec<&'static str>,
     /// The read of a document that fails, after some more of it.
     read: Mutex<Option<(String, usize)>>,
+    /// That read has been made.
+    made: watch::Sender<bool>,
+    /// It fails only while this is true: a test holds it to order the hosts.
+    open: watch::Sender<bool>,
 }
 
 impl Lossy {
@@ -22,6 +27,8 @@ impl Lossy {
             hub: Arc::new(w.h.p.hub.connect(&format!("bridge.{host}"))),
             gone,
             read: Default::default(),
+            made: watch::Sender::new(false),
+            open: watch::Sender::new(true),
         })
     }
     fn lose(&self, name: &str, after: usize) {
@@ -29,6 +36,10 @@ impl Lossy {
     }
     fn lost(&self) -> bool {
         self.read.lock().unwrap().is_none()
+    }
+    /// Once the read to lose is made.
+    async fn made(&self) {
+        self.made.subscribe().wait_for(|made| *made).await.unwrap();
     }
 }
 
@@ -70,6 +81,9 @@ impl Hub for Lossy {
     async fn note_inbox(&self, durable: &str, seat: &Seat) -> hub::Result<NoteInbox> {
         self.hub.note_inbox(durable, seat).await
     }
+    async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<NoteInbox> {
+        self.hub.control_inbox(durable, name).await
+    }
     async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
         if self.gone.contains(&id) {
             return Ok(None);
@@ -95,6 +109,8 @@ impl Hub for Lossy {
             }
         };
         if fails {
+            self.made.send_replace(true);
+            self.open.subscribe().wait_for(|open| *open).await.unwrap();
             return Err(HubError::Unreachable {
                 url: "memory".into(),
                 reason: format!("a lost read of {name}"),
@@ -131,8 +147,7 @@ impl W {
 
     /// The other host's bridge, on a connection that loses reads.
     async fn second_on(&self, gone: Vec<&'static str>) -> (Running, Script) {
-        let mut opts = self.h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
@@ -174,6 +189,7 @@ fn layer(name: &str) -> Value {
 /// Two builds of one idle implementor: the answer of one starts no turn that
 /// changes the tree under the other. Both answered, each has its turn, and
 /// the work queued before them comes last (item 1).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
     let mut w = W::new().await;
@@ -214,6 +230,7 @@ async fn a_worker_runs_only_once_every_build_it_awaits_is_answered() {
 /// The bridge stops between the end of the answer's note and the write that
 /// ends its ask, and the hub lets the note go. The turn's reservation says
 /// what it answered, to a restart and to a bind over it (item 2).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
     for displaced in [false, true] {
@@ -261,6 +278,7 @@ async fn an_ask_ends_with_its_admitted_answer_though_the_note_is_gone() {
 /// nothing, and the head that the repair starts at is the one the forge had
 /// before. The repair is accepted, the debt stays owed there, and the
 /// repair's push covers it (item 3).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
     let mut w = W::new().await;
@@ -317,6 +335,7 @@ async fn a_repair_of_refused_paths_alone_starts_at_the_head_before_them() {
 /// A close that fails before it acts, its preparation's exchange lost on
 /// either side of the save, has not closed. It runs again with the handoff
 /// kept, and each layer goes once (item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_that_fails_before_it_acts_runs_again() {
     for saved in [false, true] {
@@ -356,18 +375,21 @@ async fn a_close_that_fails_before_it_acts_runs_again() {
 
 /// A displaced note's copy at the old host is acknowledged whichever read of
 /// the seat fails there while its command is out (item 6).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_its_end() {
     displaced_through_each_lost_read(DOC, true).await;
 }
 
 /// The same while its start is under way, after the note's end is written.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_its_start() {
     displaced_through_each_lost_read(DOC, false).await;
 }
 
 /// The same where the read of the note's own document fails.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_note_is_acknowledged_by_both_hosts_through_a_lost_look_at_the_note() {
     displaced_through_each_lost_read("doc.bridge.note.moved", false).await;
@@ -404,6 +426,14 @@ async fn displaced_through_each_lost_read(name: &str, runs: bool) {
         assert_eq!(reply["state"], "done", "{reply}");
         writes[1].open();
         w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+        // A lost read sets the seat aside until the next beat, and only this
+        // test steps the clock: a beat before the read retries nothing (#3342).
+        // The old host's command can end, and look, after the other host has
+        // published.
+        tokio::select! {
+            () = hub.made() => {}
+            () = w.acked_by(&place, 2) => {}
+        }
         w.beats(3).await;
         w.acked_by(&place, 2).await;
         running.stop().await.unwrap();
@@ -416,8 +446,69 @@ async fn displaced_through_each_lost_read(name: &str, runs: bool) {
     }
 }
 
+/// The order that hung (#3342): the other host ends the turn and takes its
+/// copy first, and only then does the old host's look fail. The old host's
+/// next beat looks again, and its copy is acknowledged.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_look_that_fails_after_the_other_host_ended_the_turn_is_taken_again_at_a_beat() {
+    let mut w = W::new().await;
+    w.roles.answers(quiet());
+    let hub = Lossy::new(&w, PLAYED_HOST, vec![]);
+    let running = w.start_on(hub.clone(), w.h.opts.clone()).await;
+    let (second, _theirs) = w.second().await;
+    w.bind("impl", 1).await;
+    w.roles.hold(1);
+    let place = w.assign("moved").await;
+    w.until(DOC, |d| d["turn"]["prepared"].is_object()).await;
+    hub.open.send_replace(false);
+    hub.lose(DOC, 0);
+    let mut over = there("impl", 2);
+    over["over"] = json!(true);
+    assert_eq!(w.ask(over).await["state"], "done");
+    hub.made().await;
+    w.until(DOC, |d| d["turns"][0]["published"] == true).await;
+    w.acked_by(&place, 1).await;
+    hub.open.send_replace(true);
+    w.beats(1).await;
+    w.acked_by(&place, 2).await;
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+/// A hub fault after a chore is that seat's alone. The loop of them all goes
+/// on, and the chore comes again after a beat (#3342). Here the cleared
+/// topic's removal from its seat's list fails.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_fault_after_a_chore_leaves_the_loop_running_and_is_made_good_at_a_beat() {
+    let mut w = W::new().await;
+    w.roles.answers(json!({"outcome":"clean","messages":[],
+        "run":{"session":"model-a-[desk-demo#12]","result_ok":true}}));
+    let running = w.start().await;
+    let place = w.h.send_task("open").await;
+    w.h.ack(&place).await;
+    w.h.p.hub.cut(SEAT, 0);
+    let note = Draft::new("note.landed", json!({"text":"Landed"}))
+        .id("landed")
+        .about(demo());
+    let coordinator = w.h.p.connect("coordinator");
+    let landed = coordinator.send_note("desk", note).await.unwrap().place;
+    w.until(TOPIC, |d| d.get("cleared_by").is_some()).await;
+    // Answered by a loop that still runs, after it took the chore's end.
+    w.bind("review", 1).await;
+    assert_eq!(w.h.record().await["topics"].as_array().unwrap().len(), 1);
+    w.beats(1).await;
+    w.until(SEAT, |d| d["topics"] == json!([])).await;
+    w.h.ack(&landed).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
 /// A debt paid and not yet stated so keeps the tree: another worker starts
 /// only once the done is on the hub, and it is paid once (item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_tree_is_kept_until_the_done_of_its_debt_is_out() {
     let mut w = W::new().await;
@@ -467,6 +558,7 @@ async fn a_tree_is_kept_until_the_done_of_its_debt_is_out() {
 /// A result that only holds messages is an effect too: without a preparation
 /// none goes out, an implementor's done or a close's layers, and the close
 /// comes again (item 9).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
     let mut w = W::new().await;
@@ -500,6 +592,7 @@ async fn messages_alone_of_an_unprepared_turn_are_not_sent() {
 
 /// A turn that prepared to run no model and says that one ran is a crash. It
 /// proves no binding and keeps no session (item 9).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_model_that_was_not_prepared_proves_no_binding() {
     let mut w = W::new().await;
@@ -532,6 +625,7 @@ async fn a_model_that_was_not_prepared_proves_no_binding() {
 
 /// The first writer states what the task was carried from, though the bind
 /// that said so never ran a turn and a later one does not repeat it (item 12).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
     let mut w = W::new().await;
@@ -572,6 +666,7 @@ async fn a_rebind_before_the_first_writer_keeps_what_was_carried() {
 
 /// The figures of the host file hold from the next beat, without a restart,
 /// and one that is not valid leaves the last good ones in force.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_changed_figure_holds_from_the_next_beat_and_a_bad_one_does_not() {
     let mut w = W::new().await;

@@ -1,5 +1,6 @@
 //! MemoryHub::cut interrupts writes. Also simulate an unreadable
-//! document or one transient failure for each selected read.
+//! document, one transient failure for each selected read, or a write whose
+//! answer is lost.
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Doc, Draft, Hub, HubError, Message, NoteInbox, Place, Revision,
     Revisions, Seat, SendReceipt, Time, hub::Result,
@@ -11,10 +12,12 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub(super) struct FailReads {
+pub(in super::super::super) struct FailReads {
     pub hub: Arc<dyn Hub>,
     pub invalid: Option<&'static str>,
     pub reads: Mutex<VecDeque<String>>,
+    /// For each next update of a document named here, whether its answer is lost.
+    pub answers: Mutex<VecDeque<(String, bool)>>,
     pub failed: Notify,
 }
 
@@ -24,6 +27,7 @@ impl FailReads {
             hub,
             invalid: None,
             reads: Default::default(),
+            answers: Default::default(),
             failed: Default::default(),
         }
     }
@@ -123,11 +127,32 @@ impl Hub for FailReads {
     }
 
     async fn doc_update(&self, name: &str, value: Value, revision: Revision) -> Result<Revision> {
-        self.hub.doc_update(name, value, revision).await
+        let written = self.hub.doc_update(name, value, revision).await;
+        let lost = {
+            let mut answers = self.answers.lock().unwrap();
+            let next = answers.front().is_some_and(|(next, _)| next == name);
+            next && answers.pop_front().unwrap().1
+        };
+        if lost && written.is_ok() {
+            self.failed.notify_one();
+            return Err(HubError::Unreachable {
+                url: "memory".into(),
+                reason: "the answer to a write is lost".into(),
+            });
+        }
+        written
     }
 
     async fn doc_watch(&self, name: &str) -> Result<Revisions> {
         self.hub.doc_watch(name).await
+    }
+
+    async fn doc_delete(&self, name: &str, revision: Revision) -> Result<()> {
+        self.hub.doc_delete(name, revision).await
+    }
+
+    async fn events_tail(&self) -> Result<Place> {
+        self.hub.events_tail().await
     }
 
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {

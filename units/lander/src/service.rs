@@ -1,0 +1,1397 @@
+//! The landing service: take the ask, stage the merge, get its gate, judge it
+//! on the evidence so far, push once and state the outcome. A restart settles
+//! an outstanding push before anything else (v2: crates/gh/src/land/service.rs).
+use crate::{
+    closing,
+    count::Counted,
+    evidence::{Target, complete_originals},
+    git::{GitWorkspace, full_head},
+    history::{History, View, is_fact},
+    journal::{Asked, Gate, GateUnit, Journal, Work, platforms},
+    landing::{MAIN, Remotes, Staged, pull_ref},
+    plan::{self, State},
+    queue::{LandAsk, NotNow, Withdrawal, public_key},
+    redact::redact,
+    risk, schema,
+    settings::{Figures, Live, Settings, seconds},
+    standing::{End, Standing, Unmet, blocked, on, refused},
+    visits::{self, Visits},
+};
+use anyhow::{Context, Result, ensure};
+use async_trait::async_trait;
+use futures::{StreamExt, future::LocalBoxFuture, future::join_all, stream::FuturesUnordered};
+use hgl_ai_kit::{
+    Answer, Changed, Ctx, Draft, EventStep, Handled, Hub, HubError, LeaseError, Message, Override,
+    Place, Reply, Running, Service, State as Said, Time, Unit, WayOutcome, hub, way::Check,
+};
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{Mutex, watch};
+
+const CLOSED: &str = "override merge stays closed until the forge verifies the pull request \
+                      head as it accepts a landing (hgl-ai#2962)";
+
+/// The two Git ends of a repository. The test tier plays the forge. On any
+/// forge a landing needs the receiver's answer (#2962).
+#[async_trait]
+pub trait Site: Send + Sync {
+    /// `held` is what this gave before. Keep it while it still fits.
+    async fn remotes(&self, repo: &str, s: &Settings, held: Option<Remotes>) -> Result<Remotes>;
+}
+
+/// The hosts that the settings name.
+pub struct Hosts;
+
+#[async_trait]
+impl Site for Hosts {
+    async fn remotes(&self, repo: &str, s: &Settings, held: Option<Remotes>) -> Result<Remotes> {
+        let (forge, mirror) = (s.forge.endpoint(repo)?, s.mirror.endpoint(repo)?);
+        match held {
+            Some(r) if r.forge == forge && r.mirror == mirror => Ok(r),
+            _ => Remotes::new(forge, mirror).await,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    journal: Option<Journal>,
+    /// The lease keeps the length it was taken with.
+    lease_seconds: u32,
+    /// The mark moved since the lease was taken.
+    fenced: bool,
+}
+
+struct Repo {
+    slot: Mutex<Slot>,
+    news: watch::Sender<u64>,
+    /// The facts delivered during an attempt. `None`: there is none.
+    heard: std::sync::Mutex<Option<Vec<Message>>>,
+}
+
+/// What one repository's loop keeps between its rounds. All of it can be
+/// lost: the journal, the queue and the events hold what a landing needs.
+struct Lane {
+    repo: String,
+    remotes: Option<Remotes>,
+    mark: Option<String>,
+    /// Gate requests by their id, with the ask: accepted, or refused and why.
+    asked: BTreeMap<String, (String, Option<String>)>,
+    /// The last status of each ask.
+    told: BTreeMap<String, Value>,
+    /// Loaded again after an error.
+    visits: Option<Visits>,
+    /// Why the last attempt of an ask had no proof of the risk.
+    unproven: BTreeMap<String, String>,
+}
+
+/// Line 1 until the forge has read the risk again for the attempt.
+const UNPROVEN: &str = "the forge is to read the risk again for the landing";
+/// Line 1 while no attempt can start. The health check has the reason.
+const UNFENCED: &str = "the forge holds no unused mark, so no attempt can start";
+
+#[derive(Default)]
+struct Judged {
+    standing: Standing,
+    main: Option<String>,
+    unit: Option<GateUnit>,
+    staged: Option<Staged>,
+    scope: String,
+    /// The owner's rows that chose the unit.
+    rows: Value,
+    work: BTreeMap<String, Work>,
+    /// Gate requests still to send, by platform.
+    open: Vec<Draft>,
+    /// A build is to be asked for or under way. A gate that cannot be
+    /// planned is neither, and leaves the turn to a later ask.
+    gating: bool,
+}
+
+impl Judged {
+    fn status(&self, ask: &LandAsk, place: (usize, usize)) -> Result<Value> {
+        let main = self.main.as_deref();
+        let body = self.standing.status(ask, main, self.unit.as_ref(), place);
+        ensure!(
+            schema::accepts("evt.lander.status.v1", &body),
+            "invalid land status"
+        );
+        Ok(body)
+    }
+
+    fn unproven(&mut self, ask: &LandAsk, place: (usize, usize), why: &str) -> Result<Value> {
+        self.standing.replace(1, on(1, why));
+        self.status(ask, place)
+    }
+}
+
+enum Next {
+    Waits,
+    /// Something changed: look at the whole queue again.
+    Again,
+}
+
+pub struct Lander {
+    hub: Arc<dyn Hub>,
+    site: Box<dyn Site>,
+    settings: Live,
+    holder: String,
+    history: Mutex<History>,
+    repos: std::sync::Mutex<BTreeMap<String, Arc<Repo>>>,
+    trouble: std::sync::Mutex<BTreeMap<String, String>>,
+    /// The leases held, each with its length in seconds.
+    leases: std::sync::Mutex<BTreeMap<String, u32>>,
+    /// The newest EVT place known to be the lander's own, from this run. The
+    /// kit cannot read the tail yet (#2649).
+    tail: AtomicU64,
+    /// The first landing attempts of each repository.
+    counted: std::sync::Mutex<BTreeMap<String, Counted>>,
+    started: Time,
+}
+
+struct Front(Arc<Lander>);
+
+fn landing_file(s: &Settings) -> Result<Value> {
+    let text = std::fs::read_to_string(&s.landing).context("cannot read landing settings")?;
+    let file = toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid landing TOML"))?;
+    ensure!(
+        schema::accepts("file.lander.landing.v1", &file),
+        "invalid landing settings"
+    );
+    Ok(file)
+}
+
+fn lease_lost(e: &anyhow::Error) -> bool {
+    e.is::<LeaseError>() || e.is::<HubError>()
+}
+
+/// A fault of this lander. It says nothing of the change, so the refusal is
+/// marked, and the asker asks again under a new id (#3407): the hub keeps the
+/// answer to this one.
+fn not_now(e: &anyhow::Error) -> bool {
+    lease_lost(e) || e.is::<NotNow>()
+}
+
+fn no(e: &anyhow::Error) -> Reply {
+    if !not_now(e) {
+        return Reply::refused(redact(&e.to_string()));
+    }
+    let mut reply = Reply::refused(redact(&format!("{e:#}")));
+    reply.value = Some(json!({"again": true}));
+    reply
+}
+
+/// Only the coordinator asks by itself. Everybody else who can ask brings the
+/// word of a person, and that is the way to admit a dropped head again.
+const DROPPED: &str = "an operator dropped this head: only the console, Slack or the operator can \
+                       ask for it again, until it is pushed anew";
+
+fn wrong_task(task: u64) -> String {
+    format!("Forge binds this pull request to task {task}")
+}
+
+/// Settle an earlier push against git, and state it if it landed.
+async fn settle(journal: &mut Journal, remotes: &Remotes) -> Result<()> {
+    if journal.recover(remotes).await?.is_some() {
+        journal.finish(remotes).await?;
+    }
+    Ok(())
+}
+
+impl Lander {
+    pub async fn open(hub: Arc<dyn Hub>, site: Box<dyn Site>, settings: Live) -> Result<Arc<Self>> {
+        ensure!(hub.identity() == "lander", "requires lander identity");
+        let history = History::load(hub.clone()).await?;
+        // It runs all the same: the health check says so too, and a push made
+        // before can still be settled.
+        if let Err(why) = crate::history::same_evt(hub.as_ref(), history.made()).await {
+            tracing::error!(why = %redact(&why.to_string()), "evidence not confirmed");
+        }
+        Ok(Arc::new(Self {
+            history: Mutex::new(history),
+            // Envelopes carry whole seconds.
+            started: Time::from_timestamp(hub.clock().now().timestamp(), 0).context("no time")?,
+            hub,
+            site,
+            settings,
+            holder: hub::new_id(),
+            repos: Default::default(),
+            trouble: Default::default(),
+            leases: Default::default(),
+            tail: AtomicU64::new(0),
+            counted: Default::default(),
+        }))
+    }
+
+    /// Take the hub's requests and events. [Self::work] lands beside it.
+    pub async fn start(self: &Arc<Self>, service: Service) -> hub::Result<Running> {
+        service
+            .consume(&["evt.>"])
+            .ways(&["merge", "drop"])
+            .start(Front(self.clone()))
+            .await
+    }
+
+    pub async fn run(self: Arc<Self>, version: &str) -> Result<()> {
+        let running = self
+            .start(Service::new("lander", version, self.hub.clone()))
+            .await?;
+        tokio::select! {
+            ended = running.join() => Ok(ended?),
+            failed = self.work() => failed,
+        }
+    }
+
+    fn now(&self) -> Time {
+        self.hub.clock().now()
+    }
+
+    fn repo(&self, name: &str) -> Arc<Repo> {
+        let mut repos = self.repos.lock().expect("repositories");
+        let repo = repos.entry(name.to_owned()).or_insert_with(|| {
+            Arc::new(Repo {
+                slot: Default::default(),
+                news: watch::Sender::new(0),
+                heard: Default::default(),
+            })
+        });
+        repo.clone()
+    }
+
+    /// Every loop that the message can concern looks at its queue again.
+    fn poke(&self, repo: Option<&str>) {
+        for (name, r) in self.repos.lock().expect("repositories").iter() {
+            if repo.is_none_or(|repo| repo == name) {
+                r.news.send_modify(|n| *n += 1);
+            }
+        }
+    }
+
+    fn note(&self, name: &str, why: Option<String>) {
+        let mut trouble = self.trouble.lock().expect("trouble");
+        match why {
+            Some(why) => {
+                let why = redact(&why);
+                if trouble.get(name) != Some(&why) {
+                    tracing::warn!(repo = name, %why, "landing deferred");
+                }
+                trouble.insert(name.into(), why);
+            }
+            None => {
+                trouble.remove(name);
+            }
+        }
+    }
+
+    /// The journal under its lease. A lander that stopped without letting go
+    /// is waited for once, to the end of its lease.
+    async fn journal<'a>(
+        &self,
+        slot: &'a mut Slot,
+        repo: &str,
+        figures: &Figures,
+    ) -> Result<&'a mut Journal> {
+        if slot.journal.is_none() {
+            slot.fenced = false;
+            let ttl = seconds(figures.lease_seconds);
+            let take = || Journal::acquire(self.hub.clone(), repo, &self.holder, ttl);
+            let taken = match take().await {
+                Err(e) if matches!(e.downcast_ref(), Some(LeaseError::Held { .. })) => {
+                    if let Some(until) = Journal::held_until(self.hub.as_ref(), repo).await? {
+                        tracing::info!(repo, "waiting for the previous lease");
+                        self.hub.clock().until(until).await;
+                    }
+                    take().await?
+                }
+                taken => taken?,
+            };
+            self.show_count(repo, &taken);
+            slot.journal = Some(taken);
+            slot.lease_seconds = figures.lease_seconds;
+            let mut leases = self.leases.lock().expect("leases");
+            leases.insert(repo.into(), figures.lease_seconds);
+        }
+        let journal = slot.journal.as_mut().expect("journal");
+        journal.count_first(figures.attempts_counted);
+        Ok(journal)
+    }
+
+    fn show_count(&self, repo: &str, journal: &Journal) {
+        let mut counted = self.counted.lock().expect("attempts");
+        counted.insert(repo.into(), journal.counted().clone());
+    }
+
+    /// Give up this lease, so the next use reads the saved state again.
+    async fn let_go(&self, repo: &str, slot: &mut Slot) {
+        slot.fenced = false;
+        self.leases.lock().expect("leases").remove(repo);
+        if let Some(journal) = slot.journal.take()
+            && let Err(e) = journal.release().await
+        {
+            tracing::warn!(why = %redact(&e.to_string()), "lease not released");
+        }
+    }
+
+    async fn take_ask(&self, msg: &Message) -> Result<Reply> {
+        let about = msg.env.about.as_ref().context("the ask names no target")?;
+        let repo = about
+            .repo
+            .as_deref()
+            .context("the ask names no repository")?;
+        let pr = about.pr.context("the ask names no pull request")?;
+        ensure!(
+            about.head.as_deref().is_some_and(full_head),
+            "the ask names no full head"
+        );
+        let intake = msg.accepted_at().context("the ask has no intake time")?;
+        let s = self.settings.current();
+        let landing = landing_file(&s).context(NotNow("the lander has no usable settings"))?;
+        ensure!(
+            landing["github"]["gate"].get(repo).is_some(),
+            "no landing settings for this repository"
+        );
+        let task = self.history.lock().await.task_of(repo, pr);
+        if let Some(task) = task
+            && task != about.issue.unwrap_or(pr)
+        {
+            anyhow::bail!("name the task of this pull request in about.issue: {task}");
+        }
+        let r = self.repo(repo);
+        let mut slot = r.slot.lock().await;
+        let mut tries = 0;
+        loop {
+            let journal = self.journal(&mut slot, repo, &s.figures).await;
+            let journal = journal.context(NotNow("the lander cannot open its queue"))?;
+            let result = async {
+                // Sent before its sender knew of the drop (#3384).
+                if msg.env.sender == "coordinator" && !journal.queue().accepted(msg) {
+                    let head = about.head.as_deref().unwrap_or_default();
+                    let task = about.issue.unwrap_or(pr);
+                    if let Some(after) = journal.dropped_at(pr, task, head) {
+                        let back = self.came_back((repo, pr, head), after).await?;
+                        ensure!(back, DROPPED);
+                    }
+                }
+                // One taken before Forge named the task cannot be judged. It
+                // must not hold off the ask that names the right one.
+                let asks = journal.queue().asks();
+                let old = asks.iter().find(|a| a.pr == pr && !a.under_way).cloned();
+                if let (Some(old), Some(task)) = (old, task)
+                    && old.task() != task
+                {
+                    let end = End {
+                        failure: "blocked",
+                        kind: "BLOCKED",
+                    };
+                    let body = refused(&old, end, &wrong_task(task), None);
+                    let ended = journal.refuse(&old, body).await;
+                    ended.context(NotNow("the earlier ask is not ended yet"))?;
+                }
+                journal.enqueue(msg, intake).await
+            }
+            .await;
+            // Saved, although its public view may be owed: the next round
+            // publishes it. A refusal here would be about a queued ask.
+            if result.is_ok() || journal.queue().accepted(msg) {
+                let asks = journal.queue().asks();
+                let place = asks.iter().position(|a| a.pr == pr);
+                let mut reply = Reply::accepted();
+                reply.value = place.map(|i| json!({"place":i + 1,"of":asks.len()}));
+                r.news.send_modify(|n| *n += 1);
+                return Ok(reply);
+            }
+            let e = result.expect_err("not queued");
+            if !lease_lost(&e) {
+                return Err(e);
+            }
+            self.let_go(repo, &mut slot).await;
+            if tries >= s.figures.lease_retries {
+                return Err(e);
+            }
+            tries += 1;
+        }
+    }
+
+    /// Whether the branch has left this head and come back since an EVT place.
+    /// The asker can have read further than this lander has.
+    async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
+        let (mut facts, through): (Vec<_>, _) = {
+            let history = self.history.lock().await;
+            (history.facts().cloned().collect(), history.through())
+        };
+        let tail = self.hub.events_tail().await?;
+        let pulls = ["evt.forge.pr".to_owned()];
+        let mut at = Place::new(hub::EVENTS, through);
+        loop {
+            let step = self.hub.event_next(&pulls, &at, &tail).await?;
+            let Some(place) = step.place() else { break };
+            at = place.clone();
+            if let EventStep::Event(m) = step {
+                facts.push(*m);
+            }
+        }
+        Ok(visits::came_back(facts.iter(), change, after))
+    }
+
+    async fn override_(&self, req: &Message, ov: &Override) -> Result<Changed> {
+        let s = self.settings.current();
+        let file = landing_file(&s)?;
+        ensure!(
+            file["landing"]["overriders"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|who| *who == req.env.sender)),
+            "the landing settings do not name this sender as one that may override"
+        );
+        ensure!(
+            schema::accepts("override.lander.v1", &req.body),
+            "invalid override request"
+        );
+        ensure!(ov.way == "drop", CLOSED);
+        let repo = ov.item.repo.as_deref().context("missing repository")?;
+        let r = self.repo(repo);
+        let mut slot = r.slot.lock().await;
+        // The kit records this answer for good, so give it only once the
+        // journal says whether the entry was dropped.
+        let (ask, action) = loop {
+            let tried = async {
+                let journal = self.journal(&mut slot, repo, &s.figures).await?;
+                let tail = self.hub.events_tail().await?.seq;
+                journal.drop_ask(&req.env.id, &json!(ov.item), tail).await
+            }
+            .await;
+            match tried {
+                Ok(dropped) => break dropped.context("entry changed")?,
+                Err(e) if lease_lost(&e) => {
+                    self.note(repo, Some(format!("override {}: {e:#}", req.env.id)));
+                    self.let_go(repo, &mut slot).await;
+                    let figures = self.settings.current().figures;
+                    let clock = self.hub.clock();
+                    clock
+                        .until(self.now() + seconds(figures.retry_seconds))
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        r.news.send_modify(|n| *n += 1);
+        Ok(Changed {
+            before: Some(json!(ask)),
+            // An unsettled push is settled first: landed, or dropped.
+            after: Some(match action {
+                Withdrawal::Removed => Value::Null,
+                Withdrawal::Reconcile => json!({"dropping":ask.request}),
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// The served repositories: those of the landing settings, and any whose
+    /// journal can still owe a settlement.
+    async fn served(&self, s: &Settings) -> Result<BTreeSet<String>> {
+        let mut names: BTreeSet<String> = landing_file(s)?["github"]["gate"]
+            .as_object()
+            .into_iter()
+            .flat_map(|gates| gates.keys().cloned())
+            .collect();
+        let prefix = public_key("x")?;
+        let prefix = prefix.strip_suffix('x').expect("prefix");
+        for key in self.hub.doc_keys(prefix).await? {
+            let token = key.strip_prefix(prefix).context("wrong queue key")?;
+            names.insert(hub::read_key_token(token).map_err(anyhow::Error::msg)?);
+        }
+        Ok(names)
+    }
+
+    /// One loop for each repository. It ends only with an error.
+    pub async fn work(&self) -> Result<()> {
+        let mut loops = FuturesUnordered::new();
+        let mut known = BTreeSet::new();
+        loop {
+            let s = self.settings.current();
+            match self.served(&s).await {
+                Ok(names) => {
+                    self.note("", None);
+                    for name in names {
+                        if known.insert(name.clone()) {
+                            loops.push(Box::pin(self.keep(name)));
+                        }
+                    }
+                }
+                Err(e) => self.note("", Some(e.to_string())),
+            }
+            let again = self.now() + seconds(s.figures.recheck_seconds);
+            let clock = self.hub.clock();
+            tokio::select! {
+                Some(()) = loops.next() => anyhow::bail!("a landing loop ended"),
+                () = clock.until(again) => {}
+            }
+        }
+    }
+
+    async fn keep(&self, name: String) {
+        let mut news = self.repo(&name).news.subscribe();
+        let mut lane = Lane {
+            repo: name,
+            remotes: None,
+            mark: None,
+            asked: BTreeMap::new(),
+            told: BTreeMap::new(),
+            visits: None,
+            unproven: BTreeMap::new(),
+        };
+        loop {
+            news.borrow_and_update();
+            let figures = self.settings.current().figures;
+            let (wait, why) = match self.round(&mut lane).await {
+                Ok((true, _)) => continue,
+                // Refresh the lease well inside its time.
+                Ok((false, None)) => {
+                    let most = (figures.lease_seconds / figures.lease_refreshes).max(1);
+                    (figures.recheck_seconds.min(most), None)
+                }
+                Ok((false, why)) => (figures.retry_seconds, why),
+                Err(e) => (figures.retry_seconds, Some(format!("{e:#}"))),
+            };
+            self.note(&lane.repo, why);
+            let next = self.now() + seconds(wait);
+            let clock = self.hub.clock();
+            tokio::select! {
+                changed = news.changed() => if changed.is_err() { return },
+                () = clock.until(next) => {}
+            }
+        }
+    }
+
+    /// Look at every ask once. `true`: look again now. An ask that waits for
+    /// evidence holds up no other. The first that lacks its gate alone gets
+    /// one: a gate for a later ask would be on a `main` about to move.
+    async fn round(&self, lane: &mut Lane) -> Result<(bool, Option<String>)> {
+        let s = self.settings.current();
+        let r = self.repo(&lane.repo);
+        let held = lane.remotes.take();
+        let before = held.as_ref().map(|r| r.ws.path().to_owned());
+        let mut remotes = self.site.remotes(&lane.repo, &s, held).await?;
+        remotes
+            .ws
+            .set_timeout(std::time::Duration::from_secs(s.figures.git_seconds.into()));
+        if before.as_deref() != Some(remotes.ws.path()) {
+            lane.mark = None;
+        }
+        let remotes = &*lane.remotes.insert(remotes);
+        let mut trouble = None;
+        let asks = {
+            let mut slot = r.slot.lock().await;
+            // A changed lease length needs another lease.
+            if slot.journal.is_some() && slot.lease_seconds != s.figures.lease_seconds {
+                self.let_go(&lane.repo, &mut slot).await;
+            }
+            let journal = self.journal(&mut slot, &lane.repo, &s.figures).await?;
+            let settled = match settle(journal, remotes).await {
+                Ok(()) => journal.state_refusal().await,
+                e => e,
+            };
+            self.show_count(&lane.repo, journal);
+            let mut asks = journal.queue().asks().to_vec();
+            let refusing = journal.refusing().cloned();
+            match settled {
+                Ok(()) => {}
+                // Its event cannot be stated. It is over all the same, and
+                // holds up no other ask.
+                Err(e) if refusing.is_some() && !lease_lost(&e) => {
+                    asks.retain(|a| Some(a) != refusing.as_ref());
+                    trouble = Some(format!("{e:#}"));
+                }
+                Err(e) => {
+                    self.let_go(&lane.repo, &mut slot).await;
+                    return Err(e);
+                }
+            }
+            // Before any new attempt: no push of an earlier holder can still
+            // arrive. A forge without a receiver keeps its refs.
+            if !asks.is_empty() && !(slot.fenced && lane.mark.is_some()) {
+                match remotes.advance_mark().await {
+                    Ok(mark) => {
+                        lane.mark = Some(mark);
+                        slot.fenced = true;
+                    }
+                    // No attempt without a fence: see `consider`.
+                    Err(e) => {
+                        lane.mark = None;
+                        trouble.get_or_insert(format!("no new mark on the forge: {e:#}"));
+                    }
+                }
+            }
+            asks
+        };
+        let open = |request: &String| asks.iter().any(|a| a.request == *request);
+        lane.told.retain(|request, _| open(request));
+        lane.unproven.retain(|request, _| open(request));
+        lane.asked.retain(|_, (request, _)| open(request));
+        // As soon as a head is known: evidence counts only from here on.
+        let unseen = self.see(&mut lane.visits, &lane.repo, remotes).await;
+        let mut gating = false;
+        for (i, ask) in asks.iter().enumerate() {
+            let place = (i + 1, asks.len());
+            match self.consider(lane, &r, &s, ask, place, &mut gating).await {
+                Ok(Next::Waits) => {}
+                Ok(Next::Again) => return Ok((true, None)),
+                Err(e) => {
+                    trouble.get_or_insert(format!("{}#{}: {e:#}", ask.repo, ask.pr));
+                }
+            }
+        }
+        Ok((false, trouble.or(unseen.err().map(|e| format!("{e:#}")))))
+    }
+
+    /// Ask the receiver for the visit of each head that Forge has told of
+    /// since the last look.
+    async fn see(&self, seen: &mut Option<Visits>, repo: &str, remotes: &Remotes) -> Result<()> {
+        let pulls = visits::pulls(self.history.lock().await.facts(), repo);
+        let known = self.visits(seen, repo).await?;
+        if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
+            *seen = None;
+            return Err(e);
+        }
+        let evt = known.evt().await?;
+        let mut unseen = Ok(());
+        let open = pulls.into_iter().filter_map(|(pr, told)| Some((pr, told?)));
+        for (pr, told) in open {
+            if self.visits(seen, repo).await?.knows(pr, told, &evt) {
+                continue;
+            }
+            if let Err(e) = self.asked(seen, repo, remotes, (pr, &[]), told).await {
+                // Without a receiver the others need no question.
+                remotes.identity().await?;
+                unseen = Err(e.context(format!("the visit of #{pr} is not known")));
+            }
+        }
+        unseen
+    }
+
+    async fn visits<'a>(&self, seen: &'a mut Option<Visits>, repo: &str) -> Result<&'a mut Visits> {
+        if seen.is_none() {
+            *seen = Some(Visits::load(self.hub.clone(), repo).await?);
+        }
+        Ok(seen.as_mut().expect("visits"))
+    }
+
+    /// Ask the receiver about a pull request and these issues: the head of
+    /// its source branch, and what an attempt binds. Ask before reading the
+    /// evidence, so that the receiver refuses a later change.
+    async fn asked(
+        &self,
+        seen: &mut Option<Visits>,
+        repo: &str,
+        remotes: &Remotes,
+        about: (u64, &[u64]),
+        told: u64,
+    ) -> Result<(String, Asked)> {
+        let answer = remotes.ask(Some(about)).await?;
+        let source = answer.source.context("the receiver named no source")?;
+        let known = self.visits(seen, repo).await?;
+        let after = match known.note(about.0, &source.visit, told).await {
+            Ok(after) => after,
+            Err(e) => {
+                *seen = None;
+                return Err(e);
+            }
+        };
+        let asked = Asked {
+            receiver: answer.receiver,
+            visit: source.visit,
+            facts: source.facts,
+            issues: about.1.to_vec(),
+            after,
+        };
+        Ok((source.head, asked))
+    }
+
+    async fn consider(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        place: (usize, usize),
+        gating: &mut bool,
+    ) -> Result<Next> {
+        self.same_evt().await?;
+        let target = Target {
+            repo: &ask.repo,
+            issue: ask.task(),
+            pr: ask.pr,
+            head: &ask.head,
+            main: "",
+        };
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        // The task and the closing issues, whose labels and state count. The
+        // receiver always covers the pull request itself.
+        let full = s.full(&ask.repo);
+        let (issues, own) = risk::issues(self.hub.as_ref(), &ask.repo, &full, ask.pr).await?;
+        let named: Vec<_> = own.into_iter().collect();
+        let asked = match self
+            .asked(&mut lane.visits, &lane.repo, remotes, (ask.pr, &named), 0)
+            .await
+        {
+            Ok((head, asked)) if head == ask.head => Ok(asked),
+            Ok((head, _)) => Err(format!("the source branch is at {head}")),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let asked = asked.as_ref().map_err(String::as_str);
+        let (mut view, task) = {
+            let history = self.history.lock().await;
+            let view = history.view(target, issues);
+            (view, history.task_of(&ask.repo, ask.pr))
+        };
+        let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
+        let body = judged.status(ask, place)?;
+        let end = judged.standing.end();
+        let waits = end.is_none() && !judged.standing.holds();
+        let news = lane.told.get(&ask.request) != Some(&body);
+        let gates = waits && judged.gating && judged.standing.only_gate_open() && !*gating;
+        *gating |= gates;
+        if waits && !news && !(gates && !judged.open.is_empty()) {
+            return Ok(Next::Waits);
+        }
+        // Judging took a while. A drop or a newer ask can have come since.
+        if !self.still(r, s, ask).await? {
+            return Ok(Next::Again);
+        }
+        if waits {
+            if news {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return match gates {
+                true => self.ask_gate(lane, s, ask, judged.open).await,
+                false => Ok(Next::Waits),
+            };
+        }
+        // The round has the trouble, and looks again after its wait.
+        if end.is_none() && lane.mark.is_none() {
+            let body = judged.unproven(ask, place, UNFENCED)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return Ok(Next::Waits);
+        }
+        // It is not ready before the forge has answered for this attempt.
+        let said = match &end {
+            Some(_) => body.clone(),
+            None => {
+                let why = lane.unproven.get(&ask.request);
+                judged.unproven(ask, place, why.map_or(UNPROVEN, String::as_str))?
+            }
+        };
+        // An end and a landing both rest on the whole record so far. The
+        // place of this status fixes how far that is (#2649).
+        let through = self.tell(ask, &said).await?;
+        lane.told.insert(ask.request.clone(), said);
+        if view.extend(self.hub.as_ref(), through).await? {
+            // Saving that fact wakes this loop.
+            return Ok(Next::Waits);
+        }
+        if let Some((end, why)) = end {
+            let body = refused(ask, end, &why, judged.main.as_deref());
+            ensure!(
+                schema::accepts("evt.lander.refused.v1", &body),
+                "invalid refusal"
+            );
+            return self.refuse(r, s, ask, body).await;
+        }
+        self.land(lane, r, s, ask, asked, &view, judged, body, place)
+            .await
+    }
+
+    /// The copy of the events is of the EVT that the hub has now.
+    async fn same_evt(&self) -> Result<()> {
+        let made = self.history.lock().await.made();
+        crate::history::same_evt(self.hub.as_ref(), made).await
+    }
+
+    /// The place of the status bounds what a judgement rests on. In an EVT
+    /// made again it would be a low one, with nothing left to read before it.
+    async fn tell(&self, ask: &LandAsk, body: &Value) -> Result<u64> {
+        let event = Draft::new("evt.lander.status", body.clone())
+            .id(format!("status-{}", hub::new_id()))
+            .about(ask.about());
+        let place = self.hub.publish(event).await?.place.seq;
+        self.same_evt().await?;
+        self.tail.fetch_max(place, Ordering::Relaxed);
+        Ok(place)
+    }
+
+    /// Whether the entry stands under a lease that is still ours.
+    async fn still(&self, r: &Repo, s: &Settings, ask: &LandAsk) -> Result<bool> {
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
+        if let Err(e) = journal.refresh().await {
+            self.let_go(&ask.repo, &mut slot).await;
+            return Err(e);
+        }
+        Ok(journal.queue().asks().contains(ask))
+    }
+
+    async fn refuse(&self, r: &Repo, s: &Settings, ask: &LandAsk, body: Value) -> Result<Next> {
+        let mut slot = r.slot.lock().await;
+        let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
+        if !journal.queue().asks().contains(ask) {
+            return Ok(Next::Again);
+        }
+        if let Err(e) = journal.refuse(ask, body).await {
+            self.let_go(&ask.repo, &mut slot).await;
+            return Err(e);
+        }
+        Ok(Next::Again)
+    }
+
+    /// Read git, the settings, the evidence and the gate. It writes only the
+    /// staged merge on the second host.
+    async fn judge(
+        &self,
+        lane: &Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        asked: Result<&Asked, &str>,
+        view: &View,
+        task: Option<u64>,
+    ) -> Result<Judged> {
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let (ws, forge) = (&remotes.ws, &remotes.forge);
+        let main = ws.remote_ref(forge, MAIN).await;
+        // What the record alone ends needs nothing of git: the pull ref of a
+        // closed change can be gone, and its merge need not stage.
+        if let Some(over) = over(ask, view, task) {
+            let mut j = Judged {
+                main: main.ok().flatten(),
+                ..Default::default()
+            };
+            j.standing.take::<()>(1, Err(over));
+            return Ok(j);
+        }
+        let main = main?.context("main is absent")?;
+        let head = ws.remote_ref(forge, &pull_ref(ask.pr)).await?;
+        let mut j = Judged {
+            main: Some(main.clone()),
+            ..Default::default()
+        };
+        if head.as_ref() != Some(&ask.head) {
+            let e = match head {
+                Some(head) => blocked(format!("the pull request head moved to {head}")),
+                None => anyhow::anyhow!("missing pull request head ref"),
+            };
+            j.standing.take::<()>(1, Err(e));
+            return Ok(j);
+        }
+        let staged = match remotes.stage(ask.pr, &main, &ask.head, self.now()).await {
+            Ok(staged) => staged,
+            Err(e) if e.is::<Unmet>() => {
+                j.standing.take::<()>(6, Err(e));
+                return Ok(j);
+            }
+            Err(e) => return Err(e),
+        };
+        // The push brings these commits to `main`, and the forge acts on their
+        // closing keywords then.
+        let commits = ws.commit_messages(&main, &ask.head).await?;
+        let closes = closing::check(&s.full(&ask.repo), ask.task(), &commits);
+        if closes.is_err() {
+            j.standing.take(1, closes);
+            return Ok(j);
+        }
+        let target = Target {
+            repo: &ask.repo,
+            issue: ask.task(),
+            pr: ask.pr,
+            head: &ask.head,
+            main: &main,
+        };
+        let paths = remotes.landing_paths(target, &staged.merge).await?;
+        let chosen = match landing_file(s) {
+            Ok(file) => choose(ws, &ask.repo, &file, &paths, [&main, &staged.merge])
+                .await?
+                .map(|unit| (unit, file)),
+            Err(e) => Err(on(5, e.to_string())),
+        };
+        let Some((unit, file)) = j.standing.take(1, chosen) else {
+            return Ok(j);
+        };
+        j.scope = match unit.as_str() {
+            plan::REPOSITORY => crate::tier::WHOLE.into(),
+            unit => plan::directory(unit),
+        };
+        j.rows = plan::rows(&file, &ask.repo).clone();
+        let named = platforms(&file, &ask.repo, &unit);
+        let gate = match named {
+            Ok(platforms) => {
+                j.unit = Some(GateUnit {
+                    unit: unit.clone(),
+                    platforms,
+                });
+                self.gate(lane, ask, asked, view, &staged, &mut j).await
+            }
+            Err(e) => Err(e),
+        };
+        let judge = Gate {
+            asked,
+            events: &view.events,
+            passed: &view.passed,
+            settings: &s.landing,
+            scope: &[&j.scope],
+            full_repo: &s.full(&ask.repo),
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
+            unit: &unit,
+            rows: Some(&j.rows),
+            work: &j.work,
+            revoked: &|_, _| false,
+            news: &|| false,
+            held: &|| Box::pin(async { Ok(()) }),
+        };
+        j.standing = judge
+            .standing(
+                self.hub.as_ref(),
+                remotes,
+                ask,
+                &staged,
+                lane.mark.as_deref(),
+            )
+            .await;
+        if let Err(e) = gate {
+            j.standing.replace(5, e);
+        }
+        j.staged = Some(staged);
+        Ok(j)
+    }
+
+    /// Each platform's pass into `work`, and what is still to ask for.
+    async fn gate(
+        &self,
+        lane: &Lane,
+        ask: &LandAsk,
+        asked: Result<&Asked, &str>,
+        view: &View,
+        staged: &Staged,
+        j: &mut Judged,
+    ) -> Result<()> {
+        let unit = j.unit.as_ref().context("missing gate unit")?;
+        let target = Target {
+            repo: &ask.repo,
+            issue: ask.task(),
+            pr: ask.pr,
+            head: &ask.head,
+            main: &staged.main,
+        };
+        let originals =
+            complete_originals(&view.events, &view.passed).map_err(anyhow::Error::msg)?;
+        let after = crate::tier::from_originals(target, &originals)?.after;
+        let after = after.max(asked.map_or(0, |a| a.after));
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let recipe = format!("{}:{}tests.toml", staged.merge, plan::directory(&unit.unit));
+        let recipe = remotes.ws.run_checked(&["show", &recipe], None, None).await;
+        let recipe = recipe.ok().context("missing tests.toml in the merge")?;
+        let gate = plan::Gate {
+            ask,
+            staged,
+            unit: &unit.unit,
+            test_recipe: plan::recipe_rev(recipe.as_bytes()),
+            originals: &originals,
+            after,
+        };
+        let mut waits = Vec::new();
+        for platform in &unit.platforms {
+            match gate.state(self.hub.as_ref(), platform).await? {
+                State::Pass(work) => {
+                    j.work.insert(platform.clone(), work);
+                }
+                State::Testing(id) => {
+                    j.gating = true;
+                    waits.push(format!("{platform}: tests of {id} not in"));
+                }
+                State::Open(request) => {
+                    let id = request.id.clone().context("missing gate id")?;
+                    let build = request.body["id"].as_str().unwrap_or_default();
+                    let past = gate.earlier(platform);
+                    let past = past.map_or(String::new(), |why| format!(" ({why})"));
+                    waits.push(match lane.asked.get(&id) {
+                        Some((_, Some(why))) => {
+                            return Err(plan::unasked(platform, "build", why));
+                        }
+                        Some((_, None)) => format!("{platform}: build {build} asked{past}"),
+                        None => {
+                            j.open.push(*request);
+                            format!("{platform}: no build yet{past}")
+                        }
+                    });
+                    j.gating = true;
+                }
+            }
+        }
+        ensure!(waits.is_empty(), "{}", waits.join("; "));
+        Ok(())
+    }
+
+    /// An unanswered request is sent again under its own id. The builder
+    /// answers what it did.
+    async fn ask_gate(
+        &self,
+        lane: &mut Lane,
+        s: &Settings,
+        ask: &LandAsk,
+        open: Vec<Draft>,
+    ) -> Result<Next> {
+        let sent = !open.is_empty();
+        let until = hgl_ai_kit::clock::whole_second_up(self.now() + seconds(s.figures.ask_seconds));
+        let answers = join_all(open.into_iter().map(|request| async move {
+            let id = request.id.clone().context("missing gate id")?;
+            let answer = self.hub.request(request, until).await?;
+            let Answer::Reply(m) = answer else {
+                anyhow::bail!("no builder answered gate request {id}");
+            };
+            let (_, reply) = Reply::of(&m.body)
+                .filter(|(of, _)| *of == id && m.env.sender == "builder")
+                .context("invalid reply to a gate request")?;
+            let refused = (reply.state == Said::Refused)
+                .then(|| reply.reason.unwrap_or_else(|| "refused".into()));
+            Ok::<_, anyhow::Error>((id, refused))
+        }))
+        .await;
+        let mut failed = None;
+        for answer in answers {
+            match answer {
+                Ok((id, refused)) => {
+                    lane.asked.insert(id, (ask.request.clone(), refused));
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None if sent => Ok(Next::Again),
+            None => Ok(Next::Waits),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn land(
+        &self,
+        lane: &mut Lane,
+        r: &Repo,
+        s: &Settings,
+        ask: &LandAsk,
+        asked: Result<&Asked, &str>,
+        view: &View,
+        mut judged: Judged,
+        ready: Value,
+        place: (usize, usize),
+    ) -> Result<Next> {
+        let staged = judged.staged.take().context("nothing staged")?;
+        let unit = &judged.unit.as_ref().context("no gate unit")?.unit;
+        let remotes = lane.remotes.as_ref().context("no Git remotes")?;
+        let told = Cell::new(false);
+        let held = || -> LocalBoxFuture<'_, Result<()>> {
+            Box::pin(async {
+                self.tell(ask, &ready).await?;
+                told.set(true);
+                Ok(())
+            })
+        };
+        let gate = Gate {
+            asked,
+            events: &view.events,
+            passed: &view.passed,
+            settings: &s.landing,
+            scope: &[&judged.scope],
+            full_repo: &s.full(&ask.repo),
+            issues: &view.issues,
+            risk_wait: seconds(s.figures.risk_seconds),
+            hold_labels: &s.hold_labels,
+            unit,
+            rows: Some(&judged.rows),
+            work: &judged.work,
+            revoked: &|_, _| false,
+            news: &|| {
+                let heard = r.heard.lock().expect("heard");
+                let new = |m: &Message| m.place.seq > view.through && view.concerns(m);
+                heard.iter().flatten().any(new)
+            },
+            held: &held,
+        };
+        let mut slot = r.slot.lock().await;
+        if !slot.fenced {
+            return Ok(Next::Again);
+        }
+        let journal = self.journal(&mut slot, &ask.repo, &s.figures).await?;
+        if !journal.queue().asks().contains(ask) {
+            return Ok(Next::Again);
+        }
+        // Used once, whatever comes of it.
+        let mark = lane.mark.take().context("no mark")?;
+        let last = Cell::new(view.through);
+        // Each check reads the tail once, so a second read follows a first
+        // check that held.
+        let reads = Cell::new(0);
+        let tail = async || {
+            reads.set(reads.get() + 1);
+            let place = self.hub.events_tail().await?.seq;
+            self.tail.fetch_max(place, Ordering::Relaxed);
+            for seq in last.get() + 1..=place {
+                let m = self.hub.read_at(&Place::new(hub::EVENTS, seq)).await?;
+                if m.is_none_or(|m| view.concerns(&m)) {
+                    return Ok(place);
+                }
+            }
+            last.set(place);
+            Ok(view.through)
+        };
+        let read = || last.get();
+        *r.heard.lock().expect("heard") = Some(Vec::new());
+        let sent = journal
+            .dispatch(remotes, staged, mark, &gate, tail, read)
+            .await;
+        *r.heard.lock().expect("heard") = None;
+        let proven = reads.get() > 1;
+        if told.get() {
+            lane.told.insert(ask.request.clone(), ready.clone());
+        }
+        // A lost answer is settled now, and never sent again.
+        if let Err(e) = settle(journal, remotes).await {
+            self.let_go(&ask.repo, &mut slot).await;
+            return Err(match sent {
+                Err(sent) => sent.context(format!("{e:#}")),
+                Ok(()) => e,
+            });
+        }
+        self.show_count(&ask.repo, journal);
+        if journal
+            .queue()
+            .asks()
+            .iter()
+            .any(|a| a.request == ask.request)
+        {
+            // The next attempt needs a proof of its own.
+            let e = sent.err();
+            let e = e.unwrap_or_else(|| anyhow::anyhow!("the push did not land"));
+            let why = match e.downcast_ref::<Unmet>() {
+                Some(unmet) if !proven && unmet.is_on(1) => {
+                    lane.unproven.insert(ask.request.clone(), unmet.to_string());
+                    unmet.to_string()
+                }
+                _ => {
+                    lane.unproven.remove(&ask.request);
+                    UNPROVEN.into()
+                }
+            };
+            // What the forge showed for this attempt alone, such as a hold.
+            if let Some(unmet) = e.downcast_ref::<Unmet>().filter(|u| u.is_on(7)) {
+                judged.standing.replace(7, unmet.clone().into());
+            }
+            let body = judged.unproven(ask, place, &why)?;
+            if lane.told.get(&ask.request) != Some(&body) {
+                self.tell(ask, &body).await?;
+                lane.told.insert(ask.request.clone(), body);
+            }
+            return Err(e);
+        }
+        Ok(Next::Again)
+    }
+}
+
+/// The gate of these paths. The outer error is git's, the inner says why
+/// there is no gate. `commits` are `main` and the merge.
+async fn choose(
+    ws: &GitWorkspace,
+    repo: &str,
+    file: &Value,
+    paths: &BTreeSet<String>,
+    commits: [&str; 2],
+) -> Result<Result<String>> {
+    let rows = plan::rows(file, repo);
+    if plan::whole(rows) {
+        for commit in commits {
+            if let Some(unit) = ws.first_unit(commit).await? {
+                return Ok(Err(plan::out_of_date(repo, &unit)));
+            }
+        }
+    }
+    Ok(plan::unit_of(repo, rows, paths))
+}
+
+/// Why the record so far ends this ask, whatever git and the gate say: the
+/// pull request is over, or Forge binds it to another task.
+fn over(ask: &LandAsk, view: &View, task: Option<u64>) -> Option<anyhow::Error> {
+    if let Some(task) = task.filter(|t| *t != ask.task()) {
+        return Some(blocked(wrong_task(task)));
+    }
+    let target = Target {
+        repo: &ask.repo,
+        issue: ask.task(),
+        pr: ask.pr,
+        head: &ask.head,
+        main: "",
+    };
+    let originals = complete_originals(&view.events, &view.passed).ok()?;
+    let e = crate::tier::from_originals(target, &originals).err()?;
+    e.downcast_ref::<Unmet>()
+        .is_some_and(Unmet::is_end)
+        .then_some(e)
+}
+
+/// Whether every place so far was read. The tail has no reader yet (#2649):
+/// the lander's own newest event and the next place stand for it.
+async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<(u64, u64)>), tail: u64) -> Check {
+    let (made, read, missing) = history;
+    if let Err(e) = crate::history::same_evt(hub, made).await {
+        let why = redact(&e.to_string());
+        return match e.is::<crate::history::Remade>() {
+            true => Check::fail(
+                "evidence",
+                why,
+                "ask the architect (hgl-ai#3257). Do not reset or edit the evidence by hand",
+            ),
+            false => Check::warn(
+                "evidence",
+                format!("not known whether EVT is still the same: {why}"),
+                "see that the hub answers",
+            ),
+        };
+    }
+    let through = format!("read through EVT {read}");
+    if let Some((a, b)) = missing {
+        return Check::fail(
+            "evidence",
+            format!("{through}, without {a} to {b}: nothing lands"),
+            "unskip the message set aside there",
+        );
+    }
+    let next = hub.read_at(&Place::new(hub::EVENTS, read + 1)).await;
+    let behind = match next {
+        Err(e) => Some(format!("{through}, the next place is unread: {e}")),
+        Ok(Some(_)) => Some(format!("{through}, EVT {} waits", read + 1)),
+        Ok(None) if tail == 0 => Some(format!("{through}, not known to be the newest")),
+        Ok(None) if read < tail => Some(format!("{through} of at least {tail}")),
+        Ok(None) => None,
+    };
+    match behind {
+        None => Check::ok("evidence", format!("{through}, the newest place")),
+        Some(line) => Check::warn(
+            "evidence",
+            redact(&line),
+            "wait for it to catch up. If the place stays, see the health of its message",
+        ),
+    }
+}
+
+#[async_trait]
+impl Unit for Front {
+    async fn checks(&self, _: &Ctx) -> Vec<Check> {
+        let lander = &self.0;
+        let (mut line, bad) = lander.settings.shown();
+        for (repo, held) in lander.leases.lock().expect("leases").iter() {
+            line += &format!(", {repo} holds a lease of {held} s");
+        }
+        let mut checks = vec![match bad {
+            None => Check::ok("settings", line),
+            Some(why) => Check::warn("settings", format!("last good in force: {line}"), why),
+        }];
+        let history = {
+            let history = lander.history.lock().await;
+            let missing = history.missing().first().copied();
+            (history.made(), history.through(), missing)
+        };
+        let tail = lander.tail.load(Ordering::Relaxed);
+        checks.push(caught_up(lander.hub.as_ref(), history, tail).await);
+        let figures = lander.settings.current().figures;
+        let (first, most) = (figures.attempts_counted, figures.attempts_hub_percent);
+        let counted = lander.counted.lock().expect("attempts").clone();
+        let lines: Vec<_> = counted
+            .iter()
+            .map(|(repo, c)| format!("{repo}: {}", c.line(first)))
+            .collect();
+        let lines = match lines.is_empty() {
+            true => "no repository held yet".into(),
+            false => lines.join("; "),
+        };
+        checks.push(match counted.values().any(|c| c.over(first, most)) {
+            false => Check::ok("attempts", lines),
+            true => Check::warn(
+                "attempts",
+                format!("the hub refused more than {most} in 100. {lines}"),
+                "read the forge's log for the unknown ones, then ask the architect (#2410)",
+            ),
+        });
+        let trouble = lander.trouble.lock().expect("trouble");
+        checks.push(match trouble.iter().next() {
+            None => Check::ok("landing", "no landing deferred by an error"),
+            Some((repo, why)) => Check::warn(
+                "landing",
+                format!("{repo}: {why}"),
+                "see hgl-ai land pending",
+            ),
+        });
+        checks
+    }
+
+    /// Saved at its place before it is acknowledged.
+    async fn handle(&self, _: &Ctx, msg: &Message) -> Handled {
+        let lander = &self.0;
+        if is_fact(msg) {
+            for r in lander.repos.lock().expect("repositories").values() {
+                if let Some(heard) = &mut *r.heard.lock().expect("heard") {
+                    heard.push(msg.clone());
+                }
+            }
+        }
+        let bytes = lander.settings.current().figures.page_bytes;
+        let mut history = lander.history.lock().await;
+        let mut taken = history.take(msg, bytes).await;
+        if taken.is_err() {
+            // Another instance wrote first, or the write's outcome is lost.
+            match History::load(lander.hub.clone()).await {
+                Ok(saved) => *history = saved,
+                Err(e) => return Handled::Stuck(redact(&e.to_string())),
+            }
+            taken = history.take(msg, bytes).await;
+        }
+        drop(history);
+        match taken {
+            Ok(_) => {
+                // An event of this run, such as the kit's `up`: every place
+                // that was taken before the start is below it.
+                if msg.env.sender == "lander" && msg.env.time >= lander.started {
+                    lander.tail.fetch_max(msg.place.seq, Ordering::Relaxed);
+                }
+                if is_fact(msg) {
+                    let about = msg.env.about.as_ref();
+                    lander.poke(about.and_then(|a| a.repo.as_deref()));
+                }
+                Handled::Done
+            }
+            Err(e) => Handled::Stuck(redact(&e.to_string())),
+        }
+    }
+
+    async fn request(&self, _: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind != "req.lander.land" || msg.env.v != 1 {
+            return Reply::refused("not a request of the lander");
+        }
+        match self.0.take_ask(msg).await {
+            Ok(reply) => reply,
+            Err(e) => no(&e),
+        }
+    }
+
+    async fn way(&self, _: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        match self.0.override_(req, ov).await {
+            Ok(changed) => WayOutcome::Done(changed),
+            Err(e) => WayOutcome::Refused(redact(&e.to_string())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

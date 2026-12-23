@@ -1,0 +1,33 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "state": "read",
+  "read": {
+    "refresh": {
+      "id": "rv-0020",
+      "through": 510,
+      "causes": [
+        "asked"
+      ],
+      "asks": [
+        "ask-land-40-1"
+      ]
+    },
+    "head": "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60",
+    "visit": {
+      "by": "opened"
+    },
+    "decision": {
+      "state": "decided",
+      "review": 10,
+      "verdict": "approved",
+      "dismissed": false,
+      "author": {
+        "id": 8,
+        "login": "Owner",
+        "owner": true
+      },
+      "at": "2026-12-22T08:10:00Z"
+    }
+  }
+}

@@ -136,6 +136,7 @@ async fn unsupported_manual(repo: &str, recipe: &str) {
 async fn gate_affinity_follows_the_task_in_both_envelopes() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "x86_64").await;
     let h = site.h.as_ref();
     let mut request = gate();
@@ -195,6 +196,7 @@ async fn local_choice_survives_a_load_change_before_admission() {
 async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
     fs::create_dir(&dir).unwrap();
@@ -256,6 +258,7 @@ async fn a_shared_request_prefers_the_cpu_without_a_reserved_check_conflict() {
 async fn an_explicit_artifact_check_uses_the_declared_sdk() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
@@ -300,6 +303,7 @@ async fn an_explicit_artifact_check_uses_the_declared_sdk() {
 async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "aarch64").await;
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement").join("a".repeat(40));
@@ -336,10 +340,11 @@ async fn explicit_names_include_generated_checks_and_require_every_cpu_match() {
 async fn only_confirmed_omissions_drop_the_sdk_and_path_filters_do_not() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let worker = pair(&site, "x86_64").await;
     let h = site.h.as_ref();
-    let dir = worker.lane.cfg.root.join("placement");
-    let exact = dir.join("a".repeat(40));
+    let dir = worker.lane.cfg.installed_recipes("demo");
+    let exact = worker.lane.cfg.root.join("placement").join("a".repeat(40));
     fs::create_dir(&exact).unwrap();
     let mut busy = record(SECOND, "running");
     busy["host"] = MAC.into();
@@ -396,7 +401,11 @@ async fn ready_defers_an_unconfirmed_omission_but_rejects_a_known_mismatch() {
     let h = site.h.as_ref();
     let dir = worker.lane.cfg.root.join("placement");
     let (needs, approved) = target_recipes();
-    fs::write(dir.join("demo"), approved).unwrap();
+    fs::write(
+        worker.lane.cfg.installed_recipes("demo").join("demo"),
+        approved,
+    )
+    .unwrap();
     let mut ask = gate();
     ask.body = ready(FIRST).body;
     assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
@@ -445,13 +454,19 @@ async fn stale_package_evidence_is_corrected_only_at_the_owner_after_routing() {
     ask.body = json!({"repo":"demo","unit":"release","id":THIRD,"head":"a".repeat(40),
         "purpose":"release","platform":"linux","arch":"x86_64"});
     fs::remove_dir(owner.lane.cfg.root.join("artifacts").join(FIRST)).unwrap();
-    let before = memory.writes().len();
+    // But for the marks that give the hub's time.
+    let writes = || {
+        let writes = memory.writes();
+        let marks = |name: &str| name.starts_with("doc.builder.mark.");
+        writes.iter().filter(|w| !marks(&w.name)).count()
+    };
+    let before = writes();
     assert_eq!(other.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
     assert_eq!(
         owner.route(a.h.as_ref(), &ask).await.unwrap().as_deref(),
         Some(MAC)
     );
-    assert_eq!(memory.writes().len(), before);
+    assert_eq!(writes(), before);
     ask.env.host = Some(LINUX.into());
     assert!(owner.request(a.h.clone(), &ask).await.is_err());
     assert_eq!(get(h, FIRST).await.unwrap().value["package_present"], false);
@@ -486,6 +501,47 @@ mod git_cases {
         assert_eq!(row["published"], true);
     }
 
+    /// Its event would open a wait for tests that no tester runs.
+    #[tokio::test]
+    async fn an_accepted_build_with_a_test_named_twice_hands_nothing_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = execution::origin(dir.path());
+        for (id, tests, built) in [
+            (FIRST, json!(["unit"]), true),
+            (SECOND, json!(["unit", "unit"]), false),
+        ] {
+            let (memory, _) = fleet();
+            let site = Site::new(&memory, LINUX).await;
+            site.checkout(dir.path(), true);
+            let mut ask = gate();
+            ask.body = ready(id).body;
+            ask.body["purpose"] = "iterate".into();
+            ask.body["test"] = json!({"steps":tests});
+            ask.body["head"] = head.clone().into();
+            ask.env.about.as_mut().unwrap().head = Some(head.clone());
+            // The worker's own entry, past the check of a new request.
+            site.worker.request(site.h.clone(), &ask).await.unwrap();
+            site.worker.drained().await;
+            let row = get(site.h.as_ref(), id).await.unwrap().value;
+            assert_eq!(row["published"], true, "{row}");
+            let kinds: Vec<_> = memory
+                .stored()
+                .iter()
+                .filter_map(|s| s.decode().ok())
+                .map(|m| m.env.kind)
+                .filter(|k| k == "evt.builder.built" || k == "evt.builder.not_run")
+                .collect();
+            if built {
+                assert_eq!(row["status"], "pass", "{row}");
+                assert_eq!(kinds, ["evt.builder.built"]);
+            } else {
+                assert_eq!(row["status"], "not-run");
+                assert_eq!(row["not_run_cause"], "invalid-request", "{row}");
+                assert_eq!(kinds, ["evt.builder.not_run"]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn ready_checks_the_pending_omission_against_the_actual_checkout() {
         let dir = tempfile::tempdir().unwrap();
@@ -506,7 +562,11 @@ mod git_cases {
             let site = Site::new(&memory, LINUX).await;
             site.checkout(repo, true);
             let worker = &site.worker;
-            fs::write(worker.lane.cfg.root.join("placement/demo"), &approved).unwrap();
+            fs::write(
+                worker.lane.cfg.installed_recipes("demo").join("demo"),
+                &approved,
+            )
+            .unwrap();
             let h = site.h.as_ref();
             let mut ask = gate();
             ask.body = ready(FIRST).body;
@@ -514,7 +574,7 @@ mod git_cases {
             ask.env.about.as_mut().unwrap().head = Some(head);
             assert_eq!(worker.route(h, &ask).await.unwrap().as_deref(), Some(LINUX));
             let row = worker.initial(h, FIRST, json!({"request":ask.to_json()}));
-            let job = worker.prepare(h, &row).await.unwrap();
+            let job = worker.prepare(h, &row, &Default::default()).await.unwrap();
             assert_eq!(job.opts.left_out.contains("lint"), confirmed);
             worker.free(&job.tree_key, FIRST).await.unwrap();
         }
@@ -657,7 +717,7 @@ mod git_cases {
                 .unwrap();
             for site in [&mac, &linux] {
                 fs::write(
-                    site.worker.lane.cfg.root.join("placement/demo"),
+                    site.worker.lane.cfg.installed_recipes("demo").join("demo"),
                     target_recipes().1,
                 )
                 .unwrap();
@@ -809,7 +869,7 @@ mod git_cases {
         let site = Site::new(&memory, LINUX).await;
         site.checkout(repo, false);
         let worker = &site.worker;
-        worker.lane.refresh_recipe("release").unwrap();
+        worker.lane.refresh_recipe("demo", "release").unwrap();
         site.control("draining").await;
         let h = site.h.as_ref();
         let mut evt = landed(&head);
@@ -900,7 +960,7 @@ mod git_cases {
         );
         let id = field(&ask.body, "id").unwrap();
         let row = worker.initial(h, id, json!({"request":ask.to_json()}));
-        let job = worker.prepare(h, &row).await.unwrap();
+        let job = worker.prepare(h, &row, &Default::default()).await.unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
         worker.free(&job.tree_key, id).await.unwrap();
     }

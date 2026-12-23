@@ -16,6 +16,7 @@ use crate::selection;
 pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+pub(crate) mod figures;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 mod peaks;
@@ -198,6 +199,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         tests: Tests::default(),
         warnings_total: 0,
         warnings: BTreeMap::new(),
+        admission: None,
     }
 }
 
@@ -219,6 +221,10 @@ pub struct Driven {
     /// retried, not reported as failed.
     pub unreachable: bool,
 }
+
+/// The commit that the kit compiles into a program (`BUILD_COMMIT`). The lane sets it
+/// for an artifact, and no recipe can.
+pub const STAMP_ENV: &str = "HGL_AI_BUILD_COMMIT";
 
 /// The variables every step sees: `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR`,
 /// plus `CARGO_TARGET_DIR` and `TMPDIR` inside its build workspace.
@@ -899,8 +905,10 @@ fn drive_at_width<const WIDTH: usize>(
     }
     // A stop must reach the scheduler, which records the unfinished steps for requeue.
     let mut workspace = ws.clone();
-    if let Some(unit) = recipe.unit.as_deref() {
-        workspace.src = format!("{}/units/{unit}", ws.src);
+    if let Some(unit) = recipe.unit.as_deref()
+        && unit != crate::unit::REPOSITORY
+    {
+        workspace.src = format!("{}/{}", ws.src, crate::unit::dir(unit));
     }
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(&workspace, opts.cargo.as_ref(), &sources, log_dir, cancel) {

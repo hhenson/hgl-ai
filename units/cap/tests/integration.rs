@@ -3,7 +3,9 @@
 use hgl_ai_kit::testing::player::{Contracts, UnitToml};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 mod inputs;
@@ -253,6 +255,83 @@ fn leader_exit_sends_term_through_a_detached_session() {
     assert_eq!(out.stdout, b"received\n");
 }
 
+/// The method a run gets here without a fault: `scope`, or `rlimit` without user systemd.
+#[cfg(target_os = "linux")]
+fn method() -> Value {
+    let args = ["512M", "--", "true"];
+    check(&args, &cap(&args).output().unwrap())["result"]["method"].clone()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_command_that_loses_the_scope_report_runs_once() {
+    let method = method();
+    for (lose, status) in [
+        (r#"find "$TMPDIR" -type f -delete"#, 0),
+        (r#"find "$TMPDIR" -type f -delete"#, 3),
+        (
+            r#"for f in "$TMPDIR"/*; do if [ -f "$f" ]; then : >"$f"; fi; done"#,
+            3,
+        ),
+        (r#"rm -rf "$TMPDIR""#, 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!("echo ran; {lose}; exit {status}");
+        let args = ["512M", "--", "sh", "-c", script.as_str()];
+        let out = cap(&args).env("TMPDIR", dir.path()).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(out.stdout, b"ran\n", "{lose}: {record}");
+        assert_eq!(record["exit"], status, "{lose}: {record}");
+        assert_eq!(record["result"]["method"], method, "{lose}: {record}");
+        assert_eq!(record["result"]["started"], true, "{lose}: {record}");
+    }
+}
+
+/// A file size limit of 0 fails every write to the report, as a full filesystem does.
+/// The command writes to a pipe, which has no such limit.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_unwritable_scope_report_falls_back_before_the_command_runs() {
+    let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
+    let out = Command::new("sh")
+        .args(["-c", r#"trap '' XFSZ; ulimit -f 0; exec "$@""#, "sh"])
+        .arg(binary())
+        .arg("cap")
+        .args(args)
+        .output()
+        .unwrap();
+    let record = check(&args, &out);
+    assert_eq!(out.stdout, b"ran\n", "{record}");
+    assert_eq!(record["exit"], 5, "{record}");
+    assert_eq!(record["result"]["method"], "rlimit", "{record}");
+}
+
+/// A scope that never starts still leaves the run to the fallback, once.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_scope_that_fails_to_start_falls_back_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("systemd-run");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\ncase \" $* \" in *--property=MemoryMax=*) exit 1;; esac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let args = ["512M", "--", "sh", "-c", "echo ran; exit 5"];
+    let out = cap(&args).env("PATH", path).output().unwrap();
+    let record = check(&args, &out);
+    assert_eq!(out.stdout, b"ran\n", "{record}");
+    assert_eq!(record["exit"], 5, "{record}");
+    assert_eq!(record["result"]["method"], "rlimit", "{record}");
+}
+
 #[test]
 fn resident_helper() {
     if std::env::var_os("CAP_RESIDENT_HELPER").is_some() {
@@ -404,6 +483,146 @@ fn every_writable_grant_of_a_fetch_is_writable() {
     }
 }
 
+/// The listing and the extraction of a recipe source, as the builder runs them.
+#[test]
+fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["made/tree", "run/tree", "other"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("made/tree/file"), "fixture").unwrap();
+    std::fs::write(root.join("other/private"), "private").unwrap();
+    let made = Command::new("tar")
+        .args(["-czf", "run/archive", "-C", "made/tree", "file"])
+        // On macOS, no second entry for the file's attributes.
+        .env("COPYFILE_DISABLE", "1")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let run = |command: &[&str]| {
+        let mut args = vec!["1G", "--time", "5m", "--profile", "source"];
+        args.extend(["--writable", "run", "--"]);
+        args.extend(command);
+        let out = cap(&args).current_dir(root).output().unwrap();
+        (checked_sandbox_run(&args, &out), out)
+    };
+    let (ran, out) = run(&["tar", "-tf", "run/archive"]);
+    if ran {
+        assert_eq!(out.stdout, b"file\n");
+    }
+    let (ran, _) = run(&["tar", "-xf", "run/archive", "-C", "run/tree"]);
+    if ran {
+        assert_eq!(
+            std::fs::read(root.join("run/tree/file")).unwrap(),
+            b"fixture"
+        );
+    }
+    run(&[
+        "sh",
+        "-ec",
+        r#"if tar -xf run/archive -C other 2>/dev/null; then exit 11; fi
+        if (echo no > other/new) 2>/dev/null; then exit 12; fi
+        if (echo no > new) 2>/dev/null; then exit 13; fi
+        if cat other/private 2>/dev/null; then exit 14; fi"#,
+    ]);
+    assert!(!root.join("new").exists());
+    let left: Vec<_> = std::fs::read_dir(root.join("other"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["private"]);
+}
+
+/// Runs only as the command of the test below, which gives the address it listens on.
+#[test]
+fn source_network_helper() {
+    use std::io::ErrorKind::PermissionDenied;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    let Some(address) = std::env::var_os("CAP_SOURCE_NETWORK") else {
+        return;
+    };
+    let near = TcpStream::connect(address.to_str().unwrap()).map(drop);
+    if std::env::var_os("CAP_SOURCE_OPEN").is_some() {
+        near.unwrap();
+        return;
+    }
+    let refused =
+        |made: std::io::Result<()>| assert_eq!(made.unwrap_err().kind(), PermissionDenied);
+    refused(near);
+    // An address of no host (RFC 5737): the sandbox answers, not the network.
+    refused(TcpStream::connect("192.0.2.1:443").map(drop));
+    refused(TcpListener::bind("127.0.0.1:0").map(drop));
+    refused(
+        UdpSocket::bind("127.0.0.1:0")
+            .and_then(|udp| udp.send_to(b"x", "192.0.2.1:53"))
+            .map(drop),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        for family in [
+            libc::AF_UNIX,
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            // SAFETY: socket takes no pointers.
+            let made = unsafe { libc::socket(family, libc::SOCK_DGRAM, 0) };
+            assert_eq!(errno(made.into()), libc::EACCES, "{family}");
+        }
+        let mut ends = [0; 2];
+        // SAFETY: ends has room for the two descriptors.
+        let made =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends.as_mut_ptr()) };
+        assert_eq!(errno(made.into()), libc::EACCES);
+        // SAFETY: the filter refuses it before the kernel looks at the null pointer.
+        let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, 0) };
+        assert_eq!(errno(ring), libc::EPERM);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    for (nr, family) in [(102, 1), (359, libc::AF_INET), (360, libc::AF_UNIX)] {
+        let made = call32(nr, [family, libc::SOCK_STREAM, 0]);
+        assert_eq!(made, -libc::EACCES, "{nr}");
+    }
+}
+
+/// Neither loopback nor another host. The first run shows that the listener is there.
+#[test]
+fn a_source_run_has_no_network() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let exe = std::env::current_exe().unwrap();
+    let command = [
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "source_network_helper",
+    ];
+    for open in [true, false] {
+        let mut args = vec!["1G"];
+        if !open {
+            args.extend(["--profile", "source"]);
+        }
+        args.extend(command);
+        let mut cmd = cap(&args);
+        cmd.env("CAP_SOURCE_NETWORK", &address);
+        if open {
+            cmd.env("CAP_SOURCE_OPEN", "1");
+        }
+        let out = cmd.output().unwrap();
+        if open {
+            assert_eq!(check(&args, &out)["exit"], 0, "{out:?}");
+        } else if !checked_sandbox_run(&args, &out) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{out:?}");
+    }
+}
+
 // A step reads its source and the shared clone, and writes only its build directory.
 #[test]
 fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
@@ -548,7 +767,7 @@ fn linux_profiles_get_private_scratch_and_can_read_the_resolver() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().canonicalize().unwrap();
     std::fs::write(root.join("private"), "fixture").unwrap();
-    for profile in ["seat", "fetch"] {
+    for profile in ["seat", "fetch", "source"] {
         let args = [
             "1G",
             "--profile",
@@ -574,7 +793,7 @@ fn linux_profiles_get_private_scratch_and_can_read_the_resolver() {
             .output()
             .unwrap();
         assert!(checked_sandbox_run(&args, &out));
-        let scratch = Path::new(std::str::from_utf8(&out.stdout).unwrap());
+        let scratch = std::path::Path::new(std::str::from_utf8(&out.stdout).unwrap());
         assert_eq!(scratch.parent(), Some(root.as_path()));
         assert!(!scratch.exists());
         assert!(!root.join("sibling").exists());
@@ -1169,4 +1388,629 @@ fi
             }
         }
     }
+}
+
+/// Every way a sandboxed run could reach a daemon of the login (hgl-ai#3001). The same
+/// program first shows, with no sandbox, that the way is open on this host.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_sandboxed_run_cannot_start_a_process_through_the_users_systemd() {
+    // A build step that runs this test is itself in cap's sandbox. The way is then closed
+    // before the test starts, and stays closed.
+    let confined = std::os::unix::net::UnixDatagram::unbound().is_err();
+    let method = method();
+    let want = if confined { "rlimit" } else { "scope" };
+    assert_eq!(method, want, "this test needs the user's systemd");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (work, out) = (root.join("work"), root.join("out"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("secret"), "secret").unwrap();
+    let (work, file, secret) = (work.to_str().unwrap(), out.join("bus"), out.join("secret"));
+    // SAFETY: getuid has no preconditions.
+    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    // `by hand`: a run that lost the variables still knows where the bus is.
+    let script = r#"if [ "$4" = by-hand ]; then
+            unset DBUS_SESSION_BUS_ADDRESS
+            export XDG_RUNTIME_DIR="$1"
+        fi
+        systemd-run --user --wait --quiet -- touch "$2"
+        systemd-run --user --wait --quiet --pipe -- cat "$3"
+        exit 0"#;
+    let run = |sandbox: &[&str], env: &str| {
+        let mut args = vec!["512M"];
+        args.extend(sandbox);
+        args.extend(["--", "sh", "-c", script, "sh", &runtime]);
+        args.extend([file.to_str().unwrap(), secret.to_str().unwrap(), env]);
+        let mut cmd = cap(&args);
+        if env == "by-hand" {
+            cmd.env_remove("XDG_RUNTIME_DIR")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        }
+        cmd.output().unwrap()
+    };
+    if !confined {
+        let open = run(&[], "as-is");
+        assert_eq!(open.stdout, b"secret", "{open:?}");
+        std::fs::remove_file(&file).unwrap();
+    }
+    for profile in ["build", "test", "seat", "fetch", "source"] {
+        for env in ["as-is", "by-hand"] {
+            let out = run(&["--profile", profile, "--writable", work], env);
+            assert!(!file.exists(), "{profile} {env}: {out:?}");
+            assert!(out.stdout.is_empty(), "{profile} {env}: {out:?}");
+            // The run itself still has its scope and the scope's counters.
+            let stderr = err(&out);
+            let result: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+            assert_eq!(result["method"], method, "{result}");
+            if !confined {
+                assert_eq!(result["scope_kills_reported"], true, "{result}");
+                assert!(result["peak_bytes"].as_u64().unwrap() > 0, "{result}");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn errno(result: libc::c_long) -> i32 {
+    if result >= 0 {
+        return 0;
+    }
+    std::io::Error::last_os_error().raw_os_error().unwrap()
+}
+
+/// A 32-bit call from this 64-bit process. The kernel's answer, a negative error number.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn call32(nr: i32, args: [i32; 3]) -> i32 {
+    let mut answer = nr;
+    // SAFETY: a system call with no pointer to live memory; rbx is put back.
+    unsafe {
+        std::arch::asm!(
+            "xchg rbx, {first}", "int 0x80", "xchg rbx, {first}",
+            first = inout(reg) i64::from(args[0]) => _,
+            inout("eax") answer, in("ecx") args[1], in("edx") args[2],
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        );
+    }
+    answer
+}
+
+/// Runs only as the command of the test below.
+#[test]
+#[cfg(target_os = "linux")]
+fn socket_helper() {
+    use std::os::unix::net::UnixStream;
+    if std::env::var_os("CAP_SOCKET_HELPER").is_none() {
+        return;
+    }
+    for kind in [
+        libc::SOCK_STREAM,
+        libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+        libc::SOCK_SEQPACKET,
+    ] {
+        // The kernel reads the low half of the family; so must the filter.
+        for family in [1i64, (1 << 32) | 1] {
+            // SAFETY: socket takes no pointers.
+            let made = unsafe { libc::syscall(libc::SYS_socket, family, kind, 0) };
+            assert_eq!(errno(made), libc::EACCES, "{family:#x} {kind}");
+        }
+    }
+    let mut ends = [0; 2];
+    for (kind, want) in [
+        (libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0),
+        (libc::SOCK_SEQPACKET, 0),
+        // Either end of these could send to any named datagram socket.
+        (libc::SOCK_DGRAM, libc::EACCES),
+        (libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::EACCES),
+        (libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, libc::EACCES),
+        (libc::SOCK_RAW, libc::EACCES),
+    ] {
+        // SAFETY: ends has room for the two descriptors.
+        let made = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, ends.as_mut_ptr()) };
+        assert_eq!(errno(made.into()), want, "{kind}");
+    }
+    // SAFETY: the kernel gets a null pointer, which it refuses if the filter does not.
+    let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, 0) };
+    assert_eq!(errno(ring), libc::EPERM);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(call32(102, [1, 0, 0]), -libc::EACCES);
+        assert_eq!(
+            call32(359, [libc::AF_UNIX, libc::SOCK_STREAM, 0]),
+            -libc::EACCES
+        );
+        assert_eq!(
+            call32(360, [libc::AF_UNIX, libc::SOCK_DGRAM, 0]),
+            -libc::EACCES
+        );
+        assert_eq!(call32(425, [1, 0, 0]), -libc::EPERM);
+        // SAFETY: getpid in the x32 form.
+        let x32 = unsafe { libc::syscall(0x4000_0000 | libc::SYS_getpid) };
+        assert_eq!(errno(x32), libc::ENOSYS);
+    }
+    // What stays: connected pairs, and the network's sockets.
+    UnixStream::pair().unwrap();
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn every_profile_refuses_each_way_to_a_named_socket() {
+    let exe = std::env::current_exe().unwrap();
+    for profile in ["seat", "reviewer", "debugger", "build", "test", "fetch"] {
+        let args = [
+            "1G",
+            "--profile",
+            profile,
+            "--",
+            exe.to_str().unwrap(),
+            "--exact",
+            "socket_helper",
+        ];
+        let out = cap(&args).env("CAP_SOCKET_HELPER", "1").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{profile}: {out:?}");
+    }
+}
+
+/// Runs only as the command of the test below, with a socket `s` in each of the
+/// directories `in` and `out`, the first of which is the one it asked for.
+#[test]
+#[cfg(target_os = "linux")]
+fn asked_sockets_helper() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
+    let Some(root) = std::env::var_os("CAP_ASKED_SOCKETS").map(PathBuf::from) else {
+        return;
+    };
+    let (work, out) = (root.join("in"), root.join("out"));
+    let code = |e: std::io::Error| e.raw_os_error().unwrap();
+    if std::env::var_os("CAP_OUTER_SANDBOX").is_some() {
+        // The outer run did not ask, and what it lacks a run inside it cannot get.
+        let made = UnixListener::bind(work.join("own")).map(drop);
+        assert_eq!(made.map_err(code), Err(libc::EACCES));
+        return;
+    }
+    let dir = std::fs::File::open(&work).unwrap();
+    let by_descriptor = format!("/proc/self/fd/{}/fd", dir.as_raw_fd());
+    std::env::set_current_dir(&work).unwrap();
+    // Each way to write a path below the directory, for both ends.
+    for path in [
+        &work.join("full"),
+        Path::new("own"),
+        Path::new(&by_descriptor),
+    ] {
+        let listener = UnixListener::bind(path).unwrap();
+        let mut near = UnixStream::connect(path).unwrap();
+        near.write_all(b"x").unwrap();
+        drop(near);
+        let mut text = String::new();
+        let (mut far, _) = listener.accept().unwrap();
+        far.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "x");
+    }
+    let mut buf = [0; 8];
+    let ready = UnixDatagram::bind("ready").unwrap();
+    let sender = UnixDatagram::unbound().unwrap();
+    sender.send_to(b"to", work.join("ready")).unwrap();
+    assert_eq!(ready.recv(&mut buf).unwrap(), 2);
+    sender.connect("ready").unwrap();
+    sender.send(b"now").unwrap();
+    assert_eq!(ready.recv(&mut buf).unwrap(), 3);
+    // The network's calls take the same way.
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    std::net::TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.send_to(b"udp", udp.local_addr().unwrap()).unwrap();
+    assert_eq!(udp.recv(&mut buf).unwrap(), 3);
+
+    std::os::unix::fs::symlink(out.join("s"), "link").unwrap();
+    std::os::unix::fs::symlink(&out, "links").unwrap();
+    assert!(std::fs::hard_link(out.join("s"), "hard").is_err());
+    assert!(std::fs::rename(out.join("s"), "moved").is_err());
+    for path in [
+        out.join("s"),
+        "../out/s".into(),
+        work.join("../out/s"),
+        "links/s".into(),
+        "link".into(),
+    ] {
+        let want = match path.to_str() {
+            // The link is itself no socket.
+            Some("link") => libc::ECONNREFUSED,
+            _ => libc::EACCES,
+        };
+        let made = UnixStream::connect(&path).map(drop).map_err(code);
+        assert_eq!(made, Err(want), "{path:?}");
+        let sent = UnixDatagram::unbound().unwrap().send_to(b"x", &path);
+        assert_eq!(sent.map_err(code), Err(want), "{path:?}");
+    }
+    let made = UnixListener::bind(out.join("new")).map(drop).map_err(code);
+    assert_eq!(made, Err(libc::EACCES));
+    let name = SocketAddr::from_abstract_name(b"hgl-ai-cap-test").unwrap();
+    let made = UnixListener::bind_addr(&name).map(drop).map_err(code);
+    assert_eq!(made, Err(libc::EACCES));
+    let made = UnixStream::connect_addr(&name).map(drop).map_err(code);
+    assert_eq!(made, Err(libc::EACCES));
+    let made = UnixStream::connect("absent").map(drop).map_err(code);
+    assert_eq!(made, Err(libc::ENOENT));
+
+    let none = std::ptr::null::<libc::c_void>();
+    // SAFETY: the filter refuses each before the kernel looks at the null pointer.
+    let [message, messages, listener] = unsafe {
+        let fd = sender.as_raw_fd();
+        [
+            errno(libc::syscall(libc::SYS_sendmsg, fd, none, 0)),
+            errno(libc::syscall(libc::SYS_sendmmsg, fd, none, 1, 0)),
+            errno(libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+                none,
+            )),
+        ]
+    };
+    assert_eq!([message, messages, listener], [libc::EACCES; 3]);
+    #[cfg(target_arch = "x86_64")]
+    for (nr, args) in [
+        (359, [libc::AF_UNIX, libc::SOCK_STREAM, 0]),
+        (361, [0; 3]),
+        (362, [0; 3]),
+        (369, [0; 3]),
+        (370, [0; 3]),
+        (345, [0; 3]),
+        (102, [1, 0, 0]),
+    ] {
+        assert_eq!(call32(nr, args), -libc::EACCES, "{nr}");
+    }
+    change_the_address_during_the_call(&work.join("s"), &root.join("no/s"));
+}
+
+/// Another thread swaps the two paths, of one length, while this one connects. The
+/// supervisor acts on the copy that it checked, so none reaches the second.
+#[cfg(target_os = "linux")]
+fn change_the_address_during_the_call(good: &Path, bad: &Path) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{ffi::OsStrExt, net::UnixDatagram};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+    let [good, bad] = [good, bad].map(|p| p.as_os_str().as_bytes());
+    assert_eq!(good.len(), bad.len());
+    let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+    address.extend(good);
+    address.push(0);
+    let address: Vec<_> = address.into_iter().map(AtomicU8::new).collect();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Relaxed) {
+                for path in [bad, good] {
+                    for (to, from) in address[2..].iter().zip(path) {
+                        to.store(*from, Relaxed);
+                    }
+                }
+            }
+        });
+        for _ in 0..2000 {
+            let socket = UnixDatagram::unbound().unwrap();
+            // SAFETY: the address stays live. The kernel only reads it.
+            let made = unsafe {
+                libc::connect(
+                    socket.as_raw_fd(),
+                    address.as_ptr().cast(),
+                    address.len() as libc::socklen_t,
+                )
+            };
+            if made == 0 {
+                socket.send(b"in").unwrap();
+            }
+        }
+        done.store(true, Relaxed);
+    });
+}
+
+/// A run that asks has named sockets below that one directory, and nowhere else.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
+    use std::os::unix::net::UnixDatagram;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["in", "no", "out"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let confined = UnixDatagram::unbound().is_err();
+    let outside: Vec<_> = ["no/s", "out/s"]
+        .iter()
+        .filter(|_| !confined)
+        .map(|name| UnixDatagram::bind(root.join(name)).unwrap())
+        .collect();
+    // Drained while the run sends, or its sends would wait for room.
+    let inside = (!confined).then(|| UnixDatagram::bind(root.join("in/s")).unwrap());
+    let exe = std::env::current_exe().unwrap();
+    let work = root.join("in");
+    let args = [
+        "1G",
+        "--profile",
+        "test",
+        "--writable",
+        work.to_str().unwrap(),
+        "--sockets",
+        work.to_str().unwrap(),
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "asked_sockets_helper",
+    ];
+    let mut cmd = cap(&args);
+    cmd.env("CAP_ASKED_SOCKETS", &root);
+    if confined {
+        cmd.env("CAP_OUTER_SANDBOX", "1");
+    }
+    let out = std::thread::scope(|scope| {
+        if let Some(inside) = &inside {
+            scope.spawn(|| {
+                let mut buf = [0; 8];
+                while inside.recv(&mut buf).unwrap() != 0 {}
+            });
+        }
+        let out = cmd.output().unwrap();
+        if inside.is_some() {
+            let end = UnixDatagram::unbound().unwrap();
+            end.send_to(b"", root.join("in/s")).unwrap();
+        }
+        out
+    });
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{out:?}");
+    check(&args, &out);
+    for socket in outside {
+        socket.set_nonblocking(true).unwrap();
+        let got = socket.recv(&mut [0; 8]);
+        assert_eq!(
+            got.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a socket outside the directory was reached"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_source_run_cannot_ask_for_sockets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().to_str().unwrap();
+    let args = [
+        "512M",
+        "--profile",
+        "source",
+        "--writable",
+        work,
+        "--sockets",
+        work,
+        "--",
+        "echo",
+        "ran",
+    ];
+    let out = cap(&args).output().unwrap();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 1, "{record}");
+    assert_eq!(
+        record["error"],
+        "hgl-ai cap: the source profile has no sockets"
+    );
+    assert!(out.stdout.is_empty(), "{record}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn the_sockets_directory_must_be_in_a_writable_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (work, other) = (tmp.path().join("work"), tmp.path().join("other"));
+    std::fs::create_dir(&work).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let (work, other) = (work.to_str().unwrap(), other.to_str().unwrap());
+    for grants in [
+        &["--writable", work, "--sockets", other][..],
+        &["--readable", other, "--sockets", other],
+        &["--sockets", other],
+    ] {
+        let mut args = vec!["512M"];
+        args.extend(grants);
+        args.extend(["--", "echo", "ran"]);
+        let out = cap(&args).output().unwrap();
+        let record = check(&args, &out);
+        assert_eq!(record["exit"], 1, "{record}");
+        assert!(out.stdout.is_empty(), "{record}");
+        assert_eq!(
+            record["error"],
+            "hgl-ai cap: the sockets directory is not inside a writable one"
+        );
+    }
+}
+
+/// The filter refuses making a socket, not using one the caller left open. A sandboxed
+/// command inherits standard input, output and error, and nothing else.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Any kind of descriptor stands for a socket, which a sandboxed test cannot make.
+    let left = std::fs::File::open("/dev/null").unwrap();
+    let run = |sandbox: &[&str], scope: bool| {
+        let mut args = vec!["512M"];
+        args.extend(sandbox);
+        args.extend(["--", "sh", "-c", "ls /proc/$$/fd"]);
+        let mut cmd = cap(&args);
+        if !scope {
+            cmd.env("XDG_RUNTIME_DIR", dir.path());
+        }
+        let fd = left.as_raw_fd();
+        // SAFETY: only dup2 in the child, from a descriptor that outlives it.
+        unsafe {
+            cmd.pre_exec(move || match libc::dup2(fd, 40) {
+                40 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for scope in [true, false] {
+        // Without a sandbox the command does get it, so the test can see one.
+        assert!(run(&[], scope).lines().any(|fd| fd == "40"));
+        for profile in ["build", "test", "seat", "fetch", "source"] {
+            let open = run(&["--profile", profile], scope);
+            assert_eq!(open, "0\n1\n2\n", "{profile}");
+        }
+    }
+}
+
+/// A cap inside a sandboxed run has no bus. It takes the other method and does not fail.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cap_inside_a_sandboxed_run_falls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().to_str().unwrap();
+    let binary = binary();
+    let bin = binary.parent().unwrap().to_str().unwrap();
+    let args = [
+        "1G",
+        "--profile",
+        "build",
+        "--writable",
+        work,
+        "--readable",
+        bin,
+        "--",
+        "sh",
+        "-c",
+        r#""$1" cap 512M -- sh -c 'echo ran; exit 5' 2>"$2/log""#,
+        "sh",
+        binary.to_str().unwrap(),
+        work,
+    ];
+    let out = cap(&args).output().unwrap();
+    let record = check(&args, &out);
+    assert_eq!(out.stdout, b"ran\n", "{record}");
+    assert_eq!(record["exit"], 5, "{record}");
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    let inner: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(inner["method"], "rlimit", "{log}");
+}
+
+/// Where the filter cannot be installed there is no command, under either method.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_host_without_the_filter_starts_no_sandboxed_command() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let op = |code: u32, k: u32, jf: u8| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    // An outer filter that answers seccomp(2) as a kernel without it does.
+    let outer = [
+        op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+        op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            libc::SYS_seccomp as u32,
+            1,
+        ),
+        op(
+            libc::BPF_RET | libc::BPF_K,
+            libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32,
+            0,
+        ),
+        op(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0),
+    ];
+    for scope in [true, false] {
+        let args = ["512M", "--profile", "build", "--", "echo", "ran"];
+        let mut cmd = cap(&args);
+        if !scope {
+            cmd.env("XDG_RUNTIME_DIR", dir.path());
+        }
+        // SAFETY: only prctl in the child, on a filter the closure owns.
+        unsafe {
+            cmd.pre_exec(move || {
+                let program = libc::sock_fprog {
+                    len: outer.len() as u16,
+                    filter: outer.as_ptr().cast_mut(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let record = check(&args, &out);
+        assert!(out.stdout.is_empty(), "{record}");
+        assert_eq!(record["exit"], 1, "{record}");
+        let error = record["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("hgl-ai cap: cannot apply the sandbox: "),
+            "{error}"
+        );
+    }
+}
+
+/// The step inside the scope only takes rights away. Without a ruleset it starts nothing.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_inner_step_starts_nothing_without_a_ruleset() {
+    let step = hgl_ai_cap::sandbox::STEP;
+    // No descriptor, and one that is no ruleset.
+    for ruleset in ["-1", "77", "0"] {
+        let out = Command::new(binary())
+            .args([step, "--", "echo", "ran"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let out = Command::new(binary())
+            .args([
+                step,
+                "--ruleset",
+                ruleset,
+                "--refused",
+                "2",
+                "--",
+                "echo",
+                "ran",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(err(&out).contains("cannot apply the sandbox"), "{out:?}");
+    }
+}
+
+/// A command that cannot start is an error line with cap's status, in a sandbox too.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_sandboxed_command_that_cannot_start_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script");
+    std::fs::write(&script, format!("#!{}/absent\n", dir.path().display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args = ["512M", "--profile", "build", "--", script.to_str().unwrap()];
+    let record = check(&args, &cap(&args).output().unwrap());
+    let error = record["error"].as_str().expect("an error line");
+    assert!(error.starts_with("hgl-ai cap: "), "{error}");
+    assert!(
+        [126, 127].contains(&record["exit"].as_i64().unwrap()),
+        "{record}"
+    );
 }

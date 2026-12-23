@@ -22,7 +22,7 @@ Its name on the hub, with its major version:
 | File | `file.<unit>.<name>.v<N>` | `file.release.list.v1` |
 
 A shape shared by every unit has a bare name in `common/`: `envelope.v1`, `reply.v1`,
-`override.v1`, `override-record.v1`, `aside.v1`, `health.v1`, `up.v1`, `file.unit.v1`,
+`override.v1`, `override.v2`, `override-record.v1`, `override-part.v1`, `aside.v1`, `health.v1`, `up.v1`, `file.unit.v1`,
 `file.hub.v1`, `binding.v1`, `key-token.v1`, `progress.v1`. A `unit.toml` names ids. The example names of page 5, such as
 `bridge.seat.v1`, are read as ids: `evt.bridge.seat.v1`.
 
@@ -59,6 +59,21 @@ A contract's first version takes its fields from v2's type where there is one, a
 its `description` names that type, the fields added and the fields left out. A
 pattern is v2's check of that field.
 
+## Reserved unit names
+
+No directory under `units/` has one of these names. Where a contract holds a unit,
+each stands for a part of a repository that is not under `units/`:
+
+| Name | What it is |
+| --- | --- |
+| `kit` | `kit/` |
+| `contracts` | `contracts/` |
+| `repository` | A repository without `units/`, whole. In one with `units/`, the paths outside `units/`, `kit/` and `contracts/` that the owner's landing settings give it (`file.lander.landing.v1`, `paths`). |
+
+The unit `repository` has its `recipe.toml` and `tests.toml` at the root, and both name
+`unit = "repository"`. It has no `unit.toml` and nothing is deployed from it. Every
+repository may have one, so its name says which unit only together with the repository's.
+
 ## What a schema describes, and what an example is
 
 - **A message on the hub** is `{"env": ..., "body": ...}`. `env` is `envelope.v1`. A
@@ -83,8 +98,9 @@ common shapes:
 | --- | --- |
 | `envelope.v1` | the value of `env`. A control seat is named by its name, and a worker and a topic by their parts. |
 | `reply.v1` | a whole message: a reply |
-| `override.v1` | a whole message: `req.<unit>.override` |
+| `override.v1`, `override.v2` | a whole message: `req.<unit>.override` |
 | `override-record.v1` | a whole message: `evt.<unit>.override` |
+| `override-part.v1` | the value of `doc.<unit>.override-part.<request>.<side>.<n>` |
 | `aside.v1` | the value of `doc.<unit>.aside.<id>` |
 | `health.v1` | the value: a reply's `value`, or `<command> health --json` |
 | `up.v1` | a whole message: `evt.<unit>.up` |
@@ -136,8 +152,9 @@ reads from its `unit.toml`. An `access` row with `r` adds a read, and the layout
 it whatever `consumes` lists. The forge's `receiver` needs that: it has an identity but
 no `unit.toml`, so `contracts/receiver/hub.toml` lists its reads. Once the layout gives
 each identity only its own reads (#2479), a landing by the rules that binds a stream with
-no row is refused; an override binds none. No unit consumes `evt.receiver.*` or
-`doc.receiver.*`.
+no row is refused; an override binds none. Only the notifier consumes `evt.receiver.report`,
+to tell a person. No unit decides anything by `evt.receiver.*` or `doc.receiver.*`, and
+no landing attempt binds them.
 
 **Identities.** A unit has one hub identity, or, where it runs on every work host,
 one for each host, such as `bridge.<host>`. `sender` names it, and the hub checks

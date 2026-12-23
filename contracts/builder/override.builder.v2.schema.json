@@ -43,12 +43,15 @@
       "required": ["value"]
     },
     {
-      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit.",
+      "description": "`recipe UNIT` (rewrite a record): take the unit's recipe from current `main` now. v2 `recipe_import` (`ImportedRecipe`). The item's `id` is the unit. Added (hgl-ai#3535): `repo`, the unit's repository, since the unit `repository` is one in each. Absent: `hgl-ai`.",
       "properties": {
         "way": {"const": "recipe"},
         "item": {
           "type": "object",
-          "properties": {"id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}},
+          "properties": {
+            "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+            "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"}
+          },
           "required": ["id"]
         }
       }

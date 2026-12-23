@@ -208,6 +208,9 @@ pub struct Stage {
     /// The receipt must be later than every finding at the head.
     #[serde(default)]
     pub after_findings: bool,
+    /// Whether a receipt counts whose family wrote the change (#3470). Absent: no.
+    #[serde(default)]
+    pub writer_family_counts: bool,
 }
 
 /// Alternative ways to satisfy a rule, in order of preference.

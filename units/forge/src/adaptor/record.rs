@@ -1,5 +1,9 @@
 //! Map provider facts into contract bodies before acknowledging the delivery.
-use super::{ForgejoForge, sync};
+use super::{
+    ForgejoForge,
+    risk::{Risk, Subject},
+    sync,
+};
 use crate::fact::{Event, ForgeFact, digest, timestamp};
 use axum::http::StatusCode;
 use hgl_ai_kit::{About, Draft, Hub, Message, Place, Revision, hub::nats::MAX_MESSAGE_BYTES};
@@ -8,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod order;
-pub(super) use order::{Observation, begin_claim, observe_cursor, saved_opening};
+pub(super) use order::{Observation, begin_claim, observe_cursor, published, saved_origin};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -36,20 +40,21 @@ fn text(body: &mut Value, field: &str, value: &Value, max: usize, cut: &str) {
     }
 }
 
+pub(super) fn is_login(login: &str) -> bool {
+    let bare = login.strip_suffix("[bot]").unwrap_or(login);
+    bare.len() <= 64
+        && bare
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
 fn author(body: &mut Value, login: &Value) {
-    if let Some(login) = login.as_str() {
-        let bare = login.strip_suffix("[bot]").unwrap_or(login);
-        if bare.len() <= 64
-            && bare
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && bare
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-        {
-            body["author"] = json!(login);
-        }
+    if let Some(login) = login.as_str().filter(|s| is_login(s)) {
+        body["author"] = json!(login);
     }
 }
 
@@ -90,6 +95,8 @@ struct Record {
     observed_push: Option<u64>,
     #[serde(default)]
     observed_updates: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor: Option<sync::Anchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -242,6 +249,7 @@ async fn draft(
         | PullRequestClosed { .. }
         | PullRequestMerged { .. } => Some("open".to_owned()),
         IssueEdited { .. } | PullRequestEdited { .. } => Some("edit".to_owned()),
+        PullRequestRead { .. } => Some("read".to_owned()),
         CommentEdited { comment, .. } => Some(format!("edit-{comment}")),
         _ => None,
     };
@@ -249,6 +257,16 @@ async fn draft(
         IssueOpened { .. } => issue["updated_at"].as_str().and_then(timestamp),
         _ => None,
     };
+    // A reader drops its read at each opening, push or edit, so the same facts
+    // are news again after one. Their cursors name the latest of each.
+    let mut since = Vec::new();
+    if matches!(event.forge, PullRequestRead { .. }) {
+        for field in ["open", "edit"] {
+            let last = hub.doc_get(&state_key(&about, field)).await;
+            let last = last.map_err(|_| UNAVAILABLE)?;
+            since.push(last.map(|doc| doc.value["id"].clone()));
+        }
+    }
     let state = field.map(|field| State {
         key: state_key(&about, &field),
         close_id: event.close_id,
@@ -271,6 +289,7 @@ async fn draft(
             }
             PullRequestClosed { .. } => digest(&body),
             PullRequestOpened | PullRequestSynchronized { .. } => open_value(&about, pull),
+            PullRequestRead { .. } => digest(&(&body, &about, event.task, since)),
             _ => digest(&(&body, &about, updated)),
         },
     });
@@ -282,12 +301,19 @@ async fn draft(
         about.issue = Some(binding.issue);
         bind_files(&mut body, &binding.files);
     }
+    if event.task.is_some() {
+        about.issue = event.task;
+    }
     let id = push_id.unwrap_or_else(|| digest(&(event.id, &about, read)));
+    let (observed_push, observed_updates, anchor) = event
+        .binding
+        .map_or((None, 0, None), |b| (b.position, b.updates, b.anchor));
     Ok(Record {
         kind: format!("evt.forge.{kind}"),
         historical: false,
-        observed_push: event.binding.as_ref().and_then(|b| b.position),
-        observed_updates: event.binding.map_or(0, |b| b.updates),
+        observed_push,
+        observed_updates,
+        anchor,
         activity_length: None,
         activity_first: None,
         body,
@@ -352,6 +378,62 @@ pub(super) fn key(repo: &str, number: u64) -> String {
     format!("{PENDING}{}", digest(&(repo, number)))
 }
 
+// The items last seen open, by name. Every other key is a digest, and a
+// closed item is absent from the forge's open list, so a restart needs
+// these to find what closed while the adaptor was down.
+const OPEN: &str = "doc.forge.open.";
+
+fn open_key(repo: &str, number: u64) -> String {
+    format!("{OPEN}{}", digest(&(repo, number)))
+}
+
+async fn track(hub: &dyn Hub, repo: &str, number: u64) -> Outcome<()> {
+    let key = open_key(repo, number);
+    if hub.doc_get(&key).await.map_err(lookup_error)?.is_none() {
+        put(hub, &key, json!({"repo":repo,"number":number}), None).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn untrack(hub: &dyn Hub, repo: &str, number: u64) -> Outcome<()> {
+    let key = open_key(repo, number);
+    if let Some(doc) = hub.doc_get(&key).await.map_err(lookup_error)? {
+        hub.doc_delete(&key, doc.revision)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn tracked(hub: &dyn Hub) -> Outcome<Vec<(String, u64)>> {
+    let mut items = Vec::new();
+    for key in hub.doc_keys(OPEN).await.map_err(lookup_error)? {
+        let Some(doc) = hub.doc_get(&key).await.map_err(lookup_error)? else {
+            continue;
+        };
+        let (Some(repo), Some(number)) = (doc.value["repo"].as_str(), doc.value["number"].as_u64())
+        else {
+            return Err(BAD);
+        };
+        items.push((repo.to_owned(), number));
+    }
+    Ok(items)
+}
+
+// Whether the last lifecycle fact published for this PR is its closure.
+pub(super) async fn closed(hub: &dyn Hub, repo: &str, pr: u64) -> Outcome<bool> {
+    let about = About {
+        repo: Some(repo.into()),
+        pr: Some(pr),
+        ..Default::default()
+    };
+    let last = hub
+        .doc_get(&state_key(&about, "open"))
+        .await
+        .map_err(lookup_error)?;
+    Ok(last.is_some_and(|doc| doc.value.get("closed_head").is_some()))
+}
+
 fn read_key(id: &str) -> String {
     format!("doc.forge.read.{}", digest(id))
 }
@@ -382,6 +464,7 @@ pub(super) fn check_binding(
         historical: false,
         observed_push: None,
         observed_updates: 0,
+        anchor: None,
         activity_length: None,
         activity_first: None,
         kind: "evt.forge.pr".into(),
@@ -545,8 +628,7 @@ impl Record {
                         self.observed_push = sync::visible_push(repo, pr, pull, &progress).await;
                     }
                     let (position, length, first) =
-                        sync::activity_position(repo, pr, pull, progress.empty_opening.as_deref())
-                            .await?;
+                        sync::activity_position(repo, pr, pull, &progress.origin()).await?;
                     self.observed_updates = position;
                     self.activity_length = Some(length);
                     self.activity_first = first;
@@ -577,17 +659,45 @@ impl Record {
         Ok(true)
     }
 
-    async fn finish(&self, hub: &dyn Hub, recovering: bool) -> Outcome<()> {
+    // Which risk documents the event makes old.
+    fn concerns(&self) -> Option<Subject> {
+        let over = matches!(
+            self.body["kind"].as_str(),
+            Some("pull-request-closed" | "pull-request-merged")
+        );
+        // It says nothing that the evidence is made of.
+        if self.body["kind"] == "pull-request-read" {
+            return None;
+        }
+        match (self.kind.as_str(), self.about.pr, self.about.issue) {
+            ("evt.forge.pr", Some(pr), _) if !over => Some(Subject::Pull(pr)),
+            (_, Some(pr), _) => Some(Subject::Text(pr)),
+            ("evt.forge.issue", _, Some(issue)) => Some(Subject::Issue(issue)),
+            _ => None,
+        }
+    }
+
+    async fn finish(&self, hub: &dyn Hub, risk: &Risk, recovering: bool) -> Outcome<()> {
         let key = self.receipt();
         let seen = recovering && hub.doc_get(&key).await.map_err(lookup_error)?.is_some();
+        if !seen && self.historical {
+            let evidence = json!({"historical_push":self.body["push"], "about":self.about});
+            hub.doc_create(&key, evidence)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            return Ok(());
+        }
+        // Held until the cursor is saved, which the attempt after it reads too.
+        // So it is held also where the event is published already.
+        let names = self.body["names"].as_array().map_or(&[][..], Vec::as_slice);
+        let _fence = match (self.concerns(), self.about.repo.as_deref()) {
+            (Some(about), Some(repo)) => risk
+                .before(hub, repo, about, names)
+                .await
+                .map_err(lookup_error)?,
+            _ => None,
+        };
         if !seen {
-            if self.historical {
-                let evidence = json!({"historical_push":self.body["push"], "about":self.about});
-                hub.doc_create(&key, evidence)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?;
-                return Ok(());
-            }
             let previous = if recovering {
                 hub.fetch(&self.id).await.map_err(lookup_error)?
             } else {
@@ -603,11 +713,8 @@ impl Record {
                 }
                 found.place.seq
             } else {
-                hub.publish(self.message())
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                    .place
-                    .seq
+                let sent = hub.publish(self.message()).await;
+                sent.map_err(|_| UNAVAILABLE)?.place.seq
             };
             hub.doc_create(&key, json!(seq))
                 .await
@@ -678,6 +785,7 @@ async fn reject(hub: &dyn Hub, value: Value) -> Outcome<()> {
 
 async fn drain(
     hub: &dyn Hub,
+    risk: &Risk,
     key: &str,
     mut value: Value,
     mut revision: Revision,
@@ -693,7 +801,7 @@ async fn drain(
             // Retain the original for inspection and allow catch-up to run.
             reject(hub, value).await?;
         } else {
-            pending.record.finish(hub, recovering).await?;
+            pending.record.finish(hub, risk, recovering).await?;
         }
         value = if let Some((name, at)) = pending.next {
             hub.doc_get_at(&name, at)
@@ -746,7 +854,7 @@ pub(super) async fn wait_for_unskip(hub: &dyn Hub, key: &str) -> Outcome<()> {
     Ok(())
 }
 
-pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>> {
+pub(super) async fn resume(hub: &dyn Hub, risk: &Risk, key: &str) -> Outcome<Option<Revision>> {
     let Some(doc) = hub.doc_get(key).await.map_err(|_| UNAVAILABLE)? else {
         return Ok(None);
     };
@@ -763,7 +871,7 @@ pub(super) async fn resume(hub: &dyn Hub, key: &str) -> Outcome<Option<Revision>
             .await
             .map(Some);
     }
-    drain(hub, key, doc.value, doc.revision, true)
+    drain(hub, risk, key, doc.value, doc.revision, true)
         .await
         .map(Some)
 }
@@ -781,14 +889,19 @@ async fn recorded(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
 
 // The kit can replay a completed read after another delivery has taken
 // the cursor. Only an unfinished snapshot of this request needs recovery.
-pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcome<bool> {
+pub(super) async fn completed(
+    hub: &dyn Hub,
+    risk: &Risk,
+    key: &str,
+    request: &str,
+) -> Outcome<bool> {
     if recorded(hub, key, request).await? {
         return Ok(true);
     }
     if let Some(doc) = hub.doc_get(key).await.map_err(lookup_error)?
         && doc.value["request"] == request
     {
-        drain(hub, key, doc.value, doc.revision, true).await?;
+        drain(hub, risk, key, doc.value, doc.revision, true).await?;
         return recorded(hub, key, request).await;
     }
     Ok(false)
@@ -796,6 +909,7 @@ pub(super) async fn completed(hub: &dyn Hub, key: &str, request: &str) -> Outcom
 
 pub(super) async fn publish(
     hub: &dyn Hub,
+    risk: &Risk,
     repo: &ForgejoForge,
     events: Vec<Event>,
     payload: &Value,
@@ -808,8 +922,20 @@ pub(super) async fn publish(
         .pr
         .or_else(|| payload["issue"]["number"].as_u64())
         .ok_or(BAD)?;
-    let key = key(&first.repo, number);
-    let revision = resume(hub, &key).await?;
+    let name = first.repo.clone();
+    let key = key(&name, number);
+    let revision = resume(hub, risk, &key).await?;
+    // Track before the batch commits and stop only after it drains. A
+    // crash between leaves an entry that the next startup read clears.
+    let open = events.iter().rev().find_map(|event| match event.forge {
+        ForgeFact::IssueOpened { .. }
+        | ForgeFact::PullRequestOpened
+        | ForgeFact::PullRequestSynchronized { .. } => Some(true),
+        ForgeFact::IssueClosed { .. }
+        | ForgeFact::PullRequestClosed { .. }
+        | ForgeFact::PullRequestMerged { .. } => Some(false),
+        _ => None,
+    });
     let mut batch = Vec::new();
     let mut staged = BTreeMap::new();
     for event in events {
@@ -853,6 +979,9 @@ pub(super) async fn publish(
         }
         batch.push(record);
     }
+    if open == Some(true) {
+        track(hub, &name, number).await?;
+    }
     let mut next = None;
     for (index, record) in batch.into_iter().enumerate().rev() {
         let value = json!(Pending {
@@ -862,7 +991,7 @@ pub(super) async fn publish(
         });
         if index == 0 {
             let at = put(hub, &key, value.clone(), revision).await?;
-            drain(hub, &key, value, at, false).await?;
+            drain(hub, risk, &key, value, at, false).await?;
         } else {
             let name = format!("doc.forge.part.{}.{index}", digest(&key));
             let previous = hub
@@ -873,6 +1002,9 @@ pub(super) async fn publish(
             let at = put(hub, &name, value, previous).await?;
             next = Some((name, at));
         }
+    }
+    if open == Some(false) {
+        untrack(hub, &name, number).await?;
     }
     Ok(())
 }

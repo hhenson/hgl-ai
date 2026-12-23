@@ -1,0 +1,68 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000186",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261218T181121Z",
+    "sender": "builder",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2406,
+      "pr": 2420,
+      "head": "081758b904176822cd468d609fe391b124fd07d3",
+      "ask": "01JFH000000000000000000017"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-181000-77ab10",
+    "repo": "hgl-ai",
+    "head": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+    "host": "lab1",
+    "platform": "linux",
+    "executor": "local",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "compile",
+        "status": "pass",
+        "exit": 0,
+        "wall_ms": 70000,
+        "cpu_ms": 260000,
+        "peak_bytes": 2900000000,
+        "cap_bytes": 34359738368
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "exit": 0,
+        "wall_ms": 8000,
+        "artifacts": [
+          "artifacts/pack/tests/probe-recipe"
+        ]
+      }
+    ],
+    "errors_total": 0,
+    "warnings_total": 4,
+    "warnings": {
+      "unused_variables": 3,
+      "dead_code": 1
+    },
+    "log_dir": "",
+    "started_at": "20261218T181000Z",
+    "recipe_rev": 41,
+    "arch": "x86_64",
+    "dirty": true,
+    "purpose": "custom",
+    "unit": "builder",
+    "for": "20261127-083000-3fa9c1",
+    "test": {
+      "steps": [
+        "probe-recipe"
+      ],
+      "times": 5
+    },
+    "notify": "seat-b",
+    "ended_at": "20261218T181120Z"
+  }
+}

@@ -52,6 +52,7 @@ mod settings;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -299,6 +300,10 @@ fn scope_probe() -> Option<&'static [&'static str]> {
         if !std::fs::metadata(runtime_dir().join("bus")).is_ok_and(|m| m.file_type().is_socket()) {
             return None;
         }
+        // Inside cap's own sandbox no Unix socket can be made: go straight to the other method.
+        if std::os::unix::net::UnixDatagram::unbound().is_err() {
+            return None;
+        }
         const NO_EXPAND: &[&str] = &["--expand-environment=no"];
         [NO_EXPAND, &[]].into_iter().find(|extra| scope_runs(extra))
     })
@@ -497,14 +502,19 @@ fn report_dir(envs: &[(OsString, Option<OsString>)]) -> PathBuf {
 /// Runs in the scope: keeps the command in the foreground (so a terminal and
 /// Ctrl-C work as without the cap), then records the scope's counters before
 /// the cgroup goes away.
+///
+/// The report is opened once, to append: the command can delete or empty the file (it is
+/// in the `TMPDIR` the command inherits), but what is written still reaches the supervisor.
+/// Without `started` in the report the command does not run ([`command_started`]).
+/// `command` keeps a failed `exec` redirection from ending the shell with its own status.
 const INNER: &str = r#"r=$HGL_AI_CAP_REPORT
 unset HGL_AI_CAP_REPORT
-echo started > "$r"
+{ command exec 9>>"$r" && echo started >&9; } 2>/dev/null || exit 125
 trap : INT TERM HUP
 # Keep the shell's signal diagnostics off the result stream. Restore the
 # original stderr in the child before exec, including for exec failures.
 exec 3>&2 2>/dev/null
-(exec 2>&3 3>&-; exec "$@")
+(exec 2>&3 3>&- 9>&-; exec "$@")
 rc=$?
 exec 2>&3 3>&-
 cg=
@@ -517,7 +527,7 @@ done < /proc/self/cgroup
   { while IFS= read -r line; do echo "local $line"; done < "$cg/memory.events.local"; } 2>/dev/null
   printf 'peak '
   cat "$cg/memory.peak" 2>/dev/null || echo
-} >> "$r"
+} >&9
 exit $rc
 "#;
 
@@ -666,6 +676,16 @@ impl CapCommand {
     fn spawn_confined(self, _sandbox: Option<&sandbox::Launch>) -> io::Result<CapChild> {
         let mut report = None;
         let mut own_slice = None;
+        let (program, args) = (self.program, self.args);
+        // The command enters its scope unconfined. This step then confines itself and
+        // becomes the command, which so needs no way to the user's systemd (hgl-ai#3001).
+        #[cfg(target_os = "linux")]
+        let step = _sandbox.map(sandbox::Launch::step).transpose()?;
+        #[cfg(target_os = "linux")]
+        let (program, args) = match &step {
+            Some(step) => step.wrap(program, args),
+            None => (program, args),
+        };
         let mut cmd = match self.method {
             Method::Scope => {
                 let file = tempfile::Builder::new()
@@ -712,16 +732,16 @@ impl CapCommand {
                         INNER,
                     ])
                     .arg(PREFIX)
-                    .arg(&self.program)
-                    .args(&self.args)
+                    .arg(&program)
+                    .args(&args)
                     .env("XDG_RUNTIME_DIR", runtime_dir())
                     .env(REPORT_ENV, file.path());
                 report = Some(file);
                 c
             }
             Method::Rlimit => {
-                let mut c = Command::new(&self.program);
-                c.args(&self.args);
+                let mut c = Command::new(&program);
+                c.args(&args);
                 let limit = self.spec.mem_bytes;
                 if self.spec.address_limit {
                     // SAFETY: the closure only calls getrlimit/setrlimit, which are async-signal-safe.
@@ -775,8 +795,8 @@ impl CapCommand {
             cmd.stderr(s);
         }
         #[cfg(target_os = "linux")]
-        if let Some(launch) = _sandbox {
-            launch.confine(&mut cmd, report.as_ref())?;
+        if let Some(step) = &step {
+            step.inherit(&mut cmd);
         }
         let child = match cmd.spawn() {
             Ok(c) => c,
@@ -800,6 +820,8 @@ impl CapCommand {
             slice: own_slice,
             pgid,
             session: self.drain_session,
+            #[cfg(target_os = "linux")]
+            refusal: step.map(|step| step.started()),
             #[cfg(target_os = "macos")]
             step_tree: None,
         })
@@ -855,6 +877,9 @@ pub struct CapChild {
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
     session: bool,
+    /// Says why a sandboxed command was not started.
+    #[cfg(target_os = "linux")]
+    refusal: Option<sandbox::Refusal>,
     #[cfg(target_os = "macos")]
     step_tree: Option<procs::macos::StepTree>,
 }
@@ -874,7 +899,8 @@ pub struct CapOutcome {
     /// KILL was needed after TERM and the grace.
     pub killed: bool,
     /// Processes killed for memory: by the kernel (scope) or the watchdog (rlimit). In a
-    /// scope it is 0 when the limit is known only from a SIGKILL at the peak.
+    /// scope it is 0 when the limit is known only from a SIGKILL at the peak. Kills without
+    /// `memory_limit` are for an enclosing slice or the host.
     pub oom_kills: u64,
     /// The scope hit its own memory constraint (memory.events.local oom).
     pub local_oom: bool,
@@ -884,7 +910,8 @@ pub struct CapOutcome {
     /// watchdog's highest sample.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peak_bytes: Option<u64>,
-    /// `false` when `systemd-run` failed before the command started.
+    /// `false` when `systemd-run` failed before the command started, or the scope could
+    /// not record its start and so did not run it.
     pub started: bool,
     /// A TERM, INT or HUP received by [`run`] was forwarded to the command.
     pub forwarded: bool,
@@ -962,6 +989,11 @@ impl CapOutcome {
                     self.status
                 ),
             });
+        } else if self.method == Method::Scope && self.oom_kills > 0 {
+            out.push(format!(
+                "{PREFIX}: the kernel killed {} process(es) of this command, which had not reached its {size} memory limit: an enclosing slice or the host ran out of memory (exit status {})",
+                self.oom_kills, self.status
+            ));
         }
         if self.time_limit {
             let t = spec.time.map(format_duration).unwrap_or_default();
@@ -1094,6 +1126,8 @@ impl CapChild {
             forwarded: false,
         };
         let mut term = None;
+        // TERM goes to each process once: a repeat can interrupt its cleanup (hgl-ai#3005).
+        let mut termed = procs::SentOnce::default();
         let mut profile_signals = procs::macos::ProfileSignals::default();
         let mut kill = procs::macos::KillGrace::default();
         let mut census = procs::macos::IncompleteCensus::default();
@@ -1138,6 +1172,10 @@ impl CapChild {
                     send(pid, sig);
                 }
                 sample.signal(sig);
+                if sig == libc::SIGTERM {
+                    // Each forwarded TERM is delivered, and counts as the sweep's.
+                    sample.once(&mut termed, (!exited).then_some(pid), |_| true);
+                }
                 term.get_or_insert_with(Instant::now);
             }
             if !exited {
@@ -1205,23 +1243,27 @@ impl CapChild {
             }
             if lost.is_some() || exited || out.stopped || out.time_limit || out.memory_limit {
                 let since = *term.get_or_insert(now);
-                let sig = if lost.is_some()
+                if lost.is_some()
                     || sample.rss > self.spec.mem_bytes
                     || now.duration_since(since) >= self.spec.kill_after
                     || kill.started()
                 {
                     kill.record(self.started.elapsed(), !exited, sample.members.len());
                     out.killed = out.stopped || out.time_limit;
-                    libc::SIGKILL
-                } else if !needs_term {
-                    continue;
-                } else {
-                    libc::SIGTERM
-                };
-                if !exited {
-                    send(pid, sig);
+                    if !exited {
+                        send(pid, libc::SIGKILL);
+                    }
+                    sample.signal(libc::SIGKILL);
+                } else if needs_term {
+                    // The sweep still repeats, for a worker that starts during the grace.
+                    sample.once(&mut termed, (!exited).then_some(pid), |p| match p {
+                        Some(p) => p.signal(libc::SIGTERM).is_ok(),
+                        None => {
+                            send(pid, libc::SIGTERM);
+                            true
+                        }
+                    });
                 }
-                sample.signal(sig);
             }
         };
         if let Some(gap) = lost
@@ -1390,6 +1432,10 @@ impl CapChild {
             } else if let Some(status) = self.child.try_wait()? {
                 break status;
             }
+            #[cfg(target_os = "linux")]
+            if self.subreaper {
+                reap_adopted(me)?;
+            }
             let now = Instant::now();
             let signal = |sig, spare| {
                 signal_tree(
@@ -1412,8 +1458,9 @@ impl CapChild {
                 }
             }
             // A failed scope attempt has no command and must not emit a
-            // warning that the fallback would repeat.
-            if !running && (self.soft.time.is_some() || self.soft.memory.is_some()) {
+            // warning that the fallback would repeat. Once seen, the start holds
+            // even if the command empties the report.
+            if !running {
                 running = self
                     .report
                     .as_ref()
@@ -1488,16 +1535,22 @@ impl CapChild {
             forwarded,
         };
         if let Some(file) = &self.report {
-            let text = read_limited(file.path(), SMALL_READ).unwrap_or_default();
-            let r = scope_report(&text);
-            outcome.started = r.started;
+            let text = read_report(file.as_file(), SMALL_READ);
+            let r = scope_report(text.as_deref().unwrap_or_default());
+            let ended_by_cap = time_limit || stopped || forwarded;
+            outcome.started = running
+                || command_started(
+                    text.as_deref().ok(),
+                    file.as_file().metadata().is_ok_and(|m| m.nlink() > 0),
+                    status.signal().is_some() && !ended_by_cap,
+                );
             outcome.peak_bytes = r.peak.or(peak);
             outcome.local_oom = r.local_oom;
             outcome.scope_kills_reported = r.local_kills_reported;
-            if scope_memory_limit(&r, &outcome, self.spec.mem_bytes) {
-                outcome.memory_limit = true;
-                outcome.oom_kills = r.oom_kills.max(r.group_kills);
-            }
+            // Counted for a kill that was not this cap's too: a caller tells a host or
+            // slice that ran out from the kills without the limit.
+            outcome.oom_kills = r.oom_kills.max(r.group_kills);
+            outcome.memory_limit = scope_memory_limit(&r, &outcome, self.spec.mem_bytes);
         }
         if let (Some(_), Some(cg)) = (&self.slice, &scope_cg) {
             // The turn's peak counts the caps it ran too.
@@ -1614,6 +1667,24 @@ fn scope_report(text: &str) -> Report {
     report
 }
 
+/// The report through the supervisor's own handle, whatever became of its name.
+fn read_report(file: &std::fs::File, limit: u64) -> io::Result<String> {
+    use std::io::{Read, Seek};
+    let mut file = file;
+    let mut buf = Vec::new();
+    file.rewind()?;
+    file.take(limit).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Whether the command may have run, so that it must never run again (hgl-ai#3000).
+/// [`INNER`] runs it only after `started` is in the report. Only an empty report that is
+/// still in place (`linked`), of an attempt that exited by itself, proves that it did not:
+/// an unreadable or deleted report, or an attempt killed by a signal, proves nothing.
+fn command_started(text: Option<&str>, linked: bool, killed: bool) -> bool {
+    text != Some("") || !linked || killed
+}
+
 /// How far below the limit a peak may be and still count as reaching it: the kernel
 /// charges and fails in pages and huge pages, so `memory.peak` of a tree killed at the
 /// limit can sit just under `MemoryMax`.
@@ -1622,12 +1693,14 @@ fn peak_slack(limit: u64) -> u64 {
 }
 
 /// Whether a scope run reached its memory limit: the kernel counted an OOM kill (of a
-/// process or a group), or the command died of SIGKILL, not sent by the cap, with its
+/// process or a group) and the scope's own limit was hit, or the command died of SIGKILL, not sent by the cap, with its
 /// peak at the limit (the kill is counted in `memory.events` after the victim is
 /// signalled, so the inner shell can read the counters before the count lands).
 fn scope_memory_limit(r: &Report, o: &CapOutcome, limit: u64) -> bool {
     if r.oom_kills > 0 || r.group_kills > 0 {
-        return true;
+        // A kill for an enclosing slice or the host is counted here too (hgl-ai#3004).
+        // Only the local counters tell; without them the kill counts as the cap's.
+        return !r.local_kills_reported || r.local_oom;
     }
     let killed_by_us = o.time_limit || o.stopped;
     o.command_status == STATUS_KILL
@@ -1711,11 +1784,59 @@ fn exited_unreaped(pid: u32) -> io::Result<bool> {
     }
 }
 
+/// Reap the exited orphans that this process adopted, so that a command that waits for
+/// one to go does not wait for ever (hgl-ai#3002). The leader is left unreaped for
+/// [`drain_session`]. Only for the supervisor that owns every child of its process.
+#[cfg(target_os = "linux")]
+fn reap_adopted(leader: u32) -> io::Result<()> {
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid; waitid only writes it, and WNOWAIT leaves
+        // the child to be reaped.
+        let (r, pid) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            );
+            (r, info.si_pid())
+        };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return Ok(()),
+                _ => return Err(e),
+            }
+        }
+        // An exited leader hides the orphans behind it; the next pass drains them.
+        if pid == 0 || pid as u32 == leader {
+            return Ok(());
+        }
+        reap(pid as u32);
+    }
+}
+
+/// Reap child `pid` if it has exited.
+fn reap(pid: u32) {
+    // SAFETY: a null status is allowed; WNOHANG never blocks.
+    unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+}
+
 /// Drain the session and detached members of the supervised tree. The
 /// unreaped leader reserves its session ID until cleanup finishes.
 fn drain_session(sid: u32, grace: Duration, subreaper: bool, scope: Option<&Path>) -> bool {
     let members = || -> Vec<procs::Process> {
         let processes = procs::list();
+        if subreaper {
+            // The unreaped leader would hide these from [`reap_adopted`].
+            for p in processes.iter().filter(|p| p.zombie && p.pid != sid) {
+                if p.ppid == std::process::id() {
+                    reap(p.pid);
+                }
+            }
+        }
         let table = processes.iter().map(|p| (p.pid, (p.ppid, p.rss))).collect();
         let tree = tree_pids(&table, sid, subreaper, scope);
         let mut session = Vec::new();
@@ -1960,6 +2081,15 @@ pub fn run_command(
     run_prepared(spec, method, base, soft, sandbox, cfg!(target_os = "linux"))
 }
 
+/// The exit status and the words for a command that could not be started.
+fn exec_error(e: &io::Error) -> (i32, String) {
+    match e.kind() {
+        io::ErrorKind::NotFound => (127, "command not found".to_string()),
+        io::ErrorKind::PermissionDenied => (126, "permission denied".to_string()),
+        _ => (126, e.to_string()),
+    }
+}
+
 fn run_prepared(
     spec: &CapSpec,
     method: Method,
@@ -1985,11 +2115,7 @@ fn run_prepared(
     {
         Ok(c) => c,
         Err(e) => {
-            let (msg, code) = match e.kind() {
-                io::ErrorKind::NotFound => ("command not found".to_string(), 127),
-                io::ErrorKind::PermissionDenied => ("permission denied".to_string(), 126),
-                _ => (e.to_string(), 126),
-            };
+            let (code, msg) = exec_error(&e);
             eprintln!(
                 "{PREFIX}: {}: {msg}",
                 program.to_string_lossy().escape_debug()
@@ -2002,11 +2128,18 @@ fn run_prepared(
     }
     child.subreaper = subreaper;
     child.soft = soft.clone();
+    #[cfg(target_os = "linux")]
+    let refusal = child.refusal.take();
     let outcome = child.wait_with_signals(Some(&RECEIVED))?;
     // A signal may have arrived after the supervisor's last check; any signal
     // received means the user ended the run.
     let interrupted = outcome.forwarded || RECEIVED.load(Ordering::SeqCst) != 0;
     drop(forwarding);
+    #[cfg(target_os = "linux")]
+    if let Some((status, message)) = refusal.and_then(sandbox::Refusal::read) {
+        eprintln!("{PREFIX}: {message}");
+        return Ok(status);
+    }
     // Retry without the scope only when the scope itself failed: a run that was
     // interrupted, stopped or reached a limit must not rerun the command (hgl-ai#1140).
     if !outcome.started
@@ -2105,6 +2238,17 @@ mod tests {
                 peak: Some(5)
             }
         );
+    }
+
+    #[test]
+    fn only_an_intact_empty_report_proves_that_the_command_did_not_run() {
+        assert!(!command_started(Some(""), true, false));
+        assert!(command_started(Some("started\n"), true, false));
+        // Emptied by the command: what the shell appended after it still counts.
+        assert!(command_started(Some("rc 3\npeak 5\n"), true, false));
+        assert!(command_started(Some(""), false, false), "deleted");
+        assert!(command_started(Some(""), true, true), "killed");
+        assert!(command_started(None, true, false), "unreadable");
     }
 
     #[test]
@@ -2216,6 +2360,26 @@ mod tests {
         };
         assert!(scope_memory_limit(&group, &outcome(0), limit));
         assert_eq!(peak_slack(100 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn a_kill_for_the_slice_or_the_host_is_not_the_memory_limit() {
+        let limit = 1 << 30;
+        let reached = |text: &str| scope_memory_limit(&scope_report(text), &outcome(137), limit);
+        let kill = "started\nrc 137\noom 0\noom_kill 1\n";
+        assert!(!reached(&format!(
+            "{kill}local oom 0\nlocal oom_kill 1\npeak 135266304\n"
+        )));
+        assert!(!reached(&format!(
+            "{kill}local oom 0\nlocal oom_kill 1\nlocal oom_group_kill 1\n"
+        )));
+        assert!(reached(&format!("{kill}local oom 1\nlocal oom_kill 1\n")));
+        assert!(reached(kill), "no local counters");
+    }
+
+    #[test]
+    fn peak_slack_is_bounded() {
+        assert_eq!(peak_slack(100 << 20), 2 << 20);
         assert_eq!(peak_slack(64 << 30), 64 << 20);
     }
 
@@ -2277,6 +2441,16 @@ mod tests {
             mem.report(&spec),
             [
                 "hgl-ai cap: the 100M memory limit was reached; the kernel killed 2 process(es) of this command (exit status 137)"
+            ]
+        );
+        let outside = CapOutcome {
+            memory_limit: false,
+            ..mem.clone()
+        };
+        assert_eq!(
+            outside.report(&spec),
+            [
+                "hgl-ai cap: the kernel killed 2 process(es) of this command, which had not reached its 100M memory limit: an enclosing slice or the host ran out of memory (exit status 137)"
             ]
         );
         let at_peak = CapOutcome {
@@ -2415,6 +2589,107 @@ mod tests {
                 let text = std::fs::read_to_string(report.path()).unwrap();
                 assert!(text.starts_with(&format!("started\nrc {code}\n")), "{text}");
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_scope_does_not_run_a_command_whose_start_it_cannot_record() {
+            let dir = tempfile::tempdir().unwrap();
+            for report in [Path::new("/dev/full"), &dir.path().join("none/report")] {
+                let out = Command::new("/bin/sh")
+                    .args(["-c", INNER, PREFIX, "/bin/echo", "ran"])
+                    .env(REPORT_ENV, report)
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(125), "{report:?}");
+                assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+            }
+        }
+
+        /// Runs in a process of its own ([`adopted_orphans_are_reaped`]): the supervisor
+        /// reaps every child of its process. The time limit's clock is read once a pass,
+        /// after the reaping, so it paces the test without a wait of its own.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn reaping_helper() {
+            use std::io::BufRead;
+            if std::env::var_os("CAP_REAPING_HELPER").is_none() {
+                return;
+            }
+            // SAFETY: this process runs this test only.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+                0
+            );
+            // Each substitution ends before its pid is printed, so this process has
+            // adopted the daemon by then. The second is left for the final drain. `read`
+            // holds the command until its input closes.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                r#"for i in 1 2; do
+                    pid=$(setsid tail -f /dev/null >/dev/null 2>&1 & echo $!)
+                    echo "$pid"
+                done
+                read -r line
+                exit 7"#,
+            ]);
+            let mut child = CapCommand::new(CapSpec::new(512 << 20), &cmd)
+                .method(Method::Rlimit)
+                .container_session()
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.subreaper = true;
+            let mut input = child.take_stdin();
+            let mut lines = std::io::BufReader::new(child.take_stdout().unwrap()).lines();
+            let mut daemons = Vec::new();
+            let mut pass = 0;
+            let mut reaped = false;
+            let outcome = child
+                .supervise(None, |_| {
+                    pass += 1;
+                    if pass == 1 {
+                        daemons.extend((0..2).map(|_| lines.next().unwrap().unwrap()));
+                        let pid = daemons[0].parse().unwrap();
+                        send(pid, libc::SIGKILL);
+                        // SAFETY: a zeroed siginfo_t is valid. This returns once the
+                        // adopted daemon has exited, and leaves it unreaped.
+                        unsafe {
+                            let mut info: libc::siginfo_t = std::mem::zeroed();
+                            let flags = libc::WEXITED | libc::WNOWAIT;
+                            assert_eq!(libc::waitid(libc::P_PID, pid, &mut info, flags), 0);
+                        }
+                    } else if input.is_some() {
+                        reaped = procs::get(daemons[0].parse().unwrap()).is_none();
+                        drop(input.take());
+                    }
+                    false
+                })
+                .unwrap();
+            assert_eq!(outcome.status, 7, "{outcome:?}");
+            assert!(reaped, "the killed daemon was left while the command ran");
+            // SAFETY: a null status is allowed.
+            let left = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+            let error = io::Error::last_os_error().raw_os_error();
+            assert_eq!((left, error), (-1, Some(libc::ECHILD)), "a child is left");
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn adopted_orphans_are_reaped() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::integration::reaping_helper",
+                    "--nocapture",
+                ])
+                .env("CAP_REAPING_HELPER", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
         }
 
         #[test]

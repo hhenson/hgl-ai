@@ -1,0 +1,492 @@
+//! A hub that goes away under a control seat (#3021): the seat loop waits up
+//! to its lease deadline, and past it the service ends in the loop's error.
+use super::*;
+use hgl_ai_kit::hub::{self, Acker, Revision, Revisions, Seat, SendReceipt};
+use hgl_ai_kit::{Answer, Deliveries, Delivery, Doc, Hub, HubError, Time};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+
+/// The point of a call, and the value that it writes.
+type At = Box<dyn FnMut(&str, &Value) -> bool + Send>;
+
+/// The bridge's connection, which goes away at a call and comes back when told.
+#[derive(Clone)]
+struct Away {
+    hub: Arc<dyn Hub>,
+    down: Arc<Mutex<Option<At>>>,
+    /// Whether the hub does what the first call asks, and only its answer is lost.
+    done: bool,
+    is_down: Arc<Mutex<bool>>,
+    /// How many calls the hub did not answer.
+    failed: Arc<watch::Sender<usize>>,
+}
+
+impl Away {
+    fn new(h: &H, done: bool) -> Self {
+        Self {
+            hub: h.p.connect(&h.p.identity("bridge")),
+            down: Default::default(),
+            done,
+            is_down: Default::default(),
+            failed: Arc::new(watch::Sender::new(0)),
+        }
+    }
+    /// Go away at the first call for which `at` holds.
+    fn at(&self, at: impl FnMut(&str, &Value) -> bool + Send + 'static) {
+        *self.down.lock().unwrap() = Some(Box::new(at));
+    }
+    /// Go away at no later call.
+    #[cfg(feature = "integration")]
+    fn stops_waiting(&self) {
+        *self.down.lock().unwrap() = None;
+    }
+    #[cfg(feature = "integration")]
+    fn went(&self) -> bool {
+        *self.failed.borrow() > 0
+    }
+    fn back(&self) {
+        *self.is_down.lock().unwrap() = false;
+    }
+    async fn fails(&self, calls: usize) {
+        let mut failed = self.failed.subscribe();
+        failed.wait_for(|n| *n >= calls).await.unwrap();
+    }
+    /// The hub stays away for `secs`: each try in that time fails.
+    async fn stays(&self, h: &H, secs: i64) {
+        self.fails(1).await;
+        for _ in 0..secs / 2 {
+            let failed = *self.failed.borrow();
+            h.p.clock.advance(chrono::Duration::seconds(2));
+            self.fails(failed + 1).await;
+        }
+    }
+
+    /// The deliveries of `inbox`, whose acknowledgements go away with the hub.
+    fn held(&self, inbox: Deliveries) -> Deliveries {
+        use futures::StreamExt;
+        let away = self.clone();
+        let held = move |d: Delivery| {
+            let (subject, message, n) = (d.subject.clone(), d.message.clone(), d.delivered);
+            let point = format!("ack:{}", d.place());
+            let acker = AwayAck(away.clone(), point, d.into_acker());
+            Delivery::new(subject, message, n, Box::new(acker))
+        };
+        inbox.map(move |d| d.map(&held)).boxed()
+    }
+
+    async fn call<T>(
+        &self,
+        point: &str,
+        value: &Value,
+        call: impl Future<Output = hub::Result<T>>,
+    ) -> hub::Result<T> {
+        let first = {
+            let mut down = self.down.lock().unwrap();
+            let first = down.as_mut().is_some_and(|at| at(point, value));
+            if first {
+                *down = None;
+                *self.is_down.lock().unwrap() = true;
+            }
+            first
+        };
+        if !*self.is_down.lock().unwrap() {
+            return call.await;
+        }
+        if first && self.done {
+            call.await?;
+        }
+        self.failed.send_modify(|n| *n += 1);
+        Err(HubError::Unreachable {
+            url: "memory".into(),
+            reason: format!("{point}: timed out"),
+        })
+    }
+}
+
+struct AwayAck(Away, String, Box<dyn Acker>);
+
+#[async_trait::async_trait]
+impl Acker for AwayAck {
+    async fn ack(&self) -> hub::Result<()> {
+        self.0.call(&self.1, &Value::Null, self.2.ack()).await
+    }
+    async fn nak(&self, delay: std::time::Duration) -> hub::Result<()> {
+        self.0.call(&self.1, &Value::Null, self.2.nak(delay)).await
+    }
+    async fn term(&self) -> hub::Result<()> {
+        self.0.call(&self.1, &Value::Null, self.2.term()).await
+    }
+    async fn in_progress(&self) -> hub::Result<()> {
+        self.0
+            .call(&self.1, &Value::Null, self.2.in_progress())
+            .await
+    }
+    fn superseded(self: Box<Self>) {
+        self.2.superseded();
+    }
+}
+
+#[async_trait::async_trait]
+impl Hub for Away {
+    fn identity(&self) -> &str {
+        self.hub.identity()
+    }
+    fn host(&self) -> Option<&str> {
+        self.hub.host()
+    }
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.hub.clock()
+    }
+    async fn publish(&self, event: Draft) -> hub::Result<SendReceipt> {
+        let (kind, body) = (event.kind.clone(), event.body.clone());
+        self.call(&kind, &body, self.hub.publish(event)).await
+    }
+    async fn send_note(&self, seat: &str, note: Draft) -> hub::Result<SendReceipt> {
+        self.hub.send_note(seat, note).await
+    }
+    async fn send_note_to(&self, seat: &Seat, note: Draft) -> hub::Result<SendReceipt> {
+        self.hub.send_note_to(seat, note).await
+    }
+    async fn request(&self, request: Draft, until: Time) -> hub::Result<Answer> {
+        self.hub.request(request, until).await
+    }
+    async fn requests(&self, unit: &str) -> hub::Result<Deliveries> {
+        self.hub.requests(unit).await
+    }
+    async fn pass(&self, request: &Message, host: &str) -> hub::Result<SendReceipt> {
+        self.hub.pass(request, host).await
+    }
+    async fn answer(&self, request: &Message, body: Value) -> hub::Result<()> {
+        self.hub.answer(request, body).await
+    }
+    async fn consume(&self, durable: &str, filters: &[String]) -> hub::Result<Deliveries> {
+        Ok(self.held(self.hub.consume(durable, filters).await?))
+    }
+    async fn control_inbox(&self, durable: &str, name: &str) -> hub::Result<hub::NoteInbox> {
+        let mut inbox = self.hub.control_inbox(durable, name).await?;
+        inbox.deliveries = self.held(inbox.deliveries);
+        Ok(inbox)
+    }
+    async fn fetch(&self, id: &str) -> hub::Result<Option<Message>> {
+        self.call(id, &Value::Null, self.hub.fetch(id)).await
+    }
+    async fn settled(&self, identity: &str, durable: &str, place: &Place) -> hub::Result<bool> {
+        self.hub.settled(identity, durable, place).await
+    }
+    async fn doc_get(&self, name: &str) -> hub::Result<Option<Doc>> {
+        self.call(name, &Value::Null, self.hub.doc_get(name)).await
+    }
+    async fn doc_get_at(&self, name: &str, revision: Revision) -> hub::Result<Option<Doc>> {
+        self.hub.doc_get_at(name, revision).await
+    }
+    async fn doc_create(&self, name: &str, value: Value) -> hub::Result<Revision> {
+        let write = self.hub.doc_create(name, value.clone());
+        self.call(name, &value, write).await
+    }
+    async fn doc_update(&self, name: &str, value: Value, at: Revision) -> hub::Result<Revision> {
+        let write = self.hub.doc_update(name, value.clone(), at);
+        self.call(name, &value, write).await
+    }
+    async fn doc_watch(&self, name: &str) -> hub::Result<Revisions> {
+        self.hub.doc_watch(name).await
+    }
+    async fn doc_keys(&self, prefix: &str) -> hub::Result<Vec<String>> {
+        self.call(prefix, &Value::Null, self.hub.doc_keys(prefix))
+            .await
+    }
+}
+
+impl H {
+    async fn start_on(&self, hub: &Away) -> Running {
+        Bridge::start(Arc::new(hub.clone()), self.opts.clone(), self.p.clock.now())
+            .await
+            .unwrap()
+    }
+    /// The hub is back, and the next try finds it.
+    fn again(&self, hub: &Away) {
+        hub.back();
+        self.p.clock.advance(chrono::Duration::seconds(2));
+    }
+    fn beat(&self) {
+        self.p.clock.advance(chrono::Duration::seconds(30));
+    }
+    async fn refreshed(&self, past: u64) {
+        self.p
+            .hub
+            .until(|hub| {
+                hub.writes()
+                    .iter()
+                    .any(|w| w.name == SEAT && w.revision.0 > past)
+            })
+            .await;
+    }
+    async fn revision(&self) -> u64 {
+        let hub = self.p.connect(&self.p.identity("bridge"));
+        hub.doc_get(SEAT).await.unwrap().unwrap().revision.0
+    }
+    #[cfg(feature = "integration")]
+    async fn idle_after_a_turn(&self) {
+        self.p
+            .hub
+            .until(|hub| {
+                let beats = messages(hub, "evt.bridge.seat");
+                beats.iter().any(|b| b.body["state"] == "busy")
+                    && beats.last().is_some_and(|b| b.body["state"] == "idle")
+            })
+            .await;
+    }
+    fn states(&self, note: &str, state: &str) -> usize {
+        let events = self.events("evt.bridge.note").into_iter();
+        events
+            .filter(|e| e.body["note"] == note && e.body["state"] == state)
+            .count()
+    }
+}
+
+/// The refresh falls into an outage that ends inside the lease. The same
+/// process holds the seat after it, and takes a note.
+#[tokio::test(start_paused = true)]
+async fn a_seat_outlives_an_outage_shorter_than_its_lease() {
+    for done in [false, true] {
+        let mut h = H::new(json!([hold()])).await;
+        let hub = Away::new(&h, done);
+        let mut running = h.start_on(&hub).await;
+        h.state("held", Some(0)).await;
+        h.check_loop(&mut running).await;
+        let before = h.revision().await;
+        hub.at(|point, value| point == SEAT && value.is_object());
+        h.beat();
+        hub.stays(&h, 56).await;
+        h.again(&hub);
+        h.refreshed(before).await;
+        h.check_loop(&mut running).await;
+        h.send("after").await;
+        h.state("held", Some(1)).await;
+        assert_eq!(h.record().await["serving"], PLAYED_HOST);
+        running.stop().await.unwrap();
+        h.check();
+    }
+}
+
+/// Past the lease deadline the seats stop, and so does the service: `join`
+/// gives the reason, for a process that its manager starts again.
+#[tokio::test(start_paused = true)]
+async fn an_outage_longer_than_the_lease_ends_the_service() {
+    let mut h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let mut running = h.start_on(&hub).await;
+    h.state("held", Some(0)).await;
+    h.check_loop(&mut running).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.stays(&h, 58).await;
+    h.p.clock.advance(chrono::Duration::seconds(2));
+    let ended = running.join().await.unwrap_err();
+    assert!(
+        matches!(&ended, HubError::Unreachable { reason, .. }
+            if reason.starts_with("seat lease refresh overdue") && reason.contains(SEAT)),
+        "{ended}"
+    );
+    h.check();
+}
+
+/// The program ends with the loop, in the hub's own failure: its exit code
+/// says that the hub was away.
+#[tokio::test(start_paused = true)]
+async fn an_outage_longer_than_the_lease_ends_a_served_bridge() {
+    let h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        async { stopped.await.unwrap() },
+    ));
+    h.state("held", Some(0)).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.stays(&h, 58).await;
+    h.p.clock.advance(chrono::Duration::seconds(2));
+    let ended = served.await.unwrap().unwrap_err();
+    assert!(
+        format!("{ended:#}").contains("seat loop stopped"),
+        "{ended:#}"
+    );
+    assert_eq!(hgl_ai_kit::command::exit_code_for(&ended), 10, "{ended:#}");
+}
+
+/// A stop does not wait for a hub that is away: the loop gives its call up,
+/// and the served bridge ends before the lease does.
+#[tokio::test(start_paused = true)]
+async fn a_stop_in_an_outage_ends_a_served_bridge() {
+    let h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        async { stopped.await.unwrap() },
+    ));
+    h.state("held", Some(0)).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.fails(1).await;
+    stop.send(()).unwrap();
+    tokio::select! {
+        ended = served => drop(ended.unwrap()),
+        () = hub.stays(&h, 50) => panic!("the stop waited for the hub"),
+    }
+}
+
+/// The hub comes back with the seat at another host.
+#[tokio::test(start_paused = true)]
+async fn a_lease_lost_in_an_outage_still_stops_the_seat() {
+    let mut h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let mut running = h.start_on(&hub).await;
+    h.state("held", Some(0)).await;
+    h.check_loop(&mut running).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.stays(&h, 10).await;
+    let other = h.p.connect("bridge.other");
+    let doc = other.doc_get(SEAT).await.unwrap().unwrap();
+    let mut value = doc.value;
+    value["serving"] = json!("other");
+    other.doc_update(SEAT, value, doc.revision).await.unwrap();
+    h.again(&hub);
+    let ended = running.join().await.unwrap_err();
+    assert!(matches!(ended, HubError::Conflict { .. }), "{ended}");
+    assert_eq!(h.record().await["serving"], "other");
+    h.check();
+}
+
+/// A delivery is kept through an outage at each call that its taking makes.
+#[tokio::test(start_paused = true)]
+async fn a_delivery_is_kept_through_an_outage() {
+    for point in ["doc.bridge.note.one", "evt.bridge.note"] {
+        for done in [false, true] {
+            let mut h = H::new(json!([hold()])).await;
+            let hub = Away::new(&h, done);
+            let mut running = h.start_on(&hub).await;
+            h.state("held", Some(0)).await;
+            h.check_loop(&mut running).await;
+            hub.at(move |at, _| at == point);
+            let place = h.send("one").await;
+            hub.stays(&h, 10).await;
+            h.again(&hub);
+            h.state("held", Some(1)).await;
+            assert_eq!(h.states("one", "taken"), 1);
+            assert!(h.p.hub.events(&place).is_empty());
+            running.stop().await.unwrap();
+            h.check();
+        }
+    }
+}
+
+/// A turn that runs through an outage of the refresh goes on, and ends once.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_running_turn_survives_an_outage() {
+    let mut h = H::new(json!([])).await;
+    let release = h.opts.data_dir.join("release");
+    let status = std::process::Command::new("mkfifo").arg(&release).status();
+    assert!(status.unwrap().success());
+    let program = h.opts.data_dir.join("waits");
+    let text = format!(
+        "#!/usr/bin/env bash\nread -r _ < '{}'\nexec '{}' \"$@\"\n",
+        release.display(),
+        h.opts.roles.display()
+    );
+    std::fs::write(&program, text).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    h.opts.roles = program;
+    let hub = Away::new(&h, false);
+    let mut running = h.start_on(&hub).await;
+    let place = h.send("long").await;
+    h.state("busy", None).await;
+    h.check_loop(&mut running).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.stays(&h, 40).await;
+    h.again(&hub);
+    h.check_loop(&mut running).await;
+    // Opening the pipe waits for the turn, so another thread does it.
+    tokio::task::spawn_blocking(move || std::fs::write(release, "go\n").unwrap())
+        .await
+        .unwrap();
+    h.ack(&place).await;
+    let turns = h.events("evt.bridge.turn");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[1].body["outcome"], "clean");
+    assert_eq!(h.roles.runs().len(), 1);
+    running.stop().await.unwrap();
+    h.check();
+}
+
+/// The hub goes away at the first call from a note's arrival to its
+/// acknowledgement, then at the second, and so on. Each time the note has one
+/// turn, with one start and one end.
+#[cfg(feature = "integration")]
+async fn an_outage_at_any_call(done: bool) {
+    let mut calls: i32 = 0;
+    loop {
+        let mut h = H::new(json!([])).await;
+        let hub = Away::new(&h, done);
+        let mut running = h.start_on(&hub).await;
+        h.state("idle", None).await;
+        h.check_loop(&mut running).await;
+        let mut left = calls;
+        hub.at(move |_, _| {
+            left -= 1;
+            left < 0
+        });
+        let place = h.send("one").await;
+        // The last call is the beat that says the seat is idle again.
+        let quiet = async {
+            h.ack(&place).await;
+            h.idle_after_a_turn().await;
+        };
+        tokio::select! {
+            biased;
+            () = hub.fails(1) => {
+                hub.stays(&h, 4).await;
+                h.again(&hub);
+            }
+            () = quiet => hub.stops_waiting(),
+        }
+        h.ack(&place).await;
+        h.idle_after_a_turn().await;
+        h.check_loop(&mut running).await;
+        let turns = h.events("evt.bridge.turn");
+        let phases: Vec<_> = turns.iter().map(|t| t.body["phase"].clone()).collect();
+        assert_eq!(phases, ["started", "ended"], "call {calls}: {turns:#?}");
+        assert_eq!(turns[1].body["outcome"], "clean", "call {calls}");
+        assert_eq!(h.roles.runs().len(), 1, "call {calls}");
+        assert_eq!(h.states("one", "taken"), 1, "call {calls}");
+        assert_eq!(h.states("one", "ended"), 1, "call {calls}");
+        assert!(h.record().await.get("turn").is_none(), "call {calls}");
+        running.stop().await.unwrap();
+        h.check();
+        if !hub.went() {
+            break;
+        }
+        calls += 1;
+    }
+    assert!(calls > 10, "only {calls} calls");
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_has_one_turn_through_an_outage_at_any_call() {
+    an_outage_at_any_call(false).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_note_has_one_turn_though_the_answer_to_any_call_is_lost() {
+    an_outage_at_any_call(true).await;
+}

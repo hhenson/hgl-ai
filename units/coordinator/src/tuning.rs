@@ -20,7 +20,8 @@ pub struct Tuning {
     pub review_search_limit: usize,
     /// Bytes of one finding's evidence kept for a later round's note.
     pub round_evidence_bytes: usize,
-    /// Bytes of an escalation's reason in its decision and note.
+    /// Bytes of an escalation's reason in its decision and note, and of the
+    /// reason a pin update's send-back waits for.
     pub escalation_bytes: usize,
     /// Bytes of a seat, model or other value, or a list of them, in the
     /// judge's text.
@@ -31,6 +32,17 @@ pub struct Tuning {
     pub policy_id_bytes: usize,
     /// Bytes of the decoder's error for review rows it cannot read.
     pub policy_error_bytes: usize,
+    /// Bytes of one review's evidence, or of its limitations, in a
+    /// send-back's note.
+    pub sendback_evidence_bytes: usize,
+    /// Bytes of a whole send-back text, as its note encodes it.
+    pub sendback_note_bytes: usize,
+    /// Bytes kept of the text that comes with a lander's answer.
+    pub lander_text_bytes: usize,
+    /// Seconds that one land request waits for the lander's reply.
+    pub land_ask_seconds: usize,
+    /// Seconds until a land request that waits for the lander is tried again.
+    pub land_retry_seconds: usize,
 }
 
 impl Default for Tuning {
@@ -44,6 +56,11 @@ impl Default for Tuning {
             review_reason_bytes: 256,
             policy_id_bytes: 80,
             policy_error_bytes: 512,
+            sendback_evidence_bytes: 16_384,
+            sendback_note_bytes: 262_144,
+            lander_text_bytes: 1024,
+            land_ask_seconds: 30,
+            land_retry_seconds: 300,
         }
     }
 }
@@ -54,7 +71,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 8] = [
+const KEYS: [Key; 13] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -95,6 +112,32 @@ const KEYS: [Key; 8] = [
         name: "policy_error_bytes",
         range: 16..=16_384,
         slot: |t| &mut t.policy_error_bytes,
+    },
+    Key {
+        name: "sendback_evidence_bytes",
+        range: 64..=65_536,
+        slot: |t| &mut t.sendback_evidence_bytes,
+    },
+    Key {
+        name: "sendback_note_bytes",
+        // The hub takes a message of 1048576 bytes with its envelope.
+        range: 4096..=1_000_000,
+        slot: |t| &mut t.sendback_note_bytes,
+    },
+    Key {
+        name: "lander_text_bytes",
+        range: 64..=16_384,
+        slot: |t| &mut t.lander_text_bytes,
+    },
+    Key {
+        name: "land_ask_seconds",
+        range: 1..=3600,
+        slot: |t| &mut t.land_ask_seconds,
+    },
+    Key {
+        name: "land_retry_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.land_retry_seconds,
     },
 ];
 
@@ -233,7 +276,10 @@ mod tests {
         let good = "history_reads = 8\nreview_search_limit = 500000\n\
                     round_evidence_bytes = 400\nescalation_bytes = 2048\n\
                     review_value_bytes = 300\nreview_reason_bytes = 700\n\
-                    policy_id_bytes = 90\npolicy_error_bytes = 600";
+                    policy_id_bytes = 90\npolicy_error_bytes = 600\n\
+                    sendback_evidence_bytes = 4096\nsendback_note_bytes = 5000\n\
+                    lander_text_bytes = 200\nland_ask_seconds = 45\n\
+                    land_retry_seconds = 90";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -244,6 +290,11 @@ mod tests {
             review_reason_bytes: 700,
             policy_id_bytes: 90,
             policy_error_bytes: 600,
+            sendback_evidence_bytes: 4096,
+            sendback_note_bytes: 5000,
+            lander_text_bytes: 200,
+            land_ask_seconds: 45,
+            land_retry_seconds: 90,
         };
         assert_eq!(t, first);
 
@@ -251,7 +302,10 @@ mod tests {
         let mixed = "history_reads = 0\nreview_search_limit = -1\n\
                      round_evidence_bytes = 1201\nescalation_bytes = 512\n\
                      review_value_bytes = 15\nreview_reason_bytes = 16385\n\
-                     policy_id_bytes = 0\npolicy_error_bytes = 1.5\nother = 1";
+                     policy_id_bytes = 0\npolicy_error_bytes = 1.5\n\
+                     sendback_evidence_bytes = 65537\nsendback_note_bytes = 1000001\n\
+                     lander_text_bytes = 63\nland_ask_seconds = 0\n\
+                     land_retry_seconds = 86401\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -270,6 +324,11 @@ mod tests {
                 "review_reason_bytes is 16385, not an integer from 16 to 16384",
                 "policy_id_bytes is 0, not an integer from 16 to 16384",
                 "policy_error_bytes is a float, not an integer from 16 to 16384",
+                "sendback_evidence_bytes is 65537, not an integer from 64 to 65536",
+                "sendback_note_bytes is 1000001, not an integer from 4096 to 1000000",
+                "lander_text_bytes is 63, not an integer from 64 to 16384",
+                "land_ask_seconds is 0, not an integer from 1 to 3600",
+                "land_retry_seconds is 86401, not an integer from 1 to 86400",
                 "unknown key other",
             ]
         );

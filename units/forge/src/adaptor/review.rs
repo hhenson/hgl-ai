@@ -46,6 +46,21 @@ impl Evidence {
     }
 }
 
+/// The submitted reviews of the PR at `path`. FindReviews paginates only for
+/// a positive page number. Page zero gives all visible rows in one bounded
+/// response, also when X-Total-Count counts another user's draft that
+/// ToPullReviewList hides after the database query. The token's own drafts,
+/// and all of them for an admin, are visible as PENDING: nobody has said
+/// what they hold.
+pub(super) async fn submitted(repo: &ForgejoForge, path: &str) -> crate::Result<Vec<Value>> {
+    let rows = repo.get(WHAT, &format!("{path}?page=0"), MAX_LIST).await?;
+    let Value::Array(mut rows) = rows else {
+        return Err(crate::resp(WHAT, "not a JSON array"));
+    };
+    rows.retain(|row| row["state"] != "PENDING");
+    Ok(rows)
+}
+
 pub(super) async fn observe(
     repo: &ForgejoForge,
     pr: u64,
@@ -119,16 +134,7 @@ pub(super) async fn observe(
     // Forgejo 15's signed body has no review ID. An identical current approval
     // could be a replacement for a deleted one. Treat the delivery as a signal
     // to publish visible submitted records for this reviewer and verdict.
-    // FindReviews paginates only for a positive page number. Page zero gives
-    // all visible rows in one bounded response, including when X-Total-Count
-    // counts drafts hidden by ToPullReviewList after the database query.
-    let records = repo
-        .get(WHAT, &format!("{path}?page=0"), MAX_LIST)
-        .await
-        .map_err(|_| UPSTREAM)?;
-    let Value::Array(records) = records else {
-        return Err(UPSTREAM);
-    };
+    let records = submitted(repo, &path).await.map_err(|_| UPSTREAM)?;
     let mut ids = BTreeSet::new();
     let mut observed = Vec::new();
     for record in &records {

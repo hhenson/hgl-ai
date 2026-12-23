@@ -1,0 +1,83 @@
+#!/bin/sh
+# The forge's receiver as the tests play it, by the contracts of #2962: a
+# question gets one answer and is refused, and a landing is checked against
+# the source branch, its visit and the forge's facts. Installed as pre-receive.
+# Files beside it: `id`, its identity; `facts`, the digest of the forge's facts;
+# `refuse`, a hub refusal for the next landing (its NONCE is filled in); `hang-up`
+# ends the next landing with no reason; while `no-fence` is there, no mark is taken
+# without a landing; `attempts` keeps what each landing stated.
+here=$(dirname "$0")
+zero=0000000000000000000000000000000000000000
+id=$(cat "$here/id")
+at() { git rev-parse --verify --quiet "$1" || echo none; }
+source_of() {
+  if [ "$1" = 34 ]; then at refs/heads/author; else at "refs/pull/$1/head"; fi
+}
+# The newest move of a pull request's branch. The tests count moves with a ref.
+visit() { printf '%s%024d' "$(at refs/test/visit)" "$1"; }
+nonce=
+refuse() {
+  printf 'hgl-refused {"nonce":"%s","reason":"%s"}\n' "$nonce" "$1" >&2
+  exit 1
+}
+field() {
+  printf '%s\n' "$text" | sed -n "s/^.*\"$1\":\"\{0,1\}\([^\",}]*\).*\$/\1/p"
+}
+count=0 main= mark= probe=
+while read -r old new name; do
+  count=$((count + 1))
+  case $name in
+    refs/heads/main) main=$new main_old=$old ;;
+    refs/lander/mark) mark=$new mark_old=$old ;;
+    refs/lander/probe/*) probe=$old ;;
+  esac
+done
+if [ -n "$probe" ]; then
+  [ "$count$probe" = "1$zero" ] || refuse "one new question a push"
+  pr=
+  i=0
+  while [ "$i" -lt "${GIT_PUSH_OPTION_COUNT:-0}" ]; do
+    eval "option=\$GIT_PUSH_OPTION_$i"
+    case $option in hgl-pr=*) pr=${option#hgl-pr=} ;; esac
+    i=$((i + 1))
+  done
+  source=
+  if [ -n "$pr" ]; then
+    head=$(source_of "$pr")
+    [ "$head" != none ] || refuse "the source branch is gone"
+    source=",\"source\":{\"pr\":$pr,\"head\":\"$head\",\"visit\":\"$(visit "$pr")\",\"facts\":\"$(cat "$here/facts")\"}"
+  fi
+  printf 'hgl-receiver {"receiver":"%s"%s}\n' "$id" "$source" >&2
+  exit 1
+fi
+[ -n "$mark" ] || exit 0
+text=$(git show --no-patch --format=%B "$mark" -- | sed -n 3p)
+nonce=$(field nonce)
+[ "$(git show --no-patch --format=%s "$mark" --)" = "lander mark" ] || refuse "no attempt"
+[ "$(field v)" = 1 ] || refuse "an unknown version"
+[ "$(field receiver)" = "$id" ] || refuse "the attempt names another receiver"
+previous=$(git rev-list --no-walk --parents "$mark" -- | cut -d' ' -f2- -s)
+[ "${previous:-$zero}" = "$mark_old" ] || refuse "the mark does not follow the previous one"
+if [ -z "$main" ]; then
+  [ -z "$(field pr)" ] || refuse "a landing without main"
+  [ ! -e "$here/no-fence" ] || refuse "no mark is taken"
+  exit 0
+fi
+printf '%s\n' "$text" >>"$here/attempts"
+if [ -e "$here/hang-up" ]; then
+  rm "$here/hang-up"
+  kill -9 "$PPID"
+  exit 1
+fi
+if [ -e "$here/refuse" ]; then
+  sed "s/NONCE/$nonce/" "$here/refuse" >&2
+  rm "$here/refuse"
+  exit 1
+fi
+[ "$(field by)" = rules ] || refuse "not by the rules"
+[ "$(field base)" = "$main_old" ] || refuse "main is not at the attempt's base"
+[ "$(git rev-list --no-walk --parents "$main" --)" = "$main $main_old $(field head)" ] ||
+  refuse "the merge does not join base and head"
+[ "$(field head)" = "$(source_of "$(field pr)")" ] || refuse "the source branch moved"
+[ "$(field visit)" = "$(visit "$(field pr)")" ] || refuse "the source branch is at another visit"
+[ "$(field facts)" = "$(cat "$here/facts")" ] || refuse "the forge's facts changed"

@@ -7,10 +7,10 @@ provides = [
   "evt.deploy.rolled_back.v1", "req.deploy.roll.v1", "override.deploy.v1"
 ]
 consumes = [
-  "evt.lander.landed.v1", "evt.builder.built.v1", "evt.builder.not_run.v1",
+  "evt.lander.landed.v1", "evt.builder.built.v1", "evt.builder.built.v2", "evt.builder.not_run.v1",
   "evt.tester.verdict.v1", "evt.tester.not_run.v1", "evt.scheduler.tick.v1",
   "evt.bridge.drain.v2", "up.v1", "health.v1", "file.unit.v1", "file.release.release.v1",
-  "doc.rules.v2", "doc.builder.build.v2", "doc.tester.run.v1",
+  "doc.rules.v2", "doc.builder.build.v2", "doc.tester.run.v1", "doc.tester.run.v2",
   "req.builder.again.v2", "req.builder.artifact.v1",
   "req.tester.again.v1", "req.rules.set.v1",
   "override.builder.v2", "override.tester.v2"

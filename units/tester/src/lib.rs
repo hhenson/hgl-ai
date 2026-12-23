@@ -50,6 +50,7 @@ fn read_limited(path: impl AsRef<Path>, limit: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 mod admit;
+mod asker;
 pub mod cli;
 #[cfg(test)]
 #[path = "../tests/support/cut.rs"]

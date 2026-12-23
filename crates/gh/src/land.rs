@@ -1311,7 +1311,8 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
     } else {
         Vec::new()
     };
-    let task = task.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number));
+    let task =
+        task.unwrap_or_else(|| state::pr_task(&trees, repo, &pr.branch, number, &s.branch_prefix));
     // The body and the notes' stamp, recorded before the first note or the comment: a
     // resend carries both as first made (the same message ids, the same first line).
     let body = match &p.landed_body {
@@ -1558,7 +1559,13 @@ pub async fn plan<G: Gh>(
             };
             let task = match (o.closes, bus) {
                 (Some(task), _) => task,
-                (None, Some(bus)) => state::pr_task(&bus.trees().await?, repo, &pr.branch, number),
+                (None, Some(bus)) => state::pr_task(
+                    &bus.trees().await?,
+                    repo,
+                    &pr.branch,
+                    number,
+                    &s.branch_prefix,
+                ),
                 (None, None) => number,
             };
             after.push(format!(

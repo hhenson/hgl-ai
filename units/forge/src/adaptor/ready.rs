@@ -38,6 +38,10 @@ pub struct Assignment {
 }
 
 impl Assignment {
+    pub(super) fn is_for(&self, repo: &str, issue: u64) -> bool {
+        self.repo == repo && self.issue == issue
+    }
+
     // Track moves even if a lost create response delayed the binding.
     // The branch alone never authorizes a Ready publication.
     pub(super) fn tracks(&self, repo: &ForgejoForge, pull: &serde_json::Value) -> bool {
@@ -267,7 +271,6 @@ struct Work {
     id: String,
     head: String,
     pr: Option<u64>,
-    has_branch: bool,
 }
 
 fn assignment_id(ingress: &Ingress, row: &Assignment) -> String {
@@ -303,6 +306,8 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
     {
         return Err(refuse());
     }
+    // The branch is optional in v1. The assignment names the branch, whose
+    // live tip must be this head. A stated branch can only disagree.
     let branch = msg.body["branch"].as_str();
     if row.bridge != msg.env.sender
         || branch.is_some_and(|s| s != row.branch)
@@ -317,7 +322,6 @@ fn checked<'a>(ingress: &'a Ingress, msg: &Message) -> Result<Option<(&'a Assign
             id: msg.env.id.clone(),
             head: head.to_owned(),
             pr: about.pr,
-            has_branch: branch.is_some(),
         },
     )))
 }
@@ -358,8 +362,44 @@ async fn lookup(hub: &dyn Hub, key: &str) -> Result<Option<Doc>> {
     }
 }
 
+const BINDINGS: &str = "doc.forge.binding.";
+
 fn binding_key(repo: &str, issue: u64) -> String {
-    format!("doc.forge.binding.{}", digest(&(repo, issue)))
+    format!("{BINDINGS}{}", digest(&(repo, issue)))
+}
+
+/// Every verified binding: the repository's full name, the pull request and its
+/// issue. Also one whose assignment has left the settings.
+pub(super) async fn bindings(hub: &dyn Hub) -> crate::Result<Vec<(String, u64, u64)>> {
+    let unread = || invalid("could not read the task bindings");
+    let mut bound = Vec::new();
+    for key in hub.doc_keys(BINDINGS).await.map_err(|_| unread())? {
+        let Some(doc) = hub.doc_get(&key).await.map_err(|_| unread())? else {
+            continue;
+        };
+        let intent: Intent = serde_json::from_value(doc.value).map_err(|_| unread())?;
+        if let Some(pr) = intent.pr {
+            bound.push((intent.repository, pr, intent.issue));
+        }
+    }
+    Ok(bound)
+}
+
+/// Whether the saved binding of this issue is verified, and with this pull request.
+pub(super) async fn is_bound(
+    hub: &dyn Hub,
+    repo: &ForgejoForge,
+    pr: u64,
+    issue: u64,
+) -> std::result::Result<bool, hgl_ai_kit::HubError> {
+    let doc = hub.doc_get(&binding_key(&repo.repo, issue)).await?;
+    Ok(doc.is_some_and(|doc| {
+        serde_json::from_value::<Intent>(doc.value).is_ok_and(|intent| {
+            intent.repository == repo.full(&repo.repo)
+                && intent.issue == issue
+                && intent.pr == Some(pr)
+        })
+    }))
 }
 
 // Publication commits after the PR binding. Use the original task only
@@ -397,6 +437,7 @@ async fn apply(
     row: &Assignment,
     work: &Work,
     attempt: Attempt,
+    mut held: Option<&mut queue::Held<'_>>,
 ) -> Result<()> {
     let _task = row.serial.lock().await;
     if work.assignment != assignment_id(ingress, row) {
@@ -462,10 +503,6 @@ async fn apply(
             None,
         ),
     };
-    // Old branchless messages can refresh an independently proven binding.
-    if !work.has_branch && intent.pr.is_none() {
-        return Err(refuse());
-    }
     let request = attempt.request(&work.id);
     // Save exact tips on the claim before PR discovery can fail.
     // They affect a PR only after ownership verification.
@@ -493,13 +530,15 @@ async fn apply(
         let pending = record::key(name, pr);
         let _guard = ingress.lock(&pending).await;
         if attempt == Attempt::Delivery
-            && record::completed(hub, &pending, &request)
+            && record::completed(hub, &ingress.risk, &pending, &request)
                 .await
                 .map_err(|_| retry())?
         {
             return Ok(());
         }
-        record::resume(hub, &pending).await.map_err(|_| retry())?;
+        record::resume(hub, &ingress.risk, &pending)
+            .await
+            .map_err(|_| retry())?;
         let verifying_claim = intent.pr.is_none();
         if verifying_claim {
             let pull = ready.current(&intent, pr).await?;
@@ -557,6 +596,11 @@ async fn apply(
                 return Err(refuse());
             }
             ready.check_create(&intent, &base).await?;
+            // A skip between the claim and the outcome of the POST would
+            // leave the claim spent with no proof of what was created.
+            if let Some(held) = held.as_deref_mut() {
+                held.writing().await?;
+            }
             let available = match prior {
                 Some(revision) => revision,
                 None => hub
@@ -584,6 +628,9 @@ async fn apply(
                 .doc_update(&key, json!(intent), claim)
                 .await
                 .map_err(|_| retry())?;
+            if let Some(held) = held.as_deref_mut() {
+                held.written().await?;
+            }
             if intent.confirmed_head.is_none() {
                 return Err(retry());
             }
@@ -601,7 +648,10 @@ async fn apply(
     // this fresh, supplemental snapshot with webhook and startup reads.
     let pending = record::key(name, number);
     let guard = ingress.lock(&pending).await;
-    record::resume(hub, &pending).await.map_err(|_| retry())?;
+    ingress.pulls.due(name, number, hub.clock().now());
+    record::resume(hub, &ingress.risk, &pending)
+        .await
+        .map_err(|_| retry())?;
     let pull = ready.current(&intent, number).await?;
     if tracking.is_none() {
         intent
@@ -632,6 +682,13 @@ async fn apply(
     let (moved, progress) = record::observe_cursor(hub, repo, number, observation)
         .await
         .map_err(|_| retry())?;
+    // No attempt with another task ends well from here. A binding that is saved
+    // already can be one whose answer was lost.
+    let binding = ingress
+        .risk
+        .bind(hub, name, number, issue)
+        .await
+        .map_err(|_| retry())?;
     if intent.pr.is_none() {
         intent.pr = Some(number);
         intent.tips.clear();
@@ -639,7 +696,12 @@ async fn apply(
             .await
             .map_err(|_| retry())?;
     }
-    let (position, updates) = sync::current_position(repo, number, &pull, &progress, moved, None)
+    drop(binding);
+    let sync::Position {
+        push: position,
+        updates,
+        anchor,
+    } = sync::current_position(repo, number, &pull, &progress, moved, None)
         .await
         .map_err(|_| retry())?;
     let fact = if moved {
@@ -657,6 +719,7 @@ async fn apply(
         files,
         position,
         updates,
+        anchor,
     });
     // Include the current labels and thread count in the same ordered batch.
     let payload = json!({"pull_request":pull});
@@ -664,7 +727,10 @@ async fn apply(
         .observations(repo, Delivery::PullLabel, &payload, None, vec![snapshot])
         .await
         .map_err(|_| retry())?;
-    let result = record::publish(hub, repo, events, &payload, Some(&request)).await;
+    if let Some(held) = held {
+        held.writing().await?;
+    }
+    let result = record::publish(hub, &ingress.risk, repo, events, &payload, Some(&request)).await;
     drop(guard);
     if attempt == Attempt::Unskip
         && result == Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
@@ -681,12 +747,17 @@ async fn apply(
 #[cfg(test)]
 pub(super) async fn attempt(ingress: &Ingress, msg: &Message) -> Handled {
     match checked(ingress, msg) {
-        Ok(Some((row, work))) => {
-            apply(ingress, ingress.hub.as_ref(), row, &work, Attempt::Delivery)
-                .await
-                .err()
-                .unwrap_or(Handled::Done)
-        }
+        Ok(Some((row, work))) => apply(
+            ingress,
+            ingress.hub.as_ref(),
+            row,
+            &work,
+            Attempt::Delivery,
+            None,
+        )
+        .await
+        .err()
+        .unwrap_or(Handled::Done),
         Ok(None) => Handled::Done,
         Err(result) => result,
     }

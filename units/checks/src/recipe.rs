@@ -471,6 +471,10 @@ pub struct Step {
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_limit: Option<bool>,
+    /// The step may use named Unix sockets below its `TMPDIR` (Linux,
+    /// `hgl-ai cap --sockets`). Without it a step has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sockets: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -806,6 +810,10 @@ impl Recipe {
             {
                 return Err(at("on must be nonempty"));
             }
+            // An empty list names no system, so the step would never run.
+            if s.platforms.as_ref().is_some_and(Vec::is_empty) {
+                return Err(at("platforms must be nonempty"));
+            }
             if s.arch.as_ref().is_some_and(Vec::is_empty) {
                 return Err(at("arch must be nonempty"));
             }
@@ -932,6 +940,9 @@ time = "40m"
         );
         assert_eq!(r.steps[1].memcap_gb, Some(32));
         assert_eq!(r.steps[1].time.as_deref(), Some("40m"));
+        assert!(!r.steps[1].sockets);
+        let asks = "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\nsockets = true\n";
+        assert!(Recipe::parse(asks).unwrap().steps[0].sockets);
         assert_eq!(
             r.steps[1].needs(),
             [
@@ -1282,10 +1293,17 @@ on = ["main", "release"]
         let roundtrip: Recipe = toml::from_str(&toml::to_string(&r).unwrap()).unwrap();
         assert_eq!(roundtrip, r);
 
-        let empty = Recipe::parse("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\non = []\n")
+        for list in ["on", "platforms", "arch"] {
+            let empty = Recipe::parse(&format!(
+                "repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\n{list} = []\n"
+            ))
             .unwrap_err()
             .to_string();
-        assert!(empty.contains("on must be nonempty"), "{empty}");
+            assert!(
+                empty.contains(&format!("{list} must be nonempty")),
+                "{empty}"
+            );
+        }
 
         let bogus =
             Recipe::parse("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\non = [\"pr\"]\n")

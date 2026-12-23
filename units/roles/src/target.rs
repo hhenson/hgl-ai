@@ -1,0 +1,541 @@
+//! The unit and the platform that a Ready build is for (hgl-ai#2676). The platforms come
+//! from the unit's `unit.toml`, read as data: nothing of a recipe runs here. The unit
+//! `repository` is a repository without units, or what no unit of it holds (hgl-ai#3535).
+use crate::{Trees, job::matches};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{io::Read, path::Path};
+
+/// A `unit.toml` is a page of text.
+const MAX: u64 = 1 << 16;
+
+/// Reserved: no directory under `units/` has this name, and its build needs no `unit.toml`.
+const REPOSITORY: &str = "repository";
+
+fn is_unit(name: &str) -> bool {
+    matches(name, r"^[a-z][a-z0-9-]{0,31}$")
+}
+
+/// What the worker chose. The platform waits for the head that the round end pushed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    unit: Option<String>,
+    os: Option<String>,
+}
+
+/// One entry of `platforms`, such as `linux-x86_64`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Platform {
+    os: String,
+    cpu: String,
+}
+
+impl Platform {
+    /// This host's. The role runs on the host of its binding.
+    pub fn local() -> Self {
+        Self {
+            os: std::env::consts::OS.into(),
+            cpu: match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                arch => arch,
+            }
+            .into(),
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        ensure!(
+            matches(text, r"^(linux|macos|windows)-(x86_64|arm64)$"),
+            "its unit.toml lists an unknown platform"
+        );
+        let (os, cpu) = text.split_once('-').unwrap();
+        Ok(Self {
+            os: os.into(),
+            cpu: cpu.into(),
+        })
+    }
+
+    /// The processor as `req.builder.run` names it.
+    fn arch(&self) -> &str {
+        match self.cpu.as_str() {
+            "arm64" => "aarch64",
+            cpu => cpu,
+        }
+    }
+}
+
+impl std::fmt::Display for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.os, self.cpu)
+    }
+}
+
+/// The local platform where the unit has it, else the first one listed. An OS that was
+/// asked for limits both.
+fn select(text: &str, os: Option<&str>, local: &Platform) -> Result<Platform> {
+    #[derive(serde::Deserialize)]
+    struct Unit {
+        platforms: Vec<String>,
+    }
+    // The parser's own error quotes the file.
+    let unit: Unit = toml::from_str(text)
+        .ok()
+        .context("its unit.toml lists no platforms")?;
+    let listed = unit
+        .platforms
+        .iter()
+        .map(|p| Platform::parse(p))
+        .collect::<Result<Vec<_>>>()?;
+    let mut fit = listed
+        .iter()
+        .filter(|p| os.is_none_or(|os| p.os == os))
+        .peekable();
+    let Some(first) = fit.peek().copied() else {
+        let all: Vec<_> = listed.iter().map(ToString::to_string).collect();
+        bail!(
+            "it has no {} platform, only: {}",
+            os.unwrap_or("build"),
+            all.join(", ")
+        );
+    };
+    Ok(fit.find(|p| *p == local).unwrap_or(first).clone())
+}
+
+impl Choice {
+    pub fn new(unit: Option<String>, os: Option<String>) -> Result<Self> {
+        ensure!(
+            matches!(os.as_deref(), None | Some("linux" | "macos" | "windows")),
+            "--platform is linux, macos or windows"
+        );
+        Ok(Self { unit, os })
+    }
+
+    /// The unit to build, where the repository has `units` or has none.
+    fn unit(&self, units: bool) -> Result<&str> {
+        match self.unit.as_deref() {
+            Some(REPOSITORY) => Ok(REPOSITORY),
+            None if !units => Ok(REPOSITORY),
+            Some(_) if !units => bail!(
+                "this repository has no units, and its one build is `{REPOSITORY}`: leave out --unit"
+            ),
+            Some(unit) if is_unit(unit) => Ok(unit),
+            _ => bail!(
+                "name the build unit with --unit: a directory under units/, or `{REPOSITORY}` for a change outside units/, kit/ and contracts/"
+            ),
+        }
+    }
+
+    /// The fields of the request, from the unit's `unit.toml`. `repository` has none, and
+    /// names a platform only where asked: the builder places it by its recipe.
+    fn build(
+        &self,
+        units: bool,
+        read: impl FnOnce(&str) -> Result<Option<String>>,
+        local: &Platform,
+    ) -> Result<Value> {
+        let unit = self.unit(units)?;
+        let mut body = json!({"unit":unit});
+        if unit == REPOSITORY {
+            if let Some(os) = &self.os {
+                body["platform"] = json!(os);
+            }
+            return Ok(body);
+        }
+        let text = read(unit)?.with_context(|| {
+            format!("no Ready build of {unit}: there is no units/{unit}/unit.toml")
+        })?;
+        let target = select(&text, self.os.as_deref(), local)
+            .with_context(|| format!("no Ready build of {unit}"))
+            .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        body["platform"] = json!(target.os);
+        body["arch"] = json!(target.arch());
+        Ok(body)
+    }
+
+    /// What the checkout would give now, so that the model can correct its choice.
+    pub fn check(&self, trees: &Trees) -> Result<Value> {
+        let read = |unit: &str| in_checkout(&trees.checkout, unit);
+        self.build(
+            checkout_has_units(&trees.checkout)?,
+            read,
+            &Platform::local(),
+        )
+    }
+
+    /// The build at `head`, whatever the checkout holds by now.
+    pub fn at(&self, trees: &Trees, head: &str) -> Result<Value> {
+        let units = !units_at(trees, head)?.is_empty();
+        self.build(
+            units,
+            |unit| in_commit(trees, head, unit),
+            &Platform::local(),
+        )
+    }
+}
+
+/// Whether the checkout has a `units/*/unit.toml`, as a commit of it would.
+fn checkout_has_units(checkout: &Path) -> Result<bool> {
+    use rustix::{
+        fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat},
+        io::Errno,
+    };
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+    let root = open(checkout, flags, Mode::empty())?;
+    let units = match openat(&root, "units", flags, Mode::empty()) {
+        Ok(units) => units,
+        // Git keeps a link or a file of this name as one entry, with nothing under it.
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(false),
+        Err(e) => bail!("cannot read units/: {e}"),
+    };
+    for entry in Dir::read_from(&units)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().ok().filter(|n| is_unit(n)) else {
+            continue;
+        };
+        let unit = match openat(&units, name, flags, Mode::empty()) {
+            Ok(unit) => unit,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+            Err(e) => bail!("cannot read units/{name}: {e}"),
+        };
+        match statat(&unit, "unit.toml", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(true),
+            Err(Errno::NOENT) => {}
+            Err(e) => bail!("cannot read units/{name}/unit.toml: {e}"),
+        }
+    }
+    Ok(false)
+}
+
+/// The units that `head` has.
+fn units_at(trees: &Trees, head: &str) -> Result<Vec<String>> {
+    let args = ["ls-tree", "-r", "-z", "--name-only", head, "--", "units"];
+    let files = trees.git.run(&trees.checkout, args)?;
+    Ok(files
+        .split('\0')
+        .filter_map(|path| path.strip_prefix("units/")?.strip_suffix("/unit.toml"))
+        .filter(|unit| is_unit(unit))
+        .map(Into::into)
+        .collect())
+}
+
+/// The model can write the checkout: never follow a link or wait on a FIFO.
+fn in_checkout(checkout: &Path, unit: &str) -> Result<Option<String>> {
+    use rustix::{
+        fs::{Mode, OFlags, open, openat},
+        io::Errno,
+    };
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut at = open(checkout, flags | OFlags::DIRECTORY, Mode::empty())?;
+    for (name, kind) in [
+        ("units", OFlags::DIRECTORY),
+        (unit, OFlags::DIRECTORY),
+        ("unit.toml", OFlags::empty()),
+    ] {
+        at = match openat(&at, name, flags | kind, Mode::empty()) {
+            Ok(next) => next,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => bail!("cannot read units/{unit}/unit.toml: {e}"),
+        };
+    }
+    let file = std::fs::File::from(at);
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= MAX,
+        "units/{unit}/unit.toml is not a plain small file"
+    );
+    let mut text = String::new();
+    file.take(MAX).read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+fn in_commit(trees: &Trees, head: &str, unit: &str) -> Result<Option<String>> {
+    let path = format!("units/{unit}/unit.toml");
+    let row = trees
+        .git
+        .run(&trees.checkout, ["ls-tree", "-l", head, "--", &path])?;
+    let fields: Vec<_> = row.split_whitespace().collect();
+    let [mode, _, blob, size, _] = fields[..] else {
+        ensure!(fields.is_empty(), "cannot read {path} at {head}");
+        return Ok(None);
+    };
+    ensure!(
+        mode.starts_with("100") && size.parse::<u64>().is_ok_and(|n| n <= MAX),
+        "{path} is not a plain small file"
+    );
+    Ok(Some(
+        trees.git.run(&trees.checkout, ["cat-file", "blob", blob])?,
+    ))
+}
+
+/// How this worker asks for its Ready build, for the prompt.
+pub enum Ask {
+    /// The repository has no units.
+    Plain,
+    /// The unit is the worker's to name.
+    Units(Platform),
+    /// The one unit that the task's branch has changed, and its platform.
+    Unit(String, Platform),
+    /// The branch has changed only what no unit, the kit or the contracts hold.
+    Repository,
+}
+
+impl Ask {
+    pub fn of(trees: &Trees) -> Result<Self> {
+        Self::on(trees, Platform::local())
+    }
+
+    fn on(trees: &Trees, local: Platform) -> Result<Self> {
+        let head = trees.head()?;
+        let units = units_at(trees, &head)?;
+        if units.is_empty() {
+            return Ok(Self::Plain);
+        }
+        // Without main in the clone nothing is known of the branch's own changes.
+        let range = format!("origin/main...{head}");
+        let args = ["diff", "--name-only", "--no-renames", "-z", &range, "--"];
+        let changed = trees.git.output(&trees.checkout, args)?;
+        if !changed.ok {
+            return Ok(Self::Units(local));
+        }
+        let paths = || changed.stdout.split('\0').filter(|path| !path.is_empty());
+        let owned = |path: &str| {
+            let area = path.split_once('/').map(|(area, _)| area);
+            matches!(area, Some("units" | "kit" | "contracts"))
+        };
+        if paths().next().is_some() && !paths().any(owned) {
+            return Ok(Self::Repository);
+        }
+        let mut touched: Vec<_> = paths()
+            .filter_map(|path| path.strip_prefix("units/")?.split_once('/'))
+            .map(|(unit, _)| unit)
+            .collect();
+        touched.dedup();
+        if let [unit] = touched[..]
+            && units.iter().any(|u| u == unit)
+            && let Some(text) = in_commit(trees, &head, unit)?
+            && let Ok(target) = select(&text, None, &local)
+        {
+            return Ok(Self::Unit(unit.into(), target));
+        }
+        Ok(Self::Units(local))
+    }
+
+    pub fn text(&self) -> String {
+        let send = |args: &str| format!("`hgl-ai note send --kind ready{args} --body-file -`");
+        match self {
+            Self::Plain => format!("Ask with {}, the body on stdin.", send("")),
+            Self::Units(local) => format!(
+                "Ask with {}, the body on stdin. UNIT is the directory under `units/` that you changed, and its `unit.toml` lists its platforms. Without `--platform` the build is on {local} where the unit lists that, and else on the first one listed. For a change outside `units/`, `kit/` and `contracts/` UNIT is `{REPOSITORY}`: it has no `unit.toml`, and needs no `--platform`.",
+                send(" --unit UNIT [--platform linux|macos|windows]")
+            ),
+            Self::Unit(unit, target) => format!(
+                "Your branch changes the unit `{unit}`. Ask with {}, the body on stdin. That build is on {target}. Name another OS only where `units/{unit}/unit.toml` lists it.",
+                send(&format!(" --unit {unit} --platform {}", target.os))
+            ),
+            Self::Repository => format!(
+                "Your branch changes nothing in `units/`, `kit/` or `contracts/`. Ask with {}, the body on stdin. For a change in a unit, name its directory under `units/` instead.",
+                send(&format!(" --unit {REPOSITORY}"))
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HUB_ONLY: &str = "platforms = [\"linux-x86_64\", \"linux-arm64\"]";
+    const BOTH: &str = "platforms = [\"linux-x86_64\", \"linux-arm64\", \"macos-arm64\"]";
+
+    fn build(text: Option<&str>, unit: Option<&str>, os: Option<&str>, local: &str) -> Value {
+        on(true, text, unit, os, local)
+    }
+
+    fn on(
+        units: bool,
+        text: Option<&str>,
+        unit: Option<&str>,
+        os: Option<&str>,
+        local: &str,
+    ) -> Value {
+        let choice = Choice::new(unit.map(Into::into), os.map(Into::into)).unwrap();
+        let read = |_: &str| Ok(text.map(Into::into));
+        match choice.build(units, read, &Platform::parse(local).unwrap()) {
+            Ok(body) => body,
+            Err(e) => json!(e.to_string()),
+        }
+    }
+
+    #[test]
+    fn a_unit_builds_on_this_host_or_the_first_platform_it_lists() {
+        for (text, os, local, platform, arch) in [
+            (HUB_ONLY, None, "linux-x86_64", "linux", "x86_64"),
+            (HUB_ONLY, None, "linux-arm64", "linux", "aarch64"),
+            // A Mac that changes a unit of the hub host alone.
+            (HUB_ONLY, None, "macos-arm64", "linux", "x86_64"),
+            (HUB_ONLY, Some("linux"), "macos-arm64", "linux", "x86_64"),
+            (HUB_ONLY, Some("linux"), "linux-arm64", "linux", "aarch64"),
+            (BOTH, None, "macos-arm64", "macos", "aarch64"),
+            (BOTH, None, "macos-x86_64", "linux", "x86_64"),
+            (BOTH, Some("macos"), "linux-x86_64", "macos", "aarch64"),
+            (BOTH, Some("macos"), "macos-x86_64", "macos", "aarch64"),
+            (BOTH, Some("linux"), "macos-arm64", "linux", "x86_64"),
+        ] {
+            assert_eq!(
+                build(Some(text), Some("coordinator"), os, local),
+                json!({"unit":"coordinator","platform":platform,"arch":arch}),
+                "{os:?} on {local}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_choice_that_the_unit_does_not_have_is_refused_with_what_it_has() {
+        let refused = |text, os| {
+            let why = build(text, Some("coordinator"), os, "macos-arm64");
+            why.as_str().expect("refused").to_owned()
+        };
+        let why = refused(Some(HUB_ONLY), Some("macos"));
+        assert!(
+            why.contains("no macos platform, only: linux-x86_64, linux-arm64"),
+            "{why}"
+        );
+        assert!(refused(None, None).contains("no units/coordinator/unit.toml"));
+        for text in [
+            "platforms = []",
+            "name = \"secret\"",
+            "platforms = [\"plan9-mips\"]",
+            "platforms = secret",
+        ] {
+            let why = refused(Some(text), None);
+            assert!(!why.contains("secret") && !why.contains("plan9"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_repository_without_units_has_one_build() {
+        let plain = |unit, os| on(false, None, unit, os, "macos-arm64");
+        for unit in [None, Some("repository")] {
+            assert_eq!(plain(unit, None), json!({"unit":"repository"}));
+            assert_eq!(
+                plain(unit, Some("linux")),
+                json!({"unit":"repository","platform":"linux"})
+            );
+        }
+        // Its own name is no unit either, whether or not the pattern takes it.
+        for unit in [
+            "hgl_std",
+            "hgl_core",
+            "hgl-compiler",
+            "hgraph",
+            "hgl_jetbrains_plugin",
+            "coordinator",
+            "../secret",
+            "",
+        ] {
+            let why = plain(Some(unit), None);
+            let why = why.as_str().expect("refused");
+            assert!(
+                why.contains("has no units") && why.contains("`repository`: leave out --unit"),
+                "{unit}: {why}"
+            );
+            assert!(!why.contains("secret"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_repository_with_units_builds_the_rest_only_by_name() {
+        // A `unit.toml` of the reserved name is not read.
+        assert_eq!(
+            build(Some(BOTH), Some("repository"), None, "macos-arm64"),
+            json!({"unit":"repository"})
+        );
+        assert_eq!(
+            build(None, Some("repository"), Some("macos"), "linux-x86_64"),
+            json!({"unit":"repository","platform":"macos"})
+        );
+        for unit in [None, Some("hgl_std"), Some("../demo"), Some("")] {
+            let why = build(Some(BOTH), unit, None, "macos-arm64");
+            let why = why.as_str().expect("refused");
+            assert!(
+                why.contains("--unit") && why.contains("or `repository`"),
+                "{unit:?}: {why}"
+            );
+        }
+        for os in ["mac", "auto", "linux-x86_64", ""] {
+            assert!(Choice::new(None, Some(os.into())).is_err(), "{os}");
+        }
+    }
+
+    #[test]
+    fn a_checkout_has_units_only_where_a_commit_of_it_would() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let has = || checkout_has_units(dir.path()).unwrap();
+        let units = dir.path().join("units");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join("a")).unwrap();
+        fs::write(elsewhere.join("a/unit.toml"), HUB_ONLY).unwrap();
+        assert!(!has());
+        fs::write(&units, "").unwrap();
+        assert!(!has());
+        fs::remove_file(&units).unwrap();
+        symlink(&elsewhere, &units).unwrap();
+        assert!(!has());
+        fs::remove_file(&units).unwrap();
+        // Sources of that name, with no unit among them.
+        fs::create_dir_all(units.join("si")).unwrap();
+        fs::write(units.join("unit.toml"), HUB_ONLY).unwrap();
+        fs::create_dir(units.join("Not_a_unit")).unwrap();
+        fs::write(units.join("Not_a_unit/unit.toml"), HUB_ONLY).unwrap();
+        symlink(elsewhere.join("a"), units.join("a")).unwrap();
+        assert!(!has());
+        fs::write(units.join("si/unit.toml"), HUB_ONLY).unwrap();
+        assert!(has());
+    }
+
+    #[test]
+    fn the_checkouts_unit_file_is_read_without_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = || in_checkout(dir.path(), "a");
+        assert_eq!(read().unwrap(), None);
+        let unit = dir.path().join("units/a");
+        std::fs::create_dir_all(&unit).unwrap();
+        assert_eq!(read().unwrap(), None);
+        let file = unit.join("unit.toml");
+        std::fs::write(&file, HUB_ONLY).unwrap();
+        assert_eq!(read().unwrap().as_deref(), Some(HUB_ONLY));
+        std::fs::write(&file, " ".repeat(MAX as usize + 1)).unwrap();
+        assert!(read().is_err());
+        std::fs::remove_file(&file).unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "x").unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        assert!(read().is_err());
+    }
+
+    #[test]
+    fn the_prompt_names_the_unit_and_platform_where_they_are_known() {
+        let at = |p| Platform::parse(p).unwrap();
+        let text = Ask::Unit("coordinator".into(), at("linux-x86_64")).text();
+        assert!(
+            text.contains(
+                "`hgl-ai note send --kind ready --unit coordinator --platform linux --body-file -`"
+            ) && text.contains("on linux-x86_64"),
+            "{text}"
+        );
+        let text = Ask::Units(at("macos-arm64")).text();
+        assert!(
+            text.contains("--unit UNIT")
+                && text.contains("macos-arm64")
+                && text.contains("UNIT is `repository`"),
+            "{text}"
+        );
+        let text = Ask::Repository.text();
+        assert!(
+            text.contains("--kind ready --unit repository --body-file -`"),
+            "{text}"
+        );
+        assert!(!Ask::Plain.text().contains("--unit"));
+    }
+}

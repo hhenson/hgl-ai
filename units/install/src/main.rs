@@ -12,7 +12,9 @@ macro_rules! report {
     };
 }
 
+mod access;
 mod client;
+mod components;
 mod conf;
 mod doctor;
 mod files;
@@ -23,10 +25,13 @@ mod isolation;
 mod linux;
 mod login;
 mod managed;
+mod owner;
 mod places;
 mod plan;
 mod reader;
+mod receiver;
 mod requests;
+mod start;
 pub mod sys;
 mod tty;
 
@@ -38,7 +43,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
     machine: String,
@@ -64,6 +69,9 @@ impl Profile {
         std::iter::once(self.host.clone())
             .chain(self.other_hosts.iter().cloned())
             .collect()
+    }
+    fn url(&self) -> String {
+        hub::local_url(&self.listen.to_string(), self.client)
     }
     fn monitor_addr(&self) -> std::net::SocketAddrV4 {
         std::net::SocketAddrV4::new(self.loopback, self.monitor)
@@ -271,7 +279,76 @@ async fn install(args: &[&str]) -> Result<()> {
             "--quiesced",
             "--effects-settled",
         ] => Mode::RecoverRemoval,
-        ["install", "stage"] => return client::Host::open()?.stage(input()?),
+        ["install", "landing", file, rest @ ..] if matches!(rest, [] | ["--undo"]) => {
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            owner::stop_by_signals();
+            return owner.landing(file.as_ref(), !rest.is_empty());
+        }
+        // The parts of `landing`, each run as the user whose files it handles.
+        ["install", "profile"] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let (generation, profile) = plan::profile(&home)?;
+            print!("# {generation}\n{}", toml::to_string(&profile)?);
+            return Ok(());
+        }
+        ["install", "buckets"] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            print!("{}", plan::buckets(&home)?);
+            return Ok(());
+        }
+        ["install", "first-event"] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let service = ["is-enabled", "hgl-v3-lander.service"];
+            if linux::control(&home, &service).is_ok_and(|s| s == "enabled") {
+                return Ok(());
+            }
+            let js = plan::admin(&plan::profile(&home)?.1).await?;
+            return start::first_event_is_there(&js).await;
+        }
+        ["install", "admission"] => {
+            let stated = request()?;
+            return whole(client::Host::open()?.check_admission(&stated).await);
+        }
+        ["install", "receiver-key"] => {
+            let host = client::Host::open()?;
+            print!(
+                "{}",
+                host.credential(receiver::NAME, receiver::NAME)?.render()
+            );
+            return Ok(());
+        }
+        ["install", "receiver"] => return whole(receiver::run(&request()?).await),
+        ["install", "access"] => {
+            let request: access::Request = request()?;
+            return whole(request.run(&sys::RealSystem));
+        }
+        ["install", "token", user, label] => {
+            let request: access::Request = request()?;
+            print!("{}", request.issue(&sys::RealSystem, user, label)?);
+            return Ok(());
+        }
+        ["install", "secret", path] => return client::keep_secret(path.as_ref(), &read_input()?),
+        ["install", "hub", verb @ ("free" | "stop" | "start")] => {
+            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            return start::hub(verb, |args| linux::control(&home, args));
+        }
+        ["install", "start", wait, names @ ..] => {
+            let wait = hgl_ai_kit::settings::parse_duration(wait).context("invalid wait")?;
+            let host = client::Host::open()?;
+            let control = |args: &[&str]| linux::control(&host.home, args);
+            return whole(start::run(&host, names, wait, control).await);
+        }
+        ["install", "stage"] => {
+            let mut host = client::Host::open()?;
+            let stage = input()?;
+            host.check_first(&stage).await?;
+            return host.stage(stage);
+        }
         ["install", "root", bridge, user] => return login::root_script(bridge, user),
         [
             "install",
@@ -299,7 +376,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo] (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }
@@ -309,6 +386,22 @@ async fn install(args: &[&str]) -> Result<()> {
     profile.validate()?;
     let host = linux::Host::open(&profile)?;
     plan::run(&profile, &host, mode).await
+}
+
+/// With every cause: the owner sees only this line of a step's failure.
+fn whole(result: Result<()>) -> Result<()> {
+    result.map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+fn read_input() -> Result<String> {
+    let mut text = String::new();
+    stdin().take(65537).read_to_string(&mut text)?;
+    ensure!(text.len() <= 65536, "oversized request");
+    Ok(text)
+}
+
+fn request<T: serde::de::DeserializeOwned>() -> Result<T> {
+    serde_json::from_str(&read_input()?).map_err(|_| anyhow::anyhow!("invalid request"))
 }
 
 fn input<T: serde::de::DeserializeOwned>() -> Result<T> {

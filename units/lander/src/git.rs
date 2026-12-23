@@ -31,6 +31,16 @@ pub struct CommitIdentity {
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// What a push of refs that move together came to. A push that was not taken
+/// can still have moved them: only the remote's refs say.
+pub struct Pushed {
+    pub taken: bool,
+    /// Git saw another old value and sent nothing.
+    pub stale: bool,
+    /// The error output, with the lines of the remote's hooks.
+    pub output: String,
+}
+
 pub(super) enum PushStatus {
     Pushed,
     Rejected,
@@ -98,10 +108,7 @@ impl GitEndpoint {
 pub struct GitWorkspace {
     dir: tempfile::TempDir,
     disable_authenticated_redirects: bool,
-    // The played forge assigns a distinct identity to each disposable
-    // repository. Copying its refs and objects does not copy that identity.
-    #[cfg(feature = "integration")]
-    repository_id: String,
+    timeout: Duration,
 }
 
 impl GitWorkspace {
@@ -112,8 +119,7 @@ impl GitWorkspace {
         let ws = Self {
             dir,
             disable_authenticated_redirects: false,
-            #[cfg(feature = "integration")]
-            repository_id: hgl_ai_kit::hub::new_id(),
+            timeout: GIT_TIMEOUT,
         };
         ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
             .await?;
@@ -128,13 +134,13 @@ impl GitWorkspace {
         Ok(ws)
     }
 
-    pub fn path(&self) -> &Path {
-        self.dir.path()
+    /// How long each command has from now on.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
-    #[cfg(feature = "integration")]
-    pub fn repository_id(&self) -> &str {
-        &self.repository_id
+    pub fn path(&self) -> &Path {
+        self.dir.path()
     }
 
     /// Resolve a rev to a 40-character lowercase commit SHA.
@@ -337,7 +343,7 @@ impl GitWorkspace {
         args.push(&refspec);
         let mut cmd = self.base_command(Some(endpoint))?;
         cmd.env("LC_ALL", "C").args(args);
-        let out = exec_with_timeout(cmd, None, "push").await?;
+        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
         if out.status.success() {
             Ok(PushStatus::Pushed)
         } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
@@ -345,6 +351,39 @@ impl GitWorkspace {
         } else {
             Err(invalid("git push failed"))
         }
+    }
+
+    /// Push every `(object, ref, old)` or none, each only from its old value (empty: the
+    /// ref is new), with these push options.
+    pub(crate) async fn push_together(
+        &self,
+        endpoint: &GitEndpoint,
+        moves: &[(&str, &str, &str)],
+        options: &[String],
+    ) -> Result<Pushed> {
+        let mut args = vec!["push".to_owned(), "--porcelain".into(), "--atomic".into()];
+        for (object, name, old) in moves {
+            check_head(object)?;
+            if !old.is_empty() {
+                check_head(old)?;
+            }
+            args.push(format!("--force-with-lease={name}:{old}"));
+        }
+        args.extend(options.iter().map(|o| format!("--push-option={o}")));
+        args.extend(["--".into(), endpoint.url.clone()]);
+        args.extend(
+            moves
+                .iter()
+                .map(|(object, name, _)| format!("{object}:{name}")),
+        );
+        let mut cmd = self.base_command(Some(endpoint))?;
+        cmd.env("LC_ALL", "C").args(args);
+        let out = exec_with_timeout(cmd, None, "push", self.timeout).await?;
+        Ok(Pushed {
+            taken: out.status.success(),
+            stale: String::from_utf8_lossy(&out.stdout).contains("\t[rejected] (stale info)"),
+            output: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
     }
 
     /// Read `full_ref` (for example `refs/heads/main`) on `endpoint` without fetching.
@@ -408,13 +447,19 @@ impl GitWorkspace {
     }
 
     /// Commits reachable from `head` and not from `base`, as `(sha, message)`.
+    /// The forge acts on a message that is not UTF-8 too, so it is read as
+    /// far as it can be.
     pub async fn commit_messages(&self, base: &str, head: &str) -> Result<Vec<(String, String)>> {
         check_head(base)?;
         check_head(head)?;
         let range = format!("{base}..{head}");
-        let raw = self
-            .run_checked(&["log", "-z", "--format=%H%n%B", &range], None, None)
+        let log = self
+            .run_raw(&["log", "-z", "--format=%H%n%B", &range], None, None)
             .await?;
+        if !log.status.success() {
+            return Err(invalid("git log failed"));
+        }
+        let raw = String::from_utf8_lossy(&log.stdout);
         let mut out = Vec::new();
         for record in raw.split('\0') {
             if record.is_empty() {
@@ -427,6 +472,19 @@ impl GitWorkspace {
             out.push((sha.to_owned(), msg.trim_end_matches('\n').to_owned()));
         }
         Ok(out)
+    }
+
+    /// The first `units/<unit>/unit.toml` of a commit.
+    pub async fn first_unit(&self, commit: &str) -> Result<Option<String>> {
+        check_head(commit)?;
+        let args = ["ls-tree", "-r", "-z", "--full-tree", "--name-only"];
+        let args = [&args[..], &[commit, "--", "units/"]].concat();
+        let files = self.run_checked(&args, None, None).await?;
+        let unit = |file: &&str| {
+            let mut parts = file.split('/').skip(2);
+            parts.next() == Some("unit.toml") && parts.next().is_none()
+        };
+        Ok(files.split_terminator('\0').find(unit).map(String::from))
     }
 
     pub async fn run_checked(
@@ -453,7 +511,8 @@ impl GitWorkspace {
     ) -> Result<Output> {
         let mut cmd = self.base_command(endpoint)?;
         cmd.args(args);
-        exec_with_timeout(cmd, stdin, args.first().copied().unwrap_or("command")).await
+        let name = args.first().copied().unwrap_or("command");
+        exec_with_timeout(cmd, stdin, name, self.timeout).await
     }
 
     pub(crate) async fn run_commit_tree(
@@ -471,7 +530,8 @@ impl GitWorkspace {
             .env("GIT_AUTHOR_DATE", stamp)
             .env("GIT_COMMITTER_DATE", stamp)
             .args(args);
-        let out = exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree").await?;
+        let out =
+            exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree", self.timeout).await?;
         if !out.status.success() {
             return Err(invalid("git commit-tree failed"));
         }
@@ -541,6 +601,7 @@ async fn communicate<T>(
     input: &[u8],
     wait: impl Future<Output = std::io::Result<T>>,
     subcmd: &str,
+    timeout: Duration,
 ) -> Result<T> {
     let write = async move {
         pipe.write_all(input)
@@ -551,7 +612,7 @@ async fn communicate<T>(
         wait.await
             .map_err(|_| invalid(format!("git {subcmd} failed")))
     };
-    tokio::time::timeout(GIT_TIMEOUT, async { tokio::try_join!(write, read) })
+    tokio::time::timeout(timeout, async { tokio::try_join!(write, read) })
         .await
         .map_err(|_| invalid(format!("git {subcmd} timed out")))?
         .map(|((), output)| output)
@@ -561,7 +622,7 @@ async fn communicate<T>(
 #[tokio::test(start_paused = true)]
 async fn stalled_patch_input_is_bounded_by_the_git_deadline() {
     let (pipe, _unread) = tokio::io::duplex(1);
-    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id")
+    let err = communicate(pipe, b"patch", async { Ok(()) }, "patch-id", GIT_TIMEOUT)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("git patch-id timed out"));
@@ -574,14 +635,16 @@ fn exec_with_timeout<'a>(
     cmd: tokio::process::Command,
     stdin: Option<&'a [u8]>,
     subcmd: &'a str,
+    timeout: Duration,
 ) -> std::pin::Pin<Box<impl Future<Output = Result<Output>> + 'a>> {
-    Box::pin(exec_unboxed(cmd, stdin, subcmd))
+    Box::pin(exec_unboxed(cmd, stdin, subcmd, timeout))
 }
 
 async fn exec_unboxed(
     mut cmd: tokio::process::Command,
     stdin: Option<&[u8]>,
     subcmd: &str,
+    timeout: Duration,
 ) -> Result<Output> {
     if let Some(input) = stdin {
         cmd.stdin(Stdio::piped());
@@ -589,10 +652,10 @@ async fn exec_unboxed(
             .spawn()
             .map_err(|_| invalid(format!("could not run git {subcmd}")))?;
         let pipe = child.stdin.take().expect("stdin configured as piped");
-        communicate(pipe, input, child.wait_with_output(), subcmd).await
+        communicate(pipe, input, child.wait_with_output(), subcmd, timeout).await
     } else {
         cmd.stdin(Stdio::null());
-        tokio::time::timeout(GIT_TIMEOUT, cmd.output())
+        tokio::time::timeout(timeout, cmd.output())
             .await
             .map_err(|_| invalid(format!("git {subcmd} timed out")))?
             .map_err(|_| invalid(format!("could not run git {subcmd}")))

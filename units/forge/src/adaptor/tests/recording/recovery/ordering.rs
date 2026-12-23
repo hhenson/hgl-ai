@@ -55,7 +55,9 @@ async fn completed_read_replays_through_the_kit_without_touching_a_later_webhook
             hub.doc_get(&key).await.unwrap().unwrap().revision,
             pending.revision
         );
-        record::resume(hub.as_ref(), &key).await.unwrap();
+        record::resume(hub.as_ref(), &ingress.risk, &key)
+            .await
+            .unwrap();
     };
     let (answer, ()) = tokio::join!(operator.request(ask, until), restart);
     let Answer::Reply(reply) = answer.unwrap() else {
@@ -376,7 +378,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             .ok(PR, &closed.to_string())
             .ok(PR, &later.to_string())
             .ok(TIMELINE, &timeline(true))
-            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(&format!("{PR}/reviews?page=0"), "[]", 0, None)
             .ok(PULL_REF, &stored_head(HEAD));
         let ingress = scripted(&bus, script);
         let terminal = || {
@@ -386,7 +388,7 @@ async fn delayed_push_preserves_the_terminal_head_in_stream_order() {
             )
         };
         let key = record::key("alpha", 40);
-        let resume = || record::resume(ingress.hub.as_ref(), &key);
+        let resume = || record::resume(ingress.hub.as_ref(), &ingress.risk, &key);
         if already_closed {
             delivery(&ingress, terminal()).await.unwrap();
             // Stop on both sides of the history write. Recovery must retain
@@ -519,9 +521,9 @@ async fn returning_head_waits_for_its_fresh_count_even_on_an_intermediate_push()
             .ok(PR, &local(HEAD).to_string())
             .ok(PR, &local(if push { HEAD } else { B }).to_string())
             .ok(TIMELINE, &timeline(false))
-            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(&format!("{PR}/reviews?page=0"), "[]", 0, None)
             .page(
-                &format!("{PR}/reviews?limit=50"),
+                &format!("{PR}/reviews?page=0"),
                 r#"[{"id":10,"comments_count":1}]"#,
                 1,
                 None,
@@ -585,7 +587,7 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
         let script = Scripted::new(API)
             .ok(PR_ISSUE, r#"{"number":40,"pull_request":{}}"#)
             .ok(PR, &local(HEAD).to_string())
-            .page(&format!("{PR}/reviews?limit=50"), "[]", 0, None)
+            .page(&format!("{PR}/reviews?page=0"), "[]", 0, None)
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(current).to_string())
             .ok(PR, &local(HEAD).to_string())
@@ -600,9 +602,13 @@ async fn timeline_push_and_same_second_return_to_previous_head_survive_replay() 
                 delivery(&ingress, sync()).await,
                 Err(StatusCode::SERVICE_UNAVAILABLE)
             );
-            record::resume(ingress.hub.as_ref(), &record::key("alpha", 40))
-                .await
-                .unwrap();
+            record::resume(
+                ingress.hub.as_ref(),
+                &ingress.risk,
+                &record::key("alpha", 40),
+            )
+            .await
+            .unwrap();
         } else {
             delivery(&ingress, sync()).await.unwrap();
             // The same head was already recorded by the push.

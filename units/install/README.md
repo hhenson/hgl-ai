@@ -27,8 +27,18 @@ the command line.
    Use this sequence with application units stopped and disabled. The
    operator key stays in the private hub credential directory. Shared reads
    remain broad pending #2479. Only a new installation with its private
-   initialization record can create streams or buckets. Missing established
+   initialization record can create streams. Missing established
    state requires recovery from a verified backup.
+
+   `buckets` beside `generation` records the units whose bucket this hub was
+   given. A hub without it takes the names from its installed `nats.conf`.
+   An identity that the contracts add later (#3266) is not in it: apply
+   checks every older stream and bucket, makes the new empty bucket, and
+   then records it. An interrupted apply goes on at the next run. A
+   recorded bucket that is missing still refuses, and nothing is made.
+   `receiver` has a key and a bucket but is no service. While v3 services run
+   or are enabled, prepare, apply and verify pass only if the hub need not
+   change.
 2. On macOS use the verified seat home and dormant launch jobs from #2663.
    Supply only that host's private 0600 bridge credential. The Mac has no
    operator key. Remote deploy agents are deferred until each agent has a
@@ -48,6 +58,11 @@ the command line.
    this table before or with roles. Roles and workers share these settings,
    including optional `tree.branch_prefix`. Supply reviewed skills
    under `[skills.<name>]` with absolute `path` and `sha256`.
+   `[limits] adaptor_seconds`, 300 by default, is how long an adaptor's
+   `describe` or `usage` may run. Stage refuses less than 254, the
+   adaptor's own default limits together, since the adaptor must end its
+   CLI itself. It can be staged alone and acts from the next command. A
+   refused value leaves the last one in force, which doctor shows.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -113,6 +128,15 @@ the command line.
    retain the bootstrap Git directory before system tools. Private vendor
    programs in the login's `.local/bin` and `.cargo/bin` follow system tools.
 
+   Stage replaces nothing that it staged before, unless the program's table
+   says `replace = true`. Then the program and its settings become the ones in
+   the table, which has to be complete. Stop a service before its program is
+   replaced (`systemctl --user stop hgl-v3-<component>.service`): stage refuses
+   while it is not seen stopped. Settings alone may change while it runs, and
+   those that it reads only at its start need a restart. The word may stay in
+   the table. The contracts tree, the landing policy (#3260), the skills and
+   `[tree]` cannot be replaced this way.
+
    No application is enabled. Retry interruptions with the same inputs.
    Stage and doctor check the host generation, file digests and Linux
    application definitions after setup. Keep the original bootstrap stub
@@ -131,12 +155,19 @@ the command line.
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
-6. For an existing further user, `install root BRIDGE USER` **prints** the
+6. The first hosts need no further user: every login there runs under the
+   bridge's own. A login of another user is reported and takes no turn yet
+   (#2684), so give no worker or control seat to one. It would be needed for a
+   second account of a runtime whose CLI keeps one login per user: AGY, and
+   Claude on macOS.
+
+   For an existing further user, `install root BRIDGE USER` **prints** the
    owner script. Both dedicated logins must already belong to
    `hgl-v3-places`. Review the script and run it as root with the same
    reviewed installer binary as its only argument. It verifies the digest,
    publishes the helper and sudo rule on their respective filesystems and
-   provisions `/opt/hgl-v3/places`. Only the bridge can add registry entries.
+   provisions `/opt/hgl-v3/places`. A retry finishes a directory that an
+   interrupted run left empty. Only the bridge can add registry entries.
    Shared tree and role launchers and the further user's confined turn
    use umask 007 for new checkout files. Bridge, login and transfer commands
    retain umask 077. Keep both homes and login directories private. Login
@@ -157,11 +188,290 @@ the command line.
    `[landing]` with `path` and reviewed `sha256` for a fresh root-owned
    v3 policy outside the service home and the legacy policy directory.
    Staging pins one digest and path. Each reader must declare
-   `file.lander.landing.v1` and accept the landing setting. The current
-   coordinator lacks that declaration and cannot be staged. Doctor checks
+   `file.lander.landing.v1` and accept the landing setting. The lander
+   provides that contract, the coordinator consumes it. Doctor checks
    both installed settings. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
+
+## First start beside v2
+
+v3's hub is a second server: its own login, ports, store, keys, unit names
+and commands. v2 stays as it is, and answers with v3 stopped. Work over SSH
+as the service login, with `XDG_RUNTIME_DIR=/run/user/UID` for `systemctl
+--user`. The bus needs no root step. The protected steps are the landing
+settings (step 7) and a further user (step 6).
+
+For each component, one at a time:
+
+1. Run `doctor`. It works from `apply` on, before anything is staged. On the
+   hub host it has a `<component> service` row for each application. A
+   component that is not staged must be stopped. The row fails if the unit
+   file is masked, linked or enabled for this run of the host only.
+2. Check the conditions below. Stage the program from its reviewed build. The
+   first stage writes the settings that the later ones extend.
+3. Run `doctor` again. No row may fail that did not before. The component's
+   row now has its start command,
+   `systemctl --user enable --now hgl-v3-<component>.service`. Start it.
+4. Run `doctor` once more. The service row says `running` and the health rows
+   are ok.
+
+Doctor sends no health ask to a service that is stopped, or whose state is
+unknown or changed during the check, for the ask would wait in `REQ`. The
+latter two fail. It cannot see a bridge on another host, reports it as
+unverified and does not ask it: check it there.
+
+| Component | Before its first start on a live hub | `includes` |
+| --- | --- | --- |
+| tester | #3193 has landed and the build holds it. To start one earlier, ask the architect first. | `hgl-ai#3193` |
+| lander | #3299 has landed and the build holds it: it saves when `EVT` was made in `doc.lander.evidence`, and compares it at each start and before each judgement (#2410 comment 122886, item 1). | `hgl-ai#2410/evt-made` |
+| builder, tester, deploy | The contract tree of the build is in `.local/share/hgl-v3/contracts`, directories 0700 and files 0600. | |
+| coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
+| forge | The forge answers at `api_base`. | |
+
+The installer cannot see what a build holds. Check it in a clone, with
+`git merge-base --is-ancestor <landing commit of the change> <commit of the
+build>`, then state it in the program's table. Without it `stage` refuses.
+
+```toml
+[program.tester]
+includes = ["hgl-ai#3193"]
+```
+
+The first stage of a tester or lander with its statement also needs the hub
+running, and is refused if the hub holds state of one: it was never admitted
+here. Ask the architect. Doctor fails `<component> first start` for the same
+reason. This includes a program that an earlier installer staged without a
+statement. If the hub holds no state of it and its build has the change, stage
+the same table again with `includes`. A staged program is not replaced by
+another build.
+
+`lander first start` gives the time at which `EVT` loses place 1, by the
+stream's own age limit. Start the lander before it. Once place 1 is gone and no
+lander has read it, nothing may land: ask the architect, and set no place by
+hand. A lander that ran before and is stopped has a `lander restart` row
+instead: only it can say whether its saved evidence is complete. In both cases
+`lander evidence` must be ok before the next landing, with no place missing.
+
+**The operator's commands.** Stage writes `.local/share/hgl-v3/operator.toml`,
+which names the hub and the operator's key by path and holds no secret. As the
+service login:
+
+```sh
+v3=$HOME/.local/share/hgl-v3
+HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set KEY JSON --reason TEXT
+```
+
+It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
+commands need its own program with the same file:
+`.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
+
+**The first task.** The adaptor opens a pull request only for a task with a
+`[[forge.ready]]` row (units/forge), and reads the rows at its start. Stage the
+forge again with the row and `replace = true`, then restart it. If its token was
+made without rows, it cannot write: see "Rights" below.
+
+`sh real.sh` starts the real programs of this checkout from a stage on a hub of
+their own, with doctor, the operator's commands, a first review by the rules below,
+its clean receipt up to the lander's ask, and a later row. It joins units, so no
+suite runs it. Run it before a first start from a new release set.
+
+## First rules
+
+The rules take an account only once the bridge has reported its login as
+signed in. So start rules, state, usage and the bridge, sign the logins in
+(step 5), and set the rules before the coordinator starts.
+
+The first landing uses Claude alone: the implementor on one login, the reviewer
+on another. Host, user, names, models and figures here are examples:
+
+```json
+{
+  "models": {
+    "model-a": { "family": "claude" },
+    "model-b": { "family": "claude" }
+  },
+  "accounts": {
+    "claude-a": { "host": "host-a", "user": "hgl-v3", "runtime": "claude", "workers": 1 },
+    "claude-b": { "host": "host-a", "user": "hgl-v3", "runtime": "claude", "workers": 1 }
+  },
+  "usage_dispatch": {
+    "guards": {
+      "claude-a": {
+        "runtime": "claude",
+        "profile": "claude-a",
+        "model": "model-a",
+        "account": "7a3c9e1b2d44",
+        "max_age_s": 1800,
+        "limits": [{ "scope": "all", "window": "week", "stop_at_pct": 90 }]
+      },
+      "claude-b": {
+        "runtime": "claude",
+        "profile": "claude-b",
+        "model": "model-b",
+        "account": "5e1f0c2a9b77",
+        "max_age_s": 1800,
+        "limits": [{ "scope": "all", "window": "week", "stop_at_pct": 90 }]
+      }
+    },
+    "reservations": []
+  },
+  "review": {
+    "rule": [
+      {
+        "id": "first-landing",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "reviewer": { "model": ["model-b"] },
+                "proof": ["bridge"],
+                "writer_family_counts": true,
+                "seat_not_in": ["contributors"],
+                "main": "any",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "mix": [
+    { "role": "impl", "class": "standard", "models": [{ "model": "model-a", "accounts": ["claude-a"] }] },
+    { "role": "review", "class": "standard", "models": [{ "model": "model-b", "accounts": ["claude-b"] }] }
+  ],
+  "tasks_in_hand": 1
+}
+```
+
+**A reviewer of the writer's family counts only by `writer_family_counts`**
+(#3470). It is a field of one review stage, and absent means no. Set it only
+when the rules unit, the coordinator and the lander that all run are builds that
+know it. An older rules unit refuses the field. An older coordinator or lander
+cannot read the review rules that have it, and the coordinator's `pool` row stays
+ok all the same. One that knows it has a `writer-family` row in doctor, which
+says `on` and names the stage.
+
+Set the keys in the order of the file, since each is checked against those
+before it:
+
+```sh
+file=first-rules.json
+for key in $(jq -r 'keys_unsorted[]' $file); do
+  HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set "$key" \
+    "$(jq -c --arg key "$key" '.[$key]' $file)" --reason 'first rules' || break
+done
+```
+
+The mix needs a row for each class and role that the first task takes. The
+first stage of every path of `review` asks for the role `review`, whatever its
+`id`. A later stage asks for `review-<id>`. Without that row the task stops at
+its Ready.
+
+**Every login has a guard.** Only a guard names the vendor account behind a
+login. Without one, a login that was signed in as another account is not
+noticed.
+
+- `profile` is the login's name. The guard's own key is free.
+- `account` is the fingerprint that `hgl-ai usage show` has under ACCOUNT once
+  the bridge has reported the login. Check first that it is the account you
+  want: the guard fixes what is there.
+- `limits` name only windows that `usage show` always lists for the login. One
+  that is missing stops the login. Claude lists `5h` only while a session
+  window runs, so name `week`. A full `5h` window stops the login anyway.
+  If it lists a week of the model's own, such as `fable`, name that too: only the
+  guard makes it count.
+- A guard's stops and age count for its `model` alone, so a login that runs two
+  models has two guards.
+- After a change of account the login takes no turn until its guard has the new
+  fingerprint.
+
+### Later: Codex and AGY
+
+Once their logins are signed in, add them the same way, from a second file.
+Its keys add to the maps and replace `review` and `mix`. From then on the
+reviewer is of another family. Wait until no review is open: one that is moves
+to a reviewer of the new rules:
+
+```json
+{
+  "models.model-c": { "family": "gpt" },
+  "models.model-d": { "family": "gemini" },
+  "accounts.codex-a": { "host": "host-a", "user": "hgl-v3", "runtime": "codex", "workers": 1 },
+  "accounts.agy-a": { "host": "host-a", "user": "hgl-v3", "runtime": "agy", "workers": 1 },
+  "usage_dispatch.guards.codex-a": {
+    "runtime": "codex",
+    "profile": "codex-a",
+    "model": "model-c",
+    "account": "0a1b2c3d4e5f",
+    "max_age_s": 1800,
+    "limits": [
+      { "scope": "all", "window": "5h", "stop_at_pct": 90 },
+      { "scope": "all", "window": "week", "stop_at_pct": 90 }
+    ]
+  },
+  "usage_dispatch.guards.agy-a": {
+    "runtime": "agy",
+    "profile": "agy-a",
+    "model": "model-d",
+    "account": "f5e4d3c2b1a0",
+    "max_age_s": 1800,
+    "limits": [
+      { "scope": "gemini", "window": "5h", "stop_at_pct": 90 },
+      { "scope": "gemini", "window": "week", "stop_at_pct": 90 }
+    ]
+  },
+  "review": {
+    "rule": [
+      {
+        "id": "other-family",
+        "path": [
+          {
+            "id": "one",
+            "stage": [
+              {
+                "id": "review",
+                "proof": ["bridge"],
+                "family_not_in": ["authors", "signers"],
+                "seat_not_in": ["contributors"],
+                "main": "any",
+                "after_findings": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "mix": [
+    {
+      "role": "impl",
+      "class": "standard",
+      "models": [
+        { "model": "model-c", "accounts": ["codex-a"] },
+        { "model": "model-a", "accounts": ["claude-a"] }
+      ]
+    },
+    {
+      "role": "review",
+      "class": "standard",
+      "models": [
+        { "model": "model-d", "accounts": ["agy-a"] },
+        { "model": "model-b", "accounts": ["claude-b"] }
+      ]
+    }
+  ]
+}
+```
+
+AGY's scope is `gemini`, not `all`. An AGY login gets no worker without a
+guard: only the guard says that the scope holds the model. The coordinator's
+build needs #3466 for this. The first landing does not.
+
+## Health
 
 `doctor [--json]` reports local checks and aggregates health for staged
 units. Run it on the hub for service health. Missing or malformed reports
@@ -178,6 +488,123 @@ The separate bridge usage probe runs as the login user outside the turn
 sandbox. It requires available buckets and observations no older than five
 minutes. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
+
+## First landing
+
+`install landing FILE`, run as root, is the owner's one step for v3's first
+landing (#2426, #3266). It works on a hub that already runs. All checks come
+first, and a refusal there has changed nothing.
+
+The hub stops for a snapshot, so the v3 services must be stopped and disabled
+before the first run, and before a run that changes the hub. It is one of the
+checks. The command starts those that its file names. Start the others again
+yourself.
+
+**First condition: v2's landings are stopped until the command has ended.** It
+cannot see v2's landing lease. Before the restart, and before the services start,
+it compares `main` of each repository that the adaptor watches with where it was
+at the beginning. If one has moved it stops.
+
+Then, in this order:
+
+1. The landing rules and the receiver program, owned by root.
+2. A snapshot of the hub and of the forge's database, checked against that hub's
+   own record of buckets. Then the hub's upgrade, which gives `receiver` its key
+   and empty bucket. Then a snapshot again. The hub stops for a moment for each.
+3. If the forge sends no webhook to its own host: `loopback` joins
+   `[webhook] ALLOWED_HOST_LIST` in its settings, beside what is there, after a
+   copy to `/etc/hgl-v3/app.ini.before`. Then one restart, once the forge runs
+   no push or merge. The forge must answer, take a push, and still let everyone
+   write who may push `main`. If not, the earlier settings come back.
+4. On the forge: a user for the lander and one for the adaptor, what each may do
+   in the named repositories, their tokens, the webhook and its secret.
+5. The services are staged.
+6. The receiver's key, settings and two Git hooks (#3248, #3255). Before that the
+   receiver is asked, in a trial, about a push to a branch and one to `main` by
+   each user who may push `main` today. If it would stop one, nothing changes.
+   Only after the hooks may the v3 lander push `main`.
+7. The services start, the lander first. Each must report its health.
+
+It says what it made and where, never a secret. Run again, it makes only what is
+missing. It replaces no other user, file or hook. It reads and writes no file of
+v2, and asks nothing. Root itself writes steps 1 to 3. The rest runs as the v3
+service user or as the forge's user, and secrets pass between them on pipes.
+
+`install landing FILE --undo` first takes the lander's right to push `main`
+away, then the hooks. Then it puts the copy of the forge's settings back, with one
+restart, unless they have changed since: then they stay, and it says so. Users,
+tokens, webhook and services stay. If the forge
+does not answer, the hooks stay too. To take them off by hand, stop the v3
+lander, remove `hooks/reference-transaction` in the repository's directory and
+then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
+
+```toml
+account = "v3"                      # the v3 service login
+policy = "/etc/hgl-v3/landing.toml" # the default
+health_wait = "60s"                 # the default, for each service and the forge
+step_wait = "10m"                   # the default, for each step
+
+[landing]                           # the reviewed landing rules
+path = "/reviewed/landing.toml"
+sha256 = "..."
+
+[snapshot]                          # made if missing, better on another disk
+dir = "/var/backups/hgl-v3"         # the default
+
+[forge]
+adaptor = "v3-forge"                # the default: the adaptor's user
+
+[program.lander]                    # as for `install stage`
+includes = ["hgl-ai#2410/evt-made"] # once verified, see "First start beside v2"
+path = "/reviewed/hgl-ai-lander"
+sha256 = "..."
+manifest = "/reviewed/lander/unit.toml"
+[program.lander.settings.forge]
+url = "https://forge.example/{repo}.git"
+credential = "~/example/lander.auth" # made here
+
+[program.forge]                     # and [program.rules], ...
+path = "/reviewed/hgl-ai-forge"
+sha256 = "..."
+manifest = "/reviewed/forge/unit.toml"
+[program.forge.settings]
+secret_file = "~/example/hook.secret" # made here
+token_file = "~/example/forge.token"  # made here
+# url, events, api_base, owner, repositories, ... as units/forge has them
+
+[receiver]
+path = "/reviewed/hgl-ai-forge"
+sha256 = "..."
+lander = "v3-lander"                # the v3 lander's own user on the forge
+repositories = ["owner/name"]       # where v3 lands: one first, more later
+service = "forgejo.service"         # the default
+# root, database and state come from the forge's settings unless given
+[receiver.settings]                 # further [receiver] settings, such as waits
+```
+
+- **Administrator.** For users, protection and webhooks each run, also `--undo`,
+  makes one administrator of its own on the forge, `hgl-v3-tmp-...`, with one token
+  (`read:user,write:repository`). At the end, also after a failure or a signal, it
+  deletes that user, and the token goes with it. Name and token are in a 0600 file,
+  `.hgl-v3-admin-token` beside the forge's database, until then. A run that was
+  killed leaves both to the next one, which deletes them first. The last line says
+  that they are gone, or names what is left.
+- **Rights.** Both users are restricted: they see only the repositories they are
+  given. The lander's token may only write repositories. The adaptor's may only
+  read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
+  file and run the command again. Remove the old token on the forge.
+- **Needed first.** The v3 user can read `landing.path` and each program,
+  manifest and credential that the file names. `main` protected with named users, and any other credential that
+  the settings name, such as the mirror's. What is missing is named.
+- **v2.** The list of users who may push `main` gets one more name. v2's own checks
+  of that list expect its lander alone and report the difference, and its
+  `forge provision` takes the name away again. v2 needs a setting for it first.
+- **Limits.** Forgejo on SQLite only. The lander is not started if the hub no longer
+  holds its first event (14 days, #2426). The
+  lander's build must save when `EVT` was made and compare it at each start and
+  judgement (#2410, comment 122886, item 1). `includes` is the reviewer's
+  statement of that: without it the command refuses before its first change, but
+  it cannot see it in the build. `--undo` does not ask for it.
 
 ## Host changes
 
@@ -259,6 +686,12 @@ the effective `WorkingDirectory`, INI work path, TCP listener, web URL
 and database type. Set `WorkingDirectory` to `data_dir`. The check refuses
 root changes, bind mounts and other unsupported filesystem mappings.
 Use a static service user other than `root` or UID 0.
+The same holds for `Group` and each of `SupplementaryGroups`.
+`Environment` may set `FORGEJO_WORK_DIR` or `GITEA_WORK_DIR` to exactly
+`data_dir`, but no other `FORGEJO_*` or `GITEA_*` variable.
+`EnvironmentFile`, `PassEnvironment`, `ExecCondition`, `ExecStartPre`,
+`ExecStartPost`, `ExecReload`, `ExecReloadPost`, `ExecStop` and
+`ExecStopPost` must be absent or reset to empty.
 The check considers `PrivateTmp`, `ProtectHome`,
 `ProtectSystem` and explicit mounts. The binary must remain executable,
 the config visible and the work directory writable. With the v2
@@ -277,6 +710,23 @@ for the file, its parent and the journal, WAL and shared-memory files.
 Relative database paths start at the work directory. Use a plain file path.
 After INI interpolation, a percent sign or a leading `//` in the database
 path requires manual review. Use literal spaces in filenames.
+
+The service must be able to read each secret file that it uses, and to
+write each directory inside `data_dir` that a setting names and Forgejo
+uses. The check compares these paths with the unit's mount rules and names
+the setting that fails. It resolves them as Forgejo 15 does:
+
+- `[repository] ROOT`, `[server] APP_DATA_PATH`, `[log] ROOT_PATH` and the
+  indexer paths start at the work path. An indexer path counts only for a
+  `bleve` indexer that is on.
+- Attachments, LFS, avatars, archives, packages and Actions files start at
+  `APP_DATA_PATH`, or at the path of the `[storage]` or `[storage.*]`
+  section that they use. `LFS_CONTENT_PATH` and the avatar paths of
+  `[picture]` stand in for the `PATH` of their own section. Storage that is
+  off or remote is left out. A storage type that Forgejo refuses fails,
+  also for storage that is off.
+- A secret file has the escaped spelling of its URI as its name, so `%20`
+  is three characters. A character that Forgejo would escape itself fails.
 
 The install lock, sign-in and closed registration including OpenID are
 required. Supply each required secret once, either as a nonempty value or
@@ -306,17 +756,22 @@ separately before live use.
 
 The local archive checks, dump age and SQLite integrity check come from
 v2 `forge/backup.rs` at the revision above. Use a frozen 0700 staging
-directory containing only the cold `store/` and one Forgejo capture.
-Use the v2 SQLite `.backup` output `forge.db` with optional `app.ini`
-(both 0600), or the existing 0600 `forge.zip` format. The SQLite path
-requires `sqlite3` and checks the repository table and database integrity
-read-only. ZIP contents are opaque. Keep the original dump modification
-time. Prepare the two halves together while writes are quiescent.
+directory containing only the cold `store/` and one Forgejo capture. Use
+the v2 SQLite `.backup` output `forge.db` with optional `app.ini` (both
+0600), or the existing 0600 `forge.zip` format. The SQLite path requires
+`sqlite3` and checks the repository table and database integrity
+read-only, however long that takes. ZIP contents are opaque. Keep the
+original dump modification time. Prepare the two halves together while
+writes are quiescent.
 
 1. Run `install backup SRC DEST` with an empty private destination on an
    operator-mounted off-host volume. Keep the printed manifest SHA-256
    separately. The manifest commits last. Discard an interrupted destination
    and retry in a fresh empty directory.
+   With the hub's own record, `install buckets` as the v3 user, in a 0600 file
+   `buckets`, the store is checked against that hub's buckets, else against
+   today's contracts. After a restore of such a store, put that file in place of
+   `nats/buckets`. The next `apply` then makes only the buckets that are new.
 2. Run `doctor backup DEST MANIFEST_SHA256 [--max-age-secs SECS] [--json]`
    directly against the mounted copy. This checks the inventory, file
    digests and original dump age without connecting to a service. The
@@ -333,7 +788,7 @@ repository mirrors, credential recovery and a full service rehearsal.
 
 Run `sh ci/v3-gate.sh install` from the checkout. Integration runs real
 programs, played peers and disposable local JetStream servers, including
-both 10100 conflicts, interrupted retirement, a late pull across restart and
+v3's hub beside a stand-in of v2's, both 10100 conflicts, interrupted retirement, a late pull across restart and
 connection loss during checks. When the recipe supplies `install-tests.tar`,
 the integration harness also runs the packed `tests.toml` steps in a fresh
 directory with four test threads. No live host setup.

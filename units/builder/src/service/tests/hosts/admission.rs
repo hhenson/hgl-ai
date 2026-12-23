@@ -153,6 +153,35 @@ async fn a_named_role_build_keeps_its_bridge_default() {
     service.stop().await.unwrap();
 }
 
+/// The tester would refuse the build's event, and its asker wait for good.
+#[tokio::test(start_paused = true)]
+async fn a_test_named_twice_is_refused_before_the_build_is_accepted() {
+    let (memory, _) = fleet();
+    let linux = Site::new(&memory, LINUX).await;
+    let service = linux.serve().await;
+    let bridge = memory.connect("bridge.host-b");
+    for (purpose, steps, why) in [
+        ("iterate", json!(["unit", "unit"]), "named twice"),
+        ("custom", json!(["a", "unit", "a"]), "named twice"),
+        ("iterate", json!([]), "no steps requested"),
+    ] {
+        let mut draft =
+            ready(FIRST).id(format!("ask-{purpose}-{}", steps.as_array().unwrap().len()));
+        draft.body["purpose"] = purpose.into();
+        draft.body["test"] = json!({"steps":steps});
+        if purpose == "custom" {
+            draft.body["for"] = SECOND.into();
+        }
+        let until = bridge.clock().now() + chrono::Duration::seconds(30);
+        let answer = reply(bridge.request(draft, until).await);
+        assert_eq!(answer.body["state"], "refused", "{steps}");
+        let reason = answer.body["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        assert!(records(linux.h.as_ref()).await.unwrap().is_empty());
+    }
+    service.stop().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn unknown_and_wrong_platform_steps_are_request_errors() {
     let (memory, _) = fleet();
@@ -273,8 +302,11 @@ impl Admin for Activation {
     fn remove_place(&self, _: &str) -> Result<Value> {
         unreachable!()
     }
-    fn refresh(&self, unit: &str) -> Result<()> {
-        assert_eq!(unit, "demo");
+    fn refresh(&self, repo: &str, unit: &str) -> Result<()> {
+        assert!(matches!(
+            (repo, unit),
+            ("hgl-ai", "demo") | ("hgl_std", "repository")
+        ));
         Ok(())
     }
 }
@@ -309,6 +341,14 @@ async fn activation_requires_the_addressed_host_and_only_shares_unit_files() {
             address == Some(LINUX) && item == Some(LINUX)
         );
     }
+    // Another repository's recipe is named with it.
+    ask.env.host = Some(LINUX.into());
+    let item = json!({"id":"repository","repo":"hgl_std","host":LINUX});
+    ask.body["item"] = item;
+    let ov = serde_json::from_value(ask.body.clone()).unwrap();
+    let change = worker.way(site.h.clone(), &ask, &ov).await.unwrap();
+    let after = json!({"repo":"hgl_std","unit":"repository"});
+    assert_eq!(change.after, Some(after));
     worker.share_placements(h, None).await.unwrap();
     let prefix = format!("doc.builder.placement.{head}.");
     assert_eq!(

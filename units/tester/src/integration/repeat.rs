@@ -4,14 +4,27 @@ use hgl_ai_kit::{Hub, Running};
 use std::sync::Arc;
 
 use crate::cut;
+mod askers;
+mod builds;
 mod converge;
+mod errors;
 mod lineage;
 mod overrides;
+mod progress;
+mod rehearsals;
 mod replay;
 mod requests;
 mod unskip;
 
 async fn pack(p: &Player) -> (Value, tokio::task::JoinHandle<()>) {
+    pack_with(p, BTreeMap::new()).await
+}
+
+/// `own` holds files that one build has in place of the shared ones, by `BUILD:PATH`.
+async fn pack_with(
+    p: &Player,
+    own: BTreeMap<String, Vec<u8>>,
+) -> (Value, tokio::task::JoinHandle<()>) {
     let recipe = b"repo='demo'
 unit='builder'
 [[step]]
@@ -40,10 +53,11 @@ parser='cargo'
     p.connect("builder")
         .doc_create(
             &format!("doc.builder.build.{}", b["id"].as_str().unwrap()),
-            b.clone(),
+            build_doc(p, &built),
         )
         .await
         .unwrap();
+    let files = files.into_iter().chain(own).collect();
     (built, builder(p, files).await)
 }
 
@@ -193,10 +207,15 @@ async fn uncertain_fresh_reserves_the_id_until_the_leader_decides_the_replay() {
 }
 
 async fn deliver_build(p: &mut Player, service: &mut Running, built: &Value) {
-    let place = p.give_raw("evt.builder.built.v1", built).unwrap();
+    deliver(p, service, "evt.builder.built.v1", built).await;
+}
+
+async fn deliver(p: &mut Player, service: &mut Running, contract: &str, event: &Value) {
+    let place = p.give_raw(contract, event).unwrap();
     let status = service
-        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place))
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == &place) || s.stuck.is_some())
         .await;
+    assert_eq!(status.stuck, None);
     assert_eq!(status.handled.last().unwrap().2, Handled::Done);
 }
 
@@ -213,7 +232,7 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
     // operation is available, even during restart and task cleanup.
     let start = || async {
         let cfg = serde_json::from_value(json!({
-            "host":"test-a", "root":dir.path(), "contracts":"unused",
+            "host":"test-a", "root":dir.path(), "contracts":e.roots()[0],
             "tree":dir.path().join("unavailable")
         }))
         .unwrap();
@@ -237,7 +256,7 @@ async fn packed_gate_needs_no_tree_and_keeps_logs_until_task_close() {
     drop(tester);
     server.abort();
 
-    crate::lane::prune_logs(&dir.path().join("logs"), 0);
+    crate::lane::prune_logs(dir.path(), 0);
     let (w, tester) = start().await;
     let mut log = fixture(&p, "req.tester.log.v1", "step.json");
     log["body"]["id"] = id.into();
@@ -362,7 +381,7 @@ async fn renewed_again_returns_the_first_custom_run_after_ack_and_restart() {
     let h = p.connect("tester");
     let (built, server) = pack(&p).await;
     let original = requests::custom(&p, &built);
-    let mut old = crate::plan::request(h.as_ref(), "test-a", &message(&original))
+    let mut old = crate::plan::request(h.as_ref(), &lane(dir.path()), &message(&original))
         .await
         .unwrap();
     old["status"] = "not-run".into();

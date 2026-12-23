@@ -1,10 +1,18 @@
 #!/bin/sh
 # The gate of a v3 change (hgl-ai#2382; hgl-ai#2379, section 3) until v3's own
 # builder and tester gate it. The `v3` and `v3-hub` steps of recipes/hgl-ai.toml
-# run it, for pull requests only. units/README.md states the rules it holds.
+# run it, for pull requests only: format, clippy and the unit tier. The nightly and the
+# release run the integration tier, by the steps `v3-integration`, `v3-hub-integration`
+# and `v3-landing-integration` (hgl-ai#3362). units/README.md states the rules it holds.
 #
 #   sh ci/v3-gate.sh [--hub]         the change, against its merge base
 #   sh ci/v3-gate.sh [--hub] NAME    one target: `contracts`, `kit` or a unit
+#   sh ci/v3-gate.sh --integration [--hub] [NAME]
+#                                    the integration tier of the kit and every unit, or
+#                                    of one. It judges no change and needs no base.
+#   sh ci/v3-gate.sh --integration --hub landing
+#                                    the real lander with the real receiver (hgl-ai#3358)
+#   sh ci/v3-gate.sh --hub landing   format and clippy of that test, which no unit holds
 #   sh ci/v3-gate-test.sh            fixture proof for unit recipes
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
@@ -17,6 +25,19 @@
 # and the contracts' files are `hgl-ai-ci v3-locks` and `v3-contracts`
 # (crates/ci/src/v3.rs). HGL_AI_CI names a built hgl-ai-ci to run in place of
 # `cargo run -p hgl-ai-ci` (its tests set it).
+# In a build (HGL_AI_BUILD_ID and HGL_AI_BUILD_DIR), a second attempt runs only the
+# targets that have not passed (hgl-ai#3322); the file checks run every time.
+# Targets run side by side, HGL_AI_V3_AT_ONCE of them (default 4; 1 is one by one). Each has
+# its own CARGO_TARGET_DIR, v3-targets/<target> in the caller's, since two units may build a
+# program of one name (hgl-ai#3504). They share one CARGO_BUILD_BUILD_DIR, so nothing is
+# compiled twice, their builds take turns and their tests overlap, each with
+# HGL_AI_V3_TEST_SHARE percent (default 50) of RUST_TEST_THREADS. Each target's output is
+# printed whole when it ends. The units' release builds are at optimisation level
+# HGL_AI_V3_RELEASE_OPT (0 to 3, default 0): the gate proves that they build, and runs none.
+# A test program that writes nothing for HGL_AI_V3_TEST_SILENCE_SECONDS (default 300, 0 for
+# no limit) is stopped by ci/v3-silence.rs. That fails its unit, by the test that was
+# running; the other units still run. Doc tests have no such limit: rustdoc runs each merged
+# example in a process of its own only without a runner (hgl-ai#3583).
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -27,10 +48,12 @@ usage() {
 }
 
 hub=0
+integration=0
 name=
 for arg in "$@"; do
   case $arg in
     --hub) hub=1 ;;
+    --integration) integration=1 ;;
     -*) usage "unknown option $arg" ;;
     *)
       [ -z "$name" ] || usage "name one target at most"
@@ -45,8 +68,10 @@ list=ci/v3-hub-units.txt
 [ -f "$list" ] || usage "$list is missing"
 
 failed=
+fail_file=
 fail() {
   printf 'v3-gate: FAIL %s\n' "$*" >&2
+  [ -z "$fail_file" ] || printf '  %s\n' "$*" >>"$fail_file"
   failed="$failed
   $*"
 }
@@ -97,7 +122,9 @@ listed() { matches -qxF "$1" "$scratch/hub"; }
 in_run() {
   if listed "$1"; then [ "$hub" = 1 ]; else [ "$hub" = 0 ]; fi
 }
-step_of() { if listed "$1"; then echo v3-hub; else echo v3; fi; }
+tier=
+[ "$integration" = 0 ] || tier=-integration
+step_of() { if listed "$1"; then echo "v3-hub$tier"; else echo "v3$tier"; fi; }
 # The units of the tree, by their tracked files, into $scratch/units.
 git ls-files -z units >"$scratch/files.z" || die "cannot list the tracked files of units/"
 lines_of "$scratch/files.z" "$scratch/files"
@@ -146,12 +173,21 @@ base=
 : >"$scratch/selected"
 # Once units/checks exists, it holds the change and lock rules, for every run.
 checked=
-[ ! -f units/checks/Cargo.toml ] || checked=1
+[ "$integration" = 1 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
 
+# integration/landing: the test of two units together. A run of the integration tier leaves
+# it to its own step; the gate lints it where it or what it builds against changed.
+landing=0
 if [ -n "$name" ]; then
   case $name in
+    landing)
+      [ "$hub" = 1 ] || usage "landing needs --hub"
+      [ -f integration/landing/Cargo.toml ] || usage "no integration/landing (no Cargo.toml)"
+      landing=1
+      ;;
     contracts | kit)
-      [ "$hub" = 0 ] || usage "$name is gated by the v3 step, without --hub"
+      [ "$hub" = 0 ] || usage "$name is gated by the v3$tier step, without --hub"
+      [ "$integration$name" != 1contracts ] || usage "contracts has no integration tier"
       if [ "$name" = kit ]; then
         [ -f kit/Cargo.toml ] || usage "no kit (no kit/Cargo.toml)"
         kit=1
@@ -168,6 +204,10 @@ if [ -n "$name" ]; then
       ;;
   esac
   say "target $name; the change rule is not judged for a named target"
+elif [ "$integration" = 1 ]; then
+  say "the integration tier of every target; no change is judged"
+  [ "$hub" = 1 ] || kit=1
+  tree_units >"$scratch/selected" || die "cannot read the units"
 else
   # The base is the merge base with HGL_AI_STRUCTURE_BASE if set, else with origin/main,
   # read as a commit. Unlike the `structure` step, it never falls back to main: an
@@ -240,9 +280,15 @@ else
       esac
     done
   fi
-  # Unit build scripts and tests read contracts across directories (#2826).
-  # Select every unit before splitting the two steps, even on a deletion.
+  if [ -f integration/landing/Cargo.toml ] &&
+    { [ "$contracts$kit" != 00 ] || matches -q '^integration/landing/' "$scratch/changed"; }; then
+    landing=1
+  fi
+  # Unit build scripts and tests read contracts across directories (#2826), and so do
+  # the kit's own readers of them (#2969). Select the kit and every unit before
+  # splitting the two steps, even on a deletion.
   if [ "$contracts" = 1 ] || [ "$kit" = 1 ]; then
+    kit=1
     tree_units >"$scratch/selected" || die "cannot read the units"
   fi
   if [ "$contracts" = 1 ] && [ ! -d contracts ]; then
@@ -263,6 +309,9 @@ if [ "$hub" = 1 ]; then
   [ "$kit" = 0 ] || say "kit: gated by the v3 step; here each hub unit builds against it"
   contracts=0
   kit=0
+elif [ "$landing" = 1 ]; then
+  say "landing: gated by the v3-hub step"
+  landing=0
 fi
 gated=
 for unit in $units; do
@@ -279,6 +328,7 @@ targets=
 [ "$contracts" = 0 ] || targets="$targets contracts"
 [ "$kit" = 0 ] || targets="$targets kit"
 for unit in $gated; do targets="$targets units/$unit"; done
+[ "$landing" = 0 ] || targets="$targets landing"
 say "gates:${targets:- nothing}"
 
 # A tool that a test needs and the builder lacks fails by name.
@@ -286,6 +336,7 @@ tools=
 [ -z "$targets" ] && [ -z "$checked" ] || tools=cargo
 [ "$kit" = 0 ] && [ -z "$gated" ] || tools="$tools nats-server"
 [ "$hub" = 0 ] || [ -z "$gated" ] || tools="$tools forgejo node npm"
+[ "$landing$integration" != 11 ] || tools="$tools nats-server forgejo sqlite3"
 for tool in $tools; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing tool $tool, which the v3 targets need"
 done
@@ -314,7 +365,7 @@ verify_recipe() {
     die "$path: recipe changed"
 }
 for unit in $gated; do
-  if stub_unit "$unit"; then continue; fi
+  if [ "$integration" = 1 ] || stub_unit "$unit"; then continue; fi
   recipes="$recipes $unit"
   if [ -n "$name" ]; then
     path=units/$unit/recipe.toml
@@ -338,7 +389,7 @@ if [ -n "$checked" ]; then
   fi
   checks units
   checks literals
-else
+elif [ "$integration" = 0 ]; then
   locks=
   [ "$kit" = 0 ] || locks=" kit/Cargo.lock"
   for unit in $gated; do locks="$locks units/$unit/Cargo.lock"; done
@@ -350,24 +401,112 @@ else
 fi
 stop_on_failure
 
+# The builder runs a failed step again in the same build and checkout. A target's pass is
+# kept in the build directory, and counts only for the same build, tree and base with no
+# file changed. A named target takes the working copy, so it neither reads nor keeps one.
+passes=
+pass_key=
+unchanged() {
+  changes=$(git --no-optional-locks status --porcelain --untracked-files=normal) && [ -z "$changes" ]
+}
+if [ -z "$name" ] && [ -n "${HGL_AI_BUILD_ID:-}" ] && [ -d "${HGL_AI_BUILD_DIR:-}" ]; then
+  tree=$(git rev-parse --verify 'HEAD^{tree}') || die "cannot read the tree of HEAD"
+  if ! unchanged; then
+    say "the checkout differs from HEAD: every target runs, and no pass is kept"
+  elif mkdir -p "$HGL_AI_BUILD_DIR/v3-gate-passed$tier/units"; then
+    # Each tier has its own: one build may run both.
+    passes=$HGL_AI_BUILD_DIR/v3-gate-passed$tier
+    pass_key="$HGL_AI_BUILD_ID $tree $base"
+  else
+    say "cannot keep passes in $HGL_AI_BUILD_DIR: every target runs"
+  fi
+fi
+# Runs a target's command, unless the target passed in an earlier attempt.
+target() {
+  goal=$1
+  shift
+  if [ -n "$passes" ] && [ -f "$passes/$goal" ] &&
+    [ "$(cat "$passes/$goal")" = "$pass_key" ]; then
+    say "$goal: passed in an earlier attempt of build $HGL_AI_BUILD_ID at this tree; not run again"
+    return
+  fi
+  "$@"
+  if [ -n "$passes" ] && [ -z "$failed" ] && unchanged; then
+    printf '%s\n' "$pass_key" >"$passes/$goal" || say "$goal: cannot keep its pass"
+  fi
+}
+
 run() {
   dir=$1
   shift
   say "$dir: $*"
   (cd "$dir" && "$@") || fail "$dir: $*"
 }
+run_tests() {
+  dir=$1
+  shift
+  say "$dir: $*"
+  (cd "$dir" && watched "$@") || fail "$dir: $*"
+  silent_tests "$dir"
+}
+# A command that runs tests, under the limit on their silence.
+watched() {
+  if [ -n "$silence" ]; then
+    HGL_AI_V3_SILENT_FILE=$scratch/silent-$key
+    RUSTDOC=$scratch/rustdoc
+    export HGL_AI_V3_SILENT_FILE RUSTDOC "$silence_var=$silence"
+  fi
+  "$@"
+}
+# Names each test that was stopped, as `integrate` names one that failed.
+silent_tests() {
+  [ -f "$scratch/silent-$key" ] || return 0
+  while IFS= read -r red; do fail "$1: $red"; done <"$scratch/silent-$key"
+  rm "$scratch/silent-$key" || die "cannot remove the list of silent tests"
+}
+# The unit tier. Clippy with every feature keeps the integration tier compiling.
 tests() {
-  run "$1" cargo test --locked
-  run "$1" cargo test --locked --features integration
+  run "$1" cargo clippy --all-targets --all-features --locked -- -D warnings
+  run_tests "$1" cargo test --locked
 }
 gate() {
   run "$1" cargo fmt --check
   run "$1" cargo clippy --all-targets --locked -- -D warnings
   tests "$1"
 }
+# A test command of the integration tier. Every test program runs, and each test that
+# fails is named on a line of its own: a nightly's issue takes the unit and the test from
+# these lines (hgl-ai#3362).
+integrate() {
+  dir=$1
+  shift
+  say "$dir: $*"
+  : >"$scratch/status-$key"
+  { (cd "$dir" && watched "$@") 2>&1; echo $? >"$scratch/status-$key"; } | tee "$scratch/output-$key"
+  [ "$(cat "$scratch/status-$key")" != 0 ] || return 0
+  fail "$dir: $*"
+  silent_tests "$dir"
+  sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$scratch/output-$key" >"$scratch/red-$key.all" ||
+    die "$dir: cannot read the test output"
+  # With --nocapture the result is not on the test's line: the list at the end names it.
+  [ -s "$scratch/red-$key.all" ] ||
+    sed -n '/^failures:$/,/^test result:/s/^    \([A-Za-z_][A-Za-z0-9_:]*\)$/\1/p' \
+      "$scratch/output-$key" >"$scratch/red-$key.all" || die "$dir: cannot read the test output"
+  sorted "$scratch/red-$key.all" "$scratch/red-$key"
+  while IFS= read -r red; do fail "$dir: test $red"; done <"$scratch/red-$key"
+}
+integrate_unit() {
+  mkdir -p "$HGL_AI_BUILD_DIR" || die "cannot make the build directory of $1"
+  integrate_target "$1"
+}
+integrate_target() { integrate "$1" cargo test --locked --no-fail-fast --features integration; }
+gate_landing() {
+  run integration/landing cargo fmt --check
+  run integration/landing cargo clippy --all-targets --locked -- -D warnings
+}
 
 # Give Cargo one package identity per checkout. The locked manifest is the
-# only generated input. Publish changes atomically for concurrent gate lanes.
+# only generated input. Publish changes atomically for concurrent gate runs.
 prepare_runner() {
   runner=$root/target/v3-gate
   mkdir -p "$runner" &&
@@ -392,7 +531,6 @@ gate_unit() {
     *" $1 "*) verify_recipe "$1" ;;
     *) if [ -n "${HGL_AI_CI:-}" ]; then gate "units/$1"; else tests "units/$1"; fi; return ;;
   esac
-  [ -n "${runner:-}" ] || prepare_runner
   say "units/$1: recipe.toml"
   if cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- "$1" "$scratch/$1.toml" &&
     [ -d "$HGL_AI_BUILD_DIR" ]; then
@@ -402,21 +540,207 @@ gate_unit() {
   fi
 }
 
-if [ "$contracts" = 1 ]; then
-  if [ -f kit/tests/contracts.rs ]; then
-    run kit cargo test --locked --test contracts
+gate_contracts() {
+  if [ "$kit" = 1 ] && [ -f kit/tests/contracts.rs ]; then
+    say "contracts: judged by the kit's tests"
+  elif [ -f kit/tests/contracts.rs ]; then
+    run_tests kit cargo test --locked --test contracts
   elif [ -n "$checked" ]; then
     say "contracts: judged by units/checks"
   else
     say "contracts: each schema and example parses; each contract has ok and bad examples"
     ci v3-contracts --root "$root" || fail "contracts"
   fi
+}
+
+# The value of a setting from 1 to 100, or its default, into $figure.
+figure() {
+  figure=$2
+  case $figure in
+    [1-9] | [1-9][0-9] | 100) ;;
+    *)
+      say "$1=$figure is not a number from 1 to 100: the default, $3, is used"
+      figure=$3
+      ;;
+  esac
+}
+figure HGL_AI_V3_AT_ONCE "${HGL_AI_V3_AT_ONCE:-4}" 4
+at_once=$figure
+# The builds take turns, so each uses every job of the step. The tests overlap, and wait
+# about half of their time: each target gets this share of the step's test threads.
+figure HGL_AI_V3_TEST_SHARE "${HGL_AI_V3_TEST_SHARE:-50}" 50
+test_share=$figure
+[ "$at_once" -gt 1 ] || test_share=100
+case ${RUST_TEST_THREADS:-} in
+  '' | *[!0-9]*) threads= ;;
+  *)
+    RUST_TEST_THREADS=$(((RUST_TEST_THREADS * test_share + 99) / 100))
+    export RUST_TEST_THREADS
+    threads=", each with $RUST_TEST_THREADS test threads (HGL_AI_V3_TEST_SHARE=$test_share)"
+    ;;
+esac
+
+# Cargo's own setting for the release profile. The test tiers use the test profile.
+release_opt=${HGL_AI_V3_RELEASE_OPT:-0}
+case $release_opt in
+  [0-3]) ;;
+  *)
+    say "HGL_AI_V3_RELEASE_OPT=$release_opt is not a number from 0 to 3: the default, 0, is used"
+    release_opt=0
+    ;;
+esac
+CARGO_PROFILE_RELEASE_OPT_LEVEL=$release_opt
+export CARGO_PROFILE_RELEASE_OPT_LEVEL
+if [ "$release_opt" = 0 ]; then
+  # As Cargo's dev profile has: more parts compile side by side.
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 fi
-[ "$kit" = 0 ] || gate kit
+
+# The limit on a test program's silence, held by Cargo's runner for the host.
+silence=
+silence_var=
+silence_seconds=${HGL_AI_V3_TEST_SILENCE_SECONDS:-300}
+case $silence_seconds in
+  *[!0-9]* | 0?* | ??????*)
+    say "HGL_AI_V3_TEST_SILENCE_SECONDS=$silence_seconds is not a number from 0 to 99999: the default, 300, is used"
+    silence_seconds=300
+    ;;
+esac
+# The fixtures of units/checks and crates/ci copy this script alone, and run no test.
+if [ ! -f ci/v3-silence.rs ]; then
+  silence_note="no limit on a test's silence: no ci/v3-silence.rs"
+elif [ "$silence_seconds" = 0 ]; then
+  silence_note="no limit on a test's silence (HGL_AI_V3_TEST_SILENCE_SECONDS=0)"
+elif [ -n "$targets" ]; then
+  silence=$scratch/v3-silence
+  # Cargo splits the value at spaces.
+  case $silence in *' '*) die "$scratch: a space in the path; set TMPDIR, or HGL_AI_V3_TEST_SILENCE_SECONDS=0" ;; esac
+  rustc --edition 2024 -o "$silence" ci/v3-silence.rs || die "cannot compile ci/v3-silence.rs"
+  silence_var=$(rustc -vV) || die "cannot read the host of rustc"
+  silence_var=CARGO_TARGET_$(printf '%s\n' "$silence_var" | sed -n 's/^host: //p' | tr 'a-z.-' 'A-Z__')_RUNNER
+  # Cargo names the runner to rustdoc too. With one, rustdoc runs the merged doc examples in
+  # one process, and an example that exits 0 hides the rest: rustdoc never sees the runner.
+  cat >"$scratch/rustdoc" <<'RUSTDOC' && chmod +x "$scratch/rustdoc" || die "cannot write $scratch/rustdoc"
+#!/bin/sh
 runner=
-for unit in $gated; do
-  HGL_AI_BUILD_DIR="$scratch/build-$unit" CARGO_NET_OFFLINE=true gate_unit "$unit"
+for arg in "$@"; do
+  shift
+  if [ -n "$runner" ]; then
+    runner=
+  else
+    case $arg in
+      --test-runtool | --test-runtool-arg) runner=1 ;;
+      --test-runtool=* | --test-runtool-arg=*) ;;
+      *) set -- "$@" "$arg" ;;
+    esac
+  fi
 done
+exec rustdoc "$@"
+RUSTDOC
+  HGL_AI_V3_TEST_SILENCE_SECONDS=$silence_seconds
+  export HGL_AI_V3_TEST_SILENCE_SECONDS
+  silence_note="a test program is stopped after $silence_seconds s of silence (HGL_AI_V3_TEST_SILENCE_SECONDS)"
+fi
+
+# A target's own files in the scratch directory. A unit may be named as another target.
+key_of() {
+  case $1 in units/*) echo "unit-${1#units/}" ;; *) echo "$1" ;; esac
+}
+run_target() {
+  CARGO_TARGET_DIR=$programs/$key
+  export CARGO_TARGET_DIR
+  case $integration:$1 in
+    1:landing) target landing integrate integration/landing sh run.sh ;;
+    1:kit) target kit integrate_target kit ;;
+    0:contracts) target contracts gate_contracts ;;
+    0:kit) target kit gate kit ;;
+    0:landing) target landing gate_landing ;;
+    *)
+      HGL_AI_BUILD_DIR=$scratch/build-${1#units/}
+      CARGO_NET_OFFLINE=true
+      export HGL_AI_BUILD_DIR CARGO_NET_OFFLINE
+      if [ "$integration" = 1 ]; then
+        target "$1" integrate_unit "$1"
+      else
+        target "$1" gate_unit "${1#units/}"
+      fi
+      ;;
+  esac
+  [ -z "$failed" ]
+}
+# Takes the next target that no lane has taken, until none is left. Making the claim file
+# fails where it exists. Each target is a subshell, so nothing of it reaches the next.
+lane() {
+  for next in $targets; do
+    key=$(key_of "$next")
+    (set -C && : >"$scratch/claim-$key") 2>/dev/null || continue
+    echo "start $next"
+    (fail_file=$scratch/failed-$key && run_target "$next") >"$scratch/log-$key" 2>&1 </dev/null
+    echo "end $next $?"
+  done
+}
+lanes() {
+  count=0
+  while [ "$count" -lt "$at_once" ]; do
+    lane &
+    count=$((count + 1))
+  done
+  wait
+}
+# Prints each target as it ends, and writes what failed to a file: a pipe's reader is a
+# subshell. A stop ends the lanes, and then this prints what the rest had written.
+report() {
+  trap '' HUP INT TERM
+  ended=' '
+  while read -r event goal status; do
+    if [ "$event" = start ]; then
+      say "$goal: starts"
+      continue
+    fi
+    ended="$ended$goal "
+    key=$(key_of "$goal")
+    cat "$scratch/log-$key"
+    if [ "$status" = 0 ]; then
+      say "$goal: ends"
+    elif [ -s "$scratch/failed-$key" ]; then
+      cat "$scratch/failed-$key" >>"$scratch/failed"
+    else
+      echo "  $goal: ended with status $status" >>"$scratch/failed"
+    fi
+  done
+  for goal in $targets; do
+    case $ended in *" $goal "*) continue ;; esac
+    key=$(key_of "$goal")
+    [ ! -f "$scratch/log-$key" ] || cat "$scratch/log-$key"
+    echo "  $goal: did not end" >>"$scratch/failed"
+  done
+  : >"$scratch/reported"
+}
+
+# Cargo reads a relative directory from where it runs, and each target runs in its own.
+absolute() {
+  case $1 in /*) echo "$1" ;; *) echo "$root/$1" ;; esac
+}
+# The programs that Cargo hands out are named without their package: they are each target's
+# own. What it compiles is named by package, and is shared.
+programs=$(absolute "${CARGO_TARGET_DIR:-target}")
+CARGO_BUILD_BUILD_DIR=$(absolute "${CARGO_BUILD_BUILD_DIR:-$programs}")
+export CARGO_BUILD_BUILD_DIR
+programs=$programs/v3-targets
+
+runner=
+[ -z "$recipes" ] || prepare_runner
+[ -z "$recipes" ] || say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
+[ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
+[ -z "$targets" ] || say "$silence_note"
+[ -z "$targets" ] || say "programs in $programs/<target>, one build directory: $CARGO_BUILD_BUILD_DIR"
+lanes | report
+[ -f "$scratch/reported" ] || die "the targets' results were not read"
+if [ -s "$scratch/failed" ]; then
+  failed="
+$(cat "$scratch/failed")"
+fi
 for unit in $recipes; do verify_recipe "$unit"; done
 
 stop_on_failure

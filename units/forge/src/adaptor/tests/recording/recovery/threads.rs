@@ -4,7 +4,7 @@ mod evidence;
 mod refresh;
 
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const LIST: &str = "repos/Owner/alpha/pulls/40/reviews?limit=50";
+const LIST: &str = "repos/Owner/alpha/pulls/40/reviews?page=0";
 const COMMENTS: &str = "repos/Owner/alpha/pulls/40/reviews/10/comments";
 const ONE: &str = r#"[{"id":10,"comments_count":1}]"#;
 const ZERO: &str = r#"[{"id":10,"comments_count":0}]"#;

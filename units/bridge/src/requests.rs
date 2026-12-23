@@ -289,7 +289,11 @@ pub(super) async fn serve_replays(bus: Bus) -> Result<()> {
         let doc = tokio::select! {
             next = inbox.next() => next.context("replay mailbox closed")??,
             Some(done) = pending.next() => {
-                done?;
+                // The asker asks again where the hub was away.
+                match done {
+                    Err(e) if outage::away(&e) => tracing::warn!("a replay is not answered: {e}"),
+                    done => done?,
+                }
                 continue;
             }
         };
@@ -387,7 +391,7 @@ pub(super) async fn resume(
         if running == Some(event.turn.as_str()) {
             continue;
         }
-        let (bus, record, seat) = (bus.clone(), record.clone(), seat.to_owned());
+        let (bus, record, seat) = (bus.direct(), record.clone(), seat.to_owned());
         replays.spawn(async move {
             if let Err(e) = event.replay(&bus, &record, &seat).await {
                 tracing::warn!("event {} still pending: {e}", event.id);
@@ -403,11 +407,12 @@ pub(super) async fn resume(
             continue;
         }
         let id = ask["id"].as_str().context("missing request id")?.to_owned();
-        let (bus, record, seat) = (bus.clone(), record.clone(), seat.to_owned());
+        let (bus, record, seat) = (bus.direct(), record.clone(), seat.to_owned());
         replays.spawn(async move {
             match replay(&bus, &record, &seat, &id).await {
-                // A bind can move a worker while its draft is sent again.
-                Err(e) if e.is::<Unknown>() || seat::is_bound(&seat) => {
+                // A bind can move a worker while its draft is sent again. An
+                // outage leaves the draft, and a beat sends it again.
+                Err(e) if e.is::<Unknown>() || outage::away(&e) || seat::is_bound(&seat) => {
                     tracing::warn!("{e}");
                     Ok(())
                 }

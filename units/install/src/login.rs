@@ -1,7 +1,7 @@
 use crate::{
-    client::{Host, Login, Settings},
+    client::{Host, Limits, Login, Settings},
     files,
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, Output, RealSystem, System},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::adaptor::binding::account_ok;
@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::Stdio;
+use std::time::Duration;
 
 fn valid_user(s: &str) -> bool {
     !s.is_empty()
@@ -39,6 +40,26 @@ pub(crate) fn adaptor(host: &Host, settings: &Settings, user: &str, runtime: &st
             runtime,
         ])
         .bounded_output(1 << 20))
+}
+
+/// Ask the adaptor `cmd` a question that may run the vendor's CLI.
+pub(crate) fn ask(
+    system: &impl System,
+    cmd: &Cmd,
+    limits: Limits,
+    args: &[&str],
+) -> Result<Output> {
+    let seconds = limits.adaptor_seconds;
+    let out = system.run(
+        &cmd.clone()
+            .args(args.iter().copied())
+            .time_limit(Some(Duration::from_secs(seconds.into()))),
+    )?;
+    ensure!(
+        !out.timed_out,
+        "adaptor ran out of time after {seconds} s (limits.adaptor_seconds)"
+    );
+    Ok(out)
 }
 
 fn line(reader: &mut impl BufRead) -> Result<Option<Value>> {
@@ -132,7 +153,7 @@ pub fn install(
     if user != settings.user {
         crate::places::check(host, &cmd)?;
     }
-    let describe = RealSystem.run(&cmd.clone().args(["describe", "--json"]))?;
+    let describe = ask(&RealSystem, &cmd, settings.limits, &["describe", "--json"])?;
     ensure!(
         describe.ok() && !describe.stdout_invalid,
         "adaptor unavailable"
@@ -153,8 +174,12 @@ pub fn install(
                 "login collision"
             );
             if !reauth {
-                let usage =
-                    RealSystem.run(&cmd.clone().args(["usage", "--account", account, "--json"]))?;
+                let usage = ask(
+                    &RealSystem,
+                    &cmd,
+                    settings.limits,
+                    &["usage", "--account", account, "--json"],
+                )?;
                 let row = serde_json::from_str::<Value>(&usage.stdout).unwrap_or_default();
                 ensure!(
                     usage.ok()
@@ -230,4 +255,40 @@ pub fn root_script(bridge: &str, user: &str) -> Result<()> {
             .trim_end()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn an_adaptor_has_time_to_end_its_own_cli_and_an_expiry_says_so() {
+        struct Record(RefCell<Vec<Cmd>>, Output);
+        impl System for Record {
+            fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+                self.0.borrow_mut().push(cmd.clone());
+                Ok(self.1.clone())
+            }
+        }
+        let adaptor = Cmd::new("seat-x");
+        let args = ["usage", "--account", "one", "--json"];
+        let set = Limits { adaptor_seconds: 7 };
+        for (limits, seconds) in [(Limits::default(), 300), (set, 7)] {
+            let answered = Record(RefCell::default(), Output::success("{}"));
+            assert_eq!(
+                ask(&answered, &adaptor, limits, &args).unwrap().stdout,
+                "{}"
+            );
+            let limit = Duration::from_secs(seconds);
+            let expected = adaptor.clone().args(args).time_limit(Some(limit));
+            assert_eq!(answered.0.into_inner(), [expected]);
+            let expired = Record(RefCell::default(), Output::expired());
+            let error = ask(&expired, &adaptor, limits, &args).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("adaptor ran out of time after {seconds} s (limits.adaptor_seconds)")
+            );
+        }
+    }
 }

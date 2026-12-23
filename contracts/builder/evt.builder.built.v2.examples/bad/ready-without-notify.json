@@ -1,0 +1,53 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000180",
+    "kind": "evt.builder.built",
+    "v": 2,
+    "time": "20261218T164012Z",
+    "sender": "builder",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "ask": "req-0104-7c1e"
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261218-163500-4c2a19",
+    "repo": "demo",
+    "head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+    "host": "host-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "status": "pass",
+    "started_at": "20261218T163500Z",
+    "recipe_rev": 41,
+    "ended_at": "20261218T164010Z",
+    "wall_ms": 310000,
+    "log_dir": "",
+    "steps": [
+      {
+        "name": "fmt",
+        "status": "pass",
+        "wall_ms": 4000
+      },
+      {
+        "name": "compile",
+        "status": "pass",
+        "wall_ms": 290000
+      },
+      {
+        "name": "pack",
+        "status": "pass",
+        "wall_ms": 16000
+      }
+    ],
+    "purpose": "ready",
+    "unit": "demo",
+    "test": {
+      "release": true
+    }
+  }
+}

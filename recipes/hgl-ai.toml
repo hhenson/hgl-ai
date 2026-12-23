@@ -199,15 +199,20 @@ parser = "lines"
 needs = ["tool:cargo", "tool:git"]
 
 # The gate of a v3 change (hgl-ai#2382): `contracts/`, `kit/` and `units/<unit>/` are
-# packages beside the workspace, and no v2 step builds them. Pull requests only, so a
-# build of main, a nightly and a release run no v3. Skip only on proof that the checkout,
+# packages beside the workspace, and no v2 step builds them. Pull requests only; a nightly
+# and a release run v3's integration tier, by the steps after these two. Skip only on proof that the checkout,
 # its own recipe and its merge base all predate the script: deleting the script, or a
 # read that fails, fails the step.
 [[step]]
 name = "v3"
 # No HGL_AI_BASE_COMPARISON = "tree" here or in v3-hub: `units/checks change` finds a
 # batch's members by commit ancestry, so a pass holds for its base commit only (hgl-ai#2932).
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
+# HGL_AI_V3_AT_ONCE: how many targets the gate runs side by side; HGL_AI_V3_TEST_SHARE: the
+# percent of the step's test threads for each; HGL_AI_V3_RELEASE_OPT: the optimisation level
+# of the release builds, which no test runs; HGL_AI_V3_TEST_SILENCE_SECONDS: how long a test
+# program may write nothing before it is stopped, 0 for no limit (hgl-ai#3322). A new recipe
+# revision changes them for the next build. The gate's log names the figures in force.
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300", HGL_AI_V3_RELEASE_OPT = "0" }
 # The contracts, the kit and every unit that ci/v3-hub-units.txt does not list.
 on = ["pull-request"]
 run = """
@@ -234,14 +239,20 @@ platforms = ["linux", "macos"]
 paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
 cargo_group = "v3"
 parallel_safe = true
-memcap_gb = 16
+# A Mac's floor is 2 jobs, and with 2 the slower gate before hgl-ai#3322 took 53 minutes. On
+# Linux 9 jobs take 5.5 minutes and 119 take 5.0: 8 are enough at least, and 24 at most.
+memory_per_job_mib = 512
+job_budget_mib = 12288
+min_jobs = 8
+# Runs of one target at a time reached 16 GiB, their cap. Overlapped tests need more.
+memcap_gb = 24
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 
 [[step]]
 name = "v3-hub"
-env = { HGL_AI_REQUIRES_BASE = "fallback" }
+env = { HGL_AI_REQUIRES_BASE = "fallback", HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300", HGL_AI_V3_RELEASE_OPT = "0" }
 # The units of ci/v3-hub-units.txt, which run on the hub host only.
 on = ["pull-request"]
 run = """
@@ -265,14 +276,82 @@ else
 fi
 """
 platforms = ["linux"]
-paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
-cargo_group = "v3"
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*", "integration/landing/**"]
+# Its own Cargo outputs, so that it overlaps `v3`.
+cargo_group = "v3-hub"
 parallel_safe = true
-# Highest peak 10.31 GiB (Linux 10.31).
-memcap_gb = 14
+# Jobs as in `v3`.
+memory_per_job_mib = 512
+job_budget_mib = 12288
+min_jobs = 8
+# Highest peak 12.81 GiB (Linux 12.81), one target at a time.
+memcap_gb = 20
 time = "60m"
 parser = "lines"
 needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
+
+# v3's integration tier (hgl-ai#3362): tests that start programs or join units. The steps
+# above run format, clippy and the unit tier only. By hand for one head:
+# `hgl-ai build run --platform linux --steps v3-integration --head SHA`.
+# The gate names each failed test on a line of its own, and the nightly's issue takes the
+# unit and the test from these lines.
+[[step]]
+name = "v3-integration"
+# The kit and every unit that ci/v3-hub-units.txt does not list.
+# HGL_AI_V3_AT_ONCE and HGL_AI_V3_TEST_SHARE are as in `v3`.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --integration"
+platforms = ["linux", "macos"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3"
+parallel_safe = true
+# As `v3`, which ran this tier too.
+memory_per_job_mib = 512
+job_budget_mib = 12288
+min_jobs = 8
+memcap_gb = 24
+time = "60m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "v3-hub-integration"
+# The units of ci/v3-hub-units.txt, which run on the hub host only.
+env = { HGL_AI_V3_AT_ONCE = "4", HGL_AI_V3_TEST_SHARE = "50", HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --integration --hub"
+platforms = ["linux"]
+paths = ["contracts/**", "kit/**", "units/**", "ci/v3-*"]
+cargo_group = "v3-hub"
+parallel_safe = true
+# As `v3-hub`, which ran this tier too.
+memory_per_job_mib = 512
+job_budget_mib = 12288
+min_jobs = 8
+memcap_gb = 20
+time = "60m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:node", "tool:npm"]
+
+[[step]]
+name = "v3-landing-integration"
+env = { HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
+# The real lander with the real receiver, on a live Forgejo and hub (hgl-ai#3358). It
+# must have passed before the first live landing.
+on = ["nightly", "release"]
+run = "sh ci/v3-gate.sh --integration --hub landing"
+platforms = ["linux"]
+paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "ci/v3-*"]
+cargo_group = "v3-hub"
+parallel_safe = true
+memcap_gb = 16
+time = "30m"
+parser = "lines"
+patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
+needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
 
 [[step]]
 name = "test-time"

@@ -4,8 +4,12 @@
 use super::*;
 use crate::review_policy::{DEC14, DEC19};
 
+/// `text` with the writer's family counted at every stage, as v2 read these documents:
+/// the cases below are about the other conditions.
 fn doc(text: &str, revision: u64) -> PolicyDoc {
-    PolicyDoc::fixture(text, revision)
+    let stage = "[[rule.path.stage]]\n";
+    let counted = format!("{stage}writer_family_counts = true\n");
+    PolicyDoc::fixture(&text.replace(stage, &counted), revision)
 }
 
 fn known(v: &[&str]) -> Fact<Vec<String>> {
@@ -809,4 +813,163 @@ fn glob_diagnostics_are_bounded_redacted_and_one_line() {
     let mut exact = neon(1, "r7");
     exact.model = glob.into();
     assert!(line(&text, 1, &gpt_change(), &[exact, carbon(2, "r8")]).starts_with("holds"));
+}
+
+/// #3470: the document says per stage whether a family that wrote the change counts.
+#[test]
+fn a_stage_counts_the_writers_family_only_where_it_says_so() {
+    let text = |a: &str, b: &str| {
+        format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"sender\"]\nmain = \"any\"\n{a}\n\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"sender\"]\nmain = \"any\"\nafter = [\"a\"]\n{b}\n"
+        )
+    };
+    let (yes, no) = (
+        "writer_family_counts = true",
+        "writer_family_counts = false",
+    );
+    let receipts = [sol(1, "r3"), sol(2, "r5")];
+    let judged = |a: &str, b: &str, change: &Change| {
+        let doc = PolicyDoc::fixture(&text(a, b), 1);
+        let j = judge(Ok(&doc), change, &receipts);
+        let lacks = j.lacks_another_family(Ok(&doc));
+        (j, lacks)
+    };
+    for (a, b, missing) in [
+        ("", "", "a missing"),
+        (no, no, "a missing"),
+        (yes, "", "b missing"),
+        ("", yes, "a missing"),
+    ] {
+        let (j, lacks) = judged(a, b, &gpt_change());
+        let l = j.to_string();
+        assert!(l.contains(missing), "{l}");
+        assert!(
+            l.contains("reviewer family gpt is among writer families [gpt]"),
+            "{l}"
+        );
+        assert!(lacks, "{l}");
+        assert!(judged(a, b, &claude_change()).0.holds());
+    }
+    let (j, lacks) = judged(yes, yes, &gpt_change());
+    assert!(!lacks);
+    let Outcome::Holds { stages, .. } = &j.outcome else {
+        panic!("{j}");
+    };
+    // The record states the true family.
+    assert!(stages.iter().all(|t| t.family == "gpt"), "{j}");
+
+    // What the document excludes besides stays excluded, and the miss is not for
+    // the writer's family alone.
+    let named = format!("{yes}\nfamily_not_in = [\"authors\"]");
+    let (j, lacks) = judged(&named, yes, &gpt_change());
+    assert!(j.to_string().contains("family gpt is among authors"), "{j}");
+    assert!(!lacks);
+
+    // Without known authors no receipt is proved to be of another family.
+    let unread = Change {
+        authors: Fact::Unknown("ledger unread".into()),
+        ..gpt_change()
+    };
+    let (j, _) = judged(no, no, &unread);
+    assert!(
+        j.to_string().contains("authors not known (ledger unread)"),
+        "{j}"
+    );
+    assert!(judged(yes, yes, &unread).0.holds());
+}
+
+/// #3508: one stage that counts a writer's family says nothing of another reviewer.
+#[test]
+fn a_writer_counts_only_in_a_role_that_the_rule_judged_opens_to_it() {
+    let yes = "writer_family_counts = true\n";
+    let with = |more: &str| format!("{yes}{more}\n");
+    let (first, last) = ("worker.review.demo.12", "worker.review-b.demo.12");
+    let authors = with("family_not_in = [\"authors\"]");
+    let contributors = with("family_not_in = [\"contributors\"]");
+    let signers = with("family_not_in = [\"signers\"]");
+    let model = with("reviewer = { model = [\"gpt-6.2-*\"] }");
+    let astra = with("reviewer = { model = [\"*-astra\"] }");
+    let family = with("reviewer = { family = [\"gemini\"] }");
+    let effort = with("reviewer = { effort = [\"high\"] }");
+    for (a, b, seat, counts) in [
+        ("", "", first, false),
+        (yes, "", first, true),
+        (yes, "", last, false),
+        ("", yes, first, false),
+        ("", yes, last, true),
+        (&authors, yes, first, false),
+        (&authors, yes, last, true),
+        (&contributors, yes, first, false),
+        (&signers, "", first, true),
+        (&model, "", first, true),
+        (&astra, yes, first, false),
+        (&family, yes, first, false),
+        // The effort of this receipt is not known.
+        (&effort, "", first, false),
+        // No stage has these roles, and a stage's own id is not the first one's role.
+        (yes, yes, "worker.review-a.demo.12", false),
+        (yes, yes, "worker.review-alt.demo.12", false),
+        (yes, yes, "r3", false),
+        (yes, yes, "", false),
+    ] {
+        // The rule that does not match opens every stage.
+        let text = format!(
+            "[[rule]]\nid = \"other\"\nwhen = {{ repo = [\"other\"] }}\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"sender\"]\nmain = \"any\"\n{yes}\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"sender\"]\nmain = \"any\"\n{yes}\
+             [[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n\
+             [[rule.path.stage]]\nid = \"a\"\nproof = [\"sender\"]\nmain = \"any\"\n{a}\
+             [[rule.path.stage]]\nid = \"b\"\nproof = [\"sender\"]\nmain = \"any\"\n{b}"
+        );
+        let doc = PolicyDoc::fixture(&text, 1);
+        let r = sol(3, seat);
+        let j = judge(Ok(&doc), &gpt_change(), &[]);
+        let change = gpt_change();
+        assert_eq!(j.takes(Ok(&doc), &change, &r), counts, "{seat}: {a} / {b}");
+        assert!(!j.takes(Err("unread"), &change, &r));
+    }
+}
+
+/// #3526: every condition of a stage but those on another stage, whoever wrote.
+#[test]
+fn a_stage_of_the_rule_judged_takes_a_receipt_by_its_whole_selector() {
+    let seat = "worker.review.demo.12";
+    let high = || astra(3, seat, "high");
+    let low = || astra(3, seat, "low");
+    let delta = || Receipt {
+        carry: Carry::Delta,
+        ..high()
+    };
+    let stale = || Receipt {
+        main: MainFact::NotCarried("main changed a.rs".into()),
+        ..high()
+    };
+    for (stage, r, takes) in [
+        ("", low(), true),
+        ("reviewer = { effort = [\"high\"] }", high(), true),
+        ("reviewer = { effort = [\"high\"] }", low(), false),
+        ("reviewer = { model = [\"*-astra\"] }", high(), true),
+        ("reviewer = { model = [\"*-sol\"] }", high(), false),
+        ("reviewer = { family = [\"gemini\"] }", high(), false),
+        ("reviewer = { seat = [\"worker.review-*\"] }", high(), false),
+        ("reviewer = { runtime = [\"codex\"] }", high(), true),
+        ("reviewer = { runtime = [\"agy\"] }", high(), false),
+        ("", delta(), false),
+        ("carry = [\"delta\"]", delta(), true),
+        ("", stale(), false),
+        // The proof of this one is the sender's.
+        ("", sol(3, seat), false),
+    ] {
+        let text = format!(
+            "[[rule]]\nid = \"r\"\n[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"a\"\n\
+             proof = [\"bridge\"]\nmain = \"current\"\nwriter_family_counts = true\n{stage}"
+        );
+        let doc = PolicyDoc::fixture(&text, 1);
+        for change in [gpt_change(), claude_change()] {
+            let j = judge(Ok(&doc), &change, &[]);
+            assert_eq!(j.takes(Ok(&doc), &change, &r), takes, "{stage} {r:?}");
+        }
+    }
 }

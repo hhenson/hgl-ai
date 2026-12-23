@@ -32,11 +32,13 @@ if [ -n "$common" ] || [ -f protect-objects ]; then
   done
 fi
 profile=
+time=
 grant=
 scratch=
 while [ "$1" != -- ]; do
   case "$1" in
     --profile) profile=$2 ;;
+    --time) time=$2 ;;
     --readable) if [ -f "$0.grants" ]; then printf '%s\n' "$2" >> "$0.grants"; fi ;;
     --writable)
       if [ -n "$common" ]; then
@@ -58,6 +60,7 @@ if [ "$op" = fetch ]; then
   mkdir "$common/fetch-active" || exit 1
   trap 'rmdir "$common/fetch-active"' EXIT
   pwd -P >> "$common/fetches"
+  printf '%s\n' "$time" >> "$common/fetch-limits"
 elif [ "$op" = write-tree ] || [ "$op" = merge-tree ]; then
   [ "$profile" = build ] && [ -n "$scratch" ] && [ "$scratch" != "$(pwd -P)" ] || exit 1
   [ "$(cd "$scratch" && pwd -P)" = "$scratch" ] || exit 1

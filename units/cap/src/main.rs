@@ -14,6 +14,24 @@ use std::time::Duration;
 enum Cli {
     /// Run one command tree under memory and time limits.
     Cap(Args),
+    /// Cap's own step inside the scope: confine this process, then become the command.
+    #[cfg(target_os = "linux")]
+    #[command(name = sandbox::STEP, hide = true)]
+    Step {
+        /// The inherited ruleset and the pipe that says why the command did not start.
+        #[arg(long, allow_negative_numbers = true)]
+        ruleset: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        refused: i32,
+        /// The line to the supervisor that serves the run's named Unix sockets.
+        #[arg(long)]
+        sockets: Option<i32>,
+        /// Refuse every socket.
+        #[arg(long)]
+        no_network: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(clap::Args)]
@@ -48,6 +66,10 @@ pub struct Args {
     /// A directory to read and never write. For fetch, a checkout.
     #[arg(long, value_name = "DIR")]
     readable: Vec<PathBuf>,
+    /// Allow named Unix sockets below this directory, which must be in a writable one.
+    /// Without it a sandboxed run on Linux has none. Linux only.
+    #[arg(long, value_name = "DIR")]
+    sockets: Option<PathBuf>,
     /// The command and its arguments.
     #[arg(value_name = "CMD", required = true, allow_hyphen_values = true, value_parser = clap::value_parser!(OsString))]
     command: Vec<OsString>,
@@ -103,6 +125,7 @@ fn run(args: Args) -> std::io::Result<i32> {
         args.profile,
         &args.writable,
         &args.readable,
+        args.sockets.as_deref(),
         &executable,
         &args.command[1..],
     )?;
@@ -115,7 +138,7 @@ fn run(args: Args) -> std::io::Result<i32> {
 }
 
 fn main() -> ExitCode {
-    let Cli::Cap(args) = match Cli::try_parse() {
+    let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(),
         Err(e) => {
@@ -126,7 +149,21 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(args) {
+    let done = match cli {
+        Cli::Cap(args) => run(args),
+        #[cfg(target_os = "linux")]
+        Cli::Step {
+            ruleset,
+            refused,
+            sockets,
+            no_network,
+            command,
+        } => {
+            let status = sandbox::confine_and_exec(ruleset, refused, sockets, no_network, &command);
+            return ExitCode::from(status as u8);
+        }
+    };
+    match done {
         Ok(status) => ExitCode::from(status as u8),
         Err(e) => {
             eprintln!("{PREFIX}: {}", e.to_string().escape_debug());

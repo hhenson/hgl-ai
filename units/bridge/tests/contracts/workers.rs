@@ -4,6 +4,9 @@ use super::*;
 use hgl_ai_kit::hub::{Answer, Seat};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "integration")]
+#[path = "logins.rs"]
+mod logins;
 #[path = "settling.rs"]
 mod settling;
 
@@ -30,6 +33,11 @@ file=$3
 # a directory made at once by two runs can be given to both.
 for ((n = 1; n < 999; n++)); do (set -C; cat "$file" > "run.$n") 2>/dev/null && break; done
 request=$(cat "$file")
+# With `claims`, a run claims the tree as roles does, and a second ends busy.
+if [ -f claims ]; then
+  mkdir claim 2>/dev/null || { echo '{"outcome":"busy","why":"in-use","messages":[]}'; exit 0; }
+  trap 'rmdir claim' EXIT
+fi
 # The first match of a pattern in a text.
 of() { if [[ $1 =~ $2 ]]; then echo "${BASH_REMATCH[1]}"; fi; }
 turn=$(of "$request" '"turn_id":"([^"]*)"')
@@ -144,6 +152,10 @@ impl Script {
     /// Run N stops before it prepares.
     fn stops(&self, run: usize) {
         std::fs::write(self.0.join(format!("stops.{run}")), "").unwrap();
+    }
+    /// Each run claims the tree for itself.
+    fn claims(&self) {
+        std::fs::write(self.0.join("claims"), "").unwrap();
     }
     /// The reply to what run N prepared.
     fn reply(&self, run: usize) -> Value {
@@ -265,7 +277,7 @@ fn worker(role: &str) -> Seat {
 
 fn worker_rules() -> Value {
     let mut rules = rules(json!([]));
-    rules["accounts"]["other"] = json!({"host":"second","user":"user","runtime":"claude"});
+    rules["accounts"]["other"] = json!({"host":"second","user":own(),"runtime":"claude"});
     rules["models"] = json!({"model-a":{"family":"gpt"},"model-b":{"family":"claude"}});
     let models = json!([{"model":"model-a","accounts":["login"]},
         {"model":"model-b","accounts":["other"]}]);
@@ -328,8 +340,7 @@ impl W {
 
     /// The bridge of the other host, with a `roles` of its own.
     async fn second(&self) -> (Running, Script) {
-        let mut opts = self.h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&self.h.opts, "second");
         opts.data_dir.push("second");
         let head = self.h.opts.data_dir.join("head");
         let roles = Script::new(opts.data_dir.join("roles"), head, wrote(H2));
@@ -430,11 +441,27 @@ impl W {
             ask: Some(ask.into()),
             ..demo()
         };
-        let note = Draft::new("note.build", json!({"text":"built"}))
-            .id(id)
-            .about(about);
+        let body = self.build_of(to, ask).await;
+        let note = Draft::new("note.build", body).id(id).about(about);
         let hub = self.h.p.connect("builder");
         hub.send_note_to(to, note).await.unwrap().place
+    }
+
+    /// The record of the build that answers `ask`, and its note's body.
+    async fn build_of(&self, to: &Seat, ask: &str) -> Value {
+        let name = match to {
+            Seat::Control { name } => format!("doc.bridge.seat.control.{name}"),
+            _ => format!("doc.bridge.seat.{}", to.key().unwrap()),
+        };
+        let hub = self.h.p.connect(&self.h.p.identity("bridge"));
+        let doc = hub.doc_get(&name).await.unwrap();
+        let row = doc
+            .and_then(|d| {
+                let rows = d.value["asks"].as_array()?;
+                rows.iter().find(|a| a["id"] == ask).cloned()
+            })
+            .unwrap_or_else(|| json!({}));
+        builder_wrote(&self.h.p, &json!(to), ask, &row, "pass").await
     }
 
     /// The implementor's first turn, cut by a stop of the bridge, with the
@@ -709,6 +736,7 @@ fn there(role: &str, number: u64) -> Value {
         "host":"second","step":format!("dec-{role}-{number}")})
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
     let mut w = W::new().await;
@@ -810,6 +838,7 @@ async fn a_bind_writes_only_the_next_number_and_a_login_that_fits() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     let mut w = W::new().await;
@@ -885,6 +914,7 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_and_a_bind_cannot_both_be_written() {
     // The bind's write comes between the read and the write of the start.
@@ -937,6 +967,7 @@ async fn a_start_and_a_bind_cannot_both_be_written() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes() {
     let mut w = W::new().await;
@@ -998,6 +1029,7 @@ async fn a_later_binding_is_proven_by_a_model_result_before_the_first_copy_goes(
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
     let mut w = W::new().await;
@@ -1106,6 +1138,7 @@ async fn an_owed_round_end_runs_alone_and_holds_the_tree() {
 /// A debt refused before its commit has no checkpoint; the first real one,
 /// though its push is refused, is pinned, and done and the successor are at
 /// it (review 12329 item 10).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_uncommitted_debt_is_paid_at_its_first_real_checkpoint() {
     let mut w = W::new().await;
@@ -1150,6 +1183,7 @@ async fn an_uncommitted_debt_is_paid_at_its_first_real_checkpoint() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_runs_the_cut_turns_round_end_before_it_states_the_failure() {
     let mut w = W::new().await;
@@ -1229,6 +1263,7 @@ async fn a_restart_runs_the_cut_turns_round_end_before_it_states_the_failure() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_over_a_silent_host_displaces_its_turn_once() {
     let mut w = W::new().await;
@@ -1278,6 +1313,7 @@ async fn a_bind_over_a_silent_host_displaces_its_turn_once() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_worker_is_cleared_after_its_landed_turn() {
     let mut w = W::new().await;
@@ -1359,6 +1395,7 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_clearing_names_the_copy_that_another_host_still_has() {
     let mut w = W::new().await;
@@ -1393,6 +1430,7 @@ async fn a_clearing_names_the_copy_that_another_host_still_has() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     use futures::StreamExt;
@@ -1461,9 +1499,14 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     assert!(cut.is_object());
     // Its answer releases the wait without a turn first. Then the round end
     // runs, then the answer's turn, then the reviewer's.
-    let (examples, _) = w.h.p.contracts.examples("note.test.v1").unwrap();
+    let mut pass: Value = serde_json::from_slice(
+        &std::fs::read(contracts().join("roles/note.test.v1.examples/ok/ready-pass.json")).unwrap(),
+    )
+    .unwrap();
+    pass["body"]["head"] = json!(H1);
+    tester_wrote(&w.h.p, &json!(worker("impl")), &sent.env.id, &pass["body"]).await;
     let tester = w.h.p.connect(&w.h.p.identity("tester"));
-    let answer = Draft::new("note.test", examples[0].value["body"].clone())
+    let answer = Draft::new("note.test", pass["body"].clone())
         .id("answer")
         .about(kit::About {
             ask: Some(sent.env.id.clone()),
@@ -1488,6 +1531,168 @@ async fn a_workers_ask_carries_its_parts_and_its_answer_comes_back_to_it() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn the_handoff_names_every_ask_that_the_seat_still_waits_on() {
+    use futures::StreamExt;
+    let mut w = W::new().await;
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let mut requests = builder.requests("builder").await.unwrap();
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    // Roles' record names none: the bridge completes it.
+    let mut asks = wrote(H1);
+    asks["messages"] = json!([{"kind":"req.builder.run","body":{"id":"20261219-085000-4c2a19",
+        "repo":"demo","issue":12,"head":H1,"purpose":"ready","unit":"demo",
+        "test":{"release":true}}}]);
+    w.roles.answer(1, asks);
+    w.assign("asks").await;
+    let taken = requests.next().await.unwrap().unwrap();
+    let m = taken.message.as_ref().unwrap();
+    let reply = json!({"id":m.env.id,"state":"accepted","value":{"id":m.body["id"]}});
+    builder.answer(m, reply).await.unwrap();
+    taken.ack().await.unwrap();
+    let doc = w
+        .until(DOC, |d| {
+            d.get("turn").is_none() && d["asks"][0].get("request").is_none()
+        })
+        .await;
+    assert_eq!(doc["asks"][0]["expected"], "release");
+    let handoff = w.h.doc(HANDOFF).await;
+    assert_eq!(handoff["role"]["asked"], json!([m.env.id]), "{handoff}");
+    assert_eq!(handoff["role"]["head"], H1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_handoff_that_named_a_build_names_the_ask_before_the_reply_runs() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answer(1, wrote(H1));
+    w.roles.answers(quiet());
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.until(DOC, |d| d.get("turn").is_none() && d["handoff"].is_object())
+        .await;
+    running.stop().await.unwrap();
+    // As an older bridge left it: the list names the build.
+    let build = "20261217-000000-aaaaaa";
+    let row = json!({"kind":"build","id":"ask-a","ref":build,"head":H1,"purpose":"iterate",
+        "task":{"repo":"demo","issue":12},"expected":"build"});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let mut record = bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+    record.value["role"]["asked"] = json!([build]);
+    let revision = bridge
+        .doc_update(HANDOFF, record.value, record.revision)
+        .await
+        .unwrap();
+    let mut seat = bridge.doc_get(DOC).await.unwrap().unwrap();
+    seat.value["asks"] = json!([row]);
+    seat.value["handoff"]["revision"] = json!(revision.0);
+    bridge
+        .doc_update(DOC, seat.value, seat.revision)
+        .await
+        .unwrap();
+    let body = builder_wrote(&w.h.p, &json!(worker("impl")), "ask-a", &row, "pass").await;
+    let running = w.start().await;
+    let note = Draft::new("note.build", body)
+        .id("built")
+        .about(kit::About {
+            ask: Some("ask-a".into()),
+            ..demo()
+        });
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    let place = builder
+        .send_note_to(&worker("impl"), note)
+        .await
+        .unwrap()
+        .place;
+    w.h.ack(&place).await;
+    let runs = w.roles.runs();
+    let run = runs.last().unwrap();
+    assert_eq!(run["notes"][0]["note"]["env"]["id"], "built");
+    assert_eq!(run["notes"][0]["matched"]["id"], "ask-a");
+    assert_eq!(run["handoff"]["record"]["role"]["asked"], json!(["ask-a"]));
+    assert_eq!(run["handoff"]["record"]["role"]["head"], H1);
+    assert_eq!(w.h.doc(DOC).await["asks"], json!([]));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The worker's reply turn is admitted and cut short, so it leaves no handoff:
+/// the bridge is restarted, or another host's bind takes the turn.
+async fn cut_after_a_reply(over: bool) {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.roles.answer(1, wrote(H1));
+    w.roles.answers(quiet());
+    let first = w.assign("first").await;
+    w.h.ack(&first).await;
+    w.until(DOC, |d| d.get("turn").is_none() && d["handoff"].is_object())
+        .await;
+    let row = json!({"kind":"build","id":"ask-a","ref":"20261217-000000-aaaaaa","head":H1,
+        "purpose":"iterate","task":{"repo":"demo","issue":12},"expected":"build"});
+    let bridge = w.h.p.connect(&w.h.p.identity("bridge"));
+    let mut record = bridge.doc_get(HANDOFF).await.unwrap().unwrap();
+    record.value["role"]["asked"] = json!(["ask-a"]);
+    let revision = bridge
+        .doc_update(HANDOFF, record.value.clone(), record.revision)
+        .await
+        .unwrap();
+    let mut seat = bridge.doc_get(DOC).await.unwrap().unwrap();
+    seat.value["asks"] = json!([row]);
+    seat.value["handoff"]["revision"] = json!(revision.0);
+    bridge
+        .doc_update(DOC, seat.value, seat.revision)
+        .await
+        .unwrap();
+    let body = builder_wrote(&w.h.p, &json!(worker("impl")), "ask-a", &row, "pass").await;
+    w.roles.hold(2);
+    let note = Draft::new("note.build", body)
+        .id("built")
+        .about(kit::About {
+            ask: Some("ask-a".into()),
+            ..demo()
+        });
+    let builder = w.h.p.connect(&w.h.p.identity("builder"));
+    builder.send_note_to(&worker("impl"), note).await.unwrap();
+    w.until(DOC, |d| d["asks"] == json!([]) && d.get("turn").is_some())
+        .await;
+    running.stop().await.unwrap();
+    std::fs::remove_file(w.roles.0.join("hold.2")).unwrap();
+    let running = if over {
+        let (second, _) = w.second().await;
+        let mut over = there("impl", 2);
+        over["over"] = json!(true);
+        let reply = w.ask(over).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+        second
+    } else {
+        w.start().await
+    };
+    let doc = w.until(DOC, |d| d.get("turn").is_none()).await;
+    let at = kit::Revision(doc["handoff"]["revision"].as_u64().unwrap());
+    let named = bridge.doc_get_at(HANDOFF, at).await.unwrap().unwrap().value;
+    assert_eq!(named["role"]["asked"], json!([]), "{over} {named}");
+    // The rest of the record stays.
+    assert_eq!(named["role"]["head"], record.value["role"]["head"]);
+    assert_eq!(named.get("model"), record.value.get("model"));
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_reply_turn_cut_short_leaves_no_retired_ask_in_the_handoff() {
+    cut_after_a_reply(false).await;
+    cut_after_a_reply(true).await;
+}
+
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     let mut w = W::new().await;
@@ -1554,6 +1759,7 @@ async fn a_control_seats_topic_has_its_own_session_and_ends_with_its_task() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_distilling_role_has_a_last_turn_and_a_moved_topic_a_new_binding() {
     let mut w = W::new().await;
@@ -1605,6 +1811,71 @@ async fn a_distilling_role_has_a_last_turn_and_a_moved_topic_a_new_binding() {
     w.check();
 }
 
+/// A bound worker's own test of a gate build, named by the worker's parts and
+/// answered to its own inbox, after a restart (#3346).
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_workers_own_test_of_a_gate_build_ends_its_wait() {
+    let (run, build) = ("20261217-020000-000002", "20261217-000000-aaaaaa");
+    let seat = json!(worker("impl"));
+    for (explicit, status) in [
+        (false, "pass"),
+        (false, "fail"),
+        (true, "pass"),
+        (true, "fail"),
+    ] {
+        let case = format!("explicit: {explicit}, {status}");
+        let mut w = W::new().await;
+        w.roles.answers(quiet());
+        let mut body = json!({"repo":"demo","id":run,"kind":"custom","build":build,
+            "steps":["unit"]});
+        let mut row = json!({"kind":"test","id":"ask-g","task":{"repo":"demo","issue":12},
+            "ref":run,"of_build":build,"expected":"custom"});
+        if explicit {
+            body["purpose"] = json!("gate");
+            row["purpose"] = json!("gate");
+        }
+        let mut sent = row.clone();
+        sent["request"] = json!({"about":{"repo":"demo","issue":12,"ask":"ask-g"},"body":body});
+        let mut note = direct_wrote(&w.h.p, &seat, &sent).await;
+        replies::made_a_gate_build(&w.h, build).await;
+        note["purpose"] = json!("gate");
+        note["status"] = json!(status);
+        if status == "fail" {
+            note["steps"] = json!([{"name":"unit","status":"fail","exit":1}]);
+            note["tests"] = json!({"passed":0,"failed":1,"skipped":0});
+        }
+        let doc = format!("doc.tester.run.{run}");
+        replies::amend(&w.h, "tester", &doc, |record| {
+            for key in ["purpose", "status", "steps", "tests"] {
+                record[key] = note[key].clone();
+            }
+        })
+        .await;
+        let running = w.start().await;
+        w.bind("impl", 1).await;
+        running.stop().await.unwrap();
+        w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([row]))
+            .await;
+        w.start().await.stop().await.unwrap();
+        let running = w.start().await;
+        let about = serde_json::from_value(json!({"repo":"demo","issue":12,"ask":"ask-g"}));
+        let answer = Draft::new("note.test", note)
+            .id("tested")
+            .about(about.unwrap());
+        let tester = w.h.p.connect(&w.h.p.identity("tester"));
+        let place = tester
+            .send_note_to(&worker("impl"), answer)
+            .await
+            .unwrap()
+            .place;
+        w.h.ack(&place).await;
+        assert_eq!(w.h.doc(DOC).await["asks"], json!([]), "{case}");
+        running.stop().await.unwrap();
+        w.check();
+    }
+}
+
 /// What `roles` gives for a writer's turn that ran a model and asks for its
 /// Ready build: its usage first, then the build (units/roles/src/turn.rs).
 fn with_usage(head: &str) -> Value {
@@ -1621,6 +1892,7 @@ fn with_usage(head: &str) -> Value {
     result
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     use futures::StreamExt;
@@ -1649,6 +1921,7 @@ async fn a_workers_usage_and_ready_build_go_out_as_roles_sends_them() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_takeover_between_the_two_writes_of_a_start_takes_the_turn_back() {
     let mut w = W::new().await;
@@ -1692,6 +1965,7 @@ async fn a_takeover_between_the_two_writes_of_a_start_takes_the_turn_back() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_writers_turn_starts_at_the_head_that_the_tree_is_at() {
     let mut w = W::new().await;
@@ -1745,6 +2019,7 @@ async fn a_writers_turn_starts_at_the_head_that_the_tree_is_at() {
 
 /// The document shows a running turn, and neither its preparation nor a start
 /// of it is anywhere: it ended before it did anything, and owes nothing.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_with_no_start_ends_without_work_or_debt() {
     let mut w = W::new().await;
@@ -1810,6 +2085,7 @@ async fn retain(w: &W, turn: &Value, head: &Value) {
 
 /// The published start is honoured without a private field: the writing it
 /// states is the turn's, and its round end runs first.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_running_worker_whose_start_is_only_published_is_recovered_with_its_round_end_first() {
     let mut w = W::new().await;
@@ -1838,6 +2114,7 @@ async fn a_running_worker_whose_start_is_only_published_is_recovered_with_its_ro
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bound_statement_that_fails_after_the_write_is_done_and_stated_later() {
     let mut w = W::new().await;
@@ -1878,6 +2155,7 @@ async fn a_bound_statement_that_fails_after_the_write_is_done_and_stated_later()
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_first_review_starts_a_new_session_with_the_thread() {
     let mut w = W::new().await;
@@ -1906,6 +2184,7 @@ async fn a_first_review_starts_a_new_session_with_the_thread() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_hold_counts_a_bound_worker_held_and_stopped() {
     let mut w = W::new().await;
@@ -1935,6 +2214,7 @@ async fn a_restart_hold_counts_a_bound_worker_held_and_stopped() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_waits_for_its_thread_before_its_first_turn() {
     let mut w = W::new().await;
@@ -1967,6 +2247,7 @@ async fn a_topic_waits_for_its_thread_before_its_first_turn() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_cleared_topic_that_no_mark_names_is_finished_after_a_restart() {
     let mut w = W::new().await;
@@ -2014,6 +2295,7 @@ async fn a_cleared_topic_that_no_mark_names_is_finished_after_a_restart() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_control_seat_states_a_decided_drop_on_redelivery_before_it_acks() {
     let mut w = W::new().await;
@@ -2053,6 +2335,7 @@ async fn a_control_seat_states_a_decided_drop_on_redelivery_before_it_acks() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_closure_with_no_turn_ends_the_topics_own_asks() {
     let mut w = W::new().await;
@@ -2085,6 +2368,7 @@ async fn a_topics_closure_with_no_turn_ends_the_topics_own_asks() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop() {
     let mut w = W::new().await;
@@ -2139,6 +2423,7 @@ async fn a_quiet_cleared_worker_is_drained_and_its_late_notes_still_drop() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_displaced_under_its_live_bridge_stops_no_other_seat() {
     let mut w = W::new().await;
@@ -2215,6 +2500,7 @@ async fn a_running_worker_with_no_start_is_displaced_by_a_remote_bind() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs() {
     bind_after_the_note_write(false).await;
@@ -2222,6 +2508,7 @@ async fn a_bind_after_the_note_is_written_settles_its_answers_and_nothing_runs()
 
 /// The displacing end's first publication fails: the old host acknowledges
 /// the note only once that end is out (review 12329 item 11).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_after_the_note_write_holds_the_note_until_its_end_is_out() {
     bind_after_the_note_write(true).await;
@@ -2245,9 +2532,12 @@ async fn bind_after_the_note_write(cut_end: bool) {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
-    let note = Draft::new("note.build", json!({"text":"built"}))
-        .id("built")
-        .about(about);
+    let note = Draft::new(
+        "note.build",
+        w.build_of(&worker("impl"), "req-0104-7c1e").await,
+    )
+    .id("built")
+    .about(about);
     let builder = w.h.p.connect("builder");
     let place = builder
         .send_note_to(&worker("impl"), note)
@@ -2297,6 +2587,7 @@ async fn bind_after_the_note_write(cut_end: bool) {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_closure_waits_for_the_owed_round_end_and_then_closes_without_it() {
     let mut w = W::new().await;
@@ -2346,6 +2637,7 @@ async fn a_closure_waits_for_the_owed_round_end_and_then_closes_without_it() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_busy_close_runs_again_and_the_task_ends_with_the_one_that_ran() {
     let mut w = W::new().await;
@@ -2389,6 +2681,7 @@ async fn a_busy_close_runs_again_and_the_task_ends_with_the_one_that_ran() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_closure_checks_again_for_a_send_marked_before_its_write() {
     let mut w = W::new().await;
@@ -2443,6 +2736,7 @@ async fn a_topic_closure_checks_again_for_a_send_marked_before_its_write() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_writer_whose_document_cannot_be_taken_keeps_its_tree() {
     let mut w = W::new().await;
@@ -2479,6 +2773,7 @@ async fn a_writer_whose_document_cannot_be_taken_keeps_its_tree() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
     let mut w = W::new().await;
@@ -2518,6 +2813,7 @@ async fn a_rebind_during_a_wait_cancellation_fails_that_request_alone() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_drain_waits_for_a_held_statement_that_failed() {
     let mut w = W::new().await;
@@ -2556,6 +2852,7 @@ async fn a_restart_drain_waits_for_a_held_statement_that_failed() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_stored_pin_binding_with_a_login_is_neither_stated_nor_served() {
     let mut w = W::new().await;
@@ -2588,6 +2885,7 @@ async fn a_stored_pin_binding_with_a_login_is_neither_stated_nor_served() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
     let mut w = W::new().await;
@@ -2634,6 +2932,8 @@ async fn writer_starts_and_ends_pair_as_the_coordinator_reads_them() {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
+    let to = json!(worker("impl"));
+    tester_wrote(&w.h.p, &to, "req-0104-7c1e", &pass["body"]).await;
     let note = Draft::new("note.test", pass["body"].clone())
         .id("pass")
         .about(about);
@@ -2695,6 +2995,7 @@ async fn without_the_rules_a_stored_pin_with_a_login_is_not_stated_bound() {
     running.stop().await.unwrap();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
     topic_build_wait(false).await;
@@ -2703,6 +3004,7 @@ async fn a_topics_build_wait_keeps_the_tasks_tree_from_a_writer() {
 /// The topic's ask is written while a queued writer, past the scan of the
 /// trees, reads its thread: the writer's admission sees it (review 12329
 /// item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_written_after_the_scan_keeps_the_writer_out() {
     topic_build_wait(true).await;
@@ -2761,9 +3063,20 @@ async fn topic_build_wait(after_scan: bool) {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
-    let built = Draft::new("note.build", json!({"text":"built"}))
-        .id("built")
-        .about(about);
+    let built = Draft::new(
+        "note.build",
+        w.build_of(
+            &Seat::Topic {
+                name: "desk".into(),
+                repo: "demo".into(),
+                issue: 12,
+            },
+            "req-0104-7c1e",
+        )
+        .await,
+    )
+    .id("built")
+    .about(about);
     let builder = w.h.p.connect("builder");
     let topic = Seat::Topic {
         name: "desk".into(),
@@ -2785,6 +3098,110 @@ async fn topic_build_wait(after_scan: bool) {
     assert_eq!(ids.len(), 3);
     let writer = runs.iter().filter(|r| r["seat"] == json!(worker("impl")));
     assert_eq!(writer.count(), 1);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// The architect's sign-off and a review of one change share the task's tree
+/// (hgl-ai#3440). The coordinator sends each once: one that ran while the
+/// other had the tree would end busy, and its proof would never come.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_review_waits_for_the_sign_off_that_has_the_tree() {
+    two_readers(true).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_sign_off_waits_for_the_review_that_has_the_tree() {
+    two_readers(false).await;
+}
+
+async fn two_readers(architect_first: bool) {
+    const ARCHITECT: &str = "doc.bridge.seat.topic.architect.demo.12";
+    const REVIEW: &str = "doc.bridge.seat.worker.review.demo.12";
+    let mut w = W::new().await;
+    let mut config = worker_rules();
+    config["seat"] =
+        json!([{"name":"architect","role":"architect","model":"model-a","account":"login"}]);
+    w.h.change(config).await;
+    w.roles.claims();
+    w.roles.hold(1);
+    let running = w.start().await;
+    w.bind("review", 1).await;
+    // What each reader's run answers: its verdict on the asked head.
+    let about = json!({"repo":"demo","issue":12,"pr":40,"head":H1});
+    let verdict = |signs: bool| {
+        let mut body = json!({"repo":"demo","pr":40,"head":H1,"main":H2,
+            "verdict":"clean","evidence":"Read whole."});
+        let mut kind = "evt.roles.receipt";
+        if signs {
+            kind = "evt.roles.signoff";
+            body["kind"] = json!("signoff");
+            body["limitations"] = json!("");
+        }
+        json!({"outcome":"clean","messages":[{"kind":kind,"about":about,"body":body}],
+            "run":{"session":format!("model-a-[{kind}]"),"result_ok":true}})
+    };
+    w.roles.answer(1, verdict(architect_first));
+    w.roles.answer(2, verdict(!architect_first));
+    let of = kit::About {
+        pr: Some(40),
+        head: Some(H1.into()),
+        ..demo()
+    };
+    let ask = async |signs: bool| {
+        let hub = w.h.p.connect("coordinator");
+        if signs {
+            let note = Draft::new("note.signoff", json!({"text":"Sign-off asked."}));
+            let note = note.id("sign").about(of.clone());
+            hub.send_note("architect", note).await.unwrap().place
+        } else {
+            let body = json!({"text":"Review asked.","review":{"round":1}});
+            let note = Draft::new("note.review", body).id("look").about(of.clone());
+            let to = worker("review");
+            hub.send_note_to(&to, note).await.unwrap().place
+        }
+    };
+    let (first, second, waits) = if architect_first {
+        (ARCHITECT, REVIEW, "look")
+    } else {
+        (REVIEW, ARCHITECT, "sign")
+    };
+    let one = ask(architect_first).await;
+    // Prepared, so it has the tree.
+    let doc = w.until(first, |d| d["turn"]["prepared"].is_object()).await;
+    let two = ask(!architect_first).await;
+    w.h.p
+        .hub
+        .until(|hub| {
+            messages(hub, "evt.bridge.note")
+                .iter()
+                .any(|e| e.body["note"] == waits && e.body["state"] == "taken")
+        })
+        .await;
+    w.beats(2).await;
+    // It is kept, unspent, for as long as the first has the tree.
+    assert_eq!(w.roles.runs().len(), 1);
+    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
+    let note = hub.doc_get(&format!("doc.bridge.note.{waits}")).await;
+    assert!(note.unwrap().is_none_or(|n| n.value.get("end").is_none()));
+    assert!(!w.h.p.hub.events(&two).contains(&Ev::Ack));
+    w.end_turn(&doc["turn"]["id"]).await;
+    // The end of the first starts it, with no other note and no beat.
+    w.h.ack(&one).await;
+    w.h.ack(&two).await;
+    assert_eq!(w.roles.runs().len(), 2);
+    for name in [first, second] {
+        let turns = w.h.doc(name).await["turns"].clone();
+        assert_eq!(turns.as_array().unwrap().len(), 1, "{turns:#}");
+    }
+    for kind in ["evt.roles.signoff", "evt.roles.receipt"] {
+        let given = messages(&w.h.p.hub, kind);
+        assert_eq!(given.len(), 1, "{kind}");
+        assert_eq!(given[0].body["head"], H1);
+        assert_eq!(given[0].body["verdict"], "clean");
+    }
     running.stop().await.unwrap();
     w.check();
 }
@@ -2844,6 +3261,7 @@ async fn lost_bound_statement(account_goes: bool) {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_whose_notes_did_not_all_go_runs_again_and_sends_each_once() {
     let mut w = W::new().await;
@@ -2906,6 +3324,7 @@ async fn a_close_whose_notes_did_not_all_go_runs_again_and_sends_each_once() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_busy_close_runs_again_under_the_seat_and_holds_later_notes() {
     let mut w = W::new().await;
@@ -2958,6 +3377,7 @@ async fn a_topics_busy_close_runs_again_under_the_seat_and_holds_later_notes() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_close_cut_by_a_restart_runs_again_once() {
     let mut w = W::new().await;
@@ -3000,6 +3420,7 @@ async fn a_topics_close_cut_by_a_restart_runs_again_once() {
     w.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
     let mut w = W::new().await;
@@ -3025,8 +3446,8 @@ async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
         .hub
         .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
         .await;
-    // Its answer starts a topic turn; the bridge stops before the seat's
-    // ask is settled.
+    // Its answer starts a topic turn; the bridge stops after the note's claim
+    // and before the seat's ask is retired.
     let settle = w.h.p.hub.gate(&format!("put:{SEAT}"));
     let answer = Draft::new("note.answer", json!({"text":"Yes"}))
         .id("answer")
@@ -3036,18 +3457,18 @@ async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
         });
     let owner = w.h.p.connect("owner");
     let answer = owner.send_note("desk", answer).await.unwrap().place;
-    // The ask settles before the note's admission.
+    // The topic keeps the claim until the seat's ask is retired.
     settle.reached().await;
-    let hub = w.h.p.connect(&w.h.p.identity("bridge"));
-    assert!(
-        hub.doc_get("doc.bridge.note.answer")
-            .await
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        w.h.doc("doc.bridge.note.answer").await["end"]["kind"],
+        "turn"
     );
+    let topic = w.h.doc(TOPIC).await;
+    assert_eq!(topic["turn"]["claim"]["match"]["id"], "q-0123abcd");
+    assert_eq!(w.h.doc(SEAT).await["asks"][0]["id"], "q-0123abcd");
     running.stop().await.unwrap();
     settle.open();
-    // Delivered again, the note settles the ask and runs.
+    // The restart finishes the claim.
     let running = w.start().await;
     w.until(SEAT, |d| d.get("asks").is_none_or(|a| a == &json!([])))
         .await;
@@ -3062,6 +3483,7 @@ async fn a_restart_while_a_topic_admits_a_note_settles_the_seats_own_ask() {
 
 /// A passing release test that a restart cuts short is read-only: it leaves
 /// no round end, and the next writer's chain holds (review 12311 item 2).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
     let mut w = W::new().await;
@@ -3079,6 +3501,8 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
+    let to = json!(worker("impl"));
+    tester_wrote(&w.h.p, &to, "req-0104-7c1e", &pass["body"]).await;
     let note = Draft::new("note.test", pass["body"].clone())
         .id("pass")
         .about(about);
@@ -3110,6 +3534,7 @@ async fn a_passing_release_test_cut_by_a_restart_leaves_no_round_end() {
 
 /// A hold of the control seat set between two attempts of a topic's close
 /// holds the next attempt (review 12311 item 5).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_close_run_again_waits_for_a_hold_of_its_seat() {
     let mut w = W::new().await;
@@ -3155,6 +3580,7 @@ async fn a_topics_close_run_again_waits_for_a_hold_of_its_seat() {
 /// A topic's closure settles the seat's own ask before its closing write, so
 /// a restart between the two leaves no draft for a replay to send (review
 /// 12311 item 6).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_closure_settles_the_seats_own_ask_before_it_ends_the_topic() {
     let mut w = W::new().await;
@@ -3203,6 +3629,7 @@ async fn a_topic_closure_settles_the_seats_own_ask_before_it_ends_the_topic() {
 /// A topic's build wait holds the tree from a worker's round end too: the
 /// round end of a turn a restart cut short waits for the build's note
 /// (review 12311 item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
     let mut w = W::new().await;
@@ -3243,9 +3670,20 @@ async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
         ask: Some("req-0104-7c1e".into()),
         ..demo()
     };
-    let built = Draft::new("note.build", json!({"text":"built"}))
-        .id("built")
-        .about(about);
+    let built = Draft::new(
+        "note.build",
+        w.build_of(
+            &Seat::Topic {
+                name: "desk".into(),
+                repo: "demo".into(),
+                issue: 12,
+            },
+            "req-0104-7c1e",
+        )
+        .await,
+    )
+    .id("built")
+    .about(about);
     let builder = w.h.p.connect("builder");
     let topic = Seat::Topic {
         name: "desk".into(),
@@ -3262,6 +3700,7 @@ async fn a_topics_build_wait_holds_the_tree_from_a_round_end() {
 
 /// A displaced turn's note is acknowledged only once the displacing end is
 /// out, though its first publication fails (review 12311 item 11).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_displaced_turns_note_waits_for_the_displacing_end() {
     let mut w = W::new().await;
@@ -3298,6 +3737,7 @@ async fn a_displaced_turns_note_waits_for_the_displacing_end() {
 
 /// A bind over a closing worker keeps the close: it runs again under the new
 /// binding, with the note it kept, and its notes go once (review 12311 item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_displaced_by_a_bind_runs_again_there() {
     let mut w = W::new().await;
@@ -3348,6 +3788,7 @@ async fn a_close_displaced_by_a_bind_runs_again_there() {
 
 /// A close whose command gives no result has not closed: it runs again
 /// (review 12311 item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_whose_command_gives_no_result_runs_again() {
     let mut w = W::new().await;
@@ -3374,6 +3815,7 @@ async fn a_close_whose_command_gives_no_result_runs_again() {
 /// A debug or test turn cut by a restart has its probe branch's round end
 /// run alone. Neither the debt nor its payment is stated: a later Ready's
 /// chain holds, and the task waits for no push (review 12329 item 9).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_probes_round_end_after_a_restart_is_stated_to_nobody() {
     for role in ["debug", "test"] {
@@ -3433,11 +3875,13 @@ async fn a_probes_round_end_after_a_restart_is_stated_to_nobody() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_topic_that_was_never_tracked_keeps_its_tree_from_a_writer() {
     untracked_topic(false).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_untracked_topics_wait_written_after_the_scan_keeps_the_writer_out() {
     untracked_topic(true).await;
@@ -3500,6 +3944,7 @@ async fn untracked_topic(after_scan: bool) {
 /// The closure ends the worker's build wait at once, and nothing else: a
 /// debug send that a replay may be publishing is confirmed before the
 /// closure's turn retires it (review 12329 round 2, item 2).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_closure_after_a_restart_leaves_a_marked_send_to_its_replay() {
     let mut w = W::new().await;
@@ -3558,6 +4003,7 @@ async fn a_closure_after_a_restart_leaves_a_marked_send_to_its_replay() {
 /// A bridge that a bind moved the worker from, held at its write for the
 /// closure, ends none of the new binding's asks (review 12329 round 2,
 /// item 3).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_former_hosts_closure_ends_no_ask_of_the_new_binding() {
     let mut w = W::new().await;
@@ -3604,6 +4050,7 @@ async fn a_former_hosts_closure_ends_no_ask_of_the_new_binding() {
 /// The desk moved while a topic was idle: the topic follows at its next note
 /// only, and until then its old binding stops no worker of the task (review
 /// 12329 round 2, item 4).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_idle_topic_of_a_moved_desk_stops_no_worker() {
     let mut w = W::new().await;
@@ -3653,6 +4100,7 @@ async fn an_idle_topic_of_a_moved_desk_stops_no_worker() {
 /// The contract's own documents: their build ask names no task. The closure
 /// of the worker's task or a cancellation ends that wait, and the owed round
 /// end runs (review 12329 round 2, item 5).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_wait_that_names_no_task_ends_with_the_workers_task_or_a_cancellation() {
     for example in ["worker-running", "round-end-owed"] {
@@ -3750,6 +4198,7 @@ async fn wait_without_a_task(example: &str, closes: bool) {
 /// The answer's turn comes before the work queued ahead of it, also where a
 /// second restart follows the round end that the answer let run (review 12329
 /// round 2, item 6).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_answer_goes_before_queued_work_through_two_restarts() {
     let mut w = W::new().await;
@@ -3785,6 +4234,7 @@ async fn an_answer_goes_before_queued_work_through_two_restarts() {
 /// Two workers of one tree each await a build, one with a turn cut short.
 /// Each answer ends its worker's wait though the other keeps the tree, and
 /// the turns still go one at a time (review 12329 round 2, item 7).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn two_answered_waits_in_one_tree_do_not_hold_each_other() {
     let mut w = W::new().await;
@@ -3842,6 +4292,7 @@ async fn hold_the_save(w: &W, point: &str, note: &str) -> hgl_ai_kit::hub::memor
 /// it prepared. Before it nothing is owed; after it the pair is a writer's at
 /// the saved binding and head, whose head the next writer's push covers. No
 /// model runs in either (cmd.bridge.prepared.v1, displacement).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_bind_over_a_writer_on_either_side_of_its_preparation() {
     for saved in [false, true] {
@@ -3896,6 +4347,7 @@ async fn a_bind_over_a_writer_on_either_side_of_its_preparation() {
 /// The bridge stops around the write that saves a preparation. Before it,
 /// the turn did nothing. After it the start was not stated yet: the next
 /// bridge states it as saved, and the round end runs first.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_on_either_side_of_a_preparation() {
     for saved in [false, true] {
@@ -3945,6 +4397,7 @@ async fn a_restart_on_either_side_of_a_preparation() {
 /// refused: the repair writer is told of it, starts there and owns what
 /// follows, and its push of later work states the debt done once, at that
 /// commit (architect, #2489 comment 107420).
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_repair_writer_starts_at_the_checkpoint_and_its_push_covers_it() {
     for cut in [false, true] {
@@ -4023,6 +4476,7 @@ async fn a_repair_writer_starts_at_the_checkpoint_and_its_push_covers_it() {
 
 /// A command that says it acted, and never prepared, is a crash: nothing it
 /// says of its work is stated, and none of its notes goes out.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_acts_without_preparing_is_a_crash_that_states_no_work() {
     let mut w = W::new().await;
@@ -4054,6 +4508,7 @@ async fn a_turn_that_acts_without_preparing_is_a_crash_that_states_no_work() {
 /// A close run again prepares as any turn, and its start names no note: the
 /// closure is the first turn's. Cut after that, it ends, and the close waits
 /// to run once more.
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_close_run_again_that_a_restart_cuts_ends_and_runs_once_more() {
     let mut w = W::new().await;
@@ -4096,4 +4551,91 @@ async fn a_close_run_again_that_a_restart_cuts_ends_and_runs_once_more() {
     assert_eq!(w.roles.runs().len(), 4);
     running.stop().await.unwrap();
     w.check();
+}
+
+/// Notes that an earlier bridge was given and did not settle come again later
+/// than new ones (#2538). Until they have, only a reply passes.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn notes_given_before_a_restart_keep_their_order_and_a_reply_passes_them() {
+    use futures::StreamExt;
+    use hgl_ai_kit::Hub;
+    use sha2::{Digest, Sha256};
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+        .await;
+    let old = w.assign("old").await;
+    // As the stopped bridge's inbox had it: given, and to come again later.
+    let hub = w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}"));
+    let durable = format!("seat-{:x}", Sha256::digest("worker.impl.demo.12"));
+    let mut inbox = hub.note_inbox(&durable, &worker("impl")).await.unwrap();
+    let given = inbox.deliveries.next().await.unwrap().unwrap();
+    let later = std::time::Duration::from_secs(60);
+    given.nak(later).await.unwrap();
+    drop(inbox);
+    w.assign("new").await;
+    let running = w.start().await;
+    w.built(&worker("impl"), "built", ASK).await;
+    let ended = |n: usize| {
+        move |hub: &MemoryHub| {
+            let turns = messages(hub, "evt.bridge.turn");
+            let noted = turns
+                .iter()
+                .filter(|t| t.body["notes"][0]["id"].is_string());
+            noted.filter(|t| t.body["phase"] != "started").count() == n
+        }
+    };
+    w.h.p.hub.until(ended(1)).await;
+    assert_eq!(notes_of(&w.roles.runs()), [json!("built")]);
+    w.h.p
+        .clock
+        .advance(chrono::Duration::from_std(later).unwrap());
+    w.h.p.hub.until(ended(3)).await;
+    assert_eq!(
+        notes_of(&w.roles.runs()),
+        ["built", "old", "new"].map(|id| json!(id))
+    );
+    w.acked_by(&old, 1).await;
+    running.stop().await.unwrap();
+    w.check();
+}
+
+/// A served stop returns what the bridge holds, so that the next start is
+/// given each note at once, not when its acknowledgement wait ends.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_stop_returns_every_held_note() {
+    let w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DOC, |d| d["asks"] = json!([build(ASK)]))
+        .await;
+    let held = [w.assign("one").await, w.assign("two").await];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let hub = std::sync::Arc::new(w.h.p.hub.connect(&format!("bridge.{PLAYED_HOST}")));
+    let stop_on = async { stopped.await.unwrap() };
+    let at = w.h.p.clock.now();
+    let served = tokio::spawn(Bridge::serve(hub, w.h.opts.clone(), at, stop_on));
+    w.h.p
+        .hub
+        .until(|hub| {
+            let taken = messages(hub, "evt.bridge.note");
+            ["one", "two"]
+                .iter()
+                .all(|id| taken.iter().any(|m| m.body["note"] == *id))
+        })
+        .await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
+    let returned = Ev::Nak(std::time::Duration::from_secs(1));
+    for place in &held {
+        let events = w.h.p.hub.events(place);
+        assert!(events.contains(&returned), "{place}: {events:?}");
+        assert!(!events.contains(&Ev::Ack), "{place}: {events:?}");
+    }
+    assert!(w.roles.runs().is_empty());
 }

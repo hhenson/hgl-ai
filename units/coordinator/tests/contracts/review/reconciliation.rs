@@ -8,7 +8,7 @@ use super::{
 #[tokio::test]
 async fn duplicate_before_skipped_read_uses_the_original_place() {
     for draft in [true, false] {
-        let (p, ctx) = joined().await;
+        let (p, ctx, _a) = joined().await;
         let mut earlier = pr(9, "read", HEAD, None);
         earlier.body["draft"] = json!(!draft);
         let mut later = pr(10, "read", HEAD, None);
@@ -48,7 +48,7 @@ async fn duplicate_before_skipped_read_uses_the_original_place() {
 
 #[tokio::test]
 async fn replay_of_skipped_ready_cannot_cross_a_return_push() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     let mut inputs = [
         ready(7, HEAD, None),
         sync(8, NEXT, 77),
@@ -70,7 +70,7 @@ async fn replay_of_skipped_ready_cannot_cross_a_return_push() {
 
 #[tokio::test]
 async fn a_reused_id_with_different_content_is_refused() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     let mut events = [read_a(7), read_a(7)];
     events[0].body["draft"] = json!(true);
     index(&p, &mut events);
@@ -85,7 +85,8 @@ async fn a_reused_id_with_different_content_is_refused() {
 #[tokio::test]
 async fn first_ready_is_valid_only_without_an_intervening_other_head() {
     for crossed in [true, false] {
-        let (p, _, ctx, _) = setup().await;
+        let (p, unit, ctx, _) = setup().await;
+        let _a = p.answer_requests(&unit).await;
         revise(&p, "rules", "doc.rules.rules", |r| {
             r["models"]["model-a"] = json!({"family":"one"})
         })
@@ -118,7 +119,7 @@ async fn first_ready_is_valid_only_without_an_intervening_other_head() {
 async fn a_provisional_move_recovers_the_return_comparison_from_evt() {
     for indexed in [true, false] {
         for order in [[8, 9, 7, 10, 11, 12], [7, 8, 9, 10, 11, 12]] {
-            let (p, ctx) = joined().await;
+            let (p, ctx, _a) = joined().await;
             let mut events = [
                 sync(7, NEXT, 77),
                 sync(8, HEAD, 78),
@@ -151,7 +152,7 @@ async fn a_provisional_move_recovers_the_return_comparison_from_evt() {
 
 #[tokio::test]
 async fn interrupted_part_deletion_resumes_on_a_frozen_stage() {
-    let (p, _, ctx) = prepared().await;
+    let (p, _, ctx, _a) = answered().await;
     let mut big = pr(4, "opened-with-files", HEAD, None);
     big.body["files"] = json!([""]);
     big.body["files"] = json!(["x".repeat(1_047_279 - big.encode().len())]);
@@ -187,7 +188,7 @@ pub(super) fn read_a(seq: u64) -> Message {
 #[tokio::test]
 async fn distinct_push_at_same_sha_needs_a_new_read_but_supplement_does_not() {
     for reverse in [false, true] {
-        let (p, ctx) = joined().await;
+        let (p, ctx, _a) = joined().await;
         let old = read_a(8);
         let new_push = bound_push(9, HEAD, 73);
         play(&ctx, &bound_push(7, HEAD, 71)).await;
@@ -221,7 +222,7 @@ async fn returning_read_and_distinct_push_can_arrive_in_either_order() {
     for draft in [true, false] {
         for read_first in [true, false] {
             for order in [[9, 10, 11], [11, 10, 9], [9, 11, 10]] {
-                let (p, ctx) = joined().await;
+                let (p, ctx, _a) = joined().await;
                 play(&ctx, &bound_push(7, HEAD, 71)).await;
                 play(&ctx, &read_a(8)).await;
                 let (read_at, push_at) = if read_first { (10, 11) } else { (11, 10) };
@@ -257,7 +258,7 @@ async fn returning_read_and_distinct_push_can_arrive_in_either_order() {
 
 #[tokio::test]
 async fn an_old_push_cannot_confirm_a_pending_read_and_an_edit_expires_it() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     for m in [
         bound_push(7, HEAD, 71),
         read_a(8),
@@ -289,7 +290,7 @@ async fn an_old_push_cannot_confirm_a_pending_read_and_an_edit_expires_it() {
 async fn returning_push_and_pending_read_must_agree_on_the_task() {
     for owner in [Some(13), None, Some(12)] {
         for order in [[6, 7], [7, 6]] {
-            let (p, _, ctx) = prepared().await;
+            let (p, _, ctx, _a) = answered().await;
             play(&ctx, &ready(4, HEAD, None)).await;
             play(&ctx, &sync(5, NEXT, 72)).await;
             let mut push = sync(7, HEAD, 73);
@@ -348,7 +349,7 @@ async fn every_intervening_head_is_checked_against_the_pending_read() {
             [14, 13, 12, 11, 10, 9],
             [9, 10, 12, 13, 14, 11],
         ] {
-            let (p, ctx) = joined().await;
+            let (p, ctx, _a) = joined().await;
             play(&ctx, &bound_push(7, HEAD, 71)).await;
             play(&ctx, &read_a(8)).await;
             let away = if middle.body["push"] == 72 {
@@ -405,7 +406,7 @@ async fn skipped_metadata_push_can_make_a_later_comparison_stale() {
         [9, 8, 7],
     ] {
         for supplement in ["sensitive/a", "ordinary"] {
-            let (p, ctx) = joined().await;
+            let (p, ctx, _a) = joined().await;
             let mut first = sync(7, HEAD, 71);
             first.body["files"] = json!(["sensitive/a"]);
             let mut newer = pr(8, "synchronized", HEAD, Some(12));
@@ -436,7 +437,7 @@ async fn skipped_metadata_push_can_make_a_later_comparison_stale() {
 
 #[tokio::test]
 async fn late_push_refetches_reclaimed_paths_by_original_event_id() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     let mut events = [
         sync(7, HEAD, 71),
         pr(8, "synchronized", HEAD, Some(12)),
@@ -500,7 +501,7 @@ async fn contradictory_snapshot_after_return_requires_another_push() {
                 [14, 13, 12, 11, 10, 9],
                 [9, 10, 11, 13, 14, 12],
             ] {
-                let (p, ctx) = joined().await;
+                let (p, ctx, _a) = joined().await;
                 let mut events = [
                     bound_push(7, HEAD, 71),
                     read_a(8),
@@ -549,8 +550,11 @@ async fn contradictory_snapshot_after_return_requires_another_push() {
                 assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 20);
                 for stored in p.hub.stored() {
                     let m = stored.decode().unwrap();
-                    if m.env.kind == "evt.coordinator.decision" {
-                        assert_eq!(m.body["state"], "not-acted");
+                    if on_inputs(&m) {
+                        let candidate = m.body["action"] == "candidate";
+                        let state = if candidate { "applied" } else { "not-acted" };
+                        assert_eq!(m.body["state"], state);
+                        assert_eq!(m.body.get("tier").is_some(), candidate);
                     }
                 }
             }
@@ -560,7 +564,7 @@ async fn contradictory_snapshot_after_return_requires_another_push() {
 
 #[tokio::test]
 async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
-    let (_p, ctx) = joined().await;
+    let (_p, ctx, _a) = joined().await;
     for event in [
         bound_push(7, HEAD, 71),
         read_a(8),
@@ -594,7 +598,7 @@ async fn an_open_and_old_supplement_cannot_reestablish_an_interrupted_visit() {
 
 #[tokio::test]
 async fn expired_original_waits_for_a_fresh_comparison_without_stalling_delivery() {
-    let (p, ctx) = joined().await;
+    let (p, ctx, _a) = joined().await;
     let mut events = [
         sync(7, HEAD, 71),
         pr(8, "synchronized", HEAD, Some(12)),
@@ -622,7 +626,7 @@ async fn expired_original_waits_for_a_fresh_comparison_without_stalling_delivery
         .await
         .unwrap()
         .unwrap();
-    let (restart, recovered) = joined().await;
+    let (restart, recovered, _b) = joined().await;
     revise(&restart, "coordinator", "doc.coordinator.pool", |v| {
         *v = journal.value
     })
@@ -674,7 +678,7 @@ async fn expired_original_waits_for_a_fresh_comparison_without_stalling_delivery
 #[tokio::test]
 async fn only_the_selected_payload_survives_successive_large_pushes() {
     for indexed in [false, true] {
-        let (p, ctx) = joined().await;
+        let (p, ctx, _a) = joined().await;
         let mut events: Vec<_> = (7..=12)
             .map(|seq| {
                 let mut m = sync(seq, if seq % 2 == 0 { HEAD } else { NEXT }, 70 + seq);

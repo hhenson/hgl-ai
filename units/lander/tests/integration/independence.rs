@@ -32,7 +32,7 @@ fn sol_then(
 
 async fn dispatch(journal: &mut Journal, r: &Rig, peers: &Peers, through: u64) -> Result<()> {
     journal
-        .dispatch(
+        .attempt(
             &r.remote,
             r.staged.clone(),
             r.mark.clone(),
@@ -133,6 +133,47 @@ async fn dispatch_names_writer_families_even_when_the_policy_omits_exclusions() 
             assert_eq!(review["stages"][0]["seq"], 11);
         }
     }
+    Ok(())
+}
+
+/// #3470: the retained rules say per stage whether the writer's family counts.
+#[tokio::test]
+async fn a_writer_family_review_lands_only_where_the_stage_counts_it() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    let mut doc = earlier_credit_rules()?;
+    let field = "/review/rule/0/path/0/stage/0";
+    let rules = hub.connect("rules");
+    let mut revision = rules.doc_create("doc.rules.rules", doc.clone()).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let sol = &mut peers.events[5];
+    sol.env.model = Some("gpt-6.2-sol".into());
+    sol.body["model"] = json!("gpt-6.2-sol");
+    sol.body["family"] = json!("gpt");
+    for counts in [None, Some(false), Some(true)] {
+        if let Some(counts) = counts {
+            doc.pointer_mut(field).unwrap()["writer_family_counts"] = json!(counts);
+            revision = rules
+                .doc_update("doc.rules.rules", doc.clone(), revision)
+                .await?;
+        }
+        let result = dispatch(&mut journal, &r, &peers, 9).await;
+        if counts == Some(true) {
+            result?;
+            continue;
+        }
+        let error = result.unwrap_err();
+        let conflict = error.downcast_ref::<WriterConflict>().unwrap();
+        assert_eq!(json!(conflict), json!({"wrote":["gpt"]}));
+        assert!(journal.record().is_none());
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    }
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 6);
+    assert_eq!(review["stages"][0]["family"], "gpt");
     Ok(())
 }
 
@@ -404,6 +445,36 @@ async fn finding_sets_the_cutoff_without_requiring_a_delta_proof() -> Result<()>
     fresh.place.seq = 11;
     fresh.env.id = "fresh-clean".into();
     fresh.body["receipt_checkout"]["request"] = json!(22);
+    peers.events.push(fresh);
+    dispatch(&mut journal, &r, &peers, 11).await?;
+    let review = landed_review(&mut journal, &r, h.as_ref()).await?;
+    assert_eq!(review["stages"][0]["seq"], 11);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_finding_stops_a_stage_that_takes_earlier_credit() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, mut peers) = dispatch_inputs(&r, &hub).await?;
+    hub.connect("rules")
+        .doc_create("doc.rules.rules", earlier_credit_rules()?)
+        .await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let mut finding = second_review(&peers.events[5], "finding", 21, "findings")?;
+    finding.place.seq = 10;
+    peers.events.push(finding);
+    let error = dispatch(&mut journal, &r, &peers, 10).await.unwrap_err();
+    // The review itself holds: the finding alone refuses.
+    assert_eq!(error.to_string(), "review findings at EVT 10");
+    assert!(journal.record().is_none());
+    assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+    assert_eq!(r.primary.resolve_commit(MARK).await?, r.mark);
+
+    let mut fresh = second_review(&peers.events[5], "fresh-clean", 22, "clean")?;
+    fresh.place.seq = 11;
     peers.events.push(fresh);
     dispatch(&mut journal, &r, &peers, 11).await?;
     let review = landed_review(&mut journal, &r, h.as_ref()).await?;

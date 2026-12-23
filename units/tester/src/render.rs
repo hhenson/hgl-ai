@@ -89,12 +89,17 @@ pub fn render(s: &Summary) -> String {
     t
 }
 
+/// A commit's first characters. A base can also be a branch with any name.
+fn short(s: &str) -> &str {
+    s.char_indices().nth(12).map_or(s, |(end, _)| &s[..end])
+}
+
 fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     let mut o = String::new();
     let head = s
         .head
         .as_deref()
-        .map(|h| format!(" at {}", &h[..h.len().min(12)]))
+        .map(|h| format!(" at {}", short(h)))
         .unwrap_or_default();
     let dirty = if s.worktree {
         "+worktree"
@@ -106,7 +111,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     let base = s
         .base
         .as_deref()
-        .map(|b| format!(" onto {}", &b[..b.len().min(12)]))
+        .map(|b| format!(" onto {}", short(b)))
         .unwrap_or_default();
     let via = s
         .proxy
@@ -370,5 +375,26 @@ pub fn human_bytes(b: u64) -> String {
         format!("{:.0} kB", f / K)
     } else {
         format!("{b} B")
+    }
+}
+
+#[test]
+fn a_base_is_shortened_by_characters() {
+    let mut s: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "id", "repo": "repo", "host": "host", "platform": "linux",
+        "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    for (base, shown) in [
+        ("dd89230b3cad6c215c3fa63ace259db25906413a", "dd89230b3cad"),
+        ("main", "main"),
+        ("eleven-byteé-branch", "eleven-byteé"),
+        ("привет-мир-2026", "привет-мир-2"),
+    ] {
+        s.base = Some(base.into());
+        assert!(
+            render(&s).contains(&format!(" onto {shown} on host")),
+            "{base}"
+        );
     }
 }

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 /// What a command reads on its standard input.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub enum Input {
@@ -22,6 +23,9 @@ impl fmt::Debug for Input {
     }
 }
 
+/// How long a command may run, unless its caller sets another limit.
+const TIME_LIMIT: Duration = Duration::from_secs(60);
+
 /// A command line with optional environment, directory and input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
@@ -30,6 +34,7 @@ pub struct Cmd {
     pub env: Vec<(String, String)>,
     pub cwd: Option<PathBuf>,
     output_limit: u64,
+    time_limit: Option<Duration>,
     pub input: Input,
 }
 
@@ -41,6 +46,7 @@ impl Cmd {
             env: Vec::new(),
             cwd: None,
             output_limit: u64::MAX,
+            time_limit: Some(TIME_LIMIT),
             input: Input::Null,
         }
     }
@@ -67,6 +73,11 @@ impl Cmd {
     /// Maximum stdout and stderr retained per pipe.
     pub fn bounded_output(mut self, limit: u64) -> Self {
         self.output_limit = limit;
+        self
+    }
+    /// How long the command may run in place of a minute; `None` sets no limit.
+    pub fn time_limit(mut self, limit: Option<Duration>) -> Self {
+        self.time_limit = limit;
         self
     }
     /// Read this process's terminal (see [`Input::Terminal`]).
@@ -123,7 +134,7 @@ pub struct Output {
 }
 
 impl Output {
-    fn expired() -> Self {
+    pub(crate) fn expired() -> Self {
         Self {
             timed_out: true,
             ..Self::default()
@@ -153,7 +164,6 @@ impl Output {
 }
 use std::io;
 use std::process::{Command, Stdio};
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl Cmd {
@@ -233,7 +243,10 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
         let (status, ()) = tokio::try_join!(collect, write)?;
         Ok::<_, io::Error>(status)
     };
-    let result = tokio::time::timeout(Duration::from_secs(60), run).await;
+    let result = match cmd.time_limit {
+        Some(limit) => tokio::time::timeout(limit, run).await,
+        None => Ok(run.await),
+    };
     match result {
         Ok(Ok(status)) => Ok(Output {
             code: status.code(),
@@ -268,6 +281,27 @@ mod tests {
             .args(["new-session", "-s", "hgl-w1"])
             .arg("a b");
         assert_eq!(c.to_string(), "tmux new-session -s hgl-w1 'a b'");
+    }
+    #[test]
+    fn a_command_has_a_minute_unless_its_caller_sets_the_limit() {
+        let cmd = Cmd::new("x");
+        assert_eq!(cmd.time_limit, Some(Duration::from_secs(60)));
+        assert_eq!(cmd.time_limit(None).time_limit, None);
+    }
+    #[cfg(feature = "integration")]
+    #[test]
+    fn exec_input_stops_a_command_at_its_own_time_limit() {
+        let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("limit").unwrap();
+        let input = dir.path().join("input");
+        let name = std::ffi::CString::new(input.to_str().unwrap()).unwrap();
+        // SAFETY: mkfifo reads one live NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // It waits for a writer that never comes, so only the limit ends it.
+        let wait = Cmd::new("cat").arg(input.display().to_string());
+        let o = RealSystem.run(&wait.time_limit(Some(Duration::ZERO)));
+        assert_eq!(o.unwrap(), Output::expired());
+        let o = RealSystem.run(&Cmd::new("cat").time_limit(None)).unwrap();
+        assert!(o.ok() && !o.timed_out);
     }
     #[cfg(feature = "integration")]
     #[test]

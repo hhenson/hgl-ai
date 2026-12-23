@@ -15,6 +15,7 @@
 //! paths = ["crates/bridge/**", "Cargo.lock"] # optional pull request filter
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
+//! sockets = true                            # named Unix sockets below TMPDIR (Linux); default none
 //! macos_debug = true                        # allow debugging within the same macOS step sandbox
 //! time = "40m"                              # default 60m
 //! parser = "cargo"                          # default lines
@@ -60,6 +61,36 @@ pub enum RecipeError {
     Invalid(String),
     #[error("recipe: no step {0:?} in the recipe")]
     MissingStep(String),
+}
+/// The text of `e` for a log. The TOML parser quotes the line it refuses,
+/// with any environment values in it, so of its text only the place is told.
+pub fn logged(e: &(dyn std::error::Error + 'static)) -> String {
+    let Some(RecipeError::Parse(text)) = e.downcast_ref() else {
+        return e.to_string();
+    };
+    let place = text.lines().next().unwrap_or_default();
+    match place.starts_with("TOML parse error at line ") {
+        true => place.to_owned(),
+        false => "TOML parse error".into(),
+    }
+}
+
+/// The longest `tests.toml` read: the kit's limit for a file given to a command.
+pub const MAX_BYTES: u64 = hgl_ai_kit::command::MAX_REQUEST_BYTES as u64;
+
+/// The text of a `tests.toml` of at most [`MAX_BYTES`].
+pub fn read(path: &std::path::Path) -> anyhow::Result<String> {
+    use anyhow::Context;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "recipe: longer than {MAX_BYTES} bytes"
+    );
+    String::from_utf8(bytes).ok().context("recipe: not UTF-8")
 }
 
 pub const DEFAULT_MEMCAP_GB: u64 = 32;
@@ -370,6 +401,10 @@ pub struct Step {
     /// Optional working budget for inner jobs, leaving room for other processes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_budget_mib: Option<u32>,
+    /// Fewest inner jobs to grant while memory allows, however busy the host
+    /// is at dispatch: a grant never grows, so a long step keeps it for life.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_jobs: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_group: Option<String>,
@@ -379,6 +414,10 @@ pub struct Step {
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address_limit: Option<bool>,
+    /// The step may use named Unix sockets below its `TMPDIR` (Linux,
+    /// `hgl-ai cap --sockets`). Without it a step has none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sockets: bool,
     /// Allow a debugger to access processes in the same macOS builder-step sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_debug: Option<bool>,
@@ -793,6 +832,19 @@ impl Recipe {
                 return Err(at(
                     "job_budget_mib requires memory_per_job_mib and must fit one job",
                 ));
+            }
+            if let Some(jobs) = s.min_jobs {
+                let budget = s
+                    .job_budget_mib
+                    .map_or(s.memcap_bytes(), |mib| u64::from(mib) << 20);
+                if jobs == 0
+                    || s.memory_per_job_mib.is_none()
+                    || u64::from(jobs) > budget / s.job_bytes()
+                {
+                    return Err(at(
+                        "min_jobs must be at least 1, requires memory_per_job_mib and must fit the job budget",
+                    ));
+                }
             }
             if let Some(t) = &s.time
                 && crate::config::parse_duration(t).is_none_or(|d| d.is_zero())
@@ -1245,7 +1297,25 @@ time = "40m"
         assert!(parse("job_budget_mib=1").is_err());
         assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
-        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2").unwrap();
+        for (fields, ok) in [
+            ("min_jobs=2", false),
+            ("min_jobs=0\nmemory_per_job_mib=512", false),
+            (
+                "min_jobs=4\nmemory_per_job_mib=512\njob_budget_mib=2048",
+                true,
+            ),
+            (
+                "min_jobs=5\nmemory_per_job_mib=512\njob_budget_mib=2048",
+                false,
+            ),
+            // Without a job budget the step limit bounds it.
+            ("min_jobs=2\nmemory_per_job_mib=512\nmemcap_gb=1", true),
+            ("min_jobs=3\nmemory_per_job_mib=512\nmemcap_gb=1", false),
+        ] {
+            assert_eq!(parse(fields).is_ok(), ok, "{fields}");
+        }
+        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2\nmin_jobs=1")
+            .unwrap();
         assert_eq!(
             Recipe::parse(&toml::to_string(&opted).unwrap()).unwrap(),
             opted
@@ -1334,5 +1404,35 @@ on = ["main", "release"]
                 .unwrap_err()
                 .to_string();
         assert!(bogus.contains("unknown variant"), "{bogus}");
+    }
+
+    #[test]
+    fn a_read_takes_the_longest_recipe_and_no_longer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tests.toml");
+        let mut text = b"repo='demo'\n[[step]]\nname='unit'\nrun='tests/check'\n".to_vec();
+        text.resize(MAX_BYTES as usize, b' ');
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(
+            Recipe::parse(&read(&path).unwrap()).unwrap().steps[0].name,
+            "unit"
+        );
+        text.push(b' ');
+        std::fs::write(&path, &text).unwrap();
+        let args = ["recipe".to_owned(), path.display().to_string()];
+        let error = read(&path).unwrap_err().to_string();
+        assert_eq!(error, "recipe: longer than 1048576 bytes");
+        // The command reads by the same rule, even from a source without an end.
+        for endless in [args[1].as_str(), "/dev/zero"] {
+            let ctx = hgl_ai_kit::command::Ctx {
+                args: vec![args[0].clone(), endless.into()],
+                ..Default::default()
+            };
+            let told = hgl_ai_kit::command::Command::run(&crate::cli::Test, &ctx);
+            assert_eq!(told.unwrap_err().to_string(), error);
+        }
+        std::fs::write(&path, b"repo='\xff'").unwrap();
+        let error = read(&path).unwrap_err().to_string();
+        assert_eq!(error, "recipe: not UTF-8");
     }
 }

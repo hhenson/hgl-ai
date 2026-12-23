@@ -2,13 +2,23 @@
 use super::*;
 use std::sync::Mutex;
 
+type Event = futures::future::BoxFuture<'static, ()>;
+
+/// What this unit reads (a name and null) or has written (with its value).
+type Call = fn(&str, &Value) -> bool;
+
 pub(super) struct Altered {
     pub hub: Arc<dyn hgl_ai_kit::Hub>,
     // The first write of the waits document lands while its watch opens,
     // after the watch found no key and before it began.
-    pub race: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    pub race: Mutex<Option<Event>>,
+    // This happens once, before the first such read or after such a write.
+    pub during: Mutex<Option<(Call, Event)>>,
     // EVT places the stream no longer holds.
     pub expired: std::collections::BTreeSet<u64>,
+    // The reply that the hub kept for a request. It gives this to the next
+    // try, once that is sent. The hub in memory keeps none for a new try.
+    pub kept: Mutex<Option<Message>>,
     // Reads by place in hand now, and the most at once.
     pub reads: Arc<Mutex<(usize, usize)>>,
 }
@@ -18,14 +28,47 @@ impl Altered {
         Self {
             hub: ctx.hub.clone(),
             race: Mutex::new(None),
+            during: Mutex::new(None),
             expired: Default::default(),
+            kept: Mutex::new(None),
             reads: Default::default(),
+        }
+    }
+
+    async fn meet(&self, name: &str, value: &Value) {
+        let event = self
+            .during
+            .lock()
+            .unwrap()
+            .take_if(|(call, _)| call(name, value));
+        if let Some((_, event)) = event {
+            event.await;
         }
     }
 
     fn holds(&self, place: &hgl_ai_kit::Place) -> bool {
         place.stream != hgl_ai_kit::hub::EVENTS || !self.expired.contains(&place.seq)
     }
+}
+
+/// The same unit, with this event during its first such call.
+pub(super) fn during(ctx: &Ctx, call: Call, event: Event) -> Ctx {
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        during: Mutex::new(Some((call, event))),
+        ..Altered::new(&ctx)
+    });
+    ctx
+}
+
+/// The same unit, whose next request meets the kept reply to an earlier try.
+pub(super) fn keeping(ctx: &Ctx, reply: Message) -> Ctx {
+    let mut ctx = ctx.clone();
+    ctx.hub = Arc::new(Altered {
+        kept: Mutex::new(Some(reply)),
+        ..Altered::new(&ctx)
+    });
+    ctx
 }
 
 /// The same unit once EVT has lost these places.
@@ -74,7 +117,14 @@ impl hgl_ai_kit::Hub for Altered {
         request: hgl_ai_kit::Draft,
         until: hgl_ai_kit::Time,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Answer> {
-        self.hub.request(request, until).await
+        let kept = self.kept.lock().unwrap().take();
+        let sent = self.hub.request(request, until);
+        let Some(reply) = kept else {
+            return sent.await;
+        };
+        let answer = futures::FutureExt::now_or_never(sent);
+        assert!(answer.is_none(), "answered at once: {answer:?}");
+        Ok(hgl_ai_kit::Answer::Reply(Box::new(reply)))
     }
     async fn requests(&self, unit: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Deliveries> {
         self.hub.requests(unit).await
@@ -124,6 +174,7 @@ impl hgl_ai_kit::Hub for Altered {
         self.hub.settled(identity, durable, place).await
     }
     async fn doc_get(&self, name: &str) -> hgl_ai_kit::hub::Result<Option<hgl_ai_kit::Doc>> {
+        self.meet(name, &Value::Null).await;
         self.hub.doc_get(name).await
     }
     async fn doc_get_at(
@@ -146,7 +197,9 @@ impl hgl_ai_kit::Hub for Altered {
         value: Value,
         revision: hgl_ai_kit::Revision,
     ) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revision> {
-        self.hub.doc_update(name, value, revision).await
+        let saved = self.hub.doc_update(name, value.clone(), revision).await?;
+        self.meet(name, &value).await;
+        Ok(saved)
     }
     async fn doc_watch(&self, name: &str) -> hgl_ai_kit::hub::Result<hgl_ai_kit::Revisions> {
         let race = if name == "doc.coordinator.waits" {

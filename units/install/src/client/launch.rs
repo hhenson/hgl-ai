@@ -10,7 +10,17 @@ enum Input {
 }
 
 #[derive(Default)]
-pub(super) struct Bundle(BTreeMap<PathBuf, Input>);
+pub(super) struct Bundle(BTreeMap<PathBuf, Input>, Replace);
+
+/// The files of the programs whose table says `replace`.
+#[derive(Default)]
+struct Replace {
+    on: bool,
+    files: BTreeSet<PathBuf>,
+}
+
+/// The settings file of the operator's own commands.
+const OPERATOR: &str = "operator.toml";
 
 const MANIFESTS: &str = "manifests";
 const RELEASE_LIST: &str = "release/release.toml";
@@ -229,7 +239,38 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
         Ok(digest(script.as_bytes()))
     }
 
+    /// Whether the files added from here on may replace staged ones.
+    pub(super) fn replacing(&mut self, on: bool) {
+        self.1.on = on;
+    }
+
+    // Paths alone: the key stays where only the service login reads it.
+    pub(super) fn operator(&mut self, host: &Host, endpoint: &str) -> Result<()> {
+        let mut hub = toml::Table::new();
+        hub.insert("url".into(), endpoint.into());
+        let key = host.credentials().join("operator.cred");
+        hub.insert("credential".into(), key.display().to_string().into());
+        let mut file = toml::Table::new();
+        // The builder's and the tester's commands read the common table.
+        file.insert("hub".into(), hub.clone().into());
+        for unit in ["rules", "state", "usage", "lander"] {
+            let own = toml::Table::from_iter([("hub".to_owned(), hub.clone().into())]);
+            file.insert(unit.into(), own.into());
+        }
+        self.add(
+            host.base.join(OPERATOR),
+            Input::Text(toml::to_string(&file)?),
+        )
+    }
+
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.0.contains_key(path)
+    }
+
     fn add(&mut self, dest: PathBuf, input: Input) -> Result<()> {
+        if self.1.on {
+            self.1.files.insert(dest.clone());
+        }
         ensure!(
             self.0.insert(dest, input).is_none(),
             "duplicate destination"
@@ -614,7 +655,15 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#
             if let Some(old) = s.files.insert(key.clone(), pin.clone())
                 && old != pin
             {
-                ensure!(relocated(host, &path, &input)?, "staged artifact changed");
+                if self.1.files.contains(&path) && old.executable == pin.executable {
+                    moved.insert(key, pin.sha);
+                    pending.push((path, input));
+                    continue;
+                }
+                ensure!(
+                    relocated(host, &path, &input)?,
+                    "staged artifact changed: {key}. To replace a program or its settings say replace = true in its table"
+                );
                 // Nothing to read at the new location yet. A repeated stage
                 // leaves the reader as it is.
                 if !has_manifests {
@@ -661,6 +710,12 @@ fn relocated(host: &Host, path: &Path, input: &Input) -> Result<bool> {
     Ok(old == new)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The file before which a stage is cut off.
+    pub static INTERRUPT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// Checked input still to be written, and the digests of pinned files it
 /// replaces.
 pub(super) struct Ready {
@@ -678,16 +733,41 @@ impl Ready {
         !self.moved.is_empty()
     }
 
+    /// The services of which this replaces the program or its launcher, and
+    /// those of which it replaces the settings.
+    pub(super) fn replaced(&self, host: &Host) -> [Vec<&'static str>; 2] {
+        let moved = |path: PathBuf| {
+            let key = path.strip_prefix(&host.home).ok().and_then(|p| p.to_str());
+            key.is_some_and(|key| self.moved.contains_key(key))
+        };
+        let of = |wanted: &dyn Fn(&str) -> bool| {
+            let all = crate::hub::APPLICATIONS.iter().copied();
+            all.filter(|app| wanted(app)).collect()
+        };
+        [
+            of(&|app| {
+                moved(host.base.join("services/bin").join(app))
+                    || moved(host.base.join("bin").join(app))
+            }),
+            of(&|app| moved(reader_file(host, app))),
+        ]
+    }
+
     // The archive sorts before the services. No-argument launchers go last.
     pub(super) fn publish(self, host: &Host) -> Result<()> {
         let archive = host.base.join(MANIFESTS);
         let mut pending = self.pending;
         pending.sort_by_key(|(path, _)| path.starts_with(host.base.join("bin")));
         for (path, input) in pending {
+            #[cfg(test)]
+            if INTERRUPT.get().is_some_and(|name| path.ends_with(name)) {
+                anyhow::bail!("interrupted");
+            }
+            let key = path.strip_prefix(&host.home)?.to_str();
+            let replace = key.is_some_and(|key| self.moved.contains_key(key));
             let bytes = match input {
                 Input::Text(text) => {
-                    let key = path.strip_prefix(&host.home)?.to_str();
-                    let previous = if key.is_some_and(|key| self.moved.contains_key(key)) {
+                    let previous = if replace {
                         host.managed.read(&path)?
                     } else {
                         None
@@ -707,6 +787,7 @@ impl Ready {
                 &host.managed.destination(path.parent().unwrap())?,
                 path.file_name().unwrap().to_str().unwrap(),
                 &bytes,
+                replace,
             )?;
         }
         Ok(())
@@ -748,14 +829,23 @@ impl Pin {
 
 // After an interruption take the side of the rename that is on disk. Both
 // were accepted when this host was opened.
-pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<()> {
+//
+// Returns the files of a replacement that did not end. Some may be old and
+// some new, so only a stage that names them all again may go on.
+pub(super) fn settle(host: &Host, settings: &mut Settings) -> Result<Vec<PathBuf>> {
+    let mut open = vec![];
     for (key, pin) in &mut settings.files {
         if pin.next.is_some() {
+            let path = host.home.join(key);
+            // A deploy reader's new location is found again by itself.
+            if !READERS.iter().any(|app| path == reader_file(host, app)) {
+                open.push(path);
+            }
             pin.sha = pin.current(&host.managed, &host.home.join(key))?;
             pin.next = None;
         }
     }
-    Ok(())
+    Ok(open)
 }
 
 pub(super) fn verify(
@@ -843,6 +933,8 @@ pub(crate) mod fixtures {
                 name,
                 name,
                 &Program {
+                    includes: vec![],
+                    replace: false,
                     path,
                     manifest: "unit.toml".into(),
                     sha256: digest(script.as_bytes()),
@@ -928,6 +1020,8 @@ pub(crate) mod fixtures {
         fs::write(&path, code)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let p = Program {
+            includes: vec![],
+            replace: false,
             path,
             manifest: "unit.toml".into(),
             sha256: digest(code.as_bytes()),
@@ -1064,6 +1158,8 @@ pub(crate) mod fixtures {
                 )]),
             )]);
             let program = Program {
+                includes: vec![],
+                replace: false,
                 path: write("entry", code)?,
                 manifest: "unit.toml".into(),
                 sha256: digest(code.as_bytes()),
@@ -1156,6 +1252,8 @@ pub(crate) mod fixtures {
         let entry = input("played-agent", code)?;
         let agent = |settings: &str| -> Result<Program> {
             Ok(Program {
+                includes: vec![],
+                replace: false,
                 path: entry.path.clone(),
                 manifest: "unit.toml".into(),
                 sha256: entry.sha256.clone(),
@@ -1343,6 +1441,8 @@ pub(crate) mod fixtures {
             fs::write(&path, code)?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
             Ok(Program {
+                includes: vec![],
+                replace: false,
                 path,
                 manifest: "unit.toml".into(),
                 sha256: digest(code.as_bytes()),

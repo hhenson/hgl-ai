@@ -3,6 +3,8 @@
 mod http;
 #[path = "integration/ready.rs"]
 mod ready;
+#[path = "integration/receiver.rs"]
+mod receiver;
 
 use axum::{Router, routing::get};
 use futures::StreamExt;
@@ -13,8 +15,19 @@ use hgl_ai_kit::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{path::Path, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 use tokio::{net::TcpListener, process::Command};
+
+/// The built command: `bin/hgl-ai-forge` beside the pack's `tests/`, else Cargo's. A
+/// pack without it fails; it never falls back to the build that made it.
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        return dir.parent().unwrap().join("bin/hgl-ai-forge");
+    }
+    env!("CARGO_BIN_EXE_hgl-ai-forge").into()
+}
 
 async fn next(events: &mut Deliveries, kind: &str) -> Message {
     let d = events.next().await.unwrap().unwrap();
@@ -57,9 +70,26 @@ async fn post(
 #[tokio::test]
 async fn signed_deliveries_after_catch_up_and_restart() {
     let layout = Layout::from_files(include!(concat!(env!("OUT_DIR"), "/layout.rs"))).unwrap();
-    let hub = LaidOut::start(&layout, &["forge", "state", "bridge.host-a", "operator"]).await;
+    let hub = LaidOut::start(
+        &layout,
+        &[
+            "forge",
+            "state",
+            "bridge.host-a",
+            "operator",
+            "lander",
+            "coordinator",
+        ],
+    )
+    .await;
     let operator = hub.connect("operator", Arc::new(UtcClock)).await.unwrap();
     let reader = hub.connect("state", Arc::new(UtcClock)).await.unwrap();
+    let lander = hub.connect("lander", Arc::new(UtcClock)).await.unwrap();
+    let coordinator = hub
+        .connect("coordinator", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let forge = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
     let mut events = reader
         .consume("observe", &["evt.forge.>".into()])
         .await
@@ -118,6 +148,7 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             "/api/v1/repos/owner/demo/issues/99",
             get(move || async move {
                 json!({"number":99,"state":"open","title":"New","created_at":date,"updated_at":date,
+                "repository":{"full_name":"owner/demo"},
                 "labels":[{"id":1,"name":"ready"},{"id":2,"name":"risk:sensitive"}]})
                 .to_string()
             }),
@@ -138,7 +169,8 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             }),
         );
     let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let router = ready::routes(router, unavailable.clone());
+    let (labels, mut written) = tokio::sync::mpsc::unbounded_channel();
+    let router = ready::routes(router, unavailable.clone(), labels);
     let bridge = hub
         .connect("bridge.host-a", Arc::new(UtcClock))
         .await
@@ -174,18 +206,13 @@ async fn signed_deliveries_after_catch_up_and_restart() {
         "token_file":private("token","fixture"),"secret_file":private("sign",SECRET)
     }});
     let config = private("host.toml", &toml::to_string(&settings).unwrap());
-    let program = if Path::new("bin/hgl-ai-forge").is_file() {
-        "bin/hgl-ai-forge"
-    } else {
-        env!("CARGO_BIN_EXE_hgl-ai-forge")
-    };
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::new();
     let repo = json!({"full_name":"owner/demo"});
     let comment =
         json!({"repository":repo,"action":"created","issue":issue,"comment":{"id":4,"body":"one"}});
     for first in [true, false] {
-        let mut child = Command::new(program)
+        let mut child = Command::new(program())
             .env("HGL_AI_HOST_FILE", &config)
             .kill_on_drop(true)
             .spawn()
@@ -251,6 +278,10 @@ async fn signed_deliveries_after_catch_up_and_restart() {
             if first {
                 ready::approval(&client, &url, &mut events).await;
             }
+            ready::risk(&lander, first).await;
+            // After the restart the first label is not written again.
+            let tier = if first { 2 } else { 3 };
+            ready::tier(&coordinator, &forge, &mut written, tier).await;
             // The publication precedes the kit's ack of Ready. Wait for
             // the same service loop to accept another request before kill.
             let reply = operator
@@ -268,7 +299,6 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                     204
                 );
                 assert_eq!(next(&mut events, "comment").await.body["body"], "two");
-                let forge = hub.connect("forge", Arc::new(UtcClock)).await.unwrap();
                 ready::repair(&bridge, &operator, &forge, &mut events, &unavailable).await;
             }
         };

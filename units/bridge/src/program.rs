@@ -1,0 +1,246 @@
+//! The installed program. With no words, or `serve`, it serves this host's
+//! seats until a stop signal; `health` checks what a start needs.
+use super::*;
+use kit::{Check, UtcClock, command, hub::nats::NatsHub};
+use std::{ffi::OsStr, os::unix::fs::PermissionsExt, path::Path};
+use tokio::signal::unix::{SignalKind, signal};
+
+pub struct Program;
+
+impl command::Command for Program {
+    fn unit(&self) -> &str {
+        "bridge"
+    }
+
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    /// What a start needs, without the hub. The running service answers
+    /// `req.bridge.health` with its own state.
+    fn checks(&self, ctx: &command::Ctx) -> Vec<Check> {
+        let read = ctx
+            .host_file()
+            .and_then(|file| Ok(Options::load_from(&file)?));
+        let opts = match read {
+            Ok(opts) => opts,
+            Err(error) => {
+                return vec![Check::fail(
+                    "settings",
+                    format!("{error:#}"),
+                    "correct [bridge] in the host file",
+                )];
+            }
+        };
+        let mut checks = vec![Check::ok(
+            "settings",
+            format!("host {}, {}", opts.host, opts.tuning),
+        )];
+        checks.push(match credential(&opts) {
+            Ok(_) => Check::ok("credential", "readable"),
+            Err(error) => Check::fail(
+                "credential",
+                format!("{error:#}"),
+                "stage the bridge again with install",
+            ),
+        });
+        checks.push(
+            match Contracts::open(std::slice::from_ref(&opts.contracts)) {
+                Ok(_) => Check::ok("contracts", "readable"),
+                Err(error) => Check::fail("contracts", error, "stage the contracts with install"),
+            },
+        );
+        checks.push(Programs::of(&opts).check());
+        checks
+    }
+
+    fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        if !(ctx.args.is_empty() || ctx.args == ["serve"]) {
+            return Err(command::Usage("bridge [serve] | bridge health".into()).into());
+        }
+        let opts = Options::load_from(&ctx.host_file()?)?;
+        let (url, credential) = credential(&opts)?;
+        // Kept across restarts of this process: a stopped drain is of a boot.
+        let boot = kit::way::boot().context("cannot read when this host last started")?;
+        let _lock = FileLock::try_exclusive(&opts.data_dir.join("bridge.lock"))?
+            .context("another bridge serves from this data directory")?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let mut term = signal(SignalKind::terminate())?;
+                let mut int = signal(SignalKind::interrupt())?;
+                let stop = async {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                    }
+                };
+                tokio::pin!(stop);
+                let hub = tokio::select! {
+                    hub = NatsHub::connect(&url, &credential, Arc::new(UtcClock)) => hub?,
+                    () = &mut stop => return Ok(()),
+                };
+                Bridge::serve(Arc::new(hub), opts, boot, stop).await
+            })?;
+        Ok(command::Done::new(Value::Null, ""))
+    }
+}
+
+/// The hub's address and the bridge's credential file, which is there.
+fn credential(opts: &Options) -> Result<(String, PathBuf)> {
+    let hub = opts.hub.as_ref().context("no [bridge.hub]")?;
+    let path = hub.credential_path()?;
+    std::fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    Ok((hub.url.clone(), path))
+}
+
+/// The programs that this host's turns and sessions need.
+pub(super) struct Programs {
+    roles: PathBuf,
+    /// By runtime, for each that a login of this user is of.
+    adaptors: BTreeMap<String, PathBuf>,
+}
+
+impl Programs {
+    pub fn of(opts: &Options) -> Self {
+        let adaptor = |runtime: &str| {
+            let set = opts.adaptors.get(runtime).cloned();
+            set.unwrap_or_else(|| format!("seat-{runtime}").into())
+        };
+        // Another user's adaptor is found in that user's own files.
+        let own = accounts::own_user();
+        let here = opts
+            .logins
+            .values()
+            .filter(|login| Some(&login.user) == own.as_ref());
+        let runtimes = here.map(|login| &login.runtime);
+        Self {
+            roles: opts.roles.clone(),
+            adaptors: runtimes.map(|r| (r.clone(), adaptor(r))).collect(),
+        }
+    }
+
+    /// Without `roles` no turn runs. Without an adaptor its runtime alone is out.
+    pub fn check(&self) -> Check {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        if !runs(&self.roles, &path) {
+            return Check::fail(
+                "programs",
+                format!("{} is not a program", self.roles.display()),
+                "stage roles with install",
+            );
+        }
+        let missing: Vec<_> = self
+            .adaptors
+            .values()
+            .filter(|program| !runs(program, &path))
+            .map(|program| program.display().to_string())
+            .collect();
+        if missing.is_empty() {
+            Check::ok("programs", "roles and the adaptor of each own login")
+        } else {
+            Check::warn(
+                "programs",
+                format!("missing {}", missing.join(", ")),
+                "stage the seat adaptors with install",
+            )
+        }
+    }
+}
+
+/// Whether `Command::new(program)` finds a program: a bare name is looked up.
+fn runs(program: &Path, path: &OsStr) -> bool {
+    let executable = |file: &Path| {
+        file.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.components().count() > 1 {
+        return executable(program);
+    }
+    std::env::split_paths(path).any(|dir| executable(&dir.join(program)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kit::command::Command as _;
+
+    fn executable(path: &Path) {
+        std::fs::write(path, "").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn health(dir: &Path, more: &str) -> Vec<String> {
+        let file = dir.join("host.toml");
+        let text = format!(
+            "[bridge]\nhost = 'one'\nroles = '{0}/roles'\ndata_dir = '{0}/data'\n\
+             contracts = '../../contracts'\n{more}",
+            dir.display()
+        );
+        std::fs::write(&file, text).unwrap();
+        let ctx = command::Ctx {
+            host_file: Some(file),
+            ..Default::default()
+        };
+        Program.checks(&ctx).iter().map(Check::line).collect()
+    }
+
+    /// The tables that install writes: its own beside the bridge's, and a
+    /// login whose runtime has no program.
+    #[test]
+    fn health_reads_what_install_stages_and_names_what_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = format!(
+            "[bridge.hub]\nurl = 'nats://127.0.0.1:1'\ncredential = '{}/key'\n",
+            dir.path().display()
+        );
+        let own = accounts::own_user().unwrap();
+        let login = format!(
+            "[bridge.logins.main]\nuser = '{own}'\nruntime = 'none-such'\nlogin_dir = true\n\
+             [bridge.logins.far]\nuser = '{own}-2'\nruntime = 'no-such'\nlogin_dir = true\n\
+             [install]\nbase = 'x'\n[seat-codex]\nhost = 'one'\n"
+        );
+        let all = format!("{hub}{login}");
+        let lines = health(dir.path(), &all);
+        assert!(lines[1].starts_with("FAIL credential"), "{lines:?}");
+        assert!(lines[3].starts_with("FAIL programs"), "{lines:?}");
+
+        std::fs::write(dir.path().join("key"), "").unwrap();
+        executable(&dir.path().join("roles"));
+        let lines = health(dir.path(), &all);
+        assert!(lines[0].contains("host one"), "{lines:?}");
+        assert!(lines[..3].iter().all(|l| l.starts_with("ok")), "{lines:?}");
+        assert!(
+            lines[3].starts_with("warn") && lines[3].contains("missing seat-none-such;"),
+            "{lines:?}"
+        );
+        let adaptor = dir.path().join("adaptor");
+        executable(&adaptor);
+        let set = format!("[bridge.adaptors]\nnone-such = '{}'\n", adaptor.display());
+        let lines = health(dir.path(), &format!("{set}{all}"));
+        assert!(lines.iter().all(|l| l.starts_with("ok")), "{lines:?}");
+
+        for bad in [
+            "[bridge.hub]\nurl = 'x'\ncredential = 'y'\ntoken = 'z'\n",
+            "[bridge.logins.main]\nuser = 'hgl'\nruntime = 'codex'\n",
+            "[bridge.login.main]\nuser = 'hgl'\nruntime = 'codex'\nlogin_dir = true\n",
+        ] {
+            let lines = health(dir.path(), bad);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("FAIL settings"), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_name_is_looked_up_as_a_command_is() {
+        let dir = tempfile::tempdir().unwrap();
+        executable(&dir.path().join("seat-x"));
+        std::fs::write(dir.path().join("seat-y"), "").unwrap();
+        let path = dir.path().as_os_str();
+        assert!(runs(Path::new("seat-x"), path));
+        assert!(!runs(Path::new("seat-y"), path));
+        assert!(!runs(Path::new("seat-x"), OsStr::new("/nonexistent")));
+        assert!(runs(&dir.path().join("seat-x"), OsStr::new("")));
+    }
+}

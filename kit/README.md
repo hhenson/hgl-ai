@@ -40,6 +40,18 @@ one `Passed` by the filters, or a `Gap` that names the places whose events the s
 longer holds, as past its 14 days. A read that met a gap does not cover its range. Each
 step is one call to the hub.
 
+`Hub::stream_state(of)` gives a stream as the hub has it at that call, in one answer:
+its name, `of` as that stream stores it, when the hub made it and its last sequence. `of`
+is an event filter, a document or a filter over one unit's documents, so no unit builds a
+NATS name: `doc.owner.thread.>` gives `KV_doc_owner` and `$KV.doc_owner.thread.>`. A
+stream that was deleted and made again has another `created`, whatever its sequence. In a
+test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails a read.
+
+`Hub::doc_watch` gives the revisions of one bucket. Where the bucket is deleted and made
+again, or put back from an older copy, its revisions start again, so the watch ends with
+an error and never goes on in the new one: open another and read the document again. Only
+its consumer lost, a watch goes on after the last revision that it gave.
+
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
 Serialized places still contain only `stream` and `seq`. A bare place has no
@@ -66,6 +78,11 @@ and leaves the note unsettled.
 from earlier filters, and `opened_through`
 gives the delivered stream sequence. Earlier deliveries can still be renewed,
 settled or redelivered. Keep reading even while some are outstanding.
+
+A control seat reads its own notes and those of its topics through one durable:
+`Hub::control_inbox(durable, name)` is that inbox on `note.control.<name>`,
+`note.<name>` and `note.topic.<name>.*.*`, so a topic first named after the open
+is read too. Everything else is as for `note_inbox`.
 
 JetStream pulls one note on demand with no cap on outstanding acknowledgements.
 Index held notes by place and id. Keep `Delivery::into_acker()` to release the

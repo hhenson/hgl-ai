@@ -1,0 +1,63 @@
+{
+  "v": 1,
+  "id": "20261218-230000-0d0e0f",
+  "repo": "hgl-ai",
+  "head": "081758b904176822cd468d609fe391b124fd07d3",
+  "base_sha": "dd89230b3cad6c215c3fa63ace259db25906413a",
+  "tree": "ccbf88defa6735783eca30df2ca7b5c14d2f6401",
+  "host": "test-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "recipe_rev": 7,
+  "started_at": "20261218T230000Z",
+  "ended_at": "20261218T230135Z",
+  "wall_ms": 95000,
+  "log_dir": "",
+  "steps": [
+    {
+      "name": "test-schedule",
+      "status": "pass",
+      "exit": 0,
+      "wall_ms": 95000
+    }
+  ],
+  "tests": {
+    "passed": 12,
+    "failed": 0,
+    "skipped": 0
+  },
+  "errors_total": 0,
+  "warnings_total": 0,
+  "status": "pass",
+  "build": "20261127-083000-3fa9c1",
+  "builder": "lab1",
+  "full": false,
+  "kind": "custom",
+  "purpose": "gate",
+  "unit": "builder",
+  "worktree_trigger": "nightly",
+  "asked": {
+    "request": {
+      "env": {
+        "id": "01JFH000000000000000000062",
+        "kind": "req.tester.run",
+        "v": 1,
+        "time": "20261218T164107Z",
+        "sender": "operator",
+        "until": "20261218T164607Z",
+        "reply": "_INBOX.operator.62"
+      },
+      "body": {
+        "id": "20261218-230000-0d0e0f",
+        "repo": "hgl-ai",
+        "kind": "custom",
+        "build": "20261127-083000-3fa9c1",
+        "steps": [
+          "test-schedule"
+        ],
+        "worktree_trigger": "nightly"
+      }
+    }
+  }
+}

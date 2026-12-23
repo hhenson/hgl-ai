@@ -1,4 +1,8 @@
-use hgl_ai_bridge::{Bridge, Options};
+// The tests that start a program are the integration tier (hgl-ai#3362). Their helpers
+// stay here with the unit tier's.
+#![cfg_attr(not(feature = "integration"), allow(dead_code, unused_imports))]
+
+use hgl_ai_bridge::{Bridge, Login, Options, Played, Tuning};
 use hgl_ai_kit::{
     self as kit, Clock, Draft, Message, Place, Running,
     hub::memory::{Ev, MemoryHub},
@@ -8,11 +12,16 @@ use hgl_ai_kit::{
         player::{Fixtures, PLAYED_HOST, Player, UnitToml},
     },
 };
+use replies::{builder_wrote, direct_wrote, ready_pass, tester_wrote};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 kit::command_player_test!();
 
+#[path = "contracts/outage.rs"]
+mod outage;
+#[path = "contracts/replies.rs"]
+mod replies;
 #[path = "contracts/workers.rs"]
 mod workers;
 
@@ -21,16 +30,22 @@ const SEAT: &str = "doc.bridge.seat.control.desk";
 const TOPIC: &str = "doc.bridge.seat.topic.desk.demo.12";
 const CLEAN: &str = "control-seat-topic.json";
 fn contracts() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
+    // From the unit's own directory, which a packed test has too (pack.sh).
+    PathBuf::from("../../contracts")
 }
 fn unit() -> UnitToml {
     UnitToml::load(Path::new("unit.toml")).unwrap()
 }
 fn rules(holds: Value) -> Value {
-    json!({"accounts":{"login":{"host":PLAYED_HOST,"user":"user","runtime":"codex"}},
+    json!({"accounts":{"login":{"host":PLAYED_HOST,"user":own(),"runtime":"codex"}},
         "models":{"model-a":{"family":"gpt"}},
         "seat":[{"name":"desk","role":"designer","model":"model-a","account":"login"}],
         "dispatch_hold":{"holds":holds}})
+}
+
+/// The user of every login here: a turn runs under the bridge's own only.
+fn own() -> String {
+    hgl_ai_bridge::own_user().unwrap()
 }
 
 /// The text of a task, as state folds it: a new session starts from it.
@@ -67,6 +82,50 @@ exec "ROLES" "$@"
     program
 }
 
+/// What the adaptor of each login says: signed in, with figures that stay young
+/// enough however far a test moves the clock, or what the file `usage.<login>`
+/// in `dir` has. With a file `native` it keeps no login directory.
+fn reads(dir: PathBuf) -> Played {
+    std::sync::Arc::new(move |host, login, words| {
+        if words[0] == "describe" {
+            let available = !dir.join("native").exists();
+            return (
+                0,
+                json!({"runtime":login.runtime,"login_dir":{"available":available},"proven":[]}),
+            );
+        }
+        let name = words[2];
+        if let Ok(said) = std::fs::read(dir.join(format!("usage.{name}"))) {
+            let said: Value = serde_json::from_slice(&said).unwrap();
+            return (i32::from(said.get("code").is_some()), said);
+        }
+        let figures = json!({"runtime":login.runtime,"account":"7a3c9e1b2d44","host":host,
+            "login":name,"observed_at":"20261217T000000Z","collected_at":"20261217T000004Z",
+            "source_age_s":4,"buckets":[{"scope":"all","window":"5h","used_pct":12.5}]});
+        (0, figures)
+    })
+}
+
+/// The two logins that the rules of these tests name.
+fn logins() -> std::collections::BTreeMap<String, Login> {
+    let login = |runtime: &str| Login {
+        runtime: runtime.into(),
+        user: own(),
+        login_dir: true,
+    };
+    [("login", "codex"), ("other", "claude")]
+        .map(|(name, runtime)| (name.to_owned(), login(runtime)))
+        .into()
+}
+
+/// The options of the bridge of another host.
+fn on(opts: &Options, host: &str) -> Options {
+    Options {
+        host: host.into(),
+        ..opts.clone()
+    }
+}
+
 fn options(dir: &Path, roles: PathBuf) -> Options {
     Options {
         host: PLAYED_HOST.into(),
@@ -75,8 +134,14 @@ fn options(dir: &Path, roles: PathBuf) -> Options {
         contracts: contracts(),
         models: Default::default(),
         adaptors: Default::default(),
-        tuning: Default::default(),
+        tuning: Tuning {
+            usage_age_s: u32::MAX,
+            ..Default::default()
+        },
+        hub: None,
+        logins: logins(),
         file: None,
+        played: Some(reads(dir.into())),
     }
 }
 
@@ -135,7 +200,7 @@ fn example_rules() -> Value {
         ("claude-b", "host-b", "claude"),
         ("kimi-a", "host-a", "kimi"),
     ] {
-        rules["accounts"][name] = json!({"host":host,"user":"user","runtime":runtime});
+        rules["accounts"][name] = json!({"host":host,"user":own(),"runtime":runtime});
     }
     rules["models"] = json!({"model-a":{"family":"gpt"},"claude-opus-5-5":{"family":"claude"},
         "kimi-code/k3.1-pro":{"family":"kimi"}});
@@ -328,6 +393,7 @@ impl H {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn declared_reads_cover_a_control_inbox_opened_on_reload() {
     let mut h = H::new(json!([])).await;
@@ -344,6 +410,7 @@ async fn declared_reads_cover_a_control_inbox_opened_on_reload() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn beats_and_turns_use_the_resolved_binding_and_reject_empty_effort() {
     let mut h = H::new(json!([])).await;
@@ -380,6 +447,7 @@ async fn beats_and_turns_use_the_resolved_binding_and_reject_empty_effort() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_parts_addressed_note_needs_no_legacy_to() {
     let mut h = H::new(json!([])).await;
@@ -407,6 +475,7 @@ async fn a_parts_addressed_note_needs_no_legacy_to() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_note_has_one_turn_and_one_end_under_the_reserved_id() {
     let mut h = H::new(json!([])).await;
@@ -453,10 +522,15 @@ async fn a_note_has_one_turn_and_one_end_under_the_reserved_id() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_note_does_not_delay_eligible_work_on_clear() {
     let mut h = H::new(json!([hold()])).await;
     let running = h.start().await;
+    // From here on only the hold keeps the notes.
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.account").len() == 2)
+        .await;
     let moved = h.send("moved").await;
     let local = h.send("local").await;
     h.state("held", Some(2)).await;
@@ -480,6 +554,7 @@ async fn a_moved_note_does_not_delay_eligible_work_on_clear() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_seat_keeps_its_notes_until_the_clear() {
     let mut h = H::new(json!([hold()])).await;
@@ -488,6 +563,9 @@ async fn a_held_seat_keeps_its_notes_until_the_clear() {
     let place = h.send(&id).await;
     h.state("held", Some(1)).await;
     assert!(h.roles.runs().is_empty() && h.p.hub.events(&place).is_empty());
+    // Each beat keeps a note that waits from being given again.
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    h.p.hub.until(|hub| hub.progress_count(&place) > 0).await;
     let notes = h.events("evt.bridge.note");
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].body["state"], "taken");
@@ -521,6 +599,39 @@ fn restart() -> Value {
     h.as_object_mut().unwrap().remove("seats");
     h["restart"] = json!(true);
     h
+}
+
+/// The program ends with its seat loop, so that its service manager starts it
+/// again: a service that only answers requests would hold the seats of nobody.
+#[tokio::test(start_paused = true)]
+async fn a_served_bridge_ends_with_an_error_when_its_seat_loop_stops() {
+    let h = H::new(json!([])).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serve = |stopped: tokio::sync::oneshot::Receiver<()>| {
+        let hub = h.p.connect(&h.p.identity("bridge"));
+        let stop = async { stopped.await.unwrap() };
+        tokio::spawn(Bridge::serve(hub, h.opts.clone(), h.p.clock.now(), stop))
+    };
+    let served = serve(stopped);
+    h.state("idle", None).await;
+    let refresh = h.p.hub.gate(&format!("put:{SEAT}"));
+    h.p.clock.advance(chrono::Duration::seconds(31));
+    refresh.reached().await;
+    h.p.clock.advance(chrono::Duration::seconds(61));
+    let error = format!("{:#}", served.await.unwrap().unwrap_err());
+    assert!(error.contains("seat loop stopped"), "{error}");
+    assert!(error.contains("refresh overdue"), "{error}");
+    drop(stop);
+
+    // A stop is no error.
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let seen = h.events("evt.bridge.seat").len();
+    let served = serve(stopped);
+    h.p.hub
+        .until(|hub| messages(hub, "evt.bridge.seat").len() > seen)
+        .await;
+    stop.send(()).unwrap();
+    served.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -570,6 +681,7 @@ async fn a_decided_drain_replays_under_invalid_rules_and_the_first_beat_is_stopp
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_stopped_answer_survives_a_clear_and_a_bridge_restart_for_that_boot() {
     let mut h = H::new(json!([restart()])).await;
@@ -624,6 +736,7 @@ async fn a_lost_note_comparison_takes_the_seat_write_back() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_start_cut_between_writes_keeps_the_note_and_the_hold() {
     let mut h = H::new(json!([])).await;
@@ -645,6 +758,7 @@ async fn a_start_cut_between_writes_keeps_the_note_and_the_hold() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn restart_fails_an_admitted_turn_once_without_another_command() {
     let mut h = H::new(json!([])).await;
@@ -669,6 +783,7 @@ async fn restart_fails_an_admitted_turn_once_without_another_command() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn final_event_ids_are_stable_across_a_rerun() {
     for after in [false, true] {
@@ -703,6 +818,7 @@ async fn final_event_ids_are_stable_across_a_rerun() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     let mut h = H::new(json!([])).await;
@@ -740,6 +856,7 @@ async fn a_malformed_failure_ending_crashes_only_its_own_turn() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
     let mut h = H::new(json!([])).await;
@@ -765,6 +882,7 @@ async fn a_failed_command_and_a_forbidden_ready_each_end_and_ack_once() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_first() {
     use futures::StreamExt;
@@ -817,11 +935,18 @@ async fn a_clear_during_a_turn_answers_not_stopped_and_the_build_answer_goes_fir
     h.ack(&first).await;
     h.state("waiting", None).await;
     let later = h.send_task("queued").await;
-    let (ok, _) = h.p.contracts.examples("note.test.v1").unwrap();
-    let mut example = ok[0].value.clone();
+    let mut example = ready_pass(&h);
     example["env"]["about"]["ask"] = json!(id);
-    h.p.seat = "desk".into();
-    let (answer, place) = h.p.give(&example, false).unwrap();
+    tester_wrote(&h.p, &topic, id, &example["body"]).await;
+    // The topic asked, so the tester answers the topic.
+    let answer = "tested";
+    let about = serde_json::from_value(example["env"]["about"].clone()).unwrap();
+    let note = Draft::new("note.test", example["body"].clone())
+        .id(answer)
+        .about(about);
+    let tester = h.p.connect(&h.p.identity("tester"));
+    let asker = serde_json::from_value(topic.clone()).unwrap();
+    let place = tester.send_note_to(&asker, note).await.unwrap().place;
     h.ack(&place).await;
     h.ack(&later).await;
     assert_eq!(h.doc(TOPIC).await["asks"], json!([]));
@@ -881,6 +1006,7 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn end_wait_is_scoped_to_the_ask_and_task() {
     let mut h = H::new(json!([])).await;
@@ -927,6 +1053,7 @@ async fn end_wait_is_scoped_to_the_ask_and_task() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_task_hold_is_visible_behind_a_moved_note() {
     let rule = json!({"id":8,"by":"operator","reason":"pause","at":"20261219T120000Z",
@@ -962,6 +1089,7 @@ async fn a_task_hold_is_visible_behind_a_moved_note() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
     let mut h = H::new(json!([])).await;
@@ -1000,6 +1128,7 @@ async fn an_unreadable_hold_holds_and_a_fleet_hold_covers_the_seat() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_lost_takeover_retries_without_stopping_other_seats() {
     let mut h = H::new(json!([])).await;
@@ -1028,6 +1157,7 @@ async fn a_lost_takeover_retries_without_stopping_other_seats() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     let mut h = H::new(json!([])).await;
@@ -1056,6 +1186,7 @@ async fn a_seat_whose_lease_another_bridge_holds_is_not_served() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text() {
     let mut h = H::new(json!([])).await;
@@ -1095,6 +1226,7 @@ async fn a_seat_reload_takes_only_local_control_rows_and_the_current_rules_text(
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_held_running_turn_finishes_before_the_drain_answer() {
     use futures::StreamExt;
@@ -1155,25 +1287,17 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
             config["seat"].as_array_mut().unwrap().push(row);
         }
         h.change(config).await;
-        let mut running = h.start().await;
+        let running = h.start().await;
         h.p.hub
-            .until(|hub| messages(hub, "evt.bridge.seat").len() == count)
+            .until(|hub| messages(hub, "evt.bridge.seat").len() >= count)
             .await;
         let gate = h.p.hub.gate(&format!("put:{SEAT}"));
         h.p.clock.advance(chrono::Duration::seconds(30));
         gate.reached().await;
         h.p.clock.advance(chrono::Duration::seconds(60));
-        let id =
-            h.p.ask(
-                "bridge",
-                "run",
-                json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"}),
-            )
-            .unwrap();
-        running.wait(|s| s.answered.contains(&id)).await;
-        assert_eq!(h.p.reply(&id).unwrap().body["state"], "refused");
+        let ended = running.join().await.unwrap_err();
+        assert!(ended.to_string().contains("overdue"), "{ended}");
         assert!(h.roles.runs().is_empty());
-        running.stop().await.unwrap();
         h.check();
     }
 }
@@ -1181,7 +1305,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire() {
 #[tokio::test(start_paused = true)]
 async fn a_lost_seat_lease_stops_the_seat() {
     let mut h = H::new(json!([])).await;
-    let mut running = h.start().await;
+    let running = h.start().await;
     h.state("idle", None).await;
     let old = h.p.connect("bridge.other");
     let gate = h.p.hub.gate(&format!("put:{SEAT}"));
@@ -1192,22 +1316,15 @@ async fn a_lost_seat_lease_stops_the_seat() {
     value["serving"] = json!("other");
     old.doc_update(SEAT, value, doc.revision).await.unwrap();
     gate.open();
-    let id =
-        h.p.ask(
-            "bridge",
-            "run",
-            json!({"turn":"gone","decision":{"action":"end"},"reason":"cancel"}),
-        )
-        .unwrap();
-    running.wait(|s| s.answered.contains(&id)).await;
-    assert_eq!(h.p.reply(&id).unwrap().body["state"], "refused");
+    let ended = running.join().await.unwrap_err();
+    assert!(matches!(ended, kit::HubError::Conflict { .. }), "{ended}");
     assert!(h.p.hub.events(&place).is_empty());
     assert_eq!(h.record().await["serving"], "other");
     assert!(h.roles.runs().is_empty());
-    running.stop().await.unwrap();
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_retired_seat_recovers_admission_and_unpublished_ends_without_new_work() {
     for (decided, conflict) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1374,6 +1491,7 @@ async fn a_mixed_go_on_and_wait_never_cancels_an_ask() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     use futures::StreamExt;
@@ -1402,8 +1520,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     let place = h.send("asking").await;
     admitted.reached().await;
     let turn = h.record().await["turn"]["id"].clone();
-    let mut opts = h.opts.clone();
-    opts.host = "second".into();
+    let opts = on(&h.opts, "second");
     let mut second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
         .await
         .unwrap();
@@ -1445,6 +1562,7 @@ async fn a_second_host_routes_turn_and_wait_requests_to_the_owner() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_restart_reuses_the_ask_id_before_send_and_after_a_lost_reply() {
     for sent in [false, true] {
@@ -1452,6 +1570,7 @@ async fn a_restart_reuses_the_ask_id_before_send_and_after_a_lost_reply() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_sender() {
     for sent in [false, true] {
@@ -1459,6 +1578,7 @@ async fn a_moved_seat_replays_unsent_and_unconfirmed_asks_through_the_original_s
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     use futures::StreamExt;
@@ -1508,8 +1628,7 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let mut builds = builder.requests("builder").await.unwrap();
     let tester = h.p.connect(&h.p.identity("tester"));
     let mut tests = tester.requests("tester").await.unwrap();
-    let mut opts = h.opts.clone();
-    opts.host = "second".into();
+    let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
     let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
         .await
@@ -1544,6 +1663,8 @@ async fn a_moved_seat_resumes_the_test_task_while_the_builder_is_silent() {
     let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
     let mut answer = examples[0].value.clone();
     answer["env"]["about"]["ask"] = json!("test-y");
+    let desk = json!({"kind":"control","name":"desk"});
+    answer["body"] = direct_wrote(&h.p, &desk, &test).await;
     h.p.seat = "desk".into();
     let (_, place) = h.p.give(&answer, false).unwrap();
     h.ack(&place).await;
@@ -1584,6 +1705,7 @@ fn event_turn(h: &mut H, message: Value) {
     h.opts.roles = player.program().into();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_turn_reports_the_uncertain_event_and_recovers_without_restart() {
     let mut h = H::new(json!([])).await;
@@ -1615,6 +1737,7 @@ async fn a_turn_reports_the_uncertain_event_and_recovers_without_restart() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
     let mut h = H::new(json!([])).await;
@@ -1665,6 +1788,7 @@ async fn an_authorized_replay_defers_its_closure_but_allows_other_work() {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn role_asks_recover_on_either_side_of_publication() {
     for kind in ["question", "debug", "tests"] {
@@ -1675,6 +1799,7 @@ async fn role_asks_recover_on_either_side_of_publication() {
     }
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
     let mut h = H::new(json!([])).await;
@@ -1715,11 +1840,12 @@ async fn retrying_retirement_does_not_renew_a_moved_seats_lease() {
         .until(|hub| hub.writes().iter().filter(|w| w.name == mailbox).count() >= 2)
         .await;
     assert_eq!(holder.doc_get(SEAT).await.unwrap().unwrap().revision, lease);
+    // Past its beat: a minute on from an earlier one is its lease deadline.
+    h.check_loop(&mut middle).await;
     h.p.clock.advance(chrono::Duration::minutes(1));
 
     let start = |host: &str| {
-        let mut opts = h.opts.clone();
-        opts.host = host.into();
+        let mut opts = on(&h.opts, host);
         opts.data_dir.push(host);
         Bridge::start(
             h.p.connect(&format!("bridge.{host}")),
@@ -1776,8 +1902,7 @@ async fn restarting_with_a_sealed_claim_recovers_its_pending_event_before_drain(
 async fn retire_a_helped_claim(restart_successor: bool) {
     let mut h = H::new(json!([])).await;
     h.change(json!({})).await;
-    let mut opts = h.opts.clone();
-    opts.host = "second".into();
+    let mut opts = on(&h.opts, "second");
     opts.data_dir.push("second");
     let start_second =
         || Bridge::start(h.p.connect("bridge.second"), opts.clone(), h.p.clock.now());
@@ -1985,8 +2110,7 @@ async fn retire_without_saved_start(helped: bool) {
     }
     h.check_loop(&mut running).await;
     assert!(h.events("evt.bridge.drain").is_empty());
-    let mut opts = h.opts.clone();
-    opts.host = "first".into();
+    let mut opts = on(&h.opts, "first");
     opts.data_dir.push("first");
     let sender = Bridge::start(first.clone(), opts, h.p.clock.now())
         .await
@@ -2380,16 +2504,19 @@ async fn retire_with_a_pending_withdrawal(restart: bool) {
     h.check();
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn restart_recovers_a_retired_seats_withdrawal_before_release() {
     retire_with_a_pending_withdrawal(true).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn live_retirement_recovers_a_withdrawal_before_release() {
     retire_with_a_pending_withdrawal(false).await;
 }
 
+#[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn a_moved_seat_finishes_only_the_intended_withdrawal() {
     for sent in [false, true] {
@@ -2467,8 +2594,7 @@ async fn recover_event(kind: &str, sent: bool, moved: bool) {
         config["seat"][0]["role"] = json!("architect");
         h.change(config).await;
         h.p.clock.advance(chrono::Duration::minutes(3));
-        let mut opts = h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
         let second = Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
             .await
@@ -2585,8 +2711,7 @@ async fn replay_after_cut(sent: bool, moved: bool) {
     running.stop().await.unwrap();
     let mut replacement = None;
     let start_replacement = |h: &H| {
-        let mut opts = h.opts.clone();
-        opts.host = "second".into();
+        let mut opts = on(&h.opts, "second");
         opts.data_dir.push("second");
         Bridge::start(h.p.connect("bridge.second"), opts, h.p.clock.now())
     };
@@ -2660,9 +2785,11 @@ async fn replay_after_cut(sent: bool, moved: bool) {
         usize::from(sent)
     );
     if sent {
-        let (examples, _) = h.p.contracts.examples("note.test.v1").unwrap();
-        let mut answer = examples[0].value.clone();
+        let mut answer = ready_pass(&h);
         answer["env"]["about"]["ask"] = ask["id"].clone();
+        let desk = json!({"kind":"control","name":"desk"});
+        let id = ask["id"].as_str().unwrap();
+        tester_wrote(&h.p, &desk, id, &answer["body"]).await;
         h.p.seat = "desk".into();
         let (_, place) = h.p.give(&answer, false).unwrap();
         h.ack(&place).await;

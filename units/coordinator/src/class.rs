@@ -14,6 +14,13 @@ macro_rules! labels {
                 Err(())
             }
         }
+
+        impl $name {
+            /// The label's value, as the review policy names it.
+            pub fn text(self) -> String {
+                format!("{self:?}").to_ascii_lowercase()
+            }
+        }
     };
 }
 labels!(Complexity, Simple, Standard, Complex, Any);
@@ -29,8 +36,12 @@ impl Requirement {
     pub fn parse(labels: &[String]) -> Option<Self> {
         Some(Self {
             complexity: one(labels, "complexity", Complexity::Any)?,
-            risk: one(labels, "risk", Risk::Any)?,
+            risk: Self::risk(labels)?,
         })
+    }
+
+    pub fn risk(labels: &[String]) -> Option<Risk> {
+        one(labels, "risk", Risk::Any)
     }
 }
 fn one<T>(labels: &[String], scope: &str, wildcard: T) -> Option<T>

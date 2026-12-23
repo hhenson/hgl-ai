@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use hgl_ai_kit::Seat;
 use serde::{Deserialize, Serialize};
 
 use crate::redact::single_line;
@@ -85,6 +86,58 @@ pub struct Judgement {
 impl Judgement {
     pub fn holds(&self) -> bool {
         matches!(self.outcome, Outcome::Holds { .. })
+    }
+
+    /// Whether the stage that is missing refuses the families that wrote the change.
+    pub(crate) fn lacks_another_family(&self, policy: Result<&PolicyDoc, &str>) -> bool {
+        let Outcome::Stage {
+            rule, path, stage, ..
+        } = &self.outcome
+        else {
+            return false;
+        };
+        policy.and_then(PolicyDoc::rows).is_ok_and(|p| {
+            p.stages(rule)
+                .any(|(p, s)| p.id == *path && s.id == *stage && !s.writer_family_counts)
+        })
+    }
+
+    /// The rule whose stages were judged, if one matched.
+    pub(crate) fn rule(&self) -> Option<&str> {
+        match &self.outcome {
+            Outcome::Holds { rule, .. }
+            | Outcome::Stage { rule, .. }
+            | Outcome::SearchLimit { rule, .. } => Some(rule),
+            _ => None,
+        }
+    }
+
+    /// Whether a stage of the rule judged takes `r` for `change`, by every condition
+    /// that names no other stage. A receipt of a family that wrote the change must also
+    /// have the stage's role, as in `units/coordinator/src/proof.rs`.
+    pub(crate) fn takes(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        change: &Change,
+        r: &Receipt,
+    ) -> bool {
+        let (Some(rule), Ok(policy)) = (self.rule(), policy.and_then(PolicyDoc::rows)) else {
+            return false;
+        };
+        let wrote = change.authors.known().is_ok_and(|a| a.contains(&r.family));
+        let role = match Seat::from_key(&r.seat) {
+            Ok(Seat::Worker { role, .. }) => Some(role),
+            _ => None,
+        };
+        let change = Normal::of(change, &[]);
+        let paths = policy.rule.iter().filter(|x| x.id == rule);
+        paths.flat_map(|x| &x.path).any(|path| {
+            let search = Search::new(policy, path, &change, &[], 0);
+            path.stage.iter().enumerate().any(|(i, stage)| {
+                (!wrote || role.as_ref() == Some(&stage.role(i)))
+                    && search.refuses(stage, r, None).is_none()
+            })
+        })
     }
 }
 
@@ -646,6 +699,18 @@ impl<'a> Search<'a> {
                 single_line(&r.verdict, SHOWN)
             ));
         }
+        // First, so that a missing review shows that it needs another family.
+        if !stage.writer_family_counts
+            && r.authenticated()
+            && let Ok(authors) = self.change.authors.known()
+            && authors.contains(&r.family)
+        {
+            return Some(format!(
+                "reviewer family {} is among writer families [{}]",
+                single_line(&r.family, SHOWN),
+                single_line(&authors.join(", "), SHOWN)
+            ));
+        }
         let needs = stage
             .proof
             .iter()
@@ -763,6 +828,11 @@ impl<'a> Search<'a> {
                 }
                 Err(why) => return Some(unknown(&e.to_string(), why)),
             }
+        }
+        if !stage.writer_family_counts
+            && let Err(why) = self.change.authors.known()
+        {
+            return Some(unknown("authors", why));
         }
         for e in &stage.seat_not_in {
             let seat = r.seat.as_str();

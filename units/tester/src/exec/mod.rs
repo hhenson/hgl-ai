@@ -178,6 +178,8 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+    /// Named Unix sockets below `scratch`.
+    pub sockets: bool,
     /// Allow debugging within the same sandbox for a profiled macOS step.
     pub macos_debug: bool,
 }
@@ -209,8 +211,15 @@ pub enum HostError {
     Failed(String),
 }
 /// File identity and content version survive rename and hard-link creation.
-/// Keep the path as the value so an alias cannot be counted as fresh output.
-pub type ArtifactVersions = std::collections::BTreeMap<(u64, u64, u64, i64, i64), PathBuf>;
+/// Keep the path with it so an alias cannot be counted as fresh output.
+pub type ArtifactVersions = std::collections::BTreeMap<(u64, u64, u64, i64, i64), Seen>;
+
+pub struct Seen {
+    pub path: PathBuf,
+    /// Of the bytes copied, if they were. A program can write other bytes of
+    /// one length and put the time back, so the version alone proves nothing.
+    pub digest: Option<[u8; 32]>,
+}
 
 pub struct ArtifactTarget<'a> {
     pub dir: &'a Path,

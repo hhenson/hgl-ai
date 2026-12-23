@@ -30,10 +30,12 @@ fn ready_note(ingress: &Ingress) -> Message {
 }
 
 fn pull(number: u64, branch: &str) -> Value {
-    json!({"number":number,"state":"open","merged":false,"user":{"id":7},"updated_at":DATE,
+    json!({"number":number,"state":"open","merged":false,"draft":false,"user":{"id":7},"updated_at":DATE,
         "base":{"repo":{"full_name":REPO},"ref":"main","sha":BASE},
         "head":{"repo":{"full_name":REPO},"ref":branch,"sha":HEAD},"labels":[]})
 }
+
+type Change = (&'static str, usize, fn(&mut Forge));
 
 struct Forge {
     pulls: Vec<Value>,
@@ -45,6 +47,12 @@ struct Forge {
     ref_updates: Vec<&'static str>,
     activity_actor: u64,
     activity_unavailable: bool,
+    /// The branch has no activity from before the PR.
+    late_branch: bool,
+    /// Rows of another branch between the opening and the first update.
+    unrelated: usize,
+    /// Later pages of the feed fail.
+    feed_pages: usize,
     pull_unavailable: bool,
     posts: usize,
     rejected: Option<crate::Result<Reply>>,
@@ -57,6 +65,8 @@ struct Forge {
     fail_after_post: bool,
     oversize: bool,
     criss_cross: bool,
+    /// Comparison reads get a proxy's page or lose their count, with HTTP 200.
+    corrupt: bool,
     capped: bool,
     unavailable: bool,
     main: &'static str,
@@ -67,6 +77,16 @@ struct Forge {
     path: &'static str,
     issue: Value,
     actor: u64,
+    comments: Value,
+    /// The status of each context at the head.
+    statuses: Vec<&'static str>,
+    /// The labels that the repository defines, and each write of one to PR 40.
+    defined: Vec<&'static str>,
+    labelled: Vec<String>,
+    /// The answers to the next such writes. None: it is done, and the answer is lost.
+    label_answers: Vec<Option<u16>>,
+    /// Before the n-th read from now of a path that starts so, this happens.
+    change: Option<Change>,
 }
 
 impl Default for Forge {
@@ -81,6 +101,9 @@ impl Default for Forge {
             ref_updates: vec![],
             activity_actor: 8,
             activity_unavailable: false,
+            late_branch: false,
+            unrelated: 0,
+            feed_pages: usize::MAX,
             pull_unavailable: false,
             posts: 0,
             rejected: None,
@@ -93,6 +116,7 @@ impl Default for Forge {
             fail_after_post: false,
             oversize: false,
             criss_cross: false,
+            corrupt: false,
             capped: false,
             unavailable: false,
             main: BASE,
@@ -103,6 +127,12 @@ impl Default for Forge {
             path: "units/demo/src/lib.rs",
             issue: json!({"number":12,"state":"open","labels":[{"name":"unit:demo"}]}),
             actor: 7,
+            comments: json!([]),
+            statuses: vec![],
+            defined: vec!["tier-1", "tier-2", "tier-3"],
+            labelled: vec![],
+            label_answers: vec![],
+            change: None,
         }
     }
 }
@@ -113,6 +143,26 @@ fn push(id: u64, head: &str) -> Value {
 }
 
 impl Forge {
+    // As Forgejo: a name that the repository does not define is skipped.
+    fn add_label(&mut self, input: &Value) -> crate::Result<Reply> {
+        let name = input["labels"][0].as_str().unwrap().to_owned();
+        assert_eq!(*input, json!({"labels":[name]}));
+        self.labelled.push(name.clone());
+        let answer = (!self.label_answers.is_empty()).then(|| self.label_answers.remove(0));
+        if let Some(Some(status)) = answer {
+            return Ok(Reply::new(status, "{}"));
+        }
+        let pull = self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap();
+        let labels = pull["labels"].as_array_mut().unwrap();
+        if self.defined.contains(&name.as_str()) {
+            labels.push(json!({"id":labels.len() + 1,"name":name}));
+        }
+        match answer {
+            Some(_) => Err(crate::resp("POST", "lost reply")),
+            None => Ok(Reply::new(200, json!(labels).to_string())),
+        }
+    }
+
     fn first_push(&mut self) {
         self.timeline = json!([push(81, HEAD), push(82, NEXT)]);
         self.ref_updates = vec![NEXT];
@@ -131,16 +181,29 @@ fn activities(f: &Forge) -> Vec<Value> {
         json!({"id":12, "op_type":"create_pull_request", "act_user_id":7,
             "content":json!(["40","Task #12"]).to_string()}),
     ];
+    if f.late_branch {
+        feed.swap(0, 1);
+        feed[0]["id"] = json!(10);
+        let mut made = action(11, BASE, BASE);
+        made["content"] = json!("");
+        feed.insert(1, made);
+        feed[2]["id"] = json!(12);
+    }
+    for _ in 0..f.unrelated {
+        let mut other = action(13 + feed.len(), BASE, NEXT);
+        other["ref_name"] = json!("refs/heads/other");
+        feed.push(other);
+    }
     let mut prior = f.opening;
     for i in 0..=f.ref_updates.len() {
         for &(at, op, comment) in &f.status_actions {
             if at == i {
-                feed.push(json!({"id":11 + feed.len(), "op_type":op, "act_user_id":7,
+                feed.push(json!({"id":13 + feed.len(), "op_type":op, "act_user_id":7,
                     "content":"[\"40\",\"\"]", "comment_id":comment}));
             }
         }
         if let Some(head) = f.ref_updates.get(i) {
-            feed.push(action(11 + feed.len(), prior, head));
+            feed.push(action(13 + feed.len(), prior, head));
             prior = head;
         }
     }
@@ -162,7 +225,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
         let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
-        let head = f.head;
+        if req.method == Method::Post && path == "issues/40/labels" {
+            return f.add_label(req.body.unwrap());
+        }
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
             let input = req.body.unwrap();
@@ -199,7 +264,36 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(201, made.to_string()));
         }
         assert_eq!(req.method, Method::Get);
+        if let Some((_, left, change)) = f.change.as_mut().filter(|c| path.starts_with(c.0)) {
+            *left -= 1;
+            if *left == 0 {
+                let change = *change;
+                f.change = None;
+                change(&mut f);
+            }
+        }
+        let head = f.head;
         let value = match path {
+            "issues/40/comments?limit=50" | "issues/41/comments?limit=50" => f.comments.clone(),
+            "pulls/41/reviews?page=0" => json!([]),
+            "pulls/41" => f.pulls.iter().find(|p| p["number"] == 41).unwrap().clone(),
+            _ if path.starts_with("commits/") => {
+                let sha = &path["commits/".len()..][..40];
+                if path != format!("commits/{sha}/status?limit=50&page=1") {
+                    return Ok(Reply::new(200, "{}")
+                        .with_header("x-total-count", f.statuses.len().to_string()));
+                }
+                let rows = f.statuses.iter().enumerate();
+                // The count has this one, and the page has not.
+                let rows = rows.filter(|(_, status)| **status != "left out");
+                let rows =
+                    rows.map(|(i, status)| json!({"context":format!("ci/{i}"),"status":status}));
+                let rows = rows.collect::<Vec<_>>();
+                return Ok(
+                    Reply::new(200, json!({"sha":sha,"statuses":rows}).to_string())
+                        .with_header("x-total-count", f.statuses.len().to_string()),
+                );
+            }
             "issues/12" => f.issue.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
@@ -208,21 +302,23 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 return Ok(Reply::new(503, ""));
             }
             "issues/40/timeline?page=0" => f.timeline.clone(),
-            "activities/feeds?page=1&limit=50" | "activities/feeds?page=2&limit=50" => {
-                if f.activity_unavailable {
+            _ if path.starts_with("activities/feeds?page=") => {
+                let page = path["activities/feeds?page=".len()..]
+                    .strip_suffix("&limit=50")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                if f.activity_unavailable || page > f.feed_pages {
                     return Ok(Reply::new(503, ""));
                 }
                 let feed = activities(&f);
-                let (newer, older) = feed.split_at(feed.len() - 1);
-                let page = if path.contains("page=1") {
-                    newer
-                } else {
-                    older
-                };
+                // A short feed still takes two pages.
+                let size = 50.min(feed.len() - 1);
+                let page = feed.chunks(size).nth(page - 1).unwrap();
                 return Ok(Reply::new(200, json!(page).to_string())
                     .with_header("x-total-count", feed.len().to_string()));
             }
-            "pulls/40/reviews?limit=50" => json!([]),
+            "pulls/40/reviews?page=0" => json!([]),
             "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
                 return Ok(Reply::new(503, ""));
             }
@@ -267,6 +363,12 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .collect::<Vec<_>>();
                 return Ok(Reply::new(200, json!(commits).to_string())
                     .with_header("x-total-count", "50001"));
+            }
+            _ if path.starts_with("commits?") && path.contains("&limit=1&") && f.corrupt => {
+                return Ok(Reply::new(200, json!([{"sha":BASE}]).to_string()));
+            }
+            _ if path.starts_with("git/trees/") && f.corrupt => {
+                return Ok(Reply::new(200, "<html>Bad gateway</html>"));
             }
             _ if path.starts_with("commits?") && f.criss_cross => {
                 if path.contains("&limit=1&") {
@@ -392,6 +494,44 @@ async fn first_ready_recovers_lost_create_after_early_webhook_and_restart() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_binding_whose_answer_is_lost_is_the_task_of_the_risk_document() {
+    const DOC: &str = "doc.forge.risk.demo.40";
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let mut service = start(&bus, &state);
+    let lost = Arc::new(skip::fault::FailReads::new(service.hub.clone()));
+    Arc::get_mut(&mut service).unwrap().hub = lost.clone();
+    // The claim, the pull request that was opened, and the binding.
+    let key = format!("doc.forge.binding.{}", crate::fact::digest(&("demo", 12)));
+    let answers = [
+        (key.clone(), false),
+        (key.clone(), false),
+        (key.clone(), true),
+    ];
+    lost.answers.lock().unwrap().extend(answers);
+    let msg = ready_note(&service);
+    assert!(matches!(apply(&service, &msg).await, Handled::Stuck(_)));
+    let hub = bus.connect(ROLE);
+    assert_eq!(hub.doc_get(&key).await.unwrap().unwrap().value["pr"], 40);
+    let doc = hub.doc_get(DOC).await.unwrap().unwrap().value;
+    assert_eq!(doc["refreshing"]["causes"], json!(["bound"]));
+    // The same Ready again, here or after a stop.
+    let restarted = start(&bus, &state);
+    risk::load(&restarted).await.unwrap();
+    for service in [&service, &restarted] {
+        assert_eq!(apply(service, &msg).await, Handled::Done);
+        let seen = hub.doc_get(DOC).await.unwrap().unwrap().revision;
+        let task = risk::Subject::Issue(12);
+        let names = [json!("risk-high")];
+        let fence = service.risk.before(&hub, "demo", task, &names).await;
+        assert!(fence.unwrap().is_some());
+        let doc = hub.doc_get(DOC).await.unwrap().unwrap();
+        assert!(doc.revision > seen);
+        assert_eq!(doc.value["seen"]["labels"][0]["number"], 12);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
     let (bus, _) = MemoryHub::scripted();
     let state = Arc::new(StdMutex::new(Forge::default()));
@@ -465,7 +605,7 @@ async fn later_ready_tracks_the_bound_branch_and_rechecks_live_ownership() {
 #[tokio::test(start_paused = true)]
 async fn no_create_for_stale_foreign_or_ambiguous_ready() {
     for case in [
-        "missing",
+        "empty",
         "role",
         "sender",
         "branch",
@@ -487,7 +627,7 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
         {
             let mut f = state.lock().unwrap();
             match case {
-                "missing" => msg.body = json!({"text":"no branch"}),
+                "empty" => msg.body["branch"] = json!(""),
                 "role" => msg.env.role = Some("reviewer".into()),
                 "sender" => msg.env.sender = "bridge.other".into(),
                 "branch" => msg.body["branch"] = json!("another"),
@@ -513,6 +653,44 @@ async fn no_create_for_stale_foreign_or_ambiguous_ready() {
         assert_eq!(state.lock().unwrap().posts, 0, "{case}");
         assert!(bus.stored().is_empty());
     }
+}
+
+// The body that units/roles::note_send::stamp_ready writes before a PR
+// exists. evt.roles.ready.v1 requires only `text`.
+#[tokio::test(start_paused = true)]
+async fn a_ready_without_a_branch_opens_and_binds_the_assigned_one() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge::default()));
+    let service = start(&bus, &state);
+    let mut msg = ready_note(&service);
+    msg.body = json!({"text":format!(
+        "[claude] Ready: demo#12 at {HEAD}\n\nFamily claude, model claude-opus-5-6. \
+         Release tests passed on build b1."
+    )});
+    let dir = contracts();
+    let errors = contract::check(
+        &[dir.path().to_owned()],
+        "evt.roles.ready.v1",
+        &msg.to_json(),
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    // Without a branch the head must still be the assigned branch's tip.
+    state.lock().unwrap().head = NEXT;
+    assert!(matches!(apply(&service, &msg).await, Handled::Refused(_)));
+    assert_eq!(state.lock().unwrap().posts, 0);
+    state.lock().unwrap().head = HEAD;
+    assert_eq!(apply(&service, &msg).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+    let bound = bus
+        .stored()
+        .iter()
+        .map(|s| s.decode().unwrap())
+        .find(|m| m.body["kind"] == "pull-request-opened")
+        .unwrap();
+    let about = bound.env.about.unwrap();
+    assert_eq!((about.issue, about.pr), (Some(12), Some(40)));
+    assert_eq!(about.head.as_deref(), Some(HEAD));
+    assert_eq!(bound.body["whole"], true);
 }
 
 // The create cases of v2 forge/write/conformance.rs::pull_requests.
@@ -569,7 +747,10 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 }
 
 mod claim;
+mod feed;
+mod reads;
 mod recovery;
+mod tier_label;
 
-mod skip;
+pub(super) mod skip;
 mod transitions;

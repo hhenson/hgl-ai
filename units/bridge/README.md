@@ -2,14 +2,122 @@
 
 Slices 1 and 2 (#2489) of #2407. Source is v2 at `9176d7662c1a0b140d9fd489eb2748e4d367b543`, including #2376.
 
+## The program
+
+`hgl-ai-bridge [serve]` serves this host's seats (`src/program.rs`). It takes no
+other words. It reads the host file, `HGL_AI_HOST_FILE` or the kit's default,
+and of it `[bridge]` alone, which install writes (#2412):
+
+- `host`, `roles`, `data_dir` and `contracts`, as below;
+- `[bridge.hub]`: `url`, and `credential`, the path of the key file of
+  `bridge.<host>`;
+- `[bridge.logins.<account>]`: `runtime`, `user` and `login_dir`, for the
+  account report below.
+
+An unknown key is refused. The staged files are the program, that file, the key,
+the `contracts` directory, the `roles` program, and a `seat-<runtime>` on `PATH`
+for each login's runtime. `roles` and the adaptors get the program's environment.
+
+One bridge serves from a data directory: it holds `bridge.lock` there, and a
+second one ends at once. The boot that it states is the machine's, so a restart
+of the program is not a new boot, and a stopped drain stays stopped.
+
+SIGTERM or SIGINT ends it with exit 0. Running turns are cut short, as by a
+crash, and the next start recovers them. It ends with an error, for its service
+manager to start it again, when the seat loop or the request service stops or
+the hub cannot be reached (exit 10).
+
+`hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
+`credential`, `contracts` and `programs`. A running bridge answers
+`req.bridge.health` with `seats`, `settings`, `programs` and one check for each
+login. A missing `roles`
+fails; a missing adaptor is a warning, since only its runtime is out.
+
+`tests/integration.rs` runs the built program on a live hub with the contracts'
+rights, with scripts for `roles` and the seat adaptor. `pack.sh` packs the
+program, and the tests with the files that they read.
+
+## The account report
+
+`src/accounts.rs` publishes `evt.bridge.account` for each login of
+`[bridge.logins]`, from its adaptor's `describe` and `usage --account NAME`. It
+does so at the start, before any row of the rules names the login, and then
+every `usage_every_s`, or half of `usage_age_s` or of the least `max_age_s` that
+a guard of the rules has for it where that is less. A turn that ended under the login asks for
+a reading too. None starts within `usage_min_s` of the one before. Each login
+has a task of its own, so a slow one holds up nothing else. A login that
+install adds or removes is taken at the next beat.
+
+- The figures and their times are the adaptor's, whole. `no-login` and
+  `not-signed-in` give `signed_in: false` with no figures.
+- Any other failure publishes nothing, so older figures only get older. So does
+  an answer for another host, runtime or login, one that the contract refuses,
+  and a command that takes more than `usage_limit_s`. Health warns with the
+  reason and what was last reported. Logs and health never show an adaptor's
+  output, only its code where that is a short word.
+- `describe` says whether a login can have a directory of its own; the
+  `login_dir` that install stored does not count. Where it cannot, two names of
+  one user and runtime are one native login: neither is read or reported, and
+  health fails and names both.
+- A report that the hub did not confirm goes again under its id.
+- A login of the bridge's own user is read with `[bridge.adaptors]` or
+  `seat-<runtime>`. Another user's is read through install's helper:
+  `sudo -n -H -u USER -- /usr/local/libexec/hgl-v3-seat RUNTIME`.
+
+### The check before a turn
+
+No turn that can run a model is admitted unless the last reading of its login
+allows it (`Shown::bar`). It is asked where a dispatch hold is, for a worker, a
+control seat and a topic, so the note waits and is not used up. A new reading
+wakes the loop. The turn needs:
+
+- a login of `[bridge.logins]` under the binding's account, with the user and
+  runtime that the rules give the account, and not one native login under two
+  names;
+- the bridge's own user. `roles` confines a turn under that user only, so a login
+  of another user is reported and takes no turn;
+- signed in, as the account (`account`) that each guard of
+  `usage_dispatch.guards` for the login names. Without a guard the rules name no
+  account, and a changed one is not seen;
+- figures collected at most `usage_age_s` ago. For a guard of the model, both its
+  times are at most `max_age_s` ago. A failed command leaves the last figures, an
+  answer that is malformed or of another login takes them away and is asked
+  again after `usage_min_s`;
+- no spent window of all models or of this one, no exhaustion or named limit that
+  still holds, and every window of the guard below its `stop_at_pct`. An owner's
+  waiver for the task sets aside that stop and nothing else. A window whose reset
+  has passed blocks nothing. After a turn that ended on a spent allowance only a
+  reading from after it counts.
+
+A seat that waits for its login is `limited` where the allowance is spent, else
+`held` with the reason and no hold id. While the first reading is out it is as it
+was. Round ends that run alone and a worker's close run no model and pass. A
+topic has a turn at its close only where its role distils, and that waits.
+
+The check does not prove that the turn reaches its login: `usage` runs outside
+cap. `roles` asks the adaptor's `where` for the binding's directory and runs under
+cap with that grant alone. Where that fails the turn ends `start-failed`, with no
+session kept and no other way tried.
+
+v2's source is `UsageCollector` of `crates/seats/src/usage.rs` and
+`crates/bridge/src/seat_usage.rs`, and for the check
+`crates/gh/src/sequence/dispatch/usage.rs`, at `9266812bb`. Not carried: `FallbackAccounts`
+and the refusal worker (#2407).
+
+## The library
+
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
-`Options`. The kit reads the `[bridge]` table with `Options::load`.
+`Options`. `Bridge::serve` does the same until a stop. The kit reads the `[bridge]` table with `Options::load`.
 It names `host`, the `roles` program, `data_dir` for the local seat lock
 and activity, and the `contracts` directory for schema checks. `adaptors`
 names the seat program of a runtime where it is not `seat-<runtime>`.
-`[bridge.tuning]` sets the slice 2 figures, none of them 0:
-`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10) and
-`late_note_s` (30). The file is read again at each beat of 30 s, so a change
+`played`, which no host file can set, answers a test's readings of a login in place
+of that program.
+`[bridge.tuning]` sets these figures, none of them 0:
+`close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
+`late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
+`usage_min_s` (60), `usage_limit_s` (300) and `usage_age_s` (3600). The file is
+read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
 and why the file's are not taken.
@@ -23,6 +131,40 @@ Only the envelope is inspected. The bridge publishes `taken` as it
 queues a local note. Its id hashes the control seat and note id so a
 restart during a hold preserves the event without exceeding the hub
 id limit.
+
+## A hub that goes away
+
+`outage.rs`: a call that the hub does not answer for a control seat is made
+again every `hub_retry_s`, up to the lease deadline, 90 s after the last beat
+that refreshed the seats. The step waits as a whole, so a finished turn, a
+delivery and an admission are kept. A write whose answer was lost counts as
+done where the document has its value. A lost lease still ends the loop at
+once. A worker's seat, a turn's relay, a chore and a replay do not wait: each
+fails alone and is tried again as before.
+
+When the seat loop ends, for whatever reason, the service ends in its error,
+so `Bridge::start(..).await?.join().await?` returns it. `Bridge::serve`, and so
+the program, ends at once in that error, for its manager to start it again: exit
+10 where the hub was away for longer than the lease. An outage
+while the bridge still starts ends it in the same way.
+
+## Notes that wait
+
+A worker's inbox, and a control seat's with its topics', gives later notes
+while earlier ones are unacknowledged (kit `note_inbox` and `control_inbox`),
+so a reply or a closure passes the notes that wait (#2538).
+
+- The first `held_notes` waiting notes of each inbox stay whole in memory,
+  replies and closures apart. A later one keeps its envelope, and is read
+  again at its place when a turn takes it (`held.rs`).
+- A stop of `Bridge::serve` returns every held delivery, so that the next
+  start is given each soon. It comes again after `return_after_s`: the hub
+  may hear that the inbox closed after it hears of the return, and a note
+  that came at once could go to the stopping process. A stop does not wait
+  for a hub that does not answer.
+- After a bridge that did not return them, they come again when their
+  acknowledgement wait ends (five minutes). Until all have, only replies and
+  closures pass, so that the other notes keep their order.
 
 ## Workers and topics
 
@@ -40,6 +182,12 @@ read, and every write is guarded by its revision.
   wait for a build or test run, a worker's, a topic's or the control seat's,
   holds it from all work. A topic's record written here is read, not the
   watch's copy; a control document being written holds every tree a pass.
+  An architect's sign-off reads the same tree as a review, under the same claim
+  of roles, so each waits, with its note unspent, while the other runs, and
+  starts at its end. It waits as a worker's note does, but for the waits of its
+  own seat and topic, which have their own rules. A topic's close holds the tree
+  while it runs, and waits for none: one that ends busy runs again. Other turns
+  of a topic claim no tree and wait for none.
   A turn is admitted with the seats' and the task's topics' records held
   through its deciding write, so an ask is seen there or written after it.
   The topics are those that the seats served here list, tracked or not, and
@@ -63,6 +211,8 @@ read, and every write is guarded by its revision.
   document and session. The topic follows the seat's row at its next note.
   An end-wait for it goes to the host that serves its desk, whatever host the
   topic's binding still names. It asks for runs of its own task only.
+  Its sign-off is of its own task and is stamped as the control seat's, which
+  the sign-off names as its reviewer (#3383).
   Without a last turn the clearing drops the ending note. A topic's close
   that ended busy or was cut short runs again under the seat's lease, unless
   the seat or the topic is held; the topic takes no other note until it
@@ -152,7 +302,7 @@ published); in a decided one `prepared` and, until it is published, `began`,
 its start; `closing.message`; `cleared_by.revision`, the clearing that is
 published, and `cleared_by.drained`.
 
-Not here yet: `full` and `replay`, `evt.bridge.account`, `bridge status`.
+Not here yet: `full` and `replay`, `bridge status`.
 
 ## Source and changes
 
@@ -244,7 +394,37 @@ under manifest read limits. `tests/contracts/workers.rs` runs one or two
 bridges with a scripted `roles` and seat adaptor. Live delivery order and seat history are
 tracked in #2538 and #2539.
 
-The `integration` feature reserves the later live hub tier.
+The `integration` feature adds the contract tests that start the player's program, a
+shell or a scripted adaptor (hgl-ai#3362). The live hub test is there too.
+
+## Replies to asks
+
+`src/replies.rs` decides which reply ends a build, test or helper wait (#2665).
+A reply is from the builder's or the tester's identity in the contracts' hub
+files (singleton or per host; a host must own the work that it states), is
+addressed to the exact seat, and agrees with the request and with the builder's
+or the tester's record of the work. A reply that the bridge cannot prove stays
+queued and the wait stays.
+
+An ask's row keeps `expected` (`build`, `release` or `custom`), `for` and
+`of_build`; roles does not see them. A successful build that awaits tests keeps
+its wait. A row from before has none of these and is checked against the saved
+request in the record. An admitting turn keeps `claim` until the wait is
+retired, and `matched` by note, which `cmd.roles.turn.v2` states. A topic that
+takes the reply to its control seat's own ask retires that row under the
+parent's lock. Such an older wait and the topic's own for the same task each let
+the other's reply pass. `handoff.role.asked` names every outstanding ask; a turn
+that is cut short after a reply has the list made again.
+
+A retry or a `fresh` answers for the ask only where it is the one finished
+attempt in force at the same request: two finished retries are both held. That
+check reads every build or run record, and is made only for an attempt after the
+first. The bridge looks at the records again just before it claims the note. The
+hub has no write across documents, so a replacement that lands between that read
+and the claim is not seen.
+
+Where a turn's events need a sender's seat name, a note from no seat under an
+identity with a dot (per host) is named by its unit (`seat-ref.v1`).
 
 ## v2 tests
 
@@ -257,3 +437,29 @@ The `integration` feature reserves the later live hub tier.
 - `cleanup.rs:288` `owed_removals_survive_a_restart`: tree removal is the
   tree unit's. A clearing that a stop cut short is finished after restart
   (`a_cleared_topic_that_no_mark_names_is_finished_after_a_restart`).
+- roles `hold.rs`: the held seat's notes, the fleet hold, the unreadable hold
+  and the ending note keep their names in `tests/contracts.rs`; the
+  controller's exemption is `a_hold_that_names_no_seat_leaves_the_controller`.
+  Holds are part of `doc.rules` here, so rules that cannot be read hold every
+  seat, the controller too. A turn killed on a held seat is not run again: an
+  admitted turn has one end
+  (`restart_fails_an_admitted_turn_once_without_another_command`).
+- roles `priority.rs`, what holds here: a closure passes queued work and it
+  drops (`a_closure_passes_a_topics_notes_that_wait_and_they_drop`, and
+  `a_hold_stops_the_reply_and_a_closure_passes_the_notes_that_wait` live);
+  stream order after a late delivery
+  (`a_queue_is_in_stream_order_with_a_bounded_number_of_bodies`,
+  `a_control_seats_notes_given_before_a_restart_keep_their_order`); notes that
+  wait are kept by each beat and returned by a stop
+  (`a_held_seat_keeps_its_notes_until_the_clear`,
+  `a_stop_returns_every_held_note`).
+- roles `priority.rs`, dropped: a note's `priority` changes no order here, and
+  no later closure is looked for before a turn starts. The fake bus, the
+  fetcher task and its wake-up are replaced by the kit's inbox. A note is its
+  id, not its place in a stream (a stream made again is #3540), and its end is
+  its document, not a tree registry's mark.
+- roles `build_receipts.rs`: builder receipts and recovery references are v2's
+  wire. A reply is a `note.build` or `note.test` matched to its wait, once
+  (`only_the_proven_reply_of_a_wait_ends_it_once`,
+  `a_reply_ends_its_wait_once_wherever_the_bridge_stops`). There are no defer
+  rules here.

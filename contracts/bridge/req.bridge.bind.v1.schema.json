@@ -21,6 +21,12 @@
       "pattern": "^[A-Za-z0-9._:/+-]{1,128}$",
       "description": "The model. None for a worker whose role runs no model."
     },
+    "effort": {
+      "type": "string",
+      "pattern": "^[^\\x00-\\x1F\\x7F-\\x9F]+$",
+      "maxLength": 128,
+      "description": "Added (hgl-ai#2948): the effort of the offer that the coordinator chose (doc.rules mix), copied as it stood when the step was decided. Absent where the offer states none. It is part of what the step binds, with the account, the model and the host: asked again for the same step with the same effort, or again with none, the bind is answered done; with another effort, or with one where the binding has none, it is refused and nothing is written. A change of the offer after the step does not change it: another effort takes a new step and the next number."
+    },
     "host": {
       "type": "string",
       "pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
@@ -82,6 +88,10 @@
         "model": {
           "maxLength": 0
         },
+        "effort": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
         "void": {
           "type": "null"
         }
@@ -124,6 +134,10 @@
         },
         "model": {
           "maxLength": 0
+        },
+        "effort": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
         }
       },
       "required": [

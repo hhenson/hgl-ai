@@ -59,6 +59,18 @@ pub struct Settings {
     #[serde(skip)]
     pub waits: crate::waits::Live,
 }
+impl Settings {
+    /// The directory of the recipes that `recipe activate` installed for `repo`. A unit
+    /// can have the same name in two repositories. `=` is in no unit's name.
+    pub(crate) fn installed_recipes(&self, repo: &str) -> PathBuf {
+        let placement = self.root.join("placement");
+        if repo == crate::unit::HOME {
+            placement
+        } else {
+            placement.join(format!("repo={repo}"))
+        }
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
@@ -108,6 +120,9 @@ pub struct Lane {
     connection: std::sync::Mutex<Option<Connection>>,
     pub arch: String,
     workspaces: std::sync::Mutex<BTreeMap<String, Workspace>>,
+    /// The builds that asked tree for a checkout and have not given it back. tree can
+    /// give one that the build then has no workspace for.
+    taking: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// One for each checkout that was given back: see [`Lane::free_at`].
     releases: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
     admission: Option<Arc<driver::admission::Host>>,
@@ -132,6 +147,22 @@ pub(crate) fn generated_checks(purpose: &str) -> impl Iterator<Item = &'static s
         .filter(move |check| !main || *check != "change")
 }
 
+/// A built-in check as a step. It has no limit of its own, so it asks for the default.
+fn check_step(check: &str, run: &str) -> Result<crate::recipe::Step> {
+    let step = json!({"name":format!("checks-{check}"),"run":run});
+    Ok(serde_json::from_value(step)?)
+}
+
+/// The built-in check that asks for the most memory, and the bytes.
+pub(crate) fn largest_check() -> (String, u64) {
+    let checks = generated_checks("change").map(|check| {
+        let step = check_step(check, "").expect("a built-in check is a step");
+        (step.memcap_bytes(), step.name)
+    });
+    let (bytes, name) = checks.max().expect("there are built-in checks");
+    (name, bytes)
+}
+
 pub(crate) fn reserved_check(step: &crate::recipe::Step) -> bool {
     step.name.starts_with("checks-")
 }
@@ -150,9 +181,7 @@ pub(crate) fn add_checks(
             String::new()
         };
         let run = format!("{checks} {check}{base}");
-        steps.push(serde_json::from_value(
-            json!({"name":format!("checks-{check}"),"run":run}),
-        )?);
+        steps.push(check_step(check, &run)?);
     }
     ensure!(
         !recipe.steps.iter().any(reserved_check),
@@ -214,7 +243,14 @@ pub struct Prepared {
     pub tree_key: String,
     pub identity: Identity,
     pub version: String,
+    /// The commit compiled into its programs, for work that has one.
+    pub stamp: Option<String>,
     pub packed: Value,
+}
+
+/// Deploy knows a started service only by the version in its `up` (hgl-ai#3467).
+pub(crate) fn stamped(repo: &str, purpose: &str) -> bool {
+    repo == "hgl-ai" && purpose == "artifact"
 }
 
 impl Lane {
@@ -308,25 +344,28 @@ impl Lane {
         } else {
             let local = Local::new(cfg.root.clone(), cfg.sdk.clone(), Default::default())
                 .cxx_cache_gib(8)
+                .with_waits(cfg.waits.clone())
                 .rust_default(cfg.rust_default.clone())
                 .programs(std::iter::once(cfg.checks.clone()).chain(cfg.sccache.clone()))
                 .require_seatbelt(cfg!(target_os = "macos"));
             let local = if shell { local } else { local.recorded()? };
             if cfg.resources.concurrency > 0 {
-                admission = Some(driver::admission::Host::native(
+                let pool = driver::admission::Host::native(
                     cfg!(target_os = "macos"),
                     #[cfg(target_os = "macos")]
                     crate::exec::record::Records::new(cfg.root.join("records")),
-                    cfg.resources.step_pool_gib.unwrap_or(u32::MAX),
                     &cfg.resources,
                     &cfg.root.join("ledger"),
                     &cfg.root.join("logs"),
-                )?);
+                )?;
+                tracing::info!(host = %cfg.host, "steps: {}", pool.mode());
+                admission = Some(pool);
             }
             Arc::new(local)
         };
         let lane = Self {
             workspaces: Default::default(),
+            taking: Default::default(),
             releases: Default::default(),
             ssh,
             connection: std::sync::Mutex::new(connection),
@@ -348,6 +387,10 @@ impl Lane {
     pub fn shell_marker(&self, user: &str) -> Result<PathBuf> {
         crate::build::check_build_id(user)?;
         Ok(self.cfg.root.join("shell-users").join(user))
+    }
+    /// The step pool, on a native lane that has one.
+    pub(crate) fn pool(&self) -> Option<&Arc<driver::admission::Host>> {
+        self.admission.as_ref()
     }
     /// Free the checkouts whose user is no build and has ended: a shell, or a recipe
     /// activation whose command would not end. With `main`, only the main checkout of that
@@ -413,6 +456,7 @@ impl Lane {
     }
     // At task end another service can have removed the place already.
     pub(crate) fn remove_ended_place(&self, place: &str) -> Result<()> {
+        self.settle_place(place)?;
         let (exit, result) = self.tree_command("remove", &[place], None)?;
         if exit == Some(1) && result["code"] == "not-on-forge" {
             return Err(NotOnForge(field(&result, "error")?.into()).into());
@@ -430,7 +474,7 @@ impl Lane {
         ensure!(out.ok, "cannot verify checkout ({})", args[0]);
         Ok(out.stdout.trim_end().into())
     }
-    pub(crate) fn fetch_main(&self, src: &str, repo: &str) -> Result<()> {
+    pub(crate) fn fetch_main(&self, src: &str, repo: &str, cancel: &Cancel) -> Result<()> {
         ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // A task, main and recipe activation all update the same ref. Include
         // shell processes and proxied builds without locking unrelated repos.
@@ -439,10 +483,16 @@ impl Lane {
             .root
             .join("tree-fetch")
             .join(format!("{repo}.lock"));
-        let _held = crate::lock::FileLock::lock(&lock)?;
-        self.exec
-            .fetch_main(src, repo)
-            .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+        let fetched = crate::exec::ResourceWait::unbounded("the fetch of main", cancel)
+            .lock(&lock)
+            .map_err(anyhow::Error::msg)
+            .and_then(|_held| {
+                self.exec
+                    .fetch_main(src, repo, cancel)
+                    .map_err(|e| anyhow::anyhow!("fetching main: {e:?}"))
+            });
+        ensure!(!cancel.is_cancelled(), "ended");
+        fetched
     }
     /// Give the tree back. `false`: a command of this build may still write in it, so it
     /// stays the build's. The caller tries again later.
@@ -500,7 +550,25 @@ impl Lane {
             "invalid tree free result"
         );
         cleanup.map_err(|e| anyhow::anyhow!("cleaning workspace: {e:?}"))?;
+        self.taking.lock().unwrap().remove(id);
         Ok(true)
+    }
+
+    /// Whether build `id` asked for a checkout here and may still have it.
+    pub(crate) fn holds(&self, id: &str) -> bool {
+        self.taking.lock().unwrap().contains(id)
+    }
+
+    /// The builds that have a checkout on this host, by tree's own list.
+    pub(crate) fn build_users(&self) -> Result<std::collections::BTreeSet<String>> {
+        let rows = self.tree("list", &[], None)?;
+        let users = rows.as_array().context("invalid tree list")?.iter();
+        Ok(users
+            .filter(|row| row["host"] == self.cfg.host && row["user"]["kind"] == "build")
+            .filter_map(|row| row["user"]["build"].as_str())
+            .filter(|id| crate::build::check_build_id(id).is_ok())
+            .map(str::to_owned)
+            .collect())
     }
 
     // Recovery also covers a lost make/copy reply. Never give back a
@@ -517,10 +585,77 @@ impl Lane {
                 freed &= self.free_at(field(row, "key")?, id, dir)?;
             }
         }
+        if freed {
+            self.taking.lock().unwrap().remove(id);
+        }
         Ok(freed)
     }
 
-    pub fn take(&self, record: &Value) -> Result<(Workspace, String)> {
+    /// Have tree move the checkout `key`, unless a former command may still write there.
+    fn change_tree(&self, cmd: &str, key: &str, request: Value) -> Result<Value> {
+        if self.exec.unsettled() {
+            let mut others = Vec::new();
+            let mut listed = false;
+            for (row, dir) in self.checkouts()? {
+                if row == key {
+                    self.settle(&dir?)?;
+                    listed = true;
+                } else if let Ok(dir) = dir {
+                    others.push(dir);
+                }
+            }
+            if !listed {
+                // Only tree knows where a new checkout goes: to none of the other ones,
+                // and to no directory of this service (README). A command that may write
+                // anywhere else may write there.
+                let service = self.cfg.root.canonicalize()?;
+                if self.ssh.is_none() && !others.iter().any(|o| Path::new(o).starts_with(&service))
+                {
+                    others.push(service.to_str().context("invalid root")?.into());
+                }
+                self.exec
+                    .settle_outside(&others)
+                    .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))?;
+            }
+        }
+        self.tree(cmd, &[], Some(request))
+    }
+
+    /// The key and directory of each checkout that tree lists for this host.
+    fn checkouts(&self) -> Result<Vec<(String, Result<String>)>> {
+        let rows = self.tree("list", &[], None)?;
+        let mut found = Vec::new();
+        for row in rows.as_array().context("invalid tree list")? {
+            if row["host"] == self.cfg.host {
+                let dir = self.checkout_dir(&json!({"dir":row["path"]}));
+                found.push((field(row, "key")?.to_owned(), dir));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Before tree removes the checkouts of `place`.
+    pub(crate) fn settle_place(&self, place: &str) -> Result<()> {
+        if self.exec.unsettled() {
+            for (key, dir) in self.checkouts()? {
+                if key
+                    .strip_prefix(place)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+                {
+                    self.settle(&dir?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn settle(&self, dir: &str) -> Result<()> {
+        self.exec
+            .settle(Some(dir))
+            .map_err(|e| anyhow::anyhow!("the checkout is not free: {e:?}"))
+    }
+
+    pub fn take(&self, record: &Value, cancel: &Cancel) -> Result<(Workspace, String)> {
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let head = field(record, "head").context("a pushed head is required")?;
@@ -528,11 +663,12 @@ impl Lane {
         let main = matches!(field(record, "purpose")?, "artifact" | "release");
         let mut expected = format!("{}={repo}", self.cfg.host);
         let mut base_sha = None;
+        self.taking.lock().unwrap().insert(id.into());
         let result = if main {
-            self.tree(
+            self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":user,"kind":"main","repo":repo,"at":head})),
+                &expected,
+                json!({"user":user,"kind":"main","repo":repo,"at":head}),
             )?
         } else {
             let issue = task_issue(record).context("no task")?;
@@ -544,10 +680,10 @@ impl Lane {
                     .context("wrong task tree")?;
                 ensure!(matches!(purpose, "test" | "debug"), "invalid role tree");
                 expected = key.to_owned();
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":purpose,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":purpose,"at":head}),
                 )?
             } else if record["purpose"] == "custom"
                 && record["asked"]["request"]["env"]["about"]["head"]
@@ -555,10 +691,10 @@ impl Lane {
                     .is_some_and(|p| p != head)
             {
                 expected.push_str("=test");
-                self.tree(
+                self.change_tree(
                     "copy",
-                    &[],
-                    Some(json!({"task":task,"user":user,"purpose":"test","at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"purpose":"test","at":head}),
                 )?
             } else if let Some(base) = record["base"].as_str() {
                 crate::check_head(base)?;
@@ -578,26 +714,32 @@ impl Lane {
                     });
                 if worked {
                     expected.push_str("=gate");
-                    self.tree(
+                    self.change_tree(
                         "copy",
-                        &[],
-                        Some(json!({"task":task,"user":user,"purpose":"gate","merge":merge})),
+                        &expected,
+                        json!({"task":task,"user":user,"purpose":"gate","merge":merge}),
                     )?
                 } else {
-                    self.tree("make",&[],Some(json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge})))?
+                    self.change_tree(
+                        "make",
+                        &expected,
+                        json!({"task":task,"user":user,"create":{"kind":"implement","title":""},"merge":merge}),
+                    )?
                 }
             } else {
-                self.tree(
+                self.change_tree(
                     "make",
-                    &[],
-                    Some(json!({"task":task,"user":user,"at":head})),
+                    &expected,
+                    json!({"task":task,"user":user,"at":head}),
                 )?
             }
         };
         ensure!(result["key"] == expected, "tree gave another checkout");
         let dir = self.checkout_dir(&result)?;
+        // tree has named the place of a new checkout only now.
+        self.settle(&dir)?;
         let src = format!("{dir}/src");
-        self.fetch_main(&src, repo)?;
+        self.fetch_main(&src, repo, cancel)?;
         if main {
             self.git(&src, &["merge-base", "--is-ancestor", head, "origin/main"])?;
             ensure!(
@@ -695,7 +837,10 @@ impl Lane {
     fn read_recipe(&self, ws: &Workspace, unit: &str, rev: &str) -> Result<Recipe> {
         let text = self.git(
             &ws.src,
-            &["show", &format!("{rev}:units/{unit}/recipe.toml")],
+            &[
+                "show",
+                &format!("{rev}:{}", crate::unit::path(unit, "recipe.toml")),
+            ],
         )?;
         let recipe = Recipe::parse(&text)?;
         ensure!(
@@ -704,15 +849,17 @@ impl Lane {
         );
         Ok(recipe)
     }
-    pub fn prepare(&self, record: &Value, packed: Value) -> Result<Prepared> {
+    pub fn prepare(&self, record: &Value, packed: Value, cancel: &Cancel) -> Result<Prepared> {
         let b = request::asked_body(&record["asked"]);
         let head = field(record, "head")?;
         let unit = field(record, "unit")?;
         let id = field(record, "id")?;
         let repo = field(record, "repo")?;
         let purpose = field(record, "purpose")?;
-        let (ws, tree_key) = self.take(record)?;
-        let dir = format!("units/{unit}");
+        // An older builder accepted what a request is refused for now.
+        request::check_tests(b)
+            .map_err(|e| InvalidSteps(crate::recipe::RecipeError::Invalid(e.to_string())))?;
+        let (ws, tree_key) = self.take(record, cancel)?;
         let cold = b["measurement"] == true || b["cold"] == true || record["replaces"].is_string();
         let mut meta = Meta {
             slot: Some(if cold {
@@ -738,7 +885,7 @@ impl Lane {
         let tree = self.git(&ws.src, &["rev-parse", "HEAD^{tree}"])?;
         driver::verify_input(self.exec.as_ref(), &ws, &meta, &sha, &tree)
             .map_err(|_| anyhow::anyhow!("tree failed checkout proof"))?;
-        let version = self.version(&ws.src, &dir)?;
+        let version = self.version(&ws.src, &crate::unit::dir(unit))?;
         if matches!(purpose, "artifact" | "release") {
             meta.base_sha = Some(head.into());
         }
@@ -750,7 +897,7 @@ impl Lane {
         } else {
             &fetched_main
         };
-        let landed = self.landed_recipe(&ws.src, unit, main, false)?;
+        let landed = self.landed_recipe(&ws.src, repo, unit, main, false)?;
         let candidate = self.read_recipe(&ws, unit, "HEAD")?;
         ensure!(candidate.repo == repo, "wrong candidate recipe repository");
         let omissions = candidate.left_out.clone();
@@ -787,7 +934,7 @@ impl Lane {
         let custom = purpose == "custom";
         for step in &mut recipe.steps {
             ensure!(clean(Path::new(&step.cwd)), "invalid working directory");
-            step.cwd = format!("{dir}/{}", step.cwd);
+            step.cwd = crate::unit::path(unit, &step.cwd);
             step.paths = None;
         }
         if recipe.steps.is_empty() && b["steps"].is_array() {
@@ -803,6 +950,12 @@ impl Lane {
         let mut inputs = json!({"tree":tree,"left_out":left_out,"recipe":recipe_rev,
             "checks":self.checks()?,
             "kit":self.git(&ws.src,&["ls-tree","HEAD","--","kit"])?});
+        // The stamp is an input too, so that no program without it, or with
+        // another one, answers this build.
+        let stamp = stamped(repo, purpose).then(|| version.clone());
+        if let Some(commit) = &stamp {
+            inputs["stamp"] = commit.clone().into();
+        }
         // A marked step's result follows its exact comparison inputs, never
         // the tree alone. The driver decides the skip from the same options.
         let planning = compare::planning(b, purpose)?;
@@ -835,6 +988,9 @@ impl Lane {
         fs::create_dir_all(&log_dir)?;
         self.install(&log_dir, "unit", unit.as_bytes())?;
         let mut env = driver::build_env(id, &ws);
+        if let Some(commit) = &stamp {
+            env.push((driver::STAMP_ENV.into(), commit.clone()));
+        }
         if cold {
             env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
@@ -847,8 +1003,8 @@ impl Lane {
                     "--",
                     "rust-toolchain",
                     "rust-toolchain.toml",
-                    &format!("{dir}/rust-toolchain"),
-                    &format!("{dir}/rust-toolchain.toml"),
+                    &crate::unit::path(unit, "rust-toolchain"),
+                    &crate::unit::path(unit, "rust-toolchain.toml"),
                 ],
             )?;
             let compiler = format!("{}\0{}", self.cfg.toolchain, pins);
@@ -925,6 +1081,7 @@ impl Lane {
             opts,
             identity,
             version,
+            stamp,
             packed,
         })
     }
@@ -1031,24 +1188,27 @@ impl Lane {
             .context("log unavailable")?
             .into())
     }
-    pub fn refresh_recipe(&self, unit: &str) -> Result<()> {
+    pub fn refresh_recipe(&self, repo: &str, unit: &str) -> Result<()> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
+        ensure!(hgl_ai_kit::hub::is_repo(repo), "invalid repository");
         // No build has this id. The marker keeps it until the checkout is free, also over
         // a restart.
         let id = crate::build::new_build_id();
         let marker = self.shell_marker(&id)?;
         let _held = crate::lock::FileLock::lock_file(&marker)?;
         let build = (|| -> Result<()> {
-            let result = self.tree(
+            let result = self.change_tree(
                 "make",
-                &[],
-                Some(json!({"user":{"kind":"build","build":id},"kind":"main","repo":"hgl-ai"})),
+                &format!("{}={repo}", self.cfg.host),
+                json!({"user":{"kind":"build","build":id},"kind":"main","repo":repo}),
             )?;
-            let src = &format!("{}/src", self.checkout_dir(&result)?);
-            self.fetch_main(src, "hgl-ai")?;
+            let dir = self.checkout_dir(&result)?;
+            self.settle(&dir)?;
+            let src = &format!("{dir}/src");
+            self.fetch_main(src, repo, &Cancel::default())?;
             let head = self.git(src, &["rev-parse", "origin/main"])?;
             crate::check_head(&head)?;
-            self.landed_recipe(src, unit, &head, true)?;
+            self.landed_recipe(src, repo, unit, &head, true)?;
             Ok(())
         })();
         if self.free_owned(&id)? {
@@ -1056,13 +1216,19 @@ impl Lane {
         }
         build
     }
-    fn landed_recipe(&self, src: &str, unit: &str, rev: &str, refresh: bool) -> Result<Recipe> {
+    fn landed_recipe(
+        &self,
+        src: &str,
+        repo: &str,
+        unit: &str,
+        rev: &str,
+        refresh: bool,
+    ) -> Result<Recipe> {
         ensure!(crate::recipe::name_ok(unit), "bad unit");
-        let object = self.git(
-            src,
-            &["rev-parse", &format!("{rev}:units/{unit}/recipe.toml")],
-        )?;
+        let file = crate::unit::path(unit, "recipe.toml");
+        let object = self.git(src, &["rev-parse", &format!("{rev}:{file}")])?;
         crate::check_head(&object)?;
+        // By Git object, so units of one name in two repositories do not meet here.
         let dir = self.cfg.root.join("recipes").join(unit);
         let text = if !refresh && let Ok(text) = fs::read_to_string(dir.join(&object)) {
             text
@@ -1074,18 +1240,15 @@ impl Lane {
         let r = Recipe::parse(&text)?;
         ensure!(r.unit.as_deref() == Some(unit), "recipe names another unit");
         if refresh {
-            let placement = self.cfg.root.join("placement");
+            ensure!(r.repo == repo, "recipe names another repository");
+            let snapshot = self.cfg.root.join("placement").join(rev);
             crate::check_head(rev)?;
             if unit == "release" {
                 let versions = self.package_versions(src, rev)?;
-                self.install(
-                    &placement.join(rev),
-                    "packages.json",
-                    &serde_json::to_vec(&versions)?,
-                )?;
+                self.install(&snapshot, "packages.json", &serde_json::to_vec(&versions)?)?;
             }
-            self.install(&placement.join(rev), unit, text.as_bytes())?;
-            self.install(&placement, unit, text.as_bytes())?;
+            self.install(&snapshot, unit, text.as_bytes())?;
+            self.install(&self.cfg.installed_recipes(repo), unit, text.as_bytes())?;
         }
         Ok(r)
     }

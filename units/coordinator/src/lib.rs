@@ -1,13 +1,16 @@
 //! The coordinator's worker pool. Only dispatch crosses the hub boundary.
+mod again;
 mod cap;
 mod class;
 mod dispatch;
 mod events;
 mod evidence;
 mod evt;
+mod lander;
 mod proof;
 mod pull;
 mod redact;
+mod refusal;
 mod review;
 pub mod review_facts;
 pub mod review_judge;

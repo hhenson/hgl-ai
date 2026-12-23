@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
+/// The longest that a sign of life may hold.
+pub(crate) const MOST_ALIVE_FOR: Duration = Duration::from_secs(3600);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Waits {
@@ -15,9 +18,33 @@ pub struct Waits {
     /// Between two tries to free a checkout that a command may still write.
     #[serde(with = "text")]
     pub kept_retry: Duration,
+    /// Between two tries to take a queued build after the hub did not answer.
+    #[serde(with = "text")]
+    pub owner_retry: Duration,
+    /// The limit of one fetch of main. It holds locks that other builds wait for.
+    #[serde(with = "text")]
+    pub fetch_main: Duration,
     /// Between TERM and KILL for what a remote command left.
     #[serde(with = "text")]
     pub remote_grace: Duration,
+    /// For the rest of a remote step's output once its session has ended. What still runs
+    /// there can hold the output open.
+    #[serde(with = "text")]
+    pub step_output: Duration,
+    /// How long a former builder's cap has after its TERM to end its command.
+    #[serde(with = "text")]
+    pub cap_grace: Duration,
+    /// Between two signs of life.
+    #[serde(with = "text")]
+    pub alive_every: Duration,
+    /// How long a sign of life holds. It goes with the sign, so the peers use this
+    /// builder's value and not their own.
+    #[serde(with = "text")]
+    pub alive_for: Duration,
+    /// Before the rules document is watched again after its watch ended, and between two
+    /// tries to show the step figures in force.
+    #[serde(with = "text")]
+    pub rules_retry: Duration,
 }
 
 impl Default for Waits {
@@ -25,7 +52,15 @@ impl Default for Waits {
         Self {
             reread: Duration::from_secs(30),
             kept_retry: Duration::from_secs(30),
+            owner_retry: Duration::from_secs(30),
+            fetch_main: Duration::from_secs(600),
             remote_grace: Duration::from_secs(10),
+            step_output: Duration::from_secs(5),
+            cap_grace: Duration::from_secs(25),
+            alive_every: Duration::from_secs(30),
+            // Four signs: a slow hub or a short restart does not move work.
+            alive_for: Duration::from_secs(120),
+            rules_retry: Duration::from_secs(30),
         }
     }
 }
@@ -39,7 +74,14 @@ impl Waits {
             let field = match key.as_str() {
                 "reread" => &mut waits.reread,
                 "kept_retry" => &mut waits.kept_retry,
+                "owner_retry" => &mut waits.owner_retry,
+                "fetch_main" => &mut waits.fetch_main,
                 "remote_grace" => &mut waits.remote_grace,
+                "step_output" => &mut waits.step_output,
+                "cap_grace" => &mut waits.cap_grace,
+                "alive_every" => &mut waits.alive_every,
+                "alive_for" => &mut waits.alive_for,
+                "rules_retry" => &mut waits.rules_retry,
                 _ => return Err("waits has a key that is not known".into()),
             };
             *field = value
@@ -60,9 +102,20 @@ impl Waits {
         };
         within("reread", self.reread, 1, 3600)?;
         within("kept_retry", self.kept_retry, 1, 3600)?;
+        within("owner_retry", self.owner_retry, 1, 3600)?;
+        within("fetch_main", self.fetch_main, 10, 3600)?;
         // cap gives its own command 5 s after a TERM, and the remote kill as a whole has
         // 30 s to answer.
-        within("remote_grace", self.remote_grace, 6, 20)
+        within("remote_grace", self.remote_grace, 6, 20)?;
+        within("step_output", self.step_output, 1, 60)?;
+        // cap uses its own grace once for the command and once for what that left.
+        let cap = 2 * crate::cap::CapSpec::DEFAULT_KILL_AFTER.as_secs();
+        within("cap_grace", self.cap_grace, cap + 1, 300)?;
+        within("rules_retry", self.rules_retry, 1, 3600)?;
+        within("alive_every", self.alive_every, 1, 1800)?;
+        // One sign may be late or lost.
+        let two = 2 * self.alive_every.as_secs();
+        within("alive_for", self.alive_for, two, MOST_ALIVE_FOR.as_secs())
     }
 }
 
@@ -168,6 +221,11 @@ impl Live {
         });
     }
 
+    /// Its `changed` returns at the next change of the waits.
+    pub fn changes(&self) -> watch::Receiver<Shown> {
+        self.shown.subscribe()
+    }
+
     /// Wait for the time that `pick` takes from the waits in force. A change counts from
     /// the start of the wait.
     pub async fn pause(&self, clock: &dyn Clock, pick: impl Fn(&Waits) -> Duration) {
@@ -203,12 +261,13 @@ mod tests {
         assert_eq!(live.shown(), Shown::default());
         file(
             &dir,
-            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\n",
+            "[builder.waits]\nkept_retry = '2m'\nremote_grace = '12s'\nstep_output = '8s'\n",
         );
         live.reread();
         let good = live.get();
         assert_eq!(good.kept_retry, Duration::from_secs(120));
         assert_eq!(good.remote_grace, Duration::from_secs(12));
+        assert_eq!(good.step_output, Duration::from_secs(8));
         assert_eq!(good.reread, Waits::default().reread);
         for (bad, why) in [
             (
@@ -216,8 +275,24 @@ mod tests {
                 "waits.kept_retry is not from 1s to 3600s",
             ),
             (
+                "[builder.waits]\nfetch_main = '9s'\n",
+                "waits.fetch_main is not from 10s to 3600s",
+            ),
+            (
                 "[builder.waits]\nremote_grace = '5s'\n",
                 "waits.remote_grace is not from 6s",
+            ),
+            (
+                "[builder.waits]\nstep_output = '2m'\n",
+                "waits.step_output is not from 1s to 60s",
+            ),
+            (
+                "[builder.waits]\ncap_grace = '20s'\n",
+                "waits.cap_grace is not from 21s to 300s",
+            ),
+            (
+                "[builder.waits]\nalive_every = '70s'\n",
+                "waits.alive_for is not from 140s to 3600s",
             ),
             (
                 "[builder.waits]\nkept_retry = 'credential'\n",

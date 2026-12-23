@@ -1,10 +1,16 @@
 use super::*;
 use hgl_ai_kit::testing::hub_process::{HubOptions, OwnedDir, nats_server};
 use hgl_ai_kit::{Clock, Draft, Hub, HubError, ScriptedClock, hub::nats::NatsHub};
+use std::collections::BTreeSet;
 use std::{
     fs::DirBuilder,
     os::unix::fs::{DirBuilderExt, symlink},
 };
+
+#[path = "tests/beside.rs"]
+mod beside;
+#[path = "tests/first.rs"]
+mod first;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -85,7 +91,7 @@ async fn isolated_jetstream() -> Result<()> {
     p.monitor = 0;
     let (name, js) = plan.keys.admin(hub.url()).await?;
     assert_eq!(name, hub::checked_name(&conf)?);
-    hub::provision(&js, &layout, true).await?;
+    hub::provision(&js, &layout, Missing::Create).await?;
     // The streams of the common file, requests and replies, and a bucket for each
     // unit with an identity. A new contract changes the count, not this test.
     let buckets = layout.units.iter().filter(|u| u.identity.is_some()).count();
@@ -113,8 +119,8 @@ async fn isolated_jetstream() -> Result<()> {
     kv.put("keep", "data".into()).await?;
     let again = Plan::build(&p, &paths, &server, &layout)?;
     assert!(again.files.is_empty() && !again.config_changed);
-    hub::provision(&js, &layout, true).await?;
-    hub::provision(&js, &layout, false).await?;
+    hub::provision(&js, &layout, Missing::Create).await?;
+    hub::provision(&js, &layout, Missing::Refuse).await?;
     assert_eq!(kv.get("keep").await?, Some("data".into()));
     for name in ["EVT", "REQ", "KV_doc_builder"] {
         let original = js.get_stream(name).await?.cached_info().config.clone();
@@ -125,14 +131,17 @@ async fn isolated_jetstream() -> Result<()> {
             _ => drift.max_age = std::time::Duration::from_secs(86400),
         }
         js.update_stream(&drift).await?;
-        assert!(hub::provision(&js, &layout, false).await.is_err(), "{name}");
         assert!(
-            hub::provision(&js, &layout, false).await.is_err(),
+            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
+            "{name}"
+        );
+        assert!(
+            hub::provision(&js, &layout, Missing::Refuse).await.is_err(),
             "verify must not repair"
         );
         js.update_stream(&original).await?;
     }
-    hub::provision(&js, &layout, false).await?;
+    hub::provision(&js, &layout, Missing::Refuse).await?;
     Ok(())
 }
 
@@ -265,9 +274,12 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
         path.display()
     );
     let state = |text: &str| crate::linux::manager(text, &path, false, true);
-    assert_eq!(state(&stopped)?, None);
-    assert!(state(&stopped.replace("disabled", "enabled")).is_err());
-    assert!(state(&stopped.replace("inactive", "active")).is_err());
+    assert_eq!(state(&stopped)?, (None, false));
+    assert_eq!(
+        state(&stopped.replace("disabled", "enabled"))?,
+        (None, true)
+    );
+    assert_eq!(state(&stopped.replace("inactive", "active"))?, (None, true));
     let mut ids = plan
         .keys
         .users
@@ -286,6 +298,7 @@ fn first_profile_keeps_credentials_out_of_worker_roots() -> Result<()> {
             "forge",
             "lander",
             "operator",
+            "receiver",
             "rules",
             "state",
             "tester",
@@ -388,6 +401,7 @@ struct FixtureManager {
     interrupt: std::cell::Cell<bool>,
     enabled: std::cell::Cell<bool>,
     credit: std::cell::Cell<u64>,
+    busy: std::cell::RefCell<Vec<String>>,
 }
 
 impl FixtureManager {
@@ -401,6 +415,7 @@ impl FixtureManager {
             interrupt: Default::default(),
             enabled: Default::default(),
             credit: Default::default(),
+            busy: Default::default(),
         }
     }
 
@@ -440,6 +455,9 @@ impl Manager for FixtureManager {
             }
         }
         Ok(self.hub.borrow().as_ref().map(|h| h.pid()))
+    }
+    fn busy(&self) -> Vec<String> {
+        self.busy.borrow().clone()
     }
     fn capacity(&self, paths: &Paths, _: u64, storage: u64) -> Result<()> {
         paths.managed.check_store(&paths.root)?;
@@ -904,5 +922,194 @@ async fn dropped_hub_during_access_and_account_checks_exits_ten() -> Result<()> 
         ))),
         ExitCode::FAILURE
     );
+    Ok(())
+}
+
+// Contracts from before an identity was added, as an older installer has them.
+fn before(unit: &str) -> Result<Layout> {
+    let mut layout = hub::contracts()?;
+    let n = layout.units.len();
+    layout.units.retain(|u| u.unit != unit);
+    assert_eq!(layout.units.len(), n - 1);
+    Ok(layout)
+}
+
+#[tokio::test]
+async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<()> {
+    let (dir, p, paths, server) = setup()?;
+    let manager = FixtureManager::new(&dir, server, &p);
+    run_with(&p, &manager, Mode::Apply, before("receiver")?).await?;
+    let creds = paths.root.join("credentials");
+    let keys = || -> Result<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+        fs::read_dir(&creds)?
+            .map(|e| Ok((e.as_ref().unwrap().path(), fs::read(e?.path())?)))
+            .collect()
+    };
+    let old_keys = keys()?;
+    let layout = hub::contracts()?;
+    let hub_of = |name: &str| {
+        let key = Credential::load(name, &creds.join(format!("{name}.cred")));
+        let url = manager.url();
+        async move {
+            let clock = std::sync::Arc::new(ScriptedClock::at_epoch());
+            NatsHub::connect_with(&url, &key?, clock)
+                .await
+                .map_err(anyhow::Error::from)
+        }
+    };
+    let grants = |conf: &str, id: &str| {
+        let mark = format!("  # {id}");
+        let line = conf.lines().find(|l| l.ends_with(&mark)).unwrap();
+        let (_, rest) = line.split_once("publish: { allow: [").unwrap();
+        let (list, _) = rest.split_once("] }").unwrap();
+        list.split(", ").map(str::to_owned).collect::<BTreeSet<_>>()
+    };
+    let old_conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    hub_of("builder")
+        .await?
+        .doc_create("doc.builder.keep", serde_json::json!({"n": 1}))
+        .await?;
+
+    // A hub from before the record of buckets: its configuration names them.
+    let record = || fs::read_to_string(paths.root.join(BUCKETS));
+    let full = record()?;
+    fs::remove_file(paths.root.join(BUCKETS))?;
+    run_with(&p, &manager, Mode::Verify, before("receiver")?).await?;
+    assert!(record().is_err());
+    run_with(&p, &manager, Mode::Apply, before("receiver")?).await?;
+    let accounts = |text: &str| text.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+    assert!(accounts(&record()?).is_superset(&accounts(&full)));
+    // What a snapshot says of this hub: its own buckets, not today's.
+    assert_eq!(crate::plan::buckets(&p.home)?, full);
+    assert!(!full.contains("receiver"));
+    assert_eq!(manager.starts.get(), 1);
+
+    // Every older bucket must be there, whatever is new.
+    assert!(run(&p, &manager, Mode::Verify).await.is_err());
+    run(&p, &manager, Mode::Prepare).await?;
+    assert!(keys()? == old_keys);
+    let admin = Plan::build(&p, &paths, &manager.server, &layout)?
+        .keys
+        .admin;
+    let admin = Keys {
+        admin,
+        users: vec![],
+    };
+    {
+        let (_, js) = admin.admin(&manager.url()).await?;
+        js.delete_stream("KV_doc_usage").await?;
+        assert!(run(&p, &manager, Mode::Apply).await.is_err());
+        assert!(js.get_stream("KV_doc_usage").await.is_err());
+        // A hub that was stopped at the start meets this check first.
+        let new = BTreeSet::from(["receiver".to_owned()]);
+        let late = hub::provision(&js, &layout, Missing::Add(&new)).await;
+        assert!(late.is_err());
+        assert!(js.get_stream("KV_doc_receiver").await.is_err());
+        hub::provision(&js, &before("receiver")?, Missing::Create).await?;
+    }
+
+    // Stopped after the config change, on a hub that had no record. The next run still knows what is new.
+    fs::remove_file(paths.root.join(BUCKETS))?;
+    manager.interrupt.set(true);
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(!record()?.contains("receiver"));
+    assert_eq!(manager.starts.get(), 1);
+    // The same with the new configuration already running.
+    manager.launch(&fs::read_to_string(paths.root.join("nats.conf"))?);
+    let error = run(&p, &manager, Mode::Verify).await.unwrap_err();
+    assert_eq!(error.to_string(), "service drift");
+    run(&p, &manager, Mode::Apply).await?;
+    run(&p, &manager, Mode::Verify).await?;
+    assert!(record()?.contains("\nreceiver"));
+
+    let new_keys = keys()?;
+    assert_eq!(new_keys.len(), old_keys.len() + 1);
+    assert!(old_keys.iter().all(|(k, v)| new_keys.get(k) == Some(v)));
+    let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    for key in &Plan::build(&p, &paths, &manager.server, &layout)?
+        .keys
+        .users
+    {
+        if key.identity != "receiver" {
+            assert!(grants(&conf, &key.identity).is_superset(&grants(&old_conf, &key.identity)));
+        }
+    }
+    let kept = hub_of("builder").await?.doc_get("doc.builder.keep").await?;
+    assert_eq!(kept.context("lost document")?.value["n"], 1);
+
+    // The bucket is as the layout makes it.
+    let (_, js) = admin.admin(&manager.url()).await?;
+    let config = |name: &'static str| {
+        let js = js.clone();
+        async move {
+            let mut c = js
+                .get_stream(name)
+                .await
+                .unwrap()
+                .cached_info()
+                .config
+                .clone();
+            c.name.clear();
+            c.subjects.clear();
+            c
+        }
+    };
+    assert_eq!(
+        config("KV_doc_receiver").await,
+        config("KV_doc_usage").await
+    );
+
+    // Its own rows only: it reads events and publishes none of the forge's.
+    let receiver = hub_of("receiver").await?;
+    let forge = hub_of("forge").await?;
+    let event = || Draft::new("evt.forge.pr", serde_json::json!({}));
+    forge.publish(event()).await?;
+    let denied = receiver.publish(event()).await;
+    assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
+    let last = receiver.events_tail().await?;
+    let read = receiver.read_at(&last).await?.context("unread event")?;
+    assert_eq!(read.env.sender, "forge");
+
+    let starts = manager.starts.get();
+    run(&p, &manager, Mode::Apply).await?;
+    assert_eq!((manager.starts.get(), keys()?), (starts, new_keys));
+    js.delete_stream("KV_doc_receiver").await?;
+    assert!(run(&p, &manager, Mode::Apply).await.is_err());
+    assert!(js.get_stream("KV_doc_receiver").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
+    let (dir, mut p, paths, server) = setup()?;
+    p.other_hosts = vec!["two".into()];
+    let manager = FixtureManager::new(&dir, server, &p);
+    run_with(&p, &manager, Mode::Apply, before("receiver")?).await?;
+
+    // The hub's own files give the profile that made it.
+    let (generation, mut found) = profile(&p.home)?;
+    let conf = fs::read_to_string(paths.root.join("nats.conf"))?;
+    assert_eq!(generation, hub::checked_name(&conf)?);
+    found.account = p.account.clone();
+    assert_eq!(toml::to_string(&found)?, toml::to_string(&p)?);
+    assert!(profile(dir.path()).is_err());
+
+    manager.busy.replace(vec!["rules".into()]);
+    for mode in [Mode::Prepare, Mode::Apply, Mode::Verify] {
+        run_with(&p, &manager, mode, before("receiver")?).await?;
+    }
+    for mode in [Mode::Switch, Mode::RecoverRemoval] {
+        let result = run_with(&p, &manager, mode, before("receiver")?).await;
+        let why = result.unwrap_err().to_string();
+        assert!(why.starts_with("stop and disable") && why.ends_with("rules"));
+    }
+    // A new identity changes the grants, which restarts the hub.
+    let conf = fs::read(paths.root.join("nats.conf"))?;
+    for mode in [Mode::Prepare, Mode::Apply] {
+        let why = run(&p, &manager, mode).await.unwrap_err().to_string();
+        assert!(why.contains("must change while") && why.contains("rules"));
+    }
+    assert_eq!(fs::read(paths.root.join("nats.conf"))?, conf);
+    assert_eq!(manager.starts.get(), 1);
     Ok(())
 }

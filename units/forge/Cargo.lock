@@ -544,6 +544,7 @@ name = "hgl-ai-forge"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "async-trait",
  "axum",
  "chrono",
@@ -552,6 +553,7 @@ dependencies = [
  "hgl-ai-kit",
  "hmac",
  "libc",
+ "regex",
  "reqwest",
  "rustls",
  "serde",

@@ -22,11 +22,25 @@ pub struct Plan {
     #[serde(flatten)]
     pub release: Release,
     pub landed: Map<String, Map<String, Vec<String>>>,
+    // Unit to version to the landing that built it, where they differ. All
+    // else here goes by the version once a build has named it. See `relate`.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub heads: Map<String, Map<String, String>>,
     pub wanted: Map<String, String>,
     // Unlike a roll request, only a landing changes the tree a package saw.
     pub main_versions: Map<String, String>,
+    // What a release packs, of the units whose landing has no place, as an
+    // older service left them. `inputs` has all of it.
     pub release_inputs: Map<String, Map<String, String>>,
+    // The landing that asked for each artifact whose own record must prove
+    // it. A look at the hub's events is dear, so it is kept. See `find_origins`.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub origins: Map<String, Origin>,
     pub builds: Map<String, Artifact>,
+    // Builds known only by their release tests, as their own event was set
+    // aside. They keep the order of those tests over a prune.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub unbuilt: Map<String, Artifact>,
     // Latest release attempt per build, including attempts awaiting retry.
     // Only a verdict can supply evidence for the selected attempt.
     pub runs: Map<String, String>,
@@ -37,6 +51,10 @@ pub struct Plan {
     pub superseded_runs: Set<String>,
     pub retries: Map<String, String>,
     pub retried: Map<String, String>,
+    // Build or run to how often its retry was refused. The hub keeps each
+    // answer under its request ID, so the count makes the next ID.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub refused_retries: Map<String, u32>,
     // An artifact retry may finish after a newer producer attempt. Keep
     // its dispatch order until the first result establishes its identity.
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -52,6 +70,13 @@ pub struct Plan {
     pub up: Map<String, Map<String, Value>>,
     pub drains: Map<String, Map<u64, Value>>,
     pub asks: Map<String, Roll>,
+    // Requests that ended without their roll, the newest ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<Closed>,
+    // The figures of the host file in force, and why it was not taken.
+    pub requests: Requests,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_error: Option<String>,
     // Signed orders from elsewhere. Our own carry a sequence instead.
     pub seen: Set<String>,
     // Absent only in a set that an older service wrote. See `load`.
@@ -65,12 +90,75 @@ pub struct Plan {
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
+    // What each unit that rolls consumes and no version in use provides. It
+    // holds no roll: its provider can still be to come.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub unprovided: Map<String, Unprovided>,
+    // The newest event taken. An older one can still come: `unskip` gives it
+    // at its first place. `places` decides what such an event may change.
     pub seq: u64,
+    // Absent only in a set that an older service wrote. See `load`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub places: Option<Places>,
     pub tick: String,
     pub last_round: String,
     pub main: String,
     pub health: crate::restart::FleetHealth,
 }
+/// The place in the event stream of the event behind each fact. An event
+/// changes a fact only from a later place, so the order in which events come
+/// does not matter and a copy changes nothing.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Places {
+    main: u64,
+    tick: u64,
+    // Unit to its version to where that landed.
+    pub(crate) landings: Map<String, Map<String, u64>>,
+    // Unit to the versions whose landing only a package's record gave so far.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) found: Map<String, Set<String>>,
+    // Unit to its last roll by request, whatever landed since.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) rolls: Map<String, (String, u64)>,
+    // Of `Plan::wanted` and `Plan::main_versions`. See `settle`.
+    wanted: Map<String, u64>,
+    main_versions: Map<String, u64>,
+    // Build or run to the event that gave its evidence.
+    pub(crate) builds: Map<String, u64>,
+    pub(crate) verdicts: Map<String, u64>,
+    // Run to its first event or its dispatch. The latest one counts.
+    pub(crate) runs: Map<String, u64>,
+    // Runs that did not run. One that counts again needs its retry again.
+    #[serde(skip_serializing_if = "Set::is_empty")]
+    pub(crate) missed: Set<String>,
+}
+/// The landing event that an artifact's record names.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct Origin {
+    event: String,
+    // Absent once the hub has dropped the event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<u64>,
+    // The event does not land this artifact.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    other: bool,
+}
+// True if the event at `at` is the first or a later one for the fact.
+fn advance(places: &mut Map<String, u64>, key: &str, at: u64) -> bool {
+    match places.get_mut(key) {
+        Some(place) if *place >= at => false,
+        Some(place) => {
+            *place = at;
+            true
+        }
+        None => {
+            places.insert(key.into(), at);
+            true
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Artifact {
     pub unit: String,
@@ -80,15 +168,22 @@ pub struct Artifact {
     pub passed: bool,
     pub evidence: String,
     pub seq: u64,
+    // The version that it names, while `version` is still its landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<String>,
 }
 impl Artifact {
-    pub(crate) fn from_summary(b: &Value, seq: u64) -> Self {
+    fn same_place(&self, other: &Self) -> bool {
+        self.unit == other.unit && self.version == other.version && self.platform == other.platform
+    }
+    // By its landing. `Plan::summary` knows the version of that.
+    fn from_summary(b: &Value, seq: u64) -> Self {
+        let named = b["version"].as_str();
+        let head = b["head"].as_str().or(named).unwrap_or_default();
         Self {
             unit: string(&b["unit"]).into(),
-            version: b["version"]
-                .as_str()
-                .unwrap_or_else(|| string(&b["head"]))
-                .into(),
+            version: head.into(),
+            names: named.filter(|v| *v != head).map(str::to_owned),
             platform: platform(b),
             without: b["without"]
                 .as_str()
@@ -110,10 +205,39 @@ pub struct Roll {
     pub force: Option<String>,
     #[serde(default)]
     pub builds: Map<String, String>,
+    // When it was taken, or last gave an order. See `Requests::wait`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub since: String,
+    // The place of an ordinary request's roll, once it has set the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_at: Option<u64>,
+    // The version that was wanted before it, and the place of the roll that
+    // wanted it. Without one it was the latest landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instead_at: Option<u64>,
+    // An order for this version has moved a host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
     // The place of a signed order's build that was unknown, and that no
     // fence refused, when the order was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaits: Option<String>,
+    // Orders in a row for it that were interrupted on their host.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub interrupted: usize,
+}
+pub(crate) fn is_zero<T: Default + PartialEq>(n: &T) -> bool {
+    *n == T::default()
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Closed {
+    pub id: String,
+    pub unit: String,
+    pub version: String,
+    pub reason: String,
+    pub at: String,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Flight {
@@ -149,11 +273,13 @@ impl Plan {
             Some(d) => {
                 let mut p: Self = serde_json::from_value(d.value)?;
                 p.fence_legacy();
+                p.place_legacy();
                 Ok((p, d.revision))
             }
             None => {
                 let p = Self {
                     fences: Some(Default::default()),
+                    places: Some(Default::default()),
                     ..Self::default()
                 };
                 Ok((p, Revision(0)))
@@ -164,12 +290,117 @@ impl Plan {
         put(h, SET, serde_json::to_value(self)?, rev).await
     }
 
+    // An older service kept no places. It took every event up to its cursor
+    // in order, so nothing at or before the cursor may change what it left.
+    fn place_legacy(&mut self) {
+        if self.places.is_some() {
+            return;
+        }
+        let at = self.seq;
+        let all = |ids: &mut dyn Iterator<Item = &String>| ids.map(|id| (id.clone(), at)).collect();
+        self.places = Some(Places {
+            main: at,
+            tick: at,
+            landings: Map::new(),
+            found: Map::new(),
+            rolls: self
+                .wanted
+                .iter()
+                .filter(|(unit, version)| self.main_versions.get(*unit) != Some(*version))
+                .map(|(unit, version)| (unit.clone(), (version.clone(), at)))
+                .collect(),
+            wanted: all(&mut self.wanted.keys()),
+            main_versions: all(&mut self.main_versions.keys()),
+            builds: all(&mut self.builds.keys().chain(self.side_attempts.keys())),
+            verdicts: all(&mut self.verdicts.keys()),
+            runs: all(&mut self.runs.values()),
+            missed: Set::new(),
+        });
+    }
+
+    /// Record a roll by request, or that there is none. It replaces the
+    /// wanted version until a later landing or roll.
+    pub(crate) fn set_roll(&mut self, unit: &str, roll: Option<(String, u64)>) {
+        let places = self.places.get_or_insert_default();
+        let before = match roll {
+            Some(roll) => places.rolls.insert(unit.into(), roll),
+            None => places.rolls.remove(unit),
+        };
+        // That one is no landing which an older service left.
+        if before.is_some_and(|(version, _)| self.wanted.get(unit) == Some(&version)) {
+            self.wanted.remove(unit);
+            places.wanted.remove(unit);
+        }
+        self.settle(unit);
+    }
+
+    pub(crate) fn roll_of(&self, unit: &str) -> Option<&(String, u64)> {
+        self.places.as_ref()?.rolls.get(unit)
+    }
+
+    // The latest landing and what is wanted, from the landings and the last
+    // roll. Nothing else writes these.
+    fn settle(&mut self, unit: &str) {
+        let places = self.places.get_or_insert_default();
+        let landings = places.landings.get(unit);
+        let known = |version: &String| landings.is_some_and(|all| all.contains_key(version));
+        // Only its own event makes a landing wanted.
+        let found = places.found.get(unit);
+        let latest = |all: bool| {
+            let landings = landings.into_iter().flatten();
+            landings
+                .filter(|(version, _)| all || found.is_none_or(|found| !found.contains(*version)))
+                .map(|(version, at)| (*at, version.clone()))
+                .max()
+        };
+        // An older service left no place for a landing. Its version stands
+        // where the upgrade was.
+        let old = |versions: &Map<String, String>, places: &Map<String, u64>| {
+            let version = versions.get(unit).filter(|version| !known(version))?;
+            Some((*places.get(unit)?, version.clone()))
+        };
+        let main = old(&self.main_versions, &places.main_versions);
+        let roll = places.rolls.get(unit).map(|(v, at)| (*at, v.clone()));
+        let left = old(&self.wanted, &places.wanted).filter(|_| roll.is_none());
+        let landed = latest(false).max(main.clone()).max(left);
+        let wanted = match (roll, landed) {
+            (Some(roll), Some(landed)) if landed.0 > roll.0 => Some(landed),
+            (roll, landed) => roll.or(landed),
+        };
+        for (now, versions, places) in [
+            (
+                latest(true).max(main),
+                &mut self.main_versions,
+                &mut places.main_versions,
+            ),
+            (wanted, &mut self.wanted, &mut places.wanted),
+        ] {
+            if let Some((at, version)) = now {
+                versions.insert(unit.into(), version);
+                places.insert(unit.into(), at);
+            }
+        }
+    }
+
+    /// A landing that was dropped came after what is wanted.
+    pub(crate) fn in_doubt(&self, unit: &str) -> bool {
+        let place = self.places.as_ref().and_then(|p| p.wanted.get(unit));
+        place.is_some_and(|place| self.landing_gap(unit, *place, u64::MAX))
+    }
+
+    /// A tick that no newer one has overtaken.
+    pub(crate) fn next_tick(&self, m: &Message) -> bool {
+        m.env.kind == "evt.scheduler.tick"
+            && self.places.as_ref().is_none_or(|p| m.place.seq > p.tick)
+    }
+
     // Old writers queued not-run IDs without advancing runs[build]. No
     // ordering survives between that attempt and the indexed verdict. Require
     // fresh proof before ingesting later events or acting on a saved flight.
     pub(crate) async fn restore_attempts(&mut self, h: &dyn Hub, repo: &str) -> Result<()> {
-        // Old queues also lack an index for builds that never ran. Recover
-        // missing slots without displacing any sequenced build result.
+        // Old queues also lack an index for builds that never ran. An ID
+        // starts with its UTC time, so it gives the attempt's place among
+        // the sequenced ones: after each older attempt, before any newer.
         for (id, kind) in &self.retries {
             if kind == "builder"
                 && !self.builds.contains_key(id)
@@ -181,7 +412,15 @@ impl Plan {
                     && b["purpose"] == "artifact"
                     && matches!(string(&b["status"]), "not-run" | "stopped")
                 {
-                    self.builds.insert(id.clone(), Artifact::from_summary(b, 0));
+                    let mut a = self.summary(b, 0);
+                    a.seq = self
+                        .builds
+                        .iter()
+                        .filter(|(old, o)| *old < id && o.same_place(&a))
+                        .map(|(_, o)| o.seq)
+                        .max()
+                        .unwrap_or_default();
+                    self.builds.insert(id.clone(), a);
                 }
             }
         }
@@ -213,17 +452,7 @@ impl Plan {
             } else {
                 continue;
             };
-            if self
-                .runs
-                .get(&build)
-                .is_some_and(|id| self.retries.contains_key(id) && !self.verdicts.contains_key(id))
-            {
-                // Keep a known pending attempt eligible for retry.
-                self.displace(&build, &to);
-                self.superseded_runs.insert(to);
-            } else {
-                self.select_run(&build, &to);
-            }
+            self.recover_run(&build, &to);
         }
         let unknown: Vec<_> = self
             .retries
@@ -237,7 +466,7 @@ impl Plan {
             .collect();
         for id in unknown {
             if let Some(build) = retry_build(h, repo, &id).await? {
-                self.select_run(&build, &id);
+                self.recover_run(&build, &id);
             } else {
                 self.retries.remove(&id);
             }
@@ -245,9 +474,44 @@ impl Plan {
         Ok(())
     }
 
+    // Only the newest unresolved attempt of a build is active. No event
+    // orders a recovered one, so compare the UTC times in the IDs. A verdict
+    // does not settle it: the recovered attempt still needs fresh proof.
+    fn recover_run(&mut self, build: &str, id: &str) {
+        if self
+            .runs
+            .get(build)
+            .is_some_and(|run| run.as_str() > id && !self.verdicts.contains_key(run))
+        {
+            self.displace(build, id);
+            self.retries.remove(id);
+            self.superseded_runs.insert(id.into());
+        } else {
+            self.select_run(build, id);
+        }
+    }
+
     // Retire the previous retry while the event order is known. A later
     // reader cannot infer that order from two different IDs.
     pub(crate) fn select_run(&mut self, build: &str, id: &str) {
+        self.select_run_at(build, id, self.seq);
+    }
+
+    // False if the build has a run from a later place. This one is then the
+    // displaced one: a verdict for it is kept, and never promoted.
+    fn select_run_at(&mut self, build: &str, id: &str, at: u64) -> bool {
+        let places = self.places.get_or_insert_default();
+        places.runs.entry(id.into()).or_insert(at);
+        if let Some(current) = self.runs.get(build)
+            && current != id
+            && places.runs.get(current).is_some_and(|place| *place > at)
+        {
+            if !self.verdicts.contains_key(id) {
+                self.superseded_runs.insert(id.into());
+            }
+            self.displace(build, id);
+            return false;
+        }
         if let Some(old) = self.runs.insert(build.into(), id.into())
             && old != id
         {
@@ -259,33 +523,297 @@ impl Plan {
                 self.superseded_runs.insert(old);
             }
         }
+        true
+    }
+
+    // The first event of a run ranks it. `unskip` can give that one after a
+    // copy from a later place, and another run then counts.
+    fn rank_run(&mut self, build: &str, id: &str, at: u64) {
+        let places = self.places.get_or_insert_default();
+        match places.runs.get_mut(id) {
+            Some(place) if *place > at => *place = at,
+            _ => return,
+        }
+        if self.runs.get(build).is_none_or(|run| run != id) {
+            return;
+        }
+        let displaced = self.fences.as_ref().and_then(|f| f.displaced.get(build));
+        let Some((_, next)) = displaced
+            .into_iter()
+            .flatten()
+            .filter_map(|run| Some((*places.runs.get(run)?, run.clone())))
+            .filter(|(place, _)| *place > at)
+            .max()
+        else {
+            return;
+        };
+        let missed = places.missed.contains(&next);
+        self.superseded_runs.remove(&next);
+        self.select_run(build, &next);
+        if let Some(runs) = self
+            .fences
+            .as_mut()
+            .and_then(|f| f.displaced.get_mut(build))
+        {
+            runs.retain(|run| *run != next);
+        }
+        if missed && !self.retried.contains_key(&next) && !self.waiting.contains_key(&next) {
+            self.retries.insert(next, "tester".into());
+        }
+    }
+
+    /// The place of a landing, if the set knows it.
+    pub(crate) fn landing(&self, unit: &str, version: &str) -> Option<u64> {
+        let places = self.places.as_ref()?;
+        places.landings.get(unit)?.get(version).copied()
+    }
+
+    /// The known landings of a unit up to a place, the latest first.
+    pub(crate) fn landings_to(&self, unit: &str, end: u64) -> Vec<(&String, u64)> {
+        let landings = self.places.as_ref().and_then(|p| p.landings.get(unit));
+        let mut found: Vec<_> = landings
+            .into_iter()
+            .flatten()
+            .map(|(version, at)| (version, *at))
+            .filter(|(_, at)| *at <= end)
+            .collect();
+        found.sort_unstable_by_key(|(version, at)| std::cmp::Reverse((*at, *version)));
+        found
+    }
+
+    // Work of a landing whose version is known goes by that version. Tests and
+    // work that did not run name only the landing.
+    pub(crate) fn summary(&self, b: &Value, seq: u64) -> Artifact {
+        let mut a = Artifact::from_summary(b, seq);
+        let version = self.version_at(&a.unit, &a.version);
+        if version != a.version {
+            (a.version, a.names) = (version.to_owned(), None);
+        }
+        a
+    }
+
+    /// The landing at which this version of the unit was built. The archive
+    /// has its manifests there.
+    pub(crate) fn head<'a>(&'a self, unit: &str, version: &'a str) -> &'a str {
+        let heads = self.heads.get(unit);
+        heads
+            .and_then(|heads| heads.get(version))
+            .map_or(version, String::as_str)
+    }
+
+    /// The version of the unit at one of its landings.
+    pub(crate) fn version_at<'a>(&'a self, unit: &str, head: &'a str) -> &'a str {
+        let heads = self.heads.get(unit).into_iter().flatten();
+        let mut versions = heads.filter(|(_, at)| *at == head);
+        versions.next().map_or(head, |(version, _)| version)
+    }
+
+    // The builder takes the version from the unit's own history, so it can be
+    // an earlier commit than the landing. A landing touches its unit, so no
+    // two of them have the same version. The first build of a landing gives
+    // it. False: this one contradicts that, or belongs to another landing.
+    // Until its landing is known a build only keeps the name.
+    fn names_version(&mut self, unit: &str, head: &str, version: &str) -> bool {
+        if self.landing_known(unit, self.version_at(unit, head)) {
+            return self.relate(unit, head, version);
+        }
+        match self.heads.get(unit).and_then(|heads| heads.get(version)) {
+            Some(known) => known == head,
+            None => !self.landing_known(unit, version),
+        }
+    }
+
+    // For a landing that is known, or that comes next.
+    fn relate(&mut self, unit: &str, head: &str, version: &str) -> bool {
+        if let Some(known) = self.heads.get(unit).and_then(|heads| heads.get(version)) {
+            return known == head;
+        }
+        if self.version_at(unit, head) != head {
+            return false;
+        }
+        if head == version {
+            return true;
+        }
+        let of = |a: &Artifact, version: &str| a.unit == unit && a.version == version;
+        let built = |a: &Artifact| of(a, head) && a.passed && a.names.is_none();
+        if self.landing_known(unit, version) || self.builds.values().any(built) {
+            return false;
+        }
+        // Builds of the version at its own commit are of no landing.
+        self.builds.retain(|id, a| {
+            let other = of(a, version);
+            if other {
+                self.retries.remove(id);
+            }
+            !other
+        });
+        self.unbuilt.retain(|_, a| !of(a, version));
+        let heads = self.heads.entry(unit.into()).or_default();
+        heads.insert(version.into(), head.into());
+        self.rename(unit, head, version);
+        true
+    }
+
+    // Move all that the set has of a landing to the version.
+    fn rename(&mut self, unit: &str, head: &str, version: &str) {
+        fn shift<T>(all: Option<&mut Map<String, T>>, head: &str, version: &str) {
+            if let Some(all) = all
+                && let Some(value) = all.remove(head)
+            {
+                all.insert(version.into(), value);
+            }
+        }
+        let change = |v: &mut String| {
+            if v == head {
+                *v = version.into();
+            }
+        };
+        shift(self.landed.get_mut(unit), head, version);
+        let places = self.places.get_or_insert_default();
+        shift(places.landings.get_mut(unit), head, version);
+        if let Some(found) = places.found.get_mut(unit)
+            && found.remove(head)
+        {
+            found.insert(version.into());
+        }
+        if let Some((rolled, _)) = places.rolls.get_mut(unit) {
+            change(rolled);
+        }
+        if unit == "release" {
+            shift(Some(&mut self.release_inputs), head, version);
+        }
+        [&mut self.wanted, &mut self.main_versions]
+            .into_iter()
+            .chain(self.release_inputs.values_mut())
+            .filter_map(|versions| versions.get_mut(unit))
+            .for_each(change);
+        // A signed order keeps the words that were signed, and so ends.
+        let asks = self.asks.values_mut();
+        for roll in asks.filter(|r| r.unit == unit && r.signed.is_none()) {
+            change(&mut roll.version);
+            roll.instead_of.as_mut().map(change);
+        }
+        for a in self.builds.values_mut().chain(self.unbuilt.values_mut()) {
+            if a.unit == unit && a.version == head && a.names.as_ref().is_none_or(|v| v == version)
+            {
+                (a.version, a.names) = (version.into(), None);
+            }
+        }
+        self.move_fences(unit, head, version);
+    }
+
+    // The one way in for a landing: with its platforms from its event or a
+    // copy, also through `unskip`, or only its place from a package's record.
+    // The first event gives the place.
+    fn place_landing(&mut self, unit: &str, head: &str, at: u64, platforms: Option<&Value>) {
+        // A build can come before its landing, and so can its name for it.
+        if !self.landing_known(unit, self.version_at(unit, head)) {
+            let builds = self.builds.values();
+            let named = builds
+                .filter(|a| a.unit == unit && a.version == head && a.names.is_some())
+                .min_by_key(|a| a.seq)
+                .and_then(|a| a.names.clone());
+            if let Some(version) = named {
+                self.relate(unit, head, &version);
+            }
+        }
+        let version = &self.version_at(unit, head).to_owned();
+        // Before the landing is known.
+        self.fence_unlanded(unit, version);
+        let places = self.places.get_or_insert_default();
+        let landings = places.landings.entry(unit.into()).or_default();
+        let new = !landings.contains_key(version);
+        let place = landings.entry(version.clone()).or_insert(at);
+        *place = at.min(*place);
+        let landed = self.landed.get(unit);
+        if let Some(platforms) = platforms {
+            self.landed.entry(unit.into()).or_default().insert(
+                version.clone(),
+                serde_json::from_value(platforms.clone()).unwrap(),
+            );
+            if let Some(found) = places.found.get_mut(unit) {
+                found.remove(version);
+            }
+        } else if new && landed.is_none_or(|landed| !landed.contains_key(version)) {
+            let found = places.found.entry(unit.into()).or_default();
+            found.insert(version.clone());
+        }
+        self.settle(unit);
+    }
+
+    /// What the known landings say that a release packs, where they can tell.
+    /// The records of the package can.
+    pub fn inputs(&self, release: &str) -> Map<String, String> {
+        let old = self.release_inputs.get(release);
+        let end = self.landing("release", release);
+        let landings = self.places.iter().flat_map(|p| p.landings.keys());
+        let units: Set<_> = landings
+            .filter(|unit| *unit != "release")
+            .chain(old.into_iter().flat_map(|old| old.keys()))
+            .collect();
+        let input = |unit: &str| {
+            let old = old.and_then(|old| old.get(unit));
+            let landings = self.landings_to(unit, end.unwrap_or(u64::MAX));
+            let Some((latest, place)) = landings.first().copied() else {
+                let gap = end.is_some_and(|end| self.landing_gap(unit, 0, end));
+                return old.filter(|_| !gap);
+            };
+            // An older service left no place for the release, or for this.
+            if old.map_or(end.is_none(), |old| {
+                old != latest && (end.is_none() || self.landing(unit, old).is_none())
+            }) {
+                return None;
+            }
+            let gap = end.is_some_and(|end| self.landing_gap(unit, place, end));
+            (!gap).then_some(latest)
+        };
+        units
+            .into_iter()
+            .filter_map(|unit| Some((unit.clone(), input(unit)?.clone())))
+            .collect()
+    }
+
+    // An older service left these, with no landing to derive them from.
+    fn unplaced(&self, at: u64) -> Map<String, String> {
+        let places = self.places.as_ref().map(|p| &p.main_versions);
+        self.main_versions
+            .iter()
+            .filter(|(unit, version)| {
+                let place = places.and_then(|p| p.get(*unit));
+                self.landing(unit, version).is_none() && place.is_none_or(|place| *place <= at)
+            })
+            .map(|(unit, version)| (unit.clone(), version.clone()))
+            .collect()
     }
 
     pub fn ingest(&mut self, m: &Message, repo: &str) {
         let b = &m.body;
         let id = string(&b["id"]);
-        self.seq = m.place.seq;
+        let at = m.place.seq;
+        self.seq = self.seq.max(at);
+        let places = self.places.get_or_insert_default();
         match m.env.kind.as_str() {
             "evt.lander.landed"
                 if m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(repo) =>
             {
                 let head = string(&b["merge"]["resulting_main"]);
-                self.main = head.into();
+                if places.main <= at {
+                    self.main = head.into();
+                    places.main = at;
+                }
+                let mut release = false;
                 for row in b["units"].as_array().into_iter().flatten() {
                     let unit = string(&row["unit"]);
                     if matches!(unit, "kit" | "contracts") {
                         continue;
                     }
-                    self.landed.entry(unit.into()).or_default().insert(
-                        head.into(),
-                        serde_json::from_value(row["platforms"].clone()).unwrap(),
-                    );
-                    self.wanted.insert(unit.into(), head.into());
-                    self.main_versions.insert(unit.into(), head.into());
+                    self.place_landing(unit, head, at, Some(&row["platforms"]));
+                    release |= unit == "release";
                 }
-                if self.main_versions.get("release").is_some_and(|v| v == head) {
-                    self.release_inputs
-                        .insert(head.into(), self.main_versions.clone());
+                let version = self.version_at("release", head).to_owned();
+                if release && !self.release_inputs.contains_key(&version) {
+                    let at = self.landing("release", &version).unwrap_or(at);
+                    self.release_inputs.insert(version, self.unplaced(at));
                 }
             }
             "evt.builder.built" | "evt.builder.not_run"
@@ -294,6 +822,9 @@ impl Plan {
                     && self.side_attempts.contains_key(id) =>
             {
                 if m.env.kind == "evt.builder.built" {
+                    if !advance(&mut places.builds, id, at) {
+                        return;
+                    }
                     self.retries.remove(id);
                     self.side_attempts.insert(id.into(), Some(side_key(b)));
                 } else if self.side_attempts[id].is_none()
@@ -306,35 +837,61 @@ impl Plan {
             "evt.builder.built" | "evt.builder.not_run"
                 if b["repo"] == repo
                     && b["purpose"] == "artifact"
-                    && (m.env.kind == "evt.builder.not_run" || b["version"] == b["head"]) =>
+                    && (m.env.kind == "evt.builder.not_run" || b["version"].is_string()) =>
             {
+                let (unit, head) = (string(&b["unit"]), string(&b["head"]));
+                let known = self.version_at(unit, head);
+                let version = &b["version"].as_str().unwrap_or(known).to_owned();
+                if !self.names_version(unit, head, version) {
+                    tracing::warn!(build = %id, %unit, %head, %version, "ignored a build that names a wrong version");
+                    return;
+                }
+                // The first event of an attempt ranks it, also after a copy.
+                if let Some(a) = self.builds.get_mut(id) {
+                    a.seq = a.seq.min(at);
+                }
                 if self.late_build(id, b) {
                     return;
                 }
+                let places = self.places.get_or_insert_default();
                 let missing = m.env.kind == "evt.builder.not_run";
                 if missing {
                     if self.builds.contains_key(id) || self.retried.contains_key(id) {
                         return;
                     }
+                    places.builds.insert(id.into(), at);
                     self.retries.insert(id.into(), "builder".into());
                 } else {
+                    if !advance(&mut places.builds, id, at) {
+                        return;
+                    }
                     self.retries.remove(id);
                     if self.builds.get(id).is_some_and(|a| !a.passed) {
                         self.waiting.remove(id);
                     }
                 }
                 // Preserve order across both late replies and redelivery.
-                let seq = self.build_dispatches.remove(id).unwrap_or(self.seq);
+                let seq = self.build_dispatches.remove(id).unwrap_or(at);
                 let seq = self.builds.get(id).map_or(seq, |a| a.seq);
-                self.builds
-                    .insert(id.into(), Artifact::from_summary(b, seq));
+                // Its tests can be known since before this event.
+                let seq = self.unbuilt.remove(id).map_or(seq, |a| a.seq.min(seq));
+                let artifact = self.summary(b, seq);
+                self.builds.insert(id.into(), artifact);
             }
             "evt.tester.verdict"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
-                if self.late_run(id, string(&b["build"])) {
+                let build = string(&b["build"]);
+                self.rank_run(build, id, at);
+                if self.late_build(build, b) || self.late_run(id, build) {
                     return;
                 }
+                self.note_unbuilt(build, b, at);
+                let places = self.places.get_or_insert_default();
+                if !advance(&mut places.verdicts, id, at) {
+                    return;
+                }
+                places.missed.remove(id);
                 self.retries.remove(id);
                 if self
                     .verdicts
@@ -346,45 +903,81 @@ impl Plan {
                     // its first verdict. Keep the evidence without promoting
                     // it. The verdict index now guards against replay.
                     if !self.superseded_runs.remove(id) {
-                        self.select_run(string(&b["build"]), id);
+                        self.select_run_at(build, id, at);
                     }
                 }
             }
             "evt.tester.not_run"
                 if b["repo"] == repo && b["purpose"] == "artifact" && b["kind"] == "release" =>
             {
-                if !self.verdicts.contains_key(id)
-                    && !self.retries.contains_key(id)
-                    && !self.retried.contains_key(id)
-                    && !self.waiting.contains_key(id)
-                    && !self.superseded_runs.contains(id)
-                    && !self.late_run(id, string(&b["build"]))
+                let build = string(&b["build"]);
+                self.rank_run(build, id, at);
+                if self.verdicts.contains_key(id)
+                    || self.retries.contains_key(id)
+                    || self.retried.contains_key(id)
+                    || self.waiting.contains_key(id)
+                    || self.superseded_runs.contains(id)
+                    || self.late_build(build, b)
+                    || self.late_run(id, build)
                 {
-                    self.select_run(string(&b["build"]), id);
+                    return;
+                }
+                self.note_unbuilt(build, b, at);
+                let places = self.places.get_or_insert_default();
+                places.missed.insert(id.into());
+                if self.select_run_at(build, id, at) {
                     self.retries.insert(id.into(), "tester".into());
                 }
             }
             "evt.bridge.drain" => {
+                let (host, hold) = (string(&b["host"]), b["hold"].as_u64().unwrap());
+                if self.late_drain(host, hold) {
+                    return;
+                }
                 self.drains
-                    .entry(string(&b["host"]).into())
+                    .entry(host.into())
                     .or_default()
-                    .entry(b["hold"].as_u64().unwrap())
+                    .entry(hold)
                     .or_insert_with(|| b.clone());
             }
             "evt.scheduler.tick" => {
-                self.tick = m.env.id.clone();
+                if places.tick < at {
+                    self.tick = m.env.id.clone();
+                    places.tick = at;
+                }
             }
             k if k.ends_with(".up") => {
                 if let Some(host) = b["host"].as_str() {
+                    let unit = k.split('.').nth(1).unwrap();
+                    let ups = self.up.entry(host.into()).or_default();
+                    if ups
+                        .get(unit)
+                        .is_some_and(|up| up["seq"].as_u64() > Some(at))
+                    {
+                        return;
+                    }
                     let mut up = b.clone();
-                    up["seq"] = self.seq.into();
-                    self.up
-                        .entry(host.into())
-                        .or_default()
-                        .insert(k.split('.').nth(1).unwrap().into(), up);
+                    up["seq"] = at.into();
+                    ups.insert(unit.into(), up);
                 }
             }
             _ => {}
+        }
+    }
+
+    // Tests can be known before their build. Its version says when they go.
+    fn note_unbuilt(&mut self, build: &str, b: &Value, at: u64) {
+        if let Some(a) = self.builds.get_mut(build) {
+            // Tests come after their build, whatever copy of it came first.
+            a.seq = a.seq.min(at);
+        } else {
+            let first = Artifact {
+                passed: false,
+                evidence: String::new(),
+                ..self.summary(b, at)
+            };
+            let a = self.unbuilt.entry(build.into()).or_insert(first);
+            a.seq = a.seq.min(at);
         }
     }
 
@@ -399,7 +992,25 @@ impl Plan {
             .latest_attempt(unit, version, platform, explicit)
             .with_context(|| format!("waiting for artifact {unit} {version} {platform}"))?;
         ensure!(a.passed, "artifact {id} failed");
+        ensure!(
+            explicit.is_some() || !self.build_gap(a),
+            "waiting for a fresh artifact, a later one than {id} is no longer kept"
+        );
         Ok((id, a))
+    }
+
+    /// The run that counts for a build. None of its verdict is judged here.
+    fn tested(&self, build: &str) -> Result<&String> {
+        let run = self
+            .runs
+            .get(build)
+            .with_context(|| format!("waiting for release tests of {build}"))?;
+        let place = self.places.as_ref().and_then(|p| p.runs.get(run));
+        ensure!(
+            place.is_none_or(|place| !self.run_gap(build, *place)),
+            "waiting for fresh release tests of {build}, a later run than {run} is no longer kept"
+        );
+        Ok(run)
     }
 
     // Retry selection needs the same attempt as the candidate even when
@@ -419,7 +1030,8 @@ impl Plan {
                     && a.platform == platform
                     && explicit.map_or(a.without.is_empty(), |wanted| *id == wanted)
             })
-            .max_by_key(|(_, a)| a.seq)
+            // A recovered attempt shares the sequence of the one before it.
+            .max_by_key(|(id, a)| (a.seq, *id))
     }
 
     pub(crate) fn pinned_build(&self, id: &str) -> bool {
@@ -473,11 +1085,19 @@ impl Plan {
     pub(crate) fn candidate(&self, unit: &str, signed: Option<&Operation>) -> Result<Entry> {
         let version = match signed {
             Some(op) => &op.version,
-            None => self.wanted.get(unit).context("target no longer wanted")?,
+            None => {
+                let version = self.wanted.get(unit).context("target no longer wanted")?;
+                ensure!(
+                    !self.in_doubt(unit),
+                    "a later landing of {unit} than {version} is no longer kept, \
+                     roll it by request"
+                );
+                version
+            }
         };
         let mut e = Entry {
             version: version.clone(),
-            commit: Some(version.clone()),
+            commit: Some(self.head(unit, version).into()),
             ..Default::default()
         };
         let platforms = self
@@ -511,11 +1131,11 @@ impl Plan {
                 !self.waiting_for(id, true),
                 "waiting for fresh proof of {id}"
             );
-            let run = self
-                .runs
-                .get(id)
-                .filter(|run| self.verdicts.contains_key(*run))
-                .with_context(|| format!("waiting for release tests of {id}"))?;
+            let run = self.tested(id)?;
+            ensure!(
+                self.verdicts.contains_key(run),
+                "waiting for release tests of {id}"
+            );
             e.builds.insert(platform.clone(), id.into());
             e.runs.insert(platform.clone(), run.clone());
         }
@@ -568,12 +1188,23 @@ fn artifact_matches(d: &Value, unit: &str, version: &str, platform_key: &str) ->
     d["purpose"] == "artifact"
         && d["unit"] == unit
         && d["version"] == version
-        && d["head"] == version
-        && d["base_sha"] == version
+        && d["head"].is_string()
+        && d["base_sha"] == d["head"]
         && platform(d) == platform_key
 }
 
 impl Plan {
+    // Built at the landing of its version. While the set has none for it, a
+    // record can name any, and `check_origin` looks that landing up.
+    fn at_landing(&self, d: &Value) -> bool {
+        let (unit, version) = (string(&d["unit"]), string(&d["version"]));
+        let head = self.head(unit, version);
+        d["head"] == head
+            || (head == version
+                && !self.landing_known(unit, version)
+                && !self.builds.contains_key(string(&d["id"])))
+    }
+
     // Gate work and package inputs may predate the deploy index. Whenever
     // we did record a result, its document must still match that event.
     fn check_evidence(&self, kind: &str, id: &str, d: &Value) -> Result<()> {
@@ -582,7 +1213,13 @@ impl Plan {
                 let key = build_key(d);
                 ensure!(
                     a.passed
-                        && artifact_matches(d, &a.unit, &a.version, &a.platform)
+                        && artifact_matches(
+                            d,
+                            &a.unit,
+                            a.names.as_ref().unwrap_or(&a.version),
+                            &a.platform,
+                        )
+                        && (a.names.is_some() && d["head"] == a.version || self.at_landing(d))
                         && (a.evidence == key
                             || a.evidence == counted_key(d, key)
                             || a.evidence == legacy_build_key(d)),
@@ -607,6 +1244,122 @@ impl Plan {
     }
 }
 
+impl Plan {
+    /// The landings taken so far show that this release packs the version.
+    fn certain_input(&self, release: &str, unit: &str, version: &str, key: &str) -> bool {
+        let landed = self.landed.get(unit).and_then(|v| v.get(version));
+        self.inputs(release).get(unit).is_some_and(|v| v == version)
+            && landed.is_some_and(|platforms| platforms.iter().any(|p| p == key))
+    }
+
+    /// The place of the landing that this exact artifact names, if the hub
+    /// still had it. `find_origins` has read the event.
+    fn origin(&self, repo: &str, d: &Value) -> Result<Option<u64>> {
+        let id = string(&d["id"]);
+        let event = asked_landing(d, repo)?;
+        let origin = self
+            .origins
+            .get(id)
+            .filter(|origin| origin.event == event)
+            .with_context(|| format!("landing of packed artifact {id} not read yet"))?;
+        ensure!(
+            !origin.other,
+            "packed artifact {id} names another landing than its own"
+        );
+        let (unit, version) = (string(&d["unit"]), string(&d["version"]));
+        let place = self.landing(unit, version);
+        // Its event is gone, but what was taken from it still counts.
+        if origin.place.is_none() {
+            let landed = self.landed.get(unit).and_then(|v| v.get(version));
+            ensure!(
+                landed.map_or(place.is_none(), |all| all.contains(&platform(d))),
+                "no known landing of {unit} {version} for packed artifact {id} on {}",
+                platform(d)
+            );
+        }
+        Ok(place.into_iter().chain(origin.place).min())
+    }
+
+    /// A packed version that the landings do not show. The builder read it
+    /// from the release tree. The artifact must name its landing, and every
+    /// landing that is known must agree.
+    fn check_origin(&self, repo: &str, package: &Value, input: &Value) -> Result<()> {
+        let (unit, version) = (string(&input["unit"]), string(&input["version"]));
+        let release = string(&package["version"]);
+        let place = self.origin(repo, input)?;
+        let end = match self.landing("release", release) {
+            Some(end) => Some(end),
+            None => self.origin(repo, package)?,
+        };
+        // The hub drops its oldest events first.
+        ensure!(
+            place.is_none_or(|place| end.is_some_and(|end| place <= end)),
+            "packed {unit} {version} landed after release {release}"
+        );
+        let known = end.map_or_else(Vec::new, |end| self.landings_to(unit, end));
+        if let Some((other, _)) = known
+            .into_iter()
+            .find(|(other, at)| *other != version && place.is_none_or(|place| *at > place))
+        {
+            bail!("release {release} holds {unit} {other}, not the packed {version}");
+        }
+        ensure!(
+            !end.is_some_and(|end| self.landing_gap(unit, place.unwrap_or(0), end)),
+            "a landing of {unit} near release {release} is no longer kept, \
+             so the packed {version} is not certain"
+        );
+        Ok(())
+    }
+}
+
+// The event that asked for this artifact, which must be its landing. A retry
+// keeps what asked for the first attempt.
+fn asked_landing<'a>(d: &'a Value, repo: &str) -> Result<&'a str> {
+    let key = platform(d);
+    let event = &d["asked"]["event"];
+    let ask = &event["body"];
+    ensure!(
+        event["kind"] == "evt.lander.landed"
+            && ask["purpose"] == "artifact"
+            && ask["repo"] == repo
+            && ask["unit"] == d["unit"]
+            && ask["head"] == d["head"]
+            && platform(ask) == key,
+        "no landing for packed artifact {} on {key}",
+        string(&d["id"])
+    );
+    Ok(string(&event["id"]))
+}
+
+// A release tree holds one version of each unit, whatever the platform.
+fn one_tree<'a>(packages: impl IntoIterator<Item = &'a Value>) -> Result<()> {
+    let mut tree = Map::new();
+    for package in packages {
+        for row in package["packed"].as_array().into_iter().flatten() {
+            let (unit, version) = (string(&row["unit"]), string(&row["version"]));
+            let (other, by) = *tree
+                .entry(unit)
+                .or_insert((version, string(&package["id"])));
+            ensure!(
+                other == version,
+                "one release cannot pack both {unit} {other} in {by} and {version} in {}",
+                string(&package["id"])
+            );
+        }
+    }
+    Ok(())
+}
+
+fn lands(m: &Message, repo: &str, unit: &str, head: &str, key: &str) -> bool {
+    m.env.kind == "evt.lander.landed"
+        && m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(repo)
+        && m.body["merge"]["resulting_main"] == head
+        && m.body["units"].as_array().into_iter().flatten().any(|row| {
+            let platforms = row["platforms"].as_array();
+            row["unit"] == unit && platforms.is_some_and(|p| p.contains(&json!(key)))
+        })
+}
+
 impl Proof<'_> {
     // Restatements carry no independent proof. Follow them back to their
     // maker, even when the work there was for the gate rather than deploy.
@@ -614,7 +1367,10 @@ impl Proof<'_> {
         let (prefix, schema) = if kind == "builder" {
             ("doc.builder.build", "doc.builder.build.v2")
         } else {
-            ("doc.tester.run", "doc.tester.run.v1")
+            // The record does not say its version. The second accepts each
+            // well-formed record of the first and refuses a wrong asker,
+            // which the first takes for an unknown field.
+            ("doc.tester.run", "doc.tester.run.v2")
         };
         let mut current = id.to_owned();
         let mut first: Option<Value> = None;
@@ -643,22 +1399,20 @@ impl Proof<'_> {
                 .into());
             }
             ensure!(d["status"] == "pass", "{kind} {current} did not pass");
+            // An artifact needs all of its own steps in the work it reuses.
+            let artifact = first.as_ref().unwrap_or(&d)["purpose"] == "artifact";
             ensure!(
-                d["dirty"] != true
-                    && d["worktree"] != true
-                    && d["steps"].as_array().is_some_and(|rows| {
-                        d["total_steps"]
-                            .as_u64()
-                            .is_none_or(|n| n == rows.len() as u64)
-                            && rows.iter().all(|row| {
-                                row["changed_paths"].is_null()
-                                    && matches!(string(&row["status"]), "pass" | "skipped")
-                            })
-                    }),
+                d["dirty"] != true && d["worktree"] != true && complete(kind, artifact, &d),
                 "incomplete work at {current}"
             );
+            check_asker(&d)?;
             if kind == "tester" {
                 let ask = &d["asked"]["event"];
+                check_asker(ask)?;
+                ensure!(
+                    asker(&d).is_none_or(|seat| asker(ask) == Some(seat)),
+                    "conflicting asker of {current}"
+                );
                 ensure!(
                     d["full"] == true
                         && ask["worktree_trigger"] == "full"
@@ -680,6 +1434,12 @@ impl Proof<'_> {
             };
             chain.push((current.clone(), key));
             let from = d["reused"]["from"].as_str().map(str::to_owned);
+            // The builder also marks a restatement whose task ended. Only
+            // the maker's record says that the files themselves are gone.
+            ensure!(
+                from.is_some() || d["removed"] != true,
+                "removed {kind} {current}"
+            );
             if let Some(initial) = &first {
                 ensure!(
                     [
@@ -814,6 +1574,7 @@ impl Proof<'_> {
         let d = &work.record;
         ensure!(
             artifact_matches(d, &op.unit, &op.version, platform_key)
+                && plan.at_landing(d)
                 && d["without"]
                     .as_str()
                     .into_iter()
@@ -844,7 +1605,9 @@ impl Proof<'_> {
             .hub
             .doc_get(&format!("doc.builder.build.{id}"))
             .await?
-            .is_some_and(|d| artifact_matches(&d.value, unit, version, &key))
+            .is_some_and(|d| {
+                artifact_matches(&d.value, unit, version, &key) && plan.at_landing(&d.value)
+            })
         {
             return Ok(Some(id.into()));
         }
@@ -875,6 +1638,74 @@ impl Proof<'_> {
         Ok(None)
     }
 
+    /// Read the landings behind the packages of the releases in use, where the
+    /// set did not see them. The builder keeps what asked for an artifact in
+    /// its record. Only a landing event itself gives a place. A package that
+    /// cannot be read is left out here: its own admission says why.
+    pub(crate) async fn find_origins(&self, p: &mut Plan, packages: &Set<String>) {
+        for id in packages {
+            if p.builds.get(id).is_none_or(|a| !a.passed) {
+                continue;
+            }
+            let Ok(package) = self.work(p, "builder", id).await else {
+                continue;
+            };
+            let package = package.record;
+            let release = string(&package["version"]);
+            if p.landing("release", release).is_none() {
+                self.find_origin(p, &package).await;
+            }
+            for row in package["packed"].as_array().into_iter().flatten() {
+                let (unit, version) = (string(&row["unit"]), string(&row["version"]));
+                if p.certain_input(release, unit, version, &platform(row)) {
+                    continue;
+                }
+                let Ok(Some(artifact)) = self.packed_artifact(p, row).await else {
+                    continue;
+                };
+                let key = format!("doc.builder.build.{artifact}");
+                if let Ok(d) = self
+                    .schemas
+                    .doc(self.hub, &key, "doc.builder.build.v2")
+                    .await
+                {
+                    self.find_origin(p, &d.value).await;
+                }
+            }
+        }
+    }
+
+    async fn find_origin(&self, p: &mut Plan, d: &Value) {
+        let Ok(event) = asked_landing(d, self.repo) else {
+            return;
+        };
+        let (id, unit) = (string(&d["id"]), string(&d["unit"]));
+        let (head, version) = (string(&d["head"]), string(&d["version"]));
+        if p.origins.get(id).is_none_or(|o| o.event != event) {
+            let m = match self.hub.fetch(event).await {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(error = %e, build = %id, "cannot read an artifact's landing");
+                    return;
+                }
+            };
+            let origin = Origin {
+                event: event.to_owned(),
+                place: m.as_ref().map(|m| m.place.seq),
+                other: m.is_some_and(|m| !lands(&m, self.repo, unit, head, &platform(d))),
+            };
+            p.origins.insert(id.into(), origin);
+        }
+        let origin = &p.origins[id];
+        let place = origin.place.filter(|_| !origin.other);
+        // The build's own event can have been set aside.
+        if (place.is_some() || p.landing_known(unit, head)) && !p.relate(unit, head, version) {
+            tracing::warn!(build = %id, %unit, %head, %version, "a packed build names a wrong version");
+        } else if let Some(place) = place {
+            p.place_landing(unit, head, place, None);
+        }
+    }
+
     async fn packed(
         &self,
         plan: &Plan,
@@ -882,14 +1713,10 @@ impl Proof<'_> {
         key: &str,
         build: &Value,
     ) -> Result<Vec<Work>> {
-        let versions = plan
-            .release_inputs
-            .get(&op.version)
-            .context("unknown package tree")?;
         ensure!(hgl_ai_kit::hub::is_head(&op.version), "bad release commit");
         let path = self
             .manifests
-            .join(&op.version)
+            .join(plan.head("release", &op.version))
             .join("release/release.toml");
         let list: toml::Value =
             toml::from_str(&std::fs::read_to_string(path).context("missing release list")?)?;
@@ -913,22 +1740,30 @@ impl Proof<'_> {
         }
         let mut ids = Set::from([op.build.as_str()]);
         let mut repack = None;
-        let mut inputs = Vec::new();
+        let mut works = Vec::new();
         for row in build["packed"]
             .as_array()
             .context("missing packed inputs")?
         {
             let unit = string(&row["unit"]);
             let id = string(&row["build"]);
-            let version = versions.get(unit).context("unknown packed unit")?;
+            let version = string(&row["version"]);
+            let inputs = plan.inputs(&op.version);
             ensure!(
                 ids.insert(id)
                     && expected.remove(unit)
-                    && row["version"] == *version
+                    && hgl_ai_kit::hub::is_head(version)
                     && platform(row) == key
                     && row["without"].is_null(),
                 "wrong packed input {unit} {id}"
             );
+            if let Some(known) = inputs.get(unit).filter(|known| *known != version) {
+                bail!(
+                    "wrong packed input {unit} {id}: release {} holds {unit} {known}, \
+                     not the packed {version}",
+                    op.version
+                );
+            }
             let artifact = self
                 .packed_artifact(plan, row)
                 .await?
@@ -970,6 +1805,7 @@ impl Proof<'_> {
             };
             ensure!(
                 artifact_matches(&input.record, unit, version, key)
+                    && plan.at_landing(&input.record)
                     && input.record["without"].is_null(),
                 "invalid packed build {id}"
             );
@@ -984,13 +1820,17 @@ impl Proof<'_> {
                     "invalid packed maker {id}"
                 );
             }
-            inputs.push(input);
+            // On every proof, as another landing can have been given since.
+            if !plan.certain_input(&op.version, unit, version, key) {
+                plan.check_origin(self.repo, build, &input.record)?;
+            }
+            works.push(input);
         }
         ensure!(expected.is_empty(), "missing packed units {expected:?}");
         if let Some(r) = repack {
             return Err(r.into());
         }
-        Ok(inputs)
+        Ok(works)
     }
 
     pub async fn check(&self, p: &Plan, name: &str, entry: &Entry) -> Result<Checked> {
@@ -1012,28 +1852,32 @@ impl Proof<'_> {
                 let b = &input.record;
                 let artifact = string(&b["id"]);
                 ensure!(
-                    p.landed
-                        .get(string(&b["unit"]))
-                        .and_then(|v| v.get(string(&b["version"])))
-                        .is_some_and(|platforms| platforms.contains(key)),
-                    "no landing for packed artifact {artifact} on {key}"
-                );
-                ensure!(
                     !p.waiting_for(artifact, true),
                     "waiting for fresh proof of {artifact}"
                 );
-                let run = p.runs.get(artifact).with_context(|| {
-                    format!("waiting for release tests of packed artifact {artifact}")
-                })?;
+                let run = p.tested(artifact)?;
                 proof.push(self.verdict(p, run, input).await?);
             }
             proof.push(self.verdict(p, run, &work).await?);
             records.insert(key.clone(), work.record);
         }
+        one_tree(records.values())?;
         Ok(Checked {
             proof: digest(proof),
             records,
         })
+    }
+
+    /// The packages that an override selects together, also those of the
+    /// platforms that this order is not for.
+    pub(crate) async fn check_together(&self, builds: &Map<String, String>) -> Result<()> {
+        let mut packages = Vec::new();
+        for id in builds.values() {
+            let key = format!("doc.builder.build.{id}");
+            let doc = self.schemas.doc(self.hub, &key, "doc.builder.build.v2");
+            packages.push(doc.await?.value);
+        }
+        one_tree(&packages)
     }
 
     async fn indexed_build(&self, p: &Plan, build: &str, a: &Artifact) -> Result<Work> {
@@ -1171,7 +2015,92 @@ impl Proof<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unprovided {
+    pub version: String,
+    pub contracts: Set<String>,
+}
+
+// The builder's words for a step its landed recipe leaves out on a target.
+// The step has no other mark (units/builder/src/driver/schedule.rs).
+const LEFT_OUT: &str = "left out by the landed recipe";
+
+/// Every step of the full recipe ran whole, by the builder's own rule
+/// (`Summary::ran_full`). Only its trigger, the landed recipe or the
+/// override that the record names can leave a build's step out. The tester
+/// has no row for a step that it does not run.
+fn complete(kind: &str, artifact: bool, d: &Value) -> bool {
+    let ran = |row: &Value| {
+        row["status"] == "pass"
+            && row["trigger_skip"].is_null()
+            && (row["selection"].is_null()
+                || matches!(string(&row["selection"]), "full" | "nightly"))
+    };
+    // An artifact runs as the full build of `main`, which has every step for
+    // `main`. A gate or Ready build does not.
+    let excluded = |row: &Value| match string(&row["trigger_skip"]) {
+        "main-only" | "main-release-only" => !artifact,
+        "release-only" | "trigger-mismatch" => true,
+        _ => false,
+    };
+    let left_out = |row: &Value| {
+        kind == "builder"
+            && row["status"] == "skipped"
+            && row["selection"].is_null()
+            && (excluded(row)
+                || row["trigger_skip"].is_null() && row["reason"] == LEFT_OUT
+                || (row["name"].is_string() && row["name"] == d["without"]))
+    };
+    d["steps"].as_array().is_some_and(|rows| {
+        d["total_steps"]
+            .as_u64()
+            .is_none_or(|n| n == rows.len() as u64)
+            && rows.iter().any(ran)
+            && rows
+                .iter()
+                .all(|row| row["changed_paths"].is_null() && (ran(row) || left_out(row)))
+    })
+}
+
+// The seat that asked, by name or by parts.
+fn asker(d: &Value) -> Option<(&Value, &Value)> {
+    let seat = (&d["notify"], &d["notify_parts"]);
+    (!seat.0.is_null() || !seat.1.is_null()).then_some(seat)
+}
+
+// Only a role's work has an asker, and never two.
+pub(crate) fn check_asker(d: &Value) -> Result<()> {
+    if let Some((name, parts)) = asker(d) {
+        ensure!(
+            matches!(string(&d["purpose"]), "ready" | "iterate" | "custom")
+                && (name.is_null() || parts.is_null()),
+            "wrong asker of {}",
+            string(&d["id"])
+        );
+    }
+    Ok(())
+}
+
+// Release tests of a Ready build answer the ask that started the build.
+fn check_ask(run: &Value, build: &Value) -> Result<()> {
+    let event = &run["asked"]["event"];
+    if run["purpose"] != "ready" {
+        return Ok(());
+    }
+    let request = &build["asked"]["request"]["env"];
+    let asked = Some((&request["seat"], &request["seat_parts"]));
+    ensure!(
+        asker(event) == asker(build)
+            && (build.get("asked").is_none()
+                || (event["ask"] == request["id"] && asker(event) == asked)),
+        "tests {} answer another ask",
+        string(&run["id"])
+    );
+    Ok(())
+}
+
 fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
+    check_ask(run, build)?;
     ensure!(
         run["kind"] == "release"
             && run["build"] == build["id"]
@@ -1234,14 +2163,18 @@ impl Replaced {
 }
 
 fn side_key(b: &Value) -> String {
-    digest((
+    let key = digest((
         platform(b),
         &b["purpose"],
         &b["unit"],
         &b["head"],
         &b["status"],
         counted_key(b, build_key(b)),
-    ))
+    ));
+    match &b["notify_parts"] {
+        Value::Null => key,
+        parts => digest((key, parts)),
+    }
 }
 
 // Include the event's planned count whenever present. Removing or
@@ -1300,3 +2233,6 @@ fn build_key(b: &Value) -> String {
         &b["packed"],
     ))
 }
+
+#[cfg(test)]
+mod orders;

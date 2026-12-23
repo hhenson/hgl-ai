@@ -10,6 +10,13 @@ use crate::exec::{
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 
+const INCOMPLETE_XML: &str = "incomplete XML reports for verdict";
+
+fn uses_xml(step: &Step) -> bool {
+    use crate::ParserKind::{Catch2, Junit};
+    matches!(step.parser, Junit | Catch2)
+}
+
 pub(super) struct StepContext<'a> {
     pub started: std::time::Instant,
     pub exec: &'a dyn Executor,
@@ -25,6 +32,8 @@ pub(super) struct Completion {
     pub summary: StepSummary,
     pub parsed: Parsed,
     pub unreachable: bool,
+    /// The host ran out of memory in some attempt, whatever the row says.
+    pub host_oom: bool,
 }
 
 /// One execution of a step: its workspace, and its command there.
@@ -74,6 +83,16 @@ impl StepSummary {
 }
 
 impl Completion {
+    /// The XML reports it gave: the files, and what its log held inline.
+    fn xml_reports(&self, step: &Step) -> usize {
+        if !uses_xml(step) {
+            return 0;
+        }
+        let saved = self.summary.artifacts.iter();
+        let inline = self.parsed.tests.iter().any(|t| t.source.is_none());
+        saved.filter(|p| p.ends_with(".xml")).count() + usize::from(inline)
+    }
+
     fn take_first_attempt(&mut self) -> Box<FailedAttempt> {
         Box::new(FailedAttempt {
             exit: self.summary.exit,
@@ -293,6 +312,7 @@ impl StepContext<'_> {
             mem_bytes: step.memcap_bytes(),
             time: step.time_limit(),
             address_limit: step.address_limit.unwrap_or(true),
+            sockets: step.sockets,
             macos_debug: step.macos_debug.unwrap_or(false),
         })
     }
@@ -346,7 +366,18 @@ impl StepContext<'_> {
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = ArtifactVersions::new();
-        let (at, run) = match self.attempt(spec, cancel) {
+        let ready = self.attempt(spec, cancel).and_then(|at| {
+            // Repetitions are compared by their reports, so the first one
+            // leaves out what a prerequisite wrote, as the later ones do.
+            if self.opts.times > 1 {
+                versions = self.inherited(step, &at, cancel).map_err(|e| StepRun {
+                    error: Some(format!("could not list the reports before a run: {e}")),
+                    ..Default::default()
+                })?;
+            }
+            Ok(at)
+        });
+        let (at, run) = match ready {
             Ok(at) => {
                 let run = self
                     .exec
@@ -360,13 +391,17 @@ impl StepContext<'_> {
         // failures visible even when a later repetition passes.
         if self.opts.times > 1 {
             let logs = self.log(step);
+            let reports = first.xml_reports(step);
+            // The row keeps the first failure. Whether to go on is a matter of
+            // the latest repetition: one that is inconclusive ends the loop.
+            let mut last = first.summary.status;
             let mut repeat = || -> std::io::Result<()> {
                 let mut joined = tempfile::NamedTempFile::new_in(&self.opts.log_dir)?;
                 for n in 1..=self.opts.times {
                     if n > 1 {
                         if cancel.is_cancelled()
                             || first.unreachable
-                            || !matches!(first.summary.status, StepStatus::Pass | StepStatus::Fail)
+                            || !matches!(last, StepStatus::Pass | StepStatus::Fail)
                         {
                             break;
                         }
@@ -390,6 +425,14 @@ impl StepContext<'_> {
                         attempt.artifacts = vec![];
                         let mut next =
                             self.finish(step, &at, attempt, cancel, &mut versions, run, n);
+                        // Less evidence than the first repetition gave is not
+                        // a pass: this one did not write a report.
+                        if next.summary.status == StepStatus::Pass
+                            && next.xml_reports(step) < reports
+                        {
+                            next.summary.status = StepStatus::NotRun;
+                            next.summary.reason = Some(INCOMPLETE_XML.into());
+                        }
                         let offset = first.summary.log_bytes;
                         for test in &mut next.parsed.tests {
                             if test.source.is_none() {
@@ -415,6 +458,7 @@ impl StepContext<'_> {
                         first.parsed.unnamed.1 += next.parsed.unnamed.1;
                         first.parsed.unnamed.2 += next.parsed.unnamed.2;
                         first.unreachable = next.unreachable;
+                        first.host_oom |= next.host_oom;
                         let row = &mut first.summary;
                         let more = next.summary;
                         row.artifacts.extend(more.artifacts);
@@ -422,7 +466,8 @@ impl StepContext<'_> {
                         row.log_bytes += more.log_bytes;
                         row.peak_bytes = row.peak_bytes.max(more.peak_bytes);
                         row.cpu_ms = row.cpu_ms.zip(more.cpu_ms).map(|(a, b)| a + b);
-                        if more.status != StepStatus::Pass {
+                        last = more.status;
+                        if more.status != StepStatus::Pass && row.status != StepStatus::Fail {
                             row.status = more.status;
                             row.reason = more.reason;
                             row.exit = more.exit;
@@ -434,7 +479,10 @@ impl StepContext<'_> {
                 joined.persist(&logs)?;
                 Ok(())
             };
-            if let Err(e) = repeat() {
+            // Only a pass needs the joined log. Any other outcome has its reason.
+            if let Err(e) = repeat()
+                && first.summary.status == StepStatus::Pass
+            {
                 first.summary.status = StepStatus::NotRun;
                 first.summary.reason = Some(format!("saving repeated test output: {e}"));
             }
@@ -546,10 +594,7 @@ impl StepContext<'_> {
         let result = &mut done.summary;
         // A successful process exit alone cannot overturn a reported failure.
         // Only fresh artifacts or this invocation's inline XML reach the parser.
-        let uses_xml = matches!(
-            step.parser,
-            crate::ParserKind::Junit | crate::ParserKind::Catch2
-        );
+        let uses_xml = uses_xml(step);
         if uses_xml
             && result.status == StepStatus::Pass
             && !first.parsed.xml_failures_covered_by(&done.parsed)
@@ -605,15 +650,15 @@ impl StepContext<'_> {
                 summary: st,
                 parsed: Parsed::default(),
                 unreachable: true,
+                host_oom: false,
             };
         }
+        let host_oom = r.error.as_deref() == Some(crate::build::HOST_OOM);
         st.exit = r.exit;
         st.limit = r.limit.map(String::from);
         st.status = if r.stopped {
             StepStatus::Stopped
-        } else if (r.launched.is_none() && r.error.is_some())
-            || matches!(r.error.as_deref(), Some(crate::build::HOST_OOM))
-        {
+        } else if (r.launched.is_none() && r.error.is_some()) || host_oom {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass
@@ -633,10 +678,7 @@ impl StepContext<'_> {
             _ => None,
         };
         // Artifacts, then the parse (which may read XML reports among them).
-        let uses_xml = matches!(
-            step.parser,
-            crate::ParserKind::Junit | crate::ParserKind::Catch2
-        );
+        let uses_xml = uses_xml(step);
         let mut reports_incomplete = false;
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if *own && !step.artifacts.is_empty() {
@@ -692,7 +734,7 @@ impl StepContext<'_> {
             st.reason = Some("test report contains failures".into());
         } else if st.status == StepStatus::Pass && uses_xml && parsed.incomplete_xml {
             st.status = StepStatus::NotRun;
-            st.reason = Some("incomplete XML reports for verdict".into());
+            st.reason = Some(INCOMPLETE_XML.into());
         } else if st.status == StepStatus::Pass && output_incomplete {
             // Exit zero alone cannot clear an earlier failure or judge a
             // repetition when the parser only saw a prefix of its output.
@@ -710,9 +752,13 @@ impl StepContext<'_> {
             summary: st,
             parsed,
             unreachable: false,
+            host_oom,
         }
     }
 }
+
+#[cfg(all(test, feature = "integration"))]
+mod repeats;
 
 fn read_report(path: &std::path::Path, expected: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -760,6 +806,7 @@ fn failed_rotation_preserves_observed_attempt_costs() {
             summary: row.clone(),
             parsed: Parsed::default(),
             unreachable: false,
+            host_oom: false,
         };
         let done = first.rotation_failed(
             StepSummary::new("suite", StepStatus::Running),

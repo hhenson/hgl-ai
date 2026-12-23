@@ -28,17 +28,8 @@ async fn page_zero_evidence_includes_other_reviewers_and_omitted_rows() {
             &bus,
             Scripted::new(API)
                 .ok(PR, &pr().to_string())
-                .ok(
-                    &format!("{PR}/reviews?page=0"),
-                    &json!([mine, review_row(11, 9, 1)]).to_string(),
-                )
-                .ok(&format!("{PR}/reviews?page=0"), &listed.to_string())
-                .page(
-                    LIST,
-                    &listed.to_string(),
-                    listed.as_array().unwrap().len(),
-                    None,
-                ),
+                .ok(LIST, &json!([mine, review_row(11, 9, 1)]).to_string())
+                .ok(LIST, &listed.to_string()),
         );
         for _ in 0..2 {
             delivery(&ingress, hook(json!({"id":8}), json!({})))
@@ -85,13 +76,39 @@ async fn bot_detail_is_evidence_even_without_a_verdict() {
     );
 }
 
+// The two reads of the list agree on what was submitted, whichever of them
+// shows a draft, and a hidden one counts in X-Total-Count alone.
+#[tokio::test(start_paused = true)]
+async fn drafts_do_not_unsettle_a_count_or_block_the_head() {
+    let mine = review_row(10, 8, 0);
+    let mut draft = review_row(9, 8, 1);
+    draft["state"] = json!("PENDING");
+    let (with, without) = (json!([draft, mine]).to_string(), json!([mine]).to_string());
+    for (evidence, counted) in [(&with, &with), (&with, &without), (&without, &with)] {
+        let (bus, _) = MemoryHub::scripted();
+        let ingress = scripted(
+            &bus,
+            Scripted::new(API)
+                .ok(PR, &pr().to_string())
+                .page(LIST, evidence, 2, None)
+                .page(LIST, counted, 2, None),
+        );
+        delivery(&ingress, hook(json!({"id":8}), json!({})))
+            .await
+            .unwrap();
+        let rows = counts(&bus);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1["review"], 10);
+        assert_eq!(rows[0].1["blocking"], 0);
+    }
+}
+
 async fn signed_count(bot: bool) {
     let (bus, _) = MemoryHub::scripted();
     let listed = json!([review_row(10, 8, 0), review_row(11, 9, 1)]).to_string();
     let ingress = scripted(&bus,Scripted::new(API)
         .ok(PR,&pr().to_string())
-        .ok(&format!("{PR}/reviews?page=0"),&listed)
-        .page(LIST,&listed,2,None)
+        .ok(LIST,&listed)
         .ok(&format!("{PR}/reviews/11/comments"),&json!([{"id":9,"path":"x","position":1,
             "original_position":0,"body":"![P2 Badge](url)","user":{"is_bot":true,"login":"advisory"}}]).to_string()));
     for count in [1, 0] {

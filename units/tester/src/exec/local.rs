@@ -77,8 +77,9 @@ pub struct Local {
 pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> {
     let invalid = || std::io::Error::other("expected a packed test program");
     let words = shlex::split(script).ok_or_else(invalid)?;
-    let relative = |s: &str| {
-        s.contains('/')
+    let directory = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
             && Path::new(s).components().all(|c| {
                 matches!(
                     c,
@@ -86,11 +87,13 @@ pub(super) fn packed_command(script: &str) -> std::io::Result<Vec<Vec<String>>> 
                 )
             })
     };
+    // A program without a slash would be looked up in PATH.
+    let relative = |s: &str| s.contains('/') && directory(s);
     let mut commands = Vec::new();
     let mut program = false;
     for args in words.split(|s| s == "&&") {
         program = match args {
-            [cd, path] if cd == "cd" && relative(path) => false,
+            [cd, path] if cd == "cd" && directory(path) => false,
             [tar, flags, path]
                 if tar == "tar"
                     && flags == "-xf"
@@ -132,6 +135,9 @@ impl Local {
         launch.registration = step.slice.clone();
         launch.log_budget = step.log_budget;
         launch.packed = true;
+        if step.sockets {
+            launch.sockets = step.scratch.as_ref().map(PathBuf::from);
+        }
         let cmd = cmd(&mut launch)?;
         Ok(launch.run_piped(&cmd, spec, log, cancel))
     }
@@ -361,6 +367,54 @@ fn xml_globs_allow_wildcards_in_the_suffix() {
     }
 }
 
+/// Hashes the bytes that its destination took.
+struct Hashed<W> {
+    to: W,
+    hash: sha2::Sha256,
+}
+impl<W: std::io::Write> std::io::Write for Hashed<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.to.write(bytes)?;
+        sha2::Digest::update(&mut self.hash, &bytes[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
+fn copy_hashed(
+    from: &mut impl std::io::Read,
+    to: impl std::io::Write,
+) -> std::io::Result<(u64, [u8; 32])> {
+    use sha2::Digest;
+    let hash = sha2::Sha256::new();
+    let mut to = Hashed { to, hash };
+    let size = std::io::copy(from, &mut to)?;
+    Ok((size, to.hash.finalize().into()))
+}
+
+#[test]
+fn a_copy_is_hashed_as_its_destination_took_it() {
+    use sha2::Digest;
+    struct Short(Vec<u8>);
+    impl std::io::Write for Short {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let n = bytes.len().min(7);
+            self.0.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let from: Vec<u8> = (0..100_000u32).map(|n| n as u8).collect();
+    let mut to = Short(Vec::new());
+    let (size, hash) = copy_hashed(&mut &from[..], &mut to).unwrap();
+    assert_eq!((size, &to.0), (from.len() as u64, &from));
+    assert_eq!(hash, <[u8; 32]>::from(sha2::Sha256::digest(&from)));
+}
+
 /// Ok(None) is a previously seen version, not a missing report.
 fn copy_artifact(
     directory: &std::os::fd::OwnedFd,
@@ -374,7 +428,7 @@ fn copy_artifact(
     use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let file = std::fs::File::from(openat(
+    let mut file = std::fs::File::from(openat(
         directory,
         name,
         OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -393,10 +447,22 @@ fn copy_artifact(
     let path = dir.join(name);
     match target.seen.entry(version) {
         std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(path);
+            entry.insert(super::Seen { path, digest: None });
         }
-        std::collections::btree_map::Entry::Occupied(entry) if entry.get() == &path => {
-            return Ok(None);
+        std::collections::btree_map::Entry::Occupied(mut entry) if entry.get().path == path => {
+            if !meta.is_file() {
+                return Ok(None);
+            }
+            let Some(before) = entry.get().digest else {
+                return Err(std::io::Error::other("earlier artifact was not read"));
+            };
+            let limit = meta.len() + 1;
+            if copy_hashed(&mut file.by_ref().take(limit), std::io::sink())?.1 == before {
+                return Ok(None);
+            }
+            // Not read again until the copy below is whole.
+            entry.get_mut().digest = None;
+            std::io::Seek::rewind(&mut file)?;
         }
         std::collections::btree_map::Entry::Occupied(_) => {
             return Err(std::io::Error::other("artifact version moved or aliased"));
@@ -407,9 +473,12 @@ fn copy_artifact(
     }
     std::fs::create_dir_all(dest)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
-    let bytes = std::io::copy(&mut file.take(meta.len() + 1), &mut tmp)?;
+    let (bytes, digest) = copy_hashed(&mut file.take(meta.len() + 1), &mut tmp)?;
     if bytes != meta.len() {
         return Err(std::io::Error::other("artifact changed during collection"));
+    }
+    if let Some(seen) = target.seen.get_mut(&version) {
+        seen.digest = Some(digest);
     }
     let to = dest.join(name);
     tmp.as_file()
@@ -429,6 +498,20 @@ fn only_packed_programs_are_test_commands() {
     assert!(
         packed_command("tar -xf artifacts/build/test.tar && cd units/demo && tests/check").is_ok()
     );
+}
+
+#[test]
+fn a_packed_suite_directory_can_be_one_name_but_its_program_cannot() {
+    for dir in ["units", "./units", "units/demo", "."] {
+        let script = format!("cd {dir} && tests/check");
+        assert!(packed_command(&script).is_ok(), "{script}");
+    }
+    for dir in ["''", "-", "-P", "..", "units/..", "/units"] {
+        let script = format!("cd {dir} && tests/check");
+        assert!(packed_command(&script).is_err(), "{script}");
+    }
+    assert!(packed_command("cd units && check").is_err());
+    assert!(packed_command("cd units").is_err());
 }
 
 #[test]

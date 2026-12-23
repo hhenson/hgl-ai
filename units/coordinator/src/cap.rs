@@ -1,6 +1,6 @@
 //! Admission from routing/cap.rs and its pending reservations. The bridge owns
 //! binding history. Only the repository cap looks at open work in state.
-use crate::{Binding, Complexity, Pool, Worker};
+use crate::{Binding, Complexity, Pool, Risk, Worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,11 +24,18 @@ pub struct Work {
     // A control seat only takes a task slot by an explicit assignment.
     pub control: Option<String>,
     pub class: Option<Complexity>,
+    // Absent in rows from before #3470, until the task's labels change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<Risk>,
     #[serde(default)]
     pub labels_at: u64,
     pub writers: BTreeSet<String>,
     pub asks: BTreeMap<String, BTreeSet<String>>,
     pub ended: bool,
+    // By role, the last binding of the task's earlier lifetimes that the
+    // bridge had not cleared when the issue opened again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -183,6 +190,18 @@ impl Snapshot {
             .and_then(|h| h.current.as_ref())
             .into_iter()
             .chain(self.pending.get(worker))
+    }
+
+    /// A worker of an earlier lifetime holds nothing of this one. Its bridge
+    /// may not have cleared it yet.
+    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>) {
+        for (role, &last) in prior {
+            if let Some(h) = self.workers.get_mut(&task.worker(role))
+                && h.last_number <= last
+            {
+                h.cleared = true;
+            }
+        }
     }
 
     pub(crate) fn ask_open(&self, worker: &Worker) -> bool {

@@ -17,19 +17,24 @@ case "$*" in
     args=$*
     printf '%s\n' "${args%% --bin *}" >>"$LOG.runner"
     exec "$REAL_CARGO" "$@" ;;
+  'test '*)
+    echo "${PWD##*/}: cargo $*" >>"$LOG"
+    [ -z "${REAL_TESTS:-}" ] || exec "$REAL_CARGO" "$@" ;;
   *) echo "${PWD##*/}: cargo $*" >>"$LOG" ;;
 esac
 STUB
 chmod +x "$work/bin/cargo"
 for tool in nats-server forgejo node npm; do ln -s cargo "$work/bin/$tool"; done
 export PATH="$work/bin:$PATH"
+# Only the attempt cases below are a build.
+unset HGL_AI_BUILD_ID HGL_AI_BUILD_DIR
 cd "$work/repo"
 git init -q
 echo /target/ >.gitignore
 git config user.name fixture
 git config user.email fixture@example.invalid
 mkdir ci units
-cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" ci/
+cp "$root/ci/v3-gate.sh" "$root/ci/v3-hub-units.txt" "$root/ci/v3-recipe.rs" "$root/ci/v3-silence.rs" ci/
 ln -s "$root/kit" kit
 ln -s "$root/units/checks" units/checks
 # The runner checks repository identity. Reuse the checks unit's declaration.
@@ -65,8 +70,8 @@ recipe=units/first/recipe.toml
 gate first
 diff - "$LOG" <<'EXPECTED'
 first
+first: cargo clippy --all-targets --all-features --locked -- -D warnings
 first: cargo test --locked
-first: cargo test --locked --features integration
 EXPECTED
 # An identical manifest keeps its inode. A stale one must be replaced.
 runner=target/v3-gate
@@ -107,16 +112,23 @@ diff - "$LOG" <<'EXPECTED'
 first
 unique
 after
+first: cargo clippy --all-targets --all-features --locked -- -D warnings
 first: cargo test --locked
-first: cargo test --locked --features integration
+EXPECTED
+# The integration tier runs no recipe and judges no change (#3362).
+(HGL_AI_V3_AT_ONCE=1 && export HGL_AI_V3_AT_ONCE && gate --integration)
+diff - "$LOG" <<'EXPECTED'
+kit: cargo test --locked --no-fail-fast --features integration
+first: cargo test --locked --no-fail-fast --features integration
+other: cargo test --locked --no-fail-fast --features integration
 EXPECTED
 gate --hub
 test ! -s "$LOG"
 gate --hub rules
 diff - "$LOG" <<'EXPECTED'
 rules
+rules: cargo clippy --all-targets --all-features --locked -- -D warnings
 rules: cargo test --locked
-rules: cargo test --locked --features integration
 EXPECTED
 
 # A CI change selects both non-hub units. Neither may see the other's marker.
@@ -255,6 +267,245 @@ reject 'unsupported envelope reference'
 grep -F 'FAIL units/other: recipe.toml' "$work/out"
 reject 'unsupported envelope reference' --hub
 grep -F 'FAIL units/rules: recipe.toml' "$work/out"
+
+# A second attempt of a build runs only what has not passed, at the same tree and base.
+git restore --source="$good" --staged --worktree .
+echo '# fixture' >>ci/v3-hub-units.txt
+cat >>units/other/recipe.toml <<'TOML'
+[[step]]
+name = "flaky"
+run = 'test -f "$LOG.fixed"'
+TOML
+commit
+mkdir "$work/build"
+attempt() {
+  # A subshell: some shells keep an assignment made on a function call.
+  (HGL_AI_BUILD_ID=$1 HGL_AI_BUILD_DIR="$work/build" HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^)
+  export HGL_AI_BUILD_ID HGL_AI_BUILD_DIR HGL_AI_STRUCTURE_BASE
+  shift
+  "$@")
+}
+one_by_one() { (HGL_AI_V3_AT_ONCE=1 && export HGL_AI_V3_AT_ONCE && gate "$@"); }
+ran() { grep -qx "$1" "$LOG"; }
+skipped() { grep -F "$1: passed in an earlier attempt" "$work/out"; }
+attempt b1 reject 'FAIL units/other: recipe.toml'
+ran first && ran other
+touch "$LOG.fixed"
+attempt b1 gate >"$work/out"
+skipped units/first
+! ran first && ran other
+# The verdict still names every target.
+grep -E '^v3-gate: pass:.* units/first units/other$' "$work/out"
+attempt b1 gate >"$work/out"
+skipped units/other
+test ! -s "$LOG"
+# Another build, an untracked file, a named target and another tree each run it again.
+attempt b2 gate >"$work/out"
+ran first && ran other
+echo stray >stray
+attempt b2 gate >"$work/out"
+ran first && ran other
+rm stray
+attempt b2 gate first >"$work/out"
+ran first
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+attempt b2 gate >"$work/out"
+ran first && ran other
+# No pass is kept of a target that left the checkout changed, or of one that ends after it.
+rm "$LOG.fixed"
+sed 's/^run = .test -f.*/run = "echo stray >stray"/' units/other/recipe.toml >"$work/stray"
+cp "$work/stray" units/other/recipe.toml
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+attempt b3 one_by_one >"$work/out"
+rm units/other/stray
+attempt b3 gate >"$work/out"
+skipped units/first
+ran other
+rm units/other/stray
+
+# Two units run side by side: each waits for the other, so one by one they never end.
+git restore --source="$good" --staged --worktree .
+mkfifo "$work/one" "$work/two"
+export ONE="$work/one" TWO="$work/two"
+meet() {
+  cat >>"units/$1/recipe.toml" <<TOML
+[[step]]
+name = "meet"
+run = '''$2'''
+TOML
+}
+meet first 'echo "threads $RUST_TEST_THREADS"; echo go >"$ONE" && read -r x <"$TWO"'
+meet other 'read -r x <"$ONE" && echo go >"$TWO"; echo "failed late"; exit 1'
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+base=$(git rev-parse HEAD^)
+(HGL_AI_STRUCTURE_BASE=$base HGL_AI_V3_AT_ONCE=2 RUST_TEST_THREADS=5
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE RUST_TEST_THREADS
+reject '  units/other: recipe.toml')
+# Each unit gets half of the test threads. One unit's failure keeps the other's result.
+grep -x 'threads 3' "$work/out"
+grep -x 'v3-gate: units/first: ends' "$work/out"
+if grep -x 'v3-gate: units/other: ends' "$work/out"; then exit 1; fi
+# Each target's output is whole: no line of another one is inside it.
+sed -n '/^v3-gate: units\/other: recipe.toml$/,/^failed late$/p' "$work/out" >"$work/block"
+if grep units/first "$work/block"; then exit 1; fi
+# Two units build a program of one name side by side: each runs its own (#3504), and both
+# compile in one directory. Each has built before either runs.
+git restore --source="$good" --staged --worktree .
+for unit in first other; do
+  mkdir -p "units/$unit/src"
+  printf '[package]\nname = "fixture-%s"\nversion = "0.1.0"\nedition = "2021"\n[[bin]]\nname = "same"\npath = "src/main.rs"\n[workspace]\n' \
+    "$unit" >"units/$unit/Cargo.toml"
+  echo "fn main() { println!(\"program of $unit\"); }" >"units/$unit/src/main.rs"
+done
+own='"$REAL_CARGO" build --offline && MEET && "$CARGO_TARGET_DIR/debug/same" && echo "compiled in $CARGO_BUILD_BUILD_DIR"'
+meet first "$(echo "$own" | sed 's/MEET/echo go >"$ONE" \&\& read -r x <"$TWO"/')"
+meet other "$(echo "$own" | sed 's/MEET/read -r x <"$ONE" \&\& echo go >"$TWO"/')"
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_AT_ONCE=2
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_AT_ONCE
+gate) >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+for unit in first other; do
+  sed -n "/^v3-gate: units\/$unit: recipe.toml$/,/^compiled in /p" "$work/out" >"$work/block"
+  grep -x "program of $unit" "$work/block" || { cat "$work/out"; exit 1; }
+done
+test "$(grep '^compiled in ' "$work/out" | sort -u | wc -l)" -eq 1
+
+# A bad figure gives the default, and says so.
+git restore --source="$good" "$recipe"
+for bad in 0 x 101 ''; do
+  (HGL_AI_V3_AT_ONCE=$bad && export HGL_AI_V3_AT_ONCE && gate first) >"$work/out"
+  grep -x 'v3-gate: runs 4 at once (HGL_AI_V3_AT_ONCE).*' "$work/out"
+done
+(HGL_AI_V3_TEST_SHARE=no RUST_TEST_THREADS=8 && export HGL_AI_V3_TEST_SHARE RUST_TEST_THREADS &&
+  gate first) >"$work/out"
+grep -F ', each with 4 test threads (HGL_AI_V3_TEST_SHARE=50)' "$work/out"
+# A recipe step sees nothing of the runner's own package.
+cat >"$recipe" <<TOML
+$repo_line
+unit = "first"
+[[step]]
+name = "clean"
+run = "! env | grep -E '^CARGO(_PKG_.*|_MANIFEST_.*)?='"
+TOML
+gate first
+# The release profile is not optimised, unless the setting says so.
+cat >>"$recipe" <<'TOML'
+[[step]]
+name = "profile"
+run = 'echo "opt $CARGO_PROFILE_RELEASE_OPT_LEVEL units ${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-own}"'
+TOML
+gate first >"$work/out"
+grep -x 'opt 0 units 256' "$work/out"
+for level in 3 fast; do
+  (HGL_AI_V3_RELEASE_OPT=$level && export HGL_AI_V3_RELEASE_OPT && gate first) >"$work/out"
+  grep -E '^opt|release builds at|not a number' "$work/out" >>"$work/levels"
+done
+diff - "$work/levels" <<'EXPECTED'
+v3-gate: release builds at optimisation level 3 (HGL_AI_V3_RELEASE_OPT)
+opt 3 units own
+v3-gate: HGL_AI_V3_RELEASE_OPT=fast is not a number from 0 to 3: the default, 0, is used
+v3-gate: release builds at optimisation level 0 (HGL_AI_V3_RELEASE_OPT)
+opt 0 units 256
+EXPECTED
+
+# The watcher of one test program. $NEVER has no writer: a read of it waits for ever.
+rustc --edition 2024 -o "$work/silence" ci/v3-silence.rs
+mkfifo "$work/never"
+export NEVER="$work/never" PIDS="$work/pids"
+watch() {
+  seconds=$1 expected=$2
+  rm -f "$work/silent"
+  status=0
+  HGL_AI_V3_TEST_SILENCE_SECONDS=$seconds HGL_AI_V3_SILENT_FILE="$work/silent" \
+    "$work/silence" /bin/sh -c "$3" >"$work/out" 2>&1 || status=$?
+  test "$status" -eq "$expected" || { echo "status $status"; cat "$work/out"; exit 1; }
+}
+watch 60 3 'echo one; echo two >&2; printf three; exit 3'
+printf 'one\ntwo\nthree' | cmp - "$work/out"
+test ! -e "$work/silent"
+watch 60 143 'kill -TERM $$'
+# A program that leaves a child with its output ends when it ends itself.
+watch 60 0 'cat <>"$NEVER" & echo $! >"$PIDS"; echo done'
+grep -x done "$work/out"
+kill "$(cat "$PIDS")"
+# The slow tests are named, without those that have ended. What it started ends with it.
+watch 1 124 'echo "test a::slow has been running for over 60 seconds"
+echo "test a::late has been running for over 60 seconds"
+echo "test a::late ... ok"
+cat <>"$NEVER" & echo $! >"$PIDS"; wait'
+echo 'test a::slow' | cmp - "$work/silent"
+grep -F 'wrote nothing for 1 s (HGL_AI_V3_TEST_SILENCE_SECONDS) and is stopped. It was running: test a::slow' "$work/out"
+if kill -0 "$(cat "$PIDS")" 2>/dev/null; then echo "a child was left"; exit 1; fi
+watch 1 124 'echo "test a::done ... ok"; printf "test a::now - should panic ... "; read -r x <>"$NEVER"'
+echo 'test a::now' | cmp - "$work/silent"
+watch 1 124 'echo hello; read -r x <>"$NEVER"'
+echo 'program sh' | cmp - "$work/silent"
+
+# In the gate: a silent test fails its unit by name, and everything else still runs.
+git restore --source="$good" --staged --worktree .
+for unit in first other; do
+  mkdir -p "units/$unit/src" "units/$unit/tests"
+  printf '[package]\nname = "silent-%s"\nversion = "0.1.0"\nedition = "2021"\n[features]\nintegration = []\n[workspace]\n' \
+    "$unit" >"units/$unit/Cargo.toml"
+  echo '#[test] fn after() { println!("after"); }' >"units/$unit/tests/after.rs"
+  echo '#[test] fn quick() {}' >"units/$unit/src/lib.rs"
+  (cd "units/$unit" && "$REAL_CARGO" generate-lockfile --offline)
+done
+cat >units/first/src/lib.rs <<'RUST'
+mod deep {
+    #[test]
+    fn stuck() {
+        let never = std::env::var_os("NEVER").unwrap();
+        let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(never).unwrap();
+        std::io::Read::read(&mut pipe, &mut [0]).unwrap();
+    }
+}
+RUST
+echo '# fixture' >>ci/v3-hub-units.txt
+commit
+export REAL_TESTS=1
+(HGL_AI_STRUCTURE_BASE=$(git rev-parse HEAD^) HGL_AI_V3_TEST_SILENCE_SECONDS=1 RUST_TEST_THREADS=1
+export HGL_AI_STRUCTURE_BASE HGL_AI_V3_TEST_SILENCE_SECONDS RUST_TEST_THREADS
+reject 'v3-gate: FAIL units/first: test deep::stuck')
+grep -x 'v3-gate: a test program is stopped after 1 s of silence (HGL_AI_V3_TEST_SILENCE_SECONDS)' "$work/out"
+grep -x 'v3-gate: units/other: ends' "$work/out"
+(HGL_AI_V3_TEST_SILENCE_SECONDS=1 RUST_TEST_THREADS=1
+export HGL_AI_V3_TEST_SILENCE_SECONDS RUST_TEST_THREADS
+reject 'v3-gate: FAIL units/first: test deep::stuck' --integration first)
+grep -x 'test after ... ok' "$work/out"
+# A doc example that exits 0 does not hide a failing one after it, in either tier (#3583).
+# Rust 2024 merges the examples into one program; one thread runs them by name.
+sed 's/2021/2024/' units/first/Cargo.toml >"$work/manifest"
+cp "$work/manifest" units/first/Cargo.toml
+cat >units/first/src/lib.rs <<'RUST'
+/// ```
+/// std::process::exit(0);
+/// ```
+pub fn a_exits() {}
+/// ```
+/// assert_eq!(1, 2);
+/// ```
+pub fn b_fails() {}
+RUST
+for tier in '' --integration; do
+  # shellcheck disable=SC2086 # No tier is no argument.
+  (RUST_TEST_THREADS=1 && export RUST_TEST_THREADS &&
+    reject 'v3-gate: FAIL units/first: cargo test --locked' $tier first)
+  grep -x 'test src/lib.rs - a_exits (line 1) ... ok' "$work/out"
+  grep -x 'test src/lib.rs - b_fails (line 5) ... FAILED' "$work/out"
+done
+unset REAL_TESTS
+git restore --source="$good" --staged --worktree .
+for bad in x 05 100000; do
+  (HGL_AI_V3_TEST_SILENCE_SECONDS=$bad && export HGL_AI_V3_TEST_SILENCE_SECONDS && gate first) >"$work/out"
+  grep -F 'is stopped after 300 s of silence' "$work/out"
+done
+(HGL_AI_V3_TEST_SILENCE_SECONDS=0 && export HGL_AI_V3_TEST_SILENCE_SECONDS && gate first) >"$work/out"
+grep -F "no limit on a test's silence (HGL_AI_V3_TEST_SILENCE_SECONDS=0)" "$work/out"
 
 # Repeated invocations share one Cargo manifest path.
 sort -u "$LOG.runner" >"$work/manifests"

@@ -1,6 +1,7 @@
 use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
+mod downtime;
 mod ordering;
 mod threads;
 
@@ -55,7 +56,9 @@ async fn wire_bound_precedes_pending_and_legacy_oversize_is_recoverable() {
     );
     let key = record::key("alpha", 12);
     ingress.hub.doc_create(&key, legacy).await.unwrap();
-    record::resume(ingress.hub.as_ref(), &key).await.unwrap();
+    record::resume(ingress.hub.as_ref(), &ingress.risk, &key)
+        .await
+        .unwrap();
     assert!(
         ingress
             .hub
@@ -312,7 +315,7 @@ async fn fork_sync_records_the_current_base_pr_without_reading_the_fork() {
     )
     .await
     .unwrap();
-    assert_eq!(script.calls(), [PR, &format!("{PR}/reviews?limit=50")]);
+    assert_eq!(script.calls(), [PR, &format!("{PR}/reviews?page=0")]);
     let event = bus.stored()[1].decode().unwrap();
     assert_eq!(event.body["kind"], "pull-request-opened");
     assert_eq!(event.env.about.unwrap().head.as_deref(), Some(HEAD));

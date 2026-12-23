@@ -1,0 +1,32 @@
+{
+  "args": [
+    "8G",
+    "--time",
+    "30m",
+    "--profile",
+    "source",
+    "--writable",
+    "fetch/runs/1",
+    "--",
+    "tar",
+    "-x",
+    "-f",
+    "fetch/runs/1/archive",
+    "-C",
+    "fetch/runs/1/tree"
+  ],
+  "exit": 0,
+  "lines": [],
+  "result": {
+    "cap": "result",
+    "status": 0,
+    "command_status": 0,
+    "method": "scope",
+    "memory_limit": false,
+    "time_limit": false,
+    "stopped": false,
+    "peak_bytes": 20971520,
+    "mem_bytes": 8589934592,
+    "started": true
+  }
+}

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`.",
+  "description": "step.v1: v2's `Step` (crates/build-client/src/recipe.rs), one `[[step]]` of `recipe.toml` or of `tests.toml`, read as JSON. A part of a file: an example is the value. Each pattern is v2's check. A reader keeps the rest of v2's check of a step (`Recipe::validate`), which these words cannot say: a nonempty `on` and `paths`, paths and `cwd` that stay inside the checkout, `needs` that name an earlier step, `cxx_cache` with a declared source, and memory limits that fit. Added: `arch`, `target`, `package`, `sockets`.",
   "type": "object",
   "properties": {
     "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"},
@@ -36,6 +36,11 @@
     "parallel_safe": {"type": "boolean"},
     "memory_per_job_mib": {"type": "integer", "minimum": 1},
     "job_budget_mib": {"type": "integer", "minimum": 1},
+    "min_jobs": {
+      "description": "v2 `min_jobs`: the least jobs the step is given on a busy host, while memory allows; the reader's own setting where absent. As v2's check, the reader refuses it without `memory_per_job_mib`, or where that many jobs do not fit `job_budget_mib` (`memcap_gb` where there is none). It is held in 32 bits: a reader also refuses more than 4294967295, which v1 cannot say as a `maximum` (a contract only grows).",
+      "type": "integer",
+      "minimum": 1
+    },
     "cargo_group": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,39}$"},
     "cxx_cache": {
       "type": "object",
@@ -47,6 +52,10 @@
       "required": ["source", "mode"]
     },
     "address_limit": {"type": "boolean"},
+    "sockets": {
+      "description": "Added (hgl-ai#3463), for a step of `tests.toml`: true where the step needs named Unix sockets. On Linux it may then make and reach them below its own `TMPDIR` and nowhere else (`cmd.cap.run.v1`, `--sockets`). Without it a step has none. A build step has none either way: only the tester reads this.",
+      "type": "boolean"
+    },
     "macos_debug": {"type": "boolean"},
     "time": {
       "description": "v2 `parse_duration`: one number, with no unit or with `s`, `m`, `h` or `d`; not zero (v2's check).",

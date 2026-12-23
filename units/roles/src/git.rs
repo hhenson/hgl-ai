@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::{Result, TreeError};
+use crate::{Result, TreeError, child::Stop};
 
 /// How to run `git`: the program and extra environment (tests isolate the user's config).
 #[derive(Debug, Clone)]
@@ -33,6 +33,17 @@ pub struct Out {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+impl From<std::process::Output> for Out {
+    fn from(out: std::process::Output) -> Self {
+        Out {
+            ok: out.status.success(),
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
 }
 
 impl Git {
@@ -67,13 +78,7 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let out = self.raw_output_env(cwd, args, env)?;
-        Ok(Out {
-            ok: out.status.success(),
-            code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        Ok(Out::from(self.raw_output_env(cwd, args, env)?))
     }
 
     fn raw_output_env<I, S>(
@@ -98,19 +103,7 @@ impl Git {
         // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
         let mut busy = None;
         for _ in 0..200 {
-            match Command::new(&self.program)
-                .args(&args)
-                .current_dir(cwd)
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_COMMON_DIR")
-                .envs(self.env.iter().map(|(k, v)| (k, v)))
-                .envs(env.iter().map(|(k, v)| (k, v)))
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .output()
-            {
+            match self.command(cwd, &args, env).output() {
                 Ok(out) => return Ok(out),
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     busy = Some(e);
@@ -123,6 +116,53 @@ impl Git {
             &self.program,
             busy.expect("busy after 200 attempts"),
         ))
+    }
+
+    fn command(&self, cwd: &Path, args: &[OsString], env: &[(&str, &OsStr)]) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            // The bridge's own endpoint is for the role alone.
+            .env_remove(crate::endpoint::ENDPOINT_ENV)
+            .env_remove(crate::endpoint::TOKEN_ENV)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// [`Git::output_env`] for a command that reaches the forge, which can accept a
+    /// connection and never answer. An error where it was ended: its outcome is unknown.
+    async fn remote_env(
+        &self,
+        cwd: &Path,
+        args: &[OsString],
+        env: &[(&str, &OsStr)],
+        stop: &Stop,
+    ) -> Result<std::process::Output> {
+        #[cfg(test)]
+        if let Some(script) = &self.script {
+            return Ok(script.next(args));
+        }
+        // Busy as in `raw_output_env`.
+        let mut tries = 0;
+        loop {
+            let mut cmd = self.command(cwd, args, env).into();
+            match crate::child::output(&mut cmd, stop, Some(&crate::limits::FORGE_ANSWER)).await {
+                Ok(Ok(out)) => return Ok(out),
+                Ok(Err(why)) => return Err(failed(args, None, &why)),
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
+                    tries += 1;
+                    tokio::task::yield_now().await;
+                }
+                Err(e) => return Err(TreeError::io(&self.program, e)),
+            }
+        }
     }
 
     /// Run and return stdout bytes unchanged, including non-UTF-8 patch content.
@@ -141,15 +181,11 @@ impl Git {
         if out.status.success() {
             Ok(out.stdout)
         } else {
-            Err(TreeError::Git {
-                args: args
-                    .iter()
-                    .map(|a| a.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            })
+            Err(failed(
+                &args,
+                out.status.code(),
+                &String::from_utf8_lossy(&out.stderr),
+            ))
         }
     }
 
@@ -173,15 +209,7 @@ impl Git {
         if out.ok {
             Ok(out.stdout)
         } else {
-            Err(TreeError::Git {
-                args: args
-                    .iter()
-                    .map(|a| a.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                code: out.code,
-                stderr: out.stderr.trim().to_string(),
-            })
+            Err(failed(&args, out.code, &out.stderr))
         }
     }
 
@@ -195,10 +223,21 @@ impl Git {
     }
 }
 
+fn failed(args: &[OsString], code: Option<i32>, stderr: &str) -> TreeError {
+    let args: Vec<_> = args.iter().map(|a| a.to_string_lossy()).collect();
+    TreeError::Git {
+        args: args.join(" "),
+        code,
+        stderr: stderr.trim().to_string(),
+    }
+}
+
 /// Git operations owned by Trees must name their repository explicitly.
 #[derive(Debug)]
 pub(crate) struct TreeGit {
     pub(crate) git: Git,
+    /// Ends a command that waits on the forge.
+    pub(crate) stop: Stop,
 }
 
 type GitInvocation = (Vec<OsString>, Vec<(String, OsString)>);
@@ -245,6 +284,36 @@ impl TreeGit {
         }
         argv.extend(args.into_iter().map(|a| a.as_ref().to_owned()));
         Ok((argv, vars))
+    }
+
+    /// [`TreeGit::output`] for a command that reaches the forge.
+    pub(crate) async fn remote_output<I, S>(&self, cwd: &Path, args: I) -> Result<Out>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let (args, vars) = self.args_env(cwd, args, &[])?;
+        let vars: Vec<_> = vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_os_str()))
+            .collect();
+        let out = self.git.remote_env(cwd, &args, &vars, &self.stop).await?;
+        Ok(Out::from(out))
+    }
+
+    /// [`TreeGit::run`] for a command that reaches the forge.
+    pub(crate) async fn remote<I, S>(&self, cwd: &Path, args: I) -> Result<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+        let out = self.remote_output(cwd, &args).await?;
+        if out.ok {
+            Ok(out.stdout)
+        } else {
+            Err(failed(&args, out.code, &out.stderr))
+        }
     }
 
     pub(crate) fn output<I, S>(&self, cwd: &Path, args: I) -> Result<Out>

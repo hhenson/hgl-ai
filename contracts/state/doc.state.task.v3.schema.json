@@ -49,9 +49,10 @@
             "moved",
             "report",
             "said",
-            "test"
+            "test",
+            "escalate"
           ],
-          "description": "The note kind without its prefix."
+          "description": "The note kind without its prefix. escalate (note.escalate) is a pass to the controller and no assignment: it leaves pending, slot and waits as they were."
         },
         "sender": {
           "$ref": "../bridge/seat-ref.v1.schema.json",

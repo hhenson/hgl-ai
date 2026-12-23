@@ -16,7 +16,7 @@ use std::{
 
 // Resolve in the Git tree. No checkout symlink is ever followed, even
 // if a step replaced the working copy of the link or its target.
-fn tracked_target(lane: &Lane, src: &str, dir: &str, link: &str) -> Result<String> {
+fn tracked_target(lane: &Lane, src: &str, unit: &str, link: &str) -> Result<String> {
     let mut path = link.to_owned();
     let mut visited = BTreeSet::new();
     loop {
@@ -24,7 +24,10 @@ fn tracked_target(lane: &Lane, src: &str, dir: &str, link: &str) -> Result<Strin
             visited.len() < 40 && visited.insert(path.clone()),
             "cyclic test link"
         );
-        let target = lane.git(src, &["show", &format!("HEAD:{dir}/{path}")])?;
+        let target = lane.git(
+            src,
+            &["show", &format!("HEAD:{}", crate::unit::path(unit, &path))],
+        )?;
         ensure!(
             !target.starts_with('/') && !target.contains(['\\', '*', '?', ':', '\n', '\r']),
             "invalid test link"
@@ -48,7 +51,7 @@ fn tracked_target(lane: &Lane, src: &str, dir: &str, link: &str) -> Result<Strin
                 "ls-tree",
                 "HEAD",
                 "--",
-                &format!("{dir}/{path}"),
+                &crate::unit::path(unit, &path),
             ],
         )?;
         if item.starts_with("100") {
@@ -95,8 +98,9 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         // the hashed test programs. Never search an old target directory.
         if step.parser == crate::ParserKind::Cargo {
             let f = fs::File::open(job.opts.log_dir.join(format!("{}.log", row.name)))?;
-            for line in BufReader::new(f).lines() {
-                let Ok(v) = serde_json::from_str::<Value>(&line?) else {
+            // A tool that the step runs may print any bytes between them.
+            for line in BufReader::new(f).split(b'\n') {
+                let Ok(v) = serde_json::from_slice::<Value>(&line?) else {
                     continue;
                 };
                 if v["reason"] != "compiler-artifact" {
@@ -161,6 +165,8 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    kept: &[],
+                    spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
                 },
                 cancel,
@@ -171,7 +177,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         }
     }
     let unit = job.recipe.unit.as_deref().context("no unit")?;
-    let dir = format!("units/{unit}");
+    let of = |path: &str| crate::unit::path(unit, path);
     // Keep helper and fixture subdirectories intact. Git enumerates
     // tracked paths, the executor opens each one with its no-follow walk.
     let list = lane.git(
@@ -181,20 +187,18 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             "-r",
             "HEAD",
             "--",
-            &format!("{dir}/tests.toml"),
-            &format!("{dir}/tests"),
-            &format!("{dir}/scripts"),
-            &format!("{dir}/rehearsal.toml"),
-            &format!("{dir}/rehearsal"),
+            &of("tests.toml"),
+            &of("tests"),
+            &of("scripts"),
+            &of("rehearsal.toml"),
+            &of("rehearsal"),
         ],
     )?;
     let mut inventory = BTreeMap::<String, Vec<String>>::new();
     let mut links = BTreeMap::new();
     for entry in list.lines() {
         let (info, path) = entry.split_once('\t').context("invalid Git entry")?;
-        let rel = path
-            .strip_prefix(&format!("{dir}/"))
-            .context("unexpected test path")?;
+        let rel = path.strip_prefix(&of("")).context("unexpected test path")?;
         ensure!(
             rel.split('/')
                 .all(|p| !matches!(p, "." | ".." | "") && !p.contains(['*', '?', '\\'])),
@@ -203,7 +207,7 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         let (base, name) = rel.rsplit_once('/').unwrap_or(("", rel));
         let patterns = inventory.entry(base.into()).or_default();
         if info.starts_with("120000 blob ") {
-            links.insert(rel, tracked_target(lane, &job.ws.src, &dir, rel)?);
+            links.insert(rel, tracked_target(lane, &job.ws.src, unit, rel)?);
         } else {
             ensure!(info.starts_with("100"), "unsupported tracked test entry");
             patterns.push(name.into());
@@ -231,11 +235,13 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
         for patterns in patterns.chunks(crate::exec::ARTIFACT_FILES) {
             let files = lane.exec.collect(
                 &job.ws,
-                &format!("{dir}/{base}"),
+                &of(&base),
                 patterns,
                 &[],
                 ArtifactTarget {
                     dir: &dest,
+                    kept: &[],
+                    spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
                 },
                 cancel,
@@ -260,11 +266,13 @@ pub fn pack(lane: &Lane, job: &Prepared, s: &mut Summary, cancel: &Cancel) -> Re
             let staging = tempfile::tempdir_in(&root)?;
             let files = lane.exec.collect(
                 &job.ws,
-                &dir,
+                &crate::unit::dir(unit),
                 std::slice::from_ref(source),
                 &[],
                 ArtifactTarget {
                     dir: staging.path(),
+                    kept: &[],
+                    spent: &mut Default::default(),
                     seen: &mut BTreeSet::new(),
                 },
                 cancel,

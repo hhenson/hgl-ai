@@ -80,6 +80,27 @@ async fn publish(hub: &dyn Hub, task: &Task, through: u64) -> Result<()> {
     once(hub, task, id(task, through), through, RULE, "again", reason).await
 }
 
+/// Tell the author of a Ready at a head that was sent back what it waits for.
+pub(crate) async fn sent_back(hub: &dyn Hub, task: &Task, ready: u64, order: &str) -> Result<()> {
+    let id = format!("sent-back-{ready}-{}", crate::review::scope(task));
+    let reason = format!("this head was sent back by {order}: waiting for a new head");
+    once(hub, task, id, ready, "ready-review", "park", reason).await
+}
+
+/// Report a landing that the forge's own account of the PR contradicts.
+pub(crate) async fn unlanded(hub: &dyn Hub, task: &Task, place: u64, why: &str) -> Result<()> {
+    let id = format!("unlanded-{place}-{}", crate::review::scope(task));
+    let reason = format!("landing at EVT {place} does not end the task: {why}");
+    once(hub, task, id, place, "task-end", "park", reason).await
+}
+
+/// Report that the bridge refused a worker for the room that an event made.
+pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
+    let id = format!("unassigned-{at}-{}", crate::review::scope(task));
+    let reason = format!("bind refused: {why}");
+    once(hub, task, id, at, "queue-assign", "park", reason).await
+}
+
 /// Report a proof that earns no credit because its history is incomplete.
 pub(crate) async fn unproved(
     hub: &dyn Hub,
@@ -96,7 +117,7 @@ pub(crate) async fn unproved(
     once(hub, task, id, place, "proof-history", "park", reason).await
 }
 
-async fn once(
+pub(crate) async fn once(
     hub: &dyn Hub,
     task: &Task,
     id: String,
@@ -138,11 +159,19 @@ pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
+/// Wake each parked row and each land ask that is due again.
+pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+    tokio::select! {
+        ended = timelines(hub.clone()) => ended,
+        ended = crate::again::watch(hub) => ended,
+    }
+}
+
 /// Follow the waits document and each listed task's timeline. A watch
 /// opened while its document is first written can start after that write,
 /// so each opened watch is reconciled with a read of the current value. A
 /// restart resumes from the persisted list.
-pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
+async fn timelines(hub: Arc<dyn Hub>) -> Result<()> {
     let mut waits_doc = hub.doc_watch(WAITS).await?;
     let mut waits = BTreeMap::new();
     let mut timelines = SelectAll::new();

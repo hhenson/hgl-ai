@@ -173,7 +173,7 @@ impl StepContext<'_> {
             if matches!(k.as_str(), "HGL_AI_BUILD_COLD" | "HGL_AI_RECORD") {
                 continue;
             }
-            if reserved(k) {
+            if reserved(k) || k.eq_ignore_ascii_case(super::STAMP_ENV) {
                 continue;
             }
             let v = expand_vars(v, &env);
@@ -361,7 +361,11 @@ impl StepContext<'_> {
             self.exec
                 .run_step(self.ws, &retry_spec, &self.log(step), cancel)
         };
-        if run.exit.is_none() && (run.stopped || run.limit.is_some()) {
+        let refused = run
+            .error
+            .as_ref()
+            .filter(|_| run.launched.is_none() && !run.unreachable);
+        if run.exit.is_none() && (run.stopped || run.limit.is_some() || refused.is_some()) {
             // A launch refused after rotation is not a second execution.
             if saved && let Err(e) = std::fs::rename(&earlier, self.log(step)) {
                 first.summary.reason = Some(format!("could not restore the first log: {e}"));
@@ -371,6 +375,10 @@ impl StepContext<'_> {
             if run.stopped {
                 first.summary.status = StepStatus::Stopped;
                 first.summary.reason = Some("stopped before retry".into());
+            } else if let Some(error) = refused {
+                let failed = first.summary.reason.take();
+                let failed = failed.map(|r| format!("{r}; ")).unwrap_or_default();
+                first.summary.reason = Some(format!("{failed}the retry could not start: {error}"));
             }
             return first;
         }
@@ -397,7 +405,6 @@ impl StepContext<'_> {
                 );
             }
         }
-        versions.clear();
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
             exit: failed.exit,
@@ -417,6 +424,7 @@ impl StepContext<'_> {
             .zip(failed.cpu_ms)
             .map(|(a, b)| a.saturating_add(b));
         result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
+        result.peak_at_us = result.peak_at_us.max(failed.peak_at_us);
         // The step's place on the build timeline is its first launch.
         result.start_offset_ms = failed.start_offset_ms.or(result.start_offset_ms);
         // The first attempt warms the target for the retry: report the cache the
@@ -458,6 +466,9 @@ impl StepContext<'_> {
         st.wall_ms = r.wall.as_millis() as u64;
         st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
         st.peak_bytes = r.peak;
+        if self.opts.admission.is_some() {
+            st.peak_at_us = r.peak.and(r.ended).map(|at| at.timestamp_micros());
+        }
         st.cap_bytes = r.cap;
         st.limit = r.limit.map(String::from);
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
@@ -491,19 +502,37 @@ impl StepContext<'_> {
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
             let dest = log_dir.join("artifacts").join(&step.name);
-            let target = crate::exec::ArtifactTarget {
-                dir: &dest,
-                seen: versions,
+            let mut spent = crate::exec::Spent::default();
+            let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
+                let target = crate::exec::ArtifactTarget {
+                    dir: &dest,
+                    kept,
+                    spent: &mut spent,
+                    seen,
+                };
+                let files = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
+                let named = files.into_iter().map(|p| {
+                    let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
+                    (rel, p)
+                });
+                named.collect::<Vec<_>>()
             };
-            for p in exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel) {
-                let rel = p
-                    .strip_prefix(log_dir)
-                    .map(|r| r.display().to_string())
-                    .unwrap_or_else(|_| p.display().to_string());
+            // What this attempt wrote. Only that can hold its test results.
+            let earlier = versions.clone();
+            let mut kept = Vec::new();
+            for (rel, p) in collect(versions, &[]) {
                 if rel.ends_with(".xml") {
                     reports.push((rel.clone(), read_log(&p)));
                 }
                 st.artifacts.push(rel);
+                kept.push(p);
+            }
+            // What the first attempt wrote and a retry left as it was is still
+            // the step's artifact, for the pack. A new file of its name goes first.
+            if !earlier.is_empty() {
+                let mut written = versions.difference(&earlier).cloned().collect();
+                let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
+                st.artifacts.extend(left);
             }
         }
         let bytes = read_log(&log);

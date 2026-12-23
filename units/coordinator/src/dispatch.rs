@@ -2,7 +2,7 @@
 //! admission across tasks. Write the reservation before asking, then keep
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
-    Binding, Complexity, Pool, Request, Rules, Snapshot, Task, Work, Worker,
+    Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
     events::{Bind, Fact, Step, fact},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod closing;
+mod landing;
 mod routing;
+use closing::Lands;
 
 const KEY: &str = "doc.coordinator.pool";
 const RULES: &str = "doc.rules.rules";
@@ -93,12 +96,19 @@ struct Row {
     proofs: crate::proof::Proofs,
     #[serde(default)]
     routing: routing::Routing,
+    #[serde(default)]
+    refusals: crate::refusal::Refusals,
+    #[serde(default)]
+    closing: closing::Closing,
     // A redelivered ask must stay ended when this task returns from the archive.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended_asks: BTreeMap<String, BTreeSet<String>>,
     label_id: Option<String>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
+    // Refused for want of room. The next task that ends makes some.
+    #[serde(default)]
+    wants_room: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,6 +136,23 @@ struct Archive {
 }
 
 impl Row {
+    fn new(task: &Task) -> Self {
+        Self {
+            task: task.clone(),
+            work: Work::default(),
+            review: Default::default(),
+            proofs: Default::default(),
+            routing: Default::default(),
+            refusals: Default::default(),
+            closing: Default::default(),
+            ended_asks: BTreeMap::new(),
+            label_id: None,
+            pending: None,
+            deferred: None,
+            wants_room: false,
+        }
+    }
+
     fn key(task: &Task) -> String {
         format!("doc.coordinator.task.{}", task.key())
     }
@@ -133,17 +160,7 @@ impl Row {
     async fn read(hub: &dyn Hub, task: &Task) -> Result<Self> {
         match crate::evidence::recover::<Archive>(hub, &Self::key(task)).await? {
             Some((saved, _)) => Ok(saved.row),
-            None => Ok(Self {
-                task: task.clone(),
-                work: Work::default(),
-                review: Default::default(),
-                proofs: Default::default(),
-                routing: Default::default(),
-                ended_asks: BTreeMap::new(),
-                label_id: None,
-                pending: None,
-                deferred: None,
-            }),
+            None => Ok(Self::new(task)),
         }
     }
 
@@ -224,6 +241,7 @@ impl Journal {
         if let Some(history) = s.tasks.remove(&self.row.task) {
             self.row.work.writers.extend(history.writers);
         }
+        s.set_aside(&self.row.task, &self.row.work.prior);
         Ok(s)
     }
 
@@ -253,16 +271,18 @@ impl Journal {
 }
 
 async fn documents(hub: &dyn Hub, prefix: &str) -> Result<Vec<Value>> {
-    let mut values = Vec::new();
+    let docs = keyed(hub, prefix).await?;
+    Ok(docs.into_iter().map(|(_, value)| value).collect())
+}
+
+async fn keyed(hub: &dyn Hub, prefix: &str) -> Result<Vec<(String, Value)>> {
+    let mut docs = Vec::new();
     for name in hub.doc_keys(prefix).await? {
-        values.push(
-            hub.doc_get(&name)
-                .await?
-                .context("document moved during admission")?
-                .value,
-        );
+        let doc = hub.doc_get(&name).await?;
+        let value = doc.context("document moved during admission")?.value;
+        docs.push((name, value));
     }
-    Ok(values)
+    Ok(docs)
 }
 
 async fn rules(hub: &dyn Hub) -> Result<Rules> {
@@ -291,12 +311,7 @@ async fn reconcile(
 ) -> Result<Evidence> {
     let binding = step.binding;
     let mut running = None;
-    for doc in documents(hub, "doc.bridge.seat.").await? {
-        if doc["seat"]["kind"] != "worker"
-            || serde_json::from_value::<Worker>(doc["seat"].clone())? != *step.worker
-        {
-            continue;
-        }
+    if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
         let mut fenced = doc["cleared"] == true;
@@ -335,22 +350,40 @@ async fn reconcile(
     Ok(Evidence::Unknown)
 }
 
+/// Every task's row, and the pool revision that they were read at. Take the
+/// pool row over its older archived copy.
+async fn rows(hub: &dyn Hub) -> Result<Option<(Vec<Row>, Revision)>> {
+    let Some(doc) = hub.doc_get(KEY).await? else {
+        return Ok(None);
+    };
+    let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
+    let mut rows = vec![journal.row];
+    for saved in documents(hub, "doc.coordinator.task.").await? {
+        let row = crate::evidence::decode::<Archive>(hub, saved).await?.row;
+        if row.task != rows[0].task {
+            rows.push(row);
+        }
+    }
+    Ok(Some((rows, doc.revision)))
+}
+
+/// A concurrent rotation invalidates a read of all rows.
+async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
+    let now = hub.doc_get(KEY).await?;
+    ensure!(
+        now.is_some_and(|now| now.revision == read),
+        "pool moved during selection"
+    );
+    Ok(())
+}
+
 impl Dispatch {
-    /// Take the pool row over its older archived copy. A concurrent rotation
-    /// invalidates the whole read. Routing fences the bind separately.
+    /// The review inputs of every task. Routing fences the bind separately.
     pub async fn review_inputs(&self, hub: &dyn Hub) -> Result<Vec<crate::ReviewDecision>> {
-        let Some(doc) = hub.doc_get(KEY).await? else {
+        let Some((mut rows, revision)) = rows(hub).await? else {
             return Ok(Vec::new());
         };
-        let journal: Journal = crate::evidence::decode(hub, doc.value).await?;
         let rules = rules(hub).await?;
-        let mut rows = vec![journal.row];
-        for saved in documents(hub, "doc.coordinator.task.").await? {
-            let row = crate::evidence::decode::<Archive>(hub, saved).await?.row;
-            if row.task != rows[0].task {
-                rows.push(row);
-            }
-        }
         let reads = self.tuning.get().history_reads;
         for row in &mut rows {
             row.review
@@ -358,12 +391,7 @@ impl Dispatch {
                 .recover(hub, &row.task, None, reads)
                 .await?;
         }
-        ensure!(
-            hub.doc_get(KEY)
-                .await?
-                .is_some_and(|now| now.revision == doc.revision),
-            "pool moved during selection"
-        );
+        unmoved(hub, revision).await?;
         let mut out = Vec::new();
         for row in rows {
             if !row.work.ended
@@ -406,6 +434,9 @@ impl Dispatch {
                 "evt.rules.changed",
                 "evt.bridge.seat",
                 "evt.lander.status",
+                "evt.lander.refused",
+                "evt.lander.override",
+                "evt.watcher.stall",
                 "evt.forge.pr",
                 "evt.bridge.turn",
                 "evt.roles.done",
@@ -438,7 +469,8 @@ impl Dispatch {
         {
             // The void is proven. Replace the old reservation and consume
             // the trigger together, before asking for a fresh bind.
-            self.admit(hub, journal, trigger, held_class).await?;
+            self.admit(hub, journal, (trigger, false), held_class)
+                .await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
                 revision = journal.save(hub, Some(revision)).await?;
@@ -511,6 +543,9 @@ impl Dispatch {
                         if step.incomplete_labels {
                             journal.row.work.class = None;
                         }
+                        // Nothing of its own tries this task again.
+                        journal.row.wants_room =
+                            step.scope.is_some() && journal.row.deferred.is_none();
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
                     }
@@ -643,14 +678,16 @@ impl Dispatch {
             .chain(s.pending.keys())
             .map(|w| &w.task)
             .chain(&s.slots)
+            .cloned()
             .collect();
         for task in tasks {
-            if task != current {
-                let mut work = Row::read(hub, task).await?.work;
-                if let Some(history) = s.tasks.remove(task) {
+            if task != *current {
+                let mut work = Row::read(hub, &task).await?.work;
+                if let Some(history) = s.tasks.remove(&task) {
                     work.writers.extend(history.writers);
                 }
-                s.tasks.insert(task.clone(), work);
+                s.set_aside(&task, &work.prior);
+                s.tasks.insert(task, work);
             }
         }
         for pr in documents(hub, "doc.state.pr.").await? {
@@ -669,6 +706,23 @@ impl Dispatch {
         }
         Ok(())
     }
+
+    /// Read the slots and PR links that `state` holds into the snapshot.
+    async fn slots(hub: &dyn Hub, s: &mut Snapshot) -> Result<Vec<(Task, Value)>> {
+        let mut tasks = Vec::new();
+        for doc in documents(hub, "doc.state.task.").await? {
+            let task: Task = serde_json::from_value(doc.clone())?;
+            if doc["slot"].is_object() {
+                s.slots.insert(task.clone());
+            }
+            if let Some(n) = doc["pr"]["number"].as_u64() {
+                s.task_prs.insert(task.clone(), n);
+            }
+            tasks.push((task, doc));
+        }
+        Ok(tasks)
+    }
+
     async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
         Ok(documents(hub, "doc.usage.account.")
             .await?
@@ -681,25 +735,19 @@ impl Dispatch {
         &self,
         hub: &dyn Hub,
         row: &mut Row,
-        trigger: u64,
+        (trigger, freed): (u64, bool),
         s: &mut Snapshot,
     ) -> Result<Option<Step>> {
         let mut queued = None;
-        for doc in documents(hub, "doc.state.task.").await? {
-            let task: Task = serde_json::from_value(doc.clone())?;
-            if doc["slot"].is_object() {
-                s.slots.insert(task.clone());
-            }
-            if let Some(n) = doc["pr"]["number"].as_u64() {
-                s.task_prs.insert(task.clone(), n);
-            }
+        for (task, doc) in Self::slots(hub, s).await? {
             if task == row.task {
                 let folded = &doc["folded"];
                 let place = folded["place"].as_u64().context("missing state place")?;
                 ensure!(place >= row.work.labels_at, "state has not folded labels");
-                // A skipped label can occupy any place before this turn.
+                // A skipped label can occupy any place before this turn. The
+                // end of another task is no event of this one.
                 ensure!(
-                    place >= trigger.saturating_sub(1),
+                    freed || place >= trigger.saturating_sub(1),
                     "waiting for state before turn end"
                 );
                 queued = Some(
@@ -723,6 +771,7 @@ impl Dispatch {
                             return Ok(None);
                         }
                         row.work.labels_at = label.place;
+                        row.work.risk = Requirement::risk(&label.names);
                         row.review.issue(&label.id, label.names, true);
                         row.label_id = Some(label.id);
                         row.work.class = label.class;
@@ -744,29 +793,84 @@ impl Dispatch {
             completed: None,
             incomplete_labels: false,
             replay: None,
+            scope: freed.then(|| crate::review::scope(&row.task)),
             worker,
             class,
             choice,
         }))
     }
 
+    /// Offer the room that this event made to the tasks that were refused for
+    /// want of it, in owner priority, then label order. None of them has an
+    /// event of its own to try it again (#3407).
+    async fn fill_room(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
+        let Some((rows, revision)) = rows(hub).await? else {
+            return Ok(());
+        };
+        let rules = rules(hub).await?;
+        let mut waiting: Vec<_> = rows
+            .into_iter()
+            .filter(|r| !r.work.ended)
+            .filter(|r| match &r.pending {
+                // A cut delivery of this same event left it.
+                Some(step) => step.scope.is_some() && step.delivery() == trigger,
+                None => r.wants_room,
+            })
+            .map(|r| (rules.priority(&r.task.repo), r.work.labels_at, r.task))
+            .collect();
+        waiting.sort();
+        unmoved(hub, revision).await?;
+        for (_, _, task) in waiting {
+            let (mut j, rev) =
+                Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
+            let mut rev = rev.context("missing task pool")?;
+            let retry = j.row.pending.is_some();
+            if !retry {
+                let class = j.row.work.class;
+                let in_hand = self.admit(hub, &mut j, (trigger, true), class).await?;
+                let refused = |s: &Step| s.choice.is_err();
+                if j.row.pending.as_ref().is_some_and(refused) {
+                    // Its refusal is on record. Say nothing new.
+                    if rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit) {
+                        break;
+                    }
+                    continue;
+                }
+                rev = j.save(hub, Some(rev)).await?;
+                if j.row.pending.is_none() {
+                    continue;
+                }
+            }
+            if let Handled::Refused(why) = self.finish(hub, &mut j, rev, retry).await? {
+                let why = crate::redact::single_line(&why, self.tuning.get().escalation_bytes);
+                crate::wake::unassigned(hub, &task, trigger, &why).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pick a worker for the task, if it is due one. Gives the tasks in hand.
     async fn admit(
         &self,
         hub: &dyn Hub,
         journal: &mut Journal,
-        trigger: u64,
+        (trigger, freed): (u64, bool),
         previous_class: Option<Complexity>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let mut snapshot = journal.snapshot(hub).await?;
         let row = &mut journal.row;
         row.deferred = None;
+        row.wants_room = false;
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
         if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
             row.work.class = row.work.class.or(previous_class);
         } else if row.work.class.is_some() || trigger > row.work.labels_at {
             // A skipped relabel before a turn end can restore the class.
-            row.pending = self.ready(hub, row, trigger, &mut snapshot).await?;
+            row.pending = self
+                .ready(hub, row, (trigger, freed), &mut snapshot)
+                .await?;
+            row.wants_room = row.pending.as_ref().is_some_and(|s| s.choice.is_err());
             if let Some(step) = &row.pending
                 && let Ok(pick) = &step.choice
             {
@@ -775,51 +879,147 @@ impl Dispatch {
                     .push((step.worker.clone(), pick.binding.clone()));
             }
         }
-        Ok(())
+        Ok(snapshot.in_hand().len())
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
-        if matches!(fact, Fact::Rules | Fact::Main) || m.env.kind == "evt.lander.landed" {
-            let repo = if matches!(fact, Fact::Rules) {
-                None
-            } else {
+        // Keep no copy of a refusal's text that is not masked and cut.
+        let fact = match fact {
+            Fact::Refusal(r) => Fact::Refusal(r.bound(self.tuning.get().lander_text_bytes)),
+            fact => fact,
+        };
+        let landed = m.env.kind == "evt.lander.landed";
+        // The lander answers for a PR. Its task was proved first, or the
+        // answer is kept until it is.
+        let answered = match &fact {
+            Fact::Lander(a) => {
+                let keep = |r: &mut crate::refusal::Refusals| {
+                    let status = matches!(a.what, crate::lander::What::Status(_));
+                    let request = a.request.as_ref().filter(|_| status);
+                    request.is_some_and(|id| r.asked(id, a.seq))
+                        || r.dropped(a, None)
+                        || r.report(a, None)
+                };
+                Some((
+                    crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
+                    a.issue,
+                ))
+            }
+            Fact::Refusal(r) => {
+                let keep = |kept: &mut crate::refusal::Refusals| {
+                    kept.record(&m.env.id, r.clone(), None);
+                    true
+                };
+                Some((
+                    crate::pull::Observation::answered(hub, (&r.repo, r.pr), keep).await?,
+                    r.issue,
+                ))
+            }
+            _ => None,
+        };
+        let task = match answered {
+            Some((Some(task), Some(n))) if task.issue != n => {
+                return Ok(Handled::Refused("conflicting PR owner".into()));
+            }
+            Some((owner, _)) => owner,
+            None => fact.task().cloned(),
+        };
+        let (fact, task) = match fact {
+            Fact::Landed(l) => match Self::landed_task(hub, &l).await? {
+                Ok(Some(task)) => (Fact::Closed(task.clone(), Some(l)), Some(task)),
+                Ok(None) => (Fact::Other, None),
+                Err(why) => return Ok(Handled::Refused(why.into())),
+            },
+            fact => (fact, task),
+        };
+        let rules = matches!(fact, Fact::Rules);
+        let names_main = landed
+            || match &fact {
+                Fact::Lander(a) => matches!(a.what, crate::lander::What::Status { .. }),
+                Fact::Refusal(r) => r.main.is_some(),
+                _ => false,
+            };
+        if rules || names_main {
+            let repo = if names_main {
                 self.save_main(hub, m).await?
+            } else {
+                None
             };
             // Release the landed task's reservations first so waiting
             // candidates see the newly available account on this event.
-            let closing = fact.task().cloned();
-            if let Some(task) = &closing {
-                let result = self.fold(hub, m, fact, task.clone(), None).await?;
+            if let Some(task) = &task {
+                let result = Box::pin(self.fold(hub, m, fact, task.clone(), None)).await?;
                 if !matches!(result, Handled::Done) {
                     return Ok(result);
                 }
-                self.route(hub, task, m.place.seq).await?;
+                if landed {
+                    Box::pin(self.route(hub, task, m.place.seq)).await?;
+                }
             }
+            let closing = task.filter(|_| landed);
             for input in self.review_inputs(hub).await? {
                 if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
                     && closing.as_ref() != Some(&input.task)
                 {
-                    self.route(hub, &input.task, m.place.seq).await?;
+                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
                 }
+            }
+            // An end makes room, and so can other rules.
+            if rules || landed {
+                Box::pin(self.fill_room(hub, m.place.seq)).await?;
             }
             return Ok(Handled::Done);
         }
         let (task, initial) = if let Fact::Pull(o) = &fact {
             match o.stage(hub).await? {
-                Ok(Some((task, pull))) => (task, Some(pull)),
+                Ok(Some((task, staged))) => (task, Some(staged)),
                 Ok(None) => return Ok(Handled::Done),
                 Err(why) => return Ok(Handled::Refused(why.into())),
             }
-        } else if let Some(task) = fact.task() {
-            (task.clone(), None)
+        } else if let Some(task) = task {
+            (task, None)
         } else {
             return Ok(Handled::Done);
         };
-        let result = self.fold(hub, m, fact, task.clone(), initial).await?;
-        if matches!(result, Handled::Done) {
-            self.route(hub, &task, m.place.seq).await?;
+        let bound = matches!(fact, Fact::Bound(..));
+        let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
+        let result = Box::pin(self.fold(hub, m, fact, task.clone(), initial)).await?;
+        if bound || !matches!(result, Handled::Done) {
+            return Ok(result);
+        }
+        Box::pin(self.route(hub, &task, m.place.seq)).await?;
+        // An end without a landing frees the same accounts as one with it.
+        if can_end {
+            let (j, _) = Journal::load(hub, &task, None, self.tuning.get().history_reads).await?;
+            if j.row.closing.ended_at(m.place.seq) {
+                for input in self.review_inputs(hub).await? {
+                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
+                }
+                Box::pin(self.fill_room(hub, m.place.seq)).await?;
+            }
         }
         Ok(result)
+    }
+
+    // The lander names the task where it knows it. A merge by the owner's
+    // hand names its PR alone, whose proved binding then gives the task.
+    async fn landed_task(
+        hub: &dyn Hub,
+        l: &crate::events::Landing,
+    ) -> Result<Result<Option<Task>, &'static str>> {
+        let proved = match l.pr {
+            Some(pr) => crate::pull::Observation::answered(hub, (&l.repo, pr), |_| false).await?,
+            None => None,
+        };
+        if let (Some(named), Some(proved)) = (l.issue, &proved)
+            && named != proved.issue
+        {
+            return Ok(Err("landing names another task than its PR"));
+        }
+        Ok(Ok(proved.or(l.issue.map(|issue| Task {
+            repo: l.repo.clone(),
+            issue,
+        }))))
     }
 
     async fn fold(
@@ -828,7 +1028,7 @@ impl Dispatch {
         m: &Message,
         fact: Fact,
         task: Task,
-        initial: Option<crate::pull::Pull>,
+        initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
         let tuning = self.tuning.get();
         let (mut journal, revision) =
@@ -850,10 +1050,52 @@ impl Dispatch {
             let revision = journal.save(hub, revision).await?;
             return self.finish(hub, &mut journal, revision, true).await;
         }
-        let row = &mut journal.row;
-        if row.work.ended {
+        if journal.row.work.ended {
+            // Every event of an ended task takes up what its end still owes.
+            let Some(mut rev) = revision else {
+                return Ok(Handled::Done);
+            };
+            let issue = &mut journal.row.review.issue_state;
+            let newer = match fact {
+                Fact::Closed(_, None) => issue.close(trigger),
+                Fact::Reopened(_) => issue.open(trigger),
+                _ => false,
+            };
+            match fact {
+                Fact::Bound(_, seat) => self.late(hub, &mut journal, &mut rev, seat).await?,
+                Fact::Seat(w) => self.late(hub, &mut journal, &mut rev, w.seat()).await?,
+                Fact::Reopened(_) if journal.row.reopens() => {
+                    self.reopen(hub, &mut journal, &mut rev).await?;
+                    return Ok(Handled::Done);
+                }
+                Fact::Closed(_, Some(l)) if journal.row.corrects(&l) => {
+                    match journal.row.lands(hub, &l).await? {
+                        Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
+                        Lands::Early => journal.row.review.hold(trigger, l),
+                        Lands::Ends => journal.correct(hub, (trigger, trigger), l).await?,
+                    }
+                    rev = journal.save(hub, Some(rev)).await?;
+                }
+                Fact::Pull(o)
+                    if journal.row.closing.unlanded() && journal.row.review.after_end(&o) =>
+                {
+                    journal.take_landings(hub, trigger).await?;
+                    rev = journal.save(hub, Some(rev)).await?;
+                }
+                _ if newer => rev = journal.save(hub, Some(rev)).await?,
+                _ => (),
+            }
+            if journal.row.reopened_meanwhile() {
+                self.reopen(hub, &mut journal, &mut rev).await?;
+            } else {
+                self.close_out(hub, &mut journal, &mut rev).await?;
+            }
             return Ok(Handled::Done);
         }
+        if matches!(fact, Fact::Bound(..)) || journal.row.closing.stale(trigger, &fact) {
+            return Ok(Handled::Done);
+        }
+        let row = &mut journal.row;
         let previous_class = row.work.class;
         let shared = matches!(fact, Fact::WriterConflict(_));
         // Replays finish publication above. Never mint a second outcome
@@ -869,6 +1111,14 @@ impl Dispatch {
                 row.proofs.seat(m, &w, observed.workers.get(&w));
                 false
             }
+            Fact::Refusal(refusal) => {
+                if let Some(land) = &mut row.routing.land {
+                    land.refused(&refusal);
+                }
+                let now = row.review.visit();
+                row.refusals.record(&m.env.id, refusal, now.as_ref());
+                false
+            }
             Fact::Receipt(_, proof) => {
                 row.proofs
                     .record(&m.env.id, *proof, tuning.round_evidence_bytes);
@@ -876,18 +1126,43 @@ impl Dispatch {
             }
             Fact::Ready(_) => {
                 match row.review.ready(m) {
-                    Err(why) => return Ok(Handled::Refused(why.into())),
+                    Err(why) => {
+                        journal.save(hub, revision).await?;
+                        return Ok(Handled::Refused(why.into()));
+                    }
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                if let Some(order) = self.told_before(hub, row, m).await? {
+                    row.routing.repeated.push((trigger, order));
+                }
                 false
             }
             Fact::Pull(o) => {
-                match row.review.observe(hub, &o, initial.unwrap()).await? {
-                    Err(why) => return Ok(Handled::Refused(why.into())),
+                let staged = initial.context("missing staged PR")?;
+                if !row.review.knows(o.number) {
+                    row.refusals.absorb(staged.refusals, task.issue);
+                }
+                match row.review.observe(hub, &o, staged.pull).await? {
+                    Err(why) => {
+                        // It can state the head of a landing all the same.
+                        let landed = journal.take_landings(hub, trigger).await?;
+                        if !landed {
+                            journal.save(hub, revision).await?;
+                            return Ok(Handled::Refused(why.into()));
+                        }
+                        changed = true;
+                    }
                     Ok(false) => return Ok(Handled::Done),
                     Ok(true) => changed = true,
                 };
+                let row = &mut journal.row;
+                if !row.work.ended && row.review.over() {
+                    row.reconcile_pulls(hub).await?;
+                }
+                if !row.work.ended && row.review.over() {
+                    journal.end(hub, (trigger, trigger), None).await?;
+                }
                 false
             }
             Fact::WriterConflict(_) => {
@@ -915,17 +1190,47 @@ impl Dispatch {
                     completed
                 }
             }
-            Fact::Closed(task) => {
-                row.review.close(trigger);
-                journal.reservations.retain(|(w, _)| w.task != task);
-                journal.reserved_asks.retain(|r| r.worker.task != task);
-                row.ended_asks.clear();
-                row.pending = None;
-                row.deferred = None;
-                row.work = Work {
-                    ended: true,
-                    ..Work::default()
-                };
+            Fact::Lander(a) => {
+                // A drop names the queue's entry, not when it was asked for.
+                if let Some(request) = &a.request
+                    && matches!(a.what, crate::lander::What::Status(_))
+                {
+                    row.refusals.asked(request, a.seq);
+                }
+                let now = row.review.visit();
+                row.refusals.dropped(&a, now.as_ref());
+                row.refusals.report(&a, now.as_ref());
+                row.routing.answered(a, now.as_ref());
+                false
+            }
+            Fact::Closed(_, Some(landing)) => {
+                match row.lands(hub, &landing).await? {
+                    Lands::Refused(why) => return Ok(Handled::Refused(why.into())),
+                    Lands::Early => {
+                        row.review.hold(trigger, landing);
+                        changed = true;
+                    }
+                    Lands::Ends => {
+                        journal.end(hub, (trigger, trigger), Some(landing)).await?;
+                    }
+                }
+                false
+            }
+            Fact::Closed(_, None) => {
+                changed = row.review.issue_state.close(trigger);
+                if row.review.over() {
+                    changed |= row.reconcile_pulls(hub).await?;
+                }
+                if row.review.over() {
+                    journal.end(hub, (trigger, trigger), None).await?;
+                }
+                false
+            }
+            Fact::Reopened(_) => {
+                changed = row.review.issue_state.open(trigger);
+                if !changed {
+                    return Ok(Handled::Done);
+                }
                 false
             }
             Fact::Done(w, ask) => {
@@ -946,6 +1251,9 @@ impl Dispatch {
             }
             Fact::Labelled(_, class) => {
                 row.work.labels_at = trigger;
+                row.work.risk = Requirement::risk(&serde_json::from_value::<Vec<String>>(
+                    m.body["names"].clone(),
+                )?);
                 changed = true;
                 row.review.issue(
                     &m.env.id,
@@ -972,18 +1280,23 @@ impl Dispatch {
                 changed = true;
                 false
             }
-            Fact::Main | Fact::Rules | Fact::Other => return Ok(Handled::Done),
+            // Nothing new is known. The route below tries the ask again.
+            Fact::Again(_) => false,
+            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) => {
+                return Ok(Handled::Done);
+            }
         };
+        changed |= journal.take_landings(hub, trigger).await?;
         if attempt {
-            self.admit(hub, &mut journal, trigger, previous_class)
+            self.admit(hub, &mut journal, (trigger, false), previous_class)
                 .await?;
         }
         let row = &mut journal.row;
-        if (changed || attempt) && row.review.active() {
+        if (changed || attempt) && !row.work.ended && row.review.active() {
             row.review
                 .refresh(&task, trigger, shared, &rules(hub).await?, &self.landing);
         }
-        let revision = journal.save(hub, revision).await?;
+        let mut revision = journal.save(hub, revision).await?;
         if journal
             .row
             .review
@@ -992,6 +1305,14 @@ impl Dispatch {
             .is_some_and(|step| step.trigger == trigger)
         {
             Self::publish_review(hub, &journal.row).await?;
+        }
+        if journal.row.work.ended {
+            if journal.row.reopened_meanwhile() {
+                self.reopen(hub, &mut journal, &mut revision).await?;
+            } else {
+                self.close_out(hub, &mut journal, &mut revision).await?;
+            }
+            return Ok(Handled::Done);
         }
         if journal
             .row
@@ -1008,7 +1329,21 @@ impl Dispatch {
 #[async_trait]
 impl Unit for Dispatch {
     async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
-        let check = match rules(ctx.hub.as_ref()).await {
+        let rules = rules(ctx.hub.as_ref()).await;
+        let writers = match &rules {
+            Ok(Rules {
+                review: Some(policy),
+                ..
+            }) => match policy.writer_stages().as_slice() {
+                [] => "off: a reviewer of the writer's family counts at no stage".into(),
+                on => format!(
+                    "on: a reviewer of the writer's family counts at {}",
+                    on.join(", ")
+                ),
+            },
+            _ => "off: no readable review policy".into(),
+        };
+        let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
                     && r.mix
@@ -1028,7 +1363,12 @@ impl Unit for Dispatch {
                 "check rules and coordinator settings",
             ),
         };
-        vec![check, self.tuning.check()]
+        vec![
+            check,
+            Check::ok("writer-family", writers),
+            self.tuning.check(),
+            crate::again::check(ctx.hub.as_ref()).await,
+        ]
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();
@@ -1130,7 +1470,9 @@ impl Unit for Dispatch {
             Ok(f) => f,
             Err(e) => return Handled::Refused(e.to_string()),
         };
-        match self.handle_fact(ctx.hub.as_ref(), m, fact).await {
+        // Boxed, as each large step below it: a debug build must fit in the
+        // stack of a test's thread.
+        match Box::pin(self.handle_fact(ctx.hub.as_ref(), m, fact)).await {
             Ok(outcome) => outcome,
             Err(e) => Handled::Stuck(e.to_string()),
         }

@@ -312,6 +312,16 @@ impl Handler {
                 body[key] = self.cfg.binding[key].clone();
             }
         }
+        if kind == "evt.roles.signoff" && matches!(seat, kit::hub::Seat::Topic { .. }) {
+            // The envelope names the control seat alone, so no reader can see
+            // that the topic was another task's.
+            let own = seat::task(&seat);
+            ensure!(
+                own["repo"] == body["repo"]
+                    && own == json!({"repo":about.repo,"issue":about.issue}),
+                "another task"
+            );
+        }
         if kind == "evt.roles.question" {
             let thread = about.ask.as_deref().context("missing thread")?;
             ensure!(
@@ -361,10 +371,15 @@ impl Handler {
                 } else {
                     ensure!(body["kind"] == "custom", "invalid role test");
                 }
+                ensure!(body.get("notify_parts").is_none(), "foreign notify");
                 if bound {
                     // The answer finds the asker by the envelope's seat parts.
                     ensure!(body.get("notify").is_none(), "foreign notify");
                 } else {
+                    ensure!(
+                        body.get("notify").is_none_or(|n| *n == self.cfg.name),
+                        "foreign notify"
+                    );
                     body["notify"] = json!(self.cfg.name);
                 }
                 Some(if kind == "req.builder.run" {
@@ -409,6 +424,7 @@ impl Handler {
             if let Some(reference) = body.get("id") {
                 row["ref"] = reference.clone();
             }
+            replies::plan(&mut row, ask, &body);
             about.ask = Some(key.to_owned());
             if kind.starts_with("req.") {
                 row["request"] = json!({"sender":self.bus.hub.identity(),"role":self.cfg.role,"body":body,"about":about});
@@ -445,7 +461,13 @@ impl Handler {
         if about != kit::About::default() {
             draft = draft.about(about);
         }
-        let draft = self.stamp(draft)?;
+        let draft = match &seat {
+            // The reviewer that a sign-off names has to be its envelope's seat.
+            kit::hub::Seat::Topic { name, .. } if kind == "evt.roles.signoff" => {
+                draft.from_seat(name, &self.cfg.role)
+            }
+            _ => self.stamp(draft)?,
+        };
         if kind.starts_with("req.") {
             self.current().await?;
             requests::submit(&self.bus, &self.doc, draft, false).await
@@ -666,6 +688,8 @@ mod relay_tests {
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
+            link: None,
         };
         let cfg = SeatConfig {
             name: "desk".into(),
@@ -699,6 +723,8 @@ mod relay_tests {
             contracts: Arc::new(Mutex::new(Contracts::open(&paths).unwrap())),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
+            link: None,
         };
         let host = kit::testing::player::PLAYED_HOST;
         let name = "worker.debug.demo.12";
@@ -878,6 +904,54 @@ mod relay_tests {
             p.check_published(&UnitToml::load(Path::new("unit.toml")).unwrap())
                 .is_empty()
         );
+    }
+
+    /// The lander and the coordinator credit a sign-off only where its reviewer
+    /// is the envelope's seat (#3383).
+    #[tokio::test(start_paused = true)]
+    async fn a_topics_signoff_is_stamped_as_its_control_seats_for_its_own_task() {
+        let (mut p, mut handler) = bound_relay().await;
+        handler.cfg.name = "topic.architect.demo.12".into();
+        handler.cfg.role = "architect".into();
+        let key = seat::document(&handler.cfg.name);
+        let value = json!({"seat":handler.cfg.seat(),"repo":"demo","issue":12,
+            "bindings":[{"number":1,"host":kit::testing::player::PLAYED_HOST}],
+            "turn":{"id":"t1","end_id":"t1-end","notes":["one"],"prepared":{},
+                "started_at":"20261219T120000Z"}});
+        handler.bus.hub.doc_create(&key, value).await.unwrap();
+        handler.doc.lock().await.name = key;
+        let (examples, _) = p.contracts.examples("evt.roles.signoff.v2").unwrap();
+        let example = &examples
+            .iter()
+            .find(|e| e.file.ends_with("ok/v3-architect.json"))
+            .unwrap()
+            .value;
+        let message = json!({"kind":"evt.roles.signoff","about":example["env"]["about"],
+            "body":example["body"]});
+        for (path, value) in [
+            ("/about/issue", json!(13)),
+            ("/about/repo", json!("other")),
+            ("/about", json!({})),
+            ("/body/repo", json!("other")),
+        ] {
+            let mut other = message.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            let refused = handler.send(&other).await.unwrap_err();
+            assert_eq!(refused.to_string(), "another task", "{path}");
+        }
+        assert!(p.hub.stored().is_empty());
+        let sent = handler.send(&message).await.unwrap();
+        let id = sent["id"].as_str().unwrap();
+        let event = handler.bus.hub.fetch(id).await.unwrap().unwrap();
+        let control = kit::hub::Seat::Control {
+            name: "architect".into(),
+        };
+        assert_eq!(event.env.from_seat(), Some(control.clone()));
+        assert_eq!(event.body["reviewer"], json!(control));
+        assert_eq!(event.env.role.as_deref(), Some("architect"));
+        assert_eq!(event.body["model"], handler.cfg.binding["model"]);
+        let errors = p.contracts.check("evt.roles.signoff.v2", &event.to_json());
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1169,6 +1243,7 @@ mod relay_tests {
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
+            owed: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -1243,6 +1318,8 @@ mod relay_tests {
             contracts: handler.bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
+            link: None,
         };
         fill_legacy_seat(&handler).await;
         let mut doc = handler.doc.lock().await;
@@ -1275,6 +1352,7 @@ mod relay_tests {
             topics: BTreeMap::new(),
             inbox: Box::pin(futures::stream::empty()),
             replays: requests::Replays::new(),
+            owed: Default::default(),
             pending: VecDeque::new(),
             running: None,
             retiring: false,
@@ -1316,6 +1394,8 @@ mod relay_tests {
             contracts: handler.bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
+            link: None,
         };
         let sender = &handler.bus;
         let mailbox = format!("doc.bridge.replay.{}", sender.hub.host().unwrap());
@@ -1474,12 +1554,14 @@ mod relay_tests {
                     topics: BTreeMap::new(),
                     inbox: Box::pin(futures::stream::empty()),
                     replays: requests::Replays::new(),
+                    owed: Default::default(),
                     pending: VecDeque::new(),
                     running: Some(RunningTurn {
                         job: job.id.clone(),
                         id: job.id,
                         delivery: Some(Delivery::detached(note)),
                         topic: None,
+                        claims: None,
                         decision: mpsc::channel(1).0,
                         warning: handler.warning.clone(),
                         ending: false,
@@ -1717,13 +1799,18 @@ mod relay_tests {
             models: Default::default(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
+            played: None,
         };
         let successor = Bus {
             hub: p.connect("bridge.second"),
             contracts: bus.contracts.clone(),
             publications: Default::default(),
             bound: Default::default(),
+            senders: Default::default(),
+            link: None,
         };
         let mut cfg = handler.cfg.clone();
         cfg.binding["host"] = json!(opts.host);
@@ -1766,7 +1853,7 @@ mod relay_tests {
             ..Default::default()
         };
         let mut turns = Turns::new();
-        seat.start_next(&successor, &state, &opts, &mut turns)
+        seat.start_next(&successor, &state, &opts, &mut turns, &Default::default())
             .await
             .unwrap();
         // Admission is durable. Cancel the role task before it runs.
@@ -2037,7 +2124,8 @@ mod relay_tests {
             };
             let mut doc = handler.doc.lock().await;
             let mut next = doc.value.clone();
-            dispatch::clear_answers(&mut next, &msg);
+            let ids = dispatch::closed(&next, &msg);
+            dispatch::clear(&mut next, &ids);
             doc.save(&owner, next).await.unwrap();
             snapshot.open();
         };
@@ -2103,10 +2191,10 @@ mod relay_tests {
         let mut next = doc.value.clone();
         let pending = events::pending(&next).unwrap();
         // Recovering admission of the sending turn cannot cancel its own asks.
-        dispatch::clear_answers(&mut next, &close);
+        dispatch::clear(&mut next, &dispatch::closed(&doc.value, &close));
         assert_eq!(next, doc.value);
         next.as_object_mut().unwrap().remove("turn");
-        dispatch::clear_answers(&mut next, &close);
+        dispatch::clear(&mut next, &dispatch::closed(&doc.value, &close));
         assert_eq!(next["asks"], json!([doc.value["asks"][1]]));
         assert_eq!(next["events"], json!([doc.value["events"][1]]));
         doc.save(&handler.bus, next).await.unwrap();

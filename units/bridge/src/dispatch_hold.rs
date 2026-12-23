@@ -149,6 +149,27 @@ impl RunState {
     pub fn holding(&self, cfg: &SeatConfig, task: &Value) -> Option<&Hold> {
         self.holds.iter().find(|h| h.covers(cfg, task))
     }
+
+    /// Why no model may start for the seat now, whatever holds there are.
+    pub fn barred(&self, cfg: &SeatConfig, task: &Value, now: Time) -> Option<accounts::Bar> {
+        self.logins.bar(cfg, task, self, now)
+    }
+
+    /// The state of a seat with no turn whose login allows none, and what its
+    /// event says of why. A first reading that is still out is not shown.
+    pub fn login_status(
+        &self,
+        cfg: &SeatConfig,
+        task: &Value,
+        queued: usize,
+        now: Time,
+    ) -> Option<(&'static str, Value)> {
+        match self.barred(cfg, task, now)? {
+            accounts::Bar::Unread => None,
+            accounts::Bar::Spent(_) => Some(("limited", Value::Null)),
+            accounts::Bar::Not(why) => Some(("held", json!({"reason":why,"queued":queued}))),
+        }
+    }
 }
 
 impl Bridge {
@@ -189,12 +210,12 @@ impl Bridge {
     }
 
     pub(super) async fn take_seats(&mut self, seats: Vec<SeatConfig>) -> Result<()> {
+        let bus = self.bus.waiting();
         for cfg in seats {
             if let Some(seat) = self.seats.get_mut(&cfg.name) {
                 seat.retiring = false;
                 seat.cfg = cfg;
-            } else if let Some(seat) = SeatRt::take_seat(&self.opts, &self.bus, cfg.clone()).await?
-            {
+            } else if let Some(seat) = SeatRt::take_seat(&self.opts, &bus, cfg.clone()).await? {
                 self.seats.insert(seat.cfg.name.clone(), seat);
             } else {
                 // A helper can commit our claim before our seat CAS returns
@@ -214,6 +235,30 @@ impl Bridge {
 mod tests {
     use super::*;
 
+    /// v2 roles `tests/hold.rs`: a fleet hold does not stop the seat that can
+    /// clear it, unless it names that seat.
+    #[test]
+    fn a_hold_that_names_no_seat_leaves_the_controller() {
+        let seat = |name: &str, role: &str| SeatConfig {
+            name: name.into(),
+            role: role.into(),
+            binding: json!({"host":"one"}),
+            text: String::new(),
+        };
+        let (controller, desk) = (seat("lead", "controller"), seat("desk", "designer"));
+        let hold = |extra: Value| {
+            let mut hold = json!({"id":1,"reason":"maintenance"});
+            hold.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<Hold>(hold).unwrap()
+        };
+        let fleet = hold(json!({}));
+        assert!(fleet.covers(&desk, &Value::Null));
+        assert!(!fleet.covers(&controller, &Value::Null));
+        assert!(hold(json!({"seats":["lead"]})).covers(&controller, &Value::Null));
+    }
+
     #[test]
     fn a_control_row_takes_only_a_model_the_rules_give_a_family() {
         let opts = Options {
@@ -224,7 +269,10 @@ mod tests {
             models: [("gpt".into(), [("high".into(), "model-b".into())].into())].into(),
             adaptors: Default::default(),
             tuning: Default::default(),
+            hub: None,
+            logins: Default::default(),
             file: None,
+            played: None,
         };
         let rules = json!({"accounts":{"login":{"host":"one","runtime":"codex"}},
             "models":{"model-a":{"family":"claude"}}});

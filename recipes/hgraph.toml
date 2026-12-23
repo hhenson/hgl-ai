@@ -510,6 +510,8 @@ needs = ["step:ext-analytics"]
 
 [[step]]
 # The web suite, on Linux only for now (the owner's choice, hgl-ai#1101).
+# Web's integration tier too (hgl-ai#3290): real sockets on the loopback address, no outside service.
+# A tree with no web test marked integration makes pytest exit 5; that passes.
 name = "ext-test-web"
 run = '''
 set -eu
@@ -518,12 +520,14 @@ set -eu
 b="$HGL_AI_BUILD_DIR"
 python -m pytest extensions/web/python/tests -q -m "not wip and not integration" \
   --junitxml="$b/pytest-web.xml"
+python -m pytest extensions/web/python/tests -q -m integration \
+  --junitxml="$b/pytest-web-integration.xml" || [ "$?" -eq 5 ]
 '''
 platforms = ["linux"]
 memcap_gb = 2
 time = "60m"
 parser = "junit"
-artifacts = ["$HGL_AI_BUILD_DIR/pytest-web.xml"]
+artifacts = ["$HGL_AI_BUILD_DIR/pytest-web.xml", "$HGL_AI_BUILD_DIR/pytest-web-integration.xml"]
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/web/**"]
 needs = ["step:ext-web"]
 

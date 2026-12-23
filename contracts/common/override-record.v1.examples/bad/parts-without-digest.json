@@ -1,0 +1,28 @@
+{
+  "env": {
+    "id": "ovrec-2718-1",
+    "kind": "evt.usage.override",
+    "v": 1,
+    "time": "20261218T163356Z",
+    "sender": "usage"
+  },
+  "body": {
+    "request": "ov-20261221-001",
+    "by": "operator",
+    "way": "rewrite",
+    "item": {
+      "id": "account-a",
+      "at": 3
+    },
+    "reason": "the reset time is a day out",
+    "outcome": "done",
+    "after": {
+      "n": 1
+    },
+    "revision": 4,
+    "before_parts": {
+      "bytes": 76,
+      "parts": 2
+    }
+  }
+}

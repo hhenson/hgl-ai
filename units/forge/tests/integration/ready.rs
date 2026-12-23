@@ -9,14 +9,39 @@ use std::sync::{
 const MAIN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
+pub(super) fn routes(
+    router: Router,
+    unavailable: Arc<AtomicBool>,
+    labels: tokio::sync::mpsc::UnboundedSender<Value>,
+) -> Router {
     let pulls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let list = pulls.clone();
     let created = pulls.clone();
     let rate_limited = Arc::new(AtomicBool::new(true));
     router
         .route("/api/v1/user",get(||async {r#"{"id":7}"#}))
-        .route("/api/v1/repos/owner/demo/issues/41/timeline", get(|| async { "[]" }))
+        .route("/api/v1/repos/owner/demo/issues/41/timeline", get(|| async { ([("x-total-count","0")],"[]") }))
+        .route("/api/v1/users/owner", get(|| async { r#"{"id":8,"login":"owner"}"# }))
+        .route("/api/v1/repos/owner/demo/issues/41/comments", get(|| async {
+            ([("x-total-count","0")],"[]")
+        }))
+        .route("/api/v1/repos/owner/demo/issues/{number}/labels", get(|axum::extract::Path(number): axum::extract::Path<u64>|async move{
+            let names=if number==99 {json!([{"id":1,"name":"ready"},{"id":2,"name":"risk:sensitive"}])} else {json!([])};
+            names.to_string()
+        }).post(move |axum::extract::Path(number): axum::extract::Path<u64>, body: String| async move {
+            assert_eq!(number, 41);
+            let input: Value = serde_json::from_str(&body).unwrap();
+            let now = json!([{"id":3,"name":input["labels"][0]}]);
+            labels.send(input).unwrap();
+            now.to_string()
+        }))
+        .route("/api/v1/repos/owner/demo/issues/99/timeline", get(|| async {
+            let row=|id:u64,body:&str,label:&str,user:Value|json!({"id":id,"type":"label","body":body,
+                "label":{"name":label},"user":user,"created_at":"2026-12-18T17:00:00Z"});
+            let other=json!({"id":21,"login":"seat"});
+            ([("x-total-count","4")],json!([row(1,"1","ready",other.clone()),row(2,"1","risk:sensitive",other.clone()),
+                row(3,"1","risk-high",other),row(4,"","risk-high",json!({"id":8,"login":"Owner"}))]).to_string())
+        }))
         .route("/api/v1/repos/owner/demo/activities/feeds", get(|| async {
             ([("x-total-count","2")],json!([
                 {"id":12,"op_type":"create_pull_request","act_user_id":7,"content":"[\"41\",\"Task #99\"]"},
@@ -48,7 +73,7 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
             }
             let input:Value=serde_json::from_str(&body).unwrap();
             let repo=json!({"full_name":"owner/demo"});
-            let pr=json!({"number":41,"state":"open","merged":false,"user":{"id":7},
+            let pr=json!({"number":41,"state":"open","merged":false,"draft":false,"user":{"id":7},"title":input["title"],
                 "body":input["body"],"updated_at":"2026-12-18T17:00:00Z","labels":[],
                 "head":{"repo":repo,"ref":input["head"],"sha":HEAD},
                 "base":{"repo":repo,"ref":input["base"],"sha":MAIN}});
@@ -56,6 +81,9 @@ pub(super) fn routes(router: Router, unavailable: Arc<AtomicBool>) -> Router {
             assert!(rows.is_empty(),"a restart tried to create a second PR");
             rows.push(pr.clone());
             (axum::http::StatusCode::CREATED,pr.to_string())
+        }))
+        .route("/api/v1/repos/owner/demo/commits/{head}/status", get(|axum::extract::Path(head): axum::extract::Path<String>|async move{
+            ([("x-total-count","1")],json!({"sha":head,"statuses":[{"context":"ci","status":"success"}]}).to_string())
         }))
         .route("/api/v1/repos/owner/demo/pulls/41/reviews", get(|| async {
             ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD}]).to_string())
@@ -86,6 +114,7 @@ fn ready() -> Draft {
 pub(super) async fn observe(bridge: &dyn Hub, events: &mut Deliveries) {
     bridge.publish(ready()).await.unwrap();
     snapshot(events).await;
+    is_read(&next(events, "pr").await);
 }
 
 async fn snapshot(events: &mut Deliveries) {
@@ -108,6 +137,19 @@ async fn snapshot(events: &mut Deliveries) {
     );
 }
 
+fn is_read(m: &Message) {
+    let about = m.env.about.as_ref().unwrap();
+    assert_eq!(
+        (about.issue, about.pr, about.head.as_deref()),
+        (Some(99), Some(41), Some(HEAD))
+    );
+    assert_eq!(
+        m.body,
+        json!({"kind":"pull-request-read","draft":false,"bot":"none","unresolved":1,
+            "checks":"pass","counts":{"passed":1,"total":1}})
+    );
+}
+
 pub(super) async fn approval(client: &reqwest::Client, url: &str, events: &mut Deliveries) {
     let hook = json!({"repository":{"full_name":"owner/demo"},"action":"reviewed",
         "pull_request":{"number":41},"sender":{"id":8,"login":"reviewer"},
@@ -122,6 +164,85 @@ pub(super) async fn approval(client: &reqwest::Client, url: &str, events: &mut D
     assert_eq!(review.env.about.unwrap().head.as_deref(), Some(HEAD));
     assert_eq!(review.body["review"], 10);
     assert_eq!(review.body["blocking"], 1);
+}
+
+// The retained document on the live hub, as its readers and askers see it.
+pub(super) async fn risk(lander: &dyn Hub, first: bool) {
+    let ask = async |id: &str| {
+        let request = Draft::new("req.forge.refresh-risk", json!({"visit":{"by":"opened"}}))
+            .about(About {
+                repo: Some("demo".into()),
+                pr: Some(41),
+                head: Some(HEAD.into()),
+                ..Default::default()
+            })
+            .id(id);
+        let until = lander.clock().now() + chrono::Duration::minutes(1);
+        let hgl_ai_kit::Answer::Reply(reply) = lander.request(request, until).await.unwrap() else {
+            panic!("no reply to {id}");
+        };
+        assert_eq!(reply.body["state"], "done", "{}", reply.body);
+        reply.body
+    };
+    let tail = lander.events_tail().await.unwrap().seq;
+    let id = if first { "ask-land-1" } else { "ask-land-2" };
+    let reply = ask(id).await;
+    let doc = lander.doc_get("doc.forge.risk.demo.41").await.unwrap();
+    let doc = doc.unwrap();
+    let read = &doc.value["read"];
+    assert_eq!(doc.value["state"], "read");
+    assert_eq!(read["complete"], true, "{read:#}");
+    assert_eq!(read["head"], HEAD);
+    assert_eq!(read["task"]["to"]["number"], 99);
+    assert_eq!(read["refresh"]["asks"], json!([id]));
+    assert!(read["refresh"]["through"].as_u64().unwrap() >= tail);
+    assert_eq!(reply["value"]["revision"], doc.revision.0);
+    assert_eq!(reply["value"]["refresh"], read["refresh"]["id"]);
+    let subjects = read["subjects"].as_array().unwrap();
+    let task = subjects.iter().find(|s| s["number"] == 99).unwrap();
+    assert_eq!(task["labels"]["names"], json!(["ready", "risk:sensitive"]));
+    let latest = task["transitions"]["latest"].as_array().unwrap();
+    let removed = latest.iter().find(|t| t["label"] == "risk-high").unwrap();
+    assert_eq!(removed["action"], "removed");
+    assert_eq!(removed["actor"]["owner"], true);
+    if !first {
+        // The first answer stands after the restart, and nothing is read.
+        let before = ask("ask-land-1").await;
+        assert!(before["value"]["revision"].as_u64() < Some(doc.revision.0));
+        let after = lander.doc_get("doc.forge.risk.demo.41").await.unwrap();
+        assert_eq!(after.unwrap().revision, doc.revision);
+    }
+}
+
+/// The coordinator's candidate, over the rights and the consumer of the real hub.
+/// The API never shows the label, so one that is written again is seen here.
+pub(super) async fn tier(
+    coordinator: &dyn Hub,
+    forge: &dyn Hub,
+    written: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tier: u64,
+) {
+    let decision = Draft::new(
+        "evt.coordinator.decision",
+        json!({"trigger":1,"rule":"ready-review","action":"candidate","state":"applied",
+            "to":null,"candidates":[],"reason":"Ready and verified PR","tier":tier}),
+    )
+    .v(2)
+    .id(format!("inputs-1-tier-{tier}"))
+    .about(About {
+        repo: Some("demo".into()),
+        issue: Some(99),
+        pr: Some(41),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    });
+    coordinator.publish(decision).await.unwrap();
+    let name = format!("tier-{tier}");
+    assert_eq!(written.recv().await.unwrap(), json!({"labels":[name]}));
+    let keys = forge.doc_keys("doc.forge.tier.").await.unwrap();
+    assert_eq!(keys.len(), 1);
+    let mut saved = forge.doc_watch(&keys[0]).await.unwrap();
+    while saved.next().await.unwrap().unwrap().value["settled"] != true {}
 }
 
 // Exercise the real consumer settlement check and kit skip protocol.
@@ -158,7 +279,19 @@ pub(super) async fn repair(
         if way == "unskip" {
             snapshot(events).await;
         }
-        let record = next(events, "override").await;
+        // The kit records the override while the pull request is read.
+        let mut found = Vec::new();
+        while found.len() < if way == "unskip" { 2 } else { 1 } {
+            let d = events.next().await.unwrap().unwrap();
+            d.ack().await.unwrap();
+            found.push(d.message.unwrap());
+        }
+        found.sort_by(|a, b| a.env.kind.cmp(&b.env.kind));
+        if way == "unskip" {
+            is_read(&found[1]);
+        }
+        let record = &found[0];
+        assert_eq!(record.env.kind, "evt.forge.override");
         assert_eq!(record.body["aside"], "deferred");
         assert_eq!(record.body["outcome"], "done");
     }

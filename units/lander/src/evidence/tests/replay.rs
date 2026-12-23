@@ -310,6 +310,7 @@ fn a_second_id_cannot_upgrade_the_answer_to_a_checkout() {
     let assess = |events: &[Message]| {
         Checked::check(
             target(),
+            &[],
             events,
             |s| s == BASE,
             |_| unreachable!(),
@@ -321,6 +322,7 @@ fn a_second_id_cannot_upgrade_the_answer_to_a_checkout() {
     assert_eq!(original.receipts[1].seq, 53);
     let revoked = Checked::check(
         target(),
+        &[],
         &events,
         |s| s == BASE,
         |_| unreachable!(),
@@ -362,6 +364,7 @@ fn a_bad_stamp_cannot_claim_a_checkout_or_move_a_replayed_finding() {
 
     let revoked = Checked::check(
         target(),
+        &[],
         &events,
         |s| s == BASE,
         |_| unreachable!(),
@@ -417,6 +420,7 @@ fn fresh_sol_and_astra_survive_exact_copies_but_not_a_new_finding() {
         for revoke in [false, true] {
             let facts = Checked::check(
                 target(),
+                &[],
                 &events,
                 |s| s == BASE,
                 |_| unreachable!(),
@@ -457,7 +461,8 @@ fn refused_finding_keeps_its_original_cutoff_for_a_replayed_sol() {
         let events = [replay, finding, sol, writer()];
         let facts = check(&events, false);
         assert_eq!(facts.change.last_finding, Fact::Known(Some(53)));
-        assert!(matches!(facts.receipts[1].proof, ProofFact::Refused(_)));
+        let refused = matches!(facts.receipts[1].proof, ProofFact::Refused(_));
+        assert_eq!(refused, bad_stamp);
         let doc = policy(1, DEC14);
         let result = judge(Ok(&doc), &facts.change, &facts.receipts);
         assert!(
@@ -466,6 +471,7 @@ fn refused_finding_keeps_its_original_cutoff_for_a_replayed_sol() {
         );
         let revoked = Checked::check(
             target(),
+            &[],
             &events,
             |s| s == BASE,
             |_| unreachable!(),

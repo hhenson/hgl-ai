@@ -1,28 +1,37 @@
 use crate::{
     evidence::{Target, complete_originals},
-    schema,
+    risk::{Issues, Stay, short},
+    schema, standing,
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::Message;
 
-/// v1 snapshots have no removal actor. Only current labels set the named
-/// tier, but an observed risk-high survives every subsequent snapshot.
-#[derive(Default)]
-pub(super) struct LabelHistory {
+/// One subject's labels as the forge has them now, and whether its
+/// risk-high still counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LabelHistory {
     pub current: Vec<String>,
     pub high: bool,
 }
 
-impl LabelHistory {
-    pub fn replace(&mut self, names: Vec<String>) {
-        self.high |= super::has_label(&names, "risk-high");
-        self.current = names;
-    }
+/// By the risk document alone (`risk.rs`). An event cannot show who removed
+/// a label, nor what was labelled before the hub existed.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Labels {
+    pub issue: LabelHistory,
+    pub pr: LabelHistory,
+    pub closing: Vec<LabelHistory>,
+    /// All of them, by every name, for the owner's questions.
+    pub subjects: Issues,
 }
 
-pub(crate) struct Labels {
-    pub(super) issue: LabelHistory,
-    pub(super) pr: LabelHistory,
+/// What the events show of the change.
+#[derive(Debug)]
+pub(crate) struct Seen {
+    /// Where an event ever showed risk-high. A later snapshot without it
+    /// clears nothing.
+    pub high: Issues,
+    pub stay: Stay,
     /// Only original evidence after this EVT place can earn credit.
     pub after: u64,
 }
@@ -95,7 +104,7 @@ impl<'a> Pull<'a> {
         }
         let kind = m.body["kind"].as_str();
         match kind {
-            Some("pull-request-merged") => anyhow::bail!("PR merged"),
+            Some("pull-request-merged") => return Err(standing::blocked("PR merged")),
             Some("pull-request-closed") => {
                 self.invalidate();
                 self.visit = Visit::Closed;
@@ -151,7 +160,12 @@ impl<'a> Pull<'a> {
             Some("pull-request-read") => self.read = Some(m),
             Some("pull-request-opened") if !self.visit.needs_push() => {
                 self.visit = Visit::Established;
-                self.comparison = Some(m);
+                // The forge's own webhook can follow the bound opening. One
+                // that carries no comparison replaces none (evt.forge.pr.v1).
+                let bare = m.body.get("files").is_none() && m.body.get("whole").is_none();
+                if self.comparison.is_none() || !bare {
+                    self.comparison = Some(m);
+                }
             }
             _ => {}
         }
@@ -159,7 +173,9 @@ impl<'a> Pull<'a> {
     }
 
     fn eligible(self, t: Target<'_>) -> Result<()> {
-        ensure!(self.visit != Visit::Closed, "PR closed");
+        if self.visit == Visit::Closed {
+            return Err(standing::blocked("PR closed"));
+        }
         ensure!(self.head == Some(t.head), "stale PR head");
         ensure!(!self.visit.needs_push(), "missing push for PR head change");
         let comparison = self.comparison.context("missing current PR comparison")?;
@@ -194,35 +210,39 @@ fn push_number(m: &Message) -> Result<u64> {
         .context("missing push number")
 }
 
-/// Rebuild both independent floors on every replay, including after restart.
-/// Git supplies the actual paths for tier and signoff.
-pub(super) fn labels(t: Target<'_>, events: &[Message]) -> Result<Labels> {
-    from_originals(t, &complete_originals(events).map_err(anyhow::Error::msg)?)
+/// Rebuild what was seen on every replay, including after restart.
+pub(super) fn seen(t: Target<'_>, events: &[Message]) -> Result<Seen> {
+    from_originals(
+        t,
+        &complete_originals(events, &[]).map_err(anyhow::Error::msg)?,
+    )
 }
 
-pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Labels> {
-    let mut issue = None;
-    let mut pr = LabelHistory::default();
-    let mut current_labels = None;
+pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<Seen> {
+    let mut high = Issues::new();
+    let mut note = |repo: &str, number: u64, names: Vec<String>| {
+        if super::has_label(&names, "risk-high") {
+            high.insert((short(repo), number));
+        }
+    };
     let mut pull = Pull::default();
     for &m in originals {
         let Some(a) = &m.env.about else { continue };
-        if a.repo.as_deref() != Some(t.repo) || m.env.sender != "forge" || m.env.v != 1 {
+        if m.env.sender != "forge" || m.env.v != 1 {
             continue;
         }
+        // A closing issue can be in another repository.
         if m.env.kind == "evt.forge.issue"
             && m.body["kind"] == "issue-labelled"
-            && m.body["number"] == t.issue
+            && let (Some(repo), Some(number)) = (&a.repo, m.body["number"].as_u64())
         {
             ensure!(
-                a.issue.is_none_or(|n| n == t.issue),
-                "conflicting task labels"
+                a.issue.is_none_or(|n| n == number),
+                "conflicting issue labels"
             );
-            issue
-                .get_or_insert_with(LabelHistory::default)
-                .replace(names(m, "evt.forge.issue.v1")?);
+            note(repo, number, names(m, "evt.forge.issue.v1")?);
         }
-        if a.pr != Some(t.pr) {
+        if a.repo.as_deref() != Some(t.repo) || a.pr != Some(t.pr) {
             continue;
         }
         // Only a thread snapshot reports the current head. A delayed review
@@ -244,27 +264,14 @@ pub(crate) fn from_originals(t: Target<'_>, originals: &[&Message]) -> Result<La
         }
         pull.observe(m)?;
         if m.body["kind"] == "pull-request-labelled" {
-            pr.replace(names(m, "evt.forge.pr.v1")?);
-            current_labels = Some(a);
-        }
-        if pull.visit == Visit::Closed {
-            // Keep the risk floor, but require a fresh label snapshot.
-            current_labels = None;
+            note(t.repo, t.pr, names(m, "evt.forge.pr.v1")?);
         }
     }
     let after = pull.after;
+    let stay = match pull.last_push {
+        0 => Stay::Opened,
+        push => Stay::Push(push),
+    };
     pull.eligible(t)?;
-    ensure!(
-        current_labels
-            .context("missing current PR labels")?
-            .head
-            .as_deref()
-            .is_none_or(|head| head == t.head),
-        "stale PR labels"
-    );
-    Ok(Labels {
-        issue: issue.context("missing task labels")?,
-        pr,
-        after,
-    })
+    Ok(Seen { high, stay, after })
 }

@@ -1,0 +1,43 @@
+{
+  "env": {
+    "id": "evt-0481-7c1e",
+    "kind": "evt.bridge.seat",
+    "v": 1,
+    "time": "20261219T113420Z",
+    "sender": "bridge.host-b",
+    "about": {
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "host": "host-b",
+    "seat": {
+      "kind": "worker",
+      "role": "review-final",
+      "repo": "demo",
+      "issue": 12
+    },
+    "role": "reviewer",
+    "runtime": "codex",
+    "family": "gpt",
+    "model": "gpt-6.2-sol",
+    "effort": "xhigh",
+    "state": "bound",
+    "activity": {
+      "observed_since": "20261219T100000Z"
+    },
+    "task": {
+      "repo": "demo",
+      "issue": 12
+    },
+    "account": "codex-b",
+    "binding": {
+      "number": 2,
+      "account": "codex-b",
+      "model": "gpt-6.2-sol",
+      "level": "full",
+      "host": "host-b"
+    }
+  }
+}

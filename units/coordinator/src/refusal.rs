@@ -1,0 +1,281 @@
+//! The lander's typed refusals. Only a failed gate or a merge conflict at
+//! this head is the author's to correct. Never read authority from the line.
+use crate::{
+    lander::{Answer, What},
+    redact::single_line,
+    review::Visit,
+};
+use anyhow::{Context, Result, ensure};
+use hgl_ai_kit::{Message, hub};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Refusal {
+    pub repo: String,
+    pub pr: u64,
+    pub issue: Option<u64>,
+    pub head: String,
+    pub seq: u64,
+    /// The `req.lander.land` this answers.
+    pub request: String,
+    pub failure: String,
+    pub kind: String,
+    pub retry: bool,
+    pub main: Option<String>,
+    /// Shown only, and as the sender wrote it until `bound`.
+    pub line: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fault {
+    Gate,
+    Conflict,
+}
+
+impl Refusal {
+    pub fn read(m: &Message) -> Result<Self> {
+        let b = &m.body;
+        let a = m.env.about.as_ref().context("missing about")?;
+        ensure!(
+            m.env.sender == "lander"
+                && m.place.stream == hub::EVENTS
+                && m.place.seq > 0
+                && crate::schema::accepts("evt.lander.refused.v1", b),
+            "invalid lander refusal"
+        );
+        // A conflict is no matter of a gate, a review or an earlier PR.
+        ensure!(
+            b["kind"] != "CONFLICT" || b["failure"] == "blocked",
+            "contradictory lander refusal"
+        );
+        let main = &b["main"];
+        ensure!(
+            main.is_null() || main.as_str().is_some_and(crate::events::commit),
+            "invalid main"
+        );
+        let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+        Ok(Self {
+            repo: a
+                .repo
+                .clone()
+                .filter(|r| hub::is_repo(r))
+                .context("missing repository")?,
+            pr: a.pr.filter(|&n| n > 0).context("missing PR")?,
+            issue: a.issue,
+            head: a
+                .head
+                .clone()
+                .filter(|h| crate::events::commit(h))
+                .context("bad head")?,
+            seq: m.place.seq,
+            request: text("request"),
+            failure: text("failure"),
+            kind: text("kind"),
+            retry: b["retry"] == true,
+            main: main.as_str().map(str::to_owned),
+            line: text("line"),
+        })
+    }
+
+    /// Keep the line safe to show, within `lander_text_bytes`.
+    pub fn bound(mut self, max_bytes: usize) -> Self {
+        self.line = single_line(&self.line, max_bytes);
+        self
+    }
+
+    /// A wait, a hold, a moved main, a missing review and a gate that did
+    /// not run ask nothing of the author. A retry is still the lander's.
+    pub fn fault(&self) -> Option<Fault> {
+        match (self.kind.as_str(), self.failure.as_str()) {
+            _ if self.retry => None,
+            ("CONFLICT", "blocked") => Some(Fault::Conflict),
+            ("BLOCKED", "checks_failed" | "build_failed") => Some(Fault::Gate),
+            _ => None,
+        }
+    }
+
+    /// Whether `main` is known to have moved on since this answer. The head
+    /// then needs a fresh gate, whatever this one found.
+    pub fn outdated(&self, main: Option<(u64, &str)>) -> bool {
+        main.is_some_and(|(at, main)| at > self.seq && self.main.as_deref() != Some(main))
+    }
+}
+
+/// What the lander answered for one PR.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Refusals {
+    // The answers that ended an ask, by event ID, whoever asked.
+    #[serde(alias = "faults")]
+    ended: BTreeMap<String, Refusal>,
+    // The first place that names each request. A late answer to an earlier
+    // visit's request says nothing of this visit.
+    asked: BTreeMap<String, u64>,
+    // The entries that an operator dropped, by request.
+    #[serde(default)]
+    drops: BTreeMap<String, Dropped>,
+    // What the watcher reported as not run, by the build's or run's ID.
+    #[serde(default)]
+    unrun: BTreeMap<String, Unrun>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Unrun {
+    pr: u64,
+    head: String,
+    main: String,
+    seq: u64,
+    // A later ask has replaced the attempt that lacked it.
+    spent: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Dropped {
+    pr: u64,
+    head: String,
+    // As in `What::Dropped`.
+    task: Option<u64>,
+    seq: u64,
+}
+
+impl Refusals {
+    /// Keep the first place at which this request is known. True if it is new.
+    pub fn asked(&mut self, request: &str, at: u64) -> bool {
+        let known = self.asked.get(request).copied();
+        if known.is_some_and(|first| first <= at) {
+            return false;
+        }
+        self.asked.insert(request.into(), at);
+        true
+    }
+
+    pub fn record(&mut self, id: &str, refusal: Refusal, now: Option<&Visit>) {
+        self.asked(&refusal.request, refusal.seq);
+        if let Some(now) = now {
+            self.ended
+                .retain(|_, r| r.pr != now.pr || r.head == now.head || r.seq > now.after);
+        }
+        if !refusal.retry {
+            self.ended.entry(id.into()).or_insert(refusal);
+        }
+    }
+
+    /// Take over what came before the PR's task was proved.
+    pub fn absorb(&mut self, staged: Self, issue: u64) {
+        for (request, at) in &staged.asked {
+            self.asked(request, *at);
+        }
+        let old = staged.drops;
+        let own = |r: &Refusal| r.issue.is_none_or(|n| n == issue);
+        let ended = staged.ended.into_iter().filter(|(_, r)| own(r));
+        self.ended.extend(ended);
+        self.drops.extend(old);
+        self.unrun.extend(staged.unrun);
+    }
+
+    /// Keep an operator's drop, whether or not its entry was seen here.
+    /// True if it is new.
+    pub fn dropped(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
+        let (What::Dropped(task), Some(request), Some(head)) = (&a.what, &a.request, &a.head)
+        else {
+            return false;
+        };
+        if let Some(now) = now {
+            self.drops
+                .retain(|_, d| d.pr != now.pr || d.head == now.head || d.seq > now.after);
+        }
+        let drop = Dropped {
+            pr: a.pr,
+            head: head.clone(),
+            task: *task,
+            seq: a.seq,
+        };
+        self.drops.insert(request.clone(), drop).is_none()
+    }
+
+    /// The entries for this task that were dropped at this visit.
+    pub fn drops(&self, now: &Visit, issue: u64) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        for (request, d) in &self.drops {
+            let own = d.task.is_none_or(|n| n == issue);
+            if own && d.pr == now.pr && d.head == now.head && now.holds(d.seq) {
+                found.insert(request.clone());
+            }
+        }
+        found
+    }
+
+    /// Keep the work that the watcher reports as not run. True if it is new.
+    pub fn report(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
+        let (What::NotRun { main, ids }, Some(head)) = (&a.what, &a.head) else {
+            return false;
+        };
+        if let Some(now) = now {
+            self.unrun
+                .retain(|_, u| u.pr != now.pr || u.head == now.head || u.seq > now.after);
+        }
+        let before = self.unrun.len();
+        for id in ids {
+            self.unrun.entry(id.clone()).or_insert_with(|| Unrun {
+                pr: a.pr,
+                head: head.clone(),
+                main: main.clone(),
+                seq: a.seq,
+                spent: false,
+            });
+        }
+        self.unrun.len() > before
+    }
+
+    /// A new ask replaces every attempt that was reported at this head.
+    pub fn spend(&mut self, now: &Visit) {
+        for u in self.unrun.values_mut() {
+            u.spent |= u.pr == now.pr && u.head == now.head;
+        }
+    }
+
+    pub fn spent(&self, id: &str) -> bool {
+        self.unrun.get(id).is_some_and(|u| u.spent)
+    }
+
+    /// Whether the watcher reported the very attempt that this answer ended.
+    pub fn reported(&self, r: &Refusal, now: &Visit) -> bool {
+        self.unrun.values().any(|u| {
+            !u.spent
+                && (u.pr, &u.head) == (r.pr, &r.head)
+                && r.main.as_ref().is_none_or(|main| *main == u.main)
+                && now.holds(u.seq)
+        })
+    }
+
+    /// The newest answer that ended an ask at this visit, whoever asked.
+    pub fn last(&self, now: &Visit, issue: u64) -> Option<&Refusal> {
+        self.at(now)
+            .into_iter()
+            .filter(|r| r.issue.is_none_or(|n| n == issue))
+            .max_by_key(|r| r.seq)
+    }
+
+    fn at(&self, now: &Visit) -> Vec<&Refusal> {
+        // A request named before the last known change of head asked for an
+        // earlier visit, even if this one looks like the head's first.
+        let asked = |r: &Refusal| self.asked.get(&r.request).is_none_or(|&at| at > now.after);
+        self.ended
+            .values()
+            .filter(|r| r.pr == now.pr && r.head == now.head && r.seq > now.after)
+            .filter(|r| asked(r))
+            .collect()
+    }
+
+    /// The faults at this visit that no newer `main` overtook, oldest first.
+    pub fn faults(&self, now: &Visit, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
+        let mut found: Vec<_> = self
+            .at(now)
+            .into_iter()
+            .filter(|r| !r.outdated(main))
+            .filter_map(|r| r.fault().map(|f| (r, f)))
+            .collect();
+        found.sort_by_key(|(r, _)| r.seq);
+        found
+    }
+}

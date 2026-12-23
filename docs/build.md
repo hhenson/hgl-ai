@@ -388,8 +388,29 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Only the musl step writes the release directory. No other step consumes it.
     All steps retain their individual names for `--steps`.
   - `v3` and `v3-hub` gate v3 (`contracts/`, `kit/`, `units/`), for pull requests
-    only, by `ci/v3-gate.sh` in each package's own directory; no other step names
-    those paths (hgl-ai#2382, `units/README.md`).
+    only, by `ci/v3-gate.sh` in each package's own directory: format, clippy and the
+    unit tier (hgl-ai#2382, `units/README.md`).
+  - `v3-integration`, `v3-hub-integration` and `v3-landing-integration` run v3's
+    integration tier on nightly and release builds, or for one head with
+    `hgl-ai build run --platform linux --steps v3-integration --head SHA`
+    (hgl-ai#3362). No other step names v3's paths.
+    The gate keeps each target's pass under `HGL_AI_BUILD_DIR`. A retry in the same
+    build, at the same tree and base, runs only the targets without one, and the file
+    checks. The step passes only when every target has passed (hgl-ai#3322).
+    `HGL_AI_V3_AT_ONCE` (default 4) is how many targets run side by side. The targets of
+    a step share its Cargo outputs, so their builds take turns and their tests overlap,
+    each with `HGL_AI_V3_TEST_SHARE` percent (default 50) of the step's test threads.
+    Both are 1 to 100. `HGL_AI_V3_RELEASE_OPT` (0 to 3, default 0) is the optimisation
+    level of the units' release builds, which the gate does not run.
+    `HGL_AI_V3_TEST_SILENCE_SECONDS` (default 300, 0 for no limit) is how long one test
+    program may write nothing. `ci/v3-silence.rs`, as Cargo's runner, then stops it and
+    what it started. That fails its unit as `<unit>: test <name>`, and the other units
+    still run. The name is from libtest's output, which names a running test at once with
+    one test thread and after 60 seconds with more: a lower limit may name the program
+    alone. Doc tests have no such limit: with a runner, rustdoc runs all merged examples
+    in one process, and one that exits 0 hides the rest (hgl-ai#3583). All four are set in each step's `env`: a new recipe revision changes them for
+    the next build. The log names the figures in force. A bad value gives the default.
+    The two steps have a group each, so they overlap too.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.

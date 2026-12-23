@@ -1,0 +1,54 @@
+{
+  "unit": "forge",
+  "folded": {
+    "place": 88512,
+    "id": "forge-override-ov-20261218-011"
+  },
+  "part": 1,
+  "aside": [
+    {
+      "message": {
+        "env": {
+          "id": "merged-5bd2d98148f97c5a4ad2db72",
+          "kind": "evt.lander.landed",
+          "v": 1,
+          "time": "20261205T041100Z",
+          "sender": "lander",
+          "about": {
+            "repo": "hgl-ai",
+            "issue": 1007,
+            "pr": 365,
+            "head": "f53393f1a64070639cdb34a8ad9ef0a752ce3101"
+          }
+        },
+        "body": {
+          "merge": {
+            "merge_commit": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "resulting_main": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            "previous_main": "9b8a7c6d5e4f30211203f4e5d6c7b8a9f0e1d2c3"
+          },
+          "units": [
+            {
+              "unit": "contracts",
+              "platforms": [
+                "linux-x86_64",
+                "macos-arm64"
+              ]
+            }
+          ],
+          "mark": "rules"
+        }
+      },
+      "place": {
+        "stream": "EVT",
+        "seq": 87001
+      },
+      "since": {
+        "stream": "EVT",
+        "seq": 88500
+      },
+      "skip": "ov-20261218-010"
+    }
+  ],
+  "set_id": "d6d496c9614df726f0be17513e166e16f0d11c0d6ae4c9ac354bbf4c3f948dae"
+}

@@ -3,28 +3,49 @@
 use crate::{Complexity, Recommendation, Requirement, Task, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
-    About, Draft, Message,
+    About, Draft, Message, Seat,
     clock::parse_stamp,
-    hub::{is_head, is_host, is_id, is_repo, is_seat, is_sender, new_id},
+    hub::{is_head, is_host, is_id, is_repo, is_seat, new_id},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+/// What a landing's own note says of it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Landing {
+    pub repo: String,
+    pub issue: Option<u64>,
+    pub pr: Option<u64>,
+    pub head: String,
+    /// The merge commit on main.
+    pub base: String,
+}
+
 pub(crate) enum Fact {
     Rules,
-    Main,
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
     Pull(crate::pull::Observation),
+    // The lander names the PR. Its task comes from the verified binding.
+    Refusal(crate::refusal::Refusal),
+    Lander(crate::lander::Answer),
     Labelled(Task, Option<Complexity>),
-    Closed(Task),
+    // A landing names its task here, or its PR alone.
+    Landed(Landing),
+    // The issue closed, or with a landing the change is on main.
+    Closed(Task, Option<Landing>),
+    Reopened(Task),
+    // A bridge wrote a binding for a worker or a topic.
+    Bound(Task, Seat),
     Turn(Task),
     WriterConflict(Task),
     // Whether either copy is an architect signoff, and each copy's PR and head.
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
     // The task timeline caught up with a parked row (wake.rs).
     Wake(Task),
+    /// A land ask is due again.
+    Again(Task),
     Done(Worker, String),
     Other,
 }
@@ -34,14 +55,22 @@ impl Fact {
         match self {
             Self::Ready(t)
             | Self::Labelled(t, _)
-            | Self::Closed(t)
+            | Self::Closed(t, _)
+            | Self::Reopened(t)
+            | Self::Bound(t, _)
             | Self::Turn(t)
             | Self::WriterConflict(t)
             | Self::ReceiptConflict(t, _, _)
-            | Self::Wake(t) => Some(t),
+            | Self::Wake(t)
+            | Self::Again(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
-            Self::Rules | Self::Main | Self::Other | Self::Pull(_) => None,
+            Self::Rules
+            | Self::Other
+            | Self::Pull(_)
+            | Self::Refusal(_)
+            | Self::Lander(_)
+            | Self::Landed(_) => None,
         }
     }
 }
@@ -136,55 +165,19 @@ fn turn(b: &Value) -> Result<()> {
     Ok(())
 }
 
-// As in v2 check_merge_sha, the all-zero head is not a landing. This
-// evidence can free a place even while state's picture is behind.
+// A landing can free a place even while state's picture is behind, so a
+// body that breaks its contract never closes a task. Review evidence belongs
+// to a landing by the rules alone. As in v2 check_merge_sha, the all-zero
+// head is not a landing, which the body's schema cannot say.
 fn landed(b: &Value, about: &About) -> Result<()> {
-    let merge = &b["merge"];
     ensure!(
-        about.head.as_deref().is_some_and(commit)
-            && merge["merge_commit"].as_str().is_some_and(commit)
-            && merge["resulting_main"].as_str().is_some_and(commit),
-        "invalid merge"
+        about.head.as_deref().is_some_and(commit),
+        "invalid landed head"
     );
-    if b["mark"] != "owner" || merge.get("previous_main").is_some() {
-        ensure!(
-            merge["previous_main"].as_str().is_some_and(commit),
-            "invalid previous main"
-        );
-    }
-    for unit in b["units"].as_array().context("missing units")? {
-        ensure!(unit["unit"].is_string(), "invalid unit");
-        for platform in unit["platforms"].as_array().context("missing platforms")? {
-            ensure!(
-                matches!(
-                    platform.as_str().and_then(|s| s.split_once('-')),
-                    Some(("linux" | "windows" | "macos", "arm64" | "x86_64"))
-                ),
-                "invalid platform"
-            );
-        }
-    }
-    match (b.get("mark").and_then(Value::as_str), b.get("override")) {
-        (None | Some("rules" | "owner"), None) => (),
-        (Some("override"), Some(record)) => {
-            ensure!(
-                record["request"].as_str().is_some_and(is_id)
-                    && record["by"].as_str().is_some_and(is_sender)
-                    && record["reason"].as_str().is_some_and(|s| !s.is_empty()),
-                "invalid override"
-            );
-            for line in record["unmet"]
-                .as_array()
-                .context("missing prerequisites")?
-            {
-                ensure!(
-                    matches!(line["status"].as_str(), Some("missing" | "fails")),
-                    "invalid prerequisite"
-                );
-            }
-        }
-        _ => bail!("invalid landing mark"),
-    }
+    ensure!(
+        crate::schema::accepts("evt.lander.landed.v1", b),
+        "invalid landing"
+    );
     Ok(())
 }
 
@@ -212,24 +205,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Rules)
         }
-        ("evt.lander.status", 1) => {
-            let a = about()?;
-            ensure!(
-                crate::schema::accepts("evt.lander.status.v1", b)
-                    && m.env.sender == "lander"
-                    && a.repo.as_deref() == b["repo"].as_str()
-                    && a.repo.is_some()
-                    && a.pr == b["pr"].as_u64()
-                    && a.pr.is_some()
-                    && a.head.as_deref() == b["head"].as_str(),
-                "invalid lander status"
-            );
-            ensure!(
-                b["main"].is_null() || b["main"].as_str().is_some_and(commit),
-                "invalid main"
-            );
-            Ok(Fact::Main)
+        ("evt.lander.status" | "evt.lander.override" | "evt.watcher.stall", 1) => {
+            Ok(crate::lander::read(m)?.map_or(Fact::Other, Fact::Lander))
         }
+        ("evt.lander.refused", 1) => Ok(Fact::Refusal(crate::refusal::Refusal::read(m)?)),
         ("evt.roles.receipt" | "evt.roles.signoff", 2) => {
             let schema = if m.env.kind == "evt.roles.receipt" {
                 "evt.roles.receipt.v2"
@@ -261,6 +240,17 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 "invalid seat event"
             );
             if b["seat"]["kind"] != "worker" || b["role"] != "reviewer" {
+                if b["state"] == "bound"
+                    && let seat @ (Seat::Worker { .. } | Seat::Topic { .. }) =
+                        serde_json::from_value(b["seat"].clone())?
+                {
+                    let t: Task = serde_json::from_value(b["seat"].clone())?;
+                    ensure!(
+                        b.get("task").is_none_or(|own| *own == json!(t)),
+                        "wrong seat task"
+                    );
+                    return Ok(Fact::Bound(t, seat));
+                }
                 return Ok(Fact::Other);
             }
             let w: Worker = serde_json::from_value(b["seat"].clone())?;
@@ -285,7 +275,6 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 "invalid Ready"
             );
             if let Some(parts) = &m.env.seat_parts {
-                use hgl_ai_kit::Seat;
                 let (repo, issue) = match &parts.seat {
                     Seat::Worker { repo, issue, role }
                         if role == "impl" && m.env.role.as_deref() == Some("implementor") =>
@@ -328,10 +317,24 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             let about = about()?;
             ensure!(m.env.sender == "lander", "invalid landing sender");
             landed(b, about)?;
-            match about.issue {
-                Some(issue) => Ok(Fact::Closed(task(Some(issue))?)),
-                None => Ok(Fact::Other),
-            }
+            ensure!(
+                about.issue != Some(0) && about.pr != Some(0),
+                "invalid landing task"
+            );
+            Ok(Fact::Landed(Landing {
+                repo: about
+                    .repo
+                    .clone()
+                    .filter(|r| is_repo(r))
+                    .context("missing repository")?,
+                issue: about.issue,
+                pr: about.pr,
+                head: about.head.clone().context("missing landed head")?,
+                base: b["merge"]["merge_commit"]
+                    .as_str()
+                    .context("missing merge commit")?
+                    .into(),
+            }))
         }
         ("evt.forge.issue", 1) => {
             ensure!(m.env.sender == "forge", "invalid issue sender");
@@ -350,7 +353,7 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                         Requirement::parse(&labels).map(|r| r.complexity),
                     ))
                 }
-                Some("issue-closed") if timestamp(&b["closed_at"]) => Ok(Fact::Closed(t)),
+                Some("issue-closed") if timestamp(&b["closed_at"]) => Ok(Fact::Closed(t, None)),
                 Some("issue-opened") => {
                     if let Some(title) = b.get("title") {
                         ensure!(
@@ -360,7 +363,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                             "invalid issue title"
                         );
                     }
-                    Ok(Fact::Other)
+                    // The adaptor states a reopened issue the same way.
+                    Ok(Fact::Reopened(t))
                 }
                 Some("issue-edited") if revision(&b["revision"]) => Ok(Fact::Other),
                 _ => bail!("invalid issue event"),
@@ -419,6 +423,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             if b["rule"] == crate::wake::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Wake(task(about()?.issue)?))
+            } else if b["rule"] == crate::again::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Again(task(about()?.issue)?))
             } else {
                 Ok(Fact::Other)
             }
@@ -438,6 +444,10 @@ pub(crate) struct Step {
     pub incomplete_labels: bool,
     // Original delivery when this step replaces a voided bind.
     pub replay: Option<u64>,
+    // The task, where another one's event made the room. That event can admit
+    // several, each under its own IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     pub worker: Worker,
     pub class: Complexity,
     pub choice: Result<Recommendation, String>,
@@ -448,8 +458,15 @@ impl Step {
         self.replay.unwrap_or(self.trigger)
     }
 
+    fn key(&self) -> String {
+        match &self.scope {
+            Some(scope) => format!("{}-{scope}", self.trigger),
+            None => self.trigger.to_string(),
+        }
+    }
+
     pub fn id(&self) -> String {
-        format!("route-{}", self.trigger)
+        format!("route-{}", self.key())
     }
     fn about(&self) -> About {
         About {
@@ -492,7 +509,7 @@ impl Step {
         let t = &self.worker.task;
         let text = format!("[coord] Assign {}#{}", t.repo, t.issue);
         Draft::new("note.assign", json!({"text":text,"class":self.class}))
-            .id(format!("assign-{}", self.trigger))
+            .id(format!("assign-{}", self.key()))
             .about(about)
     }
 }

@@ -1,0 +1,260 @@
+//! Refuse named Unix sockets (hgl-ai#3001). Landlock below ABI 9 does not restrict
+//! connecting to one, so a run could ask the user's systemd, or any other daemon of the
+//! login, to start a process outside the sandbox and the cap. A filter cannot see a
+//! socket's path, so every one is refused until hgl-ai#3096, unless the run asks for
+//! sockets below one directory: `broker` then makes each call that names one. The
+//! `source` profile has no socket of any family, and so no network (hgl-ai#3097).
+//!
+//! Each refusal is an error to the caller, never a signal. Connected stream pairs stay.
+//! A datagram pair does not: either end can still send to any named datagram socket.
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+
+/// What sockets a run may make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sockets {
+    /// The network's, and connected pairs.
+    Network,
+    /// Those, and named ones below the directory that `broker` serves.
+    Asked,
+    /// None, of any family.
+    None,
+}
+
+const AF_UNIX: u32 = libc::AF_UNIX as u32;
+const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
+const DENIED: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
+// What a kernel that has io_uring turned off answers. Its users then go on without it.
+const NO_RING: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+const NO_CALL: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+
+// The system calls that make a socket, by the number each call form gives them.
+struct Calls {
+    socket: u32,
+    socketpair: u32,
+    io_uring_setup: u32,
+    seccomp: u32,
+    bind: u32,
+    connect: u32,
+    sendto: u32,
+    sendmsg: u32,
+    sendmmsg: u32,
+    // The 32-bit call that takes its arguments from memory, where a filter cannot look.
+    socketcall: Option<u32>,
+}
+
+const NATIVE: Calls = Calls {
+    socket: libc::SYS_socket as u32,
+    socketpair: libc::SYS_socketpair as u32,
+    io_uring_setup: libc::SYS_io_uring_setup as u32,
+    seccomp: libc::SYS_seccomp as u32,
+    bind: libc::SYS_bind as u32,
+    connect: libc::SYS_connect as u32,
+    sendto: libc::SYS_sendto as u32,
+    sendmsg: libc::SYS_sendmsg as u32,
+    sendmmsg: libc::SYS_sendmmsg as u32,
+    socketcall: None,
+};
+
+#[cfg(target_arch = "x86_64")]
+const ARCH: Option<u32> = Some(0xc000_003e);
+#[cfg(target_arch = "aarch64")]
+const ARCH: Option<u32> = Some(0xc000_00b7);
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const ARCH: Option<u32> = None;
+
+// A 64-bit x86 process can make 32-bit calls too. Elsewhere other forms are refused whole.
+#[cfg(target_arch = "x86_64")]
+const COMPAT: Option<(u32, Calls)> = Some((
+    0x4000_0003,
+    Calls {
+        socket: 359,
+        socketpair: 360,
+        io_uring_setup: 425,
+        seccomp: 354,
+        bind: 361,
+        connect: 362,
+        sendto: 369,
+        sendmsg: 370,
+        sendmmsg: 345,
+        socketcall: Some(102),
+    },
+));
+#[cfg(not(target_arch = "x86_64"))]
+const COMPAT: Option<(u32, Calls)> = None;
+
+const fn op(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    }
+}
+const fn load(offset: usize) -> libc::sock_filter {
+    op(
+        libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+        offset as u32,
+        0,
+        0,
+    )
+}
+const fn ret(value: u32) -> libc::sock_filter {
+    op(libc::BPF_RET | libc::BPF_K, value, 0, 0)
+}
+// Go on when equal, else skip `other` instructions.
+const fn equal(value: u32, other: u8) -> libc::sock_filter {
+    op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, value, 0, other)
+}
+// The low half of an argument; the kernel ignores the rest of an `int`. Little-endian.
+const fn arg(n: usize) -> libc::sock_filter {
+    load(std::mem::offset_of!(libc::seccomp_data, args) + 8 * n)
+}
+
+fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
+    let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, nr))];
+    if cfg!(target_arch = "x86_64") {
+        // The x32 form: native calls with this bit in the number.
+        let x32 = op(
+            libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K,
+            0x4000_0000,
+            0,
+            1,
+        );
+        f.extend([x32, ret(NO_CALL)]);
+    }
+    f.extend([equal(form.io_uring_setup, 1), ret(NO_RING)]);
+    if let Some(nr) = form.socketcall {
+        f.extend([equal(nr, 1), ret(DENIED)]);
+    }
+    if allow == Sockets::None {
+        for nr in [form.socket, form.socketpair] {
+            f.extend([equal(nr, 1), ret(DENIED)]);
+        }
+        f.push(ret(ALLOW));
+        return f;
+    }
+    if allow == Sockets::Asked {
+        // The address is in memory, behind another pointer. These would have to be made
+        // by the supervisor whole, for every socket, to check it.
+        for nr in [form.sendmsg, form.sendmmsg] {
+            f.extend([equal(nr, 1), ret(DENIED)]);
+        }
+        // A listener of the run's own could answer in place of the supervisor's.
+        let flag = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER as u32;
+        let listens = op(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, flag, 0, 1);
+        f.extend([
+            equal(form.seccomp, 4),
+            arg(1),
+            listens,
+            ret(DENIED),
+            ret(ALLOW),
+        ]);
+        if form.socket == NATIVE.socket {
+            f.push(ret(ALLOW));
+            return f;
+        }
+        // The supervisor serves the native calls only.
+        for nr in [form.bind, form.connect, form.sendto] {
+            f.extend([equal(nr, 1), ret(DENIED)]);
+        }
+    }
+    f.extend([
+        equal(form.socket, 4),
+        arg(0),
+        equal(AF_UNIX, 1),
+        ret(DENIED),
+        ret(ALLOW),
+    ]);
+    // The type without its flags.
+    let kind = op(libc::BPF_ALU | libc::BPF_AND | libc::BPF_K, 0xf, 0, 0);
+    f.extend([
+        equal(form.socketpair, 7),
+        arg(1),
+        kind,
+        equal(libc::SOCK_STREAM as u32, 1),
+        ret(ALLOW),
+        equal(libc::SOCK_SEQPACKET as u32, 1),
+        ret(ALLOW),
+        ret(DENIED),
+    ]);
+    f.push(ret(ALLOW));
+    f
+}
+
+fn arch() -> io::Result<u32> {
+    ARCH.ok_or_else(|| io::Error::other("no socket filter for this architecture"))
+}
+
+/// The filter, or an error on an architecture it is not written for. With
+/// [`Sockets::Asked`], [`addresses`] must be in force too.
+pub(super) fn sockets(allow: Sockets) -> io::Result<Vec<libc::sock_filter>> {
+    let arch = arch()?;
+    let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, arch))];
+    for (arch, form) in std::iter::once((arch, NATIVE)).chain(COMPAT) {
+        let body = calls(&form, allow);
+        f.push(equal(arch, body.len() as u8));
+        f.extend(body);
+    }
+    f.push(ret(NO_CALL));
+    Ok(f)
+}
+
+/// Hand each native call that takes an address to the supervisor. A send without one goes
+/// on: its socket is connected, and that was checked.
+pub(super) fn addresses() -> io::Result<Vec<libc::sock_filter>> {
+    let ask = ret(libc::SECCOMP_RET_USER_NOTIF);
+    let address = std::mem::offset_of!(libc::seccomp_data, args) + 8 * 4;
+    let none = op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 1, 0);
+    Ok(vec![
+        load(std::mem::offset_of!(libc::seccomp_data, arch)),
+        equal(arch()?, 11),
+        load(std::mem::offset_of!(libc::seccomp_data, nr)),
+        equal(NATIVE.bind, 1),
+        ask,
+        equal(NATIVE.connect, 1),
+        ask,
+        equal(NATIVE.sendto, 5),
+        // Both halves of the pointer.
+        load(address),
+        equal(0, 2),
+        load(address + 4),
+        none,
+        ask,
+        ret(ALLOW),
+    ])
+}
+
+/// Install the filter on the calling thread, which must already have no_new_privs.
+pub(super) fn install(filter: &[libc::sock_filter]) -> io::Result<()> {
+    set(filter, 0).map(drop)
+}
+
+/// The same, and return the descriptor on which its questions come. It closes at exec.
+pub(super) fn install_listener(filter: &[libc::sock_filter]) -> io::Result<OwnedFd> {
+    let flags =
+        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+    let fd = set(filter, flags)?;
+    // SAFETY: the kernel returned a new descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn set(filter: &[libc::sock_filter], flags: libc::c_ulong) -> io::Result<libc::c_long> {
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    // SAFETY: the kernel copies the program, which stays live for the call.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            flags,
+            &program,
+        )
+    };
+    if done < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(done)
+}

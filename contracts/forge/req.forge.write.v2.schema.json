@@ -1,0 +1,328 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "req.forge.write, v2 (hgl-ai#2752): one write that records no event. The five writes of v1 are here unchanged, with their results, and two are added for the operator's command line alone: set_dependency and remove_dependency, a wait of issue A on issue B. v1 stays while a sender sends it. v2's ForgeWrite methods (crates/forge/src/forge/write.rs) are create_issue (NewIssue), post_comment_unless_declined, add_label, remove_label and rename_label; it only reads a wait (intake_dependencies, crates/forge/src/forge/forgejo.rs), so the two are new. A label that lowers a change's risk tier is written only at the owner's word. The reply is on the envelope's id: `done`, once the write was read back from the forge, with forge-write-result.v1 as its `value`; or `refused`, with the reason. There is no `accepted` before either. Checks that the schema cannot state. The sender: contracts/forge/hub.toml grants the subject, whatever the version or the op, to a bridge, release and the operator. Before it looks up a key or writes anything, the adaptor takes the sender that the hub proved: set_dependency and remove_dependency are the operator's alone, and are refused from release and from a bridge for each of its roles, the controller's too, whatever the body or the envelope's role claims. The key: the first request under it binds it to that sender, the op and the whole body. Under another request id the same sender, op and body are the same write: it is not made again. Any other sender, op or body under the key is refused, and nothing is written. After a lost reply or a restart the adaptor reads the forge and answers from what it finds. A set asked again after a later remove therefore does not bring the wait back; its reply says that the wait is not there. A new set takes a new key. An issue does not wait on itself. Taking a wait off never clears the label `blocked`.",
+  "oneOf": [
+    {
+      "type": "object",
+      "description": "v2's NewIssue.",
+      "properties": {
+        "op": {
+          "const": "create_issue"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "title": {
+          "type": "string",
+          "description": "The title. Unchecked in v2."
+        },
+        "body": {
+          "type": "string",
+          "description": "Markdown. Unchecked in v2."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "description": "A label's name. Unchecked in v2's create_issue."
+          }
+        },
+        "first_attempt": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{3}|\\.[0-9]{6}|\\.[0-9]{9})?Z$",
+          "description": "v2's NewIssue.first_attempt, a DateTime<Utc>: a time at or before the first attempt, so that a retry finds what an attempt made (crates/forge/src/forge/forgejo/write.rs, create_issue). RFC 3339 in UTC with Z, as the forge's times."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "title",
+        "body",
+        "first_attempt"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's post_comment_unless_declined.",
+      "properties": {
+        "op": {
+          "const": "post_comment"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "body": {
+          "type": "string",
+          "description": "Markdown. Unchecked in v2."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "body"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's add_label.",
+      "properties": {
+        "op": {
+          "const": "add_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A label's name. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "label"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's remove_label.",
+      "properties": {
+        "op": {
+          "const": "remove_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The issue or pull request number."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A label's name. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "thread": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "The thread of the owner's direction for a label that lowers the risk tier, as common's override.v1 has a thread."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "number",
+        "label"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "v2's rename_label (crates/forge/src/forge/write.rs:316): renames the label object in the repository, keeping what carries it (the label migration, crates/gh/src/labels.rs:51; #2392).",
+      "properties": {
+        "op": {
+          "const": "rename_label"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v2's NewIssue key rule (key_marker, crates/forge/src/forge/github/write.rs:74)."
+        },
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+          "description": "A repository name: v2's check_repo."
+        },
+        "from": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The label's name now. Not empty: v2's label_segment (crates/forge/src/forge/github/write.rs:38), with no length bound (Forgejo's label_name allows 255)."
+        },
+        "to": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Its new name. Not empty: v2's label_name (crates/forge/src/forge/forgejo/write.rs:35), with no length bound (it allows 255)."
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "repo",
+        "from",
+        "to"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added; the operator's alone: issue A (`issue`) waits on issue B (`waits_on`).",
+      "properties": {
+        "op": {
+          "const": "set_dependency"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v1's rule. Bound to the sender, the op and both issues."
+        },
+        "issue": {
+          "type": "object",
+          "description": "A: the issue that waits.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue number."
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        },
+        "waits_on": {
+          "type": "object",
+          "description": "B: the issue that it waits on. It can be in another repository, with the same number as A.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue number."
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "issue",
+        "waits_on"
+      ]
+    },
+    {
+      "type": "object",
+      "description": "Added; the operator's alone: issue A no longer waits on issue B. It clears no `blocked`.",
+      "properties": {
+        "op": {
+          "const": "remove_dependency"
+        },
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._:/-]{1,128}$",
+          "description": "The write's key, so it happens once: v1's rule. Bound to the sender, the op and both issues."
+        },
+        "issue": {
+          "type": "object",
+          "description": "A: the issue that waits.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue number."
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        },
+        "waits_on": {
+          "type": "object",
+          "description": "B: the issue that it waits on. It can be in another repository, with the same number as A.",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$",
+              "description": "A repository name: v2's check_repo."
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The issue number."
+            }
+          },
+          "required": [
+            "repo",
+            "number"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "key",
+        "issue",
+        "waits_on"
+      ]
+    }
+  ]
+}

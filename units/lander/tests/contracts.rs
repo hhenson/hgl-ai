@@ -98,20 +98,32 @@ fn withdrawal_matches_the_original_request_even_after_a_retry() {
 }
 
 #[test]
-fn only_the_front_begins_and_a_lost_response_freezes_it() {
+fn one_attempt_at_a_time_and_a_lost_response_freezes_the_queue() {
     let mut q = queue();
     let mut m = request();
     m.env.id = "another".into();
     let front = q.asks()[0].clone();
-    assert!(q.apply(&m, intake()).is_err());
+    let not_now = |e: anyhow::Error| e.is::<hgl_ai_lander::queue::NotNow>();
+    assert!(not_now(q.apply(&m, intake()).unwrap_err()));
+    // The push can end the entry of the other task, so this is not judged yet.
+    let mut rebound = m.clone();
+    rebound.env.about.as_mut().unwrap().issue = Some(9999);
+    assert!(not_now(q.apply(&rebound, intake()).unwrap_err()));
     q.settle(&front, false).unwrap();
+    assert!(!not_now(q.clone().apply(&rebound, intake()).unwrap_err()));
     q.apply(&m, intake()).unwrap();
     assert_eq!(q.asks()[0].revision, 5);
     assert_eq!(q.asks()[0].request, front.request);
     assert_eq!(q.asks()[0].asked_at, front.asked_at);
     assert!(q.begin(&front).is_err());
-    assert!(q.begin(&q.asks()[1].clone()).is_err());
+    // A later entry with its evidence passes one that waits.
+    let mut passed = q.clone();
+    let later = passed.begin(&q.asks()[1].clone()).unwrap();
+    assert!(passed.begin(&q.asks()[0].clone()).is_err());
+    assert_eq!(passed.settle(&later, true).unwrap(), Settlement::Landed);
+    assert_eq!(passed.asks(), &q.asks()[..1]);
     q.begin(&q.asks()[0].clone()).unwrap();
+    assert!(q.begin(&q.asks()[1].clone()).is_err());
     let active = q.asks()[0].clone();
     q.settle(&active, true).unwrap();
     assert!(q.settle(&active, true).is_err());
@@ -887,4 +899,16 @@ fn saved_targets_allow_only_positive_numbers_even_for_spent_ids() {
             }
         }
     }
+}
+
+#[test]
+fn an_id_reused_for_another_head_is_not_the_accepted_ask() {
+    let mut q = Queue::new("hgl-ai").unwrap();
+    let first = request();
+    q.apply(&first, intake()).unwrap();
+    let mut other = first.clone();
+    other.place.seq += 1;
+    other.env.about.as_mut().unwrap().head = Some("e".repeat(40));
+    assert!(q.apply(&other, intake()).is_err());
+    assert!(q.accepted(&first) && !q.accepted(&other));
 }

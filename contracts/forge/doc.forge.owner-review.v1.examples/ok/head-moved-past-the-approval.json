@@ -1,0 +1,32 @@
+{
+  "repo": "demo",
+  "pr": 40,
+  "state": "read",
+  "read": {
+    "refresh": {
+      "id": "rv-0025",
+      "through": 530,
+      "causes": [
+        "event"
+      ]
+    },
+    "head": "b2e14d6c8f0a3b5c7d9e1f2a4b6c8d0e2f3a5b71",
+    "visit": {
+      "by": "push",
+      "push": 86
+    },
+    "decision": {
+      "state": "decided",
+      "review": 10,
+      "verdict": "approved",
+      "dismissed": false,
+      "commit": "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60",
+      "author": {
+        "id": 8,
+        "login": "Owner",
+        "owner": true
+      },
+      "at": "2026-12-22T08:10:00Z"
+    }
+  }
+}

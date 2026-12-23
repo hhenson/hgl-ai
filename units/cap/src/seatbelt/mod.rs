@@ -25,6 +25,9 @@ pub enum Role {
     /// The builder's dependency fetch (hgl-ai#555): network, the checkout read only,
     /// and writes to the fetch cache and its own scratch only.
     Fetch,
+    /// A recipe source's listing and extraction (hgl-ai#3097): its run directory, read
+    /// and write, and no network.
+    Source,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -72,6 +75,7 @@ impl Role {
             Self::Seat => "seat",
             Self::BuilderStep => "builder-step",
             Self::Fetch => "fetch",
+            Self::Source => "source",
         }
     }
 }
@@ -192,8 +196,9 @@ impl Launch {
             home_dir,
             profile: format!(
                 "{}\n{}\n",
-                // The fetch composes its own base, not common.sb (invariants B).
-                if role == Role::Fetch {
+                // The fetch composes its own base, not common.sb (invariants B). The
+                // extraction needs no more than that.
+                if matches!(role, Role::Fetch | Role::Source) {
                     part!("fetch-base")
                 } else {
                     part!("common")
@@ -202,6 +207,7 @@ impl Launch {
                     Role::Seat => part!("role-seat"),
                     Role::BuilderStep => part!("role-builder-step"),
                     Role::Fetch => part!("role-fetch"),
+                    Role::Source => part!("role-source"),
                 }
             ),
             final_rules: format!(
@@ -657,6 +663,7 @@ mod tests {
                 Role::Seat => Network::Seat(5123),
                 Role::BuilderStep => Network::Local(3918),
                 Role::Fetch => Network::Fetch,
+                Role::Source => Network::None,
             },
             mode,
             root,
@@ -747,6 +754,27 @@ mod tests {
                 .final_rules
                 .contains("(deny network-outbound (remote ip \"localhost:*\"))")
         );
+    }
+
+    #[test]
+    fn a_source_writes_its_run_directory_and_has_no_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = fixture(dir.path(), Role::Source, Mode::MultiUser);
+        let text = format!("{}\n{}", run.profile, run.final_rules);
+        let rules: Vec<_> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(';'))
+            .collect();
+        let rules = rules.join("\n");
+        assert!(rules.contains("(deny default)"));
+        assert!(rules.contains(r#"(allow file-read* file-write* (subpath (param "WORK")))"#));
+        // No rule for the network but the one that denies all of it.
+        assert_eq!(rules.matches("network").count(), 1);
+        assert!(rules.contains("(deny network*)"));
+        for other in [part!("common"), part!("role-fetch"), part!("net-local")] {
+            assert!(!text.contains(other));
+        }
+        assert!(text.contains(part!("deny-last")));
     }
 
     // The last matching rule wins, so every .git denial follows every grant.

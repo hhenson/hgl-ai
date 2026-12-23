@@ -24,6 +24,8 @@ use crate::lock::LandLock;
 use crate::tier::LANDING_REPO as REPO;
 use crate::{Result, Settings, invalid};
 
+mod issue;
+
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::Macos];
 const DAY: i64 = 86_400;
 
@@ -80,6 +82,9 @@ struct Request {
     started_at: Option<String>,
     status: BuildStatus,
     refusal: Option<String>,
+    /// The failure is on the repository's nightly issue.
+    #[serde(default)]
+    on_issue: bool,
 }
 
 impl Batch {
@@ -271,6 +276,7 @@ impl Request {
             started_at: None,
             status,
             refusal,
+            on_issue: false,
         }
     }
 
@@ -329,6 +335,23 @@ impl Request {
             let Some(last) = last else { return Ok(None) };
             from = last + 1;
         }
+    }
+
+    /// State a failure of the farm's own nightly on its issue. `true`: done now.
+    async fn state_failure(&mut self, bus: &Bus, s: &Settings, due: i64) -> Result<bool> {
+        let Some(seq) = self.delivery.filter(|_| self.owes_issue()) else {
+            return Ok(false);
+        };
+        let Some(run) = self.completion(bus, seq).await? else {
+            return Ok(false);
+        };
+        issue::report(bus, s, &run, due).await?;
+        self.on_issue = true;
+        Ok(true)
+    }
+
+    fn owes_issue(&self) -> bool {
+        self.job.repo == REPO && self.status == BuildStatus::Fail && !self.on_issue
     }
 
     // A mutable run can tell us that work started. Require a protected receipt
@@ -562,11 +585,19 @@ async fn check_repo(
         let mut changed = false;
         for request in &mut batch.requests {
             changed |= request.refresh(bus).await?;
+            // The alert goes out whether the forge answers or not; the next check tries again.
+            match request.state_failure(bus, s, due).await {
+                Ok(stated) => changed |= stated,
+                Err(e) => tracing::warn!("stating a red nightly on its issue: {e}"),
+            }
         }
         if changed {
             batch.save(bus, *rev).await?;
         }
-        pending = batch.requests.iter().any(|r| !r.status.is_final())
+        pending = batch
+            .requests
+            .iter()
+            .any(|r| !r.status.is_final() || r.owes_issue())
             && now - due < hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
     }
     out.extend(findings(

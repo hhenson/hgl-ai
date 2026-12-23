@@ -1,0 +1,29 @@
+{
+  "env": {
+    "id": "01JFH000000000000000000201",
+    "kind": "req.builder.run",
+    "v": 2,
+    "time": "20261218T164107Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl_std",
+      "pr": 61,
+      "head": "3c1d5e7f90a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9"
+    },
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.lander.201"
+  },
+  "body": {
+    "id": "20261223-091500-5e7d31",
+    "repo": "hgl_std",
+    "head": "3c1d5e7f90a2b4c6d8e0f1a3b5c7d9e1f3a5b7c9",
+    "base": "8b6a4c2e0f1d3b5a7c9e8f6d4b2a0c1e3f5d7b9a",
+    "issue": 61,
+    "full": true,
+    "requester": "lander",
+    "purpose": "gate",
+    "unit": "repository",
+    "platform": "linux",
+    "arch": "x86_64"
+  }
+}

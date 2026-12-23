@@ -5,6 +5,7 @@ use hgl_ai_kit::{Answer, Running, clock::ScriptedClock};
 use std::{fs, path::Path};
 
 mod admission;
+mod away;
 mod election;
 #[cfg(feature = "integration")]
 use crate::integration::examples;
@@ -12,6 +13,7 @@ use crate::integration::examples;
 #[path = "../../../tests/support/examples.rs"]
 mod examples;
 mod placement;
+mod repository;
 
 const RECIPE: &str = "repo='demo'\nunit='demo'\n[[step]]\nname='lint'\nrun='true'\n";
 const LINUX: &str = "host-a";
@@ -58,8 +60,9 @@ impl Site {
         .on_platform(serde_json::from_value(here["platform"].clone()).unwrap());
         lane.exec = Arc::new(local.recorded().unwrap());
         lane.arch = here["arch"].as_str().unwrap().into();
-        fs::create_dir(lane.cfg.root.join("placement")).unwrap();
-        fs::write(lane.cfg.root.join("placement/demo"), RECIPE).unwrap();
+        fs::create_dir_all(lane.cfg.installed_recipes("demo")).unwrap();
+        fs::write(lane.cfg.installed_recipes("demo").join("demo"), RECIPE).unwrap();
+        sign(h.as_ref(), host).await;
         Self {
             h,
             worker: Worker::new(lane),
@@ -91,6 +94,17 @@ impl Site {
         .await
         .unwrap();
     }
+}
+
+/// A builder that runs, where a test needs no more of it.
+async fn up(memory: &MemoryHub, host: &str) {
+    let h = memory.connect(&format!("builder.{host}"));
+    sign(&h, host).await;
+}
+
+async fn sign(h: &dyn Hub, host: &str) {
+    let holds = crate::waits::Waits::default().alive_for;
+    alive::beat(h, host, 0, holds, true).await.unwrap();
 }
 
 fn ready(id: &str) -> Draft {
@@ -246,6 +260,7 @@ async fn pinned_copy_reaches_only_its_own_host() {
 async fn placement_combines_pins_cpu_sdk_load_and_change_affinity() {
     let (memory, _) = fleet();
     let site = Site::new(&memory, LINUX).await;
+    up(&memory, MAC).await;
     let mut cfg = site.worker.lane.cfg.clone();
     let peer = cfg.peers.get_mut(MAC).unwrap();
     peer.platform = Platform::Linux;
@@ -268,7 +283,7 @@ async fn placement_combines_pins_cpu_sdk_load_and_change_affinity() {
     assert_eq!(select(b.clone()).await.as_deref(), Some(MAC));
     b.as_object_mut().unwrap().remove("arch");
     fs::write(
-        worker.lane.cfg.root.join("placement/demo"),
+        worker.lane.cfg.installed_recipes("demo").join("demo"),
         format!("{RECIPE}needs=['sdk:compiler']\n"),
     )
     .unwrap();
@@ -283,7 +298,11 @@ async fn placement_combines_pins_cpu_sdk_load_and_change_affinity() {
             .is_err()
     );
     b.as_object_mut().unwrap().remove("host");
-    fs::write(worker.lane.cfg.root.join("placement/demo"), RECIPE).unwrap();
+    fs::write(
+        worker.lane.cfg.installed_recipes("demo").join("demo"),
+        RECIPE,
+    )
+    .unwrap();
     assert_eq!(select(b.clone()).await.as_deref(), Some(MAC));
     b.as_object_mut().unwrap().remove("tree");
     b.as_object_mut().unwrap().remove("platform");
@@ -547,7 +566,8 @@ async fn a_different_revision_cannot_veto_a_new_step_or_landed_platform() {
     assert_eq!(select(body.clone()).await.as_deref(), Some(LINUX));
     let placement = site.worker.lane.cfg.root.join("placement");
     let stale = format!("{RECIPE}platforms=['macos']\n");
-    fs::write(placement.join("demo"), &stale).unwrap();
+    let installed = site.worker.lane.cfg.installed_recipes("demo");
+    fs::write(installed.join("demo"), &stale).unwrap();
     let mut artifact = ready(SECOND).body;
     artifact["purpose"] = "artifact".into();
     assert_eq!(select(artifact.clone()).await.as_deref(), Some(LINUX));
@@ -617,7 +637,7 @@ async fn release_follows_complete_inputs_even_on_a_draining_peer() {
     let pair = second_linux(&other, &linux).await;
     let dir = pair.lane.cfg.root.join("placement");
     fs::write(
-        dir.join("release"),
+        pair.lane.cfg.installed_recipes("demo").join("release"),
         RECIPE.replace("unit='demo'", "unit='release'"),
     )
     .unwrap();
@@ -801,7 +821,7 @@ mod execution {
             .unwrap();
         fs::remove_dir(&local).unwrap();
         for worker in [&pair, &linux.worker] {
-            worker.lane.refresh_recipe("release").unwrap();
+            worker.lane.refresh_recipe("demo", "release").unwrap();
         }
         assert_eq!(
             pair.select(other.h.as_ref(), &b, None, None)
@@ -825,7 +845,11 @@ mod execution {
             .validate_local(h, &r["asked"], None)
             .await
             .unwrap();
-        let job = linux.worker.prepare(h, &r).await.unwrap();
+        let job = linux
+            .worker
+            .prepare(h, &r, &Default::default())
+            .await
+            .unwrap();
         assert_eq!(job.packed[0]["build"], FIRST);
         linux.worker.free(&job.tree_key, SECOND).await.unwrap();
     }
@@ -1298,5 +1322,138 @@ mod execution {
                     .all(|s| s.subject != "evt.builder.not_run")
             );
         }
+    }
+
+    /// hgl-ai#3507: deploy could never verify the program of such a pass.
+    #[tokio::test]
+    async fn a_landed_pass_from_before_the_commit_stamp_is_built_again_once() {
+        let repo = tempfile::tempdir().unwrap();
+        origin(repo.path());
+        let recipe = RECIPE.replace("repo='demo'", "repo='hgl-ai'").replace(
+            "true",
+            "echo $HGL_AI_BUILD_COMMIT >> $HGL_AI_BUILD_DIR/stamps",
+        );
+        fs::write(repo.path().join("units/demo/recipe.toml"), &recipe).unwrap();
+        git(repo.path(), &["commit", "-am", "recipe"]);
+        let version = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["commit", "--allow-empty", "-m", "landed"]);
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        fs::write(
+            site.worker
+                .lane
+                .cfg
+                .installed_recipes("hgl-ai")
+                .join("demo"),
+            &recipe,
+        )
+        .unwrap();
+        site.checkout_for(repo.path(), "hgl-ai", false);
+        let h = site.h.as_ref();
+        let mut event = landed(&head);
+        event.env.about.as_mut().unwrap().repo = Some("hgl-ai".into());
+        event.body["units"][0]["platforms"] = json!(["linux-x86_64"]);
+        site.worker.handle(site.h.clone(), &event).await.unwrap();
+        site.worker.drained().await;
+        let rows = records(h).await.unwrap();
+        let [first] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(first["status"], "pass", "{first}");
+        assert_eq!(first["stamp"], version.as_str());
+
+        // Leave it as an older builder did: no stamp in the inputs or the record.
+        let old_id = first["id"].as_str().unwrap().to_owned();
+        let mut old = first.clone();
+        old.as_object_mut().unwrap().remove("stamp");
+        old["fingerprint"] = CLAIM.into();
+        old["work_key"] = "unstamped".into();
+        owner::replace(h, &key(&old_id), old.clone()).await.unwrap();
+        owner::replace(
+            h,
+            first["fingerprint"].as_str().unwrap(),
+            json!({"id":THIRD}),
+        )
+        .await
+        .unwrap();
+        let mut gone = record(THIRD, "not-run");
+        gone["published"] = true.into();
+        h.doc_create(&key(THIRD), gone).await.unwrap();
+        // The landing alone keeps the saved result.
+        site.worker.handle(site.h.clone(), &event).await.unwrap();
+        site.worker.drained().await;
+        assert_eq!(get(h, &old_id).await.unwrap().value, old);
+
+        // The builder stops between the replacement and the new build.
+        let next = site.worker.replace_unstamped(h, &old_id, &[]).await;
+        let by = next.unwrap().unwrap()["id"].as_str().unwrap().to_owned();
+        assert_eq!(get(h, &old_id).await.unwrap().value["replaced"]["by"], by);
+        assert!(h.doc_get(&key(&by)).await.unwrap().is_none());
+        for _ in 0..2 {
+            site.worker.reconcile_runs(site.h.clone()).await.unwrap();
+            site.worker.handle(site.h.clone(), &event).await.unwrap();
+            site.worker.drained().await;
+        }
+        let new = get(h, &by).await.unwrap().value;
+        assert_eq!(new["status"], "pass", "{new}");
+        assert_eq!(new["stamp"], version.as_str());
+        assert_eq!(new["asked"], old["asked"]);
+        assert_eq!(new["retry_of"], old_id.as_str());
+        assert!(new["reused"].is_null(), "{new}");
+        let stamps = || fs::read_to_string(site.root.path().join("build/stamps")).unwrap();
+        assert_eq!(stamps(), format!("{version}\n{version}\n"));
+        assert_eq!(records(h).await.unwrap().len(), 3);
+
+        // Deploy asks for a retry of what it had chosen. It gets the same work.
+        let saved = get(h, &old_id).await.unwrap().value;
+        let again = site.worker.again(site.h.clone(), &event, &saved, "again");
+        let again = again.await.unwrap().value.unwrap();
+        site.worker.drained().await;
+        let again = get(h, again["id"].as_str().unwrap()).await.unwrap().value;
+        assert_eq!(again["reused"]["from"], by, "{again}");
+        assert_eq!(again["stamp"], version.as_str());
+        let built = memory.stored();
+        let built = built.iter().filter(|s| s.subject == "evt.builder.built");
+        let bodies: Vec<_> = built.map(|s| s.decode().unwrap().body).collect();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies.iter().all(|b| b["stamp"].is_null()));
+    }
+
+    /// The gate made it, so its work stays in force for the gate.
+    #[tokio::test]
+    async fn an_unstamped_restatement_of_a_gate_can_be_retried() {
+        let (memory, _) = fleet();
+        let site = Site::new(&memory, LINUX).await;
+        site.control("draining").await;
+        let h = site.h.as_ref();
+        let mut gate = record(FIRST, "pass");
+        let mut body = ready(SECOND).body;
+        body["repo"] = "hgl-ai".into();
+        body["purpose"] = "artifact".into();
+        let mut old = record(SECOND, "pass");
+        for r in [&mut gate, &mut old] {
+            r["repo"] = "hgl-ai".into();
+            r["published"] = true.into();
+        }
+        gate["purpose"] = "gate".into();
+        old["purpose"] = "artifact".into();
+        old["reused"] = json!({"from":FIRST,"host":LINUX,"how":"pass"});
+        old["asked"] = json!({"event":{"body":body}});
+        h.doc_create(&key(FIRST), gate.clone()).await.unwrap();
+        h.doc_create(&key(SECOND), old.clone()).await.unwrap();
+        let msg = landed(&"a".repeat(40));
+        let refused = site.worker.again(site.h.clone(), &msg, &old, "again").await;
+        assert!(refused.unwrap_err().to_string().contains("still in force"));
+        for id in [FIRST, SECOND] {
+            let next = site.worker.replace_unstamped(h, id, &[]).await.unwrap();
+            assert_eq!(next.is_some(), id == SECOND);
+        }
+        assert_eq!(get(h, FIRST).await.unwrap().value, gate);
+        let old = get(h, SECOND).await.unwrap().value;
+        let again = site.worker.again(site.h.clone(), &msg, &old, "again").await;
+        again.unwrap();
+        site.worker.quiesce();
+        site.worker.drained().await;
     }
 }

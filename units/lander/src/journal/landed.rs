@@ -40,6 +40,11 @@ impl Record {
                     == platforms.len(),
             "invalid gate platforms"
         );
+        // Nothing is deployed from the unit `repository`.
+        let deployed: Vec<_> = [&self.unit]
+            .into_iter()
+            .filter(|u| u.unit != crate::plan::REPOSITORY)
+            .collect();
         let s = &self.staged;
         let body = json!({
             "merge": {
@@ -47,7 +52,7 @@ impl Record {
                 "resulting_main":s.merge,
                 "previous_main":s.main
             },
-            "units":[self.unit],
+            "units":deployed,
             "mark":"rules",
             "review":{
                 "revision":self.review.revision,
@@ -99,6 +104,7 @@ mod tests {
         };
         let head = expected.env.about.as_ref().unwrap().head.clone().unwrap();
         let record = Record {
+            nonce: "n-0001".into(),
             ask: LandAsk {
                 repo: "demo".into(),
                 pr: 34,
@@ -143,6 +149,11 @@ mod tests {
         assert_eq!(draft.id, Some(expected.env.id));
         assert_eq!(draft.about, expected.env.about);
         assert_eq!(draft.body, expected.body);
+        // As evt.lander.landed.v1.examples/ok/repository.json has it.
+        let mut record = record;
+        record.unit.unit = "repository".into();
+        record.validate("demo")?;
+        assert_eq!(record.landed()?.body["units"], json!([]));
         Ok(())
     }
 }
