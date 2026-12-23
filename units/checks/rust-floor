@@ -1,0 +1,4 @@
+# The oldest Rust that a v3 gate runs on, on every builder host (hgl-ai#3907).
+# A floor and no pin: a newer Rust passes. Raise it here to the newest release,
+# once every builder host has that release.
+1.100.0

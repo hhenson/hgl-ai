@@ -98,7 +98,7 @@ fn release_tests_run_every_test_target() {
         (
             "git_units",
             "tests/git_units",
-            &["tool:git", "step:contracts"],
+            &["tool:git", "tool:rustc", "step:contracts"],
         ),
         (
             "git_literals",

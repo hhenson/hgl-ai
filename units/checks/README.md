@@ -12,8 +12,13 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 | --- | --- |
 | `change` | `one-area`, `unit-name` |
 | `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `example-changed`, `version-in-use` |
-| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
+| `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag`, `rust-floor` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+
+`rust-floor` holds one version: the oldest Rust that a gate runs on (hgl-ai#3907). It is
+a floor and no pin, so a newer Rust passes, and it is raised to the newest release once
+every builder host has that release. `units` refuses a host whose `rustc` is older, and a
+file that states no release version; its output shows the floor and the host's version.
 
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`

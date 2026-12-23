@@ -38,7 +38,7 @@ time = "20m"
 name = "git_units"
 run = "tests/git_units"
 parser = "cargo"
-needs = ["tool:git", "step:contracts"]
+needs = ["tool:git", "tool:rustc", "step:contracts"]
 time = "20m"
 
 [[step]]

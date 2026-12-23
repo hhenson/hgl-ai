@@ -4,8 +4,8 @@
 //! lag are reported; each unit has a `recipe.toml` and a `tests.toml` of the right form.
 //! The platform and release list checks of page 5 come with the release unit.
 //!
-//! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`
-//! and `lock-lag`. v2 has no code for the first three and the last: they are new and
+//! Rules: `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`,
+//! `lock-lag` and `rust-floor` (`crate::toolchain`). v2 has no code for the first three and the last: they are new and
 //! small. `recipe` and `tests` are `crate::recipe`, copied from v2's `Recipe`;
 //! `lock-source` is `crate::locks`, moved from v2's `v3-locks`.
 
@@ -20,11 +20,16 @@ use crate::{
     options::Options,
     recipe::Recipe,
     source::{Input, Source},
+    toolchain,
 };
 
 pub fn run(ctx: &Ctx) -> Result<Done> {
     let options = Options::parse(ctx, false)?;
-    check(&Input::read(ctx, &options, false)?)?.finish()
+    let input = Input::read(ctx, &options, false)?;
+    let mut out = check(&input)?;
+    let rustc = || toolchain::host_rustc(options.root.as_deref());
+    toolchain::check(input.head.as_ref(), &rustc, &mut out)?;
+    out.finish()
 }
 
 /// `contracts/<dir>/<id>.schema.json`: the id and the directory.
