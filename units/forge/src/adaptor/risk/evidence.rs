@@ -3,7 +3,7 @@
 //! `tier_issue`, `issue_labels` and `label_history`.
 use super::{ForgejoForge, Ingress, Target, memory::Memory};
 use crate::adaptor::{normalize, record, review, sync};
-use crate::{Error, MAX_JSON, Result, fact, invalid, resp, sha_at};
+use crate::{Error, MAX_JSON, Result, fact, invalid, not_found, resp, sha_at};
 use hgl_ai_kit::{Hub, hub::is_repo};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -98,33 +98,42 @@ fn last_of(rows: &[Value]) -> Option<u64> {
         .try_fold(0, |last, row| Some(row["id"].as_u64()?.max(last)))
 }
 
-/// A timeline, and why it is not whole.
+/// A timeline, and why it is not whole. None: the forge has no such timeline.
 ///
 /// Forgejo answers `null` in the place of a reference whose comment was
 /// deleted, for good. It does so too for a record that it fails to load, and
-/// that one can be of a label. So a `null` is passed over only where a second
-/// read has it in the same places. If not, the rows of both reads come back.
-async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)> {
+/// that one can be of a label or a closing reference. So a `null` is passed
+/// over only where a second read has it in the same places. If not, the rows of
+/// both reads come back.
+async fn timeline_opt(repo: &ForgejoForge, api: &str) -> Result<Option<(Vec<Value>, Doubt)>> {
     let path = format!("{api}/timeline");
-    let list = async || repo.list("issue timeline", &path).await;
+    let list = async || repo.list_opt("issue timeline", &path).await;
     let nulls = |rows: &[Value]| {
         let rows = rows.iter().enumerate();
         rows.filter(|(_, row)| row.is_null())
             .map(|(i, _)| i)
             .collect::<Vec<_>>()
     };
-    let mut rows = list().await?;
+    let Some(mut rows) = list().await? else {
+        return Ok(None);
+    };
     let gone = nulls(&rows);
     let mut doubt = None;
     if !gone.is_empty() {
-        let again = list().await.unwrap_or_default();
+        let again = list().await.ok().flatten().unwrap_or_default();
         if nulls(&again) != gone {
             doubt = Some("a record of the history could not be read");
             rows.extend(again);
         }
         rows.retain(|row| !row.is_null());
     }
-    Ok((rows, doubt))
+    Ok(Some((rows, doubt)))
+}
+
+/// As [`timeline_opt`], where one that is not there is an error.
+async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)> {
+    let read = timeline_opt(repo, api).await?;
+    read.ok_or_else(|| not_found("issue timeline"))
 }
 
 /// What a read of a timeline for another purpose showed of it. The records can be
@@ -794,17 +803,20 @@ fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Opt
 }
 
 // The forge records a closing reference on the issue. One that is not there has none.
+// A record that could not be read may be that reference, so it refuses the read.
 async fn recorded(
     repo: &ForgejoForge,
     number: u64,
     issue: &IssueRef,
     glimpse: &mut Glimpse,
 ) -> Result<bool> {
-    let path = format!("{}/timeline", issue.api()?);
-    let Some(events) = repo.list_opt("issue timeline", &path).await? else {
+    let Some((events, doubt)) = timeline_opt(repo, &issue.api()?).await? else {
         return Ok(false);
     };
     *glimpse = Glimpse::of(&events);
+    if let Some(why) = doubt {
+        return Err(resp("issue timeline", why));
+    }
     let last = recorded_action(&events, &repo.full(&repo.repo), number)?;
     Ok(last == Some(true))
 }
