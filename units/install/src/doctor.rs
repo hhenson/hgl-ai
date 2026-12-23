@@ -160,7 +160,7 @@ pub fn readers_agree(host: &Host, s: &Settings, policy: &Policy) -> Result<()> {
 
 /// Whether the forge adaptor's user may merge into main of a repository that it
 /// watches: the rule there has no merge whitelist, or names it (#3689).
-fn main_rules(sys: &dyn System, host: &Host) -> Vec<Check> {
+fn main_rules(sys: &dyn System, host: &Host, limits: &Limits) -> Vec<Check> {
     let read = || -> Result<(toml::Table, String)> {
         let file = host.managed.read(&host.base.join("services/forge.toml"))?;
         let mut file: toml::Table = toml::from_str(&file.context("missing service file")?)
@@ -178,7 +178,10 @@ fn main_rules(sys: &dyn System, host: &Host) -> Vec<Check> {
         Ok((cfg, token))
     };
     match read() {
-        Ok((cfg, token)) => merge_rows(sys, &cfg, &token),
+        Ok((cfg, token)) => {
+            let limits = crate::limits::Limits::of_doctor(limits.command_seconds);
+            merge_rows(sys, &cfg, &token, limits)
+        }
         Err(e) => vec![unknown_rule("main rule", &e)],
     }
 }
@@ -191,7 +194,12 @@ fn unknown_rule(name: &str, e: &anyhow::Error) -> Check {
     )
 }
 
-fn merge_rows(sys: &dyn System, cfg: &toml::Table, token: &str) -> Vec<Check> {
+fn merge_rows(
+    sys: &dyn System,
+    cfg: &toml::Table,
+    token: &str,
+    limits: crate::limits::Limits,
+) -> Vec<Check> {
     let word = |key: &str| cfg.get(key).and_then(|v| v.as_str()).unwrap_or_default();
     let main = match word("main_branch") {
         "" => "main",
@@ -206,7 +214,7 @@ fn merge_rows(sys: &dyn System, cfg: &toml::Table, token: &str) -> Vec<Check> {
     {
         let repo = format!("{}/{repo}", word("owner"));
         let name = format!("{main} rule {repo}");
-        let may = crate::access::may_merge(sys, word("api_base"), token, &repo, main);
+        let may = crate::access::may_merge(sys, word("api_base"), token, &repo, main, limits);
         out.push(match may {
             Ok(Some(false)) => Check::ok(name, "the forge adaptor's user may not merge"),
             Ok(Some(true)) => Check::fail(
@@ -656,7 +664,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     checks.extend(crate::isolation::worker_checks(host, &s));
     checks.extend(crate::tools::checks(&system, host, &s));
     if s.program.contains_key("forge") {
-        checks.extend(main_rules(&system, host));
+        checks.extend(main_rules(&system, host, &s.limits));
         checks.extend(crate::worker::checks(&system, host, &s));
     }
     if s.program.contains_key("bridge") {
@@ -871,7 +879,7 @@ mod tests {
              repositories=['listed','open','bare','down']",
         )
         .unwrap();
-        let rows = merge_rows(&Forge, &cfg, "tok9");
+        let rows = merge_rows(&Forge, &cfg, "tok9", Default::default());
         use hgl_ai_kit::Level;
         let levels: Vec<_> = rows.iter().map(|c| c.level).collect();
         assert_eq!(levels, [Level::Ok, Level::Fail, Level::Fail, Level::Warn]);

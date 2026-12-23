@@ -87,6 +87,15 @@ impl Cmd {
         self.time_limit = Limit::Own(limit);
         self
     }
+    /// Its own time limit, if it has one, and the bytes that it may answer.
+    #[cfg(test)]
+    pub fn limits(&self) -> (Option<Duration>, u64) {
+        let own = match self.time_limit {
+            Limit::Usual => None,
+            Limit::Own(own) => own,
+        };
+        (own, self.output_limit)
+    }
     /// Read this process's terminal (see [`Input::Terminal`]).
     pub fn terminal(mut self) -> Self {
         self.input = Input::Terminal;
@@ -197,6 +206,11 @@ impl Cmd {
 pub trait System {
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
 }
+impl<S: System + ?Sized> System for &S {
+    fn run(&self, cmd: &Cmd) -> io::Result<Output> {
+        (**self).run(cmd)
+    }
+}
 pub struct DryRun;
 impl System for DryRun {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
@@ -229,7 +243,7 @@ pub struct Within<'a, S: System = RealSystem> {
     pub system: S,
     pub limit: Duration,
     pub setting: &'static str,
-    pub expired: &'a RefCell<Vec<String>>,
+    pub expired: Option<&'a RefCell<Vec<String>>>,
 }
 impl<S: System> System for Within<'_, S> {
     fn run(&self, cmd: &Cmd) -> io::Result<Output> {
@@ -244,7 +258,9 @@ impl<S: System> System for Within<'_, S> {
                 "{program} ran out of time after {seconds} s ({})",
                 self.setting
             );
-            self.expired.borrow_mut().push(why.clone());
+            if let Some(expired) = self.expired {
+                expired.borrow_mut().push(why.clone());
+            }
             return Err(io::Error::new(io::ErrorKind::TimedOut, why));
         }
         Ok(out)
@@ -295,8 +311,15 @@ async fn run_child(cmd: &Cmd) -> io::Result<Output> {
             ..Output::default()
         }),
         other => {
-            let _ = child.start_kill();
-            child.wait().await?;
+            // `runuser` passes this on to what it started. A kill would leave that running.
+            if let Some(pid) = child.id() {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            let grace = hgl_ai_kit::adaptor::proc::Limits::default().kill_grace;
+            if tokio::time::timeout(grace, child.wait()).await.is_err() {
+                let _ = child.start_kill();
+                child.wait().await?;
+            }
             match other {
                 Ok(Err(e)) => Err(e),
                 _ => Ok(Output::expired()),
@@ -346,7 +369,7 @@ mod tests {
             system: Slow,
             limit: Duration::from_secs(7),
             setting: "limits.command_seconds",
-            expired: &expired,
+            expired: Some(&expired),
         };
         let why = "slow ran out of time after 7 s (limits.command_seconds)";
         let error = system.run(&Cmd::new("/bin/slow")).unwrap_err();
