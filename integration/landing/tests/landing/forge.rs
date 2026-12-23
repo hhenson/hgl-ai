@@ -30,7 +30,9 @@ fn admin(root: &Path, args: &[&str]) -> Command {
     cmd.arg("--config").arg(root.join("app.ini")).args(args);
     // The hooks find the receiver on this path, as on a forge's host.
     let path = std::env::var("PATH").unwrap();
+    // Forgejo writes Git's global configuration: that of its home, never the caller's.
     cmd.env("HOME", root)
+        .env_remove("GIT_CONFIG_GLOBAL")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("PATH", format!("{}/bin:{path}", root.display()));
     cmd

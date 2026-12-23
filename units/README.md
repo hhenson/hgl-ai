@@ -12,6 +12,7 @@ contracts/<unit>/       <id>.schema.json, <id>.examples/ok and bad, hub.toml
 kit/                    the kit: a package with its own lock file
 units/<unit>/           a unit: unit.toml, recipe.toml, tests.toml, its own manifest and lock file
 units/README.md         this file
+recipe.toml, tests.toml the unit `repository`: see "The rest of the repository"
 ci/v3-gate.sh           the gate of a v3 change, until v3's own builder and tester gate it
 ci/v3-hub-units.txt     the units that are gated on Linux only
 ```
@@ -67,6 +68,26 @@ The rules of `AGENTS.md` on real time, sleeps, polling and time-outs in tests ho
 v3 by review until `checks` counts them. v2's counts read `crates/` only, and
 `structure`'s count of `FakeGh` and `deployment-literals` leave the three v3
 directories out: `checks` takes the second over (`literals`) and the first stays open.
+
+## The rest of the repository
+
+In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
+and `contracts/`. The root `recipe.toml` lints and builds `integration/landing` and
+proves the `ci/v3-*` scripts; the root `tests.toml` runs the landing test. v2 reads
+neither file. The owner's landing settings, `units.repository.paths`, list what it covers,
+and v3 refuses every other path (hgl-ai#3546):
+
+| Path | Until v2 is retired | After |
+| --- | --- | --- |
+| `integration/`, `ci/v3-*`, `design/`, `docs/`, `units/README.md`, `README.md`, `AGENTS.md` | in the list | in the list |
+| `.gitignore`, `.gitattributes`, `LICENSE` | v2 lands them | added to the list |
+| `.cargo/`, `clippy.toml` | v2 lands them | **never in the list** |
+| the rest, such as `crates/`, `recipes/`, `packaging/`, the root `Cargo.toml` | v2 lands them | they go with v2, or the change that keeps one names its gate |
+
+Cargo and Clippy search the parent directories, so `.cargo/` and `clippy.toml` reach the
+build of every unit, and the gate of `repository` builds no unit's change. The change that
+retires v2 removes them. What a unit still needs of them moves into that unit or `kit/`
+first.
 
 ## What the gate runs
 
