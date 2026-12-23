@@ -1,6 +1,6 @@
 //! Admission from routing/cap.rs and its pending reservations. The bridge owns
 //! binding history. Only the repository cap looks at open work in state.
-use crate::{Binding, Complexity, Pool, Risk, Worker};
+use crate::{Binding, Complexity, Pool, Refusal, Risk, Worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -283,13 +283,19 @@ impl Counts {
 }
 
 impl Pool<'_> {
-    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+    /// The places that control seats hold. No end of a task frees them.
+    pub(crate) fn seats(&self) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
             if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
                 counts.add(account, model);
             }
         }
+        counts
+    }
+
+    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+        let mut counts = self.seats();
         let s = self.snapshot;
         for (w, h) in &s.workers {
             if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
@@ -321,16 +327,17 @@ impl Pool<'_> {
         &self,
         task: &Task,
         active: &BTreeSet<Task>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         if active.contains(task) {
-            return Err("task already held".into());
+            return Err(Refusal::plain("task already held"));
         }
         let limit = self
             .rules
             .tasks_in_hand
-            .ok_or("no tasks_in_hand configured")?;
+            .ok_or_else(|| Refusal::wrong("no tasks_in_hand configured"))?;
         if active.len() >= limit {
-            return Err(format!("tasks in hand: {} of {limit}", active.len()));
+            let why = format!("tasks in hand: {} of {limit}", active.len());
+            return Err(Refusal::limit(limit, why));
         }
         let repo = &task.repo;
         let Some(&limit) = self.rules.fleet.open_prs.get(repo) else {
@@ -355,7 +362,8 @@ impl Pool<'_> {
         tasks.retain(|t| !s.task_prs.get(t).is_some_and(|p| pulls.remove(p)));
         let count = open + tasks.len();
         if count >= limit {
-            return Err(format!("cap reached: {repo} {count} of {limit}"));
+            let why = format!("cap reached: {repo} {count} of {limit}");
+            return Err(Refusal::limit(limit, why));
         }
         Ok(())
     }

@@ -58,6 +58,14 @@ fn parked(p: &Player) -> usize {
     sent.filter(|m| m.body["action"] == "park").count()
 }
 
+/// What each park says that its task waits for, in order.
+pub(super) fn waits_for(p: &Player) -> Vec<Value> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["action"] == "park")
+        .map(|m| m.body["for"].clone())
+        .collect()
+}
+
 /// N is 1: the first task has its worker, and two more were refused.
 pub(super) async fn full() -> (Player, UnitToml, Ctx, Message) {
     full_with("hgl-ai").await
@@ -77,6 +85,7 @@ pub(super) async fn full_with(repo: &str) -> (Player, UnitToml, Ctx, Message) {
         assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
     }
     assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 2));
+    assert_eq!(waits_for(&p), ["room", "room"]);
     assert!(answering.findings().is_empty());
     (p, unit, ctx, m)
 }
@@ -124,6 +133,58 @@ async fn an_end_admits_the_task_that_has_waited_longest() {
         assert!(answering.findings().is_empty());
         assert_eq!(p.check_published(&unit), Vec::<String>::new());
     }
+}
+
+/// The first refusal says `room`, which keeps the task from the owner. Once
+/// that is not what it waits for, it must say so (#3886).
+#[tokio::test]
+async fn a_waiting_task_says_once_that_it_needs_the_owner_now() {
+    let (mut p, unit, ctx, _) = full().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(3);
+        for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+            a["workers"] = json!(0);
+        }
+    })
+    .await;
+    let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    let e = serde_json::to_vec(&e).unwrap();
+    for seq in [10, 10, 11] {
+        let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+        changed.env.id = format!("rules-{seq}");
+        assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+        assert_eq!(waits_for(&p), ["room", "room", "owner", "owner"], "{seq}");
+    }
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// Other rules can change what a task waits for while N stays full.
+#[tokio::test]
+async fn a_full_n_does_not_keep_an_old_word() {
+    let (mut p, unit, ctx, _) = full().await;
+    let e = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    let e = serde_json::to_vec(&e).unwrap();
+    let mut want = vec!["room", "room"];
+    for (seq, workers, word) in [(10, 0, "owner"), (11, 9, "room"), (12, 9, "")] {
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for a in r["accounts"].as_object_mut().unwrap().values_mut() {
+                a["workers"] = json!(workers);
+            }
+        })
+        .await;
+        if !word.is_empty() {
+            want.extend([word, word]);
+        }
+        let mut changed = Message::decode(&e, Place::new("EVT", seq)).unwrap();
+        changed.env.id = format!("rules-{seq}");
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+            assert_eq!(waits_for(&p), want, "{seq}");
+        }
+    }
+    assert_eq!(assigned(&p), [FIRST]);
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -179,6 +240,8 @@ async fn a_bridge_that_refuses_the_freed_room_leaves_it_to_the_next_task() {
     assert_eq!(dispatch().handle(&ctx, &first).await, Handled::Done);
     // Both were tried and each refusal is on record.
     assert_eq!((assigned(&p), parked(&p)), (vec![FIRST], 4));
+    // The bridge's reason is a text, so its parks state no word.
+    assert_eq!(waits_for(&p)[2..], [Value::Null, Value::Null]);
     drop(answering);
     p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
     let _answering = p.answer_requests(&unit).await;
