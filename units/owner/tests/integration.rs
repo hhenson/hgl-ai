@@ -148,6 +148,7 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     let command = |args: &[&str]| {
         let mut c = Command::new(program());
         c.env("HGL_AI_HOST_FILE", &settings).args(args);
+        c.env("XDG_STATE_HOME", dir.path().join("state"));
         c
     };
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
@@ -290,6 +291,39 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
     let changed = Draft::new("evt.rules.changed", changed).id("rules-rev-45");
     writer.publish(changed).await.unwrap();
     until(&mut record, |t| t["changes"][0]["id"] == "rules-rev-45").await;
+
+    // Words of the terminal: said while no hub is there, they go with the next ones.
+    let said = dir.path().join("said.md");
+    let away = dir.path().join("away.toml");
+    let nowhere = fs::read_to_string(&settings).unwrap();
+    fs::write(&away, nowhere.replace(live.url(), "nats://127.0.0.1:1")).unwrap();
+    let say = |words: &str, of: &str, host: &std::path::Path| {
+        fs::write(&said, words).unwrap();
+        let args = [
+            "thread",
+            "record",
+            "--day",
+            "2026-12-23",
+            "--of",
+            of,
+            "--body-file",
+        ];
+        let mut say = command(&args);
+        say.arg(&said).env("HGL_AI_HOST_FILE", host);
+        say.output().unwrap()
+    };
+    let kept = say("Land it, token=abc123.", "owner", &away);
+    assert_eq!(kept.status.code(), Some(10), "{kept:?}");
+    let health = text(&command(&["thread", "health"]).output().unwrap());
+    assert!(health.contains("not recorded yet: 1,"), "{health}");
+    let done = text(&say("Both builds passed.", "operator", &settings));
+    let day = text(&command(&["thread", "show", &done[..10]]).output().unwrap());
+    let in_day = [
+        day.find("Land it, [redacted]"),
+        day.find("Both builds passed."),
+    ];
+    assert!(in_day[0].is_some() && in_day[0] < in_day[1], "{day}");
+    assert!(day.contains("The terminal, 23 December 2026"), "{day}");
 
     let show = text(&command(&["thread", "show", &c]).output().unwrap());
     assert!(show.contains(&format!("{decision}, ")) && show.contains("(demo#7): Weekly."));

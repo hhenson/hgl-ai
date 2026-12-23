@@ -11,6 +11,9 @@
 //! A decision goes the same way to `evt.owner.decided`, which sends no note. What that event
 //! says is fixed in the pending document before the record is written, since the record then
 //! no longer shows what a correction changed.
+//!
+//! Words of the terminal are recorded on the thread of their day, and that is all: they have
+//! no event and no note.
 
 use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
@@ -24,8 +27,10 @@ use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
-        OPERATOR, OWNER, Priority, Thread, Via, check_id, conversation_id, derived, parse_issue,
+        OPERATOR, OWNER, Priority, Speaker, Thread, Via, check_id, conversation_id, derived,
+        parse_issue,
     },
+    redact::redact,
 };
 
 pub const RULES: &str = "doc.rules.rules";
@@ -635,6 +640,19 @@ pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<Se
     }
 }
 
+/// The id of the conversation that `by` opens, and whether it is opened.
+async fn conversation(hub: &dyn Hub, by: &str) -> Result<(String, bool)> {
+    let mut salt = 0;
+    loop {
+        let thread = conversation_id(by, salt);
+        match opened(hub, &thread).await? {
+            Some(o) if o.by == by => return Ok((thread, true)),
+            Some(_) => salt += 1,
+            None => return Ok((thread, false)),
+        }
+    }
+}
+
 /// An input read from `req.owner.answer`, whose body its contract accepts.
 struct Input {
     ev: Event,
@@ -663,30 +681,44 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         _ => {}
     }
     let id = &msg.env.id;
+    let mut sender = Sender::Owner(signed.clone());
     let (thread, opening) = match &body {
-        Body::Start { seat, issue, .. } => {
-            let mut salt = 0;
-            loop {
-                let thread = conversation_id(id, salt);
-                match opened(hub, &thread).await? {
-                    Some(o) if o.by == *id => break (thread, None),
-                    Some(_) => salt += 1,
-                    None => {
-                        let about = issue.as_deref().and_then(parse_issue);
-                        let how = Opened {
-                            by: id.clone(),
-                            seat: conversation_seat(hub, seat.as_deref()).await?,
-                            about: about.map(|(repo, issue)| About {
-                                repo: Some(repo),
-                                issue: Some(issue),
-                                ..About::default()
-                            }),
-                            ask: None,
-                        };
-                        break (thread, Some(how));
-                    }
-                }
+        Body::Start { seat, issue, .. } => match conversation(hub, id).await? {
+            (thread, true) => (thread, None),
+            (thread, false) => {
+                let about = issue.as_deref().and_then(parse_issue);
+                let how = Opened {
+                    by: id.clone(),
+                    seat: conversation_seat(hub, seat.as_deref()).await?,
+                    about: about.map(|(repo, issue)| About {
+                        repo: Some(repo),
+                        issue: Some(issue),
+                        ..About::default()
+                    }),
+                    ask: None,
+                };
+                (thread, Some(how))
             }
+        },
+        Body::Record { day, of, .. } => {
+            if msg.env.sender != OPERATOR {
+                return Err(refuse("only the operator records the terminal's words").into());
+            }
+            if *of == Speaker::Operator {
+                sender = Sender::Operator;
+            }
+            // No request has such an id.
+            let by = format!("day:{day}");
+            let (thread, there) = conversation(hub, &by).await?;
+            let how = Opened {
+                by,
+                seat: Seat::Control {
+                    name: OPERATOR.into(),
+                },
+                about: None,
+                ask: None,
+            };
+            (thread, (!there).then_some(how))
         }
         _ => {
             let thread = msg.body["id"].as_str().unwrap_or_default();
@@ -697,7 +729,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let ev = Event {
         thread,
         id: id.clone(),
-        sender: Sender::Owner(signed.clone()),
+        sender,
         at: utc_stamp(msg.env.time),
         seq: None,
         body,
@@ -787,8 +819,29 @@ pub enum Outcome {
     Unfinished(HubError),
 }
 
+/// The body of a `record` with its secrets masked, and refused where the hub's largest
+/// message does not hold it with what stands around it.
+pub fn masked(mut body: Value) -> std::result::Result<Value, Refused> {
+    if let Some(text) = body["body"].as_str() {
+        body["body"] = json!(redact(text));
+    }
+    let size = body.to_string().len() + ENVELOPE_ROOM;
+    if size > MAX_MESSAGE_BYTES {
+        return Err(refuse(format!(
+            "too long to record: shorten it by {} bytes or more",
+            size - MAX_MESSAGE_BYTES
+        )));
+    }
+    Ok(body)
+}
+
 /// Take one `req.owner.answer`. An `Err` of the hub: nothing is known to be written.
 pub async fn take(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Outcome> {
+    let mut msg = msg.clone();
+    if msg.body["type"] == "record" {
+        msg.body = masked(msg.body)?;
+    }
+    let msg = &msg;
     let i = input(hub, msg).await?;
     check(hub, &i, limits).await?;
     let pending = json!({ "message": msg.to_json(), "place": msg.place });
