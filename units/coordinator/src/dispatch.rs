@@ -132,7 +132,8 @@ struct Row {
     label_id: Option<String>,
     pending: Option<Step>,
     deferred: Option<Waiting>,
-    // Refused for want of room. The next task that ends makes some.
+    // Refused for want of room, or held by `start_labels`. Neither has an
+    // event of its own that offers the task again.
     #[serde(default)]
     wants_room: bool,
 }
@@ -804,6 +805,13 @@ impl Dispatch {
         let Some(class) = row.work.class else {
             return Ok(None);
         };
+        if !rules(hub)
+            .await?
+            .starts(&row.task.repo, row.review.labels())
+        {
+            row.wants_room = true;
+            return Ok(None);
+        }
         s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
@@ -821,7 +829,8 @@ impl Dispatch {
 
     /// Offer the room that this event made to the tasks that were refused for
     /// want of it, in owner priority, then label order. None of them has an
-    /// event of its own to try it again (#3407).
+    /// event of its own to try it again (#3407). One that `start_labels` holds
+    /// waits with them until other rules list its labels (#3612).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
         let Some((rows, revision)) = rows(hub).await? else {
             return Ok(());
@@ -833,7 +842,7 @@ impl Dispatch {
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
                 Some(step) => step.scope.is_some() && step.delivery() == trigger,
-                None => r.wants_room,
+                None => r.wants_room && rules.starts(&r.task.repo, r.review.labels()),
             })
             .map(|r| (rules.priority(&r.task.repo), r.work.labels_at, r.task))
             .collect();
@@ -891,7 +900,7 @@ impl Dispatch {
             row.pending = self
                 .ready(hub, row, (trigger, freed), &mut snapshot)
                 .await?;
-            row.wants_room = row.pending.as_ref().is_some_and(|s| s.choice.is_err());
+            row.wants_room |= row.pending.as_ref().is_some_and(|s| s.choice.is_err());
             if let Some(step) = &row.pending
                 && let Ok(pick) = &step.choice
             {
@@ -1499,6 +1508,16 @@ impl Unit for Dispatch {
             },
             _ => "off: no readable review policy".into(),
         };
+        let starts = match &rules {
+            Ok(r) if r.start_labels.is_empty() => "off: every task in the queue starts".into(),
+            Ok(r) => r
+                .start_labels
+                .iter()
+                .map(|(repo, labels)| format!("{repo}: {}", labels.join(", ")))
+                .collect::<Vec<_>>()
+                .join("; "),
+            Err(_) => "unknown: no readable rules".into(),
+        };
         let check = match rules {
             Ok(r)
                 if r.tasks_in_hand.is_some()
@@ -1522,6 +1541,7 @@ impl Unit for Dispatch {
         vec![
             check,
             Check::ok("writer-family", writers),
+            Check::ok("start-labels", starts),
             self.tuning.check(),
             crate::again::check(ctx.hub.as_ref()).await,
         ]
