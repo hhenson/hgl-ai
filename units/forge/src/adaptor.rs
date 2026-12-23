@@ -27,6 +27,7 @@ mod due;
 mod figures;
 mod landings;
 pub use landings::Figures as LandedFigures;
+mod later;
 mod missed;
 mod pulls;
 pub use pulls::Figures as ReadFigures;
@@ -100,6 +101,7 @@ struct Ingress {
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     landings: landings::Landings,
+    later: later::Later,
     stats: Arc<Stats>,
 }
 
@@ -213,6 +215,7 @@ impl Receiver {
                 pulls,
                 tiers,
                 landings,
+                later: Default::default(),
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -240,7 +243,9 @@ impl Receiver {
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
-            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), ingress.hub.clone())
+            workers.spawn(later::work(ingress.clone()));
+            let hub = Arc::new(later::LaterHub::new(ingress.clone()));
+            let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
                 .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
