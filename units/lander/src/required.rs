@@ -159,8 +159,8 @@ async fn manifests(
             found.push(None);
             continue;
         };
-        let out = ws.run_raw(&["cat-file", "blob", object], None, None);
-        let out = out.await?;
+        let args = ["cat-file", "blob", object];
+        let out = ws.run_raw(&args, None, None).await?;
         ensure!(out.status.success(), "git cat-file failed");
         found.push(Some(out.stdout));
     }
