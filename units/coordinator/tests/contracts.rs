@@ -301,6 +301,22 @@ async fn revise(p: &Player, unit: &str, key: &str, edit: impl FnOnce(&mut Value)
     h.doc_update(key, d.value, d.revision).await.unwrap();
 }
 
+/// A bridge's reading of the login `name` on its host.
+fn read_login(seq: u64, host: &str, name: &str, signed_in: bool) -> Message {
+    let file = if signed_in { "claude" } else { "not-signed-in" };
+    let mut e = example(&format!(
+        "bridge/evt.bridge.account.v1.examples/ok/{file}.json"
+    ));
+    e["env"]["sender"] = json!(format!("bridge.{host}"));
+    e["env"]["id"] = json!(format!("login-{seq}"));
+    e["body"]["login"] = json!(name);
+    if signed_in {
+        e["body"]["host"] = json!(host);
+    }
+    let bytes = serde_json::to_vec(&e).unwrap();
+    Message::decode(&bytes, Place::new("EVT", seq)).unwrap()
+}
+
 fn inject(p: &Player, m: &mut Message) {
     m.place = p.hub.inject(&m.env.kind, m.encode());
 }

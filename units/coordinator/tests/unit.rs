@@ -2,6 +2,7 @@
 use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 #[path = "unit/review_failover.rs"]
 mod review_failover;
@@ -35,6 +36,7 @@ struct Fixture {
     rules: Rules,
     usage: Vec<UsageRecord>,
     snapshot: Snapshot,
+    signed_out: BTreeSet<Login>,
 }
 
 fn fixtures() -> Fixture {
@@ -67,6 +69,7 @@ fn fixtures() -> Fixture {
         .unwrap(),
         usage,
         snapshot: Snapshot::default(),
+        signed_out: BTreeSet::new(),
     }
 }
 
@@ -76,6 +79,7 @@ impl Fixture {
             rules: &self.rules,
             snapshot: &self.snapshot,
             usage: &self.usage,
+            signed_out: &self.signed_out,
             now: parse_stamp(NOW).unwrap(),
         }
     }
@@ -100,6 +104,27 @@ impl Fixture {
             "limits":[{"scope":"all","window":"week","stop_at_pct":85}]
         }},"reservations":[]})).unwrap();
     }
+}
+
+/// Its last figures are fresh, and no guard names it.
+#[test]
+fn a_login_that_is_signed_out_gets_no_worker_whatever_its_figures_say() {
+    let mut f = fixtures();
+    f.rules.mix.truncate(1);
+    let out = |host: &str| {
+        BTreeSet::from([Login {
+            host: host.into(),
+            login: "a".into(),
+        }])
+    };
+    // The other host has a login of the same name.
+    f.signed_out = out("b");
+    assert_eq!(f.select(1, "impl").unwrap().account.as_deref(), Some("a"));
+    f.signed_out = out("a");
+    assert_eq!(f.select(1, "impl").unwrap().account.as_deref(), Some("b"));
+    f.rules.mix[0].models.truncate(1);
+    let why = f.select(1, "impl").unwrap_err();
+    assert!(why.contains("a: signed-out"), "{why}");
 }
 
 #[test]

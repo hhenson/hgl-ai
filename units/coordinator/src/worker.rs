@@ -2,7 +2,7 @@
 //! an ordered group of eligible accounts, in place of a standing seat pool.
 use crate::{
     Complexity, Counts, Policy, Snapshot, Task, Tuning, UsageRecord,
-    allowance::Offered,
+    allowance::{Login, Offered, SIGNED_OUT},
     review_facts::{Change, Fact},
     review_judge::possible,
     review_policy,
@@ -117,6 +117,13 @@ pub struct Limit {
     pub workers: usize,
 }
 
+impl Account {
+    /// Whether this account, by its name in the rules, is one of `out`.
+    fn signed_out(&self, name: &str, out: &BTreeSet<Login>) -> bool {
+        out.iter().any(|l| l.host == self.host && l.login == name)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Row {
     pub role: String,
@@ -180,6 +187,8 @@ pub struct Pool<'a> {
     pub rules: &'a Rules,
     pub snapshot: &'a Snapshot,
     pub usage: &'a [UsageRecord],
+    /// These get no worker, whatever their last figures say.
+    pub signed_out: &'a BTreeSet<Login>,
     pub now: Time,
 }
 
@@ -289,18 +298,32 @@ impl Rules {
             .flat_map(|row| &row.models)
     }
 
-    /// Whether usage lets this model take work on this account now.
-    pub(crate) fn usable(&self, o: &Offered, usage: &[UsageRecord], now: Time) -> bool {
+    /// Whether usage lets this model take work on this account now, and its
+    /// login is signed in.
+    pub(crate) fn usable(
+        &self,
+        o: &Offered,
+        usage: &[UsageRecord],
+        out: &BTreeSet<Login>,
+        now: Time,
+    ) -> bool {
         self.accounts.get(&o.account).is_some_and(|account| {
-            self.usage_dispatch
-                .profile_usage(&o.account, account, &o.model, usage, now)
-                .is_ok()
+            !account.signed_out(&o.account, out)
+                && self
+                    .usage_dispatch
+                    .profile_usage(&o.account, account, &o.model, usage, now)
+                    .is_ok()
         })
     }
 
-    /// What the mix offers and usage holds back now, for any role: a task also
-    /// waits for the accounts of its reviews.
-    pub(crate) fn spent(&self, usage: &[UsageRecord], now: Time) -> BTreeSet<Offered> {
+    /// What the mix offers and usage or a sign-out holds back now, for any
+    /// role: a task also waits for the accounts of its reviews.
+    pub(crate) fn spent(
+        &self,
+        usage: &[UsageRecord],
+        out: &BTreeSet<Login>,
+        now: Time,
+    ) -> BTreeSet<Offered> {
         let offers = self.mix.iter().flat_map(|row| &row.models);
         offers
             .flat_map(|offer| {
@@ -309,7 +332,7 @@ impl Rules {
                     model: offer.model.clone(),
                 })
             })
-            .filter(|o| !self.usable(o, usage, now))
+            .filter(|o| !self.usable(o, usage, out, now))
             .collect()
     }
 
@@ -491,6 +514,11 @@ impl Pool<'_> {
                             "host required: {}",
                             owed.or(required_host).unwrap_or_default()
                         ));
+                    }
+                    // No turn starts there until a person signs in, so an
+                    // operator's step cannot set it aside.
+                    if account.signed_out(login, self.signed_out) {
+                        return Err(SIGNED_OUT.into());
                     }
                     if self.rules.dispatch_hold.covers(w, host, Some(login)) {
                         stands("dispatch hold".into())?;

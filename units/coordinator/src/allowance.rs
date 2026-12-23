@@ -5,6 +5,8 @@
 //! can be used again it publishes one decision, which the coordinator
 //! consumes in EVT order and offers the room by. A task that is refused again
 //! is listed anew, so the same refusal is never tried twice for one reset.
+//! The same document keeps which logins are signed out (#3917): usage keeps
+//! the last good figures of such a login, and they do not show it.
 use crate::{Rules, Task, UsageRecord};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt, stream::SelectAll};
@@ -19,6 +21,22 @@ const WAITS: &str = "doc.coordinator.allowances";
 const ACCOUNTS: &str = "doc.usage.account.";
 const RULES: &str = "doc.rules.rules";
 pub(crate) const RULE: &str = "allowance-reset";
+/// Why a login that is signed out gets no worker. A person must sign in.
+pub(crate) const SIGNED_OUT: &str = "signed-out";
+
+/// One login of a host. Another host can have one of the same name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Login {
+    pub host: String,
+    pub login: String,
+}
+
+/// What a bridge read of a login.
+pub(crate) struct Reading {
+    pub login: Login,
+    /// The document of its figures, where it is signed in.
+    pub account: Option<String>,
+}
 
 /// A model on an account, as the mix offers it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -44,6 +62,15 @@ pub(crate) type Listed = BTreeMap<Task, Short>;
 struct Known {
     waits: Listed,
     accounts: BTreeSet<String>,
+    logins: BTreeMap<Login, Signed>,
+}
+
+/// Whether a login is signed in, and the event that last changed it. One that
+/// was never signed out is not kept.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Signed {
+    at: u64,
+    signed_in: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +78,16 @@ struct Saved {
     waits: Vec<Wait>,
     #[serde(default)]
     accounts: BTreeSet<String>,
+    #[serde(default)]
+    logins: Vec<Kept>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    #[serde(flatten)]
+    login: Login,
+    #[serde(flatten)]
+    signed: Signed,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,9 +102,11 @@ impl Known {
     fn decode(value: serde_json::Value) -> Result<Self> {
         let saved: Saved = serde_json::from_value(value)?;
         let waits = saved.waits.into_iter().map(|w| (w.task, w.short));
+        let logins = saved.logins.into_iter().map(|k| (k.login, k.signed));
         Ok(Self {
             waits: waits.collect(),
             accounts: saved.accounts,
+            logins: logins.collect(),
         })
     }
 
@@ -78,6 +117,27 @@ impl Known {
             None => (Self::default(), None),
         })
     }
+
+    fn signed_out(&self) -> BTreeSet<Login> {
+        let out = self.logins.iter().filter(|(_, s)| !s.signed_in);
+        out.map(|(login, _)| login.clone()).collect()
+    }
+
+    /// Take a reading at this EVT place. Only a change is kept.
+    fn hear(&mut self, reading: &Reading, at: u64) {
+        let signed_in = reading.account.is_some();
+        self.accounts.extend(reading.account.clone());
+        match self.logins.get_mut(&reading.login) {
+            Some(old) if old.signed_in != signed_in && old.at < at => {
+                *old = Signed { at, signed_in };
+            }
+            None if !signed_in => {
+                let new = Signed { at, signed_in };
+                self.logins.insert(reading.login.clone(), new);
+            }
+            _ => (),
+        }
+    }
 }
 
 /// The document of an account's reading.
@@ -85,12 +145,18 @@ pub(crate) fn account(runtime: &str, account: &str) -> String {
     format!("{ACCOUNTS}{runtime}.{account}")
 }
 
-/// Record that an account has readings. Only its first one writes.
-pub(crate) async fn heard(hub: &dyn Hub, account: &str) -> Result<()> {
-    update(hub, |known| {
-        known.accounts.insert(account.into());
-    })
-    .await
+/// Record that an account has readings, and whether its login is signed in.
+/// Only the first reading and a change write. True where this event ended a
+/// sign-out, also when it is delivered again.
+pub(crate) async fn heard(hub: &dyn Hub, reading: &Reading, at: u64) -> Result<bool> {
+    let known = update(hub, |known| known.hear(reading, at)).await?;
+    let signed = known.logins.get(&reading.login);
+    Ok(signed.is_some_and(|s| s.signed_in && s.at == at))
+}
+
+/// The logins whose newest reading says that they are signed out.
+pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
+    Ok(Known::read(hub).await?.0.signed_out())
 }
 
 /// Record what this task waits for, or that it waits for no allowance.
@@ -101,34 +167,42 @@ pub(crate) async fn set(hub: &dyn Hub, task: &Task, short: Option<&Short>) -> Re
             None => known.waits.remove(task),
         };
     })
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Record what every task waits for, in one write: the watcher looks again
 /// after each.
 pub(crate) async fn replace(hub: &dyn Hub, all: &Listed) -> Result<()> {
-    update(hub, |known| known.waits.clone_from(all)).await
+    update(hub, |known| known.waits.clone_from(all)).await?;
+    Ok(())
 }
 
-async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<()> {
+/// Gives what is kept after the edit.
+async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
     loop {
         let (before, revision) = Known::read(hub).await?;
         let mut known = before.clone();
         edit(&mut known);
         if known == before {
-            return Ok(());
+            return Ok(known);
         }
+        let after = known.clone();
         let waits = known.waits.into_iter();
+        let logins = known.logins.into_iter();
         let value = serde_json::to_value(Saved {
             waits: waits.map(|(task, short)| Wait { task, short }).collect(),
             accounts: known.accounts,
+            logins: logins
+                .map(|(login, signed)| Kept { login, signed })
+                .collect(),
         })?;
         let written = match revision {
             Some(r) => hub.doc_update(WAITS, value, r).await,
             None => hub.doc_create(WAITS, value).await,
         };
         match written {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(after),
             // Another writer moved the list: read it again.
             Err(HubError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
@@ -139,7 +213,8 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<()> {
 /// Publish a wake if a listed task can use an account again. One wake offers
 /// the room to every task that waits, so give no more than one for each look.
 /// Gives the time at which the next stop ends by itself.
-async fn look(hub: &dyn Hub, waits: &Listed) -> Result<Option<Time>> {
+async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
+    let waits = &known.waits;
     if waits.is_empty() {
         return Ok(None);
     }
@@ -154,8 +229,10 @@ async fn look(hub: &dyn Hub, waits: &Listed) -> Result<Option<Time>> {
         usage.extend(doc.and_then(|d| serde_json::from_value(d.value).ok()));
     }
     let now = hub.clock().now();
+    let out = known.signed_out();
     for (task, short) in waits {
-        let Some(o) = short.spent.iter().find(|o| rules.usable(o, &usage, now)) else {
+        let mut spent = short.spent.iter();
+        let Some(o) = spent.find(|o| rules.usable(o, &usage, &out, now)) else {
             continue;
         };
         let id = format!("allowance-{}-{}", short.at, crate::review::scope(task));
@@ -173,7 +250,7 @@ async fn look(hub: &dyn Hub, waits: &Listed) -> Result<Option<Time>> {
 /// Look once at what is listed now.
 pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     let (known, _) = Known::read(hub).await?;
-    look(hub, &known.waits).await.map(drop)
+    look(hub, &known).await.map(drop)
 }
 
 /// Follow the list and, while a task is on it, the usage documents. As in
@@ -202,7 +279,7 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
         while let Some(Some(doc)) = accounts.next().now_or_never() {
             doc?;
         }
-        let next = look(hub.as_ref(), &known.waits).await?;
+        let next = look(hub.as_ref(), &known).await?;
         let due = async {
             match next {
                 Some(at) => clock.until(at).await,

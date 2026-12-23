@@ -28,6 +28,7 @@ pub mod why;
 mod worker;
 mod writers;
 
+pub use allowance::Login;
 pub use cap::*;
 pub use class::*;
 pub use dispatch::*;

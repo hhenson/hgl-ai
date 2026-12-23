@@ -70,6 +70,13 @@ a place offers it to every task. `evt.bridge.account` names the document of an
 account before usage has written it. The list keeps that name, so the watcher
 sees the first reading of an account too.
 
+A login that is signed out gets no worker, whatever its last figures say
+(#3917): the bridge would start no turn there. `evt.bridge.account` says so, by
+the bridge's host and the login, and `doc.coordinator.allowances` keeps it over
+a restart. The refusal is `signed-out`. An operator's step cannot set it aside.
+A worker that is bound stays bound. The first reading that is signed in routes
+the waiting reviews and offers the room, as an allowance that is back does.
+
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
 and no unlisted one of that label's scope, which is its text through the first

@@ -681,6 +681,22 @@ async fn unavailable_stage_alerts_once_then_reopens_on_rules_change() {
     assert!(answering.findings().is_empty());
 }
 
+/// No new task waits, so only the sign-in itself can bring the review.
+#[tokio::test]
+async fn a_review_waits_for_a_login_that_is_signed_out_and_goes_out_at_the_sign_in() {
+    let (p, unit, ctx, m) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &read_login(6, "host-b", "codex-b", false)).await;
+    play(&ctx, &m).await;
+    assert!(asks(&p).is_empty());
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    let back = read_login(8, "host-b", "codex-b", true);
+    play(&ctx, &back).await;
+    play(&ctx, &back).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
 #[tokio::test]
 async fn a_revision_retires_a_pending_final_and_uses_the_new_policy() {
     let (p, unit, ctx, m) = setup_route(19, false, false).await;
