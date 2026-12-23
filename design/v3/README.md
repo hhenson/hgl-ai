@@ -64,6 +64,8 @@ The owner asked for this on 2026-12-18:
 8. [The rehearsal, v3's hub and the switch](8-rehearsal-and-switch.md). It followed the
    agreement. The owner decided its four choices on 2026-12-18 (hgl-ai#2413), and the
    architect read the rest (hgl-ai#2417).
+9. [The chat with the system](9-chat.md). Proposed: the owner has answered its five
+   choices, and the architect has not read it yet (hgl-ai#3857).
 
 ## Against the owner's standing priorities
 
