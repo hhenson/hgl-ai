@@ -2,6 +2,8 @@
 
 The Linux service owns `doc.rules.rules`. Start it with `serve` and its
 `[rules.hub]` settings. Commands use the caller's identity.
+In a control seat's turn a command goes by the turn's relay and reads no
+settings. `serve` never does.
 
 ```text
 hgl-ai rules show [--revision N]

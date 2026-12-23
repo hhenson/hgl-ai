@@ -7,6 +7,7 @@ use hgl_ai_kit::{
     testing::{
         hub_process::OwnedDir,
         layout::{LaidOut, Layout},
+        relay::PlayedRelay,
     },
 };
 use serde_json::{Value, json};
@@ -562,6 +563,60 @@ async fn hold_commands_and_review_history() {
             .await
             .is_err()
     );
+}
+
+/// The program in a turn has the relay alone: no host file and no credential.
+#[tokio::test]
+async fn a_command_in_a_turn_goes_by_the_relay_and_serve_does_not() {
+    let live = LaidOut::start(&layout(), &["rules", "bridge.host-a"]).await;
+    let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
+    let service = hgl_ai_rules::start(Arc::new(writer)).await.unwrap();
+    let bridge = live
+        .connect("bridge.host-a", Arc::new(UtcClock))
+        .await
+        .unwrap();
+    let sends = [("req.rules.set", 1)];
+    let relay = PlayedRelay::serve(Arc::new(bridge), "control", "controller", &sends)
+        .await
+        .unwrap();
+    let dir = OwnedDir::new("rules-turn").unwrap();
+    let run = async |args: &[&str]| {
+        let mut cmd = Command::new(program());
+        cmd.env("HGL_AI_HOST_FILE", dir.path().join("none"))
+            .envs(relay.env())
+            .arg("--json")
+            .args(args);
+        // The relay is served on this test's own thread.
+        tokio::task::spawn_blocking(move || cmd.output().unwrap())
+            .await
+            .unwrap()
+    };
+    let value = async |args: &[&str]| -> Value {
+        let out = run(args).await;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {err}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let first = value(&["rules", "show"]).await["revision"].to_string();
+    let cap = ["rules", "set", "tasks_in_hand", "7", "--reason", "busy"];
+    value(&cap).await;
+    let set = ["hold", "set", "--all", "--reason", "disk", "--by", "owner"];
+    let hold = value(&set).await;
+    assert_eq!(hold["by"], "control");
+    assert_eq!(value(&["hold", "list"]).await["holds"], json!([hold]));
+    assert_eq!(value(&["hold", "clear", "1"]).await, json!([hold]));
+    value(&["rules", "revert", &first, "--reason", "calm"]).await;
+    let log = value(&["rules", "log"]).await;
+    let log = log.as_array().unwrap();
+    assert!(log.len() >= 4, "{log:?}");
+    assert!(log[log.len() - 4..].iter().all(|e| e["by"] == "control"));
+
+    // The service asks for its own settings, and gives the relay nothing.
+    let before = relay.exchanges().len();
+    let out = run(&["serve"]).await;
+    assert!(!out.status.success());
+    assert_eq!(relay.exchanges().len(), before);
+    service.stop().await.unwrap();
 }
 
 // Public contracts only, under the consuming unit's own identity.
