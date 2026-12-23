@@ -616,7 +616,8 @@ async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
         if service().handle(&ctx, &merged).await == Handled::Done {
             break;
         }
-        assert_eq!(crate::room::assigned(&p), [first], "{after}");
+        // The cut can also come once the merge itself has given the room.
+        let before = crate::room::assigned(&p);
         // Neither PR of the task is 77.
         let other = own(landed(26, Some(12), Some(77)));
         let outcome = service().handle(&ctx, &other).await;
@@ -626,7 +627,8 @@ async fn a_refused_landing_that_finishes_a_new_lifetime_gives_its_room() {
         );
         // An ended row takes it without a word, and begins the lifetime.
         let was_refused = matches!(outcome, Handled::Refused(_));
-        given += usize::from(was_refused && crate::room::assigned(&p) == [first, 77]);
+        let now = crate::room::assigned(&p);
+        given += usize::from(was_refused && before == [first] && now == [first, 77]);
         play(&ctx, &merged).await;
         assert_eq!(crate::room::assigned(&p), [first, 77], "{after}");
         assert!(answering.findings().is_empty());
