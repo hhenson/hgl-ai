@@ -1,6 +1,7 @@
 //! State reads the same events as the coordinator and can be behind. The task
 //! waits for its document then, and nothing waits for the task (#3559).
 use super::room::{assigned, end, label, roomy};
+use super::step::{assign, refusal, request, take};
 use super::*;
 use hgl_ai_kit::Level;
 
@@ -130,6 +131,90 @@ async fn an_offer_of_room_passes_over_a_task_that_waits_for_its_document() {
     assert_eq!(d.handle(&ctx, &wake).await, Handled::Done);
     assert_eq!(assigned(&p), [2385]);
     assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_wake_whose_bind_is_refused_leaves_no_wait_and_the_task_to_the_next_room() {
+    for cut in [false, true] {
+        let (mut p, unit, ctx, m, doc) = early().await;
+        let refused = Reply::refused("tree in use");
+        p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+        let answering = p.answer_requests(&unit).await;
+        assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+        written(&p, doc).await;
+        let wake = woken(&p, &ctx).await;
+        if cut {
+            p.hub.cut("doc.coordinator.waits", 0);
+            let first = dispatch().handle(&ctx, &wake).await;
+            assert!(matches!(first, Handled::Stuck(_)), "{first:?}");
+            assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+        } else {
+            let first = dispatch().handle(&ctx, &wake).await;
+            assert_eq!(first, Handled::Refused("tree in use".into()));
+        }
+        assert_eq!(waits(&ctx).await, json!([]), "{cut}");
+        assert_eq!(assigned(&p), Vec::<u64>::new());
+        drop(answering);
+
+        p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+        let _answering = p.answer_requests(&unit).await;
+        let mut other = end(&m, 50, false);
+        other.body["number"] = json!(66);
+        assert_eq!(dispatch().handle(&ctx, &other).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385], "{cut}");
+    }
+}
+
+/// The wake comes once, and does nothing while the operator's step is open.
+#[tokio::test]
+async fn a_wake_during_an_operators_step_comes_again_when_the_step_is_refused() {
+    let (mut p, unit, ctx, m, mut doc) = early().await;
+    let folded = std::mem::replace(&mut doc["folded"], json!({"place":0,"id":"opened"}));
+    written(&p, doc).await;
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    let binds = || {
+        let mut all: Vec<_> = p.hub.stored().iter().map(|s| s.decode().unwrap()).collect();
+        all.retain(|m| m.env.kind == "req.bridge.bind");
+        all
+    };
+    let ask = request("ov-1", 2385, assign());
+    let (outcome, ()) = tokio::join!(take(&ctx, &ask), async {
+        for n in 1..=3 {
+            p.hub.until(|_| binds().len() == n).await;
+            p.clock.set(binds()[n - 1].env.until.unwrap());
+        }
+    });
+    let why = refusal(outcome);
+    assert!(why.contains("no outcome after 3 tries"), "{why}");
+    let bind = binds().pop().unwrap().body;
+
+    revise(&p, "state", TASK, |r| r["folded"] = folded).await;
+    let wake = woken(&p, &ctx).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+
+    // The bridge voided the open bind, and refuses the next request's too.
+    let worker = &bind["worker"];
+    let seat = json!({"seat":worker,"repo":worker["repo"],"issue":worker["issue"],
+        "bindings":[],"voided":[bind["number"]]});
+    let bridge = p.connect("bridge.host-a");
+    bridge.doc_create(IMPL_DOC, seat).await.unwrap();
+    let refused = Reply::refused("tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let answering = p.answer_requests(&unit).await;
+    let ask = request("ov-2", 2385, assign());
+    assert_eq!(refusal(take(&ctx, &ask).await), "tree in use");
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let _answering = p.answer_requests(&unit).await;
+    let found = wakes(&p);
+    assert_eq!(found.len(), 2);
+    assert_eq!(dispatch().handle(&ctx, &found[1]).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    assert_eq!(waits(&ctx).await, json!([]));
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 
 #[tokio::test]

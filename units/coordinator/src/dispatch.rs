@@ -1180,6 +1180,12 @@ impl Dispatch {
         let can_end = matches!(fact, Fact::Closed(..) | Fact::Pull(_));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         if bound || !matches!(result, Handled::Done) {
+            // A refused bind ends the wait for the document all the same.
+            if !bound && matches!(result, Handled::Refused(_)) {
+                let reads = self.tuning.get().history_reads;
+                let (j, _) = Journal::load(hub, &task, None, reads).await?;
+                crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
+            }
             return Ok(result);
         }
         Box::pin(self.route(hub, &task, m.place.seq)).await?;
