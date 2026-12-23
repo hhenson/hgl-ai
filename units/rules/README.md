@@ -14,6 +14,15 @@ hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [
 hgl-ai hold list
 ```
 
+`hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
+has its own event. `--all` unsets the section in one step and changes nothing
+where there is no hold. `--by` is `HGL_AI_SEAT`, else `operator`, for a set
+and a clear.
+
+A hold with `covers` holds all that this scope names, the controller too. One
+without it goes by `host` and `seats`, and holds the controller only by name
+or for a restart.
+
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3.
 
