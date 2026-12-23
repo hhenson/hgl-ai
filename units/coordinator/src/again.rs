@@ -23,7 +23,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 /// What waits for an answer, and how it is tried again.
 pub(crate) struct List {
-    doc: &'static str,
+    pub doc: &'static str,
     pub rule: &'static str,
     /// The reason of each wake.
     why: &'static str,
@@ -269,10 +269,10 @@ pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<()> {
     .await
 }
 
-/// The hosts that gave no answer to a bind of another task.
-pub(crate) async fn silent_hosts(hub: &dyn Hub, task: &Task) -> Result<BTreeSet<String>> {
+/// The hosts that gave no answer to a bind, without those of this task's own.
+pub(crate) async fn silent_hosts(hub: &dyn Hub, task: Option<&Task>) -> Result<BTreeSet<String>> {
     let (asks, _) = Asks::read(&BIND, hub).await?;
-    let others = asks.asks.into_iter().filter(|a| a.task != *task);
+    let others = asks.asks.into_iter().filter(|a| Some(&a.task) != task);
     Ok(others.filter_map(|a| a.host).collect())
 }
 

@@ -97,6 +97,12 @@ impl Against {
     }
 }
 
+/// A host whose bridge gave no answer to a bind takes no new task. Nothing
+/// says when it will, and the rules have no hold on it.
+pub(crate) fn no_answer(host: &str) -> Refusal {
+    Refusal::new(Cause::Hold, format!("the bridge of {host} does not answer"))
+}
+
 fn ends(hold: &Value) -> Option<Time> {
     hold["until"].as_str().and_then(parse_stamp)
 }
@@ -297,13 +303,20 @@ impl Pool<'_> {
         // The picker takes no model without a family, whoever asks.
         let family = self.rules.family(model).err();
         let family = family.map(|refusal| Against::new(Cause::Off, refusal.why));
+        let silent = self.snapshot.silent.contains(&account.host);
+        let silent = silent.then(|| Against::from(no_answer(&account.host)));
         let Standing {
             holds,
             limits,
             usage,
             ..
         } = standing;
-        let all = holds.into_iter().chain(limits).chain(usage).chain(family);
+        let all = silent
+            .into_iter()
+            .chain(holds)
+            .chain(limits)
+            .chain(usage)
+            .chain(family);
         all.max_by_key(|a| a.rank(self.now))
     }
 

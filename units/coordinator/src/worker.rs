@@ -907,9 +907,9 @@ impl Pool<'_> {
         if start {
             passed.extend(silent.into_iter().map(|b| {
                 let login = b.account.as_deref().unwrap_or_default();
-                let why = format!("{login}: the bridge of {} does not answer", b.host);
+                let why = crate::standing::no_answer(&b.host);
                 Passed {
-                    why: Refusal::new(Cause::Hold, why),
+                    why: why.told(|why| format!("{login}: {why}")),
                     binding: Some(b),
                 }
             }));

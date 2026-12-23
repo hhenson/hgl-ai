@@ -420,7 +420,7 @@ impl Journal {
             self.row.work.writers.extend(history.writers);
         }
         s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
-        s.silent = again::silent_hosts(hub, &self.row.task).await?;
+        s.silent = again::silent_hosts(hub, Some(&self.row.task)).await?;
         // A pick that is out already stands. Another needs its void first.
         for (bind, _) in self.row.routing.asked(&self.row.task) {
             s.silent.remove(&bind.binding.host);

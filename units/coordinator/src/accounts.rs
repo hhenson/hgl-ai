@@ -2,7 +2,7 @@
 //! work now, and if not why and until when (#3904). A watcher writes it beside
 //! the decisions, never in the path of one. It looks when something changes
 //! that a decision reads, and when time alone changes what one would say.
-use crate::{Dispatch, Live, Pool, allowance, dispatch, redact};
+use crate::{Dispatch, Live, Pool, again, allowance, dispatch, redact};
 use anyhow::{Error, Result, anyhow};
 use futures::{
     FutureExt, StreamExt,
@@ -58,8 +58,10 @@ fn changes(docs: Revisions) -> BoxStream<'static, Result<()>> {
 async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallible> {
     let clock = hub.clock();
     let mut changed = SelectAll::new();
-    // `ran_out` in the list of waits spends an account before a reading does.
-    for name in [dispatch::RULES, dispatch::KEY, allowance::WAITS] {
+    // `ran_out` in the list of waits spends an account before a reading does,
+    // and the list of open binds names the hosts that do not answer.
+    let lists = [allowance::WAITS, again::BIND.doc];
+    for name in [dispatch::RULES, dispatch::KEY].into_iter().chain(lists) {
         changed.push(changes(hub.doc_watch(name).await?));
     }
     for prefix in [allowance::ACCOUNTS, SEATS] {
@@ -99,7 +101,9 @@ async fn follow(hub: &dyn Hub, tuning: &Live, log: &mut Log) -> Result<Infallibl
 /// it can change with no event.
 async fn look(hub: &dyn Hub) -> Result<Option<Time>> {
     let rules = dispatch::rules(hub).await?;
-    let snapshot = dispatch::places(hub).await?;
+    let mut snapshot = dispatch::places(hub).await?;
+    // For any task, so also the hosts that one of the listed tasks waits for.
+    snapshot.silent = again::silent_hosts(hub, None).await?;
     let usage = Dispatch::usage(hub).await?;
     let pool = Pool {
         rules: &rules,

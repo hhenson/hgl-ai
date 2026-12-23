@@ -210,7 +210,8 @@ gives anything, and the document states what ends last of it.
 
 A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
 when it says something else. It looks when the rules, a reading, a seat's
-bindings, the pool or the list of spent turns (`ran_out`) change. It also looks
+bindings, the pool, the list of spent turns (`ran_out`) or that of open binds
+(`doc.coordinator.binds`) change. It also looks
 when time alone does: a reset, the start or end of a reservation, a hold's end,
 or a reading that passes a guard's `max_age_s`. A look that fails is logged and
 tried again after `accounts_look_seconds`, and neither stops the unit nor holds
@@ -219,8 +220,10 @@ up a decision.
 - A limit that the vendor names with no window (`limit_reached`) is the spent
   window that the reading shows. If it shows none, no end is known.
 - A model without a family is `off`: the picker takes it for nothing.
-- A host whose bridge gives no answer to a bind is not in the document. The
-  health check `open-binds` names it.
+- An account on a host whose bridge gave no answer to a bind is `hold`, with no
+  `until`: the picker gives it no new task. The detail names the host, as the
+  health check `open-binds` does. A task that is listed for that host can still
+  ask it again.
 - `signed-out` is not written yet (#3917).
 
 ## Live figures

@@ -1,5 +1,5 @@
 //! The watcher that writes `doc.coordinator.accounts` (#3904).
-use super::room::{assigned, roomy};
+use super::room::{assigned, roomy, waits_for};
 use super::*;
 use hgl_ai_coordinator::watch_accounts;
 use hgl_ai_kit::clock::utc_stamp;
@@ -71,6 +71,17 @@ async fn next_look(p: &Player, change: impl Future<Output = ()>) {
     gate.open();
 }
 
+/// The same, and that look is over with all that it wrote: the watcher has come
+/// to the one after it.
+async fn looked(p: &Player, change: impl Future<Output = ()>) {
+    next_look(p, change).await;
+    let nothing = revise(p, "usage", READING, |r| {
+        let age = r["source_age_s"].as_u64().unwrap();
+        r["source_age_s"] = json!(age + 1);
+    });
+    next_look(p, nothing).await;
+}
+
 #[tokio::test]
 async fn a_look_that_finds_nothing_new_writes_nothing() {
     let (mut p, unit, ctx, _) = open().await;
@@ -84,14 +95,14 @@ async fn a_look_that_finds_nothing_new_writes_nothing() {
         let change = revise(&p, "usage", READING, |r| {
             r["buckets"][1]["used_pct"] = json!(pct);
         });
-        next_look(&p, change).await;
+        looked(&p, change).await;
     }
     assert_eq!(writes(&p.hub).len(), 1);
 
     // Neither does a restart, which finds what changed while it was down.
     drop(watching);
     let watching = start(&ctx);
-    next_look(&p, async {}).await;
+    looked(&p, async {}).await;
     assert_eq!(writes(&p.hub).len(), 1);
     drop(watching);
     revise(&p, "usage", READING, |r| {
@@ -243,4 +254,45 @@ async fn a_turn_that_ran_out_closes_its_account() {
     p.clock.advance(seconds(5));
     let next = written(&p, 2).await;
     assert_eq!(next["accounts"]["claude-a"]["cause"], "spent", "{next}");
+}
+
+#[tokio::test]
+async fn a_host_that_does_not_answer_closes_its_accounts_as_the_picker_does() {
+    const BINDS: &str = "doc.coordinator.binds";
+    let (mut p, unit, ctx, m) = open().await;
+    let _watching = start(&ctx);
+    written(&p, 1).await;
+    let now = ctx.hub.clock().now();
+    let (since, at) = (now.to_rfc3339(), (now + seconds(300)).to_rfc3339());
+    let ask = |issue: u64, host: &str| {
+        json!({"repo":"hgl-ai","issue":issue,"trigger":1,"since":since,"at":at,
+            "unanswered":true,"host":host})
+    };
+    let asks = json!({"asks":[ask(66, "host-a"), ask(77, "host-b")]});
+    let listed = ctx.hub.doc_create(BINDS, asks).await.unwrap();
+    p.clock.advance(seconds(5));
+    let doc = written(&p, 2).await;
+    for (name, account) in doc["accounts"].as_object().unwrap() {
+        let host = account["host"].as_str().unwrap();
+        let why = format!("the bridge of {host} does not answer");
+        for state in account["models"].as_object().unwrap().values() {
+            assert_eq!(state["open"], false, "{name}: {doc}");
+        }
+        assert_eq!(account["cause"], "hold", "{name}: {doc}");
+        assert_eq!(account["detail"], why);
+        assert_eq!(account.get("until"), None);
+    }
+    // Another task is refused for the same.
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+    assert_eq!(waits_for(&p), ["hold"]);
+
+    // Host B answers.
+    let asks = json!({"asks":[ask(66, "host-a")]});
+    ctx.hub.doc_update(BINDS, asks, listed).await.unwrap();
+    p.clock.advance(seconds(5));
+    let doc = written(&p, 3).await;
+    assert_eq!(doc["accounts"]["codex-b"]["open"], true, "{doc}");
+    assert_eq!(doc["accounts"]["claude-a"]["open"], false, "{doc}");
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
