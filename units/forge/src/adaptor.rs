@@ -96,7 +96,7 @@ struct Ingress {
     repos: BTreeMap<String, ForgejoForge>,
     hub: Arc<dyn Hub>,
     order: [Mutex<()>; 64],
-    risk: risk::Risk,
+    docs: risk::Documents,
     deferred: read::Deferred,
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
@@ -211,7 +211,7 @@ impl Receiver {
                 claims: Default::default(),
                 queues: Default::default(),
                 review_bot: cfg.review_bot.clone(),
-                risk: risk::Risk::new(&repos, figures, file),
+                docs: risk::Documents::new(&repos, figures, file),
                 pulls,
                 tiers,
                 landings,
@@ -239,7 +239,8 @@ impl Receiver {
             }
             risk::start(&ingress).await?;
             let mut workers = ready::workers(&ingress);
-            workers.spawn(risk::work(ingress.clone()));
+            workers.spawn(risk::work(ingress.clone(), risk::Kind::Risk));
+            workers.spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
@@ -429,18 +430,20 @@ async fn record_delivery(
     }
     // Before anything replaces or drops what the hook shows: its labels are a
     // sighting that the forge may not repeat. A changed inline comment can name
-    // a closing issue, and no event says so.
+    // a closing issue, and no event says so, nor of a review that was withdrawn.
     let names = delivery.shown(&payload);
-    let _fence = if !names.is_empty() || matches!(delivery, Delivery::Threads) {
-        let fence = ingress.risk.before(hub, &repo.repo, about, &names).await;
-        fence.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    let silent = matches!(delivery, Delivery::Threads | Delivery::ReviewChanged(_));
+    let _fences = if !names.is_empty() || silent {
+        let docs = &ingress.docs;
+        let fences = docs.before(hub, &repo.repo, about, &names, silent).await;
+        Some(fences.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?)
     } else {
         None
     };
     if let Delivery::Comment { pull } = delivery
         && payload["action"] != "deleted"
     {
-        record::resume(hub, &ingress.risk, &key).await?;
+        record::resume(hub, &ingress.docs, &key).await?;
         if record::superseded(hub, repo, number, pull, &payload).await? {
             return Ok(());
         }
@@ -463,7 +466,7 @@ async fn record_delivery(
         .await?;
     record::publish(
         ingress.hub.as_ref(),
-        &ingress.risk,
+        &ingress.docs,
         repo,
         events,
         &payload,

@@ -56,7 +56,7 @@ async fn wire_bound_precedes_pending_and_legacy_oversize_is_recoverable() {
     );
     let key = record::key("alpha", 12);
     ingress.hub.doc_create(&key, legacy).await.unwrap();
-    record::resume(ingress.hub.as_ref(), &ingress.risk, &key)
+    record::resume(ingress.hub.as_ref(), &ingress.docs, &key)
         .await
         .unwrap();
     assert!(

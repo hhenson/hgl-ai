@@ -5,6 +5,7 @@ provides = [
   "evt.forge.issue.v1", "evt.forge.pr.v1", "evt.forge.comment.v1",
   "evt.forge.review.v1", "evt.forge.refused.v1", "override.forge.v1",
   "doc.forge.risk.v1", "req.forge.refresh-risk.v1",
+  "doc.forge.owner-review.v1", "req.forge.refresh-owner-review.v1",
   "receiver-answer.v1", "receiver-refusal.v1"
 ]
 consumes = [

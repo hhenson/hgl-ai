@@ -336,9 +336,9 @@ async fn publish(
     asked: Option<&str>,
 ) -> Result<bool, StatusCode> {
     let hub = ingress.hub.as_ref();
-    let risk = &ingress.risk;
+    let docs = &ingress.docs;
     let key = record::key(&repo.repo, pr);
-    record::resume(hub, risk, &key).await?;
+    record::resume(hub, docs, &key).await?;
     let published = record::published(hub, repo, pr).await?;
     if published.and_then(|p| p.head).as_deref() != Some(head) {
         return Ok(false);
@@ -346,7 +346,7 @@ async fn publish(
     // ':' is in no request's id, so this is not the receipt of the snapshot.
     let request = asked.map(|id| format!("pull:{id}"));
     if let Some(request) = &request
-        && record::completed(hub, risk, &key, request).await?
+        && record::completed(hub, docs, &key, request).await?
     {
         return Ok(true);
     }
@@ -354,7 +354,7 @@ async fn publish(
     let mut event = fact
         .into_event(&repo.repo, Some(pr), Some(head))
         .map_err(|_| fail)?;
-    if let Some(issue) = risk.task(&repo.repo, pr)
+    if let Some(issue) = docs.risk.task(&repo.repo, pr)
         && ready::is_bound(hub, repo, pr, issue)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -362,6 +362,6 @@ async fn publish(
         event.task = Some(issue);
     }
     let payload = json!({"pull_request":pull});
-    record::publish(hub, risk, repo, vec![event], &payload, request.as_deref()).await?;
+    record::publish(hub, docs, repo, vec![event], &payload, request.as_deref()).await?;
     Ok(true)
 }

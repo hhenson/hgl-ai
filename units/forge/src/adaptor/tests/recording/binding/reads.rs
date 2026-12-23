@@ -578,7 +578,13 @@ async fn a_binding_that_is_not_saved_gives_no_task() {
     assert!(matches!(apply(&rig.ingress, &msg).await, Handled::Stuck(_)));
     let hub = rig.ingress.hub.clone();
     // The risk document holds it from before it is saved.
-    drop(rig.ingress.risk.bind(hub.as_ref(), "demo", 40, 12).await);
+    drop(
+        rig.ingress
+            .docs
+            .risk
+            .bind(hub.as_ref(), "demo", 40, 12)
+            .await,
+    );
     rig.hook("opened").await;
     assert_eq!(issue_of(&rig.reads()[0]), None);
 }

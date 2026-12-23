@@ -86,7 +86,8 @@ pub(super) fn routes(
             ([("x-total-count","1")],json!({"sha":head,"statuses":[{"context":"ci","status":"success"}]}).to_string())
         }))
         .route("/api/v1/repos/owner/demo/pulls/41/reviews", get(|| async {
-            ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD}]).to_string())
+            ([("x-total-count","1")],json!([{"id":10,"comments_count":1,"commit_id":HEAD,"state":"APPROVED",
+                "dismissed":false,"user":{"id":8,"login":"owner"}}]).to_string())
         }))
         .route("/api/v1/repos/owner/demo/pulls/41/reviews/10/comments", get(|| async {
             json!([{"id":90,"path":"lib.rs","position":1,"original_position":0,
@@ -229,6 +230,36 @@ pub(super) async fn risk(lander: &dyn Hub, first: bool) {
         let after = lander.doc_get("doc.forge.risk.demo.41").await.unwrap();
         assert_eq!(after.unwrap().revision, doc.revision);
     }
+}
+
+/// The owner's review of the same head. The lander may ask for it on the real hub.
+pub(super) async fn owner_review(lander: &dyn Hub, forge: &dyn Hub, first: bool) {
+    let id = if first { "ask-owner-1" } else { "ask-owner-2" };
+    let kind = "req.forge.refresh-owner-review";
+    let request = Draft::new(kind, json!({"visit":{"by":"opened"}}))
+        .about(About {
+            repo: Some("demo".into()),
+            pr: Some(41),
+            head: Some(HEAD.into()),
+            ..Default::default()
+        })
+        .id(id);
+    let until = lander.clock().now() + chrono::Duration::minutes(5);
+    let hgl_ai_kit::Answer::Reply(reply) = lander.request(request, until).await.unwrap() else {
+        panic!("no reply to {id}");
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    let doc = forge.doc_get("doc.forge.owner-review.demo.41").await;
+    let doc = doc.unwrap().unwrap();
+    let read = &doc.value["read"];
+    assert_eq!(doc.value["state"], "read");
+    assert_eq!(read["head"], HEAD);
+    assert_eq!(read["refresh"]["asks"], json!([id]));
+    assert_eq!(reply.body["value"]["revision"], doc.revision.0);
+    let decision = &read["decision"];
+    assert_eq!(decision["review"], 10, "{read:#}");
+    assert_eq!(decision["verdict"], "approved");
+    assert_eq!(decision["commit"], HEAD);
 }
 
 /// The coordinator's candidate, over the rights of the real hub.
