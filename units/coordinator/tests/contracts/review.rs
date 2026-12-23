@@ -37,6 +37,19 @@ fn ready(seq: u64, head: &str, pr: Option<u64>) -> Message {
     m
 }
 
+/// A Ready as the pin updater's bridge sends it: no account and no model.
+fn pin_updater_ready(seq: u64, head: &str, pr: Option<u64>) -> Message {
+    let mut m = ready(seq, head, pr);
+    m.env.seat = None;
+    m.env.seat_parts = Some(
+        serde_json::from_value(json!({"kind":"worker","role":"pin","repo":"demo","issue":12}))
+            .unwrap(),
+    );
+    m.env.role = Some("pin-updater".into());
+    m.body = json!({"text":"[pin-updater] Ready for demo#12."});
+    m
+}
+
 fn pr(seq: u64, kind: &str, head: &str, issue: Option<u64>) -> Message {
     let mut m = event(&format!("forge/evt.forge.pr.v1.examples/ok/{kind}"), seq);
     let a = m.env.about.as_mut().unwrap();
@@ -581,6 +594,9 @@ mod regressions;
 
 #[path = "review/ready_branch.rs"]
 mod ready_branch;
+
+#[path = "review/ready_seat.rs"]
+mod ready_seat;
 
 #[path = "review/reconciliation.rs"]
 mod reconciliation;
