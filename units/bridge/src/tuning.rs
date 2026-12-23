@@ -58,6 +58,9 @@ pub struct Tuning {
     pub hub_store_wait_s: u32,
     /// The most bytes that its answer may have.
     pub hub_store_answer_bytes: u32,
+    /// How long the volumes that the host file names may take to state their room,
+    /// and at most `load_every_s`.
+    pub volume_wait_s: u32,
 }
 
 impl Default for Tuning {
@@ -80,12 +83,13 @@ impl Default for Tuning {
             host_every_s: 600,
             hub_store_wait_s: 5,
             hub_store_answer_bytes: 1 << 20,
+            volume_wait_s: 5,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 17] {
+    fn rows(&self) -> [(&'static str, u32); 18] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -104,6 +108,7 @@ impl Tuning {
             ("host_every_s", self.host_every_s),
             ("hub_store_wait_s", self.hub_store_wait_s),
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
+            ("volume_wait_s", self.volume_wait_s),
         ]
     }
 
@@ -276,6 +281,7 @@ mod tests {
             "host_every_s=0",
             "hub_store_wait_s=0",
             "hub_store_answer_bytes=0",
+            "volume_wait_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }
