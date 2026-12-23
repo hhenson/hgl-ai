@@ -25,7 +25,7 @@ impl Method {
                             "--time",
                             "10s",
                             "--profile",
-                            "build",
+                            Profile::Build.name(),
                             "--",
                             "/usr/bin/true",
                         ])
@@ -79,12 +79,35 @@ struct Recorder {
     kept: std::sync::Mutex<Vec<Arc<Dead>>>,
 }
 
+/// The profiles that this unit asks cap for. A launch takes only one of these, so the
+/// test that asks cap for each of them misses none (hgl-ai#3006).
+macro_rules! profiles {
+    ($($profile:ident = $name:literal),+) => {
+        #[derive(Clone, Copy)]
+        enum Profile {
+            $($profile),+
+        }
+
+        impl Profile {
+            #[cfg(all(test, feature = "integration", target_os = "linux"))]
+            const ALL: &[Profile] = &[$(Profile::$profile),+];
+
+            fn name(self) -> &'static str {
+                match self {
+                    $(Profile::$profile => $name),+
+                }
+            }
+        }
+    };
+}
+profiles!(Build = "build", Fetch = "fetch", Source = "source");
+
 /// One command about to start, recorded or not.
 pub struct Launch {
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
     readable: Vec<PathBuf>,
-    profile: &'static str,
+    profile: Profile,
     // Where Git's configuration is read from, if not the command's directory.
     config_dir: Option<PathBuf>,
     diagnostics: Option<PathBuf>,
@@ -182,9 +205,9 @@ impl Launcher {
             diagnostics: None,
             registration: None,
             profile: match what {
-                "fetch" | "toolchain" => "fetch",
-                "source" => "source",
-                _ => "build",
+                "fetch" | "toolchain" => Profile::Fetch,
+                "source" => Profile::Source,
+                _ => Profile::Build,
             },
         })
     }
@@ -706,7 +729,7 @@ impl Launch {
             Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
         command
             .arg(format!("{}B", spec.mem_bytes))
-            .args(["--profile", self.profile]);
+            .args(["--profile", self.profile.name()]);
         if let Some(time) = spec.time {
             command
                 .arg("--time")
@@ -845,7 +868,7 @@ impl Launch {
         remaining: Duration,
         cancel: &Cancel,
     ) -> StepRun {
-        self.profile = "fetch";
+        self.profile = Profile::Fetch;
         let (_config, cmd) = match self.configure_git(cmd, true) {
             Ok(configured) => configured,
             Err(e) => {
@@ -938,7 +961,7 @@ impl Launch {
         let names = |verbs: &[&str]| cmd.get_args().any(|a| verbs.iter().any(|v| a == *v));
         let fetch = names(&["fetch", "clone", "ls-remote"]);
         if fetch {
-            self.profile = "fetch";
+            self.profile = Profile::Fetch;
         }
         // A caller whose command writes its working directory names it.
         if let Some(dir) = cmd.get_current_dir()
@@ -2231,6 +2254,29 @@ mod tests {
             assert!(record.exists() && launcher.settle(None).is_err());
             let _ = cap.wait();
         }
+    }
+
+    /// hgl-ai#3006: this tree's cap, not the stand-in that takes any name.
+    #[cfg(all(feature = "integration", target_os = "linux"))]
+    #[test]
+    fn real_cap_accepts_every_profile_that_a_launch_can_name() {
+        let program = crate::integration::real_cap();
+        let dir = tempfile::tempdir().unwrap();
+        let ask = |name: &str| {
+            Command::new(&program)
+                .args(["cap", "1G", "--profile", name, "--writable"])
+                .arg(dir.path())
+                .args(["--", "/usr/bin/true"])
+                .output()
+                .unwrap()
+        };
+        for profile in Profile::ALL {
+            let out = ask(profile.name());
+            let why = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{}: {why}", profile.name());
+        }
+        // cap does judge the name: an unknown one is a usage error.
+        assert_eq!(ask("unknown").status.code(), Some(2));
     }
 
     /// hgl-ai#3007: with this tree's cap and the kernel's cgroups. The builder is gone and
