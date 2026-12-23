@@ -24,6 +24,13 @@ on a closed question starts no wait. The close sends the asking seat no note,
 since the owner said nothing: whoever closes it gives the seat its next work.
 Whether to add an operator's note is an open decision of hgl-ai#3853.
 
+When a build, a test run or a landing's gate was not run, the task's
+`state.detail` says so and why (hgl-ai#4032). The text is the reason of the
+coordinator's `not-run` decision, whose `trigger` is the EVT place of the
+report. It stays as long as the wait that the report began. Until that
+decision comes, the report's own reason is shown. `status REPO#N` shows the
+decision's reason in its line.
+
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
 The rules contract lacks that order, so ties use repository name and issue
