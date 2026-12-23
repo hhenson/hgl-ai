@@ -140,8 +140,8 @@ impl Farm<'_> {
     }
 
     /// The task lands by the gate of its own unit: one merge of the judged head
-    /// onto the judged main, on both hosts.
-    pub async fn landed(&mut self, task: &Task) {
+    /// onto the judged main, on both hosts. It returns the merge.
+    pub async fn landed(&mut self, task: &Task) -> String {
         let landed = |m: &Message| m.env.kind == "evt.lander.landed";
         let landed = self.events.until("landed", landed).await;
         assert_eq!(landed.env.about.unwrap().pr, task.about.pr);
@@ -160,5 +160,36 @@ impl Farm<'_> {
         let judged = format!("{} {} {}", task.main, task.head, task.tree);
         assert_eq!(git(self.forge.bare(), &show), judged);
         assert_eq!(git(self.forge.second(), &["rev-parse", MAIN]), merge);
+        merge.to_owned()
+    }
+
+    /// The adaptor closes the pull request, with one comment that has the landed
+    /// commit, and the issue. The hub is told of both, and never that the issue is open.
+    pub async fn closed(&mut self, task: &Task, merge: &str) {
+        let (issue, pr) = (task.about.issue.unwrap(), task.about.pr.unwrap());
+        let mut left = vec!["issue-closed", "pull-request-closed"];
+        while !left.is_empty() {
+            let one_of = |m: &Message| {
+                let about = m.env.about.as_ref();
+                let own = about.is_some_and(|a| a.issue == Some(issue) || a.pr == Some(pr));
+                own && m.body["kind"].as_str().is_some_and(|kind| {
+                    assert_ne!(kind, "issue-opened", "the landed task is reported as open");
+                    left.contains(&kind)
+                })
+            };
+            let m = self.events.until("closed on the forge", one_of).await;
+            left.retain(|kind| m.body["kind"] != *kind);
+        }
+        for path in [format!("issues/{issue}"), format!("pulls/{pr}")] {
+            let path = format!("{REPO}/{path}");
+            let row = self.forge.api("owner", "GET", &path, Value::Null).await;
+            assert_eq!(row["state"], "closed", "{path}");
+        }
+        let path = format!("{REPO}/issues/{pr}/comments");
+        let rows = self.forge.api("owner", "GET", &path, Value::Null).await;
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let text = rows[0]["body"].as_str().unwrap();
+        assert!(text.contains(merge) && text.contains(&task.head), "{text}");
     }
 }
