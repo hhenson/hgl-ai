@@ -77,7 +77,12 @@ impl<'h> Store<'h> {
                 // Its order can have ended before the settings lost the unit.
                 let record = self.host.units.get(unit);
                 let over = record.is_some_and(|r| r.completed.as_deref() == Some(f.id()));
-                ensure!(over, "unknown unit");
+                ensure!(
+                    over,
+                    "unknown unit {unit}: the settings lost it while order {} is under way, \
+                     so put it back until that has ended",
+                    f.id()
+                );
                 return Ok(None);
             };
             self.apply(p, options, schemas, local).await?;

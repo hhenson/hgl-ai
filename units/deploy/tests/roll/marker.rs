@@ -244,7 +244,8 @@ async fn an_agent_that_starts_keeps_the_marker_of_its_own_order_alone() {
         // It has looked by its first report. Then it stops at the order, as its settings
         // have no unit.
         let ended = hgl_ai_deploy::serve(f.clients["deploy"].clone(), &f.opts, &boot).await;
-        assert_eq!(ended.unwrap_err().to_string(), "unknown unit");
+        let why = ended.unwrap_err().to_string();
+        assert!(why.starts_with("unknown unit deploy"), "{why}");
         reports.next().await.unwrap().unwrap();
         assert_eq!(noted(&f).is_some(), kept, "{state}");
         running.stop().await.unwrap();

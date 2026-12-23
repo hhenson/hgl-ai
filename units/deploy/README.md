@@ -278,10 +278,17 @@ journal and its failed builds stay. Until it comes back, deploy treats it as a
 unit that this host never had: it gives no order for it, and does not count the
 contracts that it provides. When it comes back, the agent reads its version from
 the helper, as at the first start, so any version can have been installed
-meanwhile. Take a unit out only while no order for it is under way. If its order
-has begun or is `broken`, the record stays as it is. An order that the agent had
-not taken yet is ended with `hgl-ai deploy override end`. While the unit stays in the
-settings, a helper that reports another version than the record is an error.
+meanwhile. While the unit stays in the settings, a helper that reports another
+version than the record is an error.
+
+Take a unit out only while no order for it is under way. Else the agent stops at
+that order, at each start, and rolls nothing on its host:
+
+- If the order has begun or the unit is `broken`, the record stays as it is, and
+  `hgl-ai deploy override end` cannot end the order, as only an agent with the
+  unit can look at a repair. Put the unit back in the settings. Repair a broken
+  one, end its order, and then take it out.
+- An order that the agent had not taken yet is ended with `override end`.
 
 ### Deploy itself
 
