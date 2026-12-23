@@ -477,7 +477,8 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "stop", name] => {
             anyhow::ensure!(hub::APPLICATIONS.contains(name), "{name} is no service");
             let home = home()?;
-            linux::control(&home, &["stop", &pair::label(&home, name)])?;
+            let control = |args: &[&str]| linux::control(&home, args);
+            control(&["stop", &pair::to_stop(&home, name, control)?])?;
             return Ok(());
         }
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
@@ -490,7 +491,7 @@ async fn install(args: &[&str]) -> Result<()> {
             let settings = host.settings()?;
             let staged = |name: &str| settings.program.contains_key(name);
             let control = |args: &[&str]| linux::control(&host.home, args);
-            let label = |name: &str| pair::label(&host.home, name);
+            let label = |name: &str| pair::to_stop(&host.home, name, control);
             for name in start::readers(verb, staged, label, control)? {
                 report!("{name}");
             }

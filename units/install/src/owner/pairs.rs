@@ -128,8 +128,9 @@ fn profile(account: &str, name: &str, hands_over: bool) -> String {
     text
 }
 
-/// What the service login may do as root. Every word is fixed.
-fn rules(account: &str, units: &BTreeSet<String>) -> String {
+/// What the service login may do as root. Every word is fixed. The login is its number: by
+/// default sudo takes a name in any case, so another login's `HGL-v3` too.
+fn rules(uid: u32, units: &BTreeSet<String>) -> String {
     let mut text = MARK.to_owned();
     for name in units {
         let own: &[&str] = if name == ALONE {
@@ -153,11 +154,16 @@ fn rules(account: &str, units: &BTreeSet<String>) -> String {
         ];
         for verb in all.iter().chain(own) {
             text += &format!(
-                "{account} ALL=(root) NOPASSWD: NOSETENV: {ROOT}/{name}/hgl-ai-deploy {verb}\n"
+                "#{uid} ALL=(root) NOPASSWD: NOSETENV: {ROOT}/{name}/hgl-ai-deploy {verb}\n"
             );
         }
     }
     text
+}
+
+/// By which the helper of a pair knows the login.
+fn service_user(account: &str, uid: u32) -> String {
+    format!("{account} {uid}\n")
 }
 
 fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -177,8 +183,8 @@ fn directory(path: &Path, mode: u32) -> Result<()> {
 }
 
 impl Owner<'_> {
-    /// The units that have a directory. Each must be the same login's.
-    fn units(&self, account: &str) -> Result<BTreeSet<String>> {
+    /// The units that have a directory. Each must be the same login's, by name and number.
+    fn units(&self, account: &str, user: &User) -> Result<BTreeSet<String>> {
         let root = Path::new(ROOT);
         self.protected(&root.join("x"))?;
         let mut found = BTreeSet::new();
@@ -198,6 +204,17 @@ impl Owner<'_> {
                     .map(|over| self::profile(account, &name, over).into_bytes())
                     .contains(&profile),
                 "{ROOT}/{name}/profile is not what this command writes for {account}"
+            );
+            let stage = root.join(&name).join("stage");
+            let of = self.at(&stage).symlink_metadata()?.uid();
+            let same = name == ALONE
+                || self.there(&root.join(&name).join("service-user"))?
+                    == Some(service_user(account, user.uid).into_bytes());
+            ensure!(
+                of == user.uid && same,
+                "{ROOT}/{name} was made for another UID than {}, which {account} has now. Remove the \
+                 directory as root, and make it again",
+                user.uid
             );
             found.insert(name);
         }
@@ -240,7 +257,7 @@ impl Owner<'_> {
         if name != ALONE {
             let labels = SLOTS.map(|s| slot(name, s)).join(" ") + "\n";
             write(&tmp.join("labels"), labels.as_bytes(), 0o644)?;
-            let user = format!("{} {}\n", plan.account, user.uid);
+            let user = service_user(&plan.account, user.uid);
             write(&tmp.join("service-user"), user.as_bytes(), 0o644)?;
             let seconds = format!("{}\n", plan.manager_seconds);
             write(&tmp.join("manager_seconds"), seconds.as_bytes(), 0o644)?;
@@ -341,7 +358,7 @@ impl Owner<'_> {
             linger.ok() && linger.stdout.trim() == "yes",
             "{account} has no user manager of its own: loginctl enable-linger {account}"
         );
-        let there = self.units(account)?;
+        let there = self.units(account, &user)?;
         for (name, new) in plan.unit.iter().filter(|(name, _)| there.contains(*name)) {
             let over = new
                 .hands_over
@@ -365,7 +382,7 @@ impl Owner<'_> {
 
         let mut made = Made::default();
         let (_lock, work, _) = self.begin(&mut made)?;
-        let wanted = rules(account, &all);
+        let wanted = rules(user.uid, &all);
         let draft = work.0.join("rules");
         write(&draft, wanted.as_bytes(), 0o440)?;
         self.run(
@@ -439,12 +456,14 @@ mod tests {
         dir: OwnedDir,
         ran: RefCell<Vec<String>>,
         refuse: Cell<Option<&'static str>>,
+        /// Of `svc`.
+        login: Cell<u32>,
     }
 
     impl System for Host {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
             let line = cmd.line();
-            let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+            let (uid, gid) = (self.login.get(), unsafe { libc::getegid() });
             let out = if self.refuse.get().is_some_and(|r| line.contains(r)) {
                 Output::failure(1, "")
             } else if line == "getent passwd svc" {
@@ -473,6 +492,7 @@ mod tests {
                 dir: OwnedDir::new("pairs").unwrap(),
                 ran: Default::default(),
                 refuse: Default::default(),
+                login: Cell::new(unsafe { libc::geteuid() }),
             };
             for dir in ["base/usr/bin", "base/etc/sudoers.d", "helper"] {
                 fs::create_dir_all(host.file(dir)).unwrap();
@@ -599,7 +619,8 @@ mod tests {
         let rules = fs::read_to_string(host.at(RULES)).unwrap();
         assert_eq!(host.at(RULES).metadata().unwrap().mode() & 0o7777, 0o440);
         let words = |unit: &str| -> Vec<String> {
-            let start = format!("svc ALL=(root) NOPASSWD: NOSETENV: {ROOT}/{unit}/hgl-ai-deploy ");
+            let start =
+                format!("#{me} ALL=(root) NOPASSWD: NOSETENV: {ROOT}/{unit}/hgl-ai-deploy ");
             let lines = rules.lines().filter_map(|l| l.strip_prefix(&start));
             lines.map(str::to_owned).collect()
         };
@@ -729,6 +750,43 @@ mod tests {
         let why = host.run(&["bridge"], "").unwrap_err();
         assert!(why.contains("not this command's file"), "{why}");
         assert!(!host.at("/opt").exists());
+    }
+
+    /// hgl-ai#4183: by default sudo takes a name in any case, and a name can go to another UID.
+    #[test]
+    fn the_rights_and_the_units_are_a_uids() {
+        for unit in ["bridge", "deploy"] {
+            let host = Host::new();
+            host.run(&[unit], "").unwrap();
+            let rules = fs::read_to_string(host.at(RULES)).unwrap();
+            let me = unsafe { libc::geteuid() };
+            let rights: Vec<_> = rules.lines().skip(1).collect();
+            assert!(!rights.is_empty());
+            for line in rights {
+                assert!(line.starts_with(&format!("#{me} ALL=(root) ")), "{line}");
+            }
+            // The rules by name of an earlier version go.
+            let named = rules.replace(&format!("#{me} "), "svc ");
+            fs::set_permissions(host.at(RULES), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(host.at(RULES), &named).unwrap();
+            fs::set_permissions(host.at(RULES), fs::Permissions::from_mode(0o440)).unwrap();
+            host.run(&[], "").unwrap();
+            assert_eq!(fs::read_to_string(host.at(RULES)).unwrap(), rules);
+
+            host.login.set(me + 1);
+            for units in [&[][..], &["lander"]] {
+                let why = host.run(units, "").unwrap_err();
+                assert!(why.contains("was made for another UID"), "{why}");
+            }
+            assert_eq!(fs::read_to_string(host.at(RULES)).unwrap(), rules);
+            assert!(!host.unit("lander").exists());
+        }
+        // The helper of a pair goes by a file of its own.
+        let host = Host::new();
+        host.run(&["bridge"], "").unwrap();
+        fs::write(host.unit("bridge/service-user"), "svc 1\n").unwrap();
+        let why = host.run(&[], "").unwrap_err();
+        assert!(why.contains("was made for another UID"), "{why}");
     }
 
     #[test]

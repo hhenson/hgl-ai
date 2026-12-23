@@ -14,11 +14,10 @@ use hgl_ai_kit::{
     hub::{cred::Credential, is_head, is_host, new_id},
     testing::player::UnitToml,
 };
+#[cfg(test)]
+pub(crate) use launch::INTERRUPT;
 #[cfg(all(test, feature = "integration"))]
-pub(crate) use launch::{
-    INTERRUPT,
-    fixtures::{install_workers, stage_workers},
-};
+pub(crate) use launch::fixtures::{install_workers, stage_workers};
 pub(crate) use mac::Role;
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
@@ -367,7 +366,7 @@ pub struct Host {
     pub expired: RefCell<Vec<String>>,
 }
 
-fn identity(tool: &str, arg: &str) -> Result<String> {
+pub(crate) fn identity(tool: &str, arg: &str) -> Result<String> {
     let o = RealSystem.run(&Cmd::new(tool).arg(arg).bounded_output(1024))?;
     ensure!(o.ok() && !o.stdout_invalid, "cannot verify local identity");
     Ok(o.stdout.trim().to_owned())
