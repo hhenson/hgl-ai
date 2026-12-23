@@ -1,10 +1,12 @@
 //! The exact gate pass and the work behind both statements.
+mod repository;
 mod targets;
 use crate::evidence::Target;
 use crate::git::full_head;
 use crate::schema::accepts;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, Revision, hub};
+pub use repository::Change;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +22,8 @@ pub struct Want<'a> {
     pub test_recipe: u64,
     /// Candidate release inputs on this platform, by unit and version.
     pub packed: &'a BTreeMap<String, String>,
+    /// Of the unit `repository`, which has no pass without it.
+    pub change: Option<&'a Change>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -57,7 +61,7 @@ fn check_tested_build(run: &Value, build: &Value) -> Result<()> {
     if run["purpose"] == "ready" {
         targets::ready_run(run, build)?;
     }
-    Ok(())
+    repository::plan_agrees(run, build)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -70,6 +74,7 @@ fn valid_id(id: &str) -> bool {
         })
 }
 
+// Of every unit but `repository`, whose rows `repository::step` reads.
 // The tester filters night-only steps before recording the release plan.
 // Every remaining test row must pass. Only the builder records omissions.
 fn full_step(kind: &str, r: &Value) -> bool {
@@ -90,6 +95,7 @@ fn full_step(kind: &str, r: &Value) -> bool {
 }
 
 fn complete(kind: &str, d: &Value) -> bool {
+    let planned = repository::planned(d);
     d["v"] == 1
         && full_head(string(&d["head"]))
         && ["base_sha", "tree", "checkout_sha", "source_head"]
@@ -101,18 +107,27 @@ fn complete(kind: &str, d: &Value) -> bool {
         && d["without"].is_null()
         && d["replaced"].is_null()
         && d.get("worktree_trigger").is_none_or(|s| s == "full")
-        && d.get("full").is_none_or(|s| s == true)
+        // The plan of the tests says which it must be (`plan_agrees`).
+        && d.get("full")
+            .is_none_or(|s| s == true || (planned && kind == RUN && s == false))
         && d.get("times").is_none_or(|s| s == 1)
         && d.get("set").is_none()
         && d.get("for").is_none()
         && d.get("tests").is_none_or(|tests| tests["failed"] == 0)
         && d["recipe_rev"].as_u64().is_some_and(|n| n > 0)
         && d["steps"].as_array().is_some_and(|rows| {
-            rows.iter().any(|r| r["status"] == "pass")
+            (rows.iter().any(|r| r["status"] == "pass")
+                || (planned && repository::may_be_empty(kind, d)))
                 && d["total_steps"]
                     .as_u64()
                     .is_none_or(|n| n == rows.len() as u64)
-                && rows.iter().all(|r| full_step(kind, r))
+                && rows.iter().all(|r| {
+                    if planned {
+                        repository::step(kind, r)
+                    } else {
+                        full_step(kind, r)
+                    }
+                })
         })
 }
 
@@ -144,7 +159,10 @@ fn build_plan(job: &Value, d: &Value) -> bool {
         });
     }
     let full = match string(&d["purpose"]) {
-        "gate" | "ready" => job.get("full").is_none_or(|v| v == true),
+        // `false` lets the builder of `repository` leave out steps by path.
+        "gate" | "ready" => job
+            .get("full")
+            .is_none_or(|v| v == true || (v == false && repository::planned(d))),
         // An artifact uses Trigger::Full even with full=false.
         "artifact" | "release" => job.get("full").is_none_or(|v| v == false),
         _ => false,
@@ -232,7 +250,7 @@ fn check_run_scope(d: &Value) -> Result<()> {
     ensure!(
         d["kind"] == "release"
             && (d["purpose"] == "ready" || (targets::absent(d) && targets::absent(ask)))
-            && d["full"] == true
+            && (d["full"] == true || (d["full"] == false && repository::planned(d)))
             && ask["kind"] == "evt.builder.built"
             && ask["worktree_trigger"] == "full"
             && ["steps", "times", "for", "set"]
@@ -459,8 +477,7 @@ impl Want<'_> {
                 && self.matches(tested)
                 && complete(RUN, v)
                 && v["recipe_rev"] == self.test_recipe
-                && v["word"] == "pass"
-                && v["full"] == true,
+                && v["word"] == "pass",
             "missing verdict"
         );
         check_tested_build(v, b)?;
@@ -508,7 +525,9 @@ impl Want<'_> {
                     "build",
                     "builder",
                     "steps",
-                    "tests"
+                    "tests",
+                    "compared",
+                    "test_plan"
                 ]
                 .iter()
                 .all(|k| event[k] == doc[k]),
@@ -516,17 +535,21 @@ impl Want<'_> {
             );
         }
         pass.packed_inputs(h, self, b).await?;
+        let mut builds = vec![&build.record, &build.original];
         let tested_id = string(&run.original["build"]);
+        let prior;
         if tested_id == b["id"] {
             check_tested_build(&run.original, &build.record)?;
         } else {
-            let prior = pass.work(h, BUILD, tested_id).await?;
+            prior = pass.work(h, BUILD, tested_id).await?;
             check_tested_build(&run.original, &prior.record)?;
             ensure!(
                 prior.original["id"] == build.original["id"],
                 "different artifact tested"
             );
+            builds.push(&prior.record);
         }
+        repository::check(self, &builds, &run.record)?;
         Ok(pass)
     }
 }

@@ -105,6 +105,9 @@ pub(super) enum Work {
     Refused,
     /// Accepted, and nothing after that.
     Silent,
+    /// Passes by this plan of this `tests.toml`: each step, and whether its
+    /// `on` leaves it out.
+    Planned(&'static str, &'static [(&'static str, bool)]),
 }
 
 pub(super) type Connect = Box<dyn Fn(&str) -> Arc<dyn Hub>>;
@@ -424,6 +427,27 @@ async fn answer_gate(
         built["steps"][0]["status"] = json!("fail");
         built.as_object_mut().unwrap().remove("test");
     }
+    let mut tests = TESTS;
+    let mut ran = None;
+    if let Work::Planned(text, plan) = work {
+        tests = text;
+        let rows = |word: fn(bool) -> Value| -> Value {
+            let row = |(name, out): &(&str, bool)| {
+                let mut row = word(*out);
+                row["name"] = json!(name);
+                if *out {
+                    row["trigger_skip"] = json!("trigger-mismatch");
+                }
+                row
+            };
+            plan.iter().map(row).collect()
+        };
+        built["compared"] = built["base_sha"].clone();
+        built["test_plan"] = rows(|_| json!({}));
+        ran = Some(rows(
+            |out| json!({"status":if out { "skipped" } else { "pass" }}),
+        ));
+    }
     let mut build = built.clone();
     build["asked"] = json!({"request":m.to_json()});
     builder
@@ -451,7 +475,10 @@ async fn answer_gate(
     for k in ["repo", "head", "unit", "base_sha", "tree"] {
         run[k] = built[k].clone();
     }
-    run["recipe_rev"] = json!(recipe_rev(TESTS));
+    run["recipe_rev"] = json!(recipe_rev(tests));
+    if let Some(rows) = ran {
+        run["steps"] = rows;
+    }
     if work == Work::TestsFail {
         run["status"] = json!("fail");
         run["steps"][0]["status"] = json!("fail");

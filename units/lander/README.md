@@ -87,8 +87,29 @@ change cannot choose its own. The rows are read again at each check of an attemp
 - **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
   ask goes on once the owner has set it. That is a repository with no row, and one with
   only `repository` whose `main` or merge has a `units/*/unit.toml`.
+- The gate of `repository` can leave out steps ([below](#a-step-left-out)).
 - The unit `repository` has its `tests.toml` at the root. The status names it, and
   `evt.lander.landed` has empty `units`: nothing is deployed from it.
+
+### A step left out
+
+For the unit `repository` alone (#3548, #3594). The gate is asked with `full: false`,
+and the builder can leave out a step of either recipe file by its `paths`
+(`selection: "unrelated"`) or its `on` (`trigger_skip`). Its record names what the
+tests run, `test_plan`. The lander checks that the records agree. It does not plan again.
+
+- The run has the rows of the plan, one for one, with the same words, and its `full` is
+  false if a path left out a step. A name twice in a plan fails. Without a plan every
+  test step passed. A build or run in which nothing ran counts only by a plan.
+- A build step that ran can say why it was chosen (`matched`, `required`). One that ran on
+  chosen paths only (`changed_paths`) never counts.
+- If a path left out a step, `compared` is the staged main, in the statement and in the
+  work behind it, and the change touches neither `recipe.toml` nor `tests.toml`.
+- **A release cut** is a change to a path of `[release]` in the merge's `tests.toml`, by
+  the lander's own comparison of the staged main with the merge. It needs a plan, and each
+  step of `[release]` that the plan has, at least one, passed.
+- If that table or comparison cannot be read, no pass counts and no gate is asked. Line 5
+  has the reason.
 
 ### Risk
 
