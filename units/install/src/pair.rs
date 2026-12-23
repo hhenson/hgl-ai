@@ -409,10 +409,11 @@ impl Unit {
         let ctl = "/usr/bin/systemctl --user";
         let sudo = "/usr/bin/sudo -n --";
         let script = format!(
-            "to=; read -r to 2>/dev/null <\"$$1\" || [ -n \"$$to\" ] || exit 0; now=$$({sudo} \"$$2\" status) || exit 1; \
-             case \"$$now\" in \"installed $$to\"*|\"install $$to over \"*|\"rollback \"*\" over $$to\") ;; \
-             *) exit 0 ;; esac; {ctl} stop {agent}; \
-             {sudo} \"$$2\" rollback || echo \"cannot put back $$to\"; {ctl} start --no-block {agent}"
+            "to=; read -r to 2>/dev/null <\"$$1\" || [ -n \"$$to\" ] || exit 0; \
+             now=$$({sudo} \"$$2\" status) || exit 1; set -- \"$$2\" $$now; \
+             case $$2 in installed|install) has=$$3 ;; rollback) has=$$5 ;; *) exit 1 ;; esac; \
+             [ \"$$has\" = \"$$to\" ] || exit 0; {ctl} stop {agent}; \
+             {sudo} \"$$1\" rollback || echo \"cannot put back $$to\"; {ctl} start --no-block {agent}"
         );
         format!(
             "# Written by hgl-ai install pair\n\
