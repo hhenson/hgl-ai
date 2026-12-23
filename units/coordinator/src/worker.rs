@@ -61,6 +61,8 @@ pub struct Rules {
     pub seat: Vec<Control>,
     pub dispatch_hold: Holds,
     pub usage_dispatch: Policy,
+    /// By repository, the labels that its tasks start by.
+    pub start_labels: BTreeMap<String, Vec<String>>,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
@@ -228,6 +230,23 @@ impl Rules {
     pub(crate) fn priority(&self, repo: &str) -> usize {
         let mut order = self.queue_priority.iter();
         order.position(|r| r == repo).unwrap_or(usize::MAX)
+    }
+
+    /// Whether a task with these labels starts by rule. It needs a listed
+    /// label, and no unlisted one of that label's scope. Without a list for
+    /// the repository every task does.
+    pub(crate) fn starts(&self, repo: &str, labels: &[String]) -> bool {
+        let Some(listed) = self.start_labels.get(repo) else {
+            return true;
+        };
+        let scope = |l: &str| l.split_once(':').map(|(scope, _)| scope.to_owned());
+        let (own, other): (Vec<_>, Vec<_>) = labels.iter().partition(|l| listed.contains(l));
+        let scopes: BTreeSet<_> = own.iter().filter_map(|l| scope(l)).collect();
+        !own.is_empty()
+            && !other
+                .iter()
+                .filter_map(|l| scope(l))
+                .any(|s| scopes.contains(&s))
     }
 
     fn offers<'a>(&'a self, w: &'a Worker, class: Complexity) -> impl Iterator<Item = &'a Offer> {

@@ -1722,6 +1722,8 @@ mod landing;
 mod review;
 #[path = "contracts/room.rs"]
 mod room;
+#[path = "contracts/start_labels.rs"]
+mod start_labels;
 #[path = "contracts/why.rs"]
 mod why;
 

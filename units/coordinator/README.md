@@ -43,7 +43,19 @@ later event of its own. So the end of any task, and a change of the rules,
 offers the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
-cap. Bridge bindings and live reservations supply the pool counts.
+cap.
+
+`start_labels` in `doc.rules` lists, by repository, the labels that a task
+starts by (#3612). A task starts by rule only if its issue has a listed label
+and no unlisted one of that label's scope, which is its text through the first
+`:`. Labels compare whole and by case. A repository without a list starts every
+task of its queue. A task that is held takes no place and has no decision. It
+is offered again when its labels change, and with the waiting tasks when the
+rules do. A task in hand keeps its worker, and a pin update whose failure
+starts an implementor is in hand already. The health check `start-labels` shows
+the lists in force.
+
+Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
 reservations and the latest task row. Before changing tasks the coordinator

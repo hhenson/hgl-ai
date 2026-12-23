@@ -5,7 +5,12 @@ use super::*;
 const FIRST: u64 = 2385;
 
 /// Label another task. State has its row before the event is given.
-async fn label(p: &Player, m: &Message, seq: u64, (repo, issue): (&str, u64)) -> Message {
+pub(super) async fn label(
+    p: &Player,
+    m: &Message,
+    seq: u64,
+    (repo, issue): (&str, u64),
+) -> Message {
     let mut m = m.clone();
     m.place.seq = seq;
     m.env.id = format!("labelled-{issue}");
