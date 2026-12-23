@@ -87,6 +87,35 @@ fn contracts() -> tempfile::TempDir {
     dir
 }
 
+/// A timeline as Forgejo 15 answers it: all of it for page zero or no page, a count of
+/// the rows in the answer alone, no link, and `null` for none.
+fn timeline_page(rows: &[Value], query: &str) -> crate::http::Reply {
+    let field = |name: &str| {
+        let value = query.split('&').find_map(|part| part.strip_prefix(name));
+        value.map(|n| n.parse::<usize>().unwrap())
+    };
+    let rows = match field("page=").unwrap_or(0) {
+        0 => rows,
+        page => {
+            let size = field("limit=").unwrap_or(30).min(50);
+            rows.chunks(size).nth(page - 1).unwrap_or_default()
+        }
+    };
+    let body = if rows.is_empty() {
+        Value::Null
+    } else {
+        json!(rows)
+    };
+    crate::http::Reply::new(200, body.to_string())
+        .with_header("x-total-count", rows.len().to_string())
+}
+
+/// Records of an issue that say nothing of a label, a reference or its state.
+fn remarks(ids: std::ops::Range<u64>) -> Vec<Value> {
+    ids.map(|id| json!({"id":id,"type":"comment","created_at":DATE}))
+        .collect()
+}
+
 /// The pull requests that the examples of the two refresh requests ask for.
 fn demo() -> Scripted {
     const API: &str = "https://forge.example/api/v1";

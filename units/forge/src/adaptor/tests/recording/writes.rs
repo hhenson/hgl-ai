@@ -146,14 +146,9 @@ impl Board {
             ["issues", n, "comments"] => {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
-            // As Forgejo: all of it with no page or page zero, and the count is of the rows
-            // in the answer.
             ["issues", n, "timeline"] => {
-                let mut all = self.timeline.get(&number(n)).cloned().unwrap_or_default();
-                if query.contains("page=") && query != "page=0" {
-                    all.truncate(50);
-                }
-                rows(all)
+                let all = self.timeline.get(&number(n));
+                timeline_page(all.map_or(&[][..], Vec::as_slice), query)
             }
             // As Forgejo: no count, and an empty page at the end.
             ["issues", n, "dependencies"] => dependencies(

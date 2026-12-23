@@ -6,7 +6,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::super::{ForgejoForge, MAX_JSON, MAX_LIST};
+use super::super::{ForgejoForge, MAX_JSON};
 use super::normalize::id;
 
 mod creation;
@@ -26,15 +26,9 @@ struct Push {
     commit_ids: Vec<String>,
 }
 
-// Page zero asks for the full visible timeline, bounded by MAX_LIST.
 async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, StatusCode> {
-    repo.get(
-        "adaptor PR timeline",
-        &format!("{api}/issues/{pr}/timeline?page=0"),
-        MAX_LIST,
-    )
-    .await
-    .map_err(|_| UPSTREAM)
+    let rows = repo.timeline(&format!("{api}/issues/{pr}")).await;
+    rows.map(Value::Array).map_err(|_| UPSTREAM)
 }
 
 /// Every record that the forge shows of the pull request.

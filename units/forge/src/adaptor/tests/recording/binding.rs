@@ -388,6 +388,18 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
         }
         let head = f.head;
+        if let Some((item, query)) = path.split_once("/timeline?") {
+            let rows = match item {
+                "issues/12" => &f.issue_timeline,
+                "issues/40" if f.timeline_unavailable => return Ok(Reply::new(503, "")),
+                "issues/40" => &f.timeline,
+                _ => panic!("unexpected request {path}"),
+            };
+            return Ok(match rows.as_array() {
+                Some(rows) => timeline_page(rows, query),
+                None => Reply::new(200, rows.to_string()),
+            });
+        }
         let value = match path {
             "issues/40/comments?limit=50" | "issues/41/comments?limit=50" => f.comments.clone(),
             "pulls/41/reviews?page=0" => json!([]),
@@ -410,14 +422,9 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 );
             }
             "issues/12" => f.issue.clone(),
-            "issues/12/timeline?limit=50" => f.issue_timeline.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
             "issues/40" => json!({"number":task.pr,"pull_request":{}}),
-            "issues/40/timeline?page=0" if f.timeline_unavailable => {
-                return Ok(Reply::new(503, ""));
-            }
-            "issues/40/timeline?page=0" => f.timeline.clone(),
             _ if path.starts_with("activities/feeds?page=") => {
                 let page = path["activities/feeds?page=".len()..]
                     .strip_suffix("&limit=50")
