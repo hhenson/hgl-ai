@@ -1109,8 +1109,8 @@ async fn pins_name_units_and_freezes_name_repositories() {
             vec![".demo", "o/demo", "", "a b", "é"],
         ),
     ] {
-        for name in good {
-            let id = format!("{section}-{name}");
+        for (i, name) in good.into_iter().enumerate() {
+            let id = format!("{section}-{i}");
             ok(&ctx, &set(&id, section, json!({name:row}))).await;
         }
         let over = "a".repeat(if section == "pins" { 33 } else { 101 });
@@ -1129,7 +1129,8 @@ async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
         for (field, max) in [("reason", 200), ("by", 64)] {
             let mut edge = row.clone();
             edge[field] = json!("a".repeat(max));
-            ok(&ctx, &set(&format!("{key}-{field}"), key, edge.clone())).await;
+            let id = format!("{}-{field}", key.replace('.', "-"));
+            ok(&ctx, &set(&id, key, edge.clone())).await;
             for text in bad_lines(max) {
                 edge[field] = json!(text);
                 refuse(&ctx, &set("bad", key, edge.clone())).await;
