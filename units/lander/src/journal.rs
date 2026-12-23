@@ -6,7 +6,7 @@ use crate::{
     landing::{Remotes, Staged},
     queue::{self, LandAsk, NotNow, Queue, Withdrawal},
     review_judge::{Judgement, Outcome},
-    review_policy::{MAX_STAGES, check_id},
+    review_policy::{MAX_STAGES, is_id},
     settings::Figures,
 };
 use anyhow::{Context, Result, ensure};
@@ -74,11 +74,11 @@ impl Record {
         let mut names = BTreeSet::new();
         let mut receipts = BTreeSet::new();
         self.review.revision.is_some_and(|n| n > 0)
-            && check_id("rule", rule).is_ok()
-            && check_id("path", path).is_ok()
+            && is_id(rule)
+            && is_id(path)
             && (1..=MAX_STAGES).contains(&stages.len())
             && stages.iter().all(|s| {
-                check_id("stage", &s.stage).is_ok()
+                is_id(&s.stage)
                     && names.insert(&s.stage)
                     && s.seq > 0
                     && receipts.insert(s.seq)

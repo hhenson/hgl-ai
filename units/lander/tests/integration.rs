@@ -303,7 +303,7 @@ use hgl_ai_lander::{
     journal::{Asked, Gate, Journal, Work, Works},
     queue::Withdrawal,
     review_facts::MainFact,
-    review_judge::judge,
+    review_judge::{Limits, judge},
     review_policy::PolicyDoc,
 };
 
@@ -338,6 +338,7 @@ impl Peers {
             issues: &NO_ISSUES,
             risk_wait: chrono::Duration::seconds(30),
             hold_labels: &|| HOLD_LABELS.to_vec(),
+            limits: Limits::default(),
             unit: "demo",
             rows: None,
             checks: None,
@@ -562,7 +563,9 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let rev = rules
         .doc_create("doc.rules.rules", serde_json::from_str(DEC14)?)
         .await?;
-    let old = PolicyDoc::read(h.as_ref()).await.unwrap();
+    let old = PolicyDoc::read(h.as_ref(), &Limits::default())
+        .await
+        .unwrap();
     let check = judge(Ok(&old), &facts.change, &facts.receipts);
     assert!(check.holds(), "{check}");
     let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
@@ -656,7 +659,9 @@ async fn lost_reply_and_changed_rules_keep_the_successful_decision_once() -> Res
     let next = rules
         .doc_update("doc.rules.rules", serde_json::from_str(DEC19)?, rev)
         .await?;
-    let new = PolicyDoc::read(h.as_ref()).await.unwrap();
+    let new = PolicyDoc::read(h.as_ref(), &Limits::default())
+        .await
+        .unwrap();
     assert_eq!(new.revision(), next.0);
     let current = judge(Ok(&new), &facts.change, &facts.receipts);
     assert!(!current.holds());

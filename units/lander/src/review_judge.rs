@@ -16,11 +16,51 @@ use crate::redact::single_line;
 use crate::review_facts::{Carry, Change, Fact, MainFact, Proof, ProofFact, Receipt};
 use crate::review_policy::{Exclusion, MainNeed, Path, Policy, PolicyDoc, Rule, Stage, When, glob};
 
-/// The most stage assignments one path's search tries before it gives up as missing.
-pub const SEARCH_LIMIT: usize = 100_000;
+/// The judge's figures (`figures.review_*` and `figures.policy_*`). The search limit can
+/// leave a review unproven; the others only bound the text that is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The most stage assignments one path's search tries before it gives up as missing.
+    pub search: usize,
+    /// Bytes of a seat, model or other value, or a list of them.
+    pub value_bytes: usize,
+    /// Bytes of one reason, such as a refused proof or an unknown fact.
+    pub reason_bytes: usize,
+    /// Bytes of an id quoted from review rows that are refused.
+    pub policy_id_bytes: usize,
+    /// Bytes of the decoder's error for review rows it cannot read.
+    pub policy_error_bytes: usize,
+}
 
-/// Recorded text bound in a judgement line.
-const SHOWN: usize = 128;
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            search: 100_000,
+            value_bytes: 128,
+            reason_bytes: 256,
+            policy_id_bytes: 80,
+            policy_error_bytes: 512,
+        }
+    }
+}
+
+impl Limits {
+    fn value(&self, text: &str) -> String {
+        single_line(text, self.value_bytes)
+    }
+
+    fn reason(&self, text: &str) -> String {
+        single_line(text, self.reason_bytes)
+    }
+
+    pub(crate) fn policy_id(&self, id: &str) -> String {
+        single_line(id, self.policy_id_bytes)
+    }
+
+    pub(crate) fn policy_error(&self, error: &str) -> String {
+        single_line(error, self.policy_error_bytes)
+    }
+}
 
 /// The receipt that took a stage: what the decision record keeps of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +124,13 @@ pub struct Judgement {
 }
 
 impl Judgement {
+    pub(crate) fn shown<'a>(&'a self, limits: &'a Limits) -> Shown<'a> {
+        Shown {
+            judgement: self,
+            limits,
+        }
+    }
+
     pub fn holds(&self) -> bool {
         matches!(self.outcome, Outcome::Holds { .. })
     }
@@ -129,10 +176,11 @@ impl Judgement {
             Ok(Seat::Worker { role, .. }) => Some(role),
             _ => None,
         };
-        let change = Normal::of(change, &[]);
+        let limits = Limits::default();
+        let change = Normal::of(change, &[], &limits);
         let paths = policy.rule.iter().filter(|x| x.id == rule);
         paths.flat_map(|x| &x.path).any(|path| {
-            let search = Search::new(policy, path, &change, &[], 0);
+            let search = Search::new(policy, path, &change, &[]);
             path.stage.iter().enumerate().any(|(i, stage)| {
                 (!wrote || role.as_ref() == Some(&stage.role(i)))
                     && search.refuses(stage, r, None).is_none()
@@ -142,18 +190,32 @@ impl Judgement {
 }
 
 impl fmt::Display for Judgement {
+    /// [`Judgement::shown`] with the default limits.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.shown(&Limits::default()), f)
+    }
+}
+
+/// A judgement as text, bounded by the limits in force.
+pub(crate) struct Shown<'a> {
+    judgement: &'a Judgement,
+    limits: &'a Limits,
+}
+
+impl fmt::Display for Shown<'_> {
     /// The `land check` item 2 text after `receipt: `.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rev = self.revision.unwrap_or(0);
-        match &self.outcome {
+        let Self { judgement, limits } = self;
+        let rev = judgement.revision.unwrap_or(0);
+        match &judgement.outcome {
             Outcome::Unreadable(why) => {
-                if self.revision.is_some() {
+                if judgement.revision.is_some() {
                     write!(f, "policy r{rev} ")?;
                 }
                 write!(
                     f,
                     "missing: review policy not readable ({})",
-                    single_line(why, 256)
+                    limits.reason(why)
                 )
             }
             Outcome::Holds { rule, path, stages } => {
@@ -166,9 +228,9 @@ impl fmt::Display for Judgement {
                         f,
                         "{} = {} seq {} ({}, {}",
                         t.stage,
-                        single_line(&t.seat, SHOWN),
+                        limits.value(&t.seat),
                         t.seq,
-                        single_line(&t.model, SHOWN),
+                        limits.value(&t.model),
                         t.proof.as_str()
                     )?;
                     if t.carry != Carry::Exact {
@@ -181,7 +243,7 @@ impl fmt::Display for Judgement {
             Outcome::Unknown { rule, fact, why } => write!(
                 f,
                 "missing: {fact} not known ({}) (policy r{rev}, rule {rule})",
-                single_line(why, 256)
+                limits.reason(why)
             ),
             Outcome::SearchLimit { rule, path, limit } => write!(
                 f,
@@ -209,13 +271,7 @@ impl fmt::Display for Judgement {
                     f.write_str("; no receipt left")?;
                 }
                 for r in refused {
-                    write!(
-                        f,
-                        "; {} seq {}: {}",
-                        single_line(&r.seat, SHOWN),
-                        r.seq,
-                        r.why
-                    )?;
+                    write!(f, "; {} seq {}: {}", limits.value(&r.seat), r.seq, r.why)?;
                 }
                 f.write_str(")")
             }
@@ -224,40 +280,32 @@ impl fmt::Display for Judgement {
 }
 
 /// Judge `receipts` for `change` under `policy`, the document in force (`Err`: none, with
-/// the reason; see [`crate::review_policy::PolicyDoc::retained`]).
+/// the reason; see [`crate::review_policy::PolicyDoc::retained`]), with the default
+/// limits. The service judges with those in force.
 pub fn judge(policy: Result<&PolicyDoc, &str>, change: &Change, receipts: &[Receipt]) -> Judgement {
-    judge_with(policy, change, receipts, SEARCH_LIMIT)
+    judge_with(policy, change, receipts, &Limits::default())
 }
 
-/// [`judge`] with `limit` assignments per path.
+/// [`judge`] with `limits`.
 pub(crate) fn judge_with(
     policy: Result<&PolicyDoc, &str>,
     change: &Change,
     receipts: &[Receipt],
-    limit: usize,
+    limits: &Limits,
 ) -> Judgement {
-    judge_held(policy, change, receipts, limit, &NONE)
+    judge_early(policy, change, receipts, limits, &NONE)
 }
 
 static NONE: BTreeSet<u64> = BTreeSet::new();
 
-/// [`judge`], where the receipts at the EVT places `early` cannot take the last
+/// [`judge_with`], where the receipts at the EVT places `early` cannot take the last
 /// stage of a path: their review began before the designer's read of a contract
 /// change ended (#2693). The policy knows nothing of that read.
 pub(crate) fn judge_early(
     policy: Result<&PolicyDoc, &str>,
     change: &Change,
     receipts: &[Receipt],
-    early: &BTreeSet<u64>,
-) -> Judgement {
-    judge_held(policy, change, receipts, SEARCH_LIMIT, early)
-}
-
-fn judge_held(
-    policy: Result<&PolicyDoc, &str>,
-    change: &Change,
-    receipts: &[Receipt],
-    limit: usize,
+    limits: &Limits,
     early: &BTreeSet<u64>,
 ) -> Judgement {
     let doc = match policy {
@@ -279,7 +327,7 @@ fn judge_held(
             };
         }
     };
-    if doc.revision() == 0 || parsed.validate().is_err() {
+    if doc.revision() == 0 || parsed.validate(limits).is_err() {
         return Judgement {
             revision,
             outcome: Outcome::Unreadable("invalid rules revision or review rows".into()),
@@ -287,7 +335,7 @@ fn judge_held(
     }
     let change = Normal {
         early,
-        ..Normal::of(change, receipts)
+        ..Normal::of(change, receipts, limits)
     };
     let mut misses = Vec::new();
     for rule in &parsed.rule {
@@ -301,7 +349,7 @@ fn judge_held(
                 fact,
                 why,
             },
-            When3::True => judge_rule(parsed, rule, &change, receipts, limit),
+            When3::True => judge_rule(parsed, rule, &change, receipts),
         };
         return Judgement { revision, outcome };
     }
@@ -321,12 +369,13 @@ struct Normal<'a> {
     class: &'a Fact<String>,
     risk: &'a Fact<String>,
     last_finding: Fact<Option<u64>>,
+    limits: &'a Limits,
     /// The receipts that cannot take the last stage.
     early: &'a BTreeSet<u64>,
 }
 
 impl<'a> Normal<'a> {
-    fn of(c: &'a Change, receipts: &[Receipt]) -> Self {
+    fn of(c: &'a Change, receipts: &[Receipt], limits: &'a Limits) -> Self {
         let list = |f: &'a Fact<Vec<String>>, what: &str| match f {
             Fact::Known(v) if v.is_empty() => Fact::Unknown(format!("no {what} recorded")),
             Fact::Known(v) => Fact::Known(v.as_slice()),
@@ -338,6 +387,7 @@ impl<'a> Normal<'a> {
             .map(|r| r.seq)
             .max();
         Normal {
+            limits,
             repo: match &c.repo {
                 Fact::Known(r) => Fact::Known(r.as_str()),
                 Fact::Unknown(w) => Fact::Unknown(w.clone()),
@@ -369,16 +419,16 @@ impl<'a> Normal<'a> {
     }
 }
 
-fn alternatives(globs: &[String]) -> String {
-    single_line(&globs.join("|"), SHOWN)
+fn alternatives(globs: &[String], limits: &Limits) -> String {
+    limits.value(&globs.join("|"))
 }
 
 fn any_glob(globs: &[String], text: &str) -> bool {
     globs.iter().any(|g| glob(g, text))
 }
 
-fn unknown(what: &str, why: &str) -> String {
-    format!("{what} not known ({})", single_line(why, 256))
+fn unknown(what: &str, why: &str, limits: &Limits) -> String {
+    format!("{what} not known ({})", limits.reason(why))
 }
 
 /// A `when` against the change's facts.
@@ -396,6 +446,7 @@ enum When3 {
 /// Whether `w` matches: false when one condition is false; else unknown when one names
 /// an unknown fact; else true.
 fn when(w: &When, c: &Normal<'_>) -> When3 {
+    let limits = c.limits;
     let mut first_unknown = None;
     for (key, globs) in w.keys() {
         let (fact, value) = match key {
@@ -405,8 +456,8 @@ fn when(w: &When, c: &Normal<'_>) -> When3 {
                     (!any_glob(globs, r)).then(|| {
                         format!(
                             "repo {} is not one of {}",
-                            single_line(r, SHOWN),
-                            alternatives(globs)
+                            limits.value(r),
+                            alternatives(globs, limits)
                         )
                     })
                 }),
@@ -424,13 +475,13 @@ fn when(w: &When, c: &Normal<'_>) -> When3 {
                     (!ok).then(|| {
                         format!(
                             "authors {} {} {}",
-                            single_line(&a.join(", "), SHOWN),
+                            limits.value(&a.join(", ")),
                             if within {
                                 "are not within"
                             } else {
                                 "include none of"
                             },
-                            alternatives(globs)
+                            alternatives(globs, limits)
                         )
                     })
                 }),
@@ -445,8 +496,8 @@ fn when(w: &When, c: &Normal<'_>) -> When3 {
                     Fact::Known(v) => Ok((!any_glob(globs, v)).then(|| {
                         format!(
                             "{key} {} is not one of {}",
-                            single_line(v, SHOWN),
-                            alternatives(globs)
+                            limits.value(v),
+                            alternatives(globs, limits)
                         )
                     })),
                     // The document's one way to take an unknown class or risk.
@@ -483,19 +534,13 @@ enum Found {
     Limit,
 }
 
-fn judge_rule(
-    policy: &Policy,
-    rule: &Rule,
-    c: &Normal<'_>,
-    receipts: &[Receipt],
-    limit: usize,
-) -> Outcome {
+fn judge_rule(policy: &Policy, rule: &Rule, c: &Normal<'_>, receipts: &[Receipt]) -> Outcome {
     // Paths in order of preference; when none holds, report the one that got furthest
     // (the earlier on a tie), unless a search was cut short: then the miss is not proven.
     let mut nearest: Option<(&Path, Attempt)> = None;
     let mut cut: Option<&Path> = None;
     for path in &rule.path {
-        let mut search = Search::new(policy, path, c, receipts, limit);
+        let mut search = Search::new(policy, path, c, receipts);
         match search.run() {
             Found::Holds(taken) => {
                 return Outcome::Holds {
@@ -540,7 +585,7 @@ fn judge_rule(
         return Outcome::SearchLimit {
             rule: rule.id.clone(),
             path: path.id.clone(),
-            limit,
+            limit: c.limits.search,
         };
     }
     let (path, attempt) = nearest.expect("a validated rule has a path");
@@ -572,7 +617,6 @@ impl<'a> Search<'a> {
         path: &'a Path,
         change: &'a Normal<'a>,
         receipts: &'a [Receipt],
-        limit: usize,
     ) -> Self {
         let mut s = Search {
             policy,
@@ -581,7 +625,7 @@ impl<'a> Search<'a> {
             receipts,
             candidates: Vec::new(),
             end: path.stage.len(),
-            budget: limit,
+            budget: change.limits.search,
             cut: false,
         };
         s.candidates = path
@@ -723,11 +767,9 @@ impl<'a> Search<'a> {
     /// The first fact on which `r` fails `stage`, with `taken` the earlier stages. With
     /// `None` only the conditions that do not depend on earlier stages are checked.
     fn refuses(&self, stage: &Stage, r: &Receipt, taken: Option<&[usize]>) -> Option<String> {
+        let limits = self.change.limits;
         if r.verdict != "clean" {
-            return Some(format!(
-                "verdict {}, needs clean",
-                single_line(&r.verdict, SHOWN)
-            ));
+            return Some(format!("verdict {}, needs clean", limits.value(&r.verdict)));
         }
         let last = self.path.stage.last();
         if last.is_some_and(|s| s.id == stage.id) && self.change.early.contains(&r.seq) {
@@ -741,8 +783,8 @@ impl<'a> Search<'a> {
         {
             return Some(format!(
                 "reviewer family {} is among writer families [{}]",
-                single_line(&r.family, SHOWN),
-                single_line(&authors.join(", "), SHOWN)
+                limits.value(&r.family),
+                limits.value(&authors.join(", "))
             ));
         }
         let needs = stage
@@ -755,13 +797,13 @@ impl<'a> Search<'a> {
             ProofFact::Refused(why) => {
                 return Some(format!(
                     "proof refused ({}), needs {needs}",
-                    single_line(why, 256)
+                    limits.reason(why)
                 ));
             }
             ProofFact::Proven { kind, note } if !stage.proof.contains(kind) => {
                 let note = note
                     .as_deref()
-                    .map(|n| format!(" ({})", single_line(n, 256)))
+                    .map(|n| format!(" ({})", limits.reason(n)))
                     .unwrap_or_default();
                 return Some(format!("proof {}{note}, needs {needs}", kind.as_str()));
             }
@@ -781,15 +823,15 @@ impl<'a> Search<'a> {
                     Ok(v) => {
                         return Some(format!(
                             "{key} {} is not one of {}",
-                            single_line(v, SHOWN),
-                            alternatives(globs)
+                            limits.value(v),
+                            alternatives(globs, limits)
                         ));
                     }
                     Err(why) => {
                         return Some(format!(
                             "{}, needs {}",
-                            unknown(key, why),
-                            alternatives(globs)
+                            unknown(key, why, limits),
+                            alternatives(globs, limits)
                         ));
                     }
                 }
@@ -808,7 +850,7 @@ impl<'a> Search<'a> {
             (need, MainFact::NotCarried(why)) => {
                 return Some(format!(
                     "main: not carried ({}), needs {}",
-                    single_line(why, 256),
+                    limits.reason(why),
                     need.as_str()
                 ));
             }
@@ -841,7 +883,7 @@ impl<'a> Search<'a> {
                     Err(why) => Err(why),
                     Ok(_) => match self.change.authors.known() {
                         Ok(a) => Ok(a.iter().any(|f| f == family)),
-                        Err(why) => return Some(unknown("authors", why)),
+                        Err(why) => return Some(unknown("authors", why, limits)),
                     },
                 },
                 Exclusion::Signers => self
@@ -855,18 +897,15 @@ impl<'a> Search<'a> {
             match hit {
                 Ok(false) => {}
                 Ok(true) => {
-                    return Some(format!(
-                        "family {} is among {e}",
-                        single_line(family, SHOWN)
-                    ));
+                    return Some(format!("family {} is among {e}", limits.value(family)));
                 }
-                Err(why) => return Some(unknown(&e.to_string(), why)),
+                Err(why) => return Some(unknown(&e.to_string(), why, limits)),
             }
         }
         if !stage.writer_family_counts
             && let Err(why) = self.change.authors.known()
         {
-            return Some(unknown("authors", why));
+            return Some(unknown("authors", why, limits));
         }
         for e in &stage.seat_not_in {
             let seat = r.seat.as_str();
@@ -883,8 +922,8 @@ impl<'a> Search<'a> {
             };
             match hit {
                 Ok(false) => {}
-                Ok(true) => return Some(format!("seat {} is among {e}", single_line(seat, SHOWN))),
-                Err(why) => return Some(unknown(&e.to_string(), why)),
+                Ok(true) => return Some(format!("seat {} is among {e}", limits.value(seat))),
+                Err(why) => return Some(unknown(&e.to_string(), why, limits)),
             }
         }
         for id in stage.after.iter().filter(|_| taken.is_some()) {
@@ -902,7 +941,7 @@ impl<'a> Search<'a> {
                     return Some(format!("seq {} is not after finding seq {f}", r.seq));
                 }
                 Fact::Known(_) => {}
-                Fact::Unknown(why) => return Some(unknown("findings", why)),
+                Fact::Unknown(why) => return Some(unknown("findings", why, limits)),
             }
         }
         None
