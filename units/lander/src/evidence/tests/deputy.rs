@@ -12,7 +12,10 @@ fn a_deputys_turn_beside_complete_evidence_changes_nothing() {
     for (first, last) in [(42, 43), (54, 55)] {
         for names_the_task in [false, true] {
             let mut turn = [
-                evt!("bridge/evt.bridge.turn.v2.examples/ok/started-deputy", first),
+                evt!(
+                    "bridge/evt.bridge.turn.v2.examples/ok/started-deputy",
+                    first
+                ),
                 evt!("bridge/evt.bridge.turn.v2.examples/ok/ended-deputy", last),
             ];
             for m in &mut turn {
