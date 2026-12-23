@@ -844,7 +844,7 @@ The bridge must let the role send `req.forge.find` for that.
 
 ```toml
 [forge.find]
-# dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME or ~/.local/state
+# dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
 pace_ms = 1000      # between two requests of the copy
 every_s = 21600     # from one full read to the next
 retry_s = 60        # the wait after a failure
