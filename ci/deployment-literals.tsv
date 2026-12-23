@@ -410,6 +410,8 @@ recipes/hgraph.toml	nghttp2	1	provenance	Upstream owner of the nghttp2 v1.64.0 s
 recipes/hgraph.toml	openssl	1	provenance	Upstream owner of the OpenSSL 3.5.9 release archive, pinned by its sha256, that ext-wheels builds privately for the web extension as the release does (#1101)
 recipes/hgraph.toml	simdjson	1	provenance	Upstream owner of the simdjson v4.6.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
 recipes/hgraph.toml	~/sdk/hgraph-python	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipe.toml	hgl-ai	1	protocol	file.builder.recipe.v1 names the repository that the root recipe.toml belongs to; units/checks makes the same exception (#3546)
+tests.toml	hgl-ai	1	protocol	file.tester.tests.v1 names the repository that the root tests.toml belongs to; units/checks makes the same exception (#3546)
 release.toml	homebrew-hgraph	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 skill/SKILL.md	GitHub	4	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
