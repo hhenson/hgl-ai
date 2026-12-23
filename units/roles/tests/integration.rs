@@ -41,11 +41,14 @@ fn check(id: &str, value: &Value) -> Vec<String> {
 fn program() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap();
-    if dir.ends_with("tests") {
+    let program = if dir.ends_with("tests") {
         dir.with_file_name("bin").join("hgl-ai-roles")
     } else {
-        env!("CARGO_BIN_EXE_hgl-ai-roles").into()
-    }
+        PathBuf::from(env!("CARGO_BIN_EXE_hgl-ai-roles"))
+    };
+    // Here, before a test waits for what the program would send.
+    assert!(program.is_file(), "{}: no such program", program.display());
+    program
 }
 fn read(p: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
