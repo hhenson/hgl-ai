@@ -1,6 +1,6 @@
 //! Admission from routing/cap.rs and its pending reservations. The bridge owns
 //! binding history. Only the repository cap looks at open work in state.
-use crate::{Binding, Complexity, Pool, Risk, Worker};
+use crate::{Binding, Complexity, Pool, Refusal, Risk, Worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +47,12 @@ pub struct History {
     pub hosts: BTreeSet<String>,
     pub current: Option<Binding>,
     pub owed: Option<String>,
+    // It holds nothing: the bridge cleared it, or it is set aside.
     pub cleared: bool,
+    // The task was opened again since, so a cleared one can be bound anew.
+    pub(crate) again: bool,
+    // Of an earlier lifetime, and the bridge has yet to clear it.
+    pub(crate) set_aside: bool,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +90,8 @@ pub struct Snapshot {
     pub task_prs: BTreeMap<Task, u64>,
     /// What usage held back at the last pick, if that alone could be short.
     pub(crate) spent: BTreeSet<crate::allowance::Offered>,
+    /// Hosts whose bridge gave no answer to a bind of another task.
+    pub(crate) silent: BTreeSet<String>,
 }
 
 pub(crate) fn turn_task(body: &serde_json::Value) -> serde_json::Result<Task> {
@@ -195,13 +202,17 @@ impl Snapshot {
     }
 
     /// A worker of an earlier lifetime holds nothing of this one. Its bridge
-    /// may not have cleared it yet.
-    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>) {
-        for (role, &last) in prior {
-            if let Some(h) = self.workers.get_mut(&task.worker(role))
-                && h.last_number <= last
+    /// may not have cleared it yet. `again`: this is not the task's first.
+    pub(crate) fn set_aside(&mut self, task: &Task, prior: &BTreeMap<String, u64>, again: bool) {
+        for (w, h) in self.workers.iter_mut().filter(|(w, _)| w.task == *task) {
+            h.again = again;
+            if !h.cleared
+                && prior
+                    .get(&w.role)
+                    .is_some_and(|last| h.last_number <= *last)
             {
                 h.cleared = true;
+                h.set_aside = true;
             }
         }
     }
@@ -274,13 +285,19 @@ impl Counts {
 }
 
 impl Pool<'_> {
-    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+    /// The places that control seats hold. No end of a task frees them.
+    pub(crate) fn seats(&self) -> Counts {
         let mut counts = Counts::default();
         for seat in &self.rules.seat {
             if let (Some(account), Some(model)) = (&seat.account, &seat.model) {
                 counts.add(account, model);
             }
         }
+        counts
+    }
+
+    pub(crate) fn counts(&self, replacing: &Worker, landed: &BTreeSet<Task>) -> Counts {
+        let mut counts = self.seats();
         let s = self.snapshot;
         for (w, h) in &s.workers {
             if w == replacing || h.cleared || s.ended(&w.task) || landed.contains(&w.task) {
@@ -312,16 +329,17 @@ impl Pool<'_> {
         &self,
         task: &Task,
         active: &BTreeSet<Task>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         if active.contains(task) {
-            return Err("task already held".into());
+            return Err(Refusal::plain("task already held"));
         }
         let limit = self
             .rules
             .tasks_in_hand
-            .ok_or("no tasks_in_hand configured")?;
+            .ok_or_else(|| Refusal::wrong("no tasks_in_hand configured"))?;
         if active.len() >= limit {
-            return Err(format!("tasks in hand: {} of {limit}", active.len()));
+            let why = format!("tasks in hand: {} of {limit}", active.len());
+            return Err(Refusal::limit(limit, why));
         }
         let repo = &task.repo;
         let Some(&limit) = self.rules.fleet.open_prs.get(repo) else {
@@ -346,7 +364,8 @@ impl Pool<'_> {
         tasks.retain(|t| !s.task_prs.get(t).is_some_and(|p| pulls.remove(p)));
         let count = open + tasks.len();
         if count >= limit {
-            return Err(format!("cap reached: {repo} {count} of {limit}"));
+            let why = format!("cap reached: {repo} {count} of {limit}");
+            return Err(Refusal::limit(limit, why));
         }
         Ok(())
     }

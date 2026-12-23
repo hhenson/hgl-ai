@@ -423,13 +423,15 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   Read task labels as in `units/coordinator/src/class.rs`. Git must prove
   writer roots and review delta bases are on the staged main's history.
   Each completed write-capable turn contributes its seat and any model
-  family even when the head stays put (#2658). Match starts with unique
+  family even when the head stays put (#2658). A deputy's turn is no evidence,
+  and a chain that names the deputy as a writer is refused (#3957). Match starts with unique
   ends and verify named predecessors separately from the Git chain.
   Carried authors count even after their base reaches main. Exclude writers' own
   signoffs before reading delta bases. The lander has no family rule of its
   own: a stage of the review policy refuses a writer-family review unless it
-  sets `writer_family_counts` (#3470). Where no stage does, such a review
-  causes no Git read. Only a review that can count answers a finding: never
+  sets `writer_family_counts` (#3470). Such a review
+  causes a Git read only where a stage of the matched rule could use it, or,
+  at an open finding, lacks only the current `main` (#3512). Only a review that can count answers a finding: never
   one of a seat that wrote the change, and any other only if a stage of the
   matched rule takes it by every condition that names no other stage (#3526).
   One of a writer's family must also have the stage's role (#3508), as in

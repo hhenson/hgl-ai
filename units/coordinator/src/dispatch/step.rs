@@ -159,7 +159,7 @@ pub(super) async fn held(hub: &dyn Hub, w: &Worker, b: &Binding) -> Result<Optio
 }
 
 /// The decision of the binding in force.
-fn bound_by(doc: &Value) -> Option<&str> {
+pub(super) fn bound_by(doc: &Value) -> Option<&str> {
     let mut bindings = doc["bindings"].as_array()?.iter().rev();
     bindings.find(|b| b["void"] != true)?["step"].as_str()
 }
@@ -273,8 +273,8 @@ impl Dispatch {
         Ok(Ok(Vec::new()))
     }
 
-    /// When an open step is tried again, from now on.
-    fn step_due(&self, hub: &dyn Hub) -> Time {
+    /// When an open step, or a bind with no answer, is tried again from now on.
+    pub(super) fn step_due(&self, hub: &dyn Hub) -> Time {
         let seconds = self.tuning.get().step_retry_seconds as i64;
         hub.clock().now() + chrono::Duration::seconds(seconds)
     }
@@ -301,7 +301,7 @@ impl Dispatch {
             },
             None => again::set(&STEP, hub, task, trigger, None).await?,
         }
-        Box::pin(self.fill_room(hub, trigger)).await
+        Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
     /// Finish an open repeat of a review request before the task is routed on.
@@ -430,9 +430,13 @@ impl Dispatch {
             return refused("a bind of its worker is still open".into());
         }
         let history = s.workers.get(&worker);
-        if history.is_some_and(|h| h.cleared) {
-            return refused("the bridge cleared its worker, or has yet to".into());
+        if history.is_some_and(|h| h.set_aside) {
+            return refused(crate::worker::NOT_CLEARED.into());
         }
+        if history.is_some_and(|h| h.cleared && !h.again) {
+            return refused("the bridge cleared its worker".into());
+        }
+        let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
         if bound {
             // Read the note before the turn: one that starts in between is
@@ -508,6 +512,7 @@ impl Dispatch {
                 replay: None,
                 scope: None,
                 asked: Some(asked.clone()),
+                resent: None,
                 worker,
                 class,
                 choice: Ok(pick),
@@ -600,6 +605,7 @@ impl Dispatch {
         }
         rev = j.save(hub, Some(rev)).await?;
         again::set(&STEP, hub, &j.row.task, 0, None).await?;
+        self.bind_over(hub, &j.row.task).await?;
         Ok((outcome, rev))
     }
 

@@ -112,6 +112,77 @@ async fn accounts(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Resul
     Ok(())
 }
 
+fn reserved(name: &Seat) -> bool {
+    name.is_reserved()
+        || ["builder-", "r-", "logs-"]
+            .iter()
+            .any(|p| name.as_str().starts_with(p))
+}
+
+/// What is wrong with the deputy's section (hgl-ai#3954), against the rows that it names.
+/// Without it there is no deputy. No row states a model's runtime, and a family does not
+/// tell it: so all accounts that the menu gives one model must be of one runtime.
+fn deputy_faults(doc: &Value) -> Vec<String> {
+    let mut faults = Vec::new();
+    let Some(deputy) = doc.get("deputy") else {
+        return faults;
+    };
+    let name = deputy["name"].as_str().unwrap_or("deputy");
+    if Seat::new(name).is_ok_and(|seat| reserved(&seat)) {
+        faults.push(format!("deputy.name is reserved: {name}"));
+    }
+    if rows(&doc["seat"]).any(|row| row["name"] == name) {
+        faults.push(format!("deputy.name is the name of another seat: {name}"));
+    }
+    let default = text(&deputy["default"]);
+    if deputy["models"].get(default).is_none() {
+        faults.push(format!(
+            "deputy.default is no row of deputy.models: {default}"
+        ));
+    }
+    let mut runtimes = BTreeMap::new();
+    for (row, offer) in map(&deputy["models"]) {
+        let at = format!("deputy.models.{row} names an");
+        let model = text(&offer["model"]);
+        if doc["models"].get(model).is_none() {
+            faults.push(format!("{at} unknown model: {model}"));
+        }
+        for account in rows(&offer["accounts"]).map(text) {
+            let Some(login) = doc["accounts"].get(account) else {
+                faults.push(format!("{at} unknown account: {account}"));
+                continue;
+            };
+            if login["host"] != deputy["host"] {
+                faults.push(format!(
+                    "{at} account that is not on the host of the deputy: {account}"
+                ));
+            }
+            let runtime = &login["runtime"];
+            if *runtimes.entry(model).or_insert(runtime) != runtime {
+                faults.push(format!(
+                    "{at} account of another runtime for {model}: {account}"
+                ));
+            }
+        }
+    }
+    faults
+}
+
+/// Earlier versions stored the section unchecked. As with [`changed_rows`], a stored one
+/// stays until it is corrected or removed, and its faults block no other change. A change
+/// of the section must leave none, and no other change may add one.
+fn deputy(doc: &Value, old: &Value) -> Result<()> {
+    let stored = if doc.get("deputy") == old.get("deputy") {
+        deputy_faults(old)
+    } else {
+        vec![]
+    };
+    if let Some(fault) = deputy_faults(doc).into_iter().find(|f| !stored.contains(f)) {
+        anyhow::bail!(fault);
+    }
+    Ok(())
+}
+
 fn bindings(doc: &Value) -> Result<()> {
     for (name, _) in map(&doc["models"]) {
         ensure!(hub::is_model(name), "invalid model name")
@@ -119,13 +190,7 @@ fn bindings(doc: &Value) -> Result<()> {
     let mut names = BTreeSet::new();
     for row in rows(&doc["seat"]) {
         let name = Seat::new(text(&row["name"])).map_err(anyhow::Error::msg)?;
-        ensure!(
-            !name.is_reserved()
-                && !["builder-", "r-", "logs-"]
-                    .iter()
-                    .any(|p| name.as_str().starts_with(p)),
-            "reserved seat"
-        );
+        ensure!(!reserved(&name), "reserved seat");
         ensure!(names.insert(name), "duplicate seat");
         ensure!(
             row["headless"] != true || row["role"] == "controller",
@@ -431,6 +496,7 @@ pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> R
     typed(doc)?;
     builder_hosts(doc, old)?;
     changed_rows(doc, old)?;
+    deputy(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =

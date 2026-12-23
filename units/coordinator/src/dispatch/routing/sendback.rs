@@ -13,6 +13,9 @@ use crate::{
 };
 use hgl_ai_kit::{Place, hub};
 
+/// The rule of a send-back for review findings.
+pub(super) const FINDINGS: &str = "receipt-findings";
+
 enum Author {
     /// The task's bound implementor, or the topic of the control seat that
     /// works the task itself.
@@ -76,14 +79,15 @@ async fn take_over(
         snapshot: &snapshot,
         ..*pool
     };
-    Ok(pool.recommend(&worker, c.class.complexity, Request::Bind, None))
+    let pick = pool.recommend(&worker, c.class.complexity, Request::Bind, None);
+    Ok(pick.map_err(String::from))
 }
 
 fn bound(order: Option<&Order>) -> Option<&(Worker, Binding)> {
     order?.intent.reviewer.as_ref()
 }
 
-const CUT: &str = "> … (cut here; the EVT place has the rest)\n";
+pub(super) const CUT: &str = "> … (cut here; the EVT place has the rest)\n";
 
 /// Bytes of a character in the note's JSON.
 fn cost(c: char) -> usize {
@@ -94,7 +98,7 @@ fn cost(c: char) -> usize {
     }
 }
 
-fn encoded(s: &str) -> usize {
+pub(super) fn encoded(s: &str) -> usize {
     s.chars().map(cost).sum()
 }
 
@@ -245,7 +249,7 @@ pub(super) async fn correct(
     let faults = row.faults(entry);
     let mut why = Vec::new();
     if !objections.is_empty() {
-        why.push(("receipt-findings", "review findings"));
+        why.push((FINDINGS, "review findings"));
     }
     for (fault, rule, what) in [
         (Fault::Conflict, "merge-conflict", "merge conflict"),
@@ -258,7 +262,14 @@ pub(super) async fn correct(
     let Some((rule, _)) = why.first() else {
         return Ok(None);
     };
-    let what = why.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(", ");
+    let mut what = why.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(", ");
+    // The reviewer has answered the author's dispute at this head.
+    if objections
+        .iter()
+        .any(|o| row.routing.disputed(c.pr, &c.head, &o.role))
+    {
+        what += " after a dispute, so only a new head enters review again";
+    }
     let mut intent = match author(row, c, pool) {
         Err(e) => {
             let why = format!("{what}: {e}").into();
@@ -299,7 +310,11 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    fn faults(&self, (main, newer): (Option<(u64, &str)>, Option<&str>)) -> Vec<(&Refusal, Fault)> {
+    /// This visit's faults that still stand. `entry` is as in [`starts`].
+    pub(super) fn faults(
+        &self,
+        (main, newer): (Option<(u64, &str)>, Option<&str>),
+    ) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
         visit.map_or_else(Vec::new, |now| {
             let mut found = self.refusals.faults(&now, main);
@@ -409,6 +424,7 @@ impl Dispatch {
         let out = order.sent
             || match order.step() {
                 Some(step) => {
+                    let step = step.again(row.reopened());
                     hub.fetch(&order.id).await?.is_some()
                         || reconcile(hub, &step, "", &mut None).await? == Evidence::Written
                 }

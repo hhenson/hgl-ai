@@ -874,14 +874,6 @@ impl PolicyDoc {
         self.rows.as_ref().map_err(String::as_str)
     }
 
-    /// Whether any stage of any rule counts the families that wrote a change.
-    pub(crate) fn may_count_writer_family(&self) -> bool {
-        self.rows().is_ok_and(|p| {
-            let mut stages = p.rule.iter().flat_map(|r| &r.path).flat_map(|p| &p.stage);
-            stages.any(|s| s.writer_family_counts)
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn fixture(text: &str, revision: u64) -> Self {
         Self {

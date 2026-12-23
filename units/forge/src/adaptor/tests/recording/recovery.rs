@@ -1,6 +1,7 @@
 use super::*;
 use hgl_ai_kit::hub::nats::{MAX_DOC_BYTES, MAX_MESSAGE_BYTES};
 
+mod comments;
 mod downtime;
 mod ordering;
 mod threads;
@@ -340,6 +341,67 @@ async fn list_uses_numbered_pages_on_the_configured_api_only() {
         .unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(script.calls(), [OPEN, &format!("{OPEN}&page=2")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_counted_list_refuses_a_timeline_and_asks_nothing() {
+    let script = Arc::new(Scripted::new(API));
+    let repo = provider(script.clone());
+    for query in ["", "?page=0", "/?since=2026"] {
+        let path = format!("{ISSUE}/timeline{query}");
+        let read = repo.list("issue timeline", &path).await;
+        assert!(matches!(read, Err(crate::Error::Invalid(_))), "{query}");
+    }
+    assert!(script.calls().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeline_of_exactly_a_page_is_whole_only_if_the_next_page_has_nothing_new() {
+    let whole = format!("{ISSUE}/timeline?page=0");
+    let text = |ids| json!(remarks(ids)).to_string();
+    for size in [30, 50] {
+        let next = format!("{ISSUE}/timeline?limit={size}&page=2");
+        let (full, more) = (1..size + 1, 1..size + 2);
+        // The next page, the list after it, and how many rows are read.
+        let cases = [
+            ("null".to_owned(), None, Some(size)),
+            // Rows that Forgejo hides move others of the list to the next page.
+            (text(size - 1..size + 1), None, Some(size)),
+            // It came between the two reads.
+            (text(size + 1..size + 2), Some(more), Some(size + 1)),
+            // The forge cuts the list.
+            (text(size + 1..size + 9), Some(full.clone()), None),
+        ];
+        for (page, again, rows) in cases {
+            let mut script = Scripted::new(API)
+                .ok(&whole, &text(full.clone()))
+                .ok(&next, &page);
+            let mut calls = vec![whole.clone(), next.clone()];
+            if let Some(again) = again {
+                script = script.ok(&whole, &text(again));
+                calls.push(whole.clone());
+            }
+            let script = Arc::new(script);
+            let read = provider(script.clone()).timeline(ISSUE).await;
+            let read = read.ok().map(|rows| rows.len() as u64);
+            assert_eq!(read, rows, "{size} {page}");
+            assert_eq!(script.calls(), calls, "{size} {page}");
+        }
+    }
+}
+
+/// The limit that `timeline_opt` states: with a row hidden, a cut list has no size of a
+/// page, and nothing more is asked.
+#[tokio::test(start_paused = true)]
+async fn a_timeline_of_another_size_than_a_page_takes_one_read() {
+    let whole = format!("{ISSUE}/timeline?page=0");
+    for size in [1, 29, 31, 49, 51] {
+        let rows = json!(remarks(1..size + 1)).to_string();
+        let script = Arc::new(Scripted::new(API).ok(&whole, &rows));
+        let read = provider(script.clone()).timeline(ISSUE).await.unwrap();
+        assert_eq!(read.len() as u64, size);
+        assert_eq!(script.calls(), [whole.as_str()], "{size}");
+    }
 }
 
 #[test]

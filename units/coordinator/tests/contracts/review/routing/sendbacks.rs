@@ -314,14 +314,15 @@ async fn a_control_seat_gets_the_findings_on_its_own_topic() {
     }
 }
 
-/// Lose the send-back note's write, or only its acknowledgement.
+/// Lose the write of a note of this kind, or only its acknowledgement.
 struct Lost {
+    kind: &'static str,
     written: bool,
 }
 #[async_trait::async_trait]
 impl Notes for Lost {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
-        let lost = note.kind == "note.sendback";
+        let lost = note.kind == self.kind;
         if lost && !self.written {
             anyhow::bail!("inbox unavailable");
         }
@@ -334,10 +335,19 @@ impl Notes for Lost {
 /// Play the event over a hub or inbox that goes away at one write.
 pub(super) async fn stopped(p: &Player, ctx: &Ctx, m: &Message, point: &str, after: usize) {
     let mut d = service();
-    match point {
-        "inbox" => d.notes = Arc::new(Lost { written: false }),
-        "inbox-ack" => d.notes = Arc::new(Lost { written: true }),
-        _ => p.hub.cut(point, after),
+    // The hub in memory has no cut for a note.
+    let lost = match point {
+        "inbox" => Some(("note.sendback", false)),
+        "inbox-ack" => Some(("note.sendback", true)),
+        "review-inbox" => Some(("note.review", false)),
+        "review-inbox-ack" => Some(("note.review", true)),
+        "assign-inbox" => Some(("note.assign", false)),
+        "assign-inbox-ack" => Some(("note.assign", true)),
+        _ => None,
+    };
+    match lost {
+        Some((kind, written)) => d.notes = Arc::new(Lost { kind, written }),
+        None => p.hub.cut(point, after),
     }
     let outcome = d.handle(ctx, m).await;
     assert!(
@@ -421,7 +431,8 @@ async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
         let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "findings")).await;
+        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+        play(&ctx, &refused(11, "BLOCKED", "checks_failed")).await;
         let waits = |p: &Player| {
             let mut said = decisions(p, "park");
             said.retain(|m| m.body["reason"].to_string().contains("sent back by"));
@@ -448,7 +459,7 @@ async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
                 .to_string()
                 .contains(&decision.env.id)
         );
-        assert_eq!(asks(&p).len(), 1);
+        assert_eq!(asks(&p).len(), 2);
         play(&ctx, &ready(14, HEAD, Some(40))).await;
         assert_eq!(waits(&p).len(), 2, "{point}");
         assert!(answering.findings().is_empty());
@@ -724,3 +735,6 @@ async fn a_pin_takeover_that_won_before_a_push_is_recorded_and_keeps_its_place()
 
 #[path = "sendback_order.rs"]
 mod order;
+
+#[path = "disputes.rs"]
+mod disputes;

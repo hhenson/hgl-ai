@@ -33,7 +33,9 @@ mod pulls;
 pub use pulls::Figures as ReadFigures;
 mod read;
 mod ready;
+mod receipts;
 pub use ready::{Figures as RefusedFigures, Row as ReadyRow};
+pub use receipts::Figures as ReceiptFigures;
 mod record;
 mod risk;
 pub use risk::Figures;
@@ -46,6 +48,8 @@ mod threads;
 mod tiers;
 use normalize::Delivery;
 pub use tiers::Figures as TierFigures;
+mod write;
+pub use write::Figures as WriteFigures;
 
 pub const ROLE: &str = "forge";
 
@@ -74,6 +78,10 @@ pub struct Settings {
     pub tier: TierFigures,
     #[serde(default)]
     pub landed: LandedFigures,
+    #[serde(default)]
+    pub write: WriteFigures,
+    #[serde(default)]
+    pub receipt: ReceiptFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -101,7 +109,9 @@ struct Ingress {
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     landings: landings::Landings,
+    receipts: receipts::Receipts,
     later: later::Later,
+    writes: write::Writes,
     stats: Arc<Stats>,
 }
 
@@ -133,7 +143,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]` and `[forge.landed]` are read again there.
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.write]` and
+    /// `[forge.receipt]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -151,6 +162,8 @@ impl Receiver {
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
+        let writes = write::Writes::new(cfg.write.valid()?, file.clone());
+        let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -215,7 +228,9 @@ impl Receiver {
                 pulls,
                 tiers,
                 landings,
+                receipts,
                 later: Default::default(),
+                writes,
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -231,6 +246,7 @@ impl Receiver {
         risk::load(&ingress).await?;
         tiers::load(&ingress).await?;
         landings::load(&ingress).await?;
+        receipts::load(&ingress).await?;
         let service = async move {
             // First what landed, so the scan does not report its issue as open.
             landings::once(&ingress).await;
@@ -244,10 +260,16 @@ impl Receiver {
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
+            workers.spawn(receipts::work(ingress.clone()));
             workers.spawn(later::work(ingress.clone()));
             let hub = Arc::new(later::LaterHub::new(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
-                .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
+                .consume(&[
+                    ready::SUBJECT,
+                    tiers::SUBJECT,
+                    landings::SUBJECT,
+                    receipts::SUBJECT,
+                ])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
                 .await?;

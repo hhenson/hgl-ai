@@ -1,0 +1,389 @@
+//! The text of a review's receipt as one comment on its pull request (#3767). The
+//! comment is saved first, masked, so a forge that is away holds back no other event,
+//! and one worker writes. What the reviewer wrote stands in a code block: there it
+//! mentions nobody, refers to no issue and is no markup.
+use super::{
+    ForgejoForge, Ingress,
+    due::{Due, Job, Trouble},
+    figures::Source,
+    landings,
+    missed::Missed,
+};
+use crate::{MAX_JSON, fact::digest, redact::redact};
+use hgl_ai_kit::{Check, Handled, Hub, HubError, Message};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock};
+
+pub(super) const SUBJECT: &str = "evt.roles.receipt";
+const PREFIX: &str = "doc.forge.receipt.";
+/// How far the receipts in EVT are saved: a start reads on from there.
+const THROUGH: &str = "doc.forge.receipts";
+/// The most characters of a receipt that a comment shows.
+const SHOWN: usize = 60_000;
+/// A longer line is broken between words: a code block does not wrap.
+const WIDTH: usize = 100;
+
+/// `[forge.receipt]` of the host file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Figures {
+    /// A comment that could not be written is tried again after this.
+    pub retry_s: u32,
+}
+
+impl Default for Figures {
+    fn default() -> Self {
+        Self { retry_s: 30 }
+    }
+}
+
+impl Figures {
+    pub(super) fn valid(self) -> crate::Result<Self> {
+        if self.retry_s == 0 {
+            return Err(crate::invalid("a figure of [forge.receipt] is 0"));
+        }
+        Ok(self)
+    }
+}
+
+/// The comment of one receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Comment {
+    /// The digest of the event's ID.
+    event: String,
+    repo: String,
+    pr: u64,
+    /// Empty once it is settled: the forge has it then.
+    text: String,
+    settled: bool,
+}
+
+impl Comment {
+    fn key(&self) -> String {
+        format!("{PREFIX}{}", self.event)
+    }
+
+    fn name(&self) -> String {
+        format!("{}#{}", self.repo, self.pr)
+    }
+
+    /// In the comment, so that a repeat finds it.
+    fn marker(&self) -> String {
+        format!("<!-- forge-receipt-{} -->", self.event)
+    }
+}
+
+/// None: a batch, which v3's roles do not make.
+fn comment(msg: &Message) -> Result<Option<Comment>, Handled> {
+    let refuse = || Handled::Refused("invalid review receipt".into());
+    let body = &msg.body;
+    if msg.env.kind != SUBJECT
+        || msg.env.v != 2
+        || !msg.env.sender.starts_with("bridge.")
+        || !crate::schema::accepts("evt.roles.receipt.v2", body)
+    {
+        return Err(refuse());
+    }
+    if body.get("batch").is_some() {
+        return Ok(None);
+    }
+    let about = msg.env.about.as_ref().ok_or_else(refuse)?;
+    let repo = about.repo.clone().filter(|repo| body["repo"] == **repo);
+    let pr = about.pr.filter(|pr| body["pr"] == *pr);
+    Ok(Some(Comment {
+        event: digest(&msg.env.id),
+        repo: repo.ok_or_else(refuse)?,
+        pr: pr.ok_or_else(refuse)?,
+        text: text(body),
+        settled: false,
+    }))
+}
+
+/// The comment's text, of a body that the schema accepts.
+pub(super) fn text(body: &Value) -> String {
+    let word = |key: &str| body[key].as_str().unwrap_or_default();
+    let reviewer = &body["reviewer"];
+    // A worker's role or a control seat's name, or v2's written name.
+    let reviewer = [&reviewer["role"], &reviewer["name"], reviewer];
+    let reviewer = reviewer.into_iter().find_map(Value::as_str);
+    let mut said = format!(
+        "Reviewer: {}, {}, {}",
+        reviewer.unwrap_or_default(),
+        word("family"),
+        word("model")
+    );
+    if let Some(effort) = body["receipt_effort"].as_str() {
+        said += &format!(", effort {effort}");
+    }
+    let findings = body["findings"].as_array().into_iter().flatten();
+    let findings = findings.map(|f| format!("- {}", f["rule"].as_str().unwrap_or("(no rule)")));
+    let disputes = body["disputes"].as_object().into_iter().flatten();
+    let disputes = disputes.map(|(rule, end)| format!("- {rule}: {}", end.as_str().unwrap_or("?")));
+    for (title, part) in [
+        ("Evidence", word("evidence").to_owned()),
+        ("Limitations", word("limitations").to_owned()),
+        (
+            "Rules that should have caught a finding",
+            findings.collect::<Vec<_>>().join("\n"),
+        ),
+        ("Disputes", disputes.collect::<Vec<_>>().join("\n")),
+    ] {
+        if !part.trim().is_empty() {
+            said += &format!("\n\n{title}:\n{}", part.trim_end());
+        }
+    }
+    // Masked before it is cut or broken: a part of a secret has no shape.
+    let said = redact(&plain(&said));
+    let (said, cut) = match said.char_indices().nth(SHOWN) {
+        Some((end, _)) => (&said[..end], "\n\nThe rest is left out: it is too long."),
+        None => (said.as_str(), ""),
+    };
+    let said = broken(said);
+    let fence = fence(&said);
+    let mut head = format!(
+        "Review receipt: **{}** for head {}, on main {}",
+        word("verdict"),
+        word("head"),
+        word("main")
+    );
+    if let Some(base) = body["review_base"].as_str() {
+        head += &format!(", without what is in {base}");
+    }
+    format!("{head}.\n\n{fence}text\n{said}\n{fence}{cut}")
+}
+
+/// What stands before the code block of a comment by [`text`], and the block's fence.
+static OPENING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\AReview receipt: \*\*(?:clean|findings)\*\* for head [0-9a-f]{40}, on main [0-9a-f]{40}",
+        r"(?:, without what is in [0-9a-f]{40})?\.\n\n(`{3,})text\n",
+    ))
+    .expect("opening pattern")
+});
+
+/// What the forge can take for a reference: of a comment as [`text`] writes it, only what
+/// follows the code block, and else all of it. The form alone decides, whoever wrote it,
+/// and what an edit puts outside the block counts.
+pub(super) fn outside_block(comment: &str) -> &str {
+    let Some(opening) = OPENING.captures(comment) else {
+        return comment;
+    };
+    let rest = &comment[opening[0].len()..];
+    // The first run as long as the fence. No shorter one can close the block.
+    rest.find(&opening[1]).map_or(comment, |end| &rest[end..])
+}
+
+/// Without control characters but the line end and the tab.
+fn plain(text: &str) -> String {
+    let keep = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+    text.chars().filter(keep).collect()
+}
+
+fn broken(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut width = 0;
+    for word in text.split_inclusive([' ', '\n']) {
+        let long = word.trim_end().chars().count();
+        if width > 0 && width + long > WIDTH {
+            out.push('\n');
+            width = 0;
+        }
+        out.push_str(word);
+        width = if word.ends_with('\n') {
+            0
+        } else {
+            width + word.chars().count()
+        };
+    }
+    out
+}
+
+/// Longer than any run of backticks in the text, so nothing there closes the block.
+fn fence(text: &str) -> String {
+    let runs = text.split(|c: char| c != '`').map(str::len);
+    "`".repeat(runs.max().unwrap_or(0).max(2) + 1)
+}
+
+/// What is not settled, by document. A start finds it in the documents again.
+pub(super) struct Receipts {
+    figures: Source<Figures>,
+    due: Due,
+    missed: Missed,
+}
+
+impl Receipts {
+    pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
+        Self {
+            figures: Source::new(figures, file, |cfg| cfg.receipt.valid()),
+            due: Due::new("a review receipt is not on its pull request"),
+            missed: Missed::new(
+                SUBJECT,
+                THROUGH,
+                "a review receipt among them may not be on its pull request",
+            )
+            .starting_now(),
+        }
+    }
+
+    pub fn check(&self) -> Check {
+        let (Figures { retry_s }, wrong) = self.figures.now();
+        let figures = format!("retry_s {retry_s}");
+        let gone = self.missed.gone();
+        let told = gone.as_ref().map(|gone| format!("; {gone}"));
+        let told = told.unwrap_or_default();
+        match (self.due.trouble(), wrong) {
+            (None, None) if gone.is_none() => Check::ok("receipt", figures),
+            (None, None) => Check::warn(
+                "receipt",
+                format!("{figures}{told}"),
+                "nothing waits for the text of a receipt; the next start clears this",
+            ),
+            (Some(((pr, why), more)), _) => Check::warn(
+                "receipt",
+                format!("{figures}; {pr} lacks a review receipt: {why}; {more} more{told}"),
+                "let the forge token read and write comments on pull requests",
+            ),
+            (None, Some(why)) => Check::warn(
+                "receipt",
+                format!("{figures}, as last read: {why}{told}"),
+                "correct [forge.receipt] in the host file",
+            ),
+        }
+    }
+}
+
+pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
+    let comment = match comment(msg) {
+        Ok(Some(comment)) => comment,
+        Ok(None) => return Handled::Done,
+        Err(refused) => return refused,
+    };
+    if ingress.receipts.missed.leaves_out(&msg.place) {
+        return Handled::Done;
+    }
+    match take(ingress, hub, &comment).await {
+        Ok(()) => {
+            ingress.receipts.missed.passed(hub, &msg.place).await;
+            Handled::Done
+        }
+        Err(_) => Handled::Stuck("could not save the review receipt".into()),
+    }
+}
+
+fn ours<'a>(ingress: &'a Ingress, comment: &Comment) -> Option<(&'a ForgejoForge, u64)> {
+    // Without a row here the repository is another's to write, as for a Ready.
+    let row = ingress.rows.of(&comment.repo)?;
+    let repo = ingress.repos.values().find(|r| r.repo == comment.repo)?;
+    Some((repo, row.writer_id))
+}
+
+// A receipt that comes again changes nothing.
+async fn take(ingress: &Ingress, hub: &dyn Hub, comment: &Comment) -> Result<(), HubError> {
+    if ours(ingress, comment).is_none() {
+        return Ok(());
+    }
+    let key = comment.key();
+    match hub.doc_get(&key).await? {
+        Some(doc) if doc.value["settled"] == true => return Ok(()),
+        Some(_) => (),
+        None => {
+            hub.doc_create(&key, json!(comment)).await?;
+        }
+    }
+    ingress.receipts.due.add(key, hub.clock().now());
+    Ok(())
+}
+
+/// Before the first event: what a stop left, and each receipt in EVT since the last one
+/// that was saved. The consumer does not give one that it passed before this kind was
+/// among its filters (#3469).
+pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
+    let hub = ingress.hub.as_ref();
+    let unread = |_| crate::invalid("could not read the review receipts");
+    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
+        let doc = hub.doc_get(&key).await.map_err(unread)?;
+        if doc.is_some_and(|doc| doc.value["settled"] != true) {
+            ingress.receipts.due.add(key, hub.clock().now());
+        }
+    }
+    let missed = &ingress.receipts.missed;
+    let mut scan = missed.scan(hub).await.map_err(unread)?;
+    while let Some(msg) = scan.next().await.map_err(unread)? {
+        // One that is not valid is refused when it is delivered.
+        if let Ok(Some(comment)) = comment(&msg) {
+            take(ingress, hub, &comment).await.map_err(unread)?;
+        }
+    }
+    scan.finish().await.map_err(unread)
+}
+
+struct Post<'a>(&'a Ingress);
+
+#[async_trait::async_trait]
+impl Job for Post<'_> {
+    fn retry_s(&self) -> u32 {
+        self.0.receipts.figures.now().0.retry_s
+    }
+
+    async fn attempt(&self, key: &str) -> Result<(), Trouble> {
+        attempt(self.0, key).await
+    }
+}
+
+pub(super) async fn work(ingress: Arc<Ingress>) {
+    let clock = ingress.hub.clock();
+    ingress.receipts.due.work(&*clock, &Post(&ingress)).await;
+}
+
+async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
+    const HUB: &str = "the hub could not be read or written";
+    let hub = ingress.hub.as_ref();
+    let failed = |_| (key.to_owned(), HUB.to_owned());
+    let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
+        return Ok(());
+    };
+    let Ok(mut comment) = serde_json::from_value::<Comment>(doc.value) else {
+        return Err((key.to_owned(), "its document is not readable".into()));
+    };
+    if comment.settled {
+        return Ok(());
+    }
+    // The row can have left the settings since.
+    if let Some((repo, writer)) = ours(ingress, &comment) {
+        let posted = post(repo, writer, &comment).await;
+        posted.map_err(|why| (comment.name(), why))?;
+    }
+    comment.settled = true;
+    comment.text.clear();
+    match hub.doc_update(key, json!(comment), doc.revision).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => Ok(()),
+        Err(_) => Err((comment.name(), HUB.into())),
+    }
+}
+
+// Also on one that is closed or has a new head: the comment names the head.
+async fn post(repo: &ForgejoForge, writer: u64, comment: &Comment) -> Result<(), String> {
+    let api = repo.repo_api(&repo.repo).map_err(|e| e.to_string())?;
+    let path = format!("{api}/pulls/{}", comment.pr);
+    let pull = repo.get_opt("pull request", &path, MAX_JSON).await;
+    let Some(pull) = pull.map_err(|_| "the pull request could not be read")? else {
+        tracing::warn!(pr=%comment.name(), "a reviewed pull request is gone from the forge");
+        return Ok(());
+    };
+    if pull["number"] != comment.pr {
+        return Err("the forge answered with another pull request".into());
+    }
+    let marker = comment.marker();
+    landings::comment_once(repo, &api, writer, comment.pr, &comment.text, &marker).await
+}
+
+#[cfg(test)]
+impl Receipts {
+    /// Once the worker has tried all that is due by now.
+    pub async fn idle(&self, now: hgl_ai_kit::Time) {
+        self.due.idle(now).await;
+    }
+}

@@ -1,4 +1,5 @@
 use axum::http::StatusCode;
+use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -33,7 +34,8 @@ struct History {
     recent: u64,
     /// The read limit or the oldest kept row came before the anchor.
     cut: bool,
-    /// Read to the end of the feed, past the PR's creation.
+    /// Read past the PR's creation to the end of the feed, or to the start of
+    /// the branch's task.
     whole: bool,
 }
 
@@ -107,6 +109,15 @@ impl History {
         self.updates.remove(0);
         Ok(opening)
     }
+}
+
+/// The task that the adaptor wrote in the body of a PR it made.
+fn task_of(pull: &Value) -> Option<u64> {
+    let (task, _) = pull["body"].as_str()?.split_once("\n\n<!-- forge-task-")?;
+    let number = task
+        .strip_prefix("Closes #")
+        .or_else(|| task.strip_prefix("Refs #"))?;
+    number.parse().ok()
 }
 
 /// The head in the timeline row that Forgejo writes with the PR itself. A
@@ -436,9 +447,25 @@ impl<'a> Feed<'a> {
         Ok(Some((feed.base + updates.len() as u64, anchor)))
     }
 
+    /// When the task of the PR was made. Its branch is not older.
+    async fn task_made(&self) -> Result<Option<DateTime<FixedOffset>>, StatusCode> {
+        let Some(issue) = task_of(self.pull) else {
+            return Ok(None);
+        };
+        let path = format!("{}/issues/{issue}", self.api);
+        let issue = self
+            .repo
+            .get_opt("task of a PR", &path, MAX_JSON)
+            .await
+            .map_err(|_| UPSTREAM)?;
+        Ok(issue.and_then(|issue| super::date(&issue["created_at"])))
+    }
+
     // Read the newest-first feed through the last ref activity before
-    // creation, or to the anchor. Reject shifted pages instead of counting
-    // a move twice.
+    // creation, or to the anchor. Rows that arrive during the read move the
+    // older ones to later pages: go on after the last row that was taken, so
+    // that no move is counted twice. The read shows the feed as its first page
+    // found it.
     async fn history(&self, anchor: Option<&Anchor>) -> Result<History, StatusCode> {
         // The base repo token only reads the configured repository's own feed.
         if !local_head(self.repo, self.pull) {
@@ -466,11 +493,24 @@ impl<'a> Feed<'a> {
         // The branch's own creation has an empty row. No push precedes it.
         let mut born = false;
         let mut passed = false;
-        let mut last_id = None;
+        let mut last_id: Option<u64> = None;
         let mut count = 0;
         let mut bytes = 0usize;
-        let mut expected = None;
+        // The length of the feed at the first page and at the last one.
+        let mut size = None;
+        let mut newest = None;
+        // The last row taken, while a page can still repeat rows up to it.
+        let mut repeated = None;
+        // No row of the PR is from before it was made.
+        let made = super::date(&self.pull["created_at"]);
+        let mut task = None;
+        let mut opened_on = 0;
         for page in 1..=http::MAX_PAGES {
+            // The branch's own rows are mostly just before the PR's. If a whole
+            // page has none, they can be missing: end at the task's creation.
+            if opened && page == opened_on + 2 {
+                task = self.task_made().await?;
+            }
             let url = self.repo.url(&format!(
                 "{}/activities/feeds?page={page}&limit={PAGE_LIMIT}",
                 self.api
@@ -486,15 +526,17 @@ impl<'a> Feed<'a> {
                 .and_then(|count| count.parse::<usize>().ok())
                 .ok_or(UPSTREAM)?;
             bytes = bytes.saturating_add(reply.body.len());
-            if expected.replace(total).is_some_and(|old| old != total) {
-                return Err(UPSTREAM);
+            let size = *size.get_or_insert(total);
+            match newest.replace(total) {
+                Some(old) if old > total => return Err(UPSTREAM),
+                Some(old) if old < total => repeated = last_id,
+                _ => (),
             }
             if bytes > self.limit {
                 break;
             }
             let rows: Vec<Value> = serde_json::from_str(&reply.body).map_err(|_| UPSTREAM)?;
-            count += rows.len();
-            if rows.is_empty() || count > total {
+            if rows.is_empty() {
                 return Err(UPSTREAM);
             }
             if page == 1 {
@@ -505,12 +547,36 @@ impl<'a> Feed<'a> {
             }
             for row in rows {
                 let id = row["id"].as_u64().filter(|id| *id > 0).ok_or(UPSTREAM)?;
+                if let Some(last) = repeated {
+                    if id < last {
+                        return Err(UPSTREAM);
+                    }
+                    if id == last {
+                        repeated = None;
+                    }
+                    continue;
+                }
+                count += 1;
+                if count > size {
+                    return Err(UPSTREAM);
+                }
                 if last_id.replace(id).is_some_and(|last| last <= id) {
                     return Err(UPSTREAM);
                 }
                 passed = anchor.is_some_and(|anchor| id <= anchor.activity);
                 // Only the close of a reopen above the anchor is still wanted.
                 if passed && pending_reopen.is_none() {
+                    return finish(found);
+                }
+                let since = if opened { task } else { made };
+                if anchor.is_none()
+                    && let (Some(since), Some(at)) = (since, super::date(&row["created"]))
+                    && at < since
+                {
+                    if !opened {
+                        return Err(UPSTREAM);
+                    }
+                    found.whole = true;
                     return finish(found);
                 }
                 let this_pr = || {
@@ -543,6 +609,7 @@ impl<'a> Feed<'a> {
                         return Err(UPSTREAM);
                     }
                     opened = true;
+                    opened_on = page;
                     found.settled = id;
                     if born {
                         return finish(found);
@@ -568,7 +635,7 @@ impl<'a> Feed<'a> {
                     }
                 }
             }
-            if count == total {
+            if count == size {
                 if opened {
                     found.whole = true;
                     return finish(found);
@@ -729,6 +796,45 @@ mod tests {
         ] {
             assert_eq!(cut(updates, rows(&more), head).await, None, "{more:?}");
         }
+    }
+
+    // The pusher's rows are not shown, so nothing before the PR ends the read.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_past_the_opening_ends_at_the_start_of_the_task() {
+        const FEED: &str = "repos/Owner/alpha/activities/feeds";
+        const TASK: &str = "repos/Owner/alpha/issues/12";
+        const TIMELINE: &str = "repos/Owner/alpha/issues/7/timeline?page=0";
+        const API: &str = "https://forge.example.test/api/v1";
+        let page = |number: u64| format!("{FEED}?page={number}&limit=50");
+        let other = |id: u64, hour: u64| {
+            json!([{"id":id,"op_type":"commit_repo","act_user_id":9,"content":"",
+                "ref_name":"refs/heads/other","created":format!("2026-12-18T{hour}:00:00Z")}])
+            .to_string()
+        };
+        let made = json!([{"id":90,"op_type":"create_pull_request","act_user_id":7,
+            "content":"[\"7\",\"Task\"]","created":AT}])
+        .to_string();
+        let pull = json!({"user":{"id":7},"created_at":AT,"updated_at":AT,
+            "body":"Closes #12\n\n<!-- forge-task-x -->",
+            "head":{"sha":A,"ref":"work","repo":{"full_name":"Owner/alpha"}}});
+        let script = Arc::new(
+            Scripted::new(API)
+                .page(&page(1), &made, 50_000, None)
+                .page(&page(2), &other(80, 16), 50_000, None)
+                .ok(TASK, r#"{"number":12,"created_at":"2026-12-18T12:00:00Z"}"#)
+                .page(&page(3), &other(70, 11), 50_000, None)
+                .ok(TIMELINE, "[]"),
+        );
+        let read = opening_head(&provider(script.clone()), 7, &pull).await;
+        assert_eq!(read, Err(NO_PUSH));
+        let calls = [page(1), page(2), TASK.into(), page(3), TIMELINE.into()];
+        assert_eq!(script.calls(), calls);
+        // A row from before the PR shows that the PR's own is missing.
+        let script = Scripted::new(API).page(&page(1), &other(80, 16), 50_000, None);
+        let script = Arc::new(script);
+        let read = opening_head(&provider(script.clone()), 7, &pull).await;
+        assert_eq!(read, Err(UPSTREAM));
+        assert_eq!(script.calls(), [page(1)]);
     }
 
     fn action(id: u64, before: &str, after: &str) -> Value {

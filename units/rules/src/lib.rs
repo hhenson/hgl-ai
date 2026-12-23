@@ -74,15 +74,9 @@ impl Unit for Rules {
         {
             return Reply::refused("invalid req.rules.set.v1");
         }
-        match store::apply(ctx.hub.as_ref(), store::Input::Request(m)).await {
+        match store::request(ctx.hub.as_ref(), m).await {
             Ok(reply) => reply,
-            Err(err) => {
-                if err.downcast_ref::<hub::HubError>().is_some() {
-                    Reply::refused("hub write incomplete, retry with the same request id")
-                } else {
-                    Reply::refused(redact::single_line(&err.to_string(), 256))
-                }
-            }
+            Err(err) => Reply::refused(redact::single_line(&err.to_string(), 256)),
         }
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {

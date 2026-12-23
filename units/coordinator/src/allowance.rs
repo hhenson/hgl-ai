@@ -5,10 +5,13 @@
 //! can be used again it publishes one decision, which the coordinator
 //! consumes in EVT order and offers the room by. A task that is refused again
 //! is listed anew, so the same refusal is never tried twice for one reset.
+//!
+//! A turn can end on a spent allowance long before the next reading shows it
+//! (#4135). Until a reading from after that turn, its account counts as spent.
 use crate::{Rules, Task, UsageRecord};
 use anyhow::Result;
 use futures::{FutureExt, StreamExt, stream::SelectAll};
-use hgl_ai_kit::{Hub, HubError, Revision, Time};
+use hgl_ai_kit::{Hub, HubError, Revision, Time, clock::parse_stamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +47,8 @@ pub(crate) type Listed = BTreeMap<Task, Short>;
 struct Known {
     waits: Listed,
     accounts: BTreeSet<String>,
+    /// By login, when a turn last ended on its spent allowance.
+    ran_out: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -51,6 +56,8 @@ struct Saved {
     waits: Vec<Wait>,
     #[serde(default)]
     accounts: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ran_out: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,6 +75,7 @@ impl Known {
         Ok(Self {
             waits: waits.collect(),
             accounts: saved.accounts,
+            ran_out: saved.ran_out,
         })
     }
 
@@ -91,6 +99,40 @@ pub(crate) async fn heard(hub: &dyn Hub, account: &str) -> Result<()> {
         known.accounts.insert(account.into());
     })
     .await
+}
+
+/// Record that this turn of any seat ended on a spent allowance, if it did.
+pub(crate) async fn ran_out(hub: &dyn Hub, turn: &serde_json::Value) -> Result<()> {
+    let (Some(login), Some(ended)) = (turn["account"].as_str(), turn["ended_at"].as_str()) else {
+        return Ok(());
+    };
+    if turn["phase"] != "failed" || turn["outcome"] != "quota" || parse_stamp(ended).is_none() {
+        return Ok(());
+    }
+    update(hub, |known| {
+        let at = known.ran_out.entry(login.into()).or_default();
+        // The stamps have one width, so their text orders them.
+        if at.as_str() < ended {
+            *at = ended.into();
+        }
+    })
+    .await
+}
+
+/// These readings, with each account spent that a turn ran out on since. The
+/// bridge holds the login back until the same later reading.
+pub(crate) async fn since_turns(
+    hub: &dyn Hub,
+    mut usage: Vec<UsageRecord>,
+) -> Result<Vec<UsageRecord>> {
+    let (known, _) = Known::read(hub).await?;
+    for r in &mut usage {
+        let ended = r.login.as_ref().and_then(|login| known.ran_out.get(login));
+        if ended.is_some_and(|at| parse_stamp(&r.collected_at) <= parse_stamp(at)) {
+            r.limit_reached.get_or_insert_with(|| "turn".into());
+        }
+    }
+    Ok(usage)
 }
 
 /// Record what this task waits for, or that it waits for no allowance.
@@ -122,6 +164,7 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<()> {
         let value = serde_json::to_value(Saved {
             waits: waits.map(|(task, short)| Wait { task, short }).collect(),
             accounts: known.accounts,
+            ran_out: known.ran_out,
         })?;
         let written = match revision {
             Some(r) => hub.doc_update(WAITS, value, r).await,
@@ -153,6 +196,7 @@ async fn look(hub: &dyn Hub, waits: &Listed) -> Result<Option<Time>> {
         let doc = hub.doc_get(&key).await?;
         usage.extend(doc.and_then(|d| serde_json::from_value(d.value).ok()));
     }
+    let usage = since_turns(hub, usage).await?;
     let now = hub.clock().now();
     for (task, short) in waits {
         let Some(o) = short.spent.iter().find(|o| rules.usable(o, &usage, now)) else {

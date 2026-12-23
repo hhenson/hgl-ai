@@ -17,6 +17,12 @@ use sha2::{Digest, Sha256};
 
 const JOURNAL: &str = "doc.rules.journal";
 const RECOVERY_REASON: &str = "recover missing rules";
+
+/// Every attempt lost its compare-and-set to another writer.
+#[derive(Debug, thiserror::Error)]
+#[error("rules kept changing, retry")]
+struct Contended;
+
 pub enum Input<'a> {
     Initialize,
     Request(&'a Message),
@@ -409,6 +415,11 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
                         .and_then(|doc| edit::plan(&old, m, Some(doc))),
                     None => edit::plan(&old, m, None),
                 };
+                // A failed read says nothing about the edit: record no result.
+                let plan = match plan {
+                    Err(e) if passing(&e) => return Err(e),
+                    plan => plan,
+                };
                 // Check owner fields before recording even a stale result.
                 if let Ok((next, _)) = &plan {
                     edit::authorize_change(m, &old, next)?;
@@ -470,7 +481,34 @@ pub async fn apply(h: &dyn Hub, input: Input<'_>) -> Result<Reply> {
             return Ok(Reply::value(changed(rev)));
         }
     }
-    bail!("rules kept changing, retry")
+    Err(Contended.into())
+}
+
+// What another attempt under the same request id can get past.
+fn passing(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<HubError>(),
+        Some(HubError::Unreachable { .. })
+    ) || e.is::<Contended>()
+}
+
+/// Apply a request, however often the hub is away or another writer wins. The
+/// kit keeps a reply for a day, so a refusal here must be final. A failed write
+/// can still have landed, so the request's `until` ends no attempt either: the
+/// journal and the receipt make the next one finish the same change.
+pub async fn request(h: &dyn Hub, m: &Message) -> Result<Reply> {
+    let clock = h.clock();
+    let mut delay = chrono::Duration::seconds(1);
+    loop {
+        match apply(h, Input::Request(m)).await {
+            Err(e) if passing(&e) => {
+                tracing::warn!(id = %m.env.id, %e, "rules change needs another attempt");
+            }
+            result => return result,
+        }
+        clock.until(clock.now() + delay).await;
+        delay = (delay * 2).min(chrono::Duration::minutes(1));
+    }
 }
 
 pub async fn expire(h: &dyn Hub, time: Time) -> Result<()> {

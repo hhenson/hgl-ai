@@ -1,7 +1,7 @@
 //! The lock, checkout, launch and completion of one task turn.
 use crate::pin::Want;
 use crate::{
-    Env, Git, TaskFile, Trees, check_head,
+    Env, Git, TaskFile, TreeError, Trees, check_head,
     job::{Job, turn_id},
     launch::{self, Run},
     limits::{Limits, MERGE_MAIN},
@@ -13,11 +13,14 @@ use crate::{
     run_lock::{Idle, RunLock},
     soft_limit::Control,
     target::Ask,
-    work::{self, Checkpoint, Conflict, Merged, Rules, Stamp, Successor, Until, WorkRecord},
+    work::{
+        self, Checkpoint, Conflict, Hits, Merged, Refused, Rules, Stamp, Successor, Until,
+        WorkRecord,
+    },
 };
 use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
-use std::{fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{cell::RefCell, fs::File, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 // Tree admits the same user again for crash recovery. Fence concurrent
 // deliveries before make, including the interval after the checkout lock
@@ -72,6 +75,16 @@ struct Checkout {
     file: TaskFile,
     meta: Value,
     rules: Rules,
+    /// Why the last round end made no commit, where that is no fault of the role.
+    unmade: RefCell<Option<Unmade>>,
+}
+
+/// Why a round end is owed without a crash (hgl-ai#4242).
+enum Unmade {
+    /// Hygiene refused the files. The same tree is refused again.
+    Refused(Hits),
+    /// Another git held the checkout. The next round end can pass.
+    Busy,
 }
 
 impl Checkout {
@@ -140,6 +153,7 @@ impl Checkout {
             file,
             meta,
             rules: Rules::new()?,
+            unmade: RefCell::default(),
         })
     }
 
@@ -278,22 +292,23 @@ impl Checkout {
     /// `pins` are what a pin updater's commit sets, and all that it takes.
     async fn round_end_with(&self, start: &str, until: Until, pins: &[Want]) -> (Value, bool) {
         let mut committed = None;
-        let result = self
-            .trees
-            .tracked_step(
-                &self.dir,
-                &self.file,
-                (None, pins),
-                &self.rules,
-                until,
-                &mut committed,
-            )
-            .await;
-        let refusal = match result {
+        let step = async || {
+            let (dir, file, rules) = (&self.dir, &self.file, &self.rules);
+            self.trees
+                .tracked_step(dir, file, (None, pins), rules, until, &mut committed)
+                .await
+        };
+        let result = work::while_busy(&self.trees.git.stop, step).await;
+        let refusal = match &result {
             Ok(Ok(_)) => None,
             Ok(Err(e)) => Some(e.to_string()),
             Err(e) => Some(e.to_string()),
         };
+        self.unmade.replace(match result {
+            Ok(Err(Refused::Hygiene(hits))) => Some(Unmade::Refused(hits)),
+            Ok(Err(Refused::Busy(_))) | Err(TreeError::Busy(_)) => Some(Unmade::Busy),
+            _ => None,
+        });
         let end = self.ended(start, committed.as_deref(), refusal, until == Until::Push);
         (end, committed.is_some())
     }
@@ -452,6 +467,28 @@ fn session(j: &Job) -> &'static str {
     }
 }
 
+/// The result of a turn whose round end is owed. It is a crash only where no reason in
+/// `unmade` is known.
+fn unpaid_end(j: &Job, result: &mut Value, why: &str, unmade: Option<&Unmade>) {
+    let outcome = match unmade {
+        Some(Unmade::Refused(_)) => "blocked",
+        Some(Unmade::Busy) => "busy",
+        None => return fail(j, result, why, None),
+    };
+    result["outcome"] = outcome.into();
+    result["why"] = json!(single_line(why, 512));
+}
+
+/// The bridge tries an owed round end alone once. After that nothing does until a note, so
+/// that try says why.
+fn still_busy(why: &str) -> Value {
+    let why = single_line(why, 512);
+    let text = format!(
+        "The work is in the checkout and not committed. {why}. It was tried again until then. End that process; the next note for this task then commits the work.\n"
+    );
+    json!({"kind":"evt.roles.blocked","body":{"text":text}})
+}
+
 fn fail(j: &Job, result: &mut Value, why: &str, ending: Option<Value>) {
     let why = single_line(why, 512);
     result["outcome"] = "failed".into();
@@ -554,7 +591,7 @@ async fn execute(
         result["messages"]
             .as_array_mut()
             .unwrap()
-            .retain(|m| m["kind"] == "evt.roles.run");
+            .retain(|m| m["kind"] == "evt.roles.run" || m["body"]["commit_refused"].is_object());
         // Keep durable commit/push facts. Without a build or Ready event,
         // no wait was added or retired. Omission preserves the prior model.
         if let Some(handoff) = result.get_mut("handoff") {
@@ -640,11 +677,15 @@ async fn run_held(
             Some(head) => (control.step(ck.push_end(before, head)).await, true),
             None => control.step(ck.round_end(before, Until::Push)).await,
         };
+        let mut unmade = ck.unmade.take();
         let ended = control.ended();
         let mut stop_after_owed =
             ended.is_some() || j.notes.is_none() || (end["pushed"] != true && j.pass().is_some());
         // Without a commit so far, the reason is of the commit and not of its push.
         let whole = committed;
+        if matches!(unmade, Some(Unmade::Busy)) {
+            stop_after_owed = true;
+        }
         if !stop_after_owed && !committed {
             // Checkpoint the previous writer's admissible work before the
             // next writer touches it. Leave refused paths for the repair.
@@ -654,6 +695,7 @@ async fn run_held(
                 // would replace the only record of who left these edits.
                 stop_after_owed = true;
                 committed = saved;
+                unmade = ck.unmade.take();
             } else {
                 snapshot["refusal"] = end["refusal"].take();
                 committed = true;
@@ -691,10 +733,22 @@ async fn run_held(
         }
         result["owed_end"] = end.clone();
         if stop_after_owed {
+            let why = end["refusal"].as_str();
+            let told = match &unmade {
+                // The turn that owes it has said the same refusal already.
+                Some(Unmade::Refused(hits)) if owed.refusal.as_deref() != why => {
+                    Some(hits.event(&j.turn_id))
+                }
+                Some(Unmade::Busy) if ended.is_none() => why.map(still_busy),
+                _ => None,
+            };
+            if let Some(told) = told {
+                result["messages"] = json!([told]);
+            }
             if let Some((why, ending)) = ended {
                 fail(j, &mut result, &why, Some(ending));
             } else if let Some(reason) = refusal {
-                fail(j, &mut result, &reason, None);
+                unpaid_end(j, &mut result, &reason, unmade.as_ref());
             }
             result["handoff"] = ck.handoff(j, &end, json!(j.asked()));
             draft.round_end(&end, committed);
@@ -847,6 +901,7 @@ async fn run_held(
         Err(_) => unpaid(&start, "no commit: a process of this turn is still running"),
     };
     draft.round_end(&end, committed);
+    let unmade = ck.unmade.take();
     let head = end["head"].as_str().unwrap();
     // A rewind or a failed rev-list can leave an empty commit list despite
     // a changed head. Only a completed round at the same head needs launch evidence.
@@ -866,6 +921,9 @@ async fn run_held(
     }
     if run.launched {
         events.messages.push(record::usage(j, &run));
+    }
+    if let Some(Unmade::Refused(hits)) = &unmade {
+        events.messages.push(hits.event(&j.turn_id));
     }
     // The Ready build needs a round end that is paid and a run without a fault.
     let ready = match events.ready {
@@ -898,7 +956,7 @@ async fn run_held(
         result["outcome"] = "quota".into();
         result["why"] = json!("allowance spent");
     } else if let Some(why) = end["refusal"].as_str() {
-        fail(j, &mut result, why, None);
+        unpaid_end(j, &mut result, why, unmade.as_ref());
     } else {
         match ready {
             Some(Err(why)) => fail(j, &mut result, &why, None),
@@ -975,7 +1033,7 @@ async fn pin_turn(
     if let Some((why, ending)) = control.ended() {
         fail(j, &mut result, &why, Some(ending));
     } else if let Some(why) = end["refusal"].as_str() {
-        fail(j, &mut result, why, None);
+        unpaid_end(j, &mut result, why, ck.unmade.take().as_ref());
     }
     result["handoff"] = ck.handoff(j, &end, json!(j.waits()));
     result["round_end"] = end;

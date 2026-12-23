@@ -1,0 +1,560 @@
+//! A turn that ends on a spent allowance: its request goes to the next
+//! account, or waits for the reset (#4135).
+use super::*;
+use crate::review::routing::landing::{asked, give, keeps_contracts};
+
+const WAITS: &str = "doc.coordinator.allowances";
+/// After the fixtures' readings, and before `LATER`.
+const ENDED: &str = "20261205T050000Z";
+const LATER: &str = "20261205T060000Z";
+
+/// Another account on the host and with the readings of this one.
+async fn add_account(p: &Player, ctx: &Ctx, like: &str, name: &str) {
+    revise(p, "rules", "doc.rules.rules", |r| {
+        r["accounts"][name] = r["accounts"][like].clone();
+    })
+    .await;
+    let (_, mut reading) = reading(ctx, like).await;
+    reading["login"] = json!(name);
+    reading["account"] = json!("00000000000f");
+    let key = format!(
+        "doc.usage.account.{}.00000000000f",
+        reading["runtime"].as_str().unwrap()
+    );
+    let usage = p.connect("usage");
+    usage.doc_create(&key, reading).await.unwrap();
+}
+
+async fn reading(ctx: &Ctx, login: &str) -> (String, Value) {
+    for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
+        let doc = ctx.hub.doc_get(&key).await.unwrap().unwrap();
+        if doc.value["login"] == login {
+            return (key, doc.value);
+        }
+    }
+    panic!("no reading of {login}");
+}
+
+/// A reading from after the turn shows room on this account.
+async fn read_again(p: &Player, ctx: &Ctx, login: &str) {
+    let (key, _) = reading(ctx, login).await;
+    revise(p, "usage", &key, |r| {
+        r["observed_at"] = json!(LATER);
+        r["collected_at"] = json!(LATER);
+    })
+    .await;
+}
+
+fn on_quota(m: &mut Message, account: &str) {
+    let b = &mut m.body;
+    b["outcome"] = json!("quota");
+    b["ending"] = json!({"kind":"allowance-spent"});
+    b["account"] = json!(account);
+    b["started_at"] = json!("20261205T043000Z");
+    b["ended_at"] = json!(ENDED);
+    b["binding"] = json!(1);
+}
+
+/// The reviewer's turn with the note of `ask` ran out.
+fn review_ran_out(p: &Player, ask: &Message) -> Message {
+    turn(p, "failed", "quota-1", |m| {
+        on_quota(m, "codex-b");
+        let b = &mut m.body;
+        b["seat"] = json!(ask.env.recipient().unwrap());
+        b["role"] = json!("reviewer");
+        b["family"] = json!("independent");
+        b["can_write"] = json!(false);
+        b["notes"] = json!([{"id":ask.env.id,"kind":"review"}]);
+        for field in ["start_head", "end_head", "forge_has"] {
+            b.as_object_mut().unwrap().remove(field);
+        }
+    })
+}
+
+/// A change that lands on one clean receipt, under review on codex-b. With
+/// `next`, codex-c has the same model.
+async fn reviewing(next: bool) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, _) = setup_route(14, true, false).await;
+    if next {
+        add_account(&p, &ctx, "codex-b", "codex-c").await;
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            for offer in r["mix"][0]["models"].as_array_mut().unwrap() {
+                offer["accounts"] = json!(["codex-b", "codex-c"]);
+            }
+        })
+        .await;
+    }
+    upgrade(&p, 20);
+    let answering = p.answer_requests(&unit).await;
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    give(&ctx, &m).await;
+    assert!(answering.findings().is_empty());
+    let ask = asks(&p).pop().unwrap();
+    let first = &decisions(&p, "review")[0];
+    assert_eq!(first.body["binding"]["account"], "codex-b");
+    seated(&p, &ask).await;
+    (p, unit, ctx, ask)
+}
+
+fn binds(p: &Player) -> Vec<Message> {
+    all(p, "req.bridge.bind")
+}
+
+async fn waiting(ctx: &Ctx) -> usize {
+    let doc = ctx.hub.doc_get(WAITS).await.unwrap();
+    doc.map_or(0, |d| d.value["waits"].as_array().unwrap().len())
+}
+
+/// The decisions of the watcher after one look.
+async fn resets(p: &Player, ctx: &Ctx) -> Vec<Message> {
+    hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+    let mut sent = decisions(p, "again");
+    sent.retain(|m| m.body["rule"] == "allowance-reset");
+    sent
+}
+
+#[tokio::test]
+async fn a_review_that_ran_out_goes_to_the_next_account_once() {
+    let (mut p, unit, ctx, first) = reviewing(true).await;
+    let answering = p.answer_requests(&unit).await;
+    let end = review_ran_out(&p, &first);
+    for _ in 0..2 {
+        give(&ctx, &end).await;
+        let bound = binds(&p);
+        assert_eq!((bound.len(), asks(&p).len()), (2, 2));
+        assert_eq!(bound[1].body["account"], "codex-c");
+        assert_eq!(bound[1].body["number"], 2);
+        assert_eq!(bound[1].body["worker"], bound[0].body["worker"]);
+    }
+    assert_eq!(waiting(&ctx).await, 0);
+    let second = asks(&p).pop().unwrap();
+    assert_eq!(second.env.recipient(), first.env.recipient());
+    assert_eq!(second.body["review"], first.body["review"]);
+    let steps = decisions(&p, "review");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1].body["supersedes"], steps[0].env.id);
+
+    // The bridge has the new binding, and its receipt lands the change.
+    let key = first.env.recipient().unwrap().key().unwrap();
+    let mut binding = steps[1].body["binding"].clone();
+    binding.as_object_mut().unwrap().remove("worker");
+    revise(
+        &p,
+        "bridge.host-b",
+        &format!("doc.bridge.seat.{key}"),
+        |d| d["bindings"].as_array_mut().unwrap().push(binding),
+    )
+    .await;
+    assert!(asked(&p).is_empty());
+    let mut clean = receipt(&second, 0, NEON, "clean");
+    clean.env.id = "clean-1".into();
+    clean.env.account = Some("codex-c".into());
+    inject(&p, &mut clean);
+    give(&ctx, &clean).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn a_review_with_one_account_waits_for_the_reset_and_gets_one_note() {
+    let (mut p, unit, ctx, first) = reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    let end = review_ran_out(&p, &first);
+    for _ in 0..2 {
+        give(&ctx, &end).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
+        assert_eq!(waiting(&ctx).await, 1);
+    }
+    // The reading from before the turn still shows room. It proves nothing.
+    assert!(resets(&p, &ctx).await.is_empty());
+    read_again(&p, &ctx, "codex-b").await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &reset[0]).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 2));
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    give(&ctx, &end).await;
+    assert_eq!(asks(&p).len(), 2);
+    assert_eq!(resets(&p, &ctx).await.len(), 1);
+    let second = asks(&p).pop().unwrap();
+    assert_eq!(second.env.recipient(), first.env.recipient());
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// The bridge had read the login again before the coordinator saw the end.
+#[tokio::test]
+async fn a_reading_from_after_the_turn_sends_the_request_at_once() {
+    let (p, unit, ctx, first) = reviewing(false).await;
+    let answering = p.answer_requests(&unit).await;
+    read_again(&p, &ctx, "codex-b").await;
+    let end = review_ran_out(&p, &first);
+    for _ in 0..2 {
+        give(&ctx, &end).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 2));
+    }
+    assert_eq!(waiting(&ctx).await, 0);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_review_that_was_answered_is_not_asked_again() {
+    let (p, unit, ctx, first) = reviewing(true).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut clean = receipt(&first, 0, NEON, "clean");
+    clean.env.id = "clean-1".into();
+    inject(&p, &mut clean);
+    give(&ctx, &clean).await;
+    give(&ctx, &review_ran_out(&p, &first)).await;
+    assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
+    assert_eq!(waiting(&ctx).await, 0);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_at_the_end_of_a_spent_review_asks_the_next_account_once() {
+    for (point, after) in [
+        (WAITS, 0),
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("evt.coordinator.decision", 0),
+        ("review-inbox", 0),
+        ("review-inbox-ack", 0),
+    ] {
+        let (p, unit, ctx, first) = reviewing(true).await;
+        let answering = p.answer_requests(&unit).await;
+        let end = review_ran_out(&p, &first);
+        stopped(&p, &ctx, &end, point, after).await;
+        for _ in 0..2 {
+            give(&ctx, &end).await;
+        }
+        let at = format!("{point} {after}");
+        assert_eq!(asks(&p).len(), 2, "{at}");
+        assert_eq!(decisions(&p, "review").len(), 2, "{at}");
+        let bound = binds(&p);
+        assert!(bound[1..].iter().all(|b| b.body["number"] == 2), "{at}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// Another account has room for the same model, and has not read the change.
+#[tokio::test]
+async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
+    let (mut p, unit, ctx, first) = reviewing(true).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    // codex-b is spent when the author disputes.
+    give(&ctx, &review_ran_out(&p, &first)).await;
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-2".into();
+    inject(&p, &mut m);
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
+        assert_eq!(waiting(&ctx).await, 1);
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1);
+        assert!(reason(&said[0]).contains("only the binding that gave the findings"));
+    }
+    assert!(resets(&p, &ctx).await.is_empty());
+    read_again(&p, &ctx, "codex-b").await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &reset[0]).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 2));
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    let second = asks(&p).pop().unwrap();
+    assert_eq!(second.env.recipient(), first.env.recipient());
+    assert_eq!(second.body["review"]["earlier"], HEAD);
+    let findings = &second.body["review"]["findings"];
+    assert_eq!(findings[0]["seq"], finding.place.seq);
+    let mut clean = receipt(&second, 0, NEON, "clean");
+    clean.env.id = "clean-1".into();
+    inject(&p, &mut clean);
+    give(&ctx, &clean).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+/// An implementor at work on claude-a. The mix offers these accounts.
+async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = coding().await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["dispatch_hold"]["holds"] = json!([]);
+        let offer = json!({"model":"model-a","accounts":accounts});
+        let row = json!({"role":"impl","class":"complex","models":[offer]});
+        r["mix"].as_array_mut().unwrap().push(row);
+    })
+    .await;
+    (p, unit, ctx)
+}
+
+fn author_ran_out(p: &Player) -> Message {
+    failed(p, "quota-1", |m| on_quota(m, "claude-a"))
+}
+
+#[tokio::test]
+async fn an_implementor_that_ran_out_goes_on_under_the_next_account() {
+    let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    let answering = p.answer_requests(&unit).await;
+    let end = author_ran_out(&p);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        let bound = binds(&p);
+        assert_eq!((bound.len(), all(&p, "note.assign").len()), (1, 1));
+        assert_eq!(bound[0].body["account"], "claude-b");
+        assert_eq!(bound[0].body["number"], 2);
+    }
+    let steps = decisions(&p, "assign");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].body["rule"], "allowance-spent");
+    let note = all(&p, "note.assign").pop().unwrap();
+    let step = note.env.about.unwrap().step;
+    assert_eq!(step.as_ref(), Some(&steps[0].env.id));
+    assert_eq!(waiting(&ctx).await, 0);
+    assert!(told(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_implementor_with_one_account_keeps_its_binding_until_the_reset() {
+    let (mut p, unit, ctx) = writing(&["claude-a"]).await;
+    let answering = p.answer_requests(&unit).await;
+    let end = author_ran_out(&p);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!(waiting(&ctx).await, 1);
+    }
+    assert!(all(&p, "note.assign").is_empty());
+    assert!(resets(&p, &ctx).await.is_empty());
+    read_again(&p, &ctx, "claude-a").await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        play(&ctx, &reset[0]).await;
+        assert_eq!(all(&p, "note.assign").len(), 1);
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    play(&ctx, &end).await;
+    assert_eq!(all(&p, "note.assign").len(), 1);
+    // The same session: nothing is bound anew.
+    assert!(binds(&p).is_empty());
+    let steps = decisions(&p, "assign");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].body["worker"], worker().unwrap());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The first try is whole, or cut at each write of the pool.
+#[tokio::test]
+async fn a_refused_bind_leaves_the_implementor_listed_for_the_reset() {
+    let mut cuts = 0;
+    for cut in std::iter::once(None).chain((0..).map(Some)) {
+        let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let refused = Reply::refused("tree in use");
+        p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+        let answering = p.answer_requests(&unit).await;
+        let end = author_ran_out(&p);
+        if let Some(after) = cut {
+            p.hub.cut("doc.coordinator.pool", after);
+        }
+        let first = service().handle(&ctx, &end).await;
+        if first == Handled::Done {
+            if cut.is_some() {
+                break;
+            }
+        } else {
+            assert!(matches!(first, Handled::Stuck(_)), "{cut:?}: {first:?}");
+            cuts += 1;
+            if !binds(&p).is_empty() {
+                // The bridge voided the bind whose outcome was lost.
+                revise(&p, "bridge.host-a", IMPL, |d| d["voided"] = json!([2])).await;
+            }
+            play(&ctx, &end).await;
+        }
+        assert!(!binds(&p).is_empty(), "{cut:?}");
+        assert!(all(&p, "note.assign").is_empty(), "{cut:?}");
+        let mut parks = decisions(&p, "park");
+        parks.retain(|m| reason(m) == "bind refused: tree in use");
+        assert_eq!((parks.len(), waiting(&ctx).await), (1, 1), "{cut:?}");
+
+        read_again(&p, &ctx, "claude-a").await;
+        let reset = resets(&p, &ctx).await;
+        assert_eq!(reset.len(), 1, "{cut:?}");
+        for _ in 0..2 {
+            play(&ctx, &reset[0]).await;
+            assert_eq!(all(&p, "note.assign").len(), 1, "{cut:?}");
+            assert_eq!(waiting(&ctx).await, 0, "{cut:?}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+    assert!(cuts >= 3, "{cuts}");
+}
+
+/// The repeated note starts a turn at once, before its decision is out.
+#[tokio::test]
+async fn a_cut_repeat_to_the_implementor_is_finished_once_whatever_turn_runs() {
+    for (point, out) in [
+        ("assign-inbox", false),
+        ("assign-inbox-ack", true),
+        ("evt.coordinator.decision", true),
+    ] {
+        for started in [false, true] {
+            let (p, unit, ctx) = writing(&["claude-a"]).await;
+            let answering = p.answer_requests(&unit).await;
+            play(&ctx, &author_ran_out(&p)).await;
+            read_again(&p, &ctx, "claude-a").await;
+            let reset = resets(&p, &ctx).await.remove(0);
+            stopped(&p, &ctx, &reset, point, 0).await;
+            assert_eq!(all(&p, "note.assign").len(), usize::from(out), "{point}");
+            assert!(decisions(&p, "assign").is_empty(), "{point}");
+            if out {
+                let turn = json!({"id":"20261220T100000Z-host-a-started-1"});
+                revise(&p, "bridge.host-a", IMPL, |d| d["turn"] = turn).await;
+                if started {
+                    play(&ctx, &turn_started(&p)).await;
+                }
+            }
+            for _ in 0..2 {
+                play(&ctx, &reset).await;
+            }
+            let at = format!("{point} {started}");
+            let notes = all(&p, "note.assign");
+            let steps = decisions(&p, "assign");
+            assert_eq!((notes.len(), steps.len()), (1, 1), "{at}");
+            let step = notes[0].env.about.as_ref().unwrap().step.as_ref();
+            assert_eq!(step, Some(&steps[0].env.id), "{at}");
+            assert_eq!(waiting(&ctx).await, 0, "{at}");
+            assert!(binds(&p).is_empty(), "{at}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+}
+
+fn turn_started(p: &Player) -> Message {
+    turn(p, "started", "started-1", |_| ())
+}
+
+/// Another note started a turn, so the session goes on without this one.
+#[tokio::test]
+async fn an_implementor_that_went_on_is_not_asked_again() {
+    let (p, unit, ctx) = writing(&["claude-a"]).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &author_ran_out(&p)).await;
+    assert_eq!(waiting(&ctx).await, 1);
+    play(&ctx, &turn_started(&p)).await;
+    assert_eq!(waiting(&ctx).await, 0);
+    read_again(&p, &ctx, "claude-a").await;
+    assert!(resets(&p, &ctx).await.is_empty());
+    assert!(all(&p, "note.assign").is_empty());
+    assert!(answering.findings().is_empty());
+}
+
+/// The bridge takes no other host while a push is owed on the first.
+#[tokio::test]
+async fn an_owed_push_keeps_the_implementor_on_its_host() {
+    let (p, unit, ctx) = writing(&["claude-a", "codex-b"]).await;
+    let answering = p.answer_requests(&unit).await;
+    let end = author_ran_out(&p);
+    let own = json!({"id":"end-1","published":true,"owed":{"host":"host-a"},"body":end.body});
+    revise(&p, "bridge.host-a", IMPL, |d| d["turns"] = json!([own])).await;
+    play(&ctx, &end).await;
+    assert!(binds(&p).is_empty());
+
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turns"][0]["owed"]["done"] = json!({"published":true});
+    })
+    .await;
+    let done = turn(&p, "round-end-done", "done-1", |m| {
+        m.body["binding"] = json!(1);
+    });
+    play(&ctx, &done).await;
+    let bound = binds(&p);
+    assert_eq!((bound.len(), all(&p, "note.assign").len()), (1, 1));
+    assert_eq!(bound[0].body["account"], "codex-b");
+    assert!(answering.findings().is_empty());
+}
+
+/// Each offer of room tries the stopped tasks first (#4239).
+#[tokio::test]
+async fn a_silent_bridge_leaves_the_implementor_that_ran_out_for_later() {
+    use hgl_ai_kit::Level;
+    let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    let end = author_ran_out(&p);
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &end, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 1);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("demo#12: the bridge of host-a"), "{detail}");
+    let offer = |id: &str| {
+        let mut m = changed(0);
+        m.env.id = id.into();
+        inject(&p, &mut m);
+        m
+    };
+    // The bind is not due yet, and then it is.
+    let early = offer("rules-early");
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &early, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 1);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let late = offer("rules-late");
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &late, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 2);
+    assert!(all(&p, "note.assign").is_empty());
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        play(&ctx, &due).await;
+        assert_eq!(all(&p, "note.assign").len(), 1);
+    }
+    let bound = binds(&p);
+    assert_eq!(bound.len(), 3);
+    assert!(bound.iter().all(|b| b.body == bound[0].body));
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The event that offers the room makes the pick itself.
+#[tokio::test]
+async fn an_offer_asks_a_silent_bridge_once_for_the_pick_it_makes() {
+    let (p, _, ctx) = writing(&["claude-a"]).await;
+    play(&ctx, &author_ran_out(&p)).await;
+    assert!(binds(&p).is_empty());
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let row = r["mix"].as_array_mut().unwrap().last_mut().unwrap();
+        row["models"][0]["accounts"] = json!(["claude-a", "claude-b"]);
+    })
+    .await;
+    let mut offer = changed(0);
+    offer.env.id = "rules-offer".into();
+    inject(&p, &mut offer);
+    let outcome = with_silence(service(), &p, &ctx, &offer, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(binds(&p).len(), 1);
+}

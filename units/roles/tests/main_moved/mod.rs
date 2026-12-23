@@ -3,6 +3,11 @@ use super::*;
 
 const READY: &str =
     "hgl-ai note send --kind ready --headline Sooner. --body done --json >../../../ack";
+/// Shell for the agent: main moves while the model works. A run gets no `GIT_CONFIG_GLOBAL`,
+/// so this git is given the fixture's: the host user's can have no identity or be unreadable.
+const MOVES: &str = "cd ../../../other; echo 2 >theirs; \
+     export GIT_CONFIG_GLOBAL=\"$PWD/../gitconfig\" GIT_CONFIG_NOSYSTEM=1; \
+     git commit -qam again; git push -q origin HEAD:main; cd \"$OLDPWD\"";
 const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 
 impl Fixture {
@@ -48,20 +53,20 @@ impl Fixture {
     fn told(&self) -> String {
         fs::read_to_string(self.root.join("prompt")).unwrap()
     }
-    fn settings(&self, text: &str) {
+    pub fn settings(&self, text: &str) {
         let dir = self.root.join("config/hgl-ai");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("host.toml"), text).unwrap();
     }
     /// The turn's result, with `settings` as the host file.
-    fn set_turn(&self, req: &Value) -> Value {
+    pub fn set_turn(&self, req: &Value) -> Value {
         let file = self.root.join("config/hgl-ai/host.toml");
         let mut cmd = self.command(req);
         let output = cmd.env("HGL_AI_HOST_FILE", file).output().unwrap();
         self.checked(req, &["--request", "request", "--json"], output)
     }
     /// `git` that does `instead`, in shell, at the `nth` command with the word `at`.
-    fn git_at(&self, at: &str, nth: usize, instead: &str) {
+    pub fn git_at(&self, at: &str, nth: usize, instead: &str) {
         let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
             .map(|dir| dir.join("git"))
             .find(|git| git.is_file())
@@ -195,10 +200,7 @@ fn a_ready_build_is_at_the_main_of_the_round_end() {
         f.shared(&[("theirs", "0\n")]);
         f.land(&[("theirs", "1\n")]);
         // Main moves again while the model works.
-        f.model(&format!(
-            "echo work >ours; cd ../../../other; echo 2 >theirs; git commit -qam again; \
-             git push -q origin HEAD:main; cd \"$OLDPWD\"; {READY}"
-        ));
+        f.model(&format!("echo work >ours; {MOVES}; {READY}"));
         let r = f.turn(&req);
         assert_eq!(r["outcome"], "clean", "{r}");
         f.pushed(&r);
@@ -244,10 +246,7 @@ fn a_role_killed_around_a_merge_leaves_one_merge_and_all_the_work() {
         let f = Fixture::new();
         f.shared(&[("theirs", "0\n")]);
         let first = f.land(&[("theirs", "1\n")]);
-        f.model(&format!(
-            "echo work >>ours; cd ../../../other; echo 2 >theirs; git commit -qam again; \
-             git push -q origin HEAD:main; cd \"$OLDPWD\"; {READY}"
-        ));
+        f.model(&format!("echo work >>ours; {MOVES}; {READY}"));
         f.git_at(at, nth, instead);
         let output = f.command(&assign()).output().unwrap();
         assert!(!output.status.success(), "{at} {nth}: {output:?}");

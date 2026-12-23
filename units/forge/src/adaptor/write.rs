@@ -1,0 +1,469 @@
+//! `req.forge.write`: one write that records no event (hgl-ai#3966). The first request
+//! under a key binds it. Its document says how far the write came, so a repeat, a lost
+//! answer or a stop reads the forge and answers from what it finds. The writes on one issue
+//! go one after another, and hold back no other issue's.
+use super::{
+    Ingress,
+    figures::Source,
+    later,
+    read::{backoff, transient_lookup},
+};
+use crate::redact::redact;
+use futures::future::{BoxFuture, FutureExt};
+use hgl_ai_kit::{Check, Hub, HubError, Message, Reply, Time, hub::Revision};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::OwnedMutexGuard;
+
+mod asked;
+mod provider;
+use asked::{Asked, Op};
+use provider::{Look, Sending, Target};
+
+pub(super) const KIND: &str = "req.forge.write";
+const PREFIX: &str = "doc.forge.write.";
+const HUB: &str = "the hub could not be read or written";
+const AGAIN: &str = "Ask again under the same key: it is not made twice";
+
+/// `[forge.write]` of the host file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Figures {
+    /// A write that is not confirmed is looked at again after this.
+    pub retry_s: u32,
+    /// A write with no answer can still arrive for so long. It is not made again before.
+    pub settle_s: u32,
+    /// A request that names no `until` is given up after this.
+    pub limit_s: u32,
+}
+
+impl Default for Figures {
+    fn default() -> Self {
+        Self {
+            retry_s: 5,
+            settle_s: 120,
+            limit_s: 300,
+        }
+    }
+}
+
+impl Figures {
+    pub(super) fn valid(self) -> crate::Result<Self> {
+        if self.retry_s == 0 || self.limit_s == 0 {
+            return Err(crate::invalid("a figure of [forge.write] is 0"));
+        }
+        // The transport itself waits 30 seconds for an answer.
+        if self.settle_s < 60 {
+            return Err(crate::invalid("settle_s of [forge.write] is less than 60"));
+        }
+        Ok(self)
+    }
+}
+
+/// Why an attempt has no result.
+enum Stop {
+    /// It is the answer.
+    Refused(String),
+    /// Look again.
+    Again(String),
+}
+
+/// How far the write under one key came. It stays, so a key is never free again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Record {
+    key: String,
+    bound: String,
+    sender: String,
+    op: String,
+    /// When the key was bound: no write under it is older.
+    at: Time,
+    /// None: nothing is on the forge by this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<Sent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settled: Option<Settled>,
+}
+
+/// The write went out, or was about to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Sent {
+    at: Time,
+    /// The last record of the issue's timeline before it.
+    after: u64,
+    /// The label that it renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<u64>,
+    /// The forge said that it is done: it is never sent again.
+    answered: bool,
+    /// The issue or comment that the answer named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Settled {
+    /// The request that it was settled for.
+    request: String,
+    value: Value,
+    /// It is on the forge, and not as asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused: Option<String>,
+}
+
+type Turn = BoxFuture<'static, OwnedMutexGuard<()>>;
+type Lane = Arc<tokio::sync::Mutex<()>>;
+
+pub(super) struct Writes {
+    figures: Source<Figures>,
+    lanes: Mutex<BTreeMap<String, Lane>>,
+    /// The requests that wait for the forge, by their ids: what each asks, and why.
+    troubles: Mutex<BTreeMap<String, (String, String)>>,
+}
+
+impl Writes {
+    pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
+        Self {
+            figures: Source::new(figures, file, |cfg| cfg.write.valid()),
+            lanes: Mutex::default(),
+            troubles: Mutex::default(),
+        }
+    }
+
+    /// A place in the lane's queue, taken now. To drop it gives it back.
+    fn turn(&self, name: String) -> Turn {
+        let mut lanes = self.lanes.lock().unwrap();
+        lanes.retain(|_, lane| Arc::strong_count(lane) > 1);
+        let lane = lanes.entry(name).or_default().clone();
+        let mut turn: Turn = lane.lock_owned().boxed();
+        // The mutex is fair from the first poll on.
+        let now = tokio::task::unconstrained(turn.as_mut()).now_or_never();
+        match now {
+            Some(guard) => std::future::ready(guard).boxed(),
+            None => turn,
+        }
+    }
+
+    fn trouble(&self, asked: &Asked, why: Option<String>) {
+        let mut troubles = self.troubles.lock().unwrap();
+        let Some(why) = why else {
+            troubles.remove(&asked.request);
+            return;
+        };
+        let trouble = (asked.name(), why);
+        if troubles.get(&asked.request) != Some(&trouble) {
+            tracing::warn!(id=%asked.request, what=%trouble.0, why=%trouble.1, "a write waits");
+        }
+        troubles.insert(asked.request.clone(), trouble);
+    }
+
+    pub fn check(&self) -> Check {
+        let (now, wrong) = self.figures.now();
+        let figures = format!(
+            "retry_s {}, settle_s {}, limit_s {}",
+            now.retry_s, now.settle_s, now.limit_s
+        );
+        let troubles = self.troubles.lock().unwrap();
+        match (troubles.values().next(), wrong) {
+            (None, None) => Check::ok("write", figures),
+            (Some((what, why)), _) => Check::warn(
+                "write",
+                format!(
+                    "{figures}; {what} waits: {why}; {} more",
+                    troubles.len() - 1
+                ),
+                "it ends with its request; see that the forge answers and lets the token write",
+            ),
+            (None, Some(why)) => Check::warn(
+                "write",
+                format!("{figures}, as last read: {why}"),
+                "correct [forge.write] in the host file",
+            ),
+        }
+    }
+}
+
+/// A request that has bound its key and has its place in the queue.
+pub(super) struct Waiting {
+    asked: Asked,
+    turn: Turn,
+    end: Time,
+}
+
+/// As for a refresh: where `Later` sends the answer, nobody gets this one.
+pub(super) async fn answer(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Reply {
+    if ingress.later.join(msg) {
+        return Reply::accepted();
+    }
+    let waiting = match take(ingress, hub, msg).await {
+        Ok(waiting) => later::Waiting::Write(Box::new(waiting)),
+        Err(why) => return Reply::refused(redact(&why)),
+    };
+    match ingress.later.hold(msg, waiting) {
+        None => Reply::accepted(),
+        Some(waiting) => waiting.reply(ingress, hub).await,
+    }
+}
+
+// The requests come one at a time, so the first one under a key binds it, and the queue
+// has them in their order.
+async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting, String> {
+    let asked = Asked::read(msg)?;
+    // Before the key is looked up.
+    asked.allowed()?;
+    served(ingress, &asked)?;
+    let now = hub.clock().now();
+    let limit = ingress.writes.figures.now().0.limit_s;
+    let limit = now + chrono::Duration::seconds(limit.into());
+    let end = msg.env.until.unwrap_or(limit);
+    bind(hub, &asked, now < end).await?;
+    let turn = ingress.writes.turn(asked.lane());
+    Ok(Waiting { asked, turn, end })
+}
+
+/// Without a row the repository is another's to write, but for a new issue: so a fault
+/// that is found here reaches who serves it (page 8).
+fn served(ingress: &Ingress, asked: &Asked) -> Result<(), String> {
+    let repo = &asked.repo;
+    if !ingress.repos.values().any(|r| r.repo == *repo) {
+        return Err(format!("{repo} is not a repository of this adaptor"));
+    }
+    if ingress.rows.of(repo).is_none() && !matches!(asked.op, Op::Issue { .. }) {
+        return Err(format!(
+            "{repo} has no [[forge.ready]] row, so only a new issue is written there"
+        ));
+    }
+    Ok(())
+}
+
+async fn bind(hub: &dyn Hub, asked: &Asked, in_time: bool) -> Result<(), String> {
+    const OTHER: &str =
+        "the key names another write, or another sender's: a new write takes a new key";
+    let name = asked.document();
+    loop {
+        let error = match hub.doc_get(&name).await {
+            Ok(Some(doc)) if doc.value["bound"] == asked.bound => return Ok(()),
+            Ok(Some(_)) => return Err(OTHER.into()),
+            // Given again after a stop, and nothing was begun.
+            Ok(None) if !in_time => {
+                return Err("the time of the request is over, and nothing was written".into());
+            }
+            Ok(None) => {
+                let record = Record {
+                    key: redact(&asked.key),
+                    bound: asked.bound.clone(),
+                    sender: asked.sender.clone(),
+                    op: asked.op_name().to_owned(),
+                    at: hub.clock().now(),
+                    sent: None,
+                    settled: None,
+                };
+                match hub.doc_create(&name, json!(record)).await {
+                    Ok(_) => return Ok(()),
+                    Err(HubError::Conflict { .. }) => continue,
+                    Err(error) => error,
+                }
+            }
+            Err(error) => error,
+        };
+        if !transient_lookup(&error) {
+            return Err(HUB.into());
+        }
+        backoff(hub).await;
+    }
+}
+
+impl Waiting {
+    /// Once the write is confirmed or refused, or the request's time is over.
+    pub async fn reply(self, ingress: &Ingress, hub: &dyn Hub) -> Reply {
+        let Self { asked, turn, end } = self;
+        let clock = hub.clock();
+        let _turn = tokio::select! {
+            biased;
+            turn = turn => turn,
+            () = clock.until(end) => {
+                return Reply::refused(format!(
+                    "not confirmed in time: an earlier write on {} still waits for the forge. {AGAIN}",
+                    asked.lane()
+                ));
+            }
+        };
+        let mut wrote = false;
+        let reply = loop {
+            let why = match attempt(ingress, hub, &asked, &mut wrote, end).await {
+                Ok(reply) => break reply,
+                Err(Stop::Refused(why)) => break Reply::refused(redact(&why)),
+                Err(Stop::Again(why)) => redact(&why),
+            };
+            let retry = ingress.writes.figures.now().0.retry_s;
+            let next = clock.now() + chrono::Duration::seconds(retry.into());
+            if next >= end {
+                break Reply::refused(format!("not confirmed in time: {why}. {AGAIN}"));
+            }
+            ingress.writes.trouble(&asked, Some(why));
+            clock.until(next).await;
+        };
+        ingress.writes.trouble(&asked, None);
+        reply
+    }
+}
+
+/// The document of the key, as this attempt read or wrote it last.
+struct Saved<'a> {
+    hub: &'a dyn Hub,
+    name: String,
+    record: Record,
+    revision: Revision,
+}
+
+impl Saved<'_> {
+    async fn save(&mut self) -> Result<(), Stop> {
+        let value = json!(self.record);
+        let written = self.hub.doc_update(&self.name, value, self.revision).await;
+        self.revision = written.map_err(|_| Stop::Again(HUB.into()))?;
+        Ok(())
+    }
+
+    async fn settle(&mut self, asked: &Asked, value: Value) -> Result<Reply, Stop> {
+        let reply = Reply::value(asked.value(&value));
+        self.record.settled = Some(Settled {
+            request: asked.request.clone(),
+            value,
+            refused: None,
+        });
+        // The answer is given only once a repeat can find it.
+        self.save().await?;
+        Ok(reply)
+    }
+}
+
+async fn attempt(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    asked: &Asked,
+    wrote: &mut bool,
+    end: Time,
+) -> Result<Reply, Stop> {
+    let refused = |why: &str| Stop::Refused(why.into());
+    let again = |why: &str| Stop::Again(why.into());
+    let name = asked.document();
+    let doc = hub.doc_get(&name).await.map_err(|_| again(HUB))?;
+    let doc = doc.ok_or_else(|| refused("the document of the key is gone"))?;
+    let record = serde_json::from_value::<Record>(doc.value).ok();
+    let record = record
+        .filter(|record| record.bound == asked.bound)
+        .ok_or_else(|| refused("the document of the key is not readable"))?;
+    let mut saved = Saved {
+        hub,
+        name,
+        record,
+        revision: doc.revision,
+    };
+    // The row can have left the settings since.
+    served(ingress, asked).map_err(Stop::Refused)?;
+    let repo = ingress.repos.values().find(|r| r.repo == asked.repo);
+    let repo = repo.ok_or_else(|| refused("not a repository of this adaptor"))?;
+    let mut target = Target {
+        repo,
+        asked,
+        writer: 0,
+    };
+    if let Some(settled) = &saved.record.settled {
+        return repeat(&target, settled).await;
+    }
+    // A write is found again by its account, so none is made as another one.
+    target.writer = provider::writer(repo).await?;
+    let row = ingress.rows.of(&asked.repo);
+    if row.is_some_and(|row| row.writer_id != target.writer) {
+        return Err(refused(
+            "the adaptor's token is not of the writer_id in [[forge.ready]]: correct one of them",
+        ));
+    }
+    let clock = hub.clock();
+    loop {
+        let plan = match target.look(&saved.record, *wrote).await? {
+            Look::There(value) => return saved.settle(asked, value).await,
+            Look::Unlabelled(number, labels) => {
+                let why = format!(
+                    "issue #{number} was made without {}: the forge token may not set labels",
+                    labels.join(", ")
+                );
+                saved.record.settled = Some(Settled {
+                    request: asked.request.clone(),
+                    value: json!({"number":number,"created":*wrote}),
+                    refused: Some(why.clone()),
+                });
+                saved.save().await?;
+                return Err(Stop::Refused(why));
+            }
+            Look::Absent(plan) => plan,
+        };
+        if let Some(sent) = &saved.record.sent {
+            if sent.answered {
+                return Err(again("the forge took the write and does not show it"));
+            }
+            let settle = ingress.writes.figures.now().0.settle_s;
+            if clock.now() < sent.at + chrono::Duration::seconds(settle.into()) {
+                return Err(again(
+                    "the forge gave no answer to the write and does not show it",
+                ));
+            }
+        }
+        if clock.now() >= end {
+            return Err(refused(
+                "the time of the request is over, and the forge does not show the write",
+            ));
+        }
+        saved.record.sent = Some(Sent {
+            at: clock.now(),
+            after: plan.after,
+            label: plan.label,
+            answered: false,
+            made: None,
+        });
+        saved.save().await?;
+        let answer = match target.send(&plan).await {
+            Ok(Sending::Made(answer)) => answer,
+            Ok(Sending::Declined) => {
+                return saved.settle(asked, json!({"outcome":"declined"})).await;
+            }
+            Ok(Sending::Lost) => {
+                *wrote = true;
+                return Err(again("the forge gave no answer to the write"));
+            }
+            Err(stop) => {
+                // Where this is not saved, the next try only waits longer.
+                saved.record.sent = None;
+                let _ = saved.save().await;
+                return Err(stop);
+            }
+        };
+        *wrote = true;
+        let made = target.made(&answer);
+        if let Some(sent) = &mut saved.record.sent {
+            sent.answered = true;
+            sent.made = made;
+        }
+        // Then it is read back.
+        saved.save().await?;
+    }
+}
+
+/// The write was confirmed before. Only a wait is read again: its result is of now.
+async fn repeat(target: &Target<'_>, settled: &Settled) -> Result<Reply, Stop> {
+    if let Some(why) = &settled.refused {
+        return Err(Stop::Refused(why.clone()));
+    }
+    let asked = target.asked;
+    let first = settled.request == asked.request;
+    let mut value = settled.value.clone();
+    match asked.op {
+        Op::Wait { .. } => value = json!({"present":target.waits().await?}),
+        Op::Issue { .. } if !first => value["created"] = json!(false),
+        _ => (),
+    }
+    let reply = Reply::value(asked.value(&value));
+    Ok(if first { reply.repeated() } else { reply })
+}
