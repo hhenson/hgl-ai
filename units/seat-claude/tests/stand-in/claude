@@ -47,7 +47,7 @@ saved() {
 renew() {
   [ -f "$home/vendor/refresh" ] && signed_in || return 0
   [ "${1:-}" = now ] || [ "$(saved expiresAt)" -lt $((($(date +%s) + 300) * 1000)) ] || return 0
-  [ ! -f "$home/vendor/down" ] || return 0
+  [ ! -f "$home/vendor/down" ] && [ "$(saved refreshToken)" != unanswered ] || return 0
   new=$CLAUDE_CONFIG_DIR/.credentials.json.tmp
   if [ "$(saved refreshToken)" = "$(cat "$home/vendor/refresh")" ]; then
     echo renewed >>"$home/vendor/log"
