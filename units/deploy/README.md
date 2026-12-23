@@ -278,10 +278,43 @@ journal and its failed builds stay. Until it comes back, deploy treats it as a
 unit that this host never had: it gives no order for it, and does not count the
 contracts that it provides. When it comes back, the agent reads its version from
 the helper, as at the first start, so any version can have been installed
-meanwhile. Take a unit out only while no order for it is under way. If its order
-has begun or is `broken`, the record stays as it is. An order that the agent had
-not taken yet is ended with `hgl-ai deploy override end`. While the unit stays in the
-settings, a helper that reports another version than the record is an error.
+meanwhile. While the unit stays in the settings, a helper that reports another
+version than the record is an error.
+
+Take a unit out only while no order for it is under way. Else the agent stops at
+that order, at each start, and rolls nothing on its host:
+
+- If the order has begun or the unit is `broken`, the record stays as it is, and
+  `hgl-ai deploy override end` cannot end the order, as only an agent with the
+  unit can look at a repair. Put the unit back in the settings. Repair a broken
+  one, end its order, and then take it out.
+- An order that the agent had not taken yet is ended with `override end`.
+
+### Deploy itself
+
+A roll of the unit `deploy` replaces the program of the agent that does it. Its
+order stays open until the new agent runs:
+
+1. The agent writes `LOCK.rolling`, its `lock` path with `.rolling` after it. It
+   has one line, the target `COMMIT.BUILD`. Then it installs. If it cannot write
+   the file, the order ends with nothing installed.
+2. The new program must answer `health`. The old agent then ends once it sees the
+   new file, and the service manager starts the new one.
+3. The new agent ends the order. If the old one still runs after `health_seconds`,
+   at least 120, it rolls back.
+
+If the new agent does not start, a service that systemd starts by `OnFailure`
+(hgl-ai#4069) rolls the helper back and starts the old agent, which records a
+failed roll with its pin. It acts only while the helper has the version in the
+file. The file is removed as the order ends, or stops as `broken`, so a later
+crash puts nothing back. An agent that finds no such order at its start removes it
+too. An older version does not: roll back to one only with an operator watching.
+
+systemd does not say which agent failed. If the old one crashes after the install,
+or the hub is away as the new one starts, a good version also counts as failed.
+To clear its pin is not enough, as its build stays in `failed_builds`. That
+version comes back only by `hgl-ai deploy override roll`, and a later landing
+rolls once the pin is gone.
 
 The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
