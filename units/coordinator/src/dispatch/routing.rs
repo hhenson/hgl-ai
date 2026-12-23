@@ -20,10 +20,12 @@ use sha2::{Digest, Sha256};
 
 mod ask_again;
 mod contract_read;
+mod quota;
 mod report;
 mod rerun;
 mod sendback;
 mod unserved;
+pub(super) use quota::Spent;
 pub(super) use report::Report;
 pub(super) use rerun::Rerun;
 pub(super) use unserved::{HandBack, RefusedReady};
@@ -63,6 +65,9 @@ pub(super) struct Routing {
     // The designer's read of a contract change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<contract_read::Read>,
+    // The review request whose turn ran out of allowance, until one is out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) quota: Option<quota::Unread>,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -604,6 +609,7 @@ impl Dispatch {
         Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
         self.hand_back(hub, &mut j, &mut rev).await?;
         Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
+        Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
         // later Ready, so that none vanishes.
@@ -644,6 +650,8 @@ impl Dispatch {
         // The review that was asked for went out before the designer's read,
         // and cannot stand for the last one that is due now.
         let mut early = false;
+        // What usage holds back, while a request waits that ran out of it.
+        let mut spent = BTreeSet::new();
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
@@ -687,6 +695,9 @@ impl Dispatch {
             snapshot.tasks.insert(task.clone(), work);
             Self::restore(hub, task, &mut snapshot).await?;
             let usage = Self::usage(hub).await?;
+            if j.row.routing.quota.is_some() {
+                spent = rules.spent(&usage, hub.clock().now());
+            }
             let pool = Pool {
                 rules: &rules,
                 snapshot: &snapshot,
@@ -846,6 +857,17 @@ impl Dispatch {
                 review = Some(stop);
             }
         }
+        if j.row.routing.quota.is_some() {
+            // It waits for an account only while no reviewer can be picked.
+            let refused = |i: &Intent| i.action == "escalate" && i.missing.is_some();
+            if !review.as_ref().is_some_and(refused) {
+                spent.clear();
+            }
+            if j.row.routing.await_usage(trigger, spent) {
+                rev = j.save(hub, Some(rev)).await?;
+            }
+            allowance::set(hub, task, j.row.waits_for_usage()).await?;
+        }
         let ask = candidate.as_ref().zip(evidence).map(|(c, evidence)| Ask {
             change: c,
             evidence,
@@ -882,9 +904,12 @@ impl Dispatch {
             {
                 continue;
             }
+            // Its turn is over with no answer, so the same request is due again.
+            let unread = reviewing && j.row.routing.unread(old.as_ref());
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
                     !(reviewing && early)
+                        && !unread
                         && visit.as_ref().is_some_and(|v| v.holds(o.visit))
                         && o.matches(i, rules_doc.revision)
                 }
@@ -1011,6 +1036,9 @@ impl Dispatch {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).as_mut().unwrap().sent = true;
                     j.row.sent_back(&order);
+                    if reviewing && order.intent.action == "review" {
+                        j.row.routing.quota = None;
+                    }
                 }
                 Delivery::Pending => continue,
                 Delivery::Refused(why) => {

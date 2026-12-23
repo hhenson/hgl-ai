@@ -1,0 +1,347 @@
+//! A turn that ended on a spent allowance (#4135). The bridge has ended its
+//! note with it, so the same request goes out again: to the next account that
+//! the mix offers, under a new binding, or to the same one once a reading from
+//! after the turn gives it room. Until then the task is listed for the
+//! allowance's reset (allowance.rs).
+//!
+//! A reviewer's request is planned again by the route. What the implementor
+//! was asked is kept in the row, under IDs made from the turn's end, so a cut
+//! one is finished and never made twice.
+use super::*;
+use crate::{
+    allowance::Offered,
+    dispatch::step::{bound_by, noted},
+    events::Resent,
+};
+use hgl_ai_kit::{Place, hub::NOTES};
+
+/// A review request that its reviewer's turn left without an answer.
+#[derive(Serialize, Deserialize)]
+pub(in crate::dispatch) struct Unread {
+    /// The order's ID.
+    order: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    short: Option<Short>,
+}
+
+/// The implementor's turn that ran out, with what it was asked.
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::dispatch) struct Spent {
+    request: Resent,
+    /// The notes that the turn took in. They are over.
+    notes: Vec<String>,
+    /// The last event that tried an account.
+    #[serde(default)]
+    tried: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::dispatch) short: Option<Short>,
+}
+
+fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
+    (!spent.is_empty()).then_some(Short { at: trigger, spent })
+}
+
+impl Routing {
+    pub(in crate::dispatch) fn short(&self) -> Option<&Short> {
+        self.quota.as_ref()?.short.as_ref()
+    }
+
+    pub(super) fn unread(&self, order: Option<&Order>) -> bool {
+        let unread = self.quota.as_ref().zip(order);
+        unread.is_some_and(|(q, o)| q.order == o.id)
+    }
+
+    /// Keep what the request waits for. Whether that is new.
+    pub(super) fn await_usage(&mut self, trigger: u64, spent: BTreeSet<Offered>) -> bool {
+        let Some(unread) = &mut self.quota else {
+            return false;
+        };
+        let short = listed(trigger, spent);
+        let new = unread.short != short;
+        unread.short = short;
+        new
+    }
+}
+
+/// Whether the worker took up other notes after this turn.
+fn went_on(doc: &Value, turn: &Value) -> bool {
+    if doc["turn"]["id"].is_string() && doc["turn"]["id"] != *turn {
+        return true;
+    }
+    let turns = doc["turns"].as_array().into_iter().flatten();
+    let mut later = turns
+        .map(|t| &t["body"])
+        .rev()
+        .take_while(|t| t["id"] != *turn);
+    // A round end alone names no note.
+    later.any(|t| t["notes"].as_array().is_some_and(|n| !n.is_empty()))
+}
+
+impl Dispatch {
+    /// Keep the request that this turn left for want of allowance, if it left
+    /// one. The caller saves the row.
+    pub(in crate::dispatch) async fn ran_out(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        m: &Message,
+    ) -> Result<()> {
+        let b = &m.body;
+        if b["seat"]["kind"] != "worker" {
+            return Ok(());
+        }
+        let worker: Worker = serde_json::from_value(b["seat"].clone())?;
+        if worker.task != row.task {
+            return Ok(());
+        }
+        let author = worker.role == "impl";
+        if b["phase"] == "started" {
+            // Its session goes on by itself.
+            let over = |s: &Spent| s.request.at < m.place.seq;
+            if author && row.spent.as_deref().is_some_and(over) {
+                row.spent = None;
+            }
+            return Ok(());
+        }
+        // Without its account nothing says which one to pass over.
+        if b["phase"] != "failed" || b["outcome"] != "quota" || !b["account"].is_string() {
+            return Ok(());
+        }
+        if crate::worker::review(&worker.role) {
+            let order = row.owed_review(hub, &worker, &b["notes"]).await?;
+            if let Some(order) = order.map(|o| o.id.clone()) {
+                row.routing.quota = Some(Unread { order, short: None });
+            }
+            return Ok(());
+        }
+        let notes = b["notes"].as_array().into_iter().flatten();
+        let notes = notes.filter_map(|n| n["id"].as_str().map(str::to_owned));
+        let notes: Vec<_> = notes.collect();
+        if !author || notes.is_empty() || row.in_hand(b["end_head"].as_str()) {
+            return Ok(());
+        }
+        let Some(doc) = closing::worker_doc(hub, &worker).await? else {
+            return Ok(());
+        };
+        let mut seats = Snapshot::default();
+        seats.seat(doc.clone())?;
+        seats.set_aside(&row.task, &row.work.prior);
+        let history = seats.workers.get(&worker).filter(|h| !h.cleared);
+        let bound = history.and_then(|h| h.current.as_ref());
+        if bound.is_none_or(|now| b["binding"] != now.number) || went_on(&doc, &b["id"]) {
+            return Ok(());
+        }
+        let last = match &row.last_note {
+            Some(id) => hub.fetch(id).await?,
+            None => None,
+        };
+        let last = last.filter(|n| {
+            matches!(n.env.kind.as_str(), "note.assign" | "note.sendback")
+                && n.env.recipient() == Some(worker.seat())
+        });
+        let mut request = Resent {
+            at: m.place.seq,
+            kind: "note.assign".into(),
+            body: Value::Null,
+            pr: None,
+            head: None,
+            supersedes: bound_by(&doc).map(str::to_owned),
+        };
+        match last {
+            Some(note) => {
+                let about = note.env.about.unwrap_or_default();
+                request.kind = note.env.kind;
+                request.body = note.body;
+                request.pr = about.pr;
+                request.head = about.head;
+            }
+            None => {
+                let Task { repo, issue } = &row.task;
+                request.body = json!({"text":format!("[coord] Assign {repo}#{issue}")});
+                if let Some(class) = row.work.class {
+                    request.body["class"] = json!(class);
+                }
+            }
+        }
+        let kept = row.spent.as_ref().map(|s| s.request.at);
+        // Its decision is out: this is a replay.
+        if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
+            return Ok(());
+        }
+        row.spent = Some(Box::new(Spent {
+            request,
+            notes,
+            tried: 0,
+            short: None,
+        }));
+        Ok(())
+    }
+
+    /// Ask the implementor again what its spent turn left, once for each event
+    /// that can give an account room.
+    pub(super) async fn fail_over(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        if j.row.work.ended || j.row.closing.replay.is_some() {
+            return Ok(());
+        }
+        if let Some(step) = &j.row.pending {
+            // Its bind or its note may be out already.
+            if step.resent.is_some() {
+                self.bind_next(hub, j, rev, trigger, true).await?;
+            }
+            return Ok(());
+        }
+        let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
+            return Ok(());
+        };
+        let task = j.row.task.clone();
+        let worker = task.worker("impl");
+        let Some(doc) = closing::worker_doc(hub, &worker).await? else {
+            return Ok(());
+        };
+        // The end of a turn that runs is an event of its own.
+        if doc["cleared"] == true || doc.get("ended").is_some() || doc["turn"]["id"].is_string() {
+            return Ok(());
+        }
+        let to = worker.seat();
+        let out = published(hub, &spent.request.note(&task), Some(&to)).await?;
+        if out.is_none()
+            && let Some(id) = j.row.open_note(hub, &doc).await?
+            && !spent.notes.contains(&id)
+        {
+            // A later note starts the next turn.
+            j.row.spent = None;
+            *rev = j.save(hub, Some(*rev)).await?;
+            return Ok(());
+        }
+        let mut s = j.snapshot(hub).await?;
+        let history = s.workers.get(&worker).filter(|h| !h.cleared);
+        let Some(current) = history.and_then(|h| h.current.clone()) else {
+            return Ok(());
+        };
+        s.tasks.insert(task.clone(), j.row.work.clone());
+        Self::restore(hub, &task, &mut s).await?;
+        let rules = rules(hub).await?;
+        let usage = Self::usage(hub).await?;
+        let now = hub.clock().now();
+        let own = current.account.clone().zip(current.model.clone());
+        let own = own.map(|(account, model)| Offered { account, model });
+        // Its session is there, so the account it has goes first.
+        if out.is_some() || own.is_some_and(|o| rules.usable(&o, &usage, now)) {
+            return self.same_binding(hub, j, rev, &spent.request, out).await;
+        }
+        let Some(class) = j.row.work.class else {
+            return Ok(());
+        };
+        let pool = Pool {
+            rules: &rules,
+            snapshot: &s,
+            usage: &usage,
+            now,
+        };
+        let first = spent.tried == 0;
+        spent.tried = trigger;
+        match pool.recommend(&worker, class, Request::Failover, None) {
+            Ok(pick) => {
+                spent.short = None;
+                j.reservations.push((worker.clone(), pick.binding.clone()));
+                j.row.pending = Some(Step {
+                    trigger,
+                    completed: None,
+                    incomplete_labels: false,
+                    replay: None,
+                    scope: None,
+                    asked: None,
+                    resent: Some(Box::new(spent.request.clone())),
+                    worker,
+                    class,
+                    choice: Ok(pick),
+                });
+                j.row.spent = Some(spent);
+                *rev = j.save(hub, Some(*rev)).await?;
+                self.bind_next(hub, j, rev, trigger, false).await
+            }
+            Err(why) => {
+                // The row keeps one refusal, so an older one goes first.
+                *rev = self.park(hub, j, *rev).await?;
+                if first {
+                    let why = format!("the implementor's allowance ran out: {why}");
+                    j.row.unassigned = Some(self.unassigned(spent.request.at, &why, false));
+                }
+                spent.short = listed(trigger, rules.spent(&usage, now));
+                j.row.spent = Some(spent);
+                *rev = j.save(hub, Some(*rev)).await?;
+                *rev = self.park(hub, j, *rev).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The bind, its decision, then the note. A refusal leaves the request for
+    /// the next event.
+    async fn bind_next(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+        retry: bool,
+    ) -> Result<()> {
+        let outcome = Box::pin(self.resolve(hub, j, rev, retry)).await?;
+        if let Handled::Refused(why) = &outcome {
+            j.row.unassigned = Some(self.unassigned(trigger, why, false));
+        }
+        *rev = j.save(hub, Some(*rev)).await?;
+        *rev = self.park(hub, j, *rev).await?;
+        Ok(())
+    }
+
+    /// The note first, then the decision that names it, as for a send-back.
+    async fn same_binding(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        request: &Resent,
+        out: Option<u64>,
+    ) -> Result<()> {
+        let task = j.row.task.clone();
+        let to = task.worker("impl").seat();
+        let note = request.note(&task);
+        let id = note.id.clone();
+        let seq = match out {
+            Some(seq) => seq,
+            None => self.notes.send(hub, &to, note).await?,
+        };
+        let note = hub
+            .read_at(&Place::new(NOTES, seq))
+            .await?
+            .context("the repeated note is unavailable")?;
+        let mut body = json!({"trigger":request.at,"rule":Resent::RULE,"action":"assign",
+            "state":"applied","to":null,"candidates":[],"worker":to,"note":noted(&note),
+            "reason":"its allowance is back: the same request to the worker it has"});
+        if let Some(class) = request.body.get("class") {
+            body["note"]["class"] = class.clone();
+        }
+        let decision = Draft::new("evt.coordinator.decision", body)
+            .v(2)
+            .id(request.id(&task))
+            .about(About {
+                repo: Some(task.repo.clone()),
+                issue: Some(task.issue),
+                ..About::default()
+            });
+        if published(hub, &decision, None).await?.is_none() {
+            hub.publish(decision).await?;
+        }
+        j.row.last_note = id;
+        j.row.spent = None;
+        *rev = j.save(hub, Some(*rev)).await?;
+        Ok(())
+    }
+}

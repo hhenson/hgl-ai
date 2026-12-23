@@ -70,6 +70,25 @@ a place offers it to every task. `evt.bridge.account` names the document of an
 account before usage has written it. The list keeps that name, so the watcher
 sees the first reading of an account too.
 
+A turn can end on a spent allowance (`evt.bridge.turn` with outcome `quota`)
+before a reading shows it, and the bridge ends its note with it (#4135). From
+then on its account counts as spent, for every task, until a reading collected
+after the turn's end: the bridge holds the login back by the same rule. The list
+keeps the time by login (`ran_out`). The request then goes out again, once:
+
+- a review that stands and has no receipt is planned anew. The next account that
+  the mix offers and the review rule allows gets it under a new binding;
+- an implementor with no Ready in hand gets the coordinator's last note to it
+  again, with the rule `allowance-spent`. If its own account has room by a later
+  reading, it keeps its binding and so its session. Else another account is
+  bound. The bridge refuses another host while a push is owed on the first, so
+  the picker waits for `round-end-done` there.
+
+If no account has room, the task is listed as above and the `allowance-reset`
+decision sends the request. A full N does not matter: the task has its place. An
+implementor's next turn, or a later note to it, ends the wait. The helpers'
+turns (`debug`, `test`) are not asked again.
+
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
 and no unlisted one of that label's scope, which is its text through the first
@@ -441,7 +460,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | --- | --- | --- |
 | `evt.bridge.turn` ended, with `idle`, not a reviewer's | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
-| `evt.bridge.turn` failed, outcome not `quota` | `turn-failed` | always |
+| `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | always |
 | `evt.roles.blocked` of a worker | `worker-blocked` | always |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was

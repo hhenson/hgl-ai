@@ -175,6 +175,10 @@ struct Row {
     // Workers' builds and test runs that were not run, by the first ask.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reruns: Vec<routing::Rerun>,
+    // The implementor's turn ran out of allowance, until its request is out
+    // again or another turn starts (#4135).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spent: Option<Box<routing::Spent>>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -241,6 +245,7 @@ impl Row {
             unassigned: None,
             reports: Vec::new(),
             reruns: Vec::new(),
+            spent: None,
         }
     }
 
@@ -254,7 +259,22 @@ impl Row {
     /// The allowances whose reset tries this task again.
     fn waits_for_usage(&self) -> Option<&Short> {
         let waits = self.wants_room && !self.work.ended;
-        self.short.as_ref().filter(|_| waits)
+        let own = self.short.as_ref().filter(|_| waits);
+        own.or_else(|| self.stopped_for_usage())
+    }
+
+    /// The same for a turn that ran out. It waits for no place.
+    fn stopped_for_usage(&self) -> Option<&Short> {
+        let author = self.spent.as_ref().and_then(|s| s.short.as_ref());
+        author
+            .or_else(|| self.routing.short())
+            .filter(|_| !self.work.ended)
+    }
+
+    /// Whether a request that a turn left for want of allowance is still due.
+    fn stopped(&self) -> bool {
+        let binds = self.pending.as_ref().is_some_and(|p| p.resent.is_some());
+        !self.work.ended && (binds || self.spent.is_some() || self.routing.quota.is_some())
     }
 
     fn key(task: &Task) -> String {
@@ -681,12 +701,13 @@ impl Dispatch {
                         journal
                             .reservations
                             .retain(|(w, b)| w != &step.worker || b != &pick.binding);
-                        if step.incomplete_labels {
+                        if step.incomplete_labels && step.resent.is_none() {
                             journal.row.work.class = None;
                         }
                         // Nothing of its own tries this task again. After an
-                        // operator's step it waits as it did before.
-                        if step.asked.is_none() {
+                        // operator's step it waits as it did before, and a
+                        // worker that is bound has its place.
+                        if step.asked.is_none() && step.resent.is_none() {
                             journal.row.wants_room = journal.row.deferred.is_none();
                         }
                         journal.row.pending = None;
@@ -718,6 +739,7 @@ impl Dispatch {
             journal.row.wants_room = false;
             journal.row.awaits = None;
             journal.row.short = None;
+            journal.row.spent = None;
         }
         journal.row.pending = None;
         journal.row.deferred = None;
@@ -901,11 +923,12 @@ impl Dispatch {
     }
 
     async fn usage(hub: &dyn Hub) -> Result<Vec<crate::UsageRecord>> {
-        Ok(documents(hub, "doc.usage.account.")
+        let read = documents(hub, "doc.usage.account.")
             .await?
             .into_iter()
             .map(serde_json::from_value)
-            .collect::<Result<Vec<_>, _>>()?)
+            .collect::<Result<Vec<_>, _>>()?;
+        allowance::since_turns(hub, read).await
     }
 
     async fn ready(
@@ -989,6 +1012,7 @@ impl Dispatch {
             incomplete_labels: false,
             replay: None,
             asked: None,
+            resent: None,
             scope: freed.then(|| crate::review::scope(&row.task)),
             worker,
             class,
@@ -1001,9 +1025,24 @@ impl Dispatch {
     /// event of its own to try it again (#3407). One that `start_labels` holds
     /// waits with them until other rules list its labels (#3612).
     async fn fill_room(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
-        let Some((rows, revision)) = rows(hub).await? else {
+        let Some((mut all, mut revision)) = rows(hub).await? else {
             return Ok(());
         };
+        // Work in hand goes before a new task.
+        let stopped = all.iter().filter(|r| r.stopped());
+        let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
+        if !stopped.is_empty() {
+            for task in &stopped {
+                Box::pin(self.route(hub, task, trigger)).await?;
+            }
+            (all, revision) = rows(hub).await?.context("missing task pool")?;
+        }
+        let rows = all;
+        // These need no place, so a full N does not take them off the list.
+        let kept = rows
+            .iter()
+            .filter_map(|r| Some((r.task.clone(), r.stopped_for_usage()?.clone())));
+        let kept: Vec<_> = kept.collect();
         let rules = rules(hub).await?;
         // What the tasks tried here wait for. It is the whole list, written
         // once at the end: every task that an allowance can help is tried,
@@ -1097,6 +1136,7 @@ impl Dispatch {
                 }
             }
         }
+        short.extend(kept);
         allowance::replace(hub, &short).await
     }
 
@@ -1291,6 +1331,10 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        // Before anything picks an account by a reading from before this turn.
+        if m.env.kind == "evt.bridge.turn" {
+            allowance::ran_out(hub, &m.body).await?;
+        }
         if let Fact::StepAgain(task) = &fact {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
@@ -1641,6 +1685,7 @@ impl Dispatch {
                     row.work.writers.extend(history.writers);
                 }
                 self.halted(hub, row, m).await?;
+                Box::pin(self.ran_out(hub, row, m)).await?;
                 let completed = row.deferred.as_ref().is_some_and(|wait| wait.completed(m));
                 if completed && let Some(step) = &mut row.pending {
                     step.completed = step.completed.max(Some(trigger));
