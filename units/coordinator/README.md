@@ -474,3 +474,33 @@ An issue opened again starts a new lifetime once the old notes are out. A
 worker that the bridge has yet to clear takes no place in it.
 Events of the earlier one, and its PRs, then change nothing. Reopening a
 closed PR is not followed: the task needs a new PR.
+
+## Why a task stands where it does
+
+`hgl-ai coordinator why REPO#N [--json]` shows a task's decisions as they were
+published (`cmd.coordinator.why.v1`): trigger, rule, reason and candidates. A
+reason that rests on the rules starts with their revision, `rules rN:`. The
+command reads no rules and no task row, so nothing is decided again, and it
+writes nothing. A task is its issue: the PR is shown apart from it.
+
+State's timeline gives the places of the decisions. From the place that it is
+folded through, the command reads EVT itself, so a decision that state has yet
+to fold is shown too. A task without a timeline is unknown: exit 1. EVT keeps
+an event for 14 days. A decision that the timeline names and EVT no longer has
+is named on standard error, and the others are shown.
+
+`why.v1` has no field for the PR, the binding, the tier or the note. The text
+form shows the PR and the binding. A v3 step's `--over` names no seat, so the
+JSON leaves `over` out. `taken` is always empty: `doc.bridge.seat.v2` replaced
+the document that held a release. `blocked` is `doc.coordinator.blocked.*`,
+which nothing writes yet.
+
+The command reads `[coordinator.hub]` of the host file, else its common
+`[hub]`, as in the operator's file, and none of the service's other keys. The program with no words, or `serve`, is the service.
+
+It adapts `route list` and `route show` from `crates/hgl-ai/src/cmd/route.rs`
+and the decision's fields from `crates/gh/src/routing/events.rs`, #2409's
+sources at `564092aba6cbcb1e934fbae7079941e4eb86914e`. Differences: one task in
+place of a repository or an ID, EVT in place of the routing stream, no
+`--exceptions`, and no publishing. V2's sidecar test stays behind with the
+sidecar.

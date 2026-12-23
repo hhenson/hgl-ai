@@ -1,0 +1,280 @@
+//! `coordinator why` on the kit's hub in memory: the contract's examples as
+//! the hub would hold them, and what a read may not do.
+use super::*;
+use hgl_ai_coordinator::why;
+use hgl_ai_kit::{HubError, command};
+
+const DECISION: &str = "evt.coordinator.decision";
+const EXAMPLES: &str = "coordinator/cmd.coordinator.why.v1.examples";
+const REVIEW: &str = "coordinator/evt.coordinator.decision.v2.examples/ok/review.json";
+
+/// The command as the program runs it, less the program's own connection.
+struct Why {
+    hub: Arc<dyn Hub>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl command::Command for Why {
+    fn unit(&self) -> &str {
+        "coordinator"
+    }
+    fn version(&self) -> &str {
+        "test"
+    }
+    fn run(&self, ctx: &command::Ctx) -> anyhow::Result<command::Done> {
+        let task = why::asked(ctx)?.expect("a question, not the service");
+        // The only example with a host file names a hub that is not there.
+        if ctx.host_file.is_some() {
+            return Err(HubError::Unreachable {
+                url: "nats://hub:4222".into(),
+                reason: "connection refused".into(),
+            }
+            .into());
+        }
+        self.runtime.block_on(why::why(self.hub.as_ref(), &task))
+    }
+}
+
+struct Rig {
+    player: Player,
+    cmd: Why,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let player = Player::new(&contracts()).unwrap();
+        // The command reads no more than the unit's contracts name.
+        player.limit_reads(&UnitToml::load(&manifest()).unwrap());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let hub = player.connect("coordinator");
+        Self {
+            player,
+            cmd: Why { hub, runtime },
+        }
+    }
+
+    fn event(&self, event: &Value) -> Message {
+        let bytes = serde_json::to_vec(event).unwrap();
+        let place = self.player.hub.inject(DECISION, bytes.clone());
+        Message::decode(&bytes, place).unwrap()
+    }
+
+    fn doc(&self, unit: &str, key: &str, value: Value) -> u64 {
+        let hub = self.player.connect(unit);
+        let written = self.cmd.runtime.block_on(hub.doc_create(key, value));
+        written.unwrap().0
+    }
+
+    /// The task's timeline as state folds it through `events`.
+    fn timeline(&self, issue: u64, events: &[&Message]) {
+        let rows: Vec<_> = events
+            .iter()
+            .map(|m| {
+                json!({"place":m.place.seq,"id":m.env.id,"kind":m.env.kind,
+                    "sender":m.env.sender,"at":"20261219T090000Z","state":"QUEUED"})
+            })
+            .collect();
+        let last = events.last().unwrap();
+        let doc = json!({"repo":"hgl-ai","issue":issue,"rows":rows,
+            "folded":{"place":last.place.seq,"id":last.env.id}});
+        self.doc("state", &format!("doc.state.timeline.hgl-ai.{issue}"), doc);
+    }
+
+    fn ask(&self, args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command::run(&self.cmd, &args, &mut std::io::empty(), &mut out, &mut err);
+        let text = |b| String::from_utf8(b).unwrap();
+        (code, text(out), text(err))
+    }
+
+    fn json(&self, task: &str) -> Value {
+        let (code, out, err) = self.ask(&["why", task, "--json"]);
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str(&out).unwrap()
+    }
+}
+
+/// The event that a decision of a result was read from.
+fn published(decision: &Value) -> Value {
+    let mut body = decision.clone();
+    let fields = body.as_object_mut().unwrap();
+    let mut take = |name: &str| fields.remove(name).unwrap();
+    let env = json!({"id":take("id"),"kind":DECISION,"v":2,"time":take("at"),
+        "sender":take("by"),"about":take("task")});
+    if body["action"] == "assign" {
+        body["note"] = json!({"stream":"NOTE","seq":1,"id":"assign-1","time":env["time"]});
+    }
+    json!({"env":env,"body":body})
+}
+
+fn decision(id: &str, issue: u64, reason: &str) -> Value {
+    let mut event = example(REVIEW);
+    event["env"]["id"] = json!(id);
+    event["env"]["about"]["issue"] = json!(issue);
+    event["body"]["reason"] = json!(reason);
+    event
+}
+
+fn reasons(result: &Value) -> Vec<&str> {
+    let decisions = result["decisions"].as_array().unwrap();
+    decisions
+        .iter()
+        .map(|d| d["reason"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn the_command_answers_the_contract_examples() {
+    let rig = Rig::new();
+    let mut wanted = Vec::new();
+    for name in ["blocked", "taken-for-a-refused-step"] {
+        let mut result = example(&format!("{EXAMPLES}/ok/{name}.json"))["result"].take();
+        let issue = result["task"]["issue"].as_u64().unwrap();
+        let events: Vec<Message> = result["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| rig.event(&published(d)))
+            .collect();
+        rig.timeline(issue, &events.iter().collect::<Vec<_>>());
+        if result["blocked"].is_object() {
+            let mut doc = result["blocked"].clone();
+            doc.as_object_mut().unwrap().remove("revision");
+            let key = format!("doc.coordinator.blocked.hgl-ai.{issue}");
+            result["blocked"]["revision"] = json!(rig.doc("coordinator", &key, doc));
+        }
+        // doc.bridge.seat.v2 holds no release, so v3 has none to show.
+        result["taken"] = json!([]);
+        wanted.push((format!("hgl-ai#{issue}"), result));
+    }
+    contract::command(&contracts(), &manifest(), &rig.cmd).assert_clean();
+    for (task, result) in &wanted {
+        assert_eq!(rig.json(task), *result, "{task}");
+    }
+    let (code, text, _) = rig.ask(&["coordinator", "why", "hgl-ai#2391"]);
+    assert_eq!(code, 0);
+    for part in [
+        "20261218T170000Z block applied\n",
+        "rule: waits-on-change, trigger EVT 88001",
+        "reason: waits on hgl-ai#2410",
+        "waits_on_change hgl-ai#2410 since 20261218T170000Z",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let unit = UnitToml::load(&manifest()).unwrap();
+    assert_eq!(rig.player.refused_reads(&unit), Vec::<String>::new());
+}
+
+#[test]
+fn tasks_and_policy_revisions_stay_apart_and_a_read_does_nothing() {
+    let rig = Rig::new();
+    // Both tasks have decisions about one PR, under two revisions.
+    let first = rig.event(&decision("d-1", 2385, "rules r7: one reviewer"));
+    let other = rig.event(&decision("d-2", 2386, "rules r7: the other task"));
+    rig.timeline(2385, &[&first]);
+    rig.timeline(2386, &[&other]);
+    // State has yet to fold these. The last is a copy of the first.
+    rig.event(&decision("d-3", 2385, "rules r8: two reviewers"));
+    rig.event(&decision("d-4", 2386, "rules r8: the other task"));
+    rig.event(&decision("d-1", 2385, "rules r7: one reviewer"));
+
+    let hub = &rig.player.hub;
+    let state = || (hub.stored().len(), hub.writes().len(), hub.sent_calls());
+    let before = state();
+    let result = rig.json("hgl-ai#2385");
+    assert_eq!(
+        reasons(&result),
+        ["rules r7: one reviewer", "rules r8: two reviewers"]
+    );
+    for d in result["decisions"].as_array().unwrap() {
+        // The example's PR is 2410.
+        assert_eq!(d["task"], json!({"repo":"hgl-ai","issue":2385}));
+        assert_eq!(d["trigger"], 88001);
+        assert_eq!(d["to"], "rev-1");
+        assert_eq!(d["head"], example(REVIEW)["env"]["about"]["head"]);
+    }
+    assert_eq!(
+        reasons(&rig.json("hgl-ai#2386")),
+        ["rules r7: the other task", "rules r8: the other task"]
+    );
+    assert_eq!(rig.json("hgl-ai#2385"), result);
+    let (_, text, _) = rig.ask(&["why", "hgl-ai#2385"]);
+    assert!(text.contains("pr: #2410"), "{text}");
+    assert_eq!(state(), before);
+}
+
+#[test]
+fn a_binding_and_candidates_are_shown_as_recorded() {
+    let rig = Rig::new();
+    let ok = "coordinator/evt.coordinator.decision.v2.examples/ok";
+    let mut over = example(&format!("{ok}/v3-step-over.json"));
+    over["body"]["candidates"] = json!(["impl-1", "impl-2"]);
+    let over = rig.event(&over);
+    rig.timeline(2448, &[&over]);
+    let result = rig.json("hgl-ai#2448");
+    let record = json!({"args":["why","hgl-ai#2448"],"exit":0,"result":result});
+    let findings = contract::check(&contracts(), "cmd.coordinator.why.v1", &record);
+    assert_eq!(findings, Vec::<String>::new());
+    let shown = &result["decisions"][0];
+    assert_eq!(shown["candidates"], json!(["impl-1", "impl-2"]));
+    assert_eq!(shown["override"], json!({"request":"ov-20261219-002"}));
+    let (_, text, _) = rig.ask(&["why", "hgl-ai#2448"]);
+    for part in [
+        "candidates: impl-1, impl-2",
+        "worker: worker.impl.hgl-ai.2448, host host-a, account claude-a, model claude-opus-5-5",
+        "override: ov-20261219-002",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+#[test]
+fn an_unknown_or_malformed_task_fails_and_a_lost_decision_hides_no_other() {
+    let rig = Rig::new();
+    let old = rig.event(&decision("d-1", 2385, "rules r7: aged out"));
+    let kept = rig.event(&decision("d-2", 2385, "rules r8: kept"));
+    rig.timeline(2385, &[&old, &kept]);
+    rig.player.hub.remove(&old.place);
+    // What aged out after the fold is a gap, and the read goes on behind it.
+    let gap = rig.event(&decision("d-3", 2386, "rules r8: another task"));
+    rig.event(&decision("d-4", 2385, "rules r8: after the gap"));
+    rig.player.hub.remove(&gap.place);
+    assert_eq!(
+        reasons(&rig.json("hgl-ai#2385")),
+        ["rules r8: kept", "rules r8: after the gap"]
+    );
+
+    // A rebuild leaves such a document where the task has gone.
+    let gone = json!({"repo":"hgl-ai","issue":2387,"rows":[],"withdrawn":true,
+        "folded":{"place":kept.place.seq,"id":"d-2"}});
+    rig.doc("state", "doc.state.timeline.hgl-ai.2387", gone);
+    for task in ["hgl-ai#2386", "hgl-ai#2387"] {
+        let (code, out, _) = rig.ask(&["why", task, "--json"]);
+        assert_eq!(code, 1, "{task}");
+        let error = json!({"error":format!("no record of task {task}")});
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), error);
+    }
+    for args in [
+        &["why"][..],
+        &["why", "hgl-ai"],
+        &["why", "#1"],
+        &["why", "hgl-ai#"],
+        &["why", "hgl-ai#0"],
+        &["why", "hgl-ai#02385"],
+        &["why", "hgl-ai#+2385"],
+        &["why", "hgl-ai#2385#1"],
+        &["why", "a/b#1"],
+        &["why", "hgl-ai#99999999999999999999"],
+        &["why", "hgl-ai#2385", "--all"],
+        &["why", "hgl-ai#2385", "hgl-ai#2386"],
+        &["how", "hgl-ai#2385"],
+    ] {
+        let (code, out, err) = rig.ask(args);
+        assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
+        assert!(err.contains("why REPO#N"), "{args:?}: {err}");
+    }
+}

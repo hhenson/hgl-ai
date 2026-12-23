@@ -1,20 +1,66 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Live, Settings};
-use hgl_ai_kit::{Service, UtcClock, hub::nats::NatsHub, settings};
-use std::sync::Arc;
+use hgl_ai_coordinator::{Dispatch, Live, Settings, why};
+use hgl_ai_kit::{
+    Service, UtcClock, command,
+    hub::nats::NatsHub,
+    settings::{self, HubSettings},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let path = settings::default_path()?;
+/// The part of the service's table that a read needs. The operator's host file
+/// has no table of this unit, only the common `[hub]`.
+#[derive(serde::Deserialize)]
+struct Reader {
+    hub: Option<HubSettings>,
+}
+
+fn reader(path: &Path) -> Result<HubSettings> {
+    let own: Reader = settings::load_from(path, "coordinator")?;
+    Ok(match own.hub {
+        Some(hub) => hub,
+        None => settings::load_from(path, "hub")?,
+    })
+}
+
+struct Coordinator;
+
+impl command::Command for Coordinator {
+    fn unit(&self) -> &str {
+        "coordinator"
+    }
+
+    fn version(&self) -> &str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
+        let asked = why::asked(ctx)?;
+        let path = ctx.host_file()?;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let Some(task) = asked else {
+                    serve(path).await?;
+                    return Ok(command::Done::new(serde_json::Value::Null, ""));
+                };
+                let hub = connect(&reader(&path)?).await?;
+                why::why(&hub, &task).await
+            })
+    }
+}
+
+async fn connect(hub: &HubSettings) -> Result<NatsHub> {
+    Ok(NatsHub::connect(&hub.url, &hub.credential_path()?, Arc::new(UtcClock)).await?)
+}
+
+async fn serve(path: PathBuf) -> Result<()> {
     let config: Settings = settings::load_from(&path, "coordinator")?;
     anyhow::ensure!(config.bind_seconds > 0, "invalid bind_seconds");
-    let hub = NatsHub::connect(
-        &config.hub.url,
-        &config.hub.credential_path()?,
-        Arc::new(UtcClock),
-    )
-    .await?;
-    let hub: Arc<dyn hgl_ai_kit::Hub> = Arc::new(hub);
+    let hub: Arc<dyn hgl_ai_kit::Hub> = Arc::new(connect(&config.hub).await?);
     let service = Service::new("coordinator", env!("CARGO_PKG_VERSION"), hub.clone());
     let dispatch = Dispatch {
         notes: Arc::new(hgl_ai_coordinator::Inbox),
@@ -32,4 +78,8 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn main() -> std::process::ExitCode {
+    command::main(&Coordinator)
 }

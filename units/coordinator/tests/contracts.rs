@@ -1722,6 +1722,8 @@ mod landing;
 mod review;
 #[path = "contracts/room.rs"]
 mod room;
+#[path = "contracts/why.rs"]
+mod why;
 
 #[test]
 fn landing_settings_contract() {
