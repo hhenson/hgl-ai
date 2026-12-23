@@ -34,10 +34,19 @@ pub fn left_alone(key: &str) -> String {
 #[derive(Default)]
 struct Deploy {
     line: usize,
-    /// The hosts that have it.
+    /// The hosts that have it, by the events of the day so far.
     hosts: Vec<String>,
-    /// Each host on which it was rolled back, with the reason.
-    backs: Vec<(String, String)>,
+    /// The hosts on which it was rolled and not rolled back since.
+    rolled: Vec<String>,
+    /// The last roll-back on each host.
+    backs: Vec<Back>,
+}
+
+struct Back {
+    host: String,
+    reason: String,
+    /// Another build of the same version was put back, so the host has it still.
+    same: bool,
 }
 
 #[derive(Default)]
@@ -102,25 +111,39 @@ impl Day {
                 line: next,
                 ..Default::default()
             });
-        if e.kind == "evt.deploy.rolled" {
-            if !deploy.hosts.iter().any(|h| h == host) {
-                deploy.hosts.push(host.into());
+        let rolled = e.kind == "evt.deploy.rolled";
+        // What the host has after the event.
+        let now = if rolled { version } else { text(&b["prior"]) };
+        if rolled {
+            if !deploy.rolled.iter().any(|h| h == host) {
+                deploy.rolled.push(host.into());
             }
         } else {
-            // Another artifact of the same version can be what was put back.
-            if b["prior"] != b["version"] {
-                deploy.hosts.retain(|h| h != host);
+            let same = now == version;
+            if !same {
+                deploy.rolled.retain(|h| h != host);
             }
-            deploy.backs.retain(|(h, _)| h != host);
-            deploy.backs.push((host.into(), text(&b["reason"]).into()));
+            deploy.backs.retain(|back| back.host != host);
+            deploy.backs.push(Back {
+                host: host.into(),
+                reason: text(&b["reason"]).into(),
+                same,
+            });
         }
         if deploy.line == next {
             self.lines.push(json!({"at":e.at,"kind":"deploy",
                 "unit":unit,"version":version}));
         }
-        let row = &mut self.lines[deploy.line];
-        row["text"] = json!(line(&deploy.text(unit, version)));
-        row["hosts"] = json!(deploy.hosts);
+        self.lines[deploy.line]["text"] = json!(line(&deploy.text(unit, version)));
+        // A host has one version of a unit, so the unit's other lines change too.
+        for ((_, version), deploy) in self.deploys.iter_mut().filter(|((u, _), _)| u == unit) {
+            if version != now {
+                deploy.hosts.retain(|h| h != host);
+            } else if !deploy.hosts.iter().any(|h| h == host) {
+                deploy.hosts.push(host.into());
+            }
+            self.lines[deploy.line]["hosts"] = json!(deploy.hosts);
+        }
     }
 
     // Landings are left out first, then any other, each the oldest first.
@@ -159,24 +182,24 @@ impl Day {
 impl Deploy {
     fn text(&self, unit: &str, version: &str) -> String {
         let mut said = format!("{unit} {}", version.get(..7).unwrap_or(version));
-        match self.hosts.as_slice() {
+        match self.rolled.as_slice() {
             [] => {}
             [host] => write!(said, " rolled on {host}").unwrap(),
             hosts => write!(said, " rolled on {} hosts", hosts.len()).unwrap(),
         }
-        for (n, (host, reason)) in self.backs.iter().enumerate() {
-            let join = if n > 0 || !self.hosts.is_empty() {
-                ";"
+        for (n, back) in self.backs.iter().enumerate() {
+            if n > 0 || !self.rolled.is_empty() {
+                said.push(';');
+            }
+            let how = if back.same {
+                " rolled back to another build of it"
+            } else if self.rolled.contains(&back.host) {
+                // It was rolled there again since.
+                " was rolled back"
             } else {
-                ""
+                " rolled back"
             };
-            // It can have been rolled there again since.
-            let was = if self.hosts.contains(host) {
-                " was"
-            } else {
-                ""
-            };
-            write!(said, "{join}{was} rolled back on {host}: {reason}").unwrap();
+            write!(said, "{how} on {}: {}", back.host, back.reason).unwrap();
         }
         said
     }

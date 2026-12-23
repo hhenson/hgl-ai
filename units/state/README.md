@@ -76,8 +76,9 @@ backlog or a replay gives the same figures. Read it with
 changed rule of a day in UTC, by the time at which the hub took the event
 (hgl-ai#3950). A landing has its task's headline as of then, else its issue's
 title, else the pull request's number. A version of a unit has one line a day:
-`hosts` are those that have it, and the text also gives each roll-back with its
-reason. A change of several rules has a line for each key. At 2,000 lines or
+`hosts` are those that have it by the last event of that day: a host leaves the
+line when it takes another version, and comes back when that one is rolled back.
+The text says where it was rolled, and gives each roll-back with its reason. A change of several rules has a line for each key. At 2,000 lines or
 512 KiB the oldest landings are left out first, then the oldest other lines.
 Read it with `hgl-ai state get day.2026-12-22`.
 A day that began more than 14 days ago is left as it is: a rebuild refuses it

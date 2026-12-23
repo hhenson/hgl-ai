@@ -8238,8 +8238,10 @@ async fn a_day_has_a_line_of_each_kind() {
              "unit":"bridge","version":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
              "hosts":["host-a"]},
             {"at":"20261218T010008Z","kind":"deploy",
-             "text":"builder 3c4d5e6 rolled back on host-a: health: hub check failed",
-             "unit":"builder","version":"3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f","hosts":[]},
+             "text":"builder 3c4d5e6 rolled back to another build of it on host-a: \
+                health: hub check failed",
+             "unit":"builder","version":"3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+             "hosts":["host-a"]},
             {"at":"20261218T010009Z","kind":"rule",
              "text":"fleet.open_prs.hgl-ai: hgl-ai may have 6 open pull requests",
              "key":"fleet.open_prs.hgl-ai","revision":45,"thread":"q-48e3329e"},
@@ -8293,6 +8295,43 @@ async fn a_unit_rolled_on_three_hosts_is_one_line_and_so_is_an_event_given_twice
     assert_eq!(day["lines"].as_array().unwrap().len(), 2);
     assert_eq!(day["lines"][1]["text"], "hgl-ai PR #2411");
     assert!(day["lines"][1].get("issue").is_none());
+}
+
+#[tokio::test]
+async fn a_host_stands_on_the_line_of_the_one_version_that_it_has() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let back = example("evt.deploy.rolled_back.v1", "rolled-back");
+    let newer = example("evt.deploy.rolled.v1", "rolled");
+    let mut older = newer.clone();
+    older["body"]["version"] = back["body"]["prior"].clone();
+    let mut elsewhere = older.clone();
+    elsewhere["body"]["host"] = json!("host-b");
+    // Another unit on the same host is left alone.
+    let other = example("evt.deploy.rolled.v1", "rolled-by-override");
+    let seen = [
+        (older, json!([["host-a"]])),
+        (elsewhere, json!([["host-a", "host-b"]])),
+        (other, json!([["host-a", "host-b"], ["host-a"]])),
+        (newer.clone(), json!([["host-b"], ["host-a"], ["host-a"]])),
+        (back, json!([["host-b", "host-a"], ["host-a"], []])),
+        (newer, json!([["host-b"], ["host-a"], ["host-a"]])),
+    ];
+    let mut texts = Vec::new();
+    for (seq, (v, hosts)) in (1..).zip(seen) {
+        apply(&p, &c, v, seq).await;
+        let day = get(&c, "day.2026-12-18").await;
+        let lines = day["lines"].as_array().unwrap();
+        let shown: Vec<_> = lines.iter().map(|l| l["hosts"].clone()).collect();
+        assert_eq!(json!(shown), hosts, "place {seq}");
+        texts = lines.iter().map(|l| l["text"].clone()).collect();
+    }
+    // The text keeps where each was rolled that day.
+    assert_eq!(texts[0], "bridge 9f8e7d6 rolled on 2 hosts");
+    assert_eq!(
+        texts[2],
+        "bridge a1b2c3d rolled on host-a; was rolled back on host-a: health: hub check failed"
+    );
 }
 
 #[tokio::test]

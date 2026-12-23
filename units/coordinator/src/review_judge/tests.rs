@@ -860,7 +860,7 @@ family_not_in = ["stage:first"]
     let selected = alternatives_for(&policy, &c, &receipts, &j, &FREE, |_, stage, refuses| {
         assert_eq!(stage, 1);
         assert!(refuses(&carbon(3, "older")).is_some());
-        refuses(&final_review).map_or(Ok(()), Err)
+        refuses(&final_review).map_or(Ok(()), |why| Err(why.into()))
     });
     assert_eq!(selected, Ok(()));
     let mut all = receipts.to_vec();
