@@ -1,0 +1,22 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "send": {
+      "kind": "req.builder.again",
+      "body": {
+        "id": "20261218-170511-b07e42"
+      },
+      "about": {
+        "repo": "demo",
+        "issue": 12
+      }
+    }
+  },
+  "reply": {
+    "ok": {
+      "id": "req-0110-7c1e",
+      "state": "done"
+    },
+    "unknown": "req-0110-7c1e"
+  }
+}

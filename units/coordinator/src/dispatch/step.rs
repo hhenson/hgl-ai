@@ -3,8 +3,13 @@
 //! saved in the task's row before anything goes out, under IDs made from its
 //! request, so a cut one is finished and never taken twice.
 use super::*;
-use crate::{events::AskedBy, redact::single_line, worker::Named};
-use hgl_ai_kit::{About, Draft, Place, Seat, hub::NOTES, way::Changed};
+use crate::{
+    again::{self, Later, STEP},
+    events::AskedBy,
+    redact::single_line,
+    worker::Named,
+};
+use hgl_ai_kit::{About, Draft, Place, Seat, Time, hub::NOTES, way::Changed};
 use serde_json::json;
 
 pub(super) const WAYS: [&str; 2] = ["step", "unblock"];
@@ -61,6 +66,17 @@ fn read(req: &Message) -> Result<Ask, String> {
     })
 }
 
+/// Why state leaves an issue with these labels out of the queue.
+fn unqueued(labels: &[String]) -> String {
+    let has = |name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
+    let out = ["claimed", "blocked", "needs-owner", "pr-ready"];
+    match out.into_iter().find(|name| has(name)) {
+        Some(name) => format!("it is not in the queue: its label {name}"),
+        None if !has("ready") => "it is not in the queue: no label ready".into(),
+        None => "it is not in the queue".into(),
+    }
+}
+
 /// A note as a decision names it.
 pub(super) fn noted(note: &Message) -> Value {
     json!({"stream":note.place.stream,"seq":note.place.seq,"id":note.env.id,
@@ -77,7 +93,7 @@ impl Row {
     /// The coordinator's last note to its implementor, if it is not over. The
     /// bridge's record of the note says so, and one that the hub never took
     /// starts nothing.
-    async fn open_note(&self, hub: &dyn Hub, doc: &Value) -> Result<Option<String>> {
+    pub(super) async fn open_note(&self, hub: &dyn Hub, doc: &Value) -> Result<Option<String>> {
         let bound = || {
             let step = bound_by(doc)?;
             Some(match step.strip_prefix("route-") {
@@ -127,14 +143,53 @@ impl Dispatch {
                 Err(e) => last = e.to_string(),
             }
         }
+        // For the health check alone: the entry is there since before the bind.
+        if let Err(e) = again::silent(&STEP, hub, &ask.task).await {
+            last = format!("{last}; {e}");
+        }
         let Task { repo, issue } = &ask.task;
         WayOutcome::Refused(format!(
-            "no outcome after {} tries: {}. If a bind is still open, it is finished when the \
-             bridge states it, or by the next step for this task. `hgl-ai coordinator why \
-             {repo}#{issue}` shows it",
+            "no outcome after {} tries: {}. If a bind is still open, it keeps its place and is \
+             tried again each {} seconds. The health check `{}` shows it until then, and \
+             `hgl-ai coordinator why {repo}#{issue}` each new try",
             tuning.step_tries,
-            single_line(&last, tuning.escalation_bytes)
+            single_line(&last, tuning.escalation_bytes),
+            tuning.step_retry_seconds,
+            STEP.check,
         ))
+    }
+
+    /// When an open step is tried again, from now on.
+    fn step_due(&self, hub: &dyn Hub) -> Time {
+        let seconds = self.tuning.get().step_retry_seconds as i64;
+        hub.clock().now() + chrono::Duration::seconds(seconds)
+    }
+
+    /// Take up a step that is still open. One that gets no answer again waits
+    /// on in the list, and never holds back other events. Once it is over, the
+    /// tasks that wait are offered what room there is.
+    pub(super) async fn step_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+        let tuning = self.tuning.get();
+        let (mut j, rev) = Journal::load(hub, task, None, tuning.history_reads).await?;
+        // The end of a task takes its open binds over.
+        let open = !j.row.work.ended
+            && (j.row.pending.as_ref().is_some_and(|p| p.asked.is_some())
+                || j.row.stepped.as_ref().is_some_and(|s| !s.done));
+        match rev.filter(|_| open) {
+            Some(rev) => match self.resume(hub, &mut j, rev).await {
+                Ok((Handled::Refused(why) | Handled::Stuck(why), _)) => {
+                    let why = single_line(&why, tuning.escalation_bytes);
+                    crate::wake::unassigned(hub, task, trigger, &why).await?;
+                }
+                Ok((Handled::Done, _)) => (),
+                Err(_) => {
+                    let later = Later::Unanswered(self.step_due(hub));
+                    return again::set(&STEP, hub, task, trigger, Some(later)).await;
+                }
+            },
+            None => again::set(&STEP, hub, task, trigger, None).await?,
+        }
+        Box::pin(self.fill_room(hub, trigger)).await
     }
 
     /// What it set aside, or why it is refused.
@@ -234,6 +289,15 @@ impl Dispatch {
         }
         let class = j.row.work.class;
         let mut set_aside = Vec::new();
+        // The bridge reads the same hold, and starts no turn under it.
+        if ask.account.is_none()
+            && let Some(b) = history.and_then(|h| h.current.as_ref())
+        {
+            let holds = &rules(hub).await?.dispatch_hold;
+            if holds.covers(&worker, &b.host, b.account.as_deref()) {
+                set_aside.push("dispatch hold: the note waits until it ends".into());
+            }
+        }
         // A worker that stays as it is gets a note alone.
         if !bound || ask.account.is_some() {
             let Some(class) = class else {
@@ -242,7 +306,7 @@ impl Dispatch {
             let rules = rules(hub).await?;
             if !bound {
                 if !state["queue"].is_object() {
-                    set_aside.push("it is not in the queue".into());
+                    set_aside.push(unqueued(j.row.review.labels()));
                 }
                 if !rules.starts(&task.repo, j.row.review.labels()) {
                     set_aside.push("start_labels has none of its labels alone".into());
@@ -292,6 +356,10 @@ impl Dispatch {
             set_aside: set_aside.clone(),
             done: false,
         });
+        // Listed before anything goes out, so that no stop leaves it open for good.
+        let tail = hub.events_tail().await?.seq;
+        let later = Later::Record(self.step_due(hub));
+        again::set(&STEP, hub, task, tail, Some(later)).await?;
         rev = j.save(hub, Some(rev)).await?;
         let (outcome, _) = self.carry_out(hub, &mut j, rev, false).await?;
         Ok(match outcome {
@@ -330,6 +398,7 @@ impl Dispatch {
             }
         }
         rev = j.save(hub, Some(rev)).await?;
+        again::set(&STEP, hub, &j.row.task, 0, None).await?;
         Ok((outcome, rev))
     }
 
@@ -349,10 +418,11 @@ impl Dispatch {
             .read_at(&Place::new(NOTES, seq))
             .await?
             .context("the step's note is unavailable")?;
-        let reason = format!(
-            "one more turn for the worker it has; the operator: {}",
-            step.asked.reason
-        );
+        let mut reason = "one more turn for the worker it has".to_owned();
+        if !step.set_aside.is_empty() {
+            reason += &format!("; set aside: {}", step.set_aside.join("; "));
+        }
+        reason += &format!("; the operator: {}", step.asked.reason);
         let mut body = json!({"trigger":0,"action":"assign","state":"applied","to":null,
             "candidates":[],"reason":reason,"worker":to,"note":noted(&note)});
         if let Some(class) = step.class {

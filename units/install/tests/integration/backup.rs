@@ -59,6 +59,22 @@ async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
             .nkey(admin.keypair().seed().unwrap())
             .connect(url)
     };
+    // A fresh hub has its buckets and no record (#3603).
+    let fresh = root.join("fresh");
+    let kept = root.join("kept");
+    for path in [&fresh, &kept, &fresh.join("store")] {
+        private(path);
+    }
+    fs::copy(src.join("forge.db"), fresh.join("forge.db"))?;
+    let mut server = start(&fresh);
+    {
+        let js = async_nats::jetstream::new(connect(server.url().to_owned()).await?);
+        layout.apply(&js, |_| {}).await.unwrap();
+    }
+    server.stop_graceful();
+    let (from, to) = (fresh.to_str().unwrap(), kept.to_str().unwrap());
+    ok(&run(&root, &["install", "backup", from, to, "--json"], ""));
+
     let mut server = start(&src);
     let records = [
         ("doc_state", "decision"),
@@ -90,6 +106,27 @@ async fn forge_backup_restores_database_and_hub_and_rejects_incomplete_capture()
     assert!(!backup().status.success());
     fs::write(&meta, metadata)?;
     fs::set_permissions(&meta, fs::Permissions::from_mode(0o600))?;
+    // Cut: the buckets' indexes count records whose blocks are gone.
+    let mut blocks = vec![];
+    for stream in src.join("store/jetstream/HUB/streams").read_dir()? {
+        let stream = stream?;
+        if stream.file_name().to_string_lossy().starts_with("KV_") {
+            for file in stream.path().join("msgs").read_dir()? {
+                let path = file?.path();
+                if path.extension().is_some_and(|e| e == "blk") {
+                    blocks.push((fs::read(&path)?, path.clone()));
+                    fs::write(path, "")?;
+                }
+            }
+        }
+    }
+    assert!(blocks.iter().any(|(bytes, _)| !bytes.is_empty()));
+    let out = backup();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("empty or incomplete"));
+    for (bytes, path) in blocks {
+        fs::write(path, bytes)?;
+    }
     let db = src.join("forge.db");
     let data = fs::read(&db)?;
     write(&db, "corrupt");

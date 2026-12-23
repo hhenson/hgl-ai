@@ -12,7 +12,7 @@ use hgl_ai_kit::{Place, hub::NOTES};
 
 const RULE: &str = "ready-refused";
 /// What `note.escalate.v1` allows for its text.
-const ESCALATION: usize = 8192;
+pub(super) const ESCALATION: usize = 8192;
 
 /// Kept until its decision and its note are out.
 #[derive(Clone, Serialize, Deserialize)]
@@ -136,6 +136,13 @@ impl HandBack {
     }
 }
 
+/// The newest Ready that the forge refused, and whether its worker was told.
+#[derive(Serialize, Deserialize)]
+pub(in crate::dispatch) struct RefusedReady {
+    pub at: u64,
+    pub to_worker: bool,
+}
+
 enum Handed {
     /// Nothing is left to do. True if the implementor has the note.
     Over(bool),
@@ -190,6 +197,10 @@ impl Dispatch {
             control(&rules(hub).await?, "controller")
         };
         let back = HandBack::new(&task, (trigger, at), r, to, &self.tuning.get());
+        j.row.refused_ready = Some(RefusedReady {
+            at,
+            to_worker: bound,
+        });
         j.row.unserved.push(back);
         Ok(None)
     }

@@ -26,7 +26,7 @@ struct Gate {
     bin: tempfile::TempDir,
 }
 
-fn repo_file(path: &str) -> String {
+pub(super) fn repo_file(path: &str) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     fs::read_to_string(root.join(path)).unwrap()
 }

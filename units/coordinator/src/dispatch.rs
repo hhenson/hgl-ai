@@ -28,7 +28,7 @@ const RULES: &str = "doc.rules.rules";
 
 /// What others say of a task. The rules and the coordinator's own decisions
 /// are of none.
-const TASK_EVENTS: [&str; 14] = [
+const TASK_EVENTS: [&str; 15] = [
     "evt.forge.issue",
     "evt.roles.ready",
     "evt.roles.receipt",
@@ -41,6 +41,7 @@ const TASK_EVENTS: [&str; 14] = [
     "evt.forge.pr",
     "evt.forge.refused",
     "evt.bridge.turn",
+    "evt.roles.blocked",
     "evt.roles.done",
     "evt.lander.landed",
 ];
@@ -150,6 +151,11 @@ struct Row {
     // Readies that the forge refused, until each is handed back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     unserved: Vec<routing::HandBack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_ready: Option<routing::RefusedReady>,
+    // Workers that stand still, until the controller is told of each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reports: Vec<routing::Report>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,6 +200,8 @@ impl Row {
             last_note: None,
             stepped: None,
             unserved: Vec::new(),
+            refused_ready: None,
+            reports: Vec::new(),
         }
     }
 
@@ -1094,6 +1102,10 @@ impl Dispatch {
     }
 
     async fn handle_fact(&self, hub: &dyn Hub, m: &Message, fact: Fact) -> Result<Handled> {
+        if let Fact::StepAgain(task) = &fact {
+            Box::pin(self.step_again(hub, task, m.place.seq)).await?;
+            return Ok(Handled::Done);
+        }
         let landed = m.env.kind == "evt.lander.landed";
         let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
             Ok(found) => found,
@@ -1382,6 +1394,7 @@ impl Dispatch {
                 if let Some(history) = snapshot.tasks.remove(&task) {
                     row.work.writers.extend(history.writers);
                 }
+                self.halted(hub, row, m).await?;
                 let completed = row.deferred.as_ref().is_some_and(|wait| wait.completed(m));
                 if completed && let Some(step) = &mut row.pending {
                     step.completed = step.completed.max(Some(trigger));
@@ -1435,6 +1448,10 @@ impl Dispatch {
                 }
                 false
             }
+            Fact::Blocked(_) => {
+                self.halted(hub, row, m).await?;
+                false
+            }
             Fact::Done(w, ask) => {
                 journal.end_ask(&w, &ask);
                 false
@@ -1484,7 +1501,7 @@ impl Dispatch {
             }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
-            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) => {
+            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) | Fact::StepAgain(_) => {
                 return Ok(Handled::Done);
             }
         };
@@ -1503,6 +1520,11 @@ impl Dispatch {
                 .refresh(&task, trigger, scope, &rules(hub).await?, &self.landing);
         }
         let mut revision = journal.save(hub, revision).await?;
+        // Before anything below can end this delivery.
+        if !replay {
+            self.tell_controller(hub, &mut journal, &mut revision)
+                .await?;
+        }
         if journal
             .row
             .review
@@ -1585,7 +1607,8 @@ impl Unit for Dispatch {
             Check::ok("writer-family", writers),
             Check::ok("start-labels", starts),
             self.tuning.check(),
-            crate::again::check(ctx.hub.as_ref()).await,
+            crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
+            crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
         ]
     }
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {

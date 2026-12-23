@@ -1,0 +1,16 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "list": {
+      "prefix": "doc.state.task."
+    }
+  },
+  "reply": {
+    "ok": {
+      "names": [
+        "doc.state.task.demo.12",
+        "doc.state.task.demo.7"
+      ]
+    }
+  }
+}

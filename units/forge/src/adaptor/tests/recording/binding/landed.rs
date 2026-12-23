@@ -125,6 +125,19 @@ impl Rig {
         self.idle().await;
     }
 
+    /// Read again what waits for it, and give the numbers.
+    async fn read_again(&self) -> Vec<u64> {
+        let waiting = std::mem::take(&mut *self.ingress.deferred.items());
+        let hub = self.ingress.hub.as_ref();
+        let repo = self.ingress.repos.values().next().unwrap();
+        let numbers: Vec<_> = waiting.into_keys().map(|(_, number)| number).collect();
+        for number in &numbers {
+            let read = self.ingress.read(hub, repo, *number, None).await;
+            assert_eq!(read, Ok(()), "{number}");
+        }
+        numbers
+    }
+
     fn written(&self) -> Vec<String> {
         self.forge(|f| f.written.clone())
     }
@@ -193,6 +206,33 @@ async fn the_issue_stays_open_unless_the_pull_request_says_that_it_closes_it() {
         assert_eq!(rig.written(), [COMMENT, PULL]);
         assert_eq!(rig.states(), ["closed", "open"]);
         assert_eq!(rig.trouble(), QUIET);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_a_landing_leaves_open_is_not_reported_as_opened_again() {
+    // By hand: somebody closed the issue, which this pull request does not close.
+    for by_hand in [false, true] {
+        let rig = Rig::bound().await;
+        rig.forge(|f| f.issue["updated_at"] = json!(DATE));
+        rig.ingress.reconcile().await.unwrap();
+        assert_eq!(rig.openings(), 1);
+        // A label or a reference moves the time.
+        rig.forge(|f| {
+            f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+            f.issue_timeline = json!([says(5, "none")]);
+            let close = json!({"id":82,"type":"close","created_at":DATE});
+            f.timeline.as_array_mut().unwrap().push(close);
+            if by_hand {
+                f.issue["state"] = json!("closed");
+                f.issue["closed_at"] = json!(DATE);
+            }
+        });
+        rig.hear(event(Some(12))).await;
+        assert_eq!(rig.written(), [COMMENT, PULL]);
+        let read = rig.read_again().await;
+        assert_eq!(rig.openings(), 1);
+        assert_eq!(read, if by_hand { vec![12, 40] } else { vec![40] });
     }
 }
 

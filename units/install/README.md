@@ -506,6 +506,20 @@ sandbox. It requires available buckets and observations no older than five
 minutes. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
 
+Two more rows name what would stop or harm a task later:
+
+- `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
+  the tree's shared clones, as last fetched, and names each `tool:` that a step for
+  this host needs and the launchers' `PATH` does not have, with those steps. The
+  launchers do not look in `/usr/local/bin`: if the tool is there, link it in
+  `.local/bin` of the service login's home (#3648). Before the first clone it warns.
+- `main rule OWNER/NAME`, where the forge adaptor is staged, for each repository that
+  it watches. It fails if `main` is not protected, or if the forge lets the adaptor's
+  user merge there: the rule has no merge whitelist, or one that names that user
+  (#3689). It asks with the adaptor's own token, which cannot read the rule itself.
+  So where that user only reads, a missing whitelist does not show. If the forge does
+  not answer, it warns.
+
 ## First landing
 
 `install landing FILE`, run as root, is the owner's one step for v3's first
@@ -613,7 +627,9 @@ service = "forgejo.service"         # the default
   read, unless `[[forge.ready]]` has rows. Then it may also write issues and
   repositories (`write:issue,write:repository`), since it sets the labels and opens
   the pull request, and its user may write in the repositories that the rows name.
-  It is never one of those who may push `main`.
+  It is never one of those who may push `main` or merge into it. Forgejo lets everyone
+  who may write merge, unless the rule of `main` has a merge whitelist. So the command
+  refuses a rule without one, or one that names the adaptor's user (#3689).
 - **A stored token that lacks a right.** Each run asks the forge what the adaptor's
   token may do. If it lacks a scope, or the forge no longer knows it, the run stops
   the adaptor, makes a new token, replaces the file and starts the adaptor. The old
@@ -632,7 +648,7 @@ service = "forgejo.service"         # the default
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
 - **Needed first.** The v3 user can read `landing.path` and each program,
-  manifest and credential that the file names. `main` protected with named users, and any other credential that
+  manifest and credential that the file names. `main` protected with named users who may push it and a merge whitelist, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
 - **v2.** The list of users who may push `main` gets one more name. v2's own checks
   of that list expect its lander alone and report the difference, and its

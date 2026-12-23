@@ -73,7 +73,8 @@ directories out: `checks` takes the second over (`literals`) and the first stays
 
 In v3 the unit `repository` (`contracts/README.md`) gates paths outside `units/`, `kit/`
 and `contracts/`. The root `recipe.toml` lints and builds `integration/landing`, checks its
-launcher and runs v2's `deployment-literals`; the root `tests.toml` runs the landing test.
+launcher and runs v2's `deployment-literals` and `structure`; the root `tests.toml` runs
+the landing test.
 The owner's landing settings, `units.repository.paths`, list what it covers, and v3
 refuses every other path (hgl-ai#3546, hgl-ai#3591):
 
@@ -99,6 +100,9 @@ refuses every other path (hgl-ai#3546, hgl-ai#3591):
 - **`literals`** needs v2's `ci/deployment-literals.tsv`: a change that must edit that list
   is v2's to land. The change that retires v2 first extends the rule of `units/checks` to
   the paths of this list.
+- **`structure`** needs v2's `crates/ci` and `ci/structure-baseline.tsv` (hgl-ai#3653). Its
+  counts are of `crates/` and go with v2. The change that retires v2 first moves its rule on
+  Python, Ruby and Perl files and `scratch-prototypes/` to `units/checks`.
 
 Cargo and Clippy search the parent directories, so `.cargo/` and `clippy.toml` reach the
 build of every unit, and the gate of `repository` builds no unit's change. The change that

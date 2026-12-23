@@ -156,6 +156,28 @@ impl History {
             .max()
     }
 
+    /// The EVT place of the newest Ready at this head, if it can still be
+    /// reviewed. One whose push the forge has yet to state can.
+    pub fn waiting_ready(&self, head: &str) -> Option<u64> {
+        let at = self.ready.get(head)?.iter().map(|r| r.at).max()?;
+        let waits = self.pull.as_ref().is_none_or(|p| {
+            let now = p.current();
+            if p.closed {
+                p.gave_way(u64::MAX).is_some_and(|closed| at > closed)
+            } else if now.head.is_some_and(|h| h == head) {
+                at > now.ready_after
+            } else {
+                self.newest_ready() == Some((at, head))
+            }
+        });
+        waits.then_some(at)
+    }
+
+    /// Merged or landed. Only the record that is still to come ends the task.
+    pub fn awaits_record(&self) -> bool {
+        !self.landings.is_empty() || self.pulls().any(|p| p.merged.is_some())
+    }
+
     pub fn ready_after(&self) -> u64 {
         self.pull.as_ref().map_or(0, |p| p.current().ready_after)
     }

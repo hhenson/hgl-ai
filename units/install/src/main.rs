@@ -33,6 +33,7 @@ mod receiver;
 mod requests;
 mod start;
 pub mod sys;
+mod tools;
 mod tty;
 
 use anyhow::{Context, Result, ensure};

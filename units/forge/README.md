@@ -375,6 +375,9 @@ No other issue is closed.
   scan would report a landed task's issue as opened, and the coordinator would take
   it as a new task. What cannot be closed yet is left out of the scan, and is read
   once it is settled. The first start reads all of EVT, one call for each event.
+- An issue that the landing leaves open is not read again then: the read could report
+  it as opened, and the coordinator would queue the landed task again. The scan of a
+  later start still can, so close it by hand before that.
 - Nothing is written where the repository has no `[[forge.ready]]` row.
 
 While something could not be done, the health check `landed` names the pull request
