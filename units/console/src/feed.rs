@@ -30,19 +30,89 @@ pub struct Source {
     pub contract: &'static str,
     /// The only fields that the page is given, where it does not need the whole.
     fields: &'static [&'static str],
+    /// A build or a run is held until it has ended: the hub keeps every record.
+    until_ended: bool,
 }
 
-pub const SOURCES: [Source; 2] = [
+const fn all(of: &'static str, contract: &'static str, fields: &'static [&'static str]) -> Source {
+    let until_ended = false;
     Source {
-        of: "doc.state.task.",
-        contract: "doc.state.task.v1",
-        fields: &[],
-    },
+        of,
+        contract,
+        fields,
+        until_ended,
+    }
+}
+
+const fn live(of: &'static str, contract: &'static str, fields: &'static [&'static str]) -> Source {
     Source {
-        of: "doc.rules.rules",
-        contract: "doc.rules.v2",
-        fields: &["queue_priority"],
-    },
+        until_ended: true,
+        ..all(of, contract, fields)
+    }
+}
+
+pub const SOURCES: [Source; 7] = [
+    all("doc.state.task.", "doc.state.task.v1", &[]),
+    all("doc.rules.rules", "doc.rules.v2", &["queue_priority"]),
+    all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
+    all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
+    live(
+        "doc.builder.build.",
+        "doc.builder.build.v2",
+        &[
+            "id",
+            "repo",
+            "unit",
+            "purpose",
+            "issue",
+            "host",
+            "platform",
+            "arch",
+            "status",
+            "reason",
+            "started_at",
+            "steps",
+            "test_plan",
+        ],
+    ),
+    live(
+        "doc.tester.run.",
+        // A record does not say its version. The second accepts each good one of the first.
+        "doc.tester.run.v2",
+        &[
+            "id",
+            "repo",
+            "unit",
+            "purpose",
+            "kind",
+            "issue",
+            "host",
+            "platform",
+            "arch",
+            "status",
+            "reason",
+            "started_at",
+            "steps",
+            "build",
+        ],
+    ),
+    all(
+        "doc.usage.account.",
+        "doc.usage.account.v1",
+        &[
+            "runtime",
+            "account",
+            "login",
+            "label",
+            "host",
+            "plan",
+            "observed_at",
+            "buckets",
+            "limit_reached",
+            "forecast",
+            "replaced_by",
+        ],
+    ),
 ];
 
 impl Source {
@@ -56,6 +126,11 @@ impl Source {
     /// The document as the page has it. `Ok(None)`: it is no longer there.
     fn read(&self, value: Value) -> Result<Option<Value>, String> {
         if value.is_null() || value["withdrawn"] == true {
+            return Ok(None);
+        }
+        // Before its contract is looked at: there are far more of these than of the others.
+        let live = ["queued", "paused", "running"];
+        if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
         let mut value = read(self.contract, value)?;
@@ -203,6 +278,10 @@ impl Feed {
                 state.status_at = at;
             }
             let value = read.unwrap_or_default();
+            // No page was told of it, so none has to hear that it is not there.
+            if value.is_none() && !state.docs.contains_key(&doc.name) {
+                return refused;
+            }
             state.docs.insert(doc.name, Entry { at, value });
             true
         });
@@ -324,10 +403,12 @@ fn over(task: &Value, old: Time) -> bool {
             .is_some_and(|at| at < old)
 }
 
+/// Read when a page asks for one, and not followed.
+pub const TIMELINE: &str = "doc.state.timeline.v1";
+
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
 pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, HubError> {
-    const CONTRACT: &str = "doc.state.timeline.v1";
     let part = async |name: String| -> Result<Option<Value>, HubError> {
         let Some(doc) = hub.doc_get(&name).await? else {
             return Ok(None);
@@ -335,7 +416,7 @@ pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, Hu
         if doc.value["withdrawn"] == true {
             return Ok(None);
         }
-        let read = read(CONTRACT, doc.value);
+        let read = read(TIMELINE, doc.value);
         read.map(Some)
             .map_err(|why| HubError::Invalid(format!("{name} is {why}")))
     };

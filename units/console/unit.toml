@@ -2,5 +2,9 @@ name = "console"
 job = "Shows the fleet to the owner on the web. This slice only reads."
 platforms = ["linux-x86_64", "linux-arm64"]
 provides = []
-consumes = ["doc.state.task.v1", "doc.state.timeline.v1", "doc.rules.v2"]
+consumes = [
+  "doc.state.task.v1", "doc.state.timeline.v1", "doc.state.host.v1", "doc.rules.v2",
+  "doc.deploy.host.v1", "doc.builder.build.v2", "doc.tester.run.v1", "doc.tester.run.v2",
+  "doc.usage.account.v1",
+]
 commands = ["console"]

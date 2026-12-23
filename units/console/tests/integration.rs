@@ -140,7 +140,10 @@ impl Page {
 
 #[tokio::test]
 async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
-    let live = LaidOut::start(&layout(), &["console", "state", "rules"]).await;
+    let units = [
+        "console", "state", "rules", "builder", "tester", "deploy", "usage",
+    ];
+    let live = LaidOut::start(&layout(), &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
     let state = connect("state").await.unwrap();
     let rules = connect("rules").await.unwrap();
@@ -163,6 +166,29 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         .unwrap();
     let name = "doc.state.timeline.demo.v3-building";
     state.doc_create(name, timeline.clone()).await.unwrap();
+
+    // What health and accounts read. A build or a run that has ended is not shown.
+    let mut others = Map::new();
+    for (of, contract) in [
+        ("doc.state.host", "doc.state.host.v1"),
+        ("doc.deploy.host", "doc.deploy.host.v1"),
+        ("doc.builder.build", "doc.builder.build.v2"),
+        ("doc.tester.run", "doc.tester.run.v2"),
+        ("doc.usage.account", "doc.usage.account.v1"),
+    ] {
+        let unit = of.split('.').nth(1).unwrap();
+        let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
+        let before = others.len();
+        for (file, doc) in examples(contract) {
+            let name = format!("{of}.{file}");
+            hub.doc_create(&name, doc.clone()).await.unwrap();
+            let status = doc["status"].as_str();
+            if status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
+                others.insert(name, doc);
+            }
+        }
+        assert!(others.len() > before, "{of}");
+    }
 
     let dir = OwnedDir::new("console").unwrap();
     let key = dir.path().join("console.nk");
@@ -202,7 +228,18 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     });
     let order = json!({ "queue_priority": fleet["queue_priority"] });
     assert_eq!(page.docs.remove("doc.rules.rules"), Some(order));
-    assert_eq!(page.docs, tasks);
+    let (shown, rest): (Map<_, _>, Map<_, _>) =
+        (page.docs.clone().into_iter()).partition(|(name, _)| name.starts_with("doc.state.task."));
+    assert_eq!(shown, tasks);
+    // Of these the page is given some fields, each as it is in the document.
+    assert!(rest.keys().eq(others.keys()), "{:?}", rest.keys());
+    for (name, doc) in &rest {
+        let doc = doc.as_object().unwrap();
+        assert!(!doc.is_empty(), "{name}");
+        for (field, value) in doc {
+            assert_eq!(value, &others[name][field], "{name} {field}");
+        }
+    }
     assert_eq!(page.status["refused"], json!([]));
 
     // A change, a new task and a deletion come over the same connection.

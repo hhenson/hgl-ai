@@ -70,6 +70,13 @@ td small, .facts small { display: block; color: var(--ink-2); }
 .facts div { min-width: 8rem; }
 .facts dt { color: var(--ink-2); font-size: .8125rem; }
 .facts dd { margin: 0; }
+nav { display: flex; gap: 1rem; margin-right: auto; }
+nav a { color: var(--ink-2); text-decoration: none; padding: .15rem 0; border-bottom: 2px solid transparent; }
+nav a[aria-current] { color: var(--ink-1); border-color: var(--accent); font-weight: 600; }
+h2 small { font-weight: 400; font-size: .8125rem; }
+progress { width: 10rem; max-width: 60%; height: .6rem; accent-color: var(--accent); vertical-align: middle; }
+progress.full { accent-color: var(--critical-text); }
+
 /* One set of widths, so that the columns of all groups are in line. */
 @media (min-width: 45.01rem) {
   .tasks { table-layout: fixed; }
@@ -80,6 +87,7 @@ td small, .facts small { display: block; color: var(--ink-2); }
   .tasks th:nth-child(6) { width: 9%; }
   .tasks th:nth-child(7) { width: 8%; }
   .tasks td { overflow-wrap: anywhere; }
+  .windows, .services { table-layout: fixed; }
 }
 
 @media (max-width: 45rem) {

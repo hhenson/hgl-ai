@@ -74,7 +74,8 @@ const reading = () =>
 // ---- The views ------------------------------------------------------------------------
 
 const a = (url, ...text) => (url ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, ...text) : h("span", null, ...text));
-const badge = (group, text) => h("span", { class: `badge ${{ work: "work", person: "person asks", landed: "good" }[group] ?? ""}` }, text);
+const MARKS = { work: "work", person: "person asks", landed: "good", good: "good", bad: "bad" };
+const badge = (mark, text) => h("span", { class: `badge ${MARKS[mark] ?? ""}` }, text);
 const cell = (label, attributes, ...children) => h("td", { "data-label": label, ...attributes }, ...children);
 const table = (heads, rows, kind) =>
   h("div", { class: "card" }, h("table", { class: kind },
@@ -154,6 +155,68 @@ function taskView(key) {
   ];
 }
 
+const names = (label, list) => (list.length ? h("small", null, `${label}: ${list.join(", ")}`) : null);
+
+const runRow = (r) =>
+  h("tr", null,
+    cell("", null, r.kind, h("small", null, r.id)),
+    cell("of", null, r.of, h("small", null, r.why)),
+    cell("task", null, r.issue ? a(r.issue.url, r.issue.name) : ""),
+    cell("", null, badge(r.live ? "work" : "", r.status), r.reason ? h("small", null, r.reason) : null),
+    cell("for", { class: "nowrap", title: clock(r.since) }, model.ago(r.since, now()), r.usual ? h("small", null, `usually ${r.usual}`) : null),
+    cell("now", null, r.now.join(", ") || (r.live ? h("span", { class: "quiet" }, "not stated") : ""),
+      names("Left out, not needed", r.unneeded), names("Tests left out, not needed", r.untested)),
+    cell("on", null, r.host, h("small", null, r.platform)));
+
+const serviceRow = (s) =>
+  h("tr", null,
+    cell("", null, s.unit),
+    cell("on", null, s.host),
+    cell("", null, badge(s.mark, s.says), s.reason ? h("small", null, s.reason) : null),
+    cell("started", { class: "nowrap", title: clock(s.started) }, model.when(s.started, now())),
+    cell("version", null, s.version));
+
+function healthView() {
+  const [runs, services] = [model.runs(state.docs, state.status), model.services(state.docs)];
+  return [
+    h("section", null, h("h2", null, "Builds and tests"),
+      runs.length ? table(["What", "Of", "Task", "State", "For", "Step now", "Host"], runs.map(runRow), "runs")
+        : h("p", { class: "empty card" }, "No build and no test runs or waits.")),
+    h("section", null, h("h2", null, "Services"),
+      services.length ? table(["Service", "Host", "Last said", "Started", "Version"], services.map(serviceRow), "services")
+        : h("p", { class: "empty card" }, "No service has said that it started."),
+      h("p", { class: "quiet" }, "This is what was last said of each service. No document says yet whether it runs now.")),
+  ];
+}
+
+const windowRow = (w) =>
+  h("tr", null,
+    cell("", null, w.name),
+    cell("used", null, h("progress", { max: 100, value: w.used, class: w.used >= 100 ? "full" : null, "aria-label": `${w.name} used` }), ` ${Math.round(w.used)}%`),
+    cell("resets", { class: "nowrap", title: clock(w.resets) }, w.resets ? model.when(w.resets, now()) : "not stated"),
+    cell("forecast to be spent", { class: "nowrap", title: clock(w.spent) }, model.when(w.spent, now())));
+
+function accountsView() {
+  const accounts = model.accounts(state.docs);
+  if (!accounts.length) return [h("p", { class: "empty card" }, "No account has been read.")];
+  return accounts.map((x) =>
+    h("section", null,
+      h("h2", null, x.name, " ", h("small", { class: "quiet" }, [x.runtime, x.login, x.plan, `on ${x.host}`, `read ${model.when(x.read, now())}`].filter(Boolean).join(", "))),
+      x.limit ? h("p", null, badge("bad", `Limit reached: ${x.limit}`)) : null,
+      x.windows.length ? table(["Window", "Used", "Resets", "Forecast to be spent"], x.windows.map(windowRow), "windows")
+        : h("p", { class: "empty card" }, "No window is stated.")));
+}
+
+/** The view that the address names. */
+function view(hash) {
+  const key = /^#task\/(.+)$/.exec(hash)?.[1];
+  if (key) {
+    readTimeline(decodeURIComponent(key));
+    return taskView(decodeURIComponent(key));
+  }
+  return { "#health": healthView, "#accounts": accountsView }[hash]?.() ?? tasksView();
+}
+
 // ---- Drawing --------------------------------------------------------------------------
 
 let drawn = "";
@@ -177,9 +240,12 @@ function draw() {
     }
     if (!state.status || (reading() && !drawn)) return;
 
-    const key = /^#task\/(.+)$/.exec(location.hash)?.[1];
-    if (key) readTimeline(decodeURIComponent(key));
-    const next = h("main", { id: "main" }, (key ? taskView(decodeURIComponent(key)) : tasksView()).flat(2));
+    const page = ["#health", "#accounts"].includes(location.hash) ? location.hash : "#";
+    for (const link of document.querySelectorAll("nav a")) {
+      if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+    const next = h("main", { id: "main" }, view(location.hash).flat(2));
     if (next.outerHTML === drawn) return;
     drawn = next.outerHTML;
     // The link that has the focus keeps it.
@@ -192,7 +258,7 @@ function draw() {
 
 window.addEventListener("hashchange", () => {
   draw();
-  if (location.hash.startsWith("#task/") || !location.hash) window.scrollTo(0, 0);
+  if (/^(#(task\/.*|health|accounts))?$/.test(location.hash)) window.scrollTo(0, 0);
 });
 setInterval(listen, 1000);
 connect();

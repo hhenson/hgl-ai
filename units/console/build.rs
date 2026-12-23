@@ -29,9 +29,9 @@ fn include_schema(path: &Path, schemas: &mut BTreeMap<String, Value>) {
 fn references(v: &Value, refs: &mut Vec<String>) {
     match v {
         Value::Object(m) => {
-            if let Some(r) = v["$ref"].as_str() {
-                refs.push(r.split('#').next().unwrap().into());
-            }
+            // One that begins with `#` is to the file itself.
+            let file = v["$ref"].as_str().and_then(|r| r.split('#').next());
+            refs.extend(file.filter(|f| !f.is_empty()).map(String::from));
             for x in m.values() {
                 references(x, refs);
             }

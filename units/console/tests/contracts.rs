@@ -31,10 +31,10 @@ fn staged() -> (OwnedDir, Vec<PathBuf>, PathBuf) {
 async fn the_documents() {
     let (_dir, roots, unit) = staged();
     let report = contract::documents(&roots, &unit, |hub, name| async move {
-        let of = |stem: &str| name.starts_with(&format!("{stem}."));
-        let contract = ["doc.state.task.v1", "doc.state.timeline.v1", "doc.rules.v2"]
-            .into_iter()
-            .find(|id| of(id.rsplit_once('.').unwrap().0))
+        let of = |id: &str| name.starts_with(&format!("{}.", id.rsplit_once('.').unwrap().0));
+        let contract = (feed::SOURCES.iter().map(|s| s.contract))
+            .chain([feed::TIMELINE])
+            .find(|id| of(id))
             .ok_or("no such document")?;
         let doc = hub.doc_get(&name).await.map_err(|e| e.to_string())?;
         feed::read(contract, doc.ok_or("not there")?.value).map(|_| ())
