@@ -205,6 +205,9 @@ impl Drop for Program {
 const COMMENT: &str = "// A change of the unit.\n";
 
 #[tokio::test]
+// `usage` has no macOS build (its unit.toml). The builder there also fetches the
+// dependencies itself, and a recipe step on macOS has no network (hgl-ai#3562).
+#[cfg_attr(target_os = "macos", ignore = "usage is built for Linux only")]
 async fn a_packed_service_names_the_version_that_deploy_verifies() {
     if !with_cap("a_packed_service_names_the_version_that_deploy_verifies") {
         return;
