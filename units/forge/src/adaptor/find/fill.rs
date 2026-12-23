@@ -1,9 +1,10 @@
 //! How the copy is filled and kept. A full read lists every issue and pull request and reads
 //! those that differ from the copy; then it asks for the comments that were edited since the
 //! last full read, which the list does not show. Between full reads each delivery of the
-//! forge has its item read again. One worker makes all requests, each a while after the last.
+//! forge has its item read again. Whether a repository is public is asked on its own, often.
+//! One worker makes all requests, each a while after the last.
 use super::{
-    Held, Target, Texts,
+    Held, Seen, Target, Texts,
     files::{Comment, Entry, Files, Item, Mark},
 };
 use crate::{Error, ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, Result, http, not_found, resp};
@@ -57,16 +58,21 @@ fn commented(row: &Value) -> Option<u64> {
 }
 
 impl Texts {
-    /// Something of this item changed on the forge. `private`: what a delivery says of its
-    /// repository. Only a full read says that one is not private.
-    pub fn hear(&self, repo: &str, number: u64, private: Option<bool>, now: Time) {
+    /// A delivery says that the repository is private. Only [`Self::look`] says that one is
+    /// not.
+    pub fn hide(&self, repo: &str) {
+        if self.files.contains_key(repo) {
+            let mut held = self.held();
+            let seen = &mut held.entry(repo.to_owned()).or_default().seen;
+            seen.private = Some(true);
+            seen.told += 1;
+        }
+    }
+
+    /// Something of this item changed on the forge.
+    pub fn hear(&self, repo: &str, number: u64, now: Time) {
         if !self.files.contains_key(repo) {
             return;
-        }
-        if private == Some(true)
-            && let Some(held) = self.held().get_mut(repo)
-        {
-            held.private = Some(true);
         }
         let target = (repo.to_owned(), number);
         let mut due = self.due();
@@ -127,6 +133,48 @@ impl Texts {
         *self.last.lock().unwrap() = Some(clock.now());
     }
 
+    /// Ask of each repository that is due whether it is public. It goes before all else.
+    async fn look(&self, clock: &dyn Clock) {
+        for repo in &self.repos {
+            let name = &repo.repo;
+            let next = self.held().get(name).and_then(|h| h.seen.next);
+            if !self.files.contains_key(name) || next.is_some_and(|at| at > clock.now()) {
+                continue;
+            }
+            self.pace(clock).await;
+            let at = clock.now();
+            let told = self.held().entry(name.clone()).or_default().seen.told;
+            let shown = match repo.repo_api(name) {
+                Ok(api) => repo.get("repository of the copy", &api, MAX_JSON).await,
+                Err(e) => Err(e),
+            };
+            let every = self.figures.now().0.visibility_s;
+            let mut held = self.held();
+            let seen = &mut held.entry(name.clone()).or_default().seen;
+            seen.next = Some(clock.now() + Duration::seconds(every.into()));
+            let (private, trouble) = match shown {
+                // This answer can be older than what a delivery said meanwhile.
+                Ok(_) if seen.told != told => (Some(true), None),
+                Ok(shown) => {
+                    let public = shown["private"] == false && shown["internal"] != true;
+                    (Some(!public), None)
+                }
+                Err(e) => (None, Some(e.to_string())),
+            };
+            if let Some(why) = &trouble
+                && seen.trouble != trouble
+            {
+                tracing::warn!(repo=%name, %why, "whether the repository is public is not known");
+            }
+            *seen = Seen {
+                private,
+                at: Some(at),
+                trouble,
+                ..*seen
+            };
+        }
+    }
+
     /// One page of a list, and how many rows the list has.
     async fn page(
         &self,
@@ -139,6 +187,7 @@ impl Texts {
         if page > http::MAX_PAGES {
             return Err(Error::PageLimit(what.into()));
         }
+        self.look(clock).await;
         self.pace(clock).await;
         let sep = if path.contains('?') { '&' } else { '?' };
         let url = repo.url(&format!("{path}{sep}limit={PAGE_LIMIT}&page={page}"));
@@ -155,26 +204,27 @@ impl Texts {
         }
     }
 
+    /// All comments of a list, by their IDs. One that changes in length meanwhile is begun
+    /// again, since a comment can have moved to a page that was read before.
     async fn comments(
         &self,
         clock: &dyn Clock,
         repo: &ForgejoForge,
         path: &str,
-    ) -> Result<Vec<Comment>> {
+    ) -> Result<BTreeMap<u64, Value>> {
         'tries: for _ in 0..TRIES {
             let (mut found, mut total) = (BTreeMap::new(), None);
             for page in 1.. {
                 let (rows, count) = self.page(clock, repo, COMMENTS, path, page).await?;
                 let before = found.len();
-                for row in &rows {
-                    found.insert(id(row, "id")?, text(&row["body"]));
+                for row in rows {
+                    found.insert(id(&row, "id")?, row);
                 }
                 if total.replace(count).is_some_and(|t| t != count) {
                     continue 'tries;
                 }
                 if found.len() >= count {
-                    let found = found.into_iter();
-                    return Ok(found.map(|(id, body)| Comment { id, body }).collect());
+                    return Ok(found);
                 }
                 if found.len() == before {
                     continue 'tries;
@@ -239,7 +289,12 @@ impl Texts {
             0 => Vec::new(),
             _ => {
                 let path = format!("{path}/comments");
-                self.comments(clock, repo, &path).await?
+                let all = self.comments(clock, repo, &path).await?.into_iter();
+                let all = all.map(|(id, row)| Comment {
+                    id,
+                    body: text(&row["body"]),
+                });
+                all.collect()
             }
         };
         let item = Item {
@@ -260,7 +315,11 @@ impl Texts {
 
     /// Read what the forge told of. It goes before the next request of a full read.
     async fn catch_up(&self, clock: &dyn Clock) {
-        while let Some(target) = self.take(clock.now()) {
+        loop {
+            self.look(clock).await;
+            let Some(target) = self.take(clock.now()) else {
+                return;
+            };
             let repo = self.repos.iter().find(|r| r.repo == target.0);
             let outcome = match repo {
                 Some(repo) => self.refresh(clock, repo, target.1, None).await,
@@ -275,15 +334,7 @@ impl Texts {
         let name = &repo.repo;
         let api = repo.repo_api(name)?;
         let begun = clock.now();
-        self.pace(clock).await;
-        let shown = repo.get("repository of the copy", &api, MAX_JSON).await?;
-        let public = shown["private"] == false && shown["internal"] != true;
-        let before = {
-            let mut held = self.held();
-            let held = held.entry(name.clone()).or_default();
-            held.private = Some(!public);
-            held.mark.clone()
-        };
+        let before = self.held().get(name).and_then(|h| h.mark.clone());
         if before.is_none() {
             let mark = Mark {
                 since: utc_stamp(begun),
@@ -308,7 +359,7 @@ impl Texts {
                 if self.lacks(name, number, row)?
                     && let Err(e) = self.refresh(clock, repo, number, Some(row)).await
                 {
-                    self.hear(name, number, None, clock.now());
+                    self.hear(name, number, clock.now());
                     let target = (name.clone(), number);
                     if let Some(due) = self.due().get_mut(&target) {
                         due.at = None;
@@ -332,7 +383,7 @@ impl Texts {
             items.filter(|n| !seen.contains(n)).copied().collect()
         };
         for number in gone {
-            self.hear(name, number, None, clock.now());
+            self.hear(name, number, clock.now());
         }
         if let Some(since) = before.and_then(|mark| parse_stamp(&mark.since)) {
             self.edited(clock, repo, files, since).await?;
@@ -357,25 +408,17 @@ impl Texts {
             repo.repo_api(&repo.repo)?
         );
         let mut found: BTreeMap<u64, Vec<Comment>> = BTreeMap::new();
-        let mut read = 0;
-        for page in 1.. {
-            let (rows, count) = self.page(clock, repo, COMMENTS, &path, page).await?;
-            read += rows.len();
-            for row in &rows {
-                if let Some(number) = commented(row) {
-                    let (id, body) = (id(row, "id")?, text(&row["body"]));
-                    found.entry(number).or_default().push(Comment { id, body });
-                }
-            }
-            if rows.is_empty() || read >= count {
-                break;
+        for (id, row) in self.comments(clock, repo, &path).await? {
+            if let Some(number) = commented(&row) {
+                let body = text(&row["body"]);
+                found.entry(number).or_default().push(Comment { id, body });
             }
         }
         for (number, comments) in found {
             let item = files.item(number);
             let same = item.is_some_and(|i| comments.iter().all(|c| i.comments.contains(c)));
             if !same {
-                self.hear(&repo.repo, number, None, clock.now());
+                self.hear(&repo.repo, number, clock.now());
             }
         }
         Ok(())
@@ -393,7 +436,7 @@ impl Texts {
         tracing::warn!(repo, "the copy of the issues is gone, and is filled again");
         *held = Held {
             loaded: true,
-            private: held.private,
+            seen: std::mem::take(&mut held.seen),
             ..Held::default()
         };
         true
@@ -452,6 +495,7 @@ impl Texts {
     /// Do all that is due by now.
     pub async fn once(&self, clock: &dyn Clock) {
         self.load().await;
+        // It looks at every repository first, so that none waits for the full read of another.
         self.catch_up(clock).await;
         for repo in &self.repos {
             let name = &repo.repo;
@@ -489,9 +533,10 @@ impl Texts {
     fn next(&self, now: Time) -> Option<Time> {
         let due: Vec<Time> = self.due().values().filter_map(|d| d.at).collect();
         let held = self.held();
-        let walks = self.files.keys().map(|name| {
-            let next = held.get(name).and_then(|h| h.next);
-            next.unwrap_or(now)
+        let walks = self.files.keys().flat_map(|name| {
+            let held = held.get(name);
+            let next = [held.and_then(|h| h.next), held.and_then(|h| h.seen.next)];
+            next.map(|at| at.unwrap_or(now))
         });
         walks.chain(due).min()
     }

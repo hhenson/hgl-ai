@@ -409,6 +409,23 @@ async fn receive(State(ingress): State<Arc<Ingress>>, request: Request) -> Statu
     }
 }
 
+/// Tell the copy of the issues what a signed delivery is about, also one that has no event.
+fn hear(ingress: &Ingress, payload: &Value) {
+    let repository = &payload["repository"];
+    let name = repository["full_name"].as_str().unwrap_or_default();
+    let Some(repo) = ingress.repos.get(&name.to_ascii_lowercase()) else {
+        return;
+    };
+    if repository["private"] == true || repository["internal"] == true {
+        ingress.find.hide(&repo.repo);
+    }
+    let mut items = ["issue", "pull_request"].into_iter();
+    if let Some(number) = items.find_map(|item| payload[item]["number"].as_u64()) {
+        let now = ingress.hub.clock().now();
+        ingress.find.hear(&repo.repo, number, now);
+    }
+}
+
 async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<(), StatusCode> {
     let (parts, body) = request.into_parts();
     let bytes = signed_body(&ingress.key, &parts.headers, body).await?;
@@ -416,10 +433,17 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    if !Delivery::supports_header(event) {
+    let supported = Delivery::supports_header(event);
+    let payload: Value = match serde_json::from_slice(&bytes) {
+        Ok(payload) => payload,
+        Err(_) if !supported => return Ok(()),
+        Err(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    // Whatever becomes of this delivery: the copy reads the item itself.
+    hear(ingress, &payload);
+    if !supported {
         return Ok(());
     }
-    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let Some(delivery) = Delivery::route(event, &payload) else {
         return Ok(());
     };
@@ -446,11 +470,6 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         return Ok(());
     }
     let number = delivery.number(&payload)?;
-    // Whatever becomes of this delivery: the copy reads the item itself.
-    let private = payload["repository"]["private"].as_bool();
-    ingress
-        .find
-        .hear(&repo.repo, number, private, ingress.hub.clock().now());
     let result = record_delivery(ingress, repo, number, delivery, payload).await;
     // Forgejo need not send this delivery again. Read the item itself
     // once the unskip that holds its cursor has finished.

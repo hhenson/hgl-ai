@@ -64,7 +64,7 @@ fn an_answer_is_printed_without_what_steers_a_terminal() {
         "2026-12-23 16:05 UTC  demo#12  open  A [2J title\n    \
          text: Sign in with a [passkey] first.\n    comment 901: [Pass keys]\n\
          There is more: the same with --after n-1\nAs of 2026-12-23 16:59 UTC\n\
-         Not searched, since they are private: other\n"
+         Not searched, since they are private or not known to be public: other\n"
     );
     let none = json!({"issues":[],"as_of":"19700101T000000Z","filling":true});
     assert_eq!(

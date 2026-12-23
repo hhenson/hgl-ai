@@ -48,7 +48,7 @@ fn stamp(zone: &impl TimeZone, flag: &str, at: &str, days: i64) -> Result<String
 }
 
 /// The body of the request for these arguments, whole, before the hub is reached.
-fn parse(args: &[&str], zone: &impl TimeZone) -> Result<Value> {
+pub(crate) fn parse(args: &[&str], zone: &impl TimeZone) -> Result<Value> {
     let ["issues", "find", rest @ ..] = args else {
         return Err(usage("issues has one command, find"));
     };
@@ -165,12 +165,14 @@ fn printed(v: &Value) -> String {
     let withheld: Vec<_> = withheld.filter_map(Value::as_str).collect();
     if !withheld.is_empty() {
         let names = plain(&withheld.join(", "), false);
-        s.push_str(&format!("Not searched, since they are private: {names}\n"));
+        s.push_str(&format!(
+            "Not searched, since they are private or not known to be public: {names}\n"
+        ));
     }
     s
 }
 
-async fn ask(hub: &dyn Hub, body: Value, wait: u32) -> Result<Done> {
+pub(crate) async fn ask(hub: &dyn Hub, body: Value, wait: u32) -> Result<Done> {
     let until = hub.clock().now() + Duration::seconds(wait.into());
     let answer = hub
         .request(Draft::new("req.forge.find", body), until)

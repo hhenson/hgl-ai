@@ -1,7 +1,11 @@
 //! The search in the copy of the issues' text (hgl-ai#3982).
 use super::*;
+use crate::command::{ask, parse};
 use crate::http::Reply as Page;
-use hgl_ai_kit::{Clock, Draft, Message, Place, Reply, State, Time, clock::utc_stamp};
+use hgl_ai_kit::{
+    Clock, Draft, Message, Place, Reply, State, Time, clock::utc_stamp, hub::relay::RelayHub,
+    testing::relay::PlayedRelay,
+};
 use std::sync::Mutex as Lock;
 
 const API: &str = "https://forge.example/api/v1";
@@ -34,6 +38,8 @@ struct Forge {
     private: bool,
     items: BTreeMap<u64, Value>,
     comments: BTreeMap<u64, Vec<Value>>,
+    /// Someone deletes this comment once the first page of the edited ones is read.
+    withdrawn: Option<u64>,
     /// It answers so many more requests.
     left: Option<usize>,
 }
@@ -79,7 +85,13 @@ impl Forge {
                 let since = asked("since").unwrap();
                 let all = self.comments.values().flatten();
                 let new = all.filter(|c| c["updated_at"].as_str().unwrap() >= since);
-                new.cloned().collect()
+                let new = new.cloned().collect();
+                if let Some(id) = self.withdrawn.take() {
+                    for rows in self.comments.values_mut() {
+                        rows.retain(|row| row["id"] != id);
+                    }
+                }
+                new
             }
             ["issues", number] => {
                 return match self.items.get(&number.parse().unwrap()) {
@@ -118,6 +130,13 @@ fn texts(script: &Arc<Scripted>, dir: &std::path::Path) -> find::Texts {
         &find::Others::default(),
     );
     find::Texts::new(vec![repo], Some(dir.into()), FindFigures::default(), None)
+}
+
+/// The answer of `texts` to `who`.
+async fn answered(texts: &find::Texts, clock: &Leaping, who: &str, body: Value) -> Reply {
+    let (env, body) = Draft::new(find::REQUEST, body).stamp(who, clock);
+    let place = Place::new("REQ", 1);
+    texts.answer(clock, &Message { env, body, place }).await
 }
 
 impl Rig {
@@ -179,14 +198,11 @@ impl Rig {
     }
 
     fn hear(&self, number: u64) {
-        self.texts.hear("alpha", number, None, self.clock.now());
+        self.texts.hear("alpha", number, self.clock.now());
     }
 
     async fn ask(&self, who: &str, body: Value) -> Reply {
-        let (env, body) = Draft::new(find::REQUEST, body).stamp(who, &self.clock);
-        let place = Place::new("REQ", 1);
-        let msg = Message { env, body, place };
-        self.texts.answer(&self.clock, &msg).await
+        answered(&self.texts, &self.clock, who, body).await
     }
 
     async fn found(&self, body: Value) -> Value {
@@ -276,13 +292,14 @@ async fn a_search_goes_on_where_it_ended() {
 async fn events_bring_an_edited_and_a_deleted_comment() {
     let rig = Rig::filled().await;
     let heard = utc_stamp(rig.clock.now());
-    let walks = rig.asked("alpha");
+    let walks = rig.asked("alpha/issues");
     rig.forge()
         .comment(40, 901, "Every month.", "2026-12-18T00:01:00Z");
     rig.hear(40);
     rig.clock.pass(1);
     // Until it is read the copy goes only up to then.
-    let before = rig.found(json!({"words":"zoned"})).await;
+    let before = rig.ask("operator", json!({"words":"zoned"})).await;
+    let before = before.value.unwrap();
     assert_eq!(before["as_of"], heard);
     assert_eq!(before["issues"].as_array().unwrap().len(), 1);
     rig.once().await;
@@ -304,7 +321,7 @@ async fn events_bring_an_edited_and_a_deleted_comment() {
     let after = rig.found(json!({"words":"month"})).await;
     assert_eq!(after["as_of"], utc_stamp(rig.clock.now()));
     // All that without another full read.
-    assert_eq!(rig.asked("alpha"), walks);
+    assert_eq!(rig.asked("alpha/issues"), walks);
 }
 
 #[tokio::test(start_paused = true)]
@@ -510,4 +527,197 @@ async fn the_copy_asks_slowly_and_gives_way() {
     };
     assert_eq!(other.send(get()).await.unwrap().status, 200);
     assert_eq!(*others.borrow(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repository_that_is_made_private_is_hidden_without_an_event() {
+    let rig = Rig::filled().await;
+    let walks = rig.asked("alpha/issues");
+    let body = || json!({"words":"passkey"});
+    let state = async || rig.ask("bridge.host-a", body()).await.state;
+    assert_eq!(state().await, State::Done);
+    rig.forge().private = true;
+    rig.clock.pass(1);
+    rig.once().await;
+    assert_eq!(state().await, State::Refused);
+    assert_eq!(rig.ask("operator", body()).await.state, State::Done);
+    rig.forge().private = false;
+    rig.clock.pass(1);
+    rig.once().await;
+    assert_eq!(state().await, State::Done);
+    // No answer of the forge is no leave to go on.
+    rig.forge().left = Some(0);
+    rig.clock.pass(1);
+    rig.once().await;
+    assert_eq!(state().await, State::Refused);
+    let detail = rig.texts.check().detail;
+    assert!(detail.contains("alpha: not known to be public"), "{detail}");
+    rig.forge().left = None;
+    rig.clock.pass(1);
+    rig.once().await;
+    assert_eq!(state().await, State::Done);
+    // Nor is an old one, where the copy does not get to ask.
+    rig.clock.pass(1);
+    assert_eq!(state().await, State::Refused);
+    // All that without another full read.
+    assert_eq!(rig.asked("alpha/issues"), walks);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_on_its_way_does_not_undo_what_an_event_says() {
+    let rig = Rig::new();
+    let copy: Arc<std::sync::OnceLock<Arc<find::Texts>>> = Arc::default();
+    let heard = copy.clone();
+    // The event comes while the forge answers that the repository is public.
+    let script = Arc::new(Scripted::handler(API, move |req| {
+        if req.url.ends_with("/alpha") {
+            heard.get().unwrap().hide("alpha");
+        }
+        let mut forge = Forge::default();
+        forge.item(1, "Open", "passkey", "2026-12-01T00:00:00Z");
+        Ok(forge.answer(req.url))
+    }));
+    let texts = Arc::new(texts(&script, rig.dir.path()));
+    assert!(copy.set(texts.clone()).is_ok());
+    texts.once(&rig.clock).await;
+    let body = json!({"words":"passkey"});
+    let reply = answered(&texts, &rig.clock, "bridge.host-a", body.clone()).await;
+    assert_eq!(reply.state, State::Refused);
+    let reply = answered(&texts, &rig.clock, "operator", body).await;
+    assert_eq!(reply.state, State::Done);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_repository_is_looked_at_before_the_first_is_filled() {
+    let mut rig = Rig::new();
+    let both = ["alpha", "beta"].map(|name| {
+        let mut repo = provider(rig.script.clone());
+        repo.repo = name.into();
+        repo
+    });
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(both.into(), dir, FindFigures::default(), None);
+    // The two repositories, and nothing of their issues.
+    rig.forge().left = Some(2);
+    rig.once().await;
+    let found = rig.found(json!({"words":"passkey"})).await;
+    assert_eq!(found["filling"], true);
+    assert!(found.get("withheld").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edited_comment_that_moves_between_two_pages_is_found() {
+    let rig = Rig::new();
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(40, id, "the same", "2026-12-11T10:00:00Z");
+    }
+    rig.once().await;
+    for id in 1000..1060 {
+        let body = if id == 1050 {
+            "a lighthouse"
+        } else {
+            "the same"
+        };
+        rig.forge().comment(40, id, body, "2026-12-18T00:30:00Z");
+    }
+    // The first of the second page goes to the first one, which was read.
+    rig.forge().withdrawn = Some(1003);
+    rig.clock.pass(7);
+    rig.once().await;
+    assert!(rig.forge().withdrawn.is_none());
+    assert_eq!(rig.numbers("lighthouse").await, [40]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delivery_without_an_event_of_its_own_counts_for_the_copy() {
+    let mut rig = Rig::filled().await;
+    let (bus, _) = MemoryHub::scripted();
+    let live = provider(Arc::new(Scripted::new(API)));
+    let mut ingress = fixture(Arc::new(bus.connect(ROLE)), live);
+    let service = Arc::get_mut(&mut ingress).unwrap();
+    std::mem::swap(&mut service.find, &mut rig.texts);
+    for (event, action, number) in [("issues", "milestoned", 7), ("other", "assigned", 12)] {
+        rig.forge()
+            .item(number, "Moved", "a lighthouse", "2026-12-18T00:00:00Z");
+        let payload = json!({"action":action,"issue":issue(number)});
+        delivery(&ingress, signed(event, payload)).await.unwrap();
+    }
+    ingress.find.once(&rig.clock).await;
+    let body = json!({"words":"lighthouse"});
+    let reply = answered(&ingress.find, &rig.clock, "bridge.host-a", body.clone()).await;
+    let found = reply.value.unwrap();
+    assert_eq!(found["issues"].as_array().unwrap().len(), 2);
+    // One that names no item still says that the repository is private.
+    let push = json!({"repository":{"full_name":"Owner/alpha","private":true}});
+    delivery(&ingress, signed("push", push)).await.unwrap();
+    let reply = answered(&ingress.find, &rig.clock, "bridge.host-a", body).await;
+    assert_eq!(reply.state, State::Refused);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_bounded_whatever_the_text() {
+    let mut rig = Rig::new();
+    let body = "passkey ".repeat(200_000);
+    rig.forge().item(50, "Long", &body, "2026-12-17T00:00:00Z");
+    let body = format!("{} lighthouse", "x".repeat(400_000));
+    rig.forge().item(51, "Wide", &body, "2026-12-17T00:00:00Z");
+    let figures = FindFigures {
+        side_chars: 1_000_000,
+        ..FindFigures::default()
+    };
+    let repo = provider(rig.script.clone());
+    let dir = Some(rig.dir.path().to_owned());
+    rig.texts = find::Texts::new(vec![repo], dir, figures, None);
+    rig.once().await;
+    let found = rig.found(json!({"words":"passkey","limit":1})).await;
+    let hit = &found["issues"][0]["hits"][0];
+    assert_eq!(hit["hit"].as_str().unwrap().chars().count(), 1000);
+    assert_eq!(hit["after"], "\u{2026}");
+    // The issue is still given where its place in the text is too long.
+    let found = rig.found(json!({"words":"lighthouse"})).await;
+    assert_eq!(found["issues"][0]["issue"], 51);
+    assert!(found["issues"][0].get("hits").is_none());
+}
+
+/// The command in a control seat's turn: there it goes by the turn's relay.
+#[tokio::test]
+async fn the_command_searches_by_the_relay_of_a_turn() {
+    let rig = Rig::filled().await;
+    let (bus, clock) = MemoryHub::scripted();
+    bus.only("req.forge.*", &["operator", "bridge"]);
+    bus.rights(&json!({"unit":"bridge","identity":"bridge","per_host":true}));
+    let live = provider(Arc::new(Scripted::new(API)));
+    let mut ingress = fixture(Arc::new(bus.connect(ROLE)), live);
+    Arc::get_mut(&mut ingress).unwrap().find = rig.texts.public();
+    let hub = ingress.hub.clone();
+    let running = Service::new(ROLE, "test", hub.clone())
+        .boot(hub.clock().now(), None)
+        .start(read::Reader(ingress))
+        .await
+        .unwrap();
+    let bridge = Arc::new(bus.connect("bridge.host-a"));
+    let sends = [(find::REQUEST, 1)];
+    let relay = PlayedRelay::serve(bridge, "seat-ctl", "controller", &sends)
+        .await
+        .unwrap();
+    let turn = RelayHub::of(&relay.env(), Arc::new(clock))
+        .unwrap()
+        .unwrap();
+    let run = async |words: &str| {
+        let body = parse(&["issues", "find", words, "--open"], &chrono::Utc).unwrap();
+        ask(&turn, body, 30).await.unwrap()
+    };
+    let done = run("passkey").await;
+    assert_eq!(done.value["issues"].as_array().unwrap().len(), 1);
+    assert!(
+        done.text.contains("alpha#12  open  Passkeys"),
+        "{}",
+        done.text
+    );
+    assert!(run("nowhere").await.text.starts_with("nothing found\n"));
+    let sent = relay.exchanges();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["request"]["send"]["kind"], find::REQUEST);
+    running.stop().await.unwrap();
 }

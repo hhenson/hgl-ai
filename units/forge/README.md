@@ -825,7 +825,8 @@ The bridge must let the role send `req.forge.find` for that.
   filled again: at the next event, search hit or full read, or at a start.
 - **Filling:** a full read lists every item and reads those that differ from the copy, so one
   that was cut short goes on where it was. It runs at each start and every `every_s`.
-- **Between full reads** each webhook has its item read again, before the full read goes on.
+- **Between full reads** each signed webhook that names an item has it read again, before the
+  full read goes on, also one that gives no event.
   What no webhook told, also an edited or deleted comment, is found by the next full read.
 - **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
   the adaptor is under way.
@@ -837,7 +838,10 @@ The bridge must let the role send `req.forge.find` for that.
 - **Private repositories:** no rule says yet which role may read which repository. So the text
   of one that is private, internal or not known to be public goes to `operator` only. A bridge's
   search leaves it out and names it in `withheld`, or is refused where it asks for it or where
-  nothing else is left.
+  nothing else is left. The forge is asked for this at a start, before any full read, and every
+  `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
+  at most. A webhook that says "private" counts at once.
+- **Bounds:** a hit has at most 1000 characters.
 - **Not searched:** the text of reviews and their inline comments.
 
 `filling` and `withheld` are not in `forge-find-result.v1` yet, whose readers ignore them.
@@ -847,6 +851,7 @@ The bridge must let the role send `req.forge.find` for that.
 # dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
 pace_ms = 1000      # between two requests of the copy
 every_s = 21600     # from one full read to the next
+visibility_s = 60   # from one question whether a repository is public to the next
 retry_s = 60        # the wait after a failure
 rows = 20           # the issues of one answer, at most
 hits = 5            # the places shown of one issue

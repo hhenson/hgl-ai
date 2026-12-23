@@ -44,13 +44,38 @@ const NEVER: &str = "19700101T000000Z";
 /// The repository's bare name and the number.
 type Target = (String, u64);
 
+/// The longest hit in characters: a text can repeat the words without an end.
+const MAX_HIT: usize = 1000;
+/// What the forge said of a repository holds for so many of `visibility_s`.
+const LOOKS: i64 = 3;
+
+/// Whether a repository is public, as far as is known.
+#[derive(Default)]
+struct Seen {
+    /// None: not known, which counts as private.
+    private: Option<bool>,
+    /// When the forge was asked.
+    at: Option<Time>,
+    /// When it is asked again. None: now.
+    next: Option<Time>,
+    /// How often a delivery said that it is private.
+    told: u64,
+    trouble: Option<String>,
+}
+
+impl Seen {
+    fn public(&self, now: Time, figures: &Figures) -> bool {
+        let holds = chrono::Duration::seconds(LOOKS * i64::from(figures.visibility_s));
+        self.private == Some(false) && self.at.is_some_and(|at| now - at < holds)
+    }
+}
+
 /// What is held of one repository.
 #[derive(Default)]
 struct Held {
     /// The disk was read.
     loaded: bool,
-    /// None: not known yet, which counts as private.
-    private: Option<bool>,
+    seen: Seen,
     items: BTreeMap<u64, Arc<Entry>>,
     mark: Option<Mark>,
     /// The start of a full read of which something is still to be copied.
@@ -162,11 +187,16 @@ fn hits(item: &Item, words: &[String], figures: &Figures) -> Vec<Value> {
     all.truncate(figures.hits as usize);
     all.sort_by_key(|(n, _)| *n);
     let shown = all.into_iter().map(|(_, (comment, found))| {
-        let mut hit = json!({ "hit": found.hit });
+        let (mut hit, mut after) = (found.hit, found.after);
+        if let Some((end, _)) = hit.char_indices().nth(MAX_HIT) {
+            hit.truncate(end);
+            after = "\u{2026}".into();
+        }
+        let mut hit = json!({ "hit": hit });
         if let Some(id) = comment {
             hit["comment"] = json!(id);
         }
-        for (field, text) in [("before", found.before), ("after", found.after)] {
+        for (field, text) in [("before", found.before), ("after", after)] {
             if !text.is_empty() {
                 hit[field] = json!(text);
             }
@@ -210,7 +240,11 @@ impl Search {
                 "state": entry.state, "updated_at": at });
             match files.get(repo).and_then(|f| f.item(*number)) {
                 Some(item) => {
-                    let hits = hits(&item, &words, &figures);
+                    let mut hits = hits(&item, &words, &figures);
+                    // Whatever the settings allow, one row fits in an answer.
+                    while json!(hits).to_string().len() > MAX_ANSWER / 2 {
+                        hits.pop();
+                    }
                     if !hits.is_empty() {
                         row["hits"] = json!(hits);
                     }
@@ -258,11 +292,15 @@ impl Texts {
         }
     }
 
-    /// As if a full read had found every repository public.
+    /// As if every repository were public for ever.
     #[cfg(test)]
     pub fn public(self) -> Self {
         for repo in &self.repos {
-            self.held().entry(repo.repo.clone()).or_default().private = Some(false);
+            self.held().entry(repo.repo.clone()).or_default().seen = Seen {
+                private: Some(false),
+                at: Some(Time::MAX_UTC),
+                ..Seen::default()
+            };
         }
         self
     }
@@ -276,8 +314,13 @@ impl Texts {
     }
 
     /// The repositories to search for this asker, and those that are left out since they
-    /// are private.
-    fn allowed(&self, asker: &str, asked: &[String]) -> Result<[Vec<String>; 2], String> {
+    /// are private or not known to be public.
+    fn allowed(
+        &self,
+        asker: &str,
+        asked: &[String],
+        now: Time,
+    ) -> Result<[Vec<String>; 2], String> {
         let served = |name: &String| {
             let repo = self
                 .repos
@@ -292,8 +335,12 @@ impl Texts {
         };
         names.sort();
         names.dedup();
+        let figures = self.figures.now().0;
         let held = self.held();
-        let public = |name: &String| held.get(name).is_some_and(|h| h.private == Some(false));
+        let public = |name: &String| {
+            let held = held.get(name);
+            held.is_some_and(|h| h.seen.public(now, &figures))
+        };
         let (open, closed): (Vec<_>, Vec<_>) = names
             .into_iter()
             .partition(|name| asker == OPERATOR || public(name));
@@ -354,8 +401,8 @@ impl Texts {
         if self.files.is_empty() {
             return Err("there is no copy of the issues: see the health check `issues`".into());
         }
-        let [repos, withheld] = self.allowed(&msg.env.sender, &query.repos)?;
         let begun = clock.now();
+        let [repos, withheld] = self.allowed(&msg.env.sender, &query.repos, begun)?;
         let (as_of, filling) = self.as_of(&repos, begun);
         let rows = {
             let held = self.held();
@@ -385,7 +432,7 @@ impl Texts {
         *slowest = (*slowest).max(Some(took));
         drop(slowest);
         for (repo, number) in page.lost {
-            self.hear(&repo, number, None, clock.now());
+            self.hear(&repo, number, clock.now());
         }
         let mut value = json!({ "issues": page.issues, "as_of": as_of });
         if let Some(next) = page.next {
@@ -424,7 +471,7 @@ impl Texts {
                 true => "",
                 false => ", still being filled",
             };
-            let private = match h.private {
+            let private = match h.seen.private {
                 Some(false) => "",
                 _ => ", for the operator only",
             };
@@ -433,7 +480,12 @@ impl Texts {
         let said = format!("{}; {figures}", repos.collect::<Vec<_>>().join("; "));
         let walks = held.iter();
         let walks = walks.filter_map(|(name, h)| Some(format!("{name}: {}", h.trouble.as_ref()?)));
-        let mut troubles: Vec<String> = walks.collect();
+        let looks = held.iter();
+        let looks = looks.filter_map(|(name, h)| {
+            let why = h.seen.trouble.as_ref()?;
+            Some(format!("{name}: not known to be public: {why}"))
+        });
+        let mut troubles: Vec<String> = walks.chain(looks).collect();
         drop(held);
         let due = self.due();
         let items = due.iter();
@@ -451,7 +503,7 @@ impl Texts {
             let more = troubles.len() - 1;
             return Check::warn(
                 NAME,
-                format!("{said}; not copied: {first}; {more} more"),
+                format!("{said}; not read: {first}; {more} more"),
                 "repair the forge or the directory of the copy; it is tried again by itself",
             );
         }

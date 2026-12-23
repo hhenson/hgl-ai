@@ -12,6 +12,8 @@ pub struct Figures {
     pub pace_ms: u32,
     /// Everything is listed again after this.
     pub every_s: u32,
+    /// Whether a repository is public is asked again after this.
+    pub visibility_s: u32,
     /// What failed is tried again after this.
     pub retry_s: u32,
     /// The issues of one answer, where the request names no number, and at most.
@@ -32,6 +34,7 @@ impl Default for Figures {
             dir: None,
             pace_ms: 1000,
             every_s: 21600,
+            visibility_s: 60,
             retry_s: 60,
             rows: 20,
             hits: 5,
@@ -48,6 +51,7 @@ impl Figures {
             dir: _,
             pace_ms,
             every_s,
+            visibility_s,
             retry_s,
             rows,
             hits,
@@ -58,6 +62,7 @@ impl Figures {
         let all = [
             pace_ms,
             every_s,
+            visibility_s,
             retry_s,
             rows,
             hits,
@@ -91,9 +96,13 @@ impl std::fmt::Display for Figures {
         let Self {
             pace_ms,
             every_s,
+            visibility_s,
             retry_s,
             ..
         } = self;
-        write!(f, "pace_ms {pace_ms}, every_s {every_s}, retry_s {retry_s}")
+        write!(
+            f,
+            "pace_ms {pace_ms}, every_s {every_s}, visibility_s {visibility_s}, retry_s {retry_s}"
+        )
     }
 }
