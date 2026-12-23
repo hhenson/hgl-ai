@@ -217,7 +217,7 @@ fn check_worker_layout(paths: &Paths, layout: &Layout, host: &str) -> Result<()>
                 .and_then(|hub| hub.get("credential"))
                 .and_then(|v| v.as_str())
                 == credential.to_str(),
-            "staged {unit} credential incompatible with requested grants, migrate worker pins before changing scope"
+            "staged {unit} credential incompatible with requested grants. Before the grants give each host a worker: install migrate-workers"
         );
     }
     Ok(())
@@ -338,6 +338,11 @@ struct Plan {
 
 /// The administrator's connection to the hub that is installed here.
 pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
+    Ok(running(p).await?.1)
+}
+
+/// The same, with the generation that runs.
+pub async fn running(p: &Profile) -> Result<(String, async_nats::jetstream::Context)> {
     let path = p.home.join(".local/share/hgl-v3/nats/admin.cred");
     let text = Managed::new(&p.home, p.uid)
         .read(&path)?
@@ -348,7 +353,7 @@ pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
         users: vec![],
         apart: vec![],
     };
-    Ok(keys.admin(&p.url()).await?.1)
+    keys.admin(&p.url()).await
 }
 
 /// The record of buckets of the hub that is installed here, for a snapshot.
@@ -1151,7 +1156,17 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             per_host_workers(&layout),
             "singleton contracts still installed"
         );
-        crate::requests::retire(&req).await?;
+        // The readers that go belong to these keys.
+        for unit in crate::requests::WORKERS {
+            let path = paths.root.join(format!("credentials/{unit}.cred"));
+            if let Some(text) = paths.managed.read(&path)? {
+                let key = Credential::parse(&text)
+                    .map_err(|_| anyhow::anyhow!("invalid identity file"))?;
+                hub::refused(&host.url(), &key).await?;
+                report!("the hub refuses the key of the fleet's one {unit}");
+            }
+        }
+        crate::requests::retire(&js, &req).await?;
     }
     Ok(())
 }

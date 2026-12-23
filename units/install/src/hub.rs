@@ -27,6 +27,19 @@ pub fn contracts() -> Result<Layout> {
     Layout::from_files(&inputs).map_err(anyhow::Error::msg)
 }
 
+/// The contracts with the builder and the tester at one identity, or at one for each
+/// host. The tests that turn on it state which, and hold for the tree's rows either way.
+#[cfg(all(test, feature = "integration"))]
+pub fn workers(per_host: bool) -> Result<Layout> {
+    let mut layout = contracts()?;
+    for u in &mut layout.units {
+        if crate::requests::WORKERS.contains(&u.unit.as_str()) {
+            u.per_host = per_host;
+        }
+    }
+    Ok(layout)
+}
+
 // Installed processes for the first Linux deployment (#2675). Only the kit
 // assigns identities and grants. A second deploy key serves the local agent.
 pub const APPLICATIONS: &[&str] = &[
@@ -317,6 +330,24 @@ jetstream {{
             }
         }
         Ok(())
+    }
+}
+
+/// The hub must know this key no more. A hub that cannot be asked proves nothing.
+pub async fn refused(url: &str, key: &Credential) -> Result<()> {
+    let seed = key.keypair().seed();
+    let seed = seed.map_err(|_| anyhow!("invalid credential"))?;
+    let options = async_nats::ConnectOptions::new()
+        .nkey(seed)
+        .max_reconnects(0);
+    match options.connect(url).await {
+        Err(e) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => Ok(()),
+        Err(_) => Err(HubError::Unreachable {
+            url: "hub".into(),
+            reason: "connection failed".into(),
+        }
+        .into()),
+        Ok(_) => anyhow::bail!("the hub still accepts the key of {}", key.identity),
     }
 }
 
