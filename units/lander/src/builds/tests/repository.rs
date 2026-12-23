@@ -380,8 +380,9 @@ async fn a_ready_build_compared_behind_the_staged_main_is_not_used() {
         // A record that the hub does not give refutes no pass (hgl-ai#3325).
         let unread = g.hub().await;
         unread.reads("lander", &["doc.tester.>".into()]);
-        let state = gate.state(&unread.connect("lander"), "linux-x86_64");
-        let e = state.await.err().unwrap();
+        let unread = unread.connect("lander");
+        let state = gate.state(&unread, "linux-x86_64").await;
+        let e = state.err().unwrap();
         assert_eq!(e.to_string(), "a pass of this gate is unread");
     }
 }
