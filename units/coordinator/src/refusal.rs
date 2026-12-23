@@ -26,9 +26,8 @@ pub(crate) struct Refusal {
     pub main: Option<String>,
     /// Shown only, and as the sender wrote it until `bound`.
     pub line: String,
-    /// The builds and test runs of the ask's own gate that were not run, by
-    /// the ids that the watcher reports. None where the builder refused the
-    /// gate's request.
+    /// The builds and test runs of the ask's own gate that were not run. None
+    /// where the builder refused the gate's request.
     #[serde(default)]
     pub ids: BTreeSet<String>,
 }
@@ -138,19 +137,9 @@ pub(crate) struct Refusals {
     // The entries that an operator dropped, by request.
     #[serde(default)]
     drops: BTreeMap<String, Dropped>,
-    // What the watcher reported as not run, by the build's or run's ID.
-    #[serde(default)]
-    unrun: BTreeMap<String, Unrun>,
     // The newest status of each ask, by its request.
     #[serde(default)]
     heard: BTreeMap<String, Answer>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Unrun {
-    pr: u64,
-    head: String,
-    seq: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -195,7 +184,6 @@ impl Refusals {
         let ended = staged.ended.into_iter().filter(|(_, r)| own(r));
         self.ended.extend(ended);
         self.drops.extend(old);
-        self.unrun.extend(staged.unrun);
         for a in staged.heard.into_values() {
             self.hear(&a, None);
         }
@@ -254,36 +242,6 @@ impl Refusals {
             }
         }
         found
-    }
-
-    /// Keep the work that the watcher reports as not run. True if it is new.
-    pub fn report(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
-        let (What::NotRun { ids }, Some(head)) = (&a.what, &a.head) else {
-            return false;
-        };
-        if let Some(now) = now {
-            self.unrun
-                .retain(|_, u| u.pr != now.pr || u.head == now.head || u.seq > now.after);
-        }
-        let before = self.unrun.len();
-        for id in ids {
-            self.unrun.entry(id.clone()).or_insert_with(|| Unrun {
-                pr: a.pr,
-                head: head.clone(),
-                seq: a.seq,
-            });
-        }
-        self.unrun.len() > before
-    }
-
-    /// Whether the watcher reported the very attempt that this answer ended.
-    /// Its work alone says so: another ask of the head lacks other work, also
-    /// on the same `main`.
-    pub fn reported(&self, r: &Refusal, now: &Visit) -> bool {
-        r.ids
-            .iter()
-            .filter_map(|id| self.unrun.get(id))
-            .any(|u| (u.pr, &u.head) == (r.pr, &r.head) && now.holds(u.seq))
     }
 
     /// The answer at this visit that ended this request's own entry.

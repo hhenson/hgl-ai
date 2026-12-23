@@ -1,0 +1,391 @@
+//! A worker's own build or test run that was not run is asked for again
+//! (#3729).
+use super::*;
+use hgl_ai_kit::Level;
+use std::collections::BTreeSet;
+
+const SEAT: &str = "doc.state.seat.worker.impl.demo.12";
+const TIMES: [&str; 5] = ["100100", "100200", "100300", "100400", "100500"];
+
+/// The build or the run of this try, and what a worker waits for.
+struct Work {
+    test: bool,
+}
+const WORKS: [Work; 2] = [Work { test: false }, Work { test: true }];
+
+impl Work {
+    fn id(&self, n: usize) -> String {
+        format!("20261220-{}-ab0007", TIMES[n])
+    }
+    fn contract(&self) -> &'static str {
+        if self.test {
+            "req.tester.again.v1"
+        } else {
+            "req.builder.again.v2"
+        }
+    }
+    fn asked(&self, p: &Player) -> Vec<Message> {
+        let kind = self.contract().rsplit_once('.').unwrap().0;
+        all(p, kind)
+    }
+    /// The work of this try was not run, and state shows the wait.
+    async fn ends(&self, p: &Player, n: usize, edit: impl FnOnce(&mut Message)) -> Message {
+        let path = if self.test {
+            "tester/evt.tester.not_run.v1.examples/ok/custom-topic"
+        } else {
+            "builder/evt.builder.not_run.v1.examples/ok/ready-worker"
+        };
+        let mut m = event(path, 0);
+        m.env.id = format!("not-run-{n}");
+        let about = m.env.about.as_mut().unwrap();
+        about.issue = Some(12);
+        about.ask = Some("ask-1".into());
+        m.body["id"] = json!(self.id(n));
+        m.body["notify_parts"] = worker().unwrap();
+        m.body["reason"] = json!("tester restarted token=sekrit-0123456789");
+        edit(&mut m);
+        inject(p, &mut m);
+        let on = if self.test { "test" } else { "build" };
+        let id = if self.test { "run_id" } else { "build_id" };
+        let waits = json!({"on":on,"since":"20261220T100000Z","ask":"ask-1",
+            "result":"not-run","reason":"tester restarted",id:m.body["id"]});
+        shows(p, m.place.seq, Some(waits)).await;
+        m
+    }
+    /// The same ask has a newer record of its producer, which runs.
+    async fn by_hand(&self, p: &Player, n: usize) {
+        let (unit, prefix, path) = if self.test {
+            ("tester", "doc.tester.run", "tester/doc.tester.run.v2")
+        } else {
+            (
+                "builder",
+                "doc.builder.build",
+                "builder/doc.builder.build.v2",
+            )
+        };
+        let dir = Path::new(CONTRACTS).join(format!("{path}.examples/ok"));
+        let mut all: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
+        all.sort_by_key(|f| f.as_ref().unwrap().path());
+        let docs = all.into_iter().map(|f| {
+            let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            serde_json::from_str::<Value>(&text).unwrap()
+        });
+        let mut doc = docs
+            .into_iter()
+            .find(|d| d["asked"]["request"]["env"]["id"].is_string())
+            .unwrap();
+        doc["asked"]["request"]["env"]["id"] = json!("ask-1");
+        let key = format!("{prefix}.{}", self.id(n));
+        p.connect(unit).doc_create(&key, doc).await.unwrap();
+    }
+}
+
+/// State has folded this place, and the worker waits for this.
+async fn shows(p: &Player, place: u64, waits: Option<Value>) {
+    let mut doc = example("state/doc.state.seat.v2.examples/ok/v3-worker-bound.json");
+    doc["parts"] = worker().unwrap();
+    doc["task"] = json!({"repo":"demo","issue":12});
+    doc["folded"] = json!({"place":place,"id":"folded"});
+    if let Some(waits) = waits {
+        doc["waits"] = waits;
+    }
+    let hub = p.connect("state");
+    match hub.doc_get(SEAT).await.unwrap() {
+        Some(d) => hub.doc_update(SEAT, doc, d.revision).await.unwrap(),
+        None => hub.doc_create(SEAT, doc).await.unwrap(),
+    };
+}
+
+fn told(p: &Player) -> Vec<Message> {
+    let mut said = decisions(p, "escalate");
+    said.retain(|m| m.body["rule"] == "not-run");
+    said
+}
+fn wakes(p: &Player) -> Vec<Message> {
+    let mut said = decisions(p, "again");
+    said.retain(|m| m.body["rule"] == "run-again");
+    said
+}
+/// Let this many seconds pass, and take the wake if one is due.
+async fn after(p: &Player, ctx: &Ctx, seconds: i64, due: bool) {
+    p.clock.advance(chrono::Duration::seconds(seconds));
+    if due {
+        let n = wakes(p).len();
+        let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+        p.hub.until(|_| wakes(p).len() > n).await;
+        watch.abort();
+        play(ctx, wakes(p).last().unwrap()).await;
+    } else {
+        // An event of the task, which asks for nothing before the time.
+        play(ctx, &passing(p)).await;
+    }
+}
+/// Some event of the task that says nothing of the wait.
+fn passing(p: &Player) -> Message {
+    turn(
+        p,
+        "started",
+        &format!("turn-{}", p.hub.stored().len()),
+        |_| (),
+    )
+}
+async fn answered(work: &Work, reply: Reply) -> (Player, UnitToml, Ctx, Answering) {
+    let (mut p, unit, ctx) = coding().await;
+    p.fixtures = p.fixtures.reply(work.contract(), reply);
+    let a = p.answer_requests(&unit).await;
+    (p, unit, ctx, a)
+}
+fn runs(work: &Work, n: usize) -> Reply {
+    let mut reply = Reply::accepted();
+    reply.value = Some(json!({"id":work.id(n)}));
+    reply
+}
+
+#[tokio::test]
+async fn each_target_is_asked_again_with_no_hand_step() {
+    for work in WORKS {
+        let (mut p, unit, ctx, a) = answered(&work, runs(&work, 1)).await;
+        let m = work.ends(&p, 0, |_| ()).await;
+        // The event comes twice, and at a later place after a restart.
+        for _ in 0..2 {
+            play(&ctx, &m).await;
+        }
+        after(&p, &ctx, 59, false).await;
+        assert!(work.asked(&p).is_empty());
+        let wait = decisions(&p, "park").pop().unwrap();
+        let reason = wait.body["reason"].as_str().unwrap();
+        assert_eq!(wait.body["rule"], "not-run");
+        assert!(reason.starts_with("nothing runs: "), "{reason}");
+        assert!(
+            reason.contains(&work.id(0)) && !reason.contains("sekrit"),
+            "{reason}"
+        );
+        assert!(reason.ends_with("try 1 of 3"), "{reason}");
+
+        after(&p, &ctx, 1, true).await;
+        let sent = work.asked(&p);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, json!({"id":work.id(0)}));
+        // The run is under way: neither the event again nor time asks twice.
+        play(&ctx, &m).await;
+        after(&p, &ctx, 86_400, false).await;
+        assert_eq!(work.asked(&p).len(), 1);
+        assert!(told(&p).is_empty());
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+        assert_eq!(p.refused_reads(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn the_last_try_that_is_not_run_tells_the_controller_once() {
+    for work in WORKS {
+        let (mut p, unit, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        for (n, wait) in [60, 120, 240].into_iter().enumerate() {
+            play(&ctx, &work.ends(&p, n, |_| ()).await).await;
+            after(&p, &ctx, wait - 1, false).await;
+            assert_eq!(work.asked(&p).len(), n);
+            after(&p, &ctx, 1, true).await;
+            assert_eq!(work.asked(&p).len(), n + 1);
+        }
+        let last = work.ends(&p, 3, |_| ()).await;
+        for _ in 0..2 {
+            play(&ctx, &last).await;
+            after(&p, &ctx, 86_400, false).await;
+        }
+        let said = told(&p);
+        assert_eq!((said.len(), work.asked(&p).len()), (1, 3));
+        assert_eq!(said[0].body["to"], "controller");
+        let command = if work.test { "test" } else { "build" };
+        let hand = format!("hgl-ai {command} again {}", work.id(3));
+        for part in ["again 3 times", "tester restarted", &hand] {
+            assert!(
+                reason(&said[0]).contains(part),
+                "{part}: {}",
+                reason(&said[0])
+            );
+        }
+        assert!(!reason(&said[0]).contains("sekrit"));
+        // By hand it runs, or is not run once more: that count begins anew.
+        play(&ctx, &work.ends(&p, 4, |_| ()).await).await;
+        after(&p, &ctx, 60, true).await;
+        assert_eq!((told(&p).len(), work.asked(&p).len()), (1, 4));
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn work_that_was_asked_again_by_hand_is_left_alone() {
+    for work in WORKS {
+        for in_state in [false, true] {
+            let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+            let m = work.ends(&p, 0, |_| ()).await;
+            play(&ctx, &m).await;
+            if in_state {
+                shows(&p, m.place.seq + 1, None).await;
+            } else {
+                work.by_hand(&p, 1).await;
+            }
+            after(&p, &ctx, 60, true).await;
+            after(&p, &ctx, 86_400, false).await;
+            assert!(work.asked(&p).is_empty(), "{in_state}");
+            assert!(told(&p).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_that_state_does_not_show_yet_is_looked_at_again() {
+    let work = Work { test: true };
+    let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+    let m = work.ends(&p, 0, |_| ()).await;
+    shows(&p, m.place.seq - 1, None).await;
+    play(&ctx, &m).await;
+    after(&p, &ctx, 60, true).await;
+    assert!(work.asked(&p).is_empty());
+    work.ends(&p, 0, |_| ()).await;
+    after(&p, &ctx, 300, true).await;
+    assert_eq!(work.asked(&p).len(), 1);
+}
+
+#[tokio::test]
+async fn an_invalid_or_a_refused_request_goes_to_the_controller_at_once() {
+    for work in WORKS {
+        for (cause, ask) in [("invalid-request", true), ("ended", false)] {
+            let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+            let edit = |m: &mut Message| {
+                m.body["not_run_cause"] = json!(cause);
+                if !ask {
+                    m.env.about.as_mut().unwrap().ask = None;
+                }
+            };
+            let m = work.ends(&p, 0, edit).await;
+            for _ in 0..2 {
+                play(&ctx, &m).await;
+            }
+            assert_eq!((told(&p).len(), work.asked(&p).len()), (1, 0));
+        }
+        let (mut p, unit, ctx, _a) = answered(&work, Reply::refused("no such work")).await;
+        play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+        after(&p, &ctx, 60, true).await;
+        after(&p, &ctx, 86_400, false).await;
+        let said = told(&p);
+        assert_eq!((said.len(), work.asked(&p).len()), (1, 1));
+        assert!(reason(&said[0]).contains("refused to run it again (no such work)"));
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_silent_producer_is_asked_again_under_the_same_id() {
+    let work = Work { test: false };
+    let (mut p, unit, ctx) = coding().await;
+    play(&ctx, &work.ends(&p, 0, |_| ()).await).await;
+    p.clock.advance(chrono::Duration::seconds(60));
+    let m = passing(&p);
+    let d = played(false);
+    let (end, ()) = tokio::join!(d.handle(&ctx, &m), async {
+        p.hub.until(|_| !work.asked(&p).is_empty()).await;
+        p.clock.advance(chrono::Duration::seconds(30));
+    });
+    assert_eq!(end, Handled::Done);
+    let health = async || {
+        let mut checks = d.checks(&ctx).await;
+        checks.retain(|c| c.name == "run-asks");
+        checks.pop().unwrap().level
+    };
+    assert_eq!(health().await, Level::Warn);
+    p.fixtures = p.fixtures.reply(work.contract(), runs(&work, 1));
+    let _a = p.answer_requests(&unit).await;
+    after(&p, &ctx, 300, true).await;
+    let ids: BTreeSet<_> = work.asked(&p).into_iter().map(|m| m.env.id).collect();
+    assert_eq!(ids, BTreeSet::from([format!("again-{}", work.id(0))]));
+    assert_eq!(health().await, Level::Ok);
+    assert!(told(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_at_each_write_starts_one_new_run() {
+    let work = Work { test: true };
+    let mut cuts = 0;
+    for point in [
+        "doc.coordinator.pool",
+        "doc.coordinator.reruns",
+        "req.tester.again",
+    ] {
+        for due in [false, true] {
+            for n in 0.. {
+                let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+                let mut m = work.ends(&p, 0, |_| ()).await;
+                if due {
+                    play(&ctx, &m).await;
+                    p.clock.advance(chrono::Duration::seconds(60));
+                    m = passing(&p);
+                }
+                p.hub.cut(point, n);
+                if played(false).handle(&ctx, &m).await == Handled::Done {
+                    break;
+                }
+                cuts += 1;
+                play(&ctx, &m).await;
+                let ids: BTreeSet<_> = work.asked(&p).into_iter().map(|m| m.env.id).collect();
+                assert_eq!(ids.len(), usize::from(due), "{point} {n}");
+                if !due {
+                    after(&p, &ctx, 60, true).await;
+                    assert_eq!(work.asked(&p).len(), 1, "{point} {n}");
+                }
+                assert!(told(&p).is_empty());
+            }
+        }
+    }
+    assert!(cuts >= 4, "{cuts}");
+}
+
+#[tokio::test]
+async fn the_end_of_the_task_and_others_work_ask_for_nothing() {
+    for work in WORKS {
+        let (p, _, ctx, _a) = answered(&work, runs(&work, 1)).await;
+        for (n, parts) in [
+            json!({"kind":"topic","name":"arch","repo":"demo","issue":12}),
+            Value::Null,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let m = work
+                .ends(&p, n, |m| {
+                    if parts.is_null() {
+                        m.body.as_object_mut().unwrap().remove("notify_parts");
+                    } else {
+                        m.body["notify_parts"] = parts;
+                    }
+                })
+                .await;
+            play(&ctx, &m).await;
+        }
+        assert!(
+            ctx.hub
+                .doc_get("doc.coordinator.reruns")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        play(&ctx, &work.ends(&p, 2, |_| ()).await).await;
+        let listed = async || {
+            let doc = ctx.hub.doc_get("doc.coordinator.reruns").await.unwrap();
+            doc.unwrap().value["asks"].as_array().unwrap().len()
+        };
+        assert_eq!(listed().await, 1);
+        close(&p, &ctx).await;
+        assert_eq!(listed().await, 0);
+        after(&p, &ctx, 86_400, false).await;
+        assert!(work.asked(&p).is_empty());
+        assert!(told(&p).is_empty());
+
+        // Another sender cannot say it.
+        let mut m = work.ends(&p, 3, |_| ()).await;
+        m.env.sender = "forge".into();
+        let outcome = played(false).handle(&ctx, &m).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    }
+}

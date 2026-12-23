@@ -150,6 +150,13 @@ pub(crate) async fn unlanded(hub: &dyn Hub, task: &Task, place: u64, why: &str) 
     once(hub, task, id, place, "task-end", "park", reason).await
 }
 
+/// Say that nothing runs for a task until work that was not run is asked for
+/// again. `place` is that of the event which said so.
+pub(crate) async fn not_run(hub: &dyn Hub, task: &Task, place: u64, why: String) -> Result<()> {
+    let id = format!("not-run-{place}-{}", crate::review::scope(task));
+    once(hub, task, id, place, "not-run", "park", why).await
+}
+
 /// Report that the bridge refused a worker for the room that an event made.
 pub(crate) async fn unassigned(hub: &dyn Hub, task: &Task, at: u64, why: &str) -> Result<()> {
     let id = format!("unassigned-{at}-{}", crate::review::scope(task));
@@ -242,13 +249,14 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Wake each parked row, each land ask and operator's step that is due again,
+/// Wake each parked row, each ask and operator's step that is due again,
 /// and the tasks that wait for an allowance.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     tokio::select! {
         ended = folds(hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
+        ended = crate::again::watch(&crate::again::RUN, hub.clone()) => ended,
         ended = crate::allowance::watch(hub) => ended,
     }
 }
