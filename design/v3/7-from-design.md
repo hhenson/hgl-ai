@@ -393,7 +393,7 @@ drawn again.
 
 | `design/` | With the chat | Why |
 | --- | --- | --- |
-| Owner channel 4: "Slack equals the console." | The owner still answers, talks and closes a thread in either, and both show the same threads. A proposal that changes something is accepted on the page only. | Slack has no passkey, so a tap there does not prove who tapped. |
+| Owner channel 4: "Slack equals the console." | The owner still answers, talks and closes a thread in either, and both show the same threads. A proposal that changes something is accepted on the page only, and a plain act, such as a hold, is done there only. | Slack has no passkey, so a tap there does not prove who tapped. |
 | Owner channel 8: "Any other reaches the controller." | Any other conversation reaches the deputy. One about design still reaches the architect or a designer, and is answered in the same thread. | The owner's choice of 2026-12-23: a peer of the operator answers. |
 
 What holds, and how:
@@ -409,8 +409,8 @@ What holds, and how:
 - **Nothing that decides a matter lives only on the hub.** A decision with no issue goes to the
   one issue that a row of the rules names.
 - **What is urgent goes out at once** (owner channel 3 and 16), until the owner sets an event to
-  the stage `instead`. That event then waits some minutes for the deputy. A question that
-  blocks work never waits.
+  the stage `instead`. That event then waits some minutes for the deputy, and goes out with its
+  own title and link, whatever the deputy says of it. A question that blocks work never waits.
 
 ## What this pass changed in v3
 

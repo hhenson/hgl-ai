@@ -1196,6 +1196,9 @@ sequenceDiagram
   it wants done is a proposal, and unit **owner** makes the request.
 - **The model does not say who asked.** The bridge names the note that started the turn, and
   **owner** finds in its own record whether that note carried the owner's words.
+- **A rule can need the tap where the table says at once.** **rules** refuses a key that it
+  keeps from the controller when the request does not say that the owner tapped. Then **owner**
+  shows a card, and the picture goes on at the tap.
 - **A landing goes through the same gate as any other** (workflow 5), and a deploy by the
   rules of workflow 6. The tap stands for the owner's word and for no evidence.
 - **A stop loses nothing.** The request's id is made from the proposal's, so what was begun is

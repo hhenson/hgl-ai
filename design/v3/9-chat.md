@@ -2,10 +2,10 @@
 
 **Status: proposed, 2026-12-23.** The owner has answered five choices, set the goal and
 settled the two questions on search (hgl-ai#3857, comments 142553, 142555 and 142653). The
-architect has agreed the page (hgl-ai#3900, comments 142659 and 142861), and the corrections
-are in. One point waits for the owner: that his preferences move out of the core layer
-([below](#what-it-remembers)). What changes on pages 2, 3, 4 and 7 is written there and
-marked as proposed ([below](#on-the-other-pages)).
+architect has agreed the page and what it changes on the others (hgl-ai#3900, comments
+142861 and 143061), and the corrections are in. One point waits for the owner: that his
+preferences move out of the core layer ([below](#what-it-remembers)). What changes on pages
+2, 3, 4 and 7 is written there and marked as proposed ([below](#on-the-other-pages)).
 
 The owner, 2026-12-23: "ultimately a clean interface to chat with the system", and "If we
 could get the interface to a high enough quality it would become the operator."
@@ -64,7 +64,7 @@ sequenceDiagram
     O->>P: doc.owner.thread (a card: the sentence, and the value now and then)
     Ow->>P: taps "Do it"
     P->>O: req.owner.answer (accept, the proposal)
-    O->>R: req.rules.set (the revision that was read, the thread)
+    O->>R: req.rules.set (the revision that was read, the thread, tapped)
     R-->>O: changed at revision N
     O->>P: doc.owner.thread (done, with the link)
 ```
@@ -154,13 +154,17 @@ words, "the owner asked" holds; in every other case, "on its own".
 - An act with no row is never done.
 - A change of the table itself always waits for a tap, with a new touch of the passkey.
 - Some keys always wait for a tap, also when the owner lets the deputy change rules at once:
-  `deputy`, `ways`, `wakes`, and every key that the rules keep from the controller today, such
-  as `review` or the host of an account. Without this the deputy could raise its own limit for
-  a day, or write a line that every later turn loads.
-- `powers`, `deputy`, `ways` and `wakes` are set by unit **owner** and the operator only. Each
-  gets its row in the rules' list of who may set what, in the change that adds it. Without
-  one, the controller could set it. The same change has **rules** know the sender `owner` as
-  the owner's channel, as it knows `console` and `slack` today.
+  `powers`, `deputy`, `ways`, `wakes`, and every key that the rules keep from the controller
+  today, such as `review` or the host of an account. Without this the deputy could raise its
+  own limit for a day, or write a line that every later turn loads.
+- **Which keys these are, unit rules decides,** and **owner** keeps no copy of the list. A
+  change of a whole account can change its host too, and only **rules** sees that. So
+  `req.rules.set` gets a field, `tapped`, which **rules** takes from **owner** only. With it
+  **owner** has the owner's rights. Without it **owner** has the controller's, and such a key
+  is refused with a reason of its own. Then **owner** shows a card.
+- `powers`, `deputy`, `ways` and `wakes` are set by unit **owner** after a tap, and by the
+  operator. Each gets its row in the rules' list of who may set what, in the change that adds
+  it. Without one, the controller could set it.
 - The root-owned landing settings stay out of reach, as for every unit.
 
 **How a proposal is carried out**
@@ -174,14 +178,19 @@ words, "the owner asked" holds; in every other case, "on its own".
    today, and the request is made once.
 4. For a rule, the value of **that key** now is compared with the one on the card. If it is
    the same, the rule is set at the revision just read, so a change elsewhere in the rules
-   spoils no card. If not, nothing is written and the card is shown again.
+   spoils no card. If not, nothing is written and the card is shown again. If the rules
+   change just between the reading and the request, **rules** writes nothing and says so. The
+   next try then has an id of its own, since **rules** answers an id once.
 5. The reply goes on the thread as a change: what, where, when, and by tap or by table.
-6. Closing a thread ends its open proposals.
+6. Taking a rule back is a change like any other: that one key gets its earlier value.
+   `revert` is not used for it. It puts the whole document back, with the changes of others,
+   and has no key to compare with the card.
+7. Closing a thread ends its open proposals.
 
-**The same door for a plain button.** What the owner does on a page without the chat, such as
-a hold, goes to unit **owner** too, and from there as above. So `console` and `slack` lose
-the right to `req.rules.set`, `req.lander.land` and `req.deploy.roll`. No code of theirs
-sends them yet.
+**The same door for a plain button.** What the owner does on a page without the chat, such
+as a hold, goes to unit **owner** too, and from there as above. It counts as the tap. So
+`console` and `slack` lose the right to `req.rules.set`, `req.lander.land` and
+`req.deploy.roll`. No code of theirs sends them yet.
 
 **Why unit owner and not the page.** The page could send the request itself after the tap.
 Then an act that needs no tap would need a second way, a page that closes between two
@@ -199,8 +208,9 @@ As the architect set out (hgl-ai#3857, comment 142513):
 - The request says which passkey session the tap came from, and whether there was a new touch.
   Only the page may set these two fields.
 
-Slack shows threads and takes words, but has no passkey. So unit **owner** refuses a
-proposal's acceptance from there: a card is tapped on the page, or by the operator, relayed.
+Slack shows threads and takes words, but has no passkey. So unit **owner** refuses from there
+both a proposal's acceptance and a plain act, such as a hold: these are tapped on the page, or
+come from the operator, relayed.
 
 ## What a thread records
 
@@ -211,19 +221,21 @@ them, since most cannot be found out later.
 | --- | --- | --- |
 | `projects` | The thread's issue, each change, each link. Today one issue is all there is, and 47 of v2's 300 threads name more than one project. | By project |
 | `proposals`, `changes` | The gate, from the replies. Never from a model's sentence. | By what it changed. The measure below. |
-| `decisions` | An answered question; an accepted card; or a line by the deputy that the owner can correct. Each has its time, its message, and the decision that it replaces. | Decisions only. "Changed later". |
+| `decisions` | An answered question; an accepted card; or a line by the deputy that the owner can correct. Each has its id, its time, its message, its issue, and the decision that it replaces. | Decisions only. "Changed later". |
 | `model` | The owner's choice for the thread. | The menu |
 | `via`, on a message | The page, Slack or the terminal. | Both peers. How much still goes to the terminal. |
 | `links`, `unknown`, `model`, on a message | The deputy's turn. | Links; which model said it |
 
 - **A decision is also written on its issue,** by the forge adaptor from unit **owner**'s
   event (`evt.owner.decided`, new). No answer is written there yet either (hgl-ai#2397).
-  One without an issue goes to the one issue that a row of the rules names. So no decision is
+  The event states the issue, since a thread can have several and the adaptor is not to choose.
+  One that states none goes to the one issue that a row of the rules names. So no decision is
   only on the hub.
 - **The comment shows whose words it holds.** It quotes the owner's own message with its link.
   The line that the deputy made of it stands apart, marked as the deputy's, since agents act
   on what an issue says and the owner may not have read the line yet. When he corrects or
-  strikes it, that is written there too.
+  strikes it, that is written there too, and names the decision by its id. If he corrects the
+  issue, both issues get the line.
 - **`doc.state.day.<date>`** keeps one line for each release, landing, deploy and changed
   rule. Unit **state** writes it, since it reads those events already. They are gone after 14
   days, and a task's timeline goes too. So `rebuild` leaves an older day as it is. A
@@ -336,10 +348,16 @@ deputy must be able to.
   sends the deputy a `wake` note. There is no timer.
 - **Three stages for each row,** each a setting: `count` only counts the events and starts
   nothing; `beside` wakes the deputy, and the owner still gets the event as today; `instead`
-  gives the deputy some minutes to look, and then its message goes out in place of the
-  event. If none has come by then, the event goes out as today. A `p1` never waits.
+  gives the deputy some minutes to look, and then its message goes out with the event under
+  it. A `p1` never waits.
+- **It cannot hide an event.** It reads text that others wrote, and could be talked into
+  calling a roll-back harmless. So **notifier** itself puts the event's own title and link
+  under the message. It takes only a message that answers that wake: the bridge writes the
+  note's id into it, as into a proposal. If none has come by then, or the deputy has nothing to
+  say, the event goes out as today.
 - **It says what matters, no more:** what happened, what it did or proposes, and what the
-  owner must do. If nothing, it writes the thread and sends nothing.
+  owner must do. If that is nothing, it writes so in the thread only. In the stage `beside`
+  nothing more is sent then.
 - **What it costs** is one turn for each wake. Events of one subject within five minutes are
   one wake, and a limit for each day stands in the rules; past it, events go out as today.
   How many wakes a day that means is not known. The stage `count` measures it before any
@@ -368,7 +386,7 @@ deputy must be able to.
 | The operator does today | v3 has | Missing | It takes over when |
 | --- | --- | --- | --- |
 | Give the status, answer questions | `doc.state.*`, `doc.usage.*`, the builder's, tester's, lander's and deploy's documents | The fields of hgl-ai#3888; `req.forge.find` | The first version, side by side |
-| Turn directions into tasks and rules | `req.forge.write`, `req.rules.set` with its thread and `revert` | The gate and its table | The first version; rules on a tap |
+| Turn directions into tasks and rules | `req.forge.write`, `req.rules.set` with its thread | The gate and its table | The first version; rules on a tap |
 | Bring questions in a short form | The card's fields (hgl-ai#3859) | The limit on length (hgl-ai#2397, package B23) | The limit is in force: then no one has to shorten |
 | Decide the controller's escalations | `note.escalate` to the controller | A controller's turn (hgl-ai#3642) and its way on to the deputy | Side by side shows it |
 | Settle small design and naming points | Notes, threads | A mark "decided for you", and a list of them | The owner widens that act |
@@ -413,14 +431,16 @@ All these figures are settings, and are proposals until there are real ones.
 | `owner/doc.owner.thread.v1` | The fields above, each optional |
 | `state/doc.state.day.v1` | New |
 | `owner/req.owner.find.v1` | New, in two forms: a search; and a thread with a place in it, for the messages around it. Asked by console, slack, the operator's command line and a bridge for its roles |
-| `owner/evt.owner.decided.v1` | New: a decision, with the owner's message, the line and who wrote it, and what it replaces; or its correction. **forge adaptor** records it. An answer to a question keeps `evt.owner.answer` |
+| `owner/evt.owner.decided.v1` | New: a decision, with its id, its issue or none, the owner's message, the line and who wrote it, and what it replaces; or its correction, by that id. **forge adaptor** records it. An answer to a question keeps `evt.owner.answer` |
 | `owner/req.owner.answer.v1` | `model`, `via`; the passkey session and a new touch, from the page only; accept or decline a proposal; an act by a plain button; correct or strike a decision; a message for the record only, the owner's or the operator's, which sends no note |
 | `roles/evt.roles.proposed.v1` | New: the act, its request, its sentence, and the note that started the turn, which only the bridge writes |
-| `roles/evt.roles.question.v1` | On a message: `links`, `unknown`; a message may name a `c-` thread (hgl-ai#3867) |
+| `roles/evt.roles.question.v1` | On a message: `links`, `unknown`; that it is for the thread only; the note that started the turn, which only the bridge writes. A message may name a `c-` thread (hgl-ai#3867) |
 | `roles/note.said.v1`, `roles/note.wake.v1` | `model`; new |
 | `rules/doc.rules.v2` | New sections, each optional: `deputy` (its name, its models, its limits), `powers`, `ways`, `wakes` |
+| `rules/req.rules.set.v1` | `tapped`, optional: the owner tapped for this change. Taken from **owner** only |
 | `forge/req.forge.find.v1` | New. A bridge for its roles |
 | `hub.toml` of rules, forge, lander, deploy, builder, tester, bridge | Unit **owner** may send the requests of the table. `console` and `slack` lose the three above |
+| `hub.toml` of notifier | It may send the deputy a note. Comes with `wakes` |
 | `evt.bridge.turn.v2`, `evt.bridge.seat.v1`, `cmd.bridge.status.v1`, `doc.state.seat.v2`, `doc.state.host.v2`, `doc.usage.seat.v1`, `doc.usage.cost.v1` | `deputy` in each list of roles. Their readers are rolled before its first turn |
 
 ## Order of the work
@@ -437,12 +457,14 @@ the question cards are under way (hgl-ai#3825, point 8) and come first.
    turn for a thread, with the model of the message (with hgl-ai#3867).
 4. **console:** the chat, with the menu of models. It answers, and changes nothing yet.
 5. **contracts, rules, forge adaptor, owner, bridge, roles:** the table and the gate, with
-   the note's id in a proposal, and **owner** as a sender that **rules** knows.
+   the note's id in a proposal, and **owner** as a sender that **rules** knows, with `tapped`.
+   From here on the forge adaptor writes each decision on its issue. Until then the operator
+   does, as today.
 6. **console:** the card with its tap. **This is the first version.**
 7. The terminal's words, first checked in the owner's terminal, and the old decisions. Both
    need step 1 only, so they can come earlier. Then `req.forge.find`.
-8. `ways` and their page, if the owner agrees. Then `wakes`, stage by stage. Then the acts,
-   one at a time.
+8. `ways` and their page, if the owner agrees. Then `wakes`, stage by stage, with the right of
+   **notifier** to send the deputy a note. Then the acts, one at a time.
 
 ## On the other pages
 
