@@ -17,6 +17,7 @@ pub(super) fn routes(
     let pulls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let list = pulls.clone();
     let created = pulls.clone();
+    let by_branch = pulls.clone();
     let rate_limited = Arc::new(AtomicBool::new(true));
     router
         .route("/api/v1/user",get(||async {r#"{"id":7}"#}))
@@ -92,6 +93,13 @@ pub(super) fn routes(
         .route("/api/v1/repos/owner/demo/pulls/41/reviews/10/comments", get(|| async {
             json!([{"id":90,"path":"lib.rs","position":1,"original_position":0,
                 "user":{"login":"reviewer"},"resolver":{"login":"other"},"body":"fix this"}]).to_string()
+        }))
+        .route("/api/v1/repos/owner/demo/pulls/main/work/99",get(move ||async move{
+            let rows=by_branch.lock().unwrap();
+            match rows.first() {
+                Some(pull)=>(axum::http::StatusCode::OK,pull.to_string()),
+                None=>(axum::http::StatusCode::NOT_FOUND,String::new()),
+            }
         }))
         .route("/api/v1/repos/owner/demo/pulls/41",get(move ||async move{
             pulls.lock().unwrap()[0].to_string()

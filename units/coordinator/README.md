@@ -461,8 +461,9 @@ ignored, by the seat's parts. A turn whose `idle` breaks its contract is
 refused.
 
 The deputy, the control seat that answers the owner, works on no task (#3857).
-Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing. A task
-whose turns name it as a writer gets no review and no landing.
+Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing, also
+where a turn names the task that the owner's thread is about. A task whose
+turns name it as a writer gets no review and no landing.
 
 IDs come from the event's place. What to say is saved in the task's row with
 the event, and the task's end takes back what is not out. The note is kept

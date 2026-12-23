@@ -12,6 +12,23 @@ fn deputy() -> [Message; 3] {
     ]
 }
 
+/// A turn on a thread about this task: the bridge copies the task into it.
+fn about_the_task() -> [Message; 2] {
+    let [mut start, mut end, _] = deputy();
+    for (m, seq) in [(&mut start, 104), (&mut end, 105)] {
+        m.env.id = format!("event-{seq}");
+        m.place.seq = seq;
+        m.env.about = Some(hgl_ai_kit::About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ..Default::default()
+        });
+        m.body["id"] = json!("20261223T160000Z-host-a-deputy-2-1");
+        m.body["task"] = json!({"repo":"demo","issue":12});
+    }
+    [start, end]
+}
+
 /// What a review step can change: the task's row, and what was sent.
 async fn state(p: &Player, ctx: &Ctx) -> (Value, u64, usize) {
     let doc = ctx.hub.doc_get("doc.coordinator.pool").await.unwrap();
@@ -34,9 +51,9 @@ async fn second_push(beside: bool) -> (Vec<ReviewDecision>, Vec<(String, Value, 
     ] {
         if beside {
             let before = state(&p, &ctx).await;
-            for turn in deputy() {
+            for turn in deputy().into_iter().chain(about_the_task()) {
                 play(&ctx, &turn).await;
-                assert_eq!(state(&p, &ctx).await, before, "{}", turn.env.kind);
+                assert_eq!(state(&p, &ctx).await, before, "{}", turn.env.id);
             }
         }
         play(&ctx, &m).await;

@@ -14,7 +14,8 @@ pub(super) use creation::{activity_position, opening_head, reopen_boundary};
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const UPSTREAM: StatusCode = StatusCode::BAD_GATEWAY;
-/// The activity feed was read to its end and has no push of the branch. Forgejo
+/// The activity feed was read to its end, or back to the start of the task, and
+/// has no push of the branch. Forgejo
 /// leaves out those of an account whose activity the reader may not see, with no
 /// error (#3657). They can also just be late.
 pub(super) const NO_PUSH: StatusCode = StatusCode::FAILED_DEPENDENCY;

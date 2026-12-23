@@ -81,6 +81,8 @@ impl Task {
 struct Forge {
     task: Task,
     pulls: Vec<Value>,
+    /// The path of each GET.
+    reads: Vec<String>,
     open_items: Value,
     timeline: Value,
     timeline_unavailable: bool,
@@ -149,6 +151,7 @@ impl Default for Forge {
                 pr: 40,
             },
             pulls: vec![pull(39, "another")],
+            reads: vec![],
             open_items: json!([{"number":40}]),
             timeline: json!([push(81, HEAD)]),
             timeline_unavailable: false,
@@ -375,6 +378,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             return Ok(Reply::new(201, made.to_string()));
         }
         assert_eq!(req.method, Method::Get);
+        f.reads.push(path.to_owned());
         if let Some((_, left, change)) = f.change.as_mut().filter(|c| path.starts_with(c.0)) {
             *left -= 1;
             if *left == 0 {
@@ -431,19 +435,37 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     .with_header("x-total-count", feed.len().to_string()));
             }
             "pulls/40/reviews?page=0" => json!([]),
-            "pulls?state=all&limit=50" if f.fail_after_post && f.posts > 0 => {
-                return Ok(Reply::new(503, ""));
+            // As Forgejo: of any state, and one of several.
+            _ if path == format!("pulls/main/{}", task.branch) => {
+                if f.fail_after_post && f.posts > 0 {
+                    return Ok(Reply::new(503, ""));
+                }
+                let full = format!("Owner/{name}");
+                let found = f.pulls.iter().find(|p| {
+                    p["base"]["ref"] == "main"
+                        && p["base"]["repo"]["full_name"] == full
+                        && p["head"]["ref"] == task.branch
+                        && p["head"]["repo"]["full_name"] == full
+                });
+                match found {
+                    Some(pull) => pull.clone(),
+                    None => return Ok(Reply::new(404, "")),
+                }
             }
-            "pulls?state=all&limit=50" if f.paged => {
-                return Ok(Reply::new(200, json!([f.pulls[0]]).to_string())
-                    .with_header("x-total-count", f.pulls.len().to_string()));
+            // As Forgejo: the newest first.
+            _ if path.starts_with("pulls?state=all&limit=50") => {
+                let page = path.split("&page=").nth(1);
+                let page = page.map_or(1, |page| page.parse::<usize>().unwrap());
+                if f.fail_after_post && f.posts > 0 || f.fail_page && page == 2 {
+                    return Ok(Reply::new(503, ""));
+                }
+                let mut pulls = f.pulls.iter().collect::<Vec<_>>();
+                pulls.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
+                let size = if f.paged { 1 } else { 50 };
+                let rows = pulls.chunks(size).nth(page - 1).unwrap_or_default();
+                return Ok(Reply::new(200, json!(rows).to_string())
+                    .with_header("x-total-count", pulls.len().to_string()));
             }
-            "pulls?state=all&limit=50&page=2" if f.fail_page => return Ok(Reply::new(500, "")),
-            "pulls?state=all&limit=50&page=2" => {
-                return Ok(Reply::new(200, json!(&f.pulls[1..]).to_string())
-                    .with_header("x-total-count", f.pulls.len().to_string()));
-            }
-            "pulls?state=all&limit=50" => json!(f.pulls),
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => {
                 let mut pulls = f.pulls.iter();
