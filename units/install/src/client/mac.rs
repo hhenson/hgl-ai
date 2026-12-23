@@ -147,8 +147,9 @@ impl Role {
                 && s.skills.is_empty()
                 && s.manifests.is_empty()
                 && s.limits.is_none()
+                && s.worker.is_none()
                 && s.tree.as_ref().is_none_or(|t| !t.shared_places),
-            "landing, skills, manifests, limits and shared places do not belong in the home of the build role"
+            "landing, the workers' login, skills, manifests, limits and shared places do not belong in the home of the build role"
         );
         let mut units = s.program.keys().filter_map(|role| role.split('.').next());
         ensure!(
@@ -1001,6 +1002,7 @@ echo confined
         let tools = build.tools()?;
         for more in [
             "[limits]\nadaptor_seconds=600\n",
+            "[worker]\nuser='w'\nfile='/w'\napi='a'\nmain='m'\nwrites=[]\nreads=[]\n",
             "[landing]\npath='/p'\nsha256='0'\n",
             "[skills.a]\npath='/p'\nsha256='0'\n",
             "[tree]\nclone_url='https://e/{repo}'\nshared_places=true\n",
