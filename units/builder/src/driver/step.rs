@@ -209,17 +209,7 @@ impl StepContext<'_> {
                 (o.under.clone(), o.all.clone())
             });
         if cold {
-            env.retain(|(k, _)| {
-                let key = k.to_ascii_uppercase();
-                !key.starts_with("SCCACHE_")
-                    && !matches!(
-                        key.as_str(),
-                        "RUSTC_WRAPPER"
-                            | "RUSTC_WORKSPACE_WRAPPER"
-                            | "CARGO_BUILD_RUSTC_WRAPPER"
-                            | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
-                    )
-            });
+            env.retain(|(k, _)| !crate::cache::sets_rust_wrapper(k));
         }
         env.push((CHANGED_ENV.into(), under));
         env.push((CHANGED_ALL_ENV.into(), all));
