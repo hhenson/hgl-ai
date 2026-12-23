@@ -161,6 +161,12 @@ impl Rig {
         self.ingress.landings.check().detail
     }
 
+    /// How far the landings are saved.
+    async fn through(&self) -> u64 {
+        let doc = self.ingress.hub.doc_get("doc.forge.landings").await;
+        doc.unwrap().unwrap().value["seq"].as_u64().unwrap()
+    }
+
     /// How often the hub was told that the issue is open.
     fn openings(&self) -> usize {
         let stored = self.bus.stored().into_iter().map(|m| m.decode().unwrap());
@@ -355,16 +361,12 @@ async fn a_landing_from_while_the_adaptor_was_away_is_closed_before_the_scan() {
     rig.ingress.reconcile().await.unwrap();
     assert_eq!(rig.openings(), 0);
     // The next start goes on from there, also in a stream that was made again.
-    let through = async |rig: &Rig| {
-        let doc = rig.ingress.hub.doc_get("doc.forge.landings").await.unwrap();
-        doc.unwrap().value["seq"].as_u64().unwrap()
-    };
-    let first = through(&rig).await;
+    let first = rig.through().await;
     rig.restart().await;
-    assert!(through(&rig).await >= first);
+    assert!(rig.through().await >= first);
     rig.bus.remake_stream("EVT");
     rig.restart().await;
-    assert_eq!(through(&rig).await, 0);
+    assert_eq!(rig.through().await, 0);
     assert_eq!(rig.written().len(), 3);
 }
 
@@ -404,4 +406,71 @@ async fn a_pull_request_from_before_still_counts_as_the_tasks_own() {
     }
     assert_eq!(apply(&ingress, &ready).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_start_reads_on_from_the_last_landing_that_was_handled() {
+    let mut rig = Rig::bound().await;
+    rig.restart().await;
+    let start = rig.through().await;
+    let lander = rig.bus.connect("lander");
+    let sent = lander.publish(event(Some(12))).await.unwrap();
+    assert!(sent.place.seq > start);
+    let mut m = message(&rig.clock, event(Some(12)));
+    m.place = sent.place.clone();
+    // One that is not saved is read again.
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    rig.bus.cut(&format!("doc.forge.landed.{key}"), 0);
+    let hub = rig.ingress.hub.clone();
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert!(matches!(done, Handled::Stuck(_)));
+    assert_eq!(rig.through().await, start);
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert_eq!(done, Handled::Done);
+    assert_eq!(rig.through().await, sent.place.seq);
+    // An older one that is given again takes nothing back.
+    m.place = Place::new("EVT", 1);
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert_eq!(done, Handled::Done);
+    assert_eq!(rig.through().await, sent.place.seq);
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_that_were_gone_before_a_start_are_told_until_the_next() {
+    let mut rig = Rig::bound().await;
+    rig.restart().await;
+    assert_eq!(rig.trouble(), QUIET);
+    rig.stop();
+    let lander = rig.bus.connect("lander");
+    let sent = lander.publish(event(Some(12))).await.unwrap();
+    rig.bus.remove(&sent.place);
+    rig.restart().await;
+    let (trouble, seq) = (rig.trouble(), sent.place.seq);
+    let gone = format!("1 events from EVT/{seq} to EVT/{seq} were gone");
+    assert!(trouble.contains(&gone), "{trouble}");
+    assert_eq!(rig.written(), Vec::<String>::new());
+    rig.restart().await;
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_whose_document_is_gone_holds_nothing_out_of_the_scan() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.restart().await;
+    rig.hear(event(Some(12))).await;
+    assert!(rig.ingress.landings.holds("demo", 40));
+    assert!(rig.ingress.landings.holds("demo", 12));
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    let hub = rig.ingress.hub.clone();
+    let doc = hub.doc_get(&key).await.unwrap().unwrap();
+    hub.doc_delete(&key, doc.revision).await.unwrap();
+    rig.later().await;
+    assert!(!rig.ingress.landings.holds("demo", 40));
+    assert!(!rig.ingress.landings.holds("demo", 12));
+    assert_eq!(rig.trouble(), QUIET);
+    assert_eq!(rig.states(), ["open", "open"]);
+    let read: Vec<_> = rig.ingress.deferred.items().keys().cloned().collect();
+    assert_eq!(read, [("demo".into(), 12), ("demo".into(), 40)]);
 }

@@ -145,8 +145,9 @@ issue and branch, to a per-task FIFO in `doc.forge.retry.*` before
 acknowledgement. Each queue that holds a Ready has one worker, found from
 the slots at the start, which ends when the queue is empty. Health reports
 the ID at the front of each such queue and what its last attempt waited for: the
-read of the forge that failed, the hub, or a state that is not there yet. The log
-has each new reason. Other tasks continue independently.
+read of the forge that failed, the hub, or a state that is not there yet. This
+includes a wait that ends before the attempt, as while the hub has not yet settled
+the delivery. The log has each new reason. Other tasks continue independently.
 
 A queued Ready keeps its branch, writer, main branch and forge: if one of them
 changes in the settings, it is refused. Its worker's record and the scopes are read
@@ -375,13 +376,19 @@ the task waits for a new Ready.
   open. Once all is done nothing is closed again, so what a person opens later stays
   open.
 - At the start, before the scan of the open items, it reads the landings that EVT got
-  since the last start (`doc.forge.landings` has the place) and closes them. Else the
+  since the last one that it saved or the last start, whichever is later
+  (`doc.forge.landings` has the place), and closes them. Else the
   scan would report a landed task's issue as opened, and the coordinator would take
   it as a new task. What cannot be closed yet is left out of the scan, and is read
   once it is settled. The first start reads all of EVT, one call for each event.
 - An issue that the landing leaves open is not read again then: the read could report
   it as opened, and the coordinator would queue the landed task again. The scan of a
   later start still can, so close it by hand before that.
+- If EVT no longer holds some of the events that the start has to read, a landing among
+  them is never closed. The log and the health check `landed` name the places until the
+  next start: close by hand what landed then.
+- If the document of a landing is deleted before it is settled, nothing more is closed
+  for it, and its pull request and issue are read again.
 - Nothing is written where the repository has no `[[forge.ready]]` row.
 
 While something could not be done, the health check `landed` names the pull request

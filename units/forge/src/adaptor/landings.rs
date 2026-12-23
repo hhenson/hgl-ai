@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 pub(super) const SUBJECT: &str = "evt.lander.landed";
 const PREFIX: &str = "doc.forge.landed.";
-/// How far a start has read the landings in EVT.
+/// How far the landings in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.landings";
 
 /// `[forge.landed]` of the host file.
@@ -107,6 +107,30 @@ pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
     open: Mutex<BTreeMap<String, Landed>>,
+    gone: Mutex<Option<Gone>>,
+}
+
+/// Places that the start could not read, since EVT no longer holds them.
+#[derive(Clone, Copy)]
+struct Gone {
+    first: u64,
+    last: u64,
+    events: u64,
+}
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            first,
+            last,
+            events,
+        } = self;
+        write!(
+            f,
+            "{events} events from EVT/{first} to EVT/{last} were gone before the start read \
+             them, and any landing among them is not closed"
+        )
+    }
 }
 
 impl Landings {
@@ -115,7 +139,25 @@ impl Landings {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
             open: Mutex::default(),
+            gone: Mutex::default(),
         }
+    }
+
+    fn lost(&self, first: u64, last: u64) {
+        let mut gone = self.gone.lock().unwrap();
+        let events = last - first + 1;
+        *gone = Some(match *gone {
+            None => Gone {
+                first,
+                last,
+                events,
+            },
+            Some(old) => Gone {
+                first: old.first,
+                last,
+                events: old.events + events,
+            },
+        });
     }
 
     fn add(&self, landed: Landed, now: hgl_ai_kit::Time) {
@@ -135,7 +177,14 @@ impl Landings {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
         match (self.due.trouble(), wrong) {
-            (None, None) => Check::ok("landed", figures),
+            (None, None) => match *self.gone.lock().unwrap() {
+                None => Check::ok("landed", figures),
+                Some(gone) => Check::warn(
+                    "landed",
+                    format!("{figures}; {gone}"),
+                    "close by hand what landed then and is still open; the next start clears this",
+                ),
+            },
             (Some(((pr, why), more)), _) => Check::warn(
                 "landed",
                 format!("{figures}; {pr} has landed and is not settled: {why}; {more} more"),
@@ -153,7 +202,10 @@ impl Landings {
 pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
     match landed(msg) {
         Ok(landed) => match save(ingress, hub, landed).await {
-            Ok(()) => Handled::Done,
+            Ok(()) => {
+                passed(hub, &msg.place).await;
+                Handled::Done
+            }
             Err(_) => Handled::Stuck("could not save the landing".into()),
         },
         Err(refused) => refused,
@@ -200,8 +252,26 @@ struct Through {
     seq: u64,
 }
 
+/// The consumer gives the landings in order, so all up to this one are saved. If this
+/// is not written, the next start only reads more.
+async fn passed(hub: &dyn Hub, place: &Place) {
+    let Ok(Some(doc)) = hub.doc_get(THROUGH).await else {
+        return;
+    };
+    // In a stream that was made again since the start, the old name makes the next
+    // start read all of it.
+    let Ok(mut through) = serde_json::from_value::<Through>(doc.value) else {
+        return;
+    };
+    // One that is given again, as by an unskip, is an older one.
+    if place.stream == EVENTS && place.seq > through.seq {
+        through.seq = place.seq;
+        let _ = hub.doc_update(THROUGH, json!(through), doc.revision).await;
+    }
+}
+
 /// Before the first event: what a stop left, and each landing in EVT since the last
-/// start. The consumer alone does not give one that it passed before this kind was
+/// one that was saved. The consumer alone does not give one that it passed before this kind was
 /// among its filters (#3469), and gives the others only after the scan.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
@@ -232,12 +302,18 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         let step = hub.event_next(&kinds, &at, &tail).await.map_err(unread)?;
         let Some(place) = step.place() else { break };
         at = place.clone();
+        if let EventStep::Gap { first, last } = &step {
+            ingress.landings.lost(first.seq, last.seq);
+        }
         // One that is not valid is refused when it is delivered.
         if let EventStep::Event(msg) = step
             && let Ok(landed) = landed(&msg)
         {
             save(ingress, hub, landed).await?;
         }
+    }
+    if let Some(gone) = *ingress.landings.gone.lock().unwrap() {
+        tracing::warn!("{gone}");
     }
     let through = json!(Through {
         stream,
@@ -281,6 +357,16 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
     let Some(doc) = hub.doc_get(key).await.map_err(failed)? else {
+        // Somebody deleted it. The scan can have left both out, so read them now.
+        let gone = ingress.landings.open.lock().unwrap().remove(key);
+        if let Some(landed) = gone {
+            tracing::warn!(pr=%landed.name(), "the document of a landing is gone: it is not closed");
+            if let Some((repo, _)) = ours(ingress, &landed) {
+                for number in [Some(landed.pr), landed.issue].into_iter().flatten() {
+                    ingress.defer(repo, number);
+                }
+            }
+        }
         return Ok(());
     };
     let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) else {
