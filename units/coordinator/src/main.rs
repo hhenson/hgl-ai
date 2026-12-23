@@ -1,5 +1,5 @@
 use anyhow::Result;
-use hgl_ai_coordinator::{Dispatch, Live, Settings, why};
+use hgl_ai_coordinator::{Dispatch, Live, Settings, step, why};
 use hgl_ai_kit::{
     Service, UtcClock, command,
     hub::nats::NatsHub,
@@ -37,12 +37,20 @@ impl command::Command for Coordinator {
     }
 
     fn run(&self, ctx: &command::Ctx) -> Result<command::Done> {
-        let asked = why::asked(ctx)?;
+        let step = step::asked(ctx)?;
+        let asked = match step {
+            Some(_) => None,
+            None => why::asked(ctx)?,
+        };
         let path = ctx.host_file()?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
+                if let Some(step) = step {
+                    let hub = connect(&reader(&path)?).await?;
+                    return step::send(&hub, step).await;
+                }
                 let Some(task) = asked else {
                     serve(path).await?;
                     return Ok(command::Done::new(serde_json::Value::Null, ""));

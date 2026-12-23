@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use hgl_ai_kit::{
     Answer, Check, Ctx, Handled, Hub, HubError, Message, Reply, Revision, Running, Service, State,
-    Unit, settings::HubSettings,
+    Unit,
+    settings::HubSettings,
+    way::{Override, WayOutcome},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod closing;
 mod landing;
 mod routing;
+mod step;
 use closing::Lands;
 
 const KEY: &str = "doc.coordinator.pool";
@@ -136,6 +139,13 @@ struct Row {
     // event of its own that offers the task again.
     #[serde(default)]
     wants_room: bool,
+    // The last note that this unit sent to the implementor. Older rows go by
+    // the decision that bound it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_note: Option<String>,
+    // The operator's last step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stepped: Option<step::Stepped>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,6 +187,8 @@ impl Row {
             pending: None,
             deferred: None,
             wants_room: false,
+            last_note: None,
+            stepped: None,
         }
     }
 
@@ -460,6 +472,9 @@ impl Dispatch {
                 ]
                 .concat(),
             )
+            .ways(&step::WAYS)
+            // The kit's own ways come at v1 too, as they did before the step.
+            .override_versions(&[1, 2])
             .start(self)
             .await
     }
@@ -560,9 +575,12 @@ impl Dispatch {
                         if step.incomplete_labels {
                             journal.row.work.class = None;
                         }
-                        // Nothing of its own tries this task again.
-                        journal.row.wants_room =
-                            step.scope.is_some() && journal.row.deferred.is_none();
+                        // Nothing of its own tries this task again. After an
+                        // operator's step it waits as it did before.
+                        if step.asked.is_none() {
+                            journal.row.wants_room =
+                                step.scope.is_some() && journal.row.deferred.is_none();
+                        }
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
                     }
@@ -575,6 +593,7 @@ impl Dispatch {
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
+            journal.row.last_note = note.id.clone();
             if let Some(m) = hub.fetch(note.id.as_deref().unwrap()).await? {
                 ensure!(
                     m.env.sender == hub.identity()
@@ -588,6 +607,7 @@ impl Dispatch {
             } else {
                 self.notes.send(hub, &step.worker.seat(), note).await?;
             }
+            journal.row.wants_room = false;
         }
         journal.row.pending = None;
         journal.row.deferred = None;
@@ -820,6 +840,7 @@ impl Dispatch {
             completed: None,
             incomplete_labels: false,
             replay: None,
+            asked: None,
             scope: freed.then(|| crate::review::scope(&row.task)),
             worker,
             class,
@@ -1249,7 +1270,16 @@ impl Dispatch {
             }
             return Ok(Handled::Done);
         }
-        if matches!(fact, Fact::Bound(..)) || journal.row.closing.stale(trigger, &fact) {
+        if let Fact::Bound(_, seat) = &fact {
+            // The bridge wrote the bind of a step that had no answer.
+            if let Some(rev) = revision
+                && journal.row.binds_for_operator(seat)
+            {
+                self.resume(hub, &mut journal, rev).await?;
+            }
+            return Ok(Handled::Done);
+        }
+        if journal.row.closing.stale(trigger, &fact) {
             return Ok(Handled::Done);
         }
         let row = &mut journal.row;
@@ -1545,6 +1575,10 @@ impl Unit for Dispatch {
             self.tuning.check(),
             crate::again::check(ctx.hub.as_ref()).await,
         ]
+    }
+    async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
+        self.tuning.refresh();
+        self.take_step(ctx.hub.as_ref(), req, ov).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();

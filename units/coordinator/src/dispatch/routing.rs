@@ -282,8 +282,11 @@ impl Order {
         };
         Some(self.addressed(t, note))
     }
+    fn note_id(&self) -> String {
+        format!("note-{}", self.id)
+    }
     fn addressed(&self, t: &Task, note: Draft) -> Draft {
-        note.id(format!("note-{}", self.id)).about(About {
+        note.id(self.note_id()).about(About {
             step: Some(self.id.clone()),
             ..self.about(t)
         })
@@ -898,7 +901,10 @@ impl Dispatch {
                 .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
                 .await?;
             match done {
-                Delivery::Sent => j.row.routing.slot(slot).as_mut().unwrap().sent = true,
+                Delivery::Sent => {
+                    j.row.routing.slot(slot).as_mut().unwrap().sent = true;
+                    j.row.sent_back(&order);
+                }
                 Delivery::Pending => continue,
                 Delivery::Refused(why) => {
                     *j.row.routing.slot(slot) = None;

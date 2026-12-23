@@ -1,5 +1,5 @@
 //! Exercise the unit and each of its neighbours on the kit's hub in memory.
-use hgl_ai_coordinator::{Dispatch, Inbox, Notes, Worker};
+use hgl_ai_coordinator::{Dispatch, Inbox, Live, Notes, Worker};
 use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
@@ -1716,6 +1716,40 @@ async fn replay_after_a_task_switch_cannot_reserve_an_ended_ask() {
     }
 }
 
+/// A host file whose coordinator figures a test changes.
+struct HostFile(std::path::PathBuf);
+
+impl HostFile {
+    fn new(name: &str) -> Self {
+        let name = format!("coordinator-{}-{name}.toml", std::process::id());
+        let file = Self(std::env::temp_dir().join(name));
+        file.set("");
+        file
+    }
+    fn set(&self, tuning: &str) {
+        self.write(&format!(
+            "[coordinator]\nlanding = \"landing.toml\"\nbind_seconds = 30\n\
+             hub = {{ url = \"nats://hub:4222\", credential = \"hub.nk\" }}\n\
+             [coordinator.tuning]\n{tuning}\n"
+        ));
+    }
+    fn write(&self, text: &str) {
+        std::fs::write(&self.0, text).unwrap();
+    }
+    fn start(&self, d: Dispatch) -> Dispatch {
+        Dispatch {
+            tuning: Live::at(self.0.clone()),
+            ..d
+        }
+    }
+}
+
+impl Drop for HostFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[path = "contracts/landing.rs"]
 mod landing;
 #[path = "contracts/review.rs"]
@@ -1724,6 +1758,8 @@ mod review;
 mod room;
 #[path = "contracts/start_labels.rs"]
 mod start_labels;
+#[path = "contracts/step.rs"]
+mod step;
 #[path = "contracts/why.rs"]
 mod why;
 
