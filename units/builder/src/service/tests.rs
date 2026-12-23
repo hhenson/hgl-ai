@@ -1,6 +1,7 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
 mod askers;
+mod full_hub;
 mod hosts;
 #[cfg(feature = "integration")]
 mod serving;
@@ -279,8 +280,11 @@ async fn a_takeover_ends_the_writes_that_were_under_way() {
         matches!(late.downcast_ref(), Some(HubError::Conflict { .. })),
         "{late}"
     );
-    let failed = Some(anyhow::anyhow!("a build error"));
-    let late = first.recover(h.as_ref(), FIRST, failed).await.unwrap_err();
+    let failed = anyhow::anyhow!("a build error");
+    let late = first
+        .recover(h.as_ref(), FIRST, Some(&failed))
+        .await
+        .unwrap_err();
     assert_eq!(late.to_string(), "successor took over");
     assert!(first.lost(h.as_ref(), FIRST).await && !second.lost(h.as_ref(), FIRST).await);
     let row = get(h.as_ref(), FIRST).await.unwrap().value;
@@ -1403,7 +1407,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let (worker, task) = start(&h).await;
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
-        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s"});
+        "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
+        "result_retry":"15s","reply_kept":"30s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.

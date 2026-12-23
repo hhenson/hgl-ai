@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hgl_ai_kit::{
-    Answer, Draft, Hub, Reply, State, UtcClock,
+    Answer, Draft, Hub, HubError, Reply, Running, State, UtcClock,
     command::{Command, Ctx, Done},
     hub::nats::NatsHub,
     settings::{self, HubSettings},
@@ -159,20 +159,24 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     let mut ownership = worker.start(h.clone()).await?;
     // Deploy takes a new version only from an `up` with the boot that its agent read.
     let boot = way::boot().context("cannot read boot")?;
-    let mut running = Builder::service(h.clone())
-        .boot(boot, Some(&host))
-        .start(Builder::new(contracts, worker.clone()))
-        .await?;
+    let builder = Builder::new(contracts, worker.clone());
+    let start = || {
+        Builder::service(h.clone())
+            .boot(boot, Some(&host))
+            .start(builder.clone())
+    };
+    let mut running = Some(start().await?);
     worker.admit();
     let served: Result<()> = async {
         use futures::StreamExt;
         let mut control = h.doc_watch(&key).await?;
+        let requests = serve_requests(&worker, h.as_ref(), &mut running, start);
+        tokio::pin!(requests);
         loop {
             tokio::select! {
                 result = &mut ownership => { result??; break }
                 signal = tokio::signal::ctrl_c() => { signal?; break }
-                // Closing the runner's status channel wakes this wait.
-                _ = running.wait(|_| false) => bail!("the request service ended"),
+                ended = &mut requests => return ended,
                 update = control.next() => {
                     let d = update.context("control stream ended")??;
                     if d.value["state"] == "handover" || d.value["state"] == "retired" {
@@ -187,10 +191,13 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     if let Err(error) = worker.withdraw(h.as_ref()).await {
         tracing::warn!(%error, "the last sign of life stays until it is too old");
     }
-    let stopped = running.stop().await;
+    let stopped: Result<()> = match running {
+        Some(running) => running.stop().await.map_err(Into::into),
+        None => Ok(()),
+    };
     // Say so now: the exit waits for the running builds.
-    if let Err(error) = &stopped {
-        tracing::error!(%error, "the request service failed; exiting after the running builds");
+    if let Some(error) = served.as_ref().err().or(stopped.as_ref().err()) {
+        tracing::error!(%error, "the service failed; exiting after the running builds");
     }
     worker.quiesce();
     worker.drained().await;
@@ -202,6 +209,38 @@ async fn administer(h: Arc<dyn Hub>, cfg: Settings, cmd: &str, args: &[String]) 
     stopped?;
     served?;
     display(json!({"stopped":true}))
+}
+/// Serve requests until a failure that is not the hub's own. The hub, full or away, ends
+/// the kit's service at its first answer. Running builds can take hours, so the service
+/// starts again beside them, and the hub gives it the request again (hgl-ai#3940).
+async fn serve_requests<F>(
+    worker: &Worker,
+    h: &dyn Hub,
+    running: &mut Option<Running>,
+    start: impl Fn() -> F,
+) -> Result<()>
+where
+    F: Future<Output = hgl_ai_kit::hub::Result<Running>>,
+{
+    loop {
+        if let Some(service) = running.as_mut() {
+            // Closing the runner's status channel wakes this wait.
+            service.wait(|_| false).await;
+        }
+        let ended = match running.take() {
+            Some(service) => service.join().await,
+            None => start().await.map(|service| *running = Some(service)),
+        };
+        match ended {
+            Err(error @ HubError::Unreachable { .. }) => {
+                tracing::warn!(%error, "the request service ended, and is started again");
+                worker.result_pause(h).await;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(()) if running.is_none() => bail!("the request service ended"),
+            Ok(()) => tracing::info!("the request service runs again"),
+        }
+    }
 }
 // A builder that is down cannot be reached on its own host, so its peers can set its state.
 // A handover is for the successor on the same host only.
@@ -551,45 +590,53 @@ mod tests {
             assert!(boots.contains(&boot), "{boot} is not of {boots:?}");
         }
     }
-    /// hgl-ai#3027
+    /// hgl-ai#3027, hgl-ai#3940
     #[cfg(feature = "integration")]
     #[tokio::test(start_paused = true)]
-    async fn serve_ends_with_the_hub_error_that_ended_its_requests() {
-        for control in [None, Some("handover"), Some("retired")] {
-            let (hub, _) = hub();
+    async fn serve_goes_on_after_a_hub_error_that_ended_its_requests() {
+        for control_state in ["handover", "retired"] {
+            let (hub, clock) = hub();
             hub.unit("bridge", "bridge", true);
             let root = tempfile::tempdir().unwrap();
             let contracts = crate::integration::examples::Examples::new();
             let cfg = host_a(root.path(), &contracts);
             let builder = Arc::new(hub.connect("builder.host-a"));
             let service = administer(builder.clone(), cfg, "serve", &[]);
-            let ask = async {
-                hub.until(|h| h.stored().iter().any(|s| s.subject == "evt.builder.up"))
-                    .await;
-                if let Some(state) = control {
-                    builder
-                        .doc_create("doc.builder.control.host-a", json!({"state":state}))
-                        .await
-                        .unwrap();
-                    return;
-                }
-                hub.cut("ack:REQ/1", 0);
-                let bridge = hub.connect("bridge.host-a");
+            let bridge = hub.connect("bridge.host-a");
+            let ask = async || {
                 let draft = Draft::new(
                     "req.builder.log",
                     json!({"id":"20261218-163500-4c2a19","step":null}),
                 );
-                let until = bridge.clock().now() + chrono::Duration::seconds(30);
-                bridge.request(draft, until).await.unwrap();
+                let until = bridge.clock().now() + chrono::Duration::hours(30);
+                let answer = bridge.request(draft, until).await.unwrap();
+                assert!(matches!(answer, Answer::Reply(_)), "{answer:?}");
             };
-            let ended = tokio::join!(service, ask).0;
-            match control {
-                None => {
-                    let error = ended.err().unwrap().to_string();
-                    assert!(error.contains("ack:REQ/1"), "{error}");
+            let ups = |h: &hgl_ai_kit::hub::memory::MemoryHub| {
+                let stored = h.stored().into_iter();
+                stored.filter(|s| s.subject == "evt.builder.up").count()
+            };
+            let used = async {
+                hub.until(|h| ups(h) == 1).await;
+                hub.cut("ack:REQ/1", 0);
+                ask().await;
+                let time = async {
+                    loop {
+                        tokio::task::yield_now().await;
+                        clock.advance(chrono::Duration::seconds(15));
+                    }
+                };
+                tokio::select! {
+                    () = hub.until(|h| ups(h) == 2) => {}
+                    () = time => unreachable!(),
                 }
-                Some(_) => drop(ended.unwrap()),
-            }
+                ask().await;
+                builder
+                    .doc_create("doc.builder.control.host-a", json!({"state":control_state}))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(service, used).0.unwrap();
         }
     }
     #[tokio::test(start_paused = true)]
