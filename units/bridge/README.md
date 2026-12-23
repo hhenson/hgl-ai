@@ -427,6 +427,25 @@ The sender replays the saved drafts concurrently under their original
 IDs and identity. Only the current holder updates the seat. An
 uncertain outcome leaves the draft for recovery.
 
+### What a turn's relay serves
+
+`note_send.rs` takes `read`, `list` and `send` of `cmd.bridge.relay` (#3669).
+
+- `read` and `list` have one limit: `doc.rules.rules`, and what lies under
+  `doc.state.`, `doc.owner.thread.`, `doc.builder.build.`, `doc.tester.run.` and
+  `doc.rules.archive.`, the kept revisions of the rules. A prefix above one of
+  these is refused. A document that is not there is answered `missing`.
+- `version()` says which role may send which kind. `req.coordinator.again` is the
+  controller's alone.
+- A refusal gives the bridge's own reason in one line, masked and cut. An error of
+  the hub or of a library gives no detail.
+- A request with no answer gives `unknown` with its id. So does a build or test
+  request whose draft may be saved, since a replay may send it. An event that is
+  not confirmed gives its id in `error` alone.
+- `evt.roles.question` names its thread in `about.ask`. A `message` may go to a
+  question (`q-`) or to a conversation that the owner started (`c-`, #3867); `ask`
+  and `withdraw` name a question. A message leaves no ask open.
+
 The bridge checks encoded size before saving a role event in `events`
 alongside the ask. Identical sends by the same role and sender in one
 turn reuse the event ID while the ask is open, even after confirmation
