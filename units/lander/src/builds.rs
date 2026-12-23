@@ -526,14 +526,19 @@ impl Want<'_> {
                     "builder",
                     "steps",
                     "tests",
-                    "compared",
-                    "test_plan"
+                    "compared"
                 ]
                 .iter()
                 .all(|k| event[k] == doc[k]),
                 "event differs from record"
             );
         }
+        // A verdict states no plan. Its record can hold the build's.
+        ensure!(
+            b["test_plan"] == build.record["test_plan"] && v["test_plan"].is_null(),
+            "event differs from record"
+        );
+        repository::same_plan(&run.record, &build.record)?;
         pass.packed_inputs(h, self, b).await?;
         let mut builds = vec![&build.record, &build.original];
         let tested_id = string(&run.original["build"]);

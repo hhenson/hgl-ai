@@ -541,13 +541,17 @@ async fn answer_gate(
     run["recipe_rev"] = json!(recipe_rev(tests));
     if let Some(rows) = ran {
         run["steps"] = rows;
+        run["test_plan"] = built["test_plan"].clone();
     }
     if work == Work::TestsFail {
         run["status"] = json!("fail");
         run["steps"][0]["status"] = json!("fail");
     }
     let mut verdict = run.clone();
-    verdict.as_object_mut().unwrap().remove("asked");
+    // The tester's record has these, its verdict does not.
+    for k in ["asked", "test_plan"] {
+        verdict.as_object_mut().unwrap().remove(k);
+    }
     verdict["word"] = run["status"].clone();
     tester
         .doc_create(&format!("doc.tester.run.{run_id}"), run)

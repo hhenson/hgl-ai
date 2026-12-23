@@ -130,8 +130,18 @@ pub(super) fn may_be_empty(kind: &str, d: &Value) -> bool {
     !rows(d, "steps").is_empty() && (kind != BUILD || test_plan(d).is_some())
 }
 
+/// The tester's record can hold the plan that it was given.
+pub(super) fn same_plan(run: &Value, build: &Value) -> Result<()> {
+    ensure!(
+        run["test_plan"].is_null() || run["test_plan"] == build["test_plan"],
+        "the tests had the plan of another build"
+    );
+    Ok(())
+}
+
 /// The run did what its build names, and without a plan every step.
 pub(super) fn plan_agrees(run: &Value, build: &Value) -> Result<()> {
+    same_plan(run, build)?;
     let plan = test_plan(build);
     let by_path = plan.is_some_and(|p| p.iter().any(|row| !row["selection"].is_null()));
     ensure!(
