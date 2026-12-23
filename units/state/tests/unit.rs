@@ -2988,20 +2988,48 @@ async fn a_reopened_issue_is_queued_by_the_labels_it_kept() {
     assert!(get(&c, key).await.get("queue").is_none());
 }
 
-// The forge reports an open issue again when it starts. That is no reopen.
+// hgl-ai#3711: the coordinator starts no task whose row has `landed`.
 #[tokio::test]
-async fn an_issue_that_a_landing_left_open_is_not_queued_again() {
-    let (_, c) = context();
-    let p = Projector::default();
+async fn a_landed_issue_that_is_reopened_is_queued_with_no_landing() {
+    let landing = || {
+        let mut landed = example("evt.lander.landed.v1", "by-rules");
+        landed["env"]["about"]["repo"] = json!("hgl-ai");
+        landed["env"]["about"]["issue"] = json!(2385);
+        landed
+    };
+    let issue = |name| example("evt.forge.issue.v1", name);
     let key = "task.hgl-ai.2385";
-    apply(&p, &c, example("evt.forge.issue.v1", "labelled"), 1).await;
-    let mut landed = example("evt.lander.landed.v1", "by-rules");
-    landed["env"]["about"]["repo"] = json!("hgl-ai");
-    landed["env"]["about"]["issue"] = json!(2385);
-    apply(&p, &c, landed, 2).await;
-    assert_eq!(get(&c, key).await["landed"]["place"], 2);
-    apply(&p, &c, example("evt.forge.issue.v1", "opened"), 3).await;
-    assert!(get(&c, key).await.get("queue").is_none());
+    // The landing and the closure can come in either order. The forge states no
+    // closure of an issue that was closed and reopened while its adaptor was away.
+    for ends in [
+        vec![landing(), issue("closed")],
+        vec![issue("closed"), landing()],
+        vec![landing()],
+    ] {
+        let closed = ends.len() == 2;
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, issue("labelled"), 1).await;
+        let queue = get(&c, key).await["queue"].clone();
+        assert!(queue.is_object());
+        for (event, seq) in ends.into_iter().zip(2..) {
+            apply(&p, &c, event, seq).await;
+        }
+        let task = get(&c, key).await;
+        assert!(task["landed"].is_object());
+        assert_eq!(task.get("closed_at").is_some(), closed);
+        assert!(task.get("queue").is_none());
+        apply(&p, &c, issue("opened"), 4).await;
+        let task = get(&c, key).await;
+        assert!(task.get("landed").is_none() && task.get("closed_at").is_none());
+        assert_eq!(task["queue"], queue);
+        assert_eq!(task["state"]["name"], "QUEUED");
+        // The next landing counts as before.
+        apply(&p, &c, landing(), 5).await;
+        let task = get(&c, key).await;
+        assert_eq!(task["landed"]["place"], 5);
+        assert!(task.get("queue").is_none());
+    }
 }
 
 #[tokio::test]

@@ -17,6 +17,17 @@ A task is in the queue only with the label `ready`. `priority` only orders it
 (hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
+The reopen also removes `landed`, which tells of the task's present lifetime
+alone; the timeline keeps the landing (hgl-ai#3711). An opening after a landing
+is a reopen also with no closure between them, since the forge states none from
+while its adaptor was away. So the forge's override `read` of an issue that a
+landing left open queues it again, if its labels allow that. A restart of the
+service folds the stored rows again. That corrects issues reopened earlier, and
+can queue one left open by a landing that the forge stated as opened before
+hgl-ai#3716: close it, or take off `ready`.
+The description of `landed` in `doc.state.task.v3` does not yet say that a
+reopen removes it. That is a follow-up in a contracts change of its own: rule 1
+of `units/README.md` keeps a unit and the contracts out of one change.
 
 A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
