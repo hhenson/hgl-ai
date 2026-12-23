@@ -3442,7 +3442,7 @@ mod tests {
         let d = Dialect::Posix;
         let command = d.list("/w/src", name);
         assert!(command.contains(&format!("pattern={}", d.quote(name))));
-        assert!(command.contains("! -L") && command.contains("pwd -P"));
+        assert!(command.contains("[ -L \"$f\" ]") && command.contains("pwd -P"));
         assert!(d.cat("/w/src/out").contains("nofollow"));
         let d = Dialect::PowerShell;
         assert!(d.list("C:/w/src", name).contains("ReparsePoint"));
