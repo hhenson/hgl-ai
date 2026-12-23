@@ -41,7 +41,7 @@ fn clear(r: &mut Value) {
 async fn spent(n: u64, timed: bool) -> (Player, UnitToml, Ctx, Message) {
     let (p, unit, ctx, m) = setup().await;
     roomy(&p, n).await;
-    let now = p.clock.now();
+    let now = ctx.hub.clock().now();
     readings(&p, &ctx, |r| {
         if timed {
             r["exhaustion"] = json!([{"scope":"all","window":"5h",
