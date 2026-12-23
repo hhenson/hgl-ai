@@ -273,8 +273,8 @@ impl Dispatch {
         Ok(Ok(Vec::new()))
     }
 
-    /// When an open step is tried again, from now on.
-    fn step_due(&self, hub: &dyn Hub) -> Time {
+    /// When an open step, or a bind with no answer, is tried again from now on.
+    pub(super) fn step_due(&self, hub: &dyn Hub) -> Time {
         let seconds = self.tuning.get().step_retry_seconds as i64;
         hub.clock().now() + chrono::Duration::seconds(seconds)
     }
@@ -605,6 +605,7 @@ impl Dispatch {
         }
         rev = j.save(hub, Some(rev)).await?;
         again::set(&STEP, hub, &j.row.task, 0, None).await?;
+        self.bind_over(hub, &j.row.task).await?;
         Ok((outcome, rev))
     }
 

@@ -62,13 +62,33 @@ before it looks for more. A refusal is saved with the end of its step, and its
 `park` follows from there. The same event does not offer that task the room
 again: only a later one does.
 
+A bind that no bridge answers holds back no other task (#4239). Its outcome is
+not known, so the step or the review order stays open and keeps its place, and
+the event goes on with the other tasks. `doc.coordinator.binds` lists the task
+with the reason. A watcher publishes a `bind-again` decision when
+`step_retry_seconds` have passed, which the coordinator consumes to ask once
+more. Until then no event of another task asks for it. A `bound` event of that
+worker takes it up at once. An issue that is opened again waits in the same
+list while the bind of its earlier lifetime has no answer to its void.
+
+A host in that list takes no new task, so a silent bridge does not fill N. If no
+other account can take the task, its `park` says so with the word `hold`. Only
+an operator's `assign` can still pick such a host, if no other candidate fits. A
+review or a repeated request, whose task has its place, goes to another host if
+one can take it. Else it joins the list with no ask. The binds that wait for one
+host are asked for one at a time: no answer to one moves the others as well.
+Once the host answers, all of them are due, and the room is offered again.
+
+The health check `open-binds` names each such task and the host that gave no
+answer, and `why` shows each new try.
+
 The `park` of a refusal states what the task waits for in `for` (#3886):
 
 | `for` | Cause |
 | --- | --- |
 | `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
 | `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
-| `hold` | a dispatch hold |
+| `hold` | a dispatch hold, or a host whose bridge gives no answer to a bind |
 | `family` | no account of a family that may review, whatever stands against one |
 | `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
 
@@ -182,7 +202,7 @@ failures (hgl-ai#3833).
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
-| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
+| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
@@ -892,7 +912,7 @@ review plan (room for every review, by a reviewer who stays independent). The
 command prints what was set aside, from the kit's record of the request, and
 the decision's reason names it too. Where N is full, the repository cap is not
 looked at. The candidate with the fewest against it is taken, then the order
-of the mix. The task counts toward N from then on. A step that binds needs a
+of the mix. One on a host whose bridge does not answer a bind comes last. The task counts toward N from then on. A step that binds needs a
 class, and an account and model that the mix offers: for that class, or for
 any class if `--model` names the model.
 
