@@ -103,6 +103,31 @@ async fn helpers_left_after_a_clean_exit_are_reaped() {
     assert!(!alive(pids(&f)[0]));
 }
 
+/// A helper that a run ended is a zombie until init collects it, and it answers signal 0
+/// until then (hgl-ai#3479).
+#[test]
+fn one_that_ended_and_is_not_collected_is_not_alive() {
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = i32::try_from(child.id()).unwrap();
+    assert!(alive(pid));
+    drop(child.stdin.take());
+    // SAFETY: a zeroed siginfo_t is valid and waitid only writes it; WNOWAIT leaves the
+    // child to be collected below.
+    let ended = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags)
+    };
+    assert_eq!(ended, 0);
+    // SAFETY: signal 0 checks existence only.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+    assert!(!alive(pid));
+    child.wait().unwrap();
+}
+
 #[tokio::test]
 async fn spawn_failures_that_a_retry_cannot_fix() {
     let d = OwnedDir::new("kit-proc").unwrap();

@@ -582,6 +582,11 @@ mod imp {
         Some((state, ppid, pgrp))
     }
 
+    /// Whether `pid` is a zombie or gone.
+    pub(super) fn ended(pid: i32) -> bool {
+        stat(pid).is_none_or(|(s, _, _)| s == 'Z' || s == 'X')
+    }
+
     /// Whether `needle` is in the environment of `pid`; the error where the kernel does
     /// not let this process read it. One that has gone has none.
     fn has_env(pid: i32, needle: &[u8]) -> std::io::Result<bool> {
@@ -656,6 +661,20 @@ mod imp {
         None
     }
 
+    /// Whether `pid` is a zombie or gone.
+    pub(super) fn ended(pid: i32) -> bool {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // The argument 1 makes the call answer for a zombie too.
+        // SAFETY: `info` has room for `size` bytes, and any bytes are a valid value of it.
+        let (n, info) = unsafe {
+            let to = info.as_mut_ptr().cast();
+            let n = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 1, to, size);
+            (n, info.assume_init())
+        };
+        n != size || info.pbi_status == libc::SZOMB
+    }
+
     pub fn signal(t: &TreeId, sig: libc::c_int) {
         signal_group(t, sig);
     }
@@ -664,18 +683,9 @@ mod imp {
 /// Whether `pid` is a live process, not a zombie: what the tests check after a reap.
 pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 checks existence only.
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        return false;
-    }
-    if cfg!(target_os = "linux") {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-            s.rfind(')')
-                .and_then(|i| s[i + 1..].split_whitespace().next())
-                .is_some_and(|st| st != "Z" && st != "X")
-        })
-    } else {
-        true
-    }
+    let answers = unsafe { libc::kill(pid, 0) } == 0;
+    // A zombie answers too, until its parent collects it.
+    answers && !imp::ended(pid)
 }
 
 enum Line {
