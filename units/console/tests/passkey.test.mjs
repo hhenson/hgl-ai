@@ -99,6 +99,36 @@ test("by a known passkey the tab brings the ticket, until it has registered one"
   assert.equal(gone.pop(), "/signin");
 });
 
+test("a browser that keeps no site data is told so, before it has a session", async () => {
+  const kept = globalThis.localStorage;
+  const refuse = () => { throw new Error("The operation is insecure."); };
+  const refusing = { getItem: refuse, setItem: refuse, removeItem: refuse };
+  const forgetting = { getItem: () => null, setItem() {}, removeItem() {} };
+  for (const none of [refusing, forgetting]) {
+    globalThis.localStorage = none;
+    for (const id of ["passkey-signin", "passkey-register"]) {
+      const [button, status] = [Object.assign(element(), { dataset: { ticket: "t3" } }), element()];
+      await open({ [id]: button, "auth-status": status });
+      const before = asked.length;
+      await press(button);
+      assert.match(status.textContent, /^Not signed in: the browser must keep site data for this page\./);
+      assert.deepEqual([asked.length, button.disabled, gone.length], [before, false, 0]);
+    }
+  }
+  globalThis.localStorage = kept;
+  assert.equal(key(), "k3");
+});
+
+test("an answer without a page key is not kept as one", async () => {
+  const [button, status] = [element(), element()];
+  await open({ "passkey-signin": button, "auth-status": status });
+  answers.push([200, { publicKey: { challenge: "AQI" } }], [200, { redirect: "/" }]);
+  await press(button);
+  assert.match(status.textContent, /has no page key/);
+  assert.deepEqual([key(), gone.length], ["k3", 0]);
+  assert.equal(localStorage.getItem("hgl_v3_probe"), null);
+});
+
 test("the list of passkeys is asked for with the key", async () => {
   const [passkeys, status] = [element(), element()];
   const row = (id, in_use) => ({ id, in_use, added_at: "then", last_used: null });
