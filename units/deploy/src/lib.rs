@@ -4,6 +4,7 @@ pub mod agent;
 mod end;
 pub mod limits;
 pub mod local;
+mod marker;
 mod proof;
 pub mod proto;
 mod prune;

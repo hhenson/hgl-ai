@@ -38,6 +38,8 @@ mod inputs;
 mod landings;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/marker.rs"]
+mod marker;
 #[path = "roll/overrides.rs"]
 mod overrides;
 #[path = "roll/platforms.rs"]
@@ -539,6 +541,8 @@ struct Fake {
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
+    // The agent still runs the program that this helper replaced.
+    replaced: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
 }
@@ -562,6 +566,7 @@ impl Fake {
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
+            replaced: false,
             unsettled: Mutex::new(0),
         }
     }
@@ -630,6 +635,9 @@ impl Helper for Fake {
     }
     fn install_in_flight(&self) -> Result<bool> {
         Ok(self.busy)
+    }
+    fn runs_here(&self) -> bool {
+        !self.replaced
     }
     async fn rollback(&self) -> Result<()> {
         self.log("rollback");
