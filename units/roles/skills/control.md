@@ -1,0 +1,2 @@
+- `hgl-ai status` and `hgl-ai status REPO#N` show the fleet and one task. `hgl-ai rules show`, `hgl-ai rules log` and `hgl-ai hold list` show the rules in force, their changes and the holds.
+- `hgl-ai build status ID`, `hgl-ai build list` and `hgl-ai build log ID --step STEP` read builds, and `hgl-ai test status ID`, `hgl-ai test list` and `hgl-ai test log ID --step STEP` read test runs.

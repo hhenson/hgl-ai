@@ -7,8 +7,8 @@ use std::{
     thread,
 };
 
-const TOKEN: &str = "0123456789abcdef";
-const ARGS: [&str; 4] = ["--request", "request", "--json", "--prepared-v1"];
+pub const TOKEN: &str = "0123456789abcdef";
+pub const ARGS: [&str; 4] = ["--request", "request", "--json", "--prepared-v1"];
 const FIRST: &str = "20261219T100000Z-host-a-impl-demo-12-1-1";
 const SECOND: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 const THIRD: &str = "20261219T120000Z-host-a-impl-demo-12-1-3";
@@ -26,7 +26,7 @@ impl Asking {
     }
 }
 
-fn accept(p: &Value) -> Option<String> {
+pub fn accept(p: &Value) -> Option<String> {
     let mut yes = p.clone();
     yes.as_object_mut().unwrap().remove("checkpoint");
     yes["start"] = json!("evt-start");
@@ -41,7 +41,10 @@ fn refuse(p: &Value) -> Option<String> {
 }
 
 /// Answer the one request of a connection; none where the role has ended.
-fn serve(listener: &TcpListener, reply: impl FnOnce(&Value) -> Option<String>) -> Option<Value> {
+pub fn serve(
+    listener: &TcpListener,
+    reply: impl FnOnce(&Value) -> Option<String>,
+) -> Option<Value> {
     let (mut stream, _) = listener.accept().unwrap();
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -61,7 +64,7 @@ fn serve(listener: &TcpListener, reply: impl FnOnce(&Value) -> Option<String>) -
 }
 
 impl Fixture {
-    fn bound_command(&self, req: &Value, listener: &TcpListener) -> Command {
+    pub fn bound_command(&self, req: &Value, listener: &TcpListener) -> Command {
         let from = self.command(req);
         let mut cmd = Command::new(program());
         for (key, value) in from.get_envs() {
@@ -218,6 +221,8 @@ fn a_writer_states_its_start_before_it_does_anything() {
     assert!(!f.root.join("leaked").exists());
     let env = fs::read_to_string(f.src.parent().unwrap().join("env")).unwrap();
     assert!(env.contains("HGL_AI_NOTE_TOKEN=") && !env.contains(TOKEN));
+    // A worker does not reach the hub.
+    assert!(!env.contains("HGL_AI_RELAY"));
 }
 
 #[test]

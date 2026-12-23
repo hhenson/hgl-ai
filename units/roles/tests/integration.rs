@@ -20,6 +20,7 @@ mod ended;
 mod main_moved;
 mod platform;
 mod prepared;
+mod relay;
 mod review;
 
 #[path = "support/inputs.rs"]
