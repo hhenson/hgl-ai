@@ -76,6 +76,10 @@ impl Fixture {
     }
 }
 
+/// How a turn reads main, and how a push reads its branch.
+const MAIN: &str = "ls-remote origin refs/heads/main";
+const BRANCH: &str = "ls-remote origin refs/heads/q12-fix";
+
 fn owed(mut req: Value) -> Value {
     req["owed"] = json!({"turn":"evt-first"});
     req["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
@@ -84,9 +88,13 @@ fn owed(mut req: Value) -> Value {
 
 #[test]
 fn an_end_while_the_round_end_waits_on_the_forge_leaves_it_owed_once() {
-    for on in ["ls-remote", "push"] {
+    // A turn with another note reads main only for its Ready build.
+    for (req, on, owed_on) in [
+        (assign(), BRANCH, BRANCH),
+        (assign(), "push", "push"),
+        (main_moved::said(), MAIN, BRANCH),
+    ] {
         let f = Fixture::new();
-        let req = assign();
         let r = f.ended_at(&req, on);
         let head = f.head();
         assert_eq!(r["round_end"]["head"], head, "{r}");
@@ -99,7 +107,7 @@ fn an_end_while_the_round_end_waits_on_the_forge_leaves_it_owed_once() {
         assert_eq!(f.free.runs().len(), 1);
 
         // An end in the owed round end starts no model.
-        let again = f.ended_at(&owed(req.clone()), on);
+        let again = f.ended_at(&owed(req.clone()), owed_on);
         assert_eq!(again["owed_end"]["head"], head, "{again}");
         assert_eq!(again["owed_end"]["pushed"], false);
         assert_eq!(f.run.runs().len(), 1);
@@ -114,6 +122,17 @@ fn an_end_while_the_round_end_waits_on_the_forge_leaves_it_owed_once() {
         let forge = f.git.run(&f.forge, ["rev-parse", "q12-fix"]).unwrap();
         assert_eq!(forge.trim(), head);
     }
+}
+
+#[test]
+fn an_end_while_the_start_reads_main_launches_nothing() {
+    let f = Fixture::new();
+    let head = f.head();
+    let r = f.ended_at(&assign(), MAIN);
+    f.pushed(&r);
+    assert_eq!(f.head(), head);
+    assert!(f.cap.runs().is_empty() && f.run.runs().is_empty());
+    assert_eq!(f.turn(&assign())["outcome"], "clean");
 }
 
 #[test]
