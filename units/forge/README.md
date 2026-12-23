@@ -310,7 +310,7 @@ last, with the issue once the binding is verified:
 - after any other delivery about the PR, a Ready, the scan at the start and
   every `every_s`, if a field changed. Forgejo sends no webhook for a commit
   status, so a change of the hosted checks shows only after that time.
-- once for each explicit `read`.
+- once for each explicit `read`, also if several wait at the same time.
 
 One worker makes the reads, so the read comes shortly after the event that led to
 it. The reviews, threads, comments and commit statuses are read first. Then,

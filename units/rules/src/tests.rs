@@ -791,6 +791,38 @@ async fn hold_clears_are_recorded_as_an_unset_of_what_they_clear() {
     service.stop().await.unwrap();
 }
 
+/// Rules, where each request comes from the controller's seat.
+struct FromController;
+#[async_trait::async_trait]
+impl Unit for FromController {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        Rules.request(ctx, &controller(m.clone())).await
+    }
+}
+
+#[tokio::test]
+async fn hold_set_answers_with_the_hold_as_recorded() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let hub = Arc::new(bus.connect("rules"));
+    store::apply(hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let service = Service::new("rules", "0", hub)
+        .start(FromController)
+        .await
+        .unwrap();
+    let args = ["hold", "set", "--all", "--reason", "disk", "--by", "deploy"].map(String::from);
+    let done = command::run(&bus.connect("operator"), &args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["by"], "control");
+    assert!(done.text.contains("(by control at "), "{}", done.text);
+    let holds = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(holds, json!([done.value]));
+    service.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_clear_goes_on_past_another_writers_change() {
     let (bus, ctx) = fixture();
