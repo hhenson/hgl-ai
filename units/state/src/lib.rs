@@ -1,6 +1,7 @@
 //! State is a single writer. The stream position orders all folds, including
 //! a delivery restored by unskip. There is no subscription to NOTE.
 pub mod command;
+mod days;
 mod delivery;
 mod fleet;
 mod pipeline;
@@ -602,6 +603,7 @@ struct Picture {
     threads: BTreeMap<Task, thread::Thread>,
     running: BTreeMap<(String, String), Task>,
     usual: usual::Usual,
+    days: days::Days,
 }
 fn turn_key(e: &Event) -> TurnKey {
     (fleet::address(&e.b["seat"]), text(&e.b["id"]).into())
@@ -935,6 +937,15 @@ impl Picture {
                     .fold(&t, e, &mut changes);
             }
         }
+        // After the tasks: a landing's line has its task's words as of now.
+        let landed = (e.kind == "evt.lander.landed")
+            .then(|| e.task().or_else(|| self.table.link(&e.pr()?).cloned()))
+            .flatten();
+        let words = landed.as_ref().and_then(|t| {
+            let headline = self.work.get(t).and_then(tasks::Work::headline);
+            headline.or_else(|| self.threads.get(t)?.title())
+        });
+        self.days.fold(e, landed.clone(), words);
         if !e.admitted.is_empty() && self.fleet.current(e) {
             self.reserve_notes(e);
         }
@@ -954,11 +965,13 @@ impl Picture {
         Ok(true)
     }
     // After a live event, and once at the end of a replay.
-    fn publish_usual(&mut self) -> Result<()> {
-        for (key, doc) in self.usual.documents() {
+    fn publish_summaries(&mut self) -> Result<()> {
+        let usual = self.usual.documents().into_iter().map(|d| ("usual", d));
+        let days = self.days.documents().into_iter().map(|d| ("day", d));
+        for (kind, (key, doc)) in usual.chain(days) {
             ensure!(
-                schema::accepts("doc.state.usual.v1", &doc),
-                "invalid usual projection"
+                schema::accepts(&format!("doc.state.{kind}.v1"), &doc),
+                "invalid {kind} projection"
             );
             self.publish(key, doc);
         }
@@ -1142,7 +1155,7 @@ async fn replay(
             ..Default::default()
         };
     }
-    picture.publish_usual()?;
+    picture.publish_summaries()?;
     if before.is_none() {
         repair_partial(hub, picture, &excluded).await?;
     }
@@ -1160,7 +1173,7 @@ async fn repair_partial(
 ) -> Result<()> {
     let last_excluded = excluded.values().max_by_key(|v| v["place"].as_u64());
     for kind in [
-        "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual",
+        "thread", "timeline", "task", "pr", "seat", "host", "unit", "usual", "day",
     ] {
         // A more precise PR link can move a review and its comments even
         // when no event was skipped. Retire obsolete parts in the same pass.
@@ -1169,7 +1182,7 @@ async fn repair_partial(
             continue;
         }
         for key in hub.doc_keys(&format!("doc.state.{kind}.")).await? {
-            if picture.docs.contains_key(&key) {
+            if picture.docs.contains_key(&key) || days::past(&key, hub.clock().now()) {
                 continue;
             }
             let Some(old) = hub.doc_get(&key).await? else {
@@ -1194,6 +1207,7 @@ async fn repair_partial(
                     "host" => &["host"],
                     "unit" => &["unit"],
                     "usual" => &["repo"],
+                    "day" => &["day"],
                     "pr" => &["repo", "number", "head"],
                     "seat" => &[
                         "parts", "role", "runtime", "model", "family", "binding", "task",
@@ -1203,6 +1217,7 @@ async fn repair_partial(
             );
             match kind {
                 "timeline" | "usual" => v["rows"] = json!([]),
+                "day" => v["lines"] = json!([]),
                 "pr" => v["closed"] = json!(true),
                 "seat" => v["state"] = json!("cleared"),
                 _ => {}
@@ -1231,6 +1246,13 @@ async fn publish(hub: &dyn Hub, picture: &mut Picture) -> Result<()> {
         check_writer(hub, picture.writer).await?;
         match old {
             Some(old) if old.value == *new => continue,
+            // Its events can be gone. Only one that is new to it changes it.
+            Some(old)
+                if days::past(k, hub.clock().now())
+                    && old.value["folded"]["place"].as_u64() >= new["folded"]["place"].as_u64() =>
+            {
+                continue;
+            }
             Some(old) => {
                 ensure!(
                     old.value["folded"]["place"].as_u64() <= Some(picture.through),
@@ -1310,7 +1332,7 @@ impl Projector {
                     p.fold(hub, &mut e).await?,
                     "NOTE evidence changed after validation"
                 );
-                p.publish_usual()?;
+                p.publish_summaries()?;
                 p
             }
             _ => restore(hub, Some(msg.place.seq)).await?,
