@@ -9,6 +9,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 /// What a landing's own note says of it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -215,6 +216,20 @@ fn landed(b: &Value, about: &About) -> Result<()> {
         crate::schema::accepts("evt.lander.landed.v1", owner.as_ref().unwrap_or(b)),
         "invalid landing"
     );
+    // One distinct original receipt for each stage of the path, as in the
+    // lander's valid_success. The body's schema cannot say it.
+    if let Some(review) = b.get("review") {
+        let stages = review["stages"].as_array().context("missing stages")?;
+        let (mut names, mut receipts) = (BTreeSet::new(), BTreeSet::new());
+        ensure!(
+            !stages.is_empty()
+                && stages.iter().all(|s| {
+                    s["stage"].as_str().is_some_and(|n| names.insert(n))
+                        && s["seq"].as_u64().is_some_and(|n| receipts.insert(n))
+                }),
+            "inconsistent landing review"
+        );
+    }
     Ok(())
 }
 

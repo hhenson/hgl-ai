@@ -256,7 +256,8 @@ for runtime evidence that receipt readers can authenticate.
 
 A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
-alone and names each original receipt's EVT place.
+alone and names each original receipt's EVT place. It has at least one stage,
+and no two stages share a name or a receipt.
 The mark `followed` is read in the shape of `owner`. The line `followed` of
 a repository in the landing settings is read, and changes nothing until #3110.
 
