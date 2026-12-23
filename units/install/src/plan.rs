@@ -13,6 +13,7 @@ use hgl_ai_kit::{
 
 use crate::{
     Mode, Profile,
+    change::Change,
     hub::{self, Keys, Missing},
     managed::Managed,
 };
@@ -330,10 +331,36 @@ struct Plan {
     files: Vec<(PathBuf, String)>,
     dirs: Vec<PathBuf>,
     config_changed: bool,
-    /// The change only adds keys, which the running hub takes by a reload.
-    joins: bool,
+    /// What differs from the configuration in force. A running hub takes what only adds
+    /// by a reload.
+    change: Change,
     old: Option<String>,
     journal: Option<String>,
+}
+
+/// What an instance is bound to for good, in the order of its record. Another address,
+/// place or user is another instance.
+const BOUND: [&str; 8] = [
+    "uid", "machine", "host", "home", "listen", "client", "local", "monitor",
+];
+
+/// Which of these a profile gives otherwise than the record of the instance.
+fn others(record: &str, binding: &str) -> String {
+    let words = |text: &str| -> Vec<String> {
+        let line = text.lines().next().unwrap_or_default();
+        let words = line.trim_start_matches("# hgl-v3 ").split(' ');
+        words.map(str::to_owned).collect()
+    };
+    let (record, binding) = (words(record), words(binding));
+    if record.len() != BOUND.len() {
+        return String::new();
+    }
+    let pairs = BOUND.iter().zip(record.iter().zip(&binding));
+    let named: Vec<_> = pairs
+        .filter(|(_, (is, asked))| is != asked)
+        .map(|(what, (is, asked))| format!("{what} is {is} here and {asked} in the profile"))
+        .collect();
+    format!(": {}", named.join(", "))
 }
 
 /// The administrator's connection to the hub that is installed here.
@@ -373,6 +400,13 @@ pub fn buckets(home: &Path) -> Result<String> {
     // The accounts of a hub from before the record name more than buckets.
     let held = with_buckets(&layout).filter(|u| held.contains(*u));
     Ok(bucket_record(&admin, &held.cloned().collect()))
+}
+
+/// The generation of the configuration that is in force here ([`hub::text_generation`]).
+pub fn text_generation(home: &Path) -> Result<String> {
+    let managed = Managed::new(home, unsafe { libc::geteuid() });
+    let conf = managed.read(&home.join(".local/share/hgl-v3/nats/nats.conf"))?;
+    hub::text_generation(&conf.context("this user has no v3 hub")?)
 }
 
 /// The generation and the profile of the hub that is installed here, from its
@@ -481,7 +515,8 @@ impl Plan {
             );
             ensure!(
                 text.starts_with(&binding),
-                "profile does not own this instance"
+                "profile does not own this instance{}",
+                others(text, &binding)
             );
             let key = Credential::parse(text).map_err(|_| anyhow::anyhow!("invalid admin key"))?;
             ensure!(
@@ -693,12 +728,17 @@ impl Plan {
             apart,
         };
         let conf = keys.render(layout, p, root)?;
-        let joined = match &old {
-            Some(old) => hub::joined(old, &conf)?,
-            None => None,
+        let (conf, change) = match &old {
+            Some(old) => {
+                // The last of several names is of a file that no server has read, unless
+                // it is still the one in force.
+                let names: Vec<_> = journal.iter().flat_map(|names| names.lines()).collect();
+                let earlier = names.split_last().map(|(_, earlier)| earlier);
+                let next = hub::next(old, &conf, earlier.unwrap_or_default())?;
+                (next.conf, next.change)
+            }
+            None => (conf, Change::default()),
         };
-        let joins = joined.is_some();
-        let conf = joined.unwrap_or(conf);
         let config_changed = old.as_deref() != Some(&conf);
         let base = root.parent().unwrap();
         let mut dirs = Vec::new();
@@ -787,7 +827,7 @@ impl Plan {
             files,
             dirs,
             config_changed,
-            joins,
+            change,
             old,
             journal,
         })
@@ -795,26 +835,37 @@ impl Plan {
 
     /// Whether the server that runs as `running` still has to read its
     /// configuration again. A server of this name was started with the file, or
-    /// with one that had fewer keys. The journal then names it twice, until it
-    /// has shown that it knows them all.
+    /// with one that had less. The journal then names it twice, until it has read
+    /// the file and shown that it knows every key.
     fn reloads(&self, running: Option<&str>, name: &str) -> bool {
         let unread = || {
             let names = self.journal.as_deref().unwrap_or_default();
             names.lines().eq([name, name])
         };
-        running == Some(name) && ((self.joins && self.config_changed) || unread())
+        running == Some(name) && (self.config_changed || unread())
     }
 
-    /// Whether all it writes, beside the configuration, are keys and the
-    /// definitions of services.
-    fn only_joins(&self, paths: &Paths) -> bool {
+    /// What the services that run have to stop for, by name. `running` is the hub's name
+    /// and `name` that of the file: what only adds needs a reload at most.
+    fn needs_a_stop(&self, paths: &Paths, running: Option<&str>, name: &str) -> Vec<String> {
+        let mut why = self.change.reasons();
+        match running {
+            None => why.push("the hub does not run".into()),
+            Some(running) if running != name && self.change.only_adds() => {
+                why.push("an earlier change still waits for a restart of the hub".into())
+            }
+            Some(_) => {}
+        }
+        let hosts = self.retiring.iter().map(|intent| &intent.host);
+        why.extend(hosts.map(|host| format!("the host {host} is removed")));
         let creds = paths.root.join("credentials");
-        self.dirs.is_empty()
-            && self.adding.is_empty()
-            && self.retiring.is_empty()
-            && self.files.iter().all(|(path, _)| {
-                path.parent() == Some(&creds) || services().any(|role| *path == paths.unit(role))
-            })
+        let joins = |path: &Path| {
+            path.parent() == Some(&creds) || services().any(|role| *path == paths.unit(role))
+        };
+        let files = self.files.iter().map(|(path, _)| path);
+        let missing = files.filter(|path| !joins(path)).chain(&self.dirs);
+        why.extend(missing.map(|path| format!("{} is not there", path.display())));
+        why
     }
 
     fn accepts(&self, running: &str) -> Result<()> {
@@ -1002,16 +1053,22 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
             && !plan.config_changed
             && current
             && plan.adding.is_empty();
+        let why = plan.needs_a_stop(&paths, before.as_deref(), &name);
         ensure!(
-            unchanged || (reload && mode != Mode::Verify && plan.only_joins(&paths)),
-            "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first",
-            busy.join(", ")
+            why.is_empty(),
+            "the hub's settings must change while these v3 services run or are enabled: {}. Stop and disable them first, since {}",
+            busy.join(", "),
+            why.join(". Also ")
+        );
+        ensure!(
+            unchanged || mode != Mode::Verify,
+            "the hub has yet to take all of this profile: run install apply. No v3 service has to stop for it"
         );
         report!("applications left as they are: {}", busy.join(", "));
     }
     if reload {
         report!(
-            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds) and asks every {} ms (reload_check_ms)",
+            "the hub takes this change by a reload, without a restart. Apply waits up to {} s for it (reload_seconds) and asks every {} ms (reload_check_ms)",
             p.reload_seconds,
             p.reload_check_ms
         );
@@ -1046,11 +1103,16 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     "service changed before activation"
                 );
                 if reload {
-                    let before = host.loaded()?;
-                    host.control(&["kill", "--signal=HUP", SERVICE])?;
-                    let read = || Ok(host.loaded()? != before);
-                    let (seconds, ms) = (p.reload_seconds, p.reload_check_ms);
-                    plan.keys.known(&host.url(), seconds, ms, read).await?;
+                    // NATS 2.15.3 serves an account that a reload brings only from the next
+                    // reload on: until then its requests to the hub reach nobody. A run that
+                    // goes on after another cannot see which are new, so it is always twice.
+                    for _ in 0..2 {
+                        let before = host.loaded()?;
+                        host.control(&["kill", "--signal=HUP", SERVICE])?;
+                        let read = || Ok(host.loaded()? != before);
+                        let (seconds, ms) = (p.reload_seconds, p.reload_check_ms);
+                        plan.keys.known(&host.url(), seconds, ms, read).await?;
+                    }
                 } else {
                     host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
                 }
