@@ -199,14 +199,24 @@ pub fn check_build(r: &Value, b: &Value) -> Result<()> {
     // event for a role always names one. A saved record can leave out `about`.
     let task = &request["env"]["about"];
     let about = &r["about"];
+    let body = &request["body"];
     ensure!(
         r["repo"] == task["repo"]
-            && (about.is_null() || ["repo", "issue"].iter().all(|k| about[k] == task[k])),
+            && [about, body]
+                .iter()
+                .all(|v| v.is_null() || ["repo", "issue"].iter().all(|k| v[k] == task[k])),
         "build is for another task"
+    );
+    // Only a custom build can be of a probe on top of the task's head.
+    let head = &body["head"];
+    ensure!(
+        head.is_string()
+            && [&b["head"], &r["head"]].iter().all(|h| *h == head)
+            && (body["purpose"] == "custom" || task["head"].is_null() || task["head"] == *head),
+        "build is of another commit"
     );
     // A run of anything else would answer an ask that it did not carry out.
     let times = crate::plan::times(&event["times"])?;
-    let body = &request["body"];
     for own in [b, body] {
         ensure!(
             event["steps"] == own["test"]["steps"]
@@ -361,6 +371,13 @@ mod tests {
             ("/asked/request/env/seat_parts", seat),
             ("/asked/request/env/about/issue", json!(8)),
             ("/asked/request/env/about/repo", json!("other")),
+            ("/asked/request/env/about/head", json!("c".repeat(40))),
+            ("/asked/request/body/issue", json!(8)),
+            ("/asked/request/body/issue", Value::Null),
+            ("/asked/request/body/repo", json!("other")),
+            ("/asked/request/body/head", json!("other")),
+            ("/asked/request/body/head", Value::Null),
+            ("/head", json!("other")),
             ("/asked/request/env/id", json!("ask-other")),
             ("/asked/request/env/kind", json!("req.tester.run")),
             ("/asked/request/body/purpose", json!("iterate")),
@@ -373,6 +390,18 @@ mod tests {
             b.pointer_mut(parent).unwrap()[key] = v;
             assert!(check_build(&run, &b).is_err(), "{at}");
         }
+        // The task can leave out its head. The run is of the one asked for.
+        let mut b = good.clone();
+        let task = b.pointer_mut("/asked/request/env/about").unwrap();
+        task.as_object_mut().unwrap().remove("head");
+        check_build(&run, &b).unwrap();
+        // The build and its event agree on a commit that nobody asked for.
+        let mut moved = run.clone();
+        for v in [&mut moved, &mut b] {
+            v["head"] = "other".into();
+        }
+        let e = check_build(&moved, &b).unwrap_err().to_string();
+        assert_eq!(e, "build is of another commit");
         // The body is no substitute for a stamp that is not there.
         let mut b = good;
         b["asked"]["request"]["env"]["seat_parts"] = Value::Null;
@@ -399,7 +428,10 @@ mod tests {
             own["for"] = event["for"].clone();
         }
         run["about"] = json!({"repo":"x","issue":7});
-        good["asked"]["request"]["env"]["about"] = run["about"].clone();
+        good["asked"]["request"]["body"]["repo"] = "x".into();
+        // A probe is a commit on top of the task's head.
+        good["asked"]["request"]["env"]["about"] =
+            json!({"repo":"x","issue":7,"head":"c".repeat(40)});
         // The record can leave out the build under test. No run starts so.
         assert!(check_build(&run, &good).is_err());
         run["for"] = event["for"].clone();

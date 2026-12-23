@@ -817,6 +817,44 @@ async fn run_recovers_lost_build_read_and_ambiguous_create_once() {
     server.abort();
 }
 
+/// The night's suites are asked for by kind, so the start names no test.
+#[tokio::test]
+async fn a_night_asked_for_twice_starts_with_its_count() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let cases = [(None, 1), (Some(json!(2)), 2), (Some(json!(2.0)), 2)];
+    for (i, (times, runs)) in cases.into_iter().enumerate() {
+        let mut req = fixture(&p, RUN, "nightly.json");
+        req["env"]["id"] = format!("night-{i}").into();
+        req["body"]["id"] = format!("20261219-090000-4d5e6{i}").into();
+        req["body"]["repo"] = "demo".into();
+        req["body"]["build"] = built["body"]["id"].clone();
+        if let Some(times) = &times {
+            req["body"]["times"] = times.clone();
+        }
+        let reply = ask(&mut p, &mut service, RUN, &req).await;
+        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        w.drained().await;
+        let mut starts = events(&p, "evt.tester.run");
+        starts.retain(|m| m.body["event"] == "started");
+        assert_eq!(starts.len(), i + 1);
+        let start = &starts[i].body;
+        assert_eq!(start.get("times"), times.map(|_| json!(2)).as_ref());
+        assert!(start.get("tests").is_none());
+        let verdicts = events(&p, "evt.tester.verdict");
+        assert_eq!(verdicts[i].body["tests"]["passed"], runs);
+    }
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
 #[tokio::test]
 async fn lost_read_at_deadline_does_not_create_a_run() {
     let e = Examples::new();

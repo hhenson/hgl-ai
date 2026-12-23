@@ -45,10 +45,12 @@ a worker or topic by its parts (`notify_parts`), never by a rendered name.
 Gate, release, artifact and night runs have no asker. A build event is
 read by the version it carries and must restate its build's request: the
 seat, the ask, the task, the named tests, how often they run and the build
-under test (`for`). The request must also be for the unit that was
-built. One that does not, that names a test twice or none, whose build
-record is missing or invalid, or that leaves no space for a result in a
-hub message, is refused: it starts no run and holds up no later event.
+under test (`for`). The request must also be for the unit and the commit
+that were built. Only a custom build's commit can differ from its task's
+head, as a probe on top of it. An event that does not, that names a test
+twice or none, whose build record is missing or invalid, or that leaves no
+space for a result in a hub message, is refused: it starts no run and holds
+up no later event.
 While the build record cannot be reached, the kit gives the event again
 and takes requests. The start event names the asker. A completed run
 sends `note.test` once, as `test-RUN` with the original ask in
@@ -169,9 +171,11 @@ service reads both again before each use, so a change needs no restart. A
 value out of range, or a file that does not load, keeps the last good ones.
 The service's own `health` shows the values in force, and the log has each
 change. `resources.step_min_jobs` (0 to 1024, default 2) is the least jobs
-of a step whose recipe sets no `min_jobs`, while memory allows. The tester
-logs the value at its start, and a restart applies a change. `HGL_AI_CAP`
-selects the cap program.
+of a step whose recipe sets no `min_jobs`, while memory allows. A value out
+of range stops the start. The tester logs the value at its start if
+`resources.concurrency` is set, and a restart applies a change. On macOS a
+step gets its session's fixed share of the cores, or its recipe's `min_jobs`
+where that is more. `HGL_AI_CAP` selects the cap program.
 A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;

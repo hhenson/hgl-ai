@@ -313,15 +313,30 @@ async fn an_event_must_restate_the_request_of_its_build() {
     let good = builder.doc_get(&name).await.unwrap().unwrap();
     let mut unasked = good.value.clone();
     unasked.as_object_mut().unwrap().remove("asked");
-    let at = builder.doc_update(&name, unasked, good.revision).await;
+    let first = builder.doc_update(&name, unasked, good.revision).await;
+    let mut at = first.unwrap();
     refused(&built, "invalid build document").await;
-    // The build and its event agree on a unit that nobody asked for.
-    let mut other = good.value.clone();
-    assert_eq!(other["unit"], built["body"]["unit"]);
-    other["asked"]["request"]["body"]["unit"] = "another".into();
-    let at = builder.doc_update(&name, other, at.unwrap()).await;
-    refused(&built, "build was asked for another unit").await;
-    builder.doc_delete(&name, at.unwrap()).await.unwrap();
+    // The build and its event agree on what nobody asked for.
+    let commit = "c".repeat(40);
+    for (k, v, why) in [
+        ("unit", json!("another"), "build was asked for another unit"),
+        ("issue", json!(8), "build is for another task"),
+        ("repo", json!("other"), "build is for another task"),
+        ("head", json!(commit), "build is of another commit"),
+    ] {
+        let mut other = good.value.clone();
+        assert_ne!(other["asked"]["request"]["body"][k], v);
+        other["asked"]["request"]["body"][k] = v;
+        at = builder.doc_update(&name, other, at).await.unwrap();
+        refused(&built, why).await;
+    }
+    let (mut other, mut moved) = (good.value.clone(), built.clone());
+    other["head"] = commit.clone().into();
+    moved["body"]["head"] = commit.clone().into();
+    moved["env"]["about"]["head"] = commit.into();
+    at = builder.doc_update(&name, other, at).await.unwrap();
+    refused(&moved, "build is of another commit").await;
+    builder.doc_delete(&name, at).await.unwrap();
     refused(&built, "unknown build").await;
     builder.doc_create(&name, good.value).await.unwrap();
     // A host that cannot judge the record has to try again.

@@ -1019,10 +1019,17 @@ impl Client {
             let least = self.host.min_jobs;
             // A pool that can profile sizes serial steps from idle cores too.
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
-                Some(share) if exclusive => free.jobs(step, 1, least).min(share),
-                Some(share) => step.job_budget_mib.map_or(share, |mib| {
-                    share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
-                }),
+                // The recipe's check keeps `min_jobs` within the step's memory.
+                Some(share) => {
+                    let most = share.max(step.min_jobs.map_or(0, |n| n as usize));
+                    if exclusive {
+                        free.jobs(step, 1, least).min(most)
+                    } else {
+                        step.job_budget_mib.map_or(most, |mib| {
+                            most.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
+                        })
+                    }
+                }
                 None if self.profiling() => {
                     let mut bytes = free.bytes - minimum;
                     let group = |s: &Step| {
@@ -2585,6 +2592,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(limited.jobs, 2);
+        drop(limited);
+        // The recipe's floor holds above the share, and memory still bounds it.
+        let floored = |total: u64, fields: &str| {
+            let mut host = Host::new(total << 30, 2, false);
+            Arc::get_mut(&mut host).unwrap().session_jobs = Some(2);
+            let client = host.build().client(|| {});
+            let step = step(&format!("memory_per_job_mib=512\n{fields}"));
+            client.admit(0, "demo", &step, 1).unwrap().unwrap().jobs
+        };
+        for fields in ["min_jobs=8", "min_jobs=8\njob_budget_mib=4096"] {
+            assert_eq!(floored(64, fields), 8, "{fields}");
+            assert_eq!(floored(3, fields), 6, "{fields}");
+        }
+        assert_eq!(floored(64, "job_budget_mib=4096"), 2);
+        assert_eq!(floored(3, "job_budget_mib=4096"), 2);
         let cold = Host::new(64 << 30, 32, true);
         let c = cold.build().client(|| {});
         let _held = c.admit(0, "demo", &step(""), 1).unwrap().unwrap();
