@@ -8,10 +8,10 @@ mod admission;
 mod away;
 mod election;
 #[cfg(feature = "integration")]
-use crate::integration::examples;
+pub(super) use crate::integration::examples;
 #[cfg(not(feature = "integration"))]
 #[path = "../../../tests/support/examples.rs"]
-mod examples;
+pub(super) mod examples;
 mod placement;
 mod repository;
 

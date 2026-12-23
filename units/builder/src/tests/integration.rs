@@ -240,7 +240,19 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
     assert_eq!(got["data"], "ZGVtbw==");
     assert_ne!(got["mode"].as_u64().unwrap() & 0o111, 0);
     // Another request gets its own result and points to the original
-    // work. A superseding fresh build invalidates both answers.
+    // work. A superseding fresh build invalidates both answers. A worker
+    // asks here, by the envelope that the bridge gave (hgl-ai#2652).
+    let bridge: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/bridge-asks.json")).unwrap();
+    let mut req = bridge[0].clone();
+    for part in ["about", "seat_parts"] {
+        req["env"][part]["repo"] = "hgl-ai".into();
+        req["env"][part]["issue"] = 12.into();
+    }
+    req["env"]["about"]["head"] = head.clone().into();
+    req["body"]["repo"] = "hgl-ai".into();
+    req["body"]["issue"] = 12.into();
+    req["body"]["head"] = head.clone().into();
     req["body"]["id"] = "20261218-163500-4c2a20".into();
     let second = ask(&mut p, &req).await["id"].clone();
     wait_result(&p, &second).await;
@@ -250,6 +262,10 @@ artifacts=["$HGL_AI_BUILD_DIR/demo"]
         .unwrap()
         .unwrap();
     assert_eq!(doc.value["reused"]["from"], id);
+    let built = p.hub.stored().last().unwrap().decode().unwrap();
+    assert_eq!(built.body["notify_parts"], req["env"]["seat_parts"]);
+    let errors = p.contracts.check("evt.builder.built.v2", &built.to_json());
+    assert!(built.env.v == 2 && errors.is_empty(), "{errors:?}");
     assert!(
         p.contracts
             .check("doc.builder.build.v2", &doc.value)
