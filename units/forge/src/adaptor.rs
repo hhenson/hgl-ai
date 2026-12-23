@@ -22,9 +22,15 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 use super::ForgejoForge;
-use crate::{Result, http::Http, invalid, private_text};
+use crate::{
+    Result,
+    http::{Http, Transport},
+    invalid, private_text,
+};
 mod due;
 mod figures;
+mod find;
+pub use find::Figures as FindFigures;
 mod landings;
 pub use landings::Figures as LandedFigures;
 mod later;
@@ -78,6 +84,8 @@ pub struct Settings {
     pub landed: LandedFigures,
     #[serde(default)]
     pub receipt: ReceiptFigures,
+    #[serde(default)]
+    pub find: FindFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -106,6 +114,7 @@ struct Ingress {
     tiers: tiers::Tiers,
     landings: landings::Landings,
     receipts: receipts::Receipts,
+    find: find::Texts,
     later: later::Later,
     stats: Arc<Stats>,
 }
@@ -138,8 +147,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]` and `[forge.receipt]`
-    /// are read again there.
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.receipt]` and
+    /// `[forge.find]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -158,6 +167,7 @@ impl Receiver {
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
         let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
+        let texts = cfg.find.clone().valid()?;
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -187,7 +197,12 @@ impl Receiver {
         {
             return Err(invalid("missing or invalid forge repository settings"));
         }
-        let transport = Arc::new(Http::new()?);
+        let http: Arc<dyn Transport> = Arc::new(Http::new()?);
+        let others = find::Others::default();
+        let transport = Arc::new(find::Counted {
+            inner: http.clone(),
+            others: others.clone(),
+        });
         let mut repos = BTreeMap::new();
         for name in &cfg.repositories {
             let repo = ForgejoForge {
@@ -205,6 +220,11 @@ impl Receiver {
                 return Err(invalid("ambiguous repository names"));
             }
         }
+        let copied = repos
+            .values()
+            .map(|repo| find::yielding(repo, http.clone(), &others))
+            .collect();
+        let find = find::Texts::new(copied, texts.place(), texts, file.clone());
         Ok(Self {
             listener: TcpListener::bind(addr).await?,
             ingress: Arc::new(Ingress {
@@ -223,6 +243,7 @@ impl Receiver {
                 tiers,
                 landings,
                 receipts,
+                find,
                 later: Default::default(),
                 repos,
                 hub,
@@ -255,6 +276,7 @@ impl Receiver {
             workers.spawn(landings::work(ingress.clone()));
             workers.spawn(receipts::work(ingress.clone()));
             workers.spawn(later::work(ingress.clone()));
+            workers.spawn(find_work(ingress.clone()));
             let hub = Arc::new(later::LaterHub::new(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
                 .consume(&[
@@ -303,6 +325,11 @@ impl Receiver {
             .with_graceful_shutdown(shutdown)
             .await
     }
+}
+
+async fn find_work(ingress: Arc<Ingress>) {
+    let clock = ingress.hub.clock();
+    ingress.find.work(clock.as_ref()).await;
 }
 
 fn endpoint(value: &str) -> Result<(SocketAddr, String)> {
@@ -419,6 +446,11 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         return Ok(());
     }
     let number = delivery.number(&payload)?;
+    // Whatever becomes of this delivery: the copy reads the item itself.
+    let private = payload["repository"]["private"].as_bool();
+    ingress
+        .find
+        .hear(&repo.repo, number, private, ingress.hub.clock().now());
     let result = record_delivery(ingress, repo, number, delivery, payload).await;
     // Forgejo need not send this delivery again. Read the item itself
     // once the unskip that holds its cursor has finished.

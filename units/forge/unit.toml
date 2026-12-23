@@ -6,10 +6,11 @@ provides = [
   "evt.forge.review.v1", "evt.forge.refused.v1", "override.forge.v1",
   "doc.forge.risk.v1", "req.forge.refresh-risk.v1",
   "doc.forge.owner-review.v1", "req.forge.refresh-owner-review.v1",
+  "req.forge.find.v1", "forge-find-result.v1",
   "receiver-answer.v1", "receiver-refusal.v1"
 ]
 consumes = [
   "evt.roles.ready.v1", "evt.roles.receipt.v2", "doc.bridge.seat.v2", "evt.coordinator.decision.v2",
   "evt.lander.landed.v1", "landing-attempt.v1", "receiver-question.v1"
 ]
-commands = []
+commands = ["issues"]

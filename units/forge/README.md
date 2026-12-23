@@ -805,6 +805,59 @@ Limits:
 - A repository without the hook stores a question's ref and gives no answer. The
   lander must then refuse it.
 
+## Search in the issues
+
+`req.forge.find` finds issues and pull requests by their titles, texts and comments
+(hgl-ai#3982; `src/adaptor/find.rs`). The adaptor reads them from the forge into a copy of its
+own and answers from that. The words are compared as unit **owner** compares them
+(`src/text.rs`): each must be there, in any order, also inside a longer word; quotes make a
+phrase; case, accents and line breaks do not count. The newest change stands first.
+
+```
+hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+```
+
+The command connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
+The bridge must let the role send `req.forge.find` for that.
+
+- **The copy** is one file for each item, private to the adaptor's user. The folded text is
+  also held in memory; a hit's sentence is read from the file. Delete the directory, and it is
+  filled again: at the next event, search hit or full read, or at a start.
+- **Filling:** a full read lists every item and reads those that differ from the copy, so one
+  that was cut short goes on where it was. It runs at each start and every `every_s`.
+- **Between full reads** each webhook has its item read again, before the full read goes on.
+  What no webhook told, also an edited or deleted comment, is found by the next full read.
+- **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
+  the adaptor is under way.
+- **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
+  start it is the last full read, until the first one of this start has ended. It cannot know of
+  a webhook that the forge never sent.
+- **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
+  1970, since the copy is complete to no time yet.
+- **Private repositories:** no rule says yet which role may read which repository. So the text
+  of one that is private, internal or not known to be public goes to `operator` only. A bridge's
+  search leaves it out and names it in `withheld`, or is refused where it asks for it or where
+  nothing else is left.
+- **Not searched:** the text of reviews and their inline comments.
+
+`filling` and `withheld` are not in `forge-find-result.v1` yet, whose readers ignore them.
+
+```toml
+[forge.find]
+# dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME or ~/.local/state
+pace_ms = 1000      # between two requests of the copy
+every_s = 21600     # from one full read to the next
+retry_s = 60        # the wait after a failure
+rows = 20           # the issues of one answer, at most
+hits = 5            # the places shown of one issue
+side_chars = 200    # of the sentence, on each side of a hit
+slow_ms = 500       # the health check warns of a slower search
+answer_wait_s = 30  # how long the command waits, on its own host
+```
+
+It is read again each time, but `dir` only at a start. The health check `issues` shows how far
+the copy is and what could not be read.
+
 ## Webhooks
 
 The listener serves during recovery and the open issue and PR scan.

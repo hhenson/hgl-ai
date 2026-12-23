@@ -4,6 +4,7 @@ use http::{Reply, Request, Transport};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 pub mod adaptor;
+pub mod command;
 mod comparison;
 mod fact;
 pub mod http;
@@ -12,6 +13,7 @@ mod private_text;
 pub mod receiver;
 mod redact;
 mod schema;
+mod text;
 
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +87,7 @@ fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
 
+#[derive(Clone)]
 struct ForgejoForge {
     owner: String,
     repo: String,
