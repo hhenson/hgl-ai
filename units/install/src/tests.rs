@@ -1386,21 +1386,30 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     // What root keeps. A file of the hub's login says nothing.
     let by_root = p.home.join("by-root");
     DirBuilder::new().mode(0o755).create(&by_root)?;
-    let kept = by_root.join("console.pub");
-    let keep = |key: &str| -> Result<()> {
-        fs::write(&kept, format!("{key}\n"))?;
+    let kept = by_root.join("console-key.toml");
+    let keep_for = |home: &Path, key: &str| -> Result<()> {
+        let text = toml::to_string(&hub::Kept {
+            account: "svc".into(),
+            home: home.into(),
+            key: key.into(),
+        })?;
+        fs::write(&kept, text)?;
         Ok(fs::set_permissions(
             &kept,
             fs::Permissions::from_mode(0o644),
         )?)
     };
+    let keep = |key: &str| keep_for(&p.home, key);
     {
         let host = crate::client::Host::open_at(p.home.clone(), false)?;
         let seed = given.keypair().seed()?;
         assert!(console::hand_over(&host, &handover(&seed), control).is_err());
-        let own = creds.join("console.pub");
-        fs::write(&own, format!("{key}\n"))?;
+        // Neither does what root keeps for the hub of another home.
+        keep_for(&p.home.join("other"), &key)?;
+        let own = creds.join("console-key.toml");
+        fs::write(&own, fs::read_to_string(&kept)?.replace("/other", ""))?;
         assert_eq!(host.apart("console")?, None);
+        assert!(crate::components::apart(&host).is_empty());
         fs::remove_file(own)?;
         assert!(console::hand_over(&host, &handover(&key), control).is_err());
         let agents = Credential::generate("console")?.public_key();

@@ -3,6 +3,9 @@
 mod backup;
 #[path = "integration/forge.rs"]
 mod forge;
+#[cfg(target_os = "linux")]
+#[path = "integration/kept.rs"]
+mod kept;
 use hgl_ai_kit::{hub::cred::Credential, testing::hub_process::OwnedDir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

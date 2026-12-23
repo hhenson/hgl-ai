@@ -68,9 +68,25 @@ const ASK_NOTHING: &[&str] = &["console"];
 /// the contracts let it ask.
 pub const APART: &[&str] = &["console"];
 
-/// The public half of a key that is with a login of its own, in root's directory.
-pub fn public_file(principal: &str) -> String {
-    format!("{principal}.pub")
+/// What root keeps of a key that is with a login of its own: the public half, and whose hub
+/// it is for. A host can have further v3 homes, and those have nothing to do with it.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Kept {
+    /// The login of that hub, and its home.
+    pub account: String,
+    pub home: std::path::PathBuf,
+    pub key: String,
+}
+
+/// Its file, in root's directory.
+pub fn kept_file(principal: &str) -> String {
+    format!("{principal}-key.toml")
+}
+
+/// What the file says. Whoever reads it checks first that only root could write it.
+pub fn kept(text: &str) -> Result<Kept> {
+    toml::from_str(text).map_err(|e| anyhow!("not a kept key: {}", e.message()))
 }
 
 /// Root's directory for v3, and who root is. In a test both are the test's own.
@@ -81,16 +97,17 @@ fn by_root(_home: &Path) -> (std::path::PathBuf, u32) {
     ("/etc/hgl-v3".into(), 0)
 }
 
-/// The public key of `principal`, if the key itself is with a login of its own: as root
-/// keeps it, and from no file that the hub's login, and so an agent, could write. An earlier
-/// key that an interrupted handover left here is then nobody's: the hub is told this one.
+/// The public key of `principal` for the hub of this home, if the key itself is with a login
+/// of its own: as root keeps it, and from no file that the hub's login, and so an agent,
+/// could write. An earlier key that an interrupted handover left here is then nobody's: the
+/// hub is told this one.
 pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
     if !APART.contains(&principal) {
         return Ok(None);
     }
     let (dir, root) = by_root(home);
-    let file = dir.join(public_file(principal));
+    let file = dir.join(kept_file(principal));
     let state = match file.symlink_metadata() {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -108,7 +125,12 @@ pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
          again",
         file.display()
     );
-    Ok(Some(public_key(&std::fs::read_to_string(&file)?)?))
+    let kept = kept(&std::fs::read_to_string(&file)?)
+        .with_context(|| format!("cannot read {}", file.display()))?;
+    if kept.home != home {
+        return Ok(None);
+    }
+    Ok(Some(public_key(&kept.key)?))
 }
 
 /// A user's public key, and no seed.
