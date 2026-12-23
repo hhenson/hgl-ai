@@ -1,5 +1,7 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers};
+use super::{
+    Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers, write,
+};
 use crate::{
     Error, MAX_JSON, Result,
     fact::{Event, ForgeFact},
@@ -25,6 +27,7 @@ impl Unit for Reader {
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
+        checks.push(self.0.writes.check());
         checks
     }
 
@@ -40,6 +43,9 @@ impl Unit for Reader {
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind == write::KIND {
+            return write::answer(&self.0, ctx.hub.as_ref(), msg).await;
+        }
         if risk::Kind::of(&msg.env.kind).is_none() {
             return Reply::refused(format!("{} is not a request of this unit", msg.env.kind));
         }

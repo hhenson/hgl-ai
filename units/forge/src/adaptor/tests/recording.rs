@@ -16,6 +16,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
         later: Default::default(),
+        writes: write::Writes::new(WriteFigures::default(), None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -129,18 +130,16 @@ async fn contracts_for_signed_facts_and_read() {
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
     let report = contract::service_with(&roots, &path, prepare, |hub| async move {
-        let mut repo = provider(Arc::new(
-            Scripted::new("https://forge.example/api/v1")
-                .ok("repos/Owner/hgl-ai/issues/2410", &issue(2410).to_string()),
-        ));
-        repo.repo = "hgl-ai".into();
+        // The `read` is of 2410, and the writes are on the other two.
+        let board = writes::Board::shared(&[2385, 2392, 2410]);
+        let repo = writes::repository("hgl-ai", &board);
         let mut ingress = fixture(hub.clone(), repo);
         let mut demo = provider(Arc::new(demo()));
         demo.repo = "demo".into();
         let service = Arc::get_mut(&mut ingress).unwrap();
         service.repos.insert("owner/demo".into(), demo);
         service.docs = risk::Documents::new(&service.repos, Figures::default(), None);
-        service.rows = binding::rows(&["demo"]);
+        service.rows = binding::rows(&["demo", "hgl-ai"]);
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::Risk));
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
@@ -345,3 +344,4 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 mod binding;
 mod recovery;
 mod risk_document;
+mod writes;

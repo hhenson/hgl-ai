@@ -20,6 +20,9 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   puts them together
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
+- the comment, the labels and the new issue of `forgejo/write.rs`, the dependencies of
+  `forgejo.rs`, and their cases from `crates/forge/src/forge/write/conformance.rs`
+  (read at `69b82d40`)
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
 
 Run `hgl-ai-forge` with the kit's host file. Set `[forge.hub]` to the
@@ -432,6 +435,65 @@ retry_s = 30   # the wait after a comment or closure that could not be made
 ```
 
 It works like `[forge.risk]` below. The health check `landed` shows it.
+
+## Writes on request
+
+`req.forge.write` (v1 and v2) makes one write that records no event: a new issue, a
+comment, a label added, taken off or renamed, and in v2 a dependency set or removed.
+The answer is `done` with `forge-write-result.v1` once the write was read back, or
+`refused`. There is no `accepted` before it.
+
+**Who.** The sender is the one that the hub proved, checked before the key is looked up.
+
+- A bridge, release and the operator may ask for all but the dependencies, which are the
+  operator's alone.
+- Owner has three: a new issue without `ready` and `priority`, a comment, and `priority`
+  set or taken off.
+- What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
+  `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
+  a thread, so there it is refused. The adaptor checks that a thread is named, and does
+  not read it.
+
+**Where.** The repository needs a `[[forge.ready]]` row, whose `writer_id` must be the
+account of the token. Without a row, as in a repository that v3 only follows, only a new
+issue is written.
+
+**The key** is bound by its first request to the sender, the op and the whole body, in
+`doc.forge.write.*`. It stays bound: that document is never removed. The same again is the
+same write, under any request id. Anything else under the key is refused.
+
+**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
+found again by that last line and the account, a new issue among those updated since its
+`first_attempt`. A change of a label or a dependency is found by the state of the issue
+and, if somebody changed it back since, by the account's own row in the timeline. So a
+repeat does not undo what came later. A dependency's answer always has the state of now.
+
+If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor looks
+again every `retry_s`. Only after `settle_s` without a trace does it make the write
+again. A write that the forge said it made is never made again. A request ends with its
+`until`. It is then refused with the reason, and the same key asked again goes on from
+there.
+
+**Order.** The writes on one issue go one after another, in the order of the requests.
+While one waits for the forge, those behind it wait too, and no others: each new issue
+stands alone, and so do the renamings in one repository. The health check `write` names
+one that waits.
+
+**Text.** Titles and bodies are masked by the shared rule (`src/redact.rs`) before they
+are sent. A key that looks like a secret stands in the marker as its digest.
+
+A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
+`declined`, as in v2. A new issue that the forge made without its labels is refused, with
+its number: it leaves them out without an error if the token may not set them.
+
+```toml
+[forge.write]
+retry_s = 5     # the wait before the forge is looked at again
+settle_s = 120  # so long a write with no answer can still arrive; at least 60
+limit_s = 300   # the time of a request that names no `until`
+```
+
+It works like `[forge.risk]` below. The health check `write` shows it.
 
 ## Risk evidence
 

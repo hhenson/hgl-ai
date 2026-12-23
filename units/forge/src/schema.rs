@@ -16,6 +16,8 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "bridge" / "seat-parts.v1",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
+        "forge" / "req.forge.write.v1",
+        "forge" / "req.forge.write.v2",
         "lander" / "evt.lander.landed.v1"
     )
 });

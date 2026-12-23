@@ -1,14 +1,14 @@
 //! Answers that come later than the kit's loop can wait. The kit asks the unit for one
-//! request at a time and sends what it returns. A fresh read of the forge takes as long
-//! as the forge does, so its answer is sent from here, and the loop goes on. The kit
-//! still decides whether a request is taken. A delivery is acknowledged only once it is
-//! answered: after a stop the hub gives it again.
+//! request at a time and sends what it returns. A fresh read of the forge, or a write
+//! there, takes as long as the forge does, so its answer is sent from here, and the loop
+//! goes on. The kit still decides whether a request is taken. A delivery is acknowledged
+//! only once it is answered: after a stop the hub gives it again.
 use super::due::{Due, Job, Trouble};
-use super::{Ingress, risk};
+use super::{Ingress, risk, write};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox,
-    Place, Revision, Revisions, Seat, SendReceipt, StreamState, Time,
+    Place, Reply, Revision, Revisions, Seat, SendReceipt, StreamState, Time,
     hub::{Acker, Result},
 };
 use serde_json::Value;
@@ -22,10 +22,25 @@ fn at(place: &Place) -> At {
     (place.stream.clone(), place.seq)
 }
 
+/// What the answer waits for.
+pub(super) enum Waiting {
+    Refresh(risk::Waiting),
+    Write(Box<write::Waiting>),
+}
+
+impl Waiting {
+    pub async fn reply(self, ingress: &Ingress, hub: &dyn Hub) -> Reply {
+        match self {
+            Self::Refresh(waiting) => waiting.reply(ingress, hub).await,
+            Self::Write(waiting) => waiting.reply(ingress, hub).await,
+        }
+    }
+}
+
 /// A request whose answer is still to come.
 struct Open {
     msg: Message,
-    waiting: risk::Waiting,
+    waiting: Waiting,
 }
 
 /// What becomes of a delivery that the kit has.
@@ -63,7 +78,7 @@ impl Default for Later {
 impl Later {
     /// The answer to this delivery comes later. Given back where the kit did not get the
     /// request through [`LaterHub`]: the caller then waits itself.
-    pub fn hold(&self, msg: &Message, waiting: risk::Waiting) -> Option<risk::Waiting> {
+    pub fn hold(&self, msg: &Message, waiting: Waiting) -> Option<Waiting> {
         match self.given.lock().unwrap().get_mut(&at(&msg.place)) {
             Some(slot) => {
                 let msg = msg.clone();
@@ -280,7 +295,9 @@ impl LaterHub {
 
 pub(super) fn wrapped(ingress: &Arc<Ingress>, d: Delivery) -> Delivery {
     let place = match &d.message {
-        Ok(msg) if risk::Kind::of(&msg.env.kind).is_some() => at(&msg.place),
+        Ok(msg) if msg.env.kind == write::KIND || risk::Kind::of(&msg.env.kind).is_some() => {
+            at(&msg.place)
+        }
         _ => return d,
     };
     let given = &ingress.later.given;
