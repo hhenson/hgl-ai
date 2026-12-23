@@ -87,11 +87,39 @@ struct Played(GitEndpoint, GitEndpoint);
 
 #[async_trait]
 impl Site for Played {
-    async fn remotes(&self, _: &str, _: &Settings, held: Option<Remotes>) -> Result<Remotes> {
+    async fn remotes(
+        &self,
+        _: &str,
+        _: &Settings,
+        held: Option<&Remotes>,
+    ) -> Result<Option<Remotes>> {
         match held {
-            Some(held) => Ok(held),
-            None => Remotes::new(self.0.clone(), self.1.clone()).await,
+            Some(_) => Ok(None),
+            None => Remotes::new(self.0.clone(), self.1.clone()).await.map(Some),
         }
+    }
+}
+
+/// Its second look at the settings fails. Counts its looks and its workspaces.
+struct Faulty(Played, Arc<Mutex<(u32, u32)>>);
+
+#[async_trait]
+impl Site for Faulty {
+    async fn remotes(
+        &self,
+        repo: &str,
+        s: &Settings,
+        held: Option<&Remotes>,
+    ) -> Result<Option<Remotes>> {
+        let looks = {
+            let mut seen = self.1.lock().unwrap();
+            seen.0 += 1;
+            seen.0
+        };
+        anyhow::ensure!(looks != 2, "cannot read a Git credential");
+        let new = self.0.remotes(repo, s, held).await?;
+        self.1.lock().unwrap().1 += u32::from(new.is_some());
+        Ok(new)
     }
 }
 
@@ -103,6 +131,8 @@ pub(super) enum Work {
     TestsFail,
     NotRun,
     Refused,
+    /// Refuses its first request for this reason, and passes the next.
+    Once(&'static str),
     /// Accepted, and nothing after that.
     Silent,
     /// Passes by this plan of this `tests.toml`: each step, and whether its
@@ -356,6 +386,30 @@ pub(super) async fn until(lander: &Lander, hub: &MemoryHub, done: impl Fn(&Memor
     }
 }
 
+/// [until], where each wait after an error is over at once.
+async fn retried(
+    fleet: &Fleet,
+    lander: &Lander,
+    hub: &MemoryHub,
+    idle: &tokio::sync::Notify,
+    done: impl Fn(&MemoryHub) -> bool,
+) {
+    let act = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = hub.until(&done) => return,
+                () = idle.notified() => fleet.clock.advance(seconds(RETRY)),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+}
+
 async fn play_gate(
     builder: Arc<dyn Hub>,
     tester: Arc<dyn Hub>,
@@ -367,9 +421,18 @@ async fn play_gate(
     while let Some(delivery) = requests.next().await {
         let delivery = delivery?;
         let m = delivery.message.clone().unwrap();
-        gates.lock().unwrap().push(m.clone());
-        if work == Work::Refused {
-            let body = Reply::refused("no builder of the platform").body(&m.env.id);
+        let nth = {
+            let mut gates = gates.lock().unwrap();
+            gates.push(m.clone());
+            gates.len()
+        };
+        let refusal = match work {
+            Work::Refused => Some("no builder of the platform"),
+            Work::Once(why) if nth == 1 => Some(why),
+            _ => None,
+        };
+        if let Some(why) = refusal {
+            let body = Reply::refused(why).body(&m.env.id);
             builder.answer(&m, body).await?;
             delivery.ack().await?;
             continue;
@@ -813,13 +876,15 @@ fn ended(hub: &MemoryHub) -> bool {
 
 /// The refusal, the statuses and the id of the build that the gate asked for.
 async fn refusal(work: Work) -> Result<(Message, Vec<Message>, Option<String>)> {
-    let (fleet, hub) = Fleet::on_memory(work).await?;
+    let (fleet, hub, idle) = Fleet::watched(work).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
     fleet.ask("coordinator", fleet.landing()).await?;
-    until(&lander, &hub, ended).await;
+    retried(&fleet, &lander, &hub, &idle, ended).await;
     assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
-    assert_eq!(fleet.gates.lock().unwrap().len(), 1);
+    // A refusal counts once the builder repeats it.
+    let sent = if work == Work::Refused { 2 } else { 1 };
+    assert_eq!(fleet.gates.lock().unwrap().len(), sent);
     let mut refused = stated(&hub, REFUSED);
     assert_eq!(refused.len(), 1);
     running.stop().await?;
@@ -859,6 +924,161 @@ async fn a_gate_that_did_not_pass_ends_the_ask_with_its_reason() -> Result<()> {
             assert_eq!(gate_id.as_deref(), Some(id));
         }
     }
+    Ok(())
+}
+
+/// hgl-ai#3325: neither a late answer nor a short fault of the builder says
+/// anything of the change.
+#[tokio::test]
+async fn a_gate_that_the_builder_did_not_take_is_asked_for_again() -> Result<()> {
+    for why in ["late: received after its until", "hub unreachable at x: y"] {
+        let (fleet, hub, idle) = Fleet::watched(Work::Once(why)).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        let over = |hub: &MemoryHub| ended(hub) || landed(hub);
+        retried(&fleet, &lander, &hub, &idle, over).await;
+        assert!(stated(&hub, REFUSED).is_empty(), "{why}");
+        let gates = fleet.gates.lock().unwrap().clone();
+        assert_eq!(gates.len(), 2, "{why}");
+        assert_ne!(gates[0].env.id, gates[1].env.id);
+        assert_ne!(gates[0].body["id"], gates[1].body["id"]);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// A fact of the change wakes the lander while the builder's fault can last.
+#[tokio::test]
+async fn news_does_not_shorten_the_wait_after_a_refusal() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Once("hub unreachable at x: y")).await?;
+    let facts = fleet.facts().await?;
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let sent = || fleet.gates.lock().unwrap().len();
+    let act = async {
+        hub.until(|hub| !stated(hub, GATE).is_empty()).await;
+        idle.notified().await;
+        fleet.publish(&[threads(&facts, "news", 0)]).await?;
+        idle.notified().await;
+        assert_eq!(sent(), 1);
+        let shown = health(&fleet).await?;
+        assert!(shown.contains("did not take the gate request"), "{shown}");
+        loop {
+            fleet.clock.advance(seconds(RETRY));
+            tokio::select! {
+                biased;
+                () = hub.until(|hub| ended(hub) || landed(hub)) => return Ok::<_, anyhow::Error>(()),
+                () = idle.notified() => {}
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        done = act => done?,
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert!(stated(&hub, REFUSED).is_empty());
+    assert_eq!(sent(), 2);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_landed_change_leaves_no_staged_ref_on_the_second_host() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    // The wait after a look without an error is a third of the lease.
+    let lease = 3 * RETRY;
+    fleet.figures(&format!("retry_seconds={RETRY}\nlease_seconds={lease}"))?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let remote = &fleet.rig.remote;
+    let staged = async || {
+        let name = "refs/landing/34";
+        remote.ws.remote_ref(&remote.mirror, name).await
+    };
+    assert!(staged().await?.is_some());
+    let act = async {
+        hub.until(landed).await;
+        // The end of the next look, which comes after the landing is done with.
+        let _ = futures::FutureExt::now_or_never(idle.notified());
+        idle.notified().await;
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    assert_eq!(staged().await?, None);
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_read_of_the_credential_keeps_the_workspace() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Pass).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let r = &fleet.rig.remote;
+    let seen = Arc::new(Mutex::new((0, 0)));
+    let site = Faulty(Played(r.forge.clone(), r.mirror.clone()), seen.clone());
+    let (lander, running) = fleet.start(Box::new(site)).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    retried(&fleet, &lander, &hub, &idle, landed).await;
+    let (looks, made) = *seen.lock().unwrap();
+    assert!(looks > 2, "{looks}");
+    assert_eq!(made, 1);
+    running.stop().await?;
+    Ok(())
+}
+
+/// The first of two waiting asks takes most of the lease. No status changes, so
+/// nothing else refreshes it before the second.
+#[tokio::test]
+async fn the_lease_is_kept_while_waiting_asks_are_judged() -> Result<()> {
+    let (fleet, hub, idle) = Fleet::watched(Work::Silent).await?;
+    // The wait between two looks is a third of it.
+    let lease = 3 * RETRY;
+    fleet.figures(&format!("retry_seconds={RETRY}\nlease_seconds={lease}"))?;
+    let mut facts = fleet.facts().await?;
+    facts.retain(|m| m.env.kind != "evt.roles.receipt");
+    fleet.publish(&facts).await?;
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    running.wait(|s| s.handled.len() >= facts.len()).await;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let mut other = fleet.landing_of("land-35", 35, &fleet.rig.staged.head);
+    other.about.as_mut().unwrap().issue = Some(13);
+    fleet.ask("coordinator", other).await?;
+    let whole = |hub: &MemoryHub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == KEY);
+        let lease_end =
+            last.and_then(|w| w.value["_lease"]["until"].as_str()?.parse::<Time>().ok());
+        lease_end.is_some_and(|t| t - fleet.clock.now() == seconds(lease))
+    };
+    let act = async {
+        let told = |hub: &MemoryHub, pr: u64| {
+            let all = stated(hub, STATUS);
+            all.iter().any(|m| m.body["pr"] == pr)
+        };
+        hub.until(|hub| told(hub, 34) && told(hub, 35)).await;
+        idle.notified().await;
+        let judging = hub.gate("get:doc.rules.rules");
+        fleet.clock.advance(seconds(RETRY));
+        judging.reached().await;
+        let statuses = stated(&hub, STATUS).len();
+        fleet.clock.advance(seconds(RETRY + 1));
+        assert!(!whole(&hub));
+        judging.open();
+        hub.until(whole).await;
+        assert_eq!(stated(&hub, STATUS).len(), statuses);
+    };
+    tokio::select! {
+        biased;
+        () = act => {}
+        ended = lander.work() => panic!("{ended:?}"),
+    }
+    running.stop().await?;
     Ok(())
 }
 
@@ -993,6 +1213,47 @@ async fn a_commit_may_close_the_task_and_no_other_issue() -> Result<()> {
         assert_eq!(row(&stated(&hub, STATUS).pop().unwrap(), 1).0, "fails");
         assert!(fleet.gates.lock().unwrap().is_empty());
         assert_eq!(fleet.on(MAIN).await?, s.main);
+        running.stop().await?;
+    }
+    Ok(())
+}
+
+/// hgl-ai#3325: v2's hygiene lines. The ask ends before a gate is asked for.
+#[tokio::test]
+async fn a_generated_file_or_a_local_path_does_not_land() -> Result<()> {
+    // In two parts, so that this file passes the check itself.
+    let local = concat!("see /ho", "me/someone/x\n");
+    for (name, text, said) in [
+        (
+            "x.pyc",
+            "1\n",
+            "files that do not belong in Git: units/demo/x.pyc",
+        ),
+        (
+            "notes",
+            local,
+            "lines with a local path: units/demo/notes:1",
+        ),
+    ] {
+        let (mut fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+        let (ws, main) = (fleet.rig.primary.clone(), fleet.rig.staged.main.clone());
+        let files = [("a", "1\n"), (name, text), ("tests.toml", TESTS)];
+        let head = unit_commit(&ws, &[&main], "demo", &files).await?;
+        for to in [SOURCE, "refs/pull/34/head"] {
+            ws.run_checked(&["update-ref", to, &head], None, None)
+                .await?;
+        }
+        let remote = &fleet.rig.remote;
+        fleet.rig.staged = remote.stage(34, &main, &head, Time::UNIX_EPOCH).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        until(&lander, &hub, |hub| ended(hub) || landed(hub)).await;
+        let body = &stated(&hub, REFUSED)[0].body;
+        assert_eq!(body["failure"], "blocked");
+        assert!(body["line"].as_str().unwrap().contains(said), "{body}");
+        assert_eq!(row(&stated(&hub, STATUS).pop().unwrap(), 1).0, "fails");
+        assert!(fleet.gates.lock().unwrap().is_empty());
         running.stop().await?;
     }
     Ok(())
@@ -1682,6 +1943,55 @@ async fn a_freeze_is_shown_beside_a_missing_review() -> Result<()> {
     let (status, why) = row(&last, 7);
     assert_eq!(status, "missing");
     assert!(why.starts_with("repository frozen at rules r"), "{why}");
+    running.stop().await?;
+    Ok(())
+}
+
+/// The coordinator orders another review for a receipt that is missing, and
+/// waits where line 1 is unmet too (units/coordinator/src/lander.rs).
+#[tokio::test]
+async fn a_review_that_cannot_be_judged_is_not_shown_as_a_missing_one() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let mut facts = fleet.facts().await?;
+    let clean = facts.iter().find(|m| m.env.kind == "evt.roles.receipt");
+    let clean = clean.unwrap();
+    let request = clean.body["receipt_checkout"]["request"].as_u64().unwrap();
+    facts.push(second_review(clean, "other-answer", request, "clean")?);
+    fleet.publish(&facts).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    let why = format!("conflicting review answers for checkout {request}");
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 2) == ("missing", why.as_str()))
+    })
+    .await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    let unjudged = format!("the review is not judged: {why}");
+    assert_eq!(row(&last, 1), ("missing", unjudged.as_str()));
+    running.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_review_under_unusable_rules_is_not_shown_as_a_missing_one() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
+    let rules = fleet.hub("rules");
+    let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+    rules.doc_update("doc.rules.rules", json!({}), old).await?;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    fleet.ask("coordinator", fleet.landing()).await?;
+    until(&lander, &hub, |hub| {
+        let last = stated(hub, STATUS).pop();
+        last.is_some_and(|m| row(&m, 4).0 == "holds")
+    })
+    .await;
+    let last = stated(&hub, STATUS).pop().unwrap();
+    assert_eq!(row(&last, 2).0, "missing", "{}", last.body);
+    let (status, why) = row(&last, 1);
+    assert_eq!(status, "missing");
+    assert!(why.starts_with("the review is not judged: "), "{why}");
     running.stop().await?;
     Ok(())
 }

@@ -172,6 +172,8 @@ pub struct Standing {
 
 impl Standing {
     /// Record one check of an item. The first unmet one explains the item.
+    /// Where the judge stops before an item, item 1 is unmet too: a reader then
+    /// takes the item for not judged, and not for missing evidence.
     pub(crate) fn take<T>(&mut self, item: usize, checked: anyhow::Result<T>) -> Option<T> {
         let e = match checked {
             Ok(v) => {
