@@ -3431,6 +3431,150 @@ async fn topic_opened_before_control_retains_its_first_observation() {
     }
 }
 
+const DEPUTY: &str = "seat.control.deputy";
+
+fn deputy_seat(state: &str) -> Value {
+    let mut v = example("evt.bridge.seat.v1", "idle-deputy");
+    v["body"]["state"] = json!(state);
+    v
+}
+
+/// The reading of the deputy's login, with one full window.
+fn deputy_login(resets_at: &str) -> Value {
+    let mut v = example("evt.bridge.account.v1", "spent");
+    v["env"]["time"] = json!("20261223T160200Z");
+    v["body"]["login"] = json!("claude-b");
+    v["body"]["buckets"][0]["resets_at"] = json!(resets_at);
+    v["body"]["exhaustion"][0]["resets_at"] = json!(resets_at);
+    v
+}
+
+#[tokio::test]
+async fn the_deputys_turn_is_shown_from_its_start_to_its_end() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, example("evt.bridge.turn.v2", "started-deputy"), 1).await;
+    let busy = get(&c, DEPUTY).await;
+    assert_eq!(busy["parts"], json!({"kind":"control","name":"deputy"}));
+    assert_eq!(busy["role"], "deputy");
+    assert_eq!(busy["model"], "model-b");
+    assert_eq!(busy["state"], "busy");
+    assert_eq!(busy["turn"]["started_at"], "20261223T160000Z");
+
+    apply(&p, &c, example("evt.bridge.turn.v2", "ended-deputy"), 2).await;
+    let ended = get(&c, DEPUTY).await;
+    assert_eq!(ended["state"], "idle");
+    assert!(ended.get("turn").is_none());
+
+    let idle = deputy_seat("idle");
+    apply(&p, &c, idle.clone(), 3).await;
+    let seat = get(&c, DEPUTY).await;
+    assert_eq!(seat["state"], "idle");
+    assert_eq!(seat["activity"], idle["body"]["activity"]);
+    assert!(seat.get("waits").is_none());
+
+    // Status lists the seat with its host. No task has a row by it.
+    let status = command::run(c.hub.as_ref(), &["status".into()])
+        .await
+        .unwrap();
+    assert_eq!(status.value["seats"][0]["role"], "deputy");
+    assert_eq!(status.value["seats"][0]["host"], "host-a");
+    for key in picture(&c).await.keys() {
+        assert!(!key.starts_with("doc.state.task."), "{key}");
+        assert!(!key.starts_with("doc.state.timeline."), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn the_deputys_wait_for_an_account_names_it_and_the_known_time() {
+    let (bus, clock) = MemoryHub::scripted();
+    let c = Ctx {
+        unit: "state".into(),
+        hub: Arc::new(bus.connect("state")),
+    };
+    let p = Projector::default();
+    apply(&p, &c, deputy_seat("limited"), 1).await;
+    let first = get(&c, DEPUTY).await;
+    assert_eq!(first["state"], "limited");
+    assert_eq!(first["waits"]["on"], "seat");
+    assert_eq!(first["waits"]["detail"], "account claude-b, which is spent");
+
+    // Another host's login of that name says nothing of this one.
+    clock.advance(chrono::Duration::minutes(1));
+    let mut other = deputy_login("20261223T170000Z");
+    other["env"]["sender"] = json!("bridge.host-b");
+    other["body"]["host"] = json!("host-b");
+    apply(&p, &c, other, 2).await;
+    assert_eq!(get(&c, DEPUTY).await, first);
+
+    apply(&p, &c, deputy_login("20261223T190000Z"), 3).await;
+    let timed = json!({
+        "on":"seat",
+        "since":first["waits"]["since"],
+        "detail":"account claude-b, spent until 20261223T190000Z",
+    });
+    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
+    // The next beat keeps the time and the start, also after a restart.
+    apply(&p, &c, deputy_seat("limited"), 4).await;
+    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
+    let p = Projector::default();
+    apply(&p, &c, deputy_seat("limited"), 5).await;
+    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
+
+    apply(&p, &c, example("evt.bridge.turn.v2", "started-deputy"), 6).await;
+    assert!(get(&c, DEPUTY).await.get("waits").is_none());
+    // A reading alone starts no wait.
+    apply(&p, &c, deputy_login("20261223T200000Z"), 7).await;
+    assert!(get(&c, DEPUTY).await.get("waits").is_none());
+}
+
+#[tokio::test]
+async fn a_wait_for_an_account_has_a_time_only_where_each_reset_is_known() {
+    let mut open = deputy_login("20261223T190000Z");
+    let body = open["body"].as_object_mut().unwrap();
+    body.remove("exhaustion");
+    body["buckets"] = json!([
+        {"scope":"all","window":"5h","used_pct":100,"resets_at":"20261223T190000Z"},
+        {"scope":"model-b","window":"week","used_pct":100}
+    ]);
+    // Of two spent windows the later bars the seat. Another model's does not.
+    let mut later = open.clone();
+    later["body"]["buckets"][1]["resets_at"] = json!("20261225T090000Z");
+    let mut elsewhere = open.clone();
+    elsewhere["body"]["buckets"][1]["scope"] = json!("model-c");
+    let past = deputy_login("20261223T150000Z");
+    for (reading, detail) in [
+        (open, "account claude-b, which is spent"),
+        (past, "account claude-b, which is spent"),
+        (later, "account claude-b, spent until 20261225T090000Z"),
+        (elsewhere, "account claude-b, spent until 20261223T190000Z"),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, reading, 1).await;
+        apply(&p, &c, deputy_seat("limited"), 2).await;
+        assert_eq!(get(&c, DEPUTY).await["waits"]["detail"], detail);
+    }
+}
+
+#[tokio::test]
+async fn the_deputys_hold_replaces_its_wait_for_an_account() {
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, deputy_seat("limited"), 1).await;
+    let mut held = deputy_seat("held");
+    held["body"]["held"] = json!({"id":4,"reason":"restart host-a","queued":1,"rules":81});
+    apply(&p, &c, held, 2).await;
+    apply(&p, &c, deputy_login("20261223T190000Z"), 3).await;
+    let seat = get(&c, DEPUTY).await;
+    assert_eq!(seat["held"]["id"], 4);
+    assert_eq!(seat["waits"]["on"], "hold");
+    assert_eq!(seat["waits"]["detail"], "restart host-a");
+    apply(&p, &c, deputy_seat("idle"), 4).await;
+    let seat = get(&c, DEPUTY).await;
+    assert!(seat.get("waits").is_none() && seat.get("held").is_none());
+}
+
 #[tokio::test]
 async fn ambiguous_cause_cannot_claim_an_arbitrary_note() {
     let (_, c) = context();
@@ -7278,148 +7422,4 @@ async fn a_start_with_no_note_that_repeats_no_close_is_refused() {
         end["body"]["notes"][0]["seq"] = json!(115931);
         refuse(&p, &c, end, 4, "second admission").await;
     }
-}
-
-const DEPUTY: &str = "seat.control.deputy";
-
-fn deputy_seat(state: &str) -> Value {
-    let mut v = example("evt.bridge.seat.v1", "idle-deputy");
-    v["body"]["state"] = json!(state);
-    v
-}
-
-/// The reading of the deputy's login, with one full window.
-fn deputy_login(resets_at: &str) -> Value {
-    let mut v = example("evt.bridge.account.v1", "spent");
-    v["env"]["time"] = json!("20261223T160200Z");
-    v["body"]["login"] = json!("claude-b");
-    v["body"]["buckets"][0]["resets_at"] = json!(resets_at);
-    v["body"]["exhaustion"][0]["resets_at"] = json!(resets_at);
-    v
-}
-
-#[tokio::test]
-async fn the_deputys_turn_is_shown_from_its_start_to_its_end() {
-    let (_, c) = context();
-    let p = Projector::default();
-    apply(&p, &c, example("evt.bridge.turn.v2", "started-deputy"), 1).await;
-    let busy = get(&c, DEPUTY).await;
-    assert_eq!(busy["parts"], json!({"kind":"control","name":"deputy"}));
-    assert_eq!(busy["role"], "deputy");
-    assert_eq!(busy["model"], "model-b");
-    assert_eq!(busy["state"], "busy");
-    assert_eq!(busy["turn"]["started_at"], "20261223T160000Z");
-
-    apply(&p, &c, example("evt.bridge.turn.v2", "ended-deputy"), 2).await;
-    let ended = get(&c, DEPUTY).await;
-    assert_eq!(ended["state"], "idle");
-    assert!(ended.get("turn").is_none());
-
-    let idle = deputy_seat("idle");
-    apply(&p, &c, idle.clone(), 3).await;
-    let seat = get(&c, DEPUTY).await;
-    assert_eq!(seat["state"], "idle");
-    assert_eq!(seat["activity"], idle["body"]["activity"]);
-    assert!(seat.get("waits").is_none());
-
-    // Status lists the seat with its host. No task has a row by it.
-    let status = command::run(c.hub.as_ref(), &["status".into()])
-        .await
-        .unwrap();
-    assert_eq!(status.value["seats"][0]["role"], "deputy");
-    assert_eq!(status.value["seats"][0]["host"], "host-a");
-    for key in picture(&c).await.keys() {
-        assert!(!key.starts_with("doc.state.task."), "{key}");
-        assert!(!key.starts_with("doc.state.timeline."), "{key}");
-    }
-}
-
-#[tokio::test]
-async fn the_deputys_wait_for_an_account_names_it_and_the_known_time() {
-    let (bus, clock) = MemoryHub::scripted();
-    let c = Ctx {
-        unit: "state".into(),
-        hub: Arc::new(bus.connect("state")),
-    };
-    let p = Projector::default();
-    apply(&p, &c, deputy_seat("limited"), 1).await;
-    let first = get(&c, DEPUTY).await;
-    assert_eq!(first["state"], "limited");
-    assert_eq!(first["waits"]["on"], "seat");
-    assert_eq!(first["waits"]["detail"], "account claude-b, which is spent");
-
-    // Another host's login of that name says nothing of this one.
-    clock.advance(chrono::Duration::minutes(1));
-    let mut other = deputy_login("20261223T170000Z");
-    other["env"]["sender"] = json!("bridge.host-b");
-    other["body"]["host"] = json!("host-b");
-    apply(&p, &c, other, 2).await;
-    assert_eq!(get(&c, DEPUTY).await, first);
-
-    apply(&p, &c, deputy_login("20261223T190000Z"), 3).await;
-    let timed = json!({
-        "on":"seat",
-        "since":first["waits"]["since"],
-        "detail":"account claude-b, spent until 20261223T190000Z",
-    });
-    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
-    // The next beat keeps the time and the start, also after a restart.
-    apply(&p, &c, deputy_seat("limited"), 4).await;
-    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
-    let p = Projector::default();
-    apply(&p, &c, deputy_seat("limited"), 5).await;
-    assert_eq!(get(&c, DEPUTY).await["waits"], timed);
-
-    apply(&p, &c, example("evt.bridge.turn.v2", "started-deputy"), 6).await;
-    assert!(get(&c, DEPUTY).await.get("waits").is_none());
-    // A reading alone starts no wait.
-    apply(&p, &c, deputy_login("20261223T200000Z"), 7).await;
-    assert!(get(&c, DEPUTY).await.get("waits").is_none());
-}
-
-#[tokio::test]
-async fn a_wait_for_an_account_has_a_time_only_where_each_reset_is_known() {
-    let mut open = deputy_login("20261223T190000Z");
-    let body = open["body"].as_object_mut().unwrap();
-    body.remove("exhaustion");
-    body["buckets"] = json!([
-        {"scope":"all","window":"5h","used_pct":100,"resets_at":"20261223T190000Z"},
-        {"scope":"model-b","window":"week","used_pct":100}
-    ]);
-    // Of two spent windows the later bars the seat. Another model's does not.
-    let mut later = open.clone();
-    later["body"]["buckets"][1]["resets_at"] = json!("20261225T090000Z");
-    let mut elsewhere = open.clone();
-    elsewhere["body"]["buckets"][1]["scope"] = json!("model-c");
-    let past = deputy_login("20261223T150000Z");
-    for (reading, detail) in [
-        (open, "account claude-b, which is spent"),
-        (past, "account claude-b, which is spent"),
-        (later, "account claude-b, spent until 20261225T090000Z"),
-        (elsewhere, "account claude-b, spent until 20261223T190000Z"),
-    ] {
-        let (_, c) = context();
-        let p = Projector::default();
-        apply(&p, &c, reading, 1).await;
-        apply(&p, &c, deputy_seat("limited"), 2).await;
-        assert_eq!(get(&c, DEPUTY).await["waits"]["detail"], detail);
-    }
-}
-
-#[tokio::test]
-async fn the_deputys_hold_replaces_its_wait_for_an_account() {
-    let (_, c) = context();
-    let p = Projector::default();
-    apply(&p, &c, deputy_seat("limited"), 1).await;
-    let mut held = deputy_seat("held");
-    held["body"]["held"] = json!({"id":4,"reason":"restart host-a","queued":1,"rules":81});
-    apply(&p, &c, held, 2).await;
-    apply(&p, &c, deputy_login("20261223T190000Z"), 3).await;
-    let seat = get(&c, DEPUTY).await;
-    assert_eq!(seat["held"]["id"], 4);
-    assert_eq!(seat["waits"]["on"], "hold");
-    assert_eq!(seat["waits"]["detail"], "restart host-a");
-    apply(&p, &c, deputy_seat("idle"), 4).await;
-    let seat = get(&c, DEPUTY).await;
-    assert!(seat.get("waits").is_none() && seat.get("held").is_none());
 }
