@@ -28,6 +28,7 @@ use crate::clock::{Clock, Time, compact};
 pub mod cred;
 pub mod memory;
 pub mod nats;
+pub mod relay;
 mod seat;
 pub use seat::{EnvelopeSeat, Seat, SeatKind, key_token, read_key_token};
 

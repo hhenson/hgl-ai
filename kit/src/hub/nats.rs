@@ -1330,7 +1330,7 @@ fn doc_of(name: &str, bytes: &[u8], revision: u64, created: time::OffsetDateTime
 }
 
 /// `doc.<unit>.<key>`: the unit a token, and the key a bucket key, `a/b=c` too.
-fn check_doc(name: &str) -> Result<(&str, &str)> {
+pub(super) fn check_doc(name: &str) -> Result<(&str, &str)> {
     let invalid = || HubError::Invalid(format!("{name:?} is not a doc.<unit>.<key>"));
     let rest = name.strip_prefix("doc.").ok_or_else(invalid)?;
     let (unit, key) = rest.split_once('.').ok_or_else(invalid)?;
@@ -1342,7 +1342,7 @@ fn check_doc(name: &str) -> Result<(&str, &str)> {
 }
 
 /// `doc.<unit>.<start of a key>`: the unit a token, as in [`check_doc`].
-fn check_prefix(prefix: &str) -> Result<(&str, &str)> {
+pub(super) fn check_prefix(prefix: &str) -> Result<(&str, &str)> {
     let invalid = || HubError::Invalid(format!("{prefix:?} is not under doc.<unit>."));
     let rest = prefix.strip_prefix("doc.").ok_or_else(invalid)?;
     let (unit, keys) = rest.split_once('.').ok_or_else(invalid)?;
