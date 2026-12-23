@@ -51,6 +51,12 @@ pub struct Limits {
     /// of each unit with no known landing. So many landings of a unit stay
     /// known.
     pub attempts: usize,
+    /// The last landings of each unit, and the last ones before each release
+    /// in use, that keep all their results.
+    pub landings: usize,
+    /// The last dropped landings of each unit whose places stay apart. A place
+    /// between older ones, if it becomes known late, is in doubt.
+    pub dropped: usize,
     /// Rolls that can wait, and the places more that an override has.
     pub asks: usize,
     pub overrides: usize,
@@ -84,6 +90,8 @@ impl Default for Limits {
             retire: 0.375,
             rest: 0.25,
             attempts: 8,
+            landings: 2,
+            dropped: 16,
             asks: 64,
             overrides: 64,
             requests: 512,
@@ -126,6 +134,8 @@ impl Limits {
         );
         for (key, n) in [
             ("attempts", self.attempts),
+            ("landings", self.landings),
+            ("dropped", self.dropped),
             ("asks", self.asks),
             ("overrides", self.overrides),
             ("requests", self.requests),

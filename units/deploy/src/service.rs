@@ -587,7 +587,7 @@ impl Deploy {
         for (_, started, unit, version, req, builds) in jobs {
             let roll = req.map(|(_, r)| r);
             let mut pending = false;
-            let mut away = None;
+            let (mut runs, mut away) = (false, None);
             for (name, host) in &hosts {
                 let Some(r) = host.units.get(&unit) else {
                     continue;
@@ -596,6 +596,7 @@ impl Deploy {
                 if signed.is_some_and(|s| s.order.operation.host != *name) {
                     continue;
                 }
+                runs = true;
                 let target = builds
                     .get(&host.platform)
                     .with_context(|| format!("no build named for {}", host.platform))?;
@@ -681,6 +682,10 @@ impl Deploy {
                 return Ok(());
             }
             if !pending && let Some((id, _)) = req {
+                // An override does not change what is wanted before it moves a host.
+                if forced && !runs {
+                    away = Some(format!("no host runs {unit}"));
+                }
                 // It would hold the other rolls until that host is back.
                 match away {
                     Some(why) => p.close(id, &why, &stamp(h)),

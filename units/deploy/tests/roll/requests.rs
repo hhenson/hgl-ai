@@ -537,6 +537,35 @@ async fn a_landing_during_an_order_stays_wanted_once_the_order_is_done() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_override_whose_last_host_is_retired_ends_with_the_reason() {
+    // With the build there already, it is done and leaves nothing.
+    for (retired, listed) in [(true, 1), (false, 0)] {
+        let (f, running) = memory().await;
+        f.seed_builder().await;
+        f.pin(&["builder"]).await;
+        f.tick().await;
+        override_builder(&f, MAIN).await.unwrap();
+        change(&f, HOST, |host| {
+            let units = host["units"].as_object_mut().unwrap();
+            if retired {
+                units.remove("builder");
+            } else {
+                units["builder"]["installed"] = json!(MAIN);
+                units["builder"]["build"] = json!(BUILD);
+            }
+        })
+        .await;
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.asks.is_empty());
+        assert_eq!(p.closed.len(), listed);
+        if retired {
+            assert_eq!(p.closed[0].reason, "no host runs builder");
+        }
+        running.stop().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_request_that_a_later_landing_replaces_ends_with_the_reason() {
     const NEXT: &str = "3333333333333333333333333333333333333333";
     let (f, running) = memory().await;

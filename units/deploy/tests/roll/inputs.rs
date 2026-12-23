@@ -312,6 +312,9 @@ async fn a_package_that_is_not_selected_does_not_hold_the_release() {
     let p = f.tick().await;
     let op = p.flight.as_ref().map(|f| f.op().build.as_str());
     assert_eq!(op, Some(id), "{:?}", p.stalled);
+    // Nor is a landing looked up for it, at any tick.
+    let looked: Vec<_> = p.origins.keys().map(String::as_str).collect();
+    assert_eq!(looked, [PACKED]);
     running.stop().await.unwrap();
 }
 
