@@ -31,6 +31,8 @@ are durations.
 | `child_kill_wait` | `5s` | 1 s to 60 s | for that command's process group to be gone after KILL |
 | `bridge_answer` | `60s` | 5 s to 10 min | for the bridge's reply to `prepared` |
 | `relay_answer` | `75s` | 61 s to 10 min | for the bridge's answer to a command of a control seat's run (the bridge waits 60 s for a unit) |
+| `checkout_git` | `5m` | 0 s to 1 h | for another Git process in the checkout to end, before the commit is given up; `0s` tries once |
+| `checkout_git_retry` | `2s` | 1 s to 60 s | between two tries of that commit |
 | `merge_main` | `true` | `true`, `false` | whether the role brings the task's branch up to date with `main` |
 
 A journal beside the checkout records the writer and starting head before
@@ -49,6 +51,15 @@ Where cap counts a kill for memory that was not the run's own limit, and
 that kill ended the adaptor or the vendor CLI, the turn fails as `crashed`
 with "host out of memory". Another process of the run that was killed that
 way, such as a build, does not change how the turn ended.
+A commit that hygiene refuses is no crash (#4242): the turn ends `blocked`,
+and one `evt.roles.blocked` has each rule by name, with its file and line,
+in `commit_refused`. It never has the text found. A round end that runs again
+alone and is refused the same way sends no second one. The prompt gives the
+rules in one line beforehand.
+A commit that another Git process in the checkout holds up is tried again for
+`checkout_git`, with no new run of the model. If that process is still there,
+the turn ends `busy` and the round end is owed. The bridge runs it again alone
+once. If that ends `busy` too, one `evt.roles.blocked` says why.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.

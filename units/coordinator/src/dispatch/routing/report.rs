@@ -39,6 +39,11 @@ enum Halt {
         /// How often its request went out again before this turn.
         tries: usize,
     },
+    /// A person or the controller ended its turn.
+    Settled {
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     Blocked,
 }
 
@@ -122,6 +127,25 @@ impl Row {
         !back && !refused
     }
 
+    /// What starts the work again that this worker's settled turn left. None if
+    /// it left nothing: the Ready is in hand, or no review is owed.
+    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+        if crate::worker::review(&worker.role) {
+            // An assign goes to the implementor alone.
+            let order = self.owed_review(hub, worker, &b["notes"]).await?;
+            let Task { repo, issue } = &self.task;
+            return Ok(order.map(|o| {
+                format!(
+                    "its review waits for `hgl-ai coordinator override step {repo}#{issue} \
+                     review --pr {} --head {} --reason TEXT`",
+                    o.intent.pr, o.intent.head
+                )
+            }));
+        }
+        let waits = worker.role == "impl" && !self.in_hand(b["end_head"].as_str());
+        Ok(waits.then(|| "the task waits for an assign or a note".into()))
+    }
+
     /// The review request that this reviewer was given, if it stands, its turn
     /// took it in and no receipt answers it. The turn can name a note that the
     /// row does not have as sent yet, after a cut.
@@ -176,11 +200,13 @@ impl Halted {
                     refused,
                 )
             }
-            Halt::Failed { .. } if failed::ended_on_purpose(b) => {
-                let what = format!(
-                    "a person or the controller ended turn {turn} of {name}: it is not run \
-                     again, and the task waits for an assign or a note"
+            Halt::Settled { next } => {
+                let mut what = format!(
+                    "a person or the controller ended turn {turn} of {name}: it is not run again"
                 );
+                if let Some(next) = next {
+                    what += &format!(", and {next}");
+                }
                 ("turn-failed", what, failure(b))
             }
             Halt::Failed { tries } => {
@@ -331,6 +357,10 @@ impl Dispatch {
                 return Ok(());
             }
             *tries = row.failures.get(&worker.role).map_or(0, |f| f.tries);
+            if failed::ended_on_purpose(&m.body) {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Settled { next };
+            }
         }
         if let Halt::Idle { owed, .. } = &mut halt
             && crate::worker::review(&worker.role)

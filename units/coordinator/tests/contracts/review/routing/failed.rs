@@ -232,6 +232,29 @@ async fn a_review_ended_on_purpose_is_not_asked_again() {
         play(&ctx, &end).await;
         assert_eq!((asks(&p).len(), told(&p).len()), (1, 1));
     }
-    assert!(reason(&told(&p)[0]).contains("a person or the controller ended turn"));
+    let said = told(&p).remove(0);
+    let step = format!("override step demo#12 review --pr 40 --head {HEAD}");
+    for part in ["a person or the controller ended turn", step.as_str()] {
+        assert!(reason(&said).contains(part), "{part}: {}", reason(&said));
+    }
+    assert!(!reason(&said).contains("assign"), "{}", reason(&said));
+    assert!(answering.findings().is_empty());
+}
+
+/// Its Ready goes on through review, so the task waits for nobody.
+#[tokio::test]
+async fn a_turn_ended_on_purpose_with_its_ready_in_hand_asks_for_no_assign() {
+    let (p, unit, ctx) = coding().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut m = ready(0, HEAD, None);
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    let end = failed(&p, "ended-1", on_purpose);
+    play(&ctx, &end).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (0, 1));
+    let said = told(&p).remove(0);
+    assert!(reason(&said).contains("it is not run again"));
+    assert!(!reason(&said).contains("waits for"), "{}", reason(&said));
     assert!(answering.findings().is_empty());
 }
