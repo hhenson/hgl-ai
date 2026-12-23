@@ -1,0 +1,16 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000025",
+    "kind": "evt.owner.decided",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "owner"
+  },
+  "body": {
+    "id": "dec-3947-0003",
+    "thread": "c-39470001",
+    "what": "struck",
+    "line": "Release weekly, from the next tag on.",
+    "by": "operator"
+  }
+}
