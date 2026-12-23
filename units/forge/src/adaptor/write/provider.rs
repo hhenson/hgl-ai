@@ -387,37 +387,47 @@ impl Target<'_> {
         let Op::Wait { number, on, .. } = &self.asked.op else {
             return Ok(false);
         };
-        self.depends((&self.asked.repo, *number), (&on.0, on.1))
-            .await
+        let repo = &self.asked.repo;
+        let known = self.depends((repo, *number), (&on.0, on.1)).await?;
+        known.ok_or_else(|| {
+            Stop::Refused(format!(
+                "{repo} has no issue #{number}, or its dependencies are turned off"
+            ))
+        })
     }
 
-    /// Whether the other issue waits on this one.
+    /// Whether the other issue is known to wait on this one. Its repository can have
+    /// dependencies turned off, and the forge takes this wait all the same. Whether the
+    /// other issue is there the forge says to the write.
     async fn waits_back(&self, number: u64, on: &(String, u64)) -> std::result::Result<bool, Stop> {
-        self.depends((&on.0, on.1), (&self.asked.repo, number))
-            .await
+        let known = self.depends((&on.0, on.1), (&self.asked.repo, number));
+        Ok(known.await?.unwrap_or(false))
     }
 
+    /// None: the forge has no such list.
     async fn depends(
         &self,
         issue: (&str, u64),
         on: (&str, u64),
-    ) -> std::result::Result<bool, Stop> {
-        let rows = self.dependencies(issue).await.map_err(unread)?;
-        let absent = || Stop::Refused(format!("{} has no issue #{}", issue.0, issue.1));
+    ) -> std::result::Result<Option<bool>, Stop> {
+        let Some(rows) = self.dependencies(issue).await.map_err(unread)? else {
+            return Ok(None);
+        };
         let full = self.repo.full(on.0);
-        for row in &rows.ok_or_else(absent)? {
+        for row in &rows {
             let name = row["repository"]["full_name"].as_str();
             let name = name.ok_or_else(|| unread(resp("issue dependencies", "no repository")))?;
             if row["number"] == on.1 && name.eq_ignore_ascii_case(&full) {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
-        Ok(false)
+        Ok(Some(false))
     }
 
     // v2's intake_dependencies. The forge gives no count and no link here: the list ends
-    // with an empty page. None: there is no such issue. It can be in a repository that is
-    // not this adaptor's: the request's schema holds its name.
+    // with an empty page. None: there is no such issue, or its repository has dependencies
+    // turned off. It can be in a repository that is not this adaptor's: the request's schema
+    // holds its name.
     async fn dependencies(&self, (repo, number): (&str, u64)) -> Result<Option<Vec<Value>>> {
         const WHAT: &str = "issue dependencies";
         let api = format!("repos/{}", self.repo.full(repo));
@@ -455,8 +465,7 @@ impl Target<'_> {
         Err(Error::PageLimit(WHAT.into()))
     }
 
-    // Page zero asks for the whole timeline. The count that comes with any other page is of
-    // that page's rows alone, so the end of a longer one would be missed without an error.
+    // Page zero asks for the whole timeline, as in `sync.rs`.
     async fn timeline(&self, number: u64) -> std::result::Result<Vec<Value>, Stop> {
         const WHAT: &str = "issue timeline";
         let path = format!("{}/issues/{number}/timeline?page=0", self.api()?);

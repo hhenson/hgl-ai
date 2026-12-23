@@ -29,7 +29,8 @@ pub(super) struct Board {
     comments: BTreeMap<u64, Vec<Value>>,
     timeline: BTreeMap<u64, Vec<Value>>,
     waits: BTreeMap<u64, Vec<(String, u64)>>,
-    /// What each issue of the repository `other` waits on.
+    /// What each issue of the repository `other` waits on. Any other number has no list
+    /// there, as if dependencies were turned off.
     others: BTreeMap<u64, Vec<(String, u64)>>,
     labels: Vec<(u64, String)>,
     next: u64,
@@ -145,10 +146,11 @@ impl Board {
             ["issues", n, "comments"] => {
                 rows(self.comments.get(&number(n)).cloned().unwrap_or_default())
             }
-            // As Forgejo: page zero has it all, and the count is of the page's own rows.
+            // As Forgejo: all of it with no page or page zero, and the count is of the rows
+            // in the answer.
             ["issues", n, "timeline"] => {
                 let mut all = self.timeline.get(&number(n)).cloned().unwrap_or_default();
-                if query != "page=0" {
+                if query.contains("page=") && query != "page=0" {
                     all.truncate(50);
                 }
                 rows(all)
@@ -967,11 +969,25 @@ async fn a_wait_in_a_circle_is_refused_before_it_is_sent() {
     // Once the other wait is off, the same key goes on.
     rig.board(|b| b.others.insert(12, vec![]));
     assert_eq!(rig.done("b", "operator", &set)["present"], true);
-    let mut nowhere = wait("set_dependency", "k2");
-    nowhere["waits_on"]["number"] = json!(99);
-    let why = rig.refused("c", "operator", &nowhere);
-    assert!(why.contains("other has no issue #99"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_on_an_issue_with_no_list_of_its_own_is_the_forges_to_judge() {
+    let on_99 = |key: &str| {
+        let mut body = wait("set_dependency", key);
+        body["waits_on"]["number"] = json!(99);
+        body
+    };
+    // Its repository has dependencies turned off: the forge takes the wait.
+    let rig = Rig::new();
+    assert_eq!(rig.done("a", "operator", &on_99("k1"))["present"], true);
     assert_eq!(rig.writes().len(), 1);
+    // The issue is not there: the forge says so to the write.
+    let rig = Rig::new();
+    rig.board(|b| b.faults.push_back(Fault::Status(404)));
+    let why = rig.refused("a", "operator", &on_99("k2"));
+    assert!(why.contains("HTTP 404"), "{why}");
+    assert_eq!((rig.writes().len(), rig.waited()), (1, 0));
 }
 
 #[tokio::test(start_paused = true)]

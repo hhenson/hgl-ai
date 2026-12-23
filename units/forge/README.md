@@ -487,7 +487,9 @@ A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` wi
 its number, also where the answer was lost: it leaves them out without an error if the token
 may not set them.
 
-A dependency is refused if the other issue waits on this one already. To take a label off is
+A dependency is refused if the other issue is known to wait on this one already. Where the
+forge has no list of the other issue's waits, as with dependencies turned off in its
+repository, the write is sent and the forge judges it. To take a label off is
 refused if the repository has another label whose name is that label's ID: the forge would
 take that one.
 
