@@ -27,8 +27,8 @@ pub(crate) struct Proofs {
     // and other heads to be judged on their own evidence.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     review_conflicts: BTreeSet<(u64, String)>,
-    // The EVT place that triggered each request NOTE. Its answer names the
-    // NOTE, so no copy of that answer can precede this place.
+    // The EVT place that triggered each review or signoff request NOTE. Its
+    // answer names the NOTE, so no copy of that answer can precede this place.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     request_at: BTreeMap<u64, u64>,
     // EVT history read for this task, by the place each read starts after.
@@ -101,6 +101,10 @@ pub(crate) struct Seen {
     effort: Option<String>,
     account: Option<String>,
     request: Option<u64>,
+    // The request NOTE that a signoff answers. It only bounds the history to
+    // read: a signoff is still keyed by its original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signoff_request: Option<u64>,
     verdict: String,
     evidence: String,
     base: Option<String>,
@@ -326,6 +330,7 @@ impl Seen {
             request: b["receipt_checkout"]["request"]
                 .as_u64()
                 .filter(|_| verified && !signoff),
+            signoff_request: b["request"].as_u64().filter(|_| signoff),
             verdict: text("verdict"),
             evidence: line(&text("evidence")),
             base: b["review_base"].as_str().map(str::to_owned),
@@ -337,6 +342,9 @@ pub(crate) struct Checked<'a> {
     pub change: Change,
     pub receipts: Vec<Receipt>,
     pub signed: bool,
+    /// A signoff at this head earns no credit, since EVT lost a place that
+    /// could hold an earlier copy.
+    pub signoff_unproved: bool,
     /// This visit's findings from the reviewers that were asked, oldest first.
     pub objections: Vec<&'a Seen>,
     pub conflict: bool,
@@ -359,6 +367,9 @@ impl Proofs {
             // `original` covers the whole evidence. The part kept differs
             // between exact copies once its setting has changed.
             copy.evidence.clone_from(&old.evidence);
+            // A row from before this field lacks it. `original` covers it too.
+            old.signoff_request = old.signoff_request.or(copy.signoff_request);
+            copy.signoff_request = old.signoff_request;
             let first = old.seq.min(copy.seq);
             copy.seq = old.seq;
             if old != &copy {
@@ -387,6 +398,7 @@ impl Proofs {
         let cutoff = s.revoked_before(settings)?;
         let from = s
             .request
+            .or(s.signoff_request)
             .and_then(|q| self.request_at.get(&q).copied())
             .unwrap_or(0);
         let done = self.history.get(&from);
@@ -439,6 +451,12 @@ impl Proofs {
         }
     }
 
+    /// A request NOTE went out, triggered by this EVT place.
+    pub fn requested(&mut self, seq: u64, trigger: u64) {
+        let at = self.request_at.entry(seq).or_insert(trigger);
+        *at = (*at).min(trigger);
+    }
+
     pub fn sent(
         &mut self,
         seq: u64,
@@ -448,8 +466,7 @@ impl Proofs {
         worker: &Worker,
         binding: &Binding,
     ) {
-        let at = self.request_at.entry(seq).or_insert(trigger);
-        *at = (*at).min(trigger);
+        self.requested(seq, trigger);
         let r = Request {
             visit,
             head: head.into(),
@@ -631,6 +648,7 @@ impl Proofs {
         let mut last_finding = None;
         let mut earlier_finding = None;
         let mut signed_at = 0;
+        let mut signoff_unproved = false;
         let mut conflict = false;
         let mut split = BTreeSet::new();
         let receipt = |s: &Seen, seat: String, how: Carry| Receipt {
@@ -674,8 +692,11 @@ impl Proofs {
             }
             // Without its history this could be a copy of a revoked original.
             // It earns no credit, but a finding still ends earlier credit.
-            let unproved = self.needs(id, s, settings).is_some();
+            let needs = self.needs(id, s, settings);
+            let here = s.head == c.head && s.seq > after;
+            let unproved = needs.is_some();
             if unproved && s.verdict != "findings" {
+                signoff_unproved |= here && s.signoff() && needs.is_some_and(|u| u.gap.is_some());
                 continue;
             }
             let answer = s.request.map(|q| (&s.sender, &s.head, q));
@@ -686,7 +707,6 @@ impl Proofs {
             if answer.is_some_and(|key| revoked.contains(&key)) {
                 continue;
             }
-            let here = s.head == c.head && s.seq > after;
             // A verified checkout has one answer for this target, even if
             // our request or binding history cannot give that answer credit.
             if let Some(q) = s.request
@@ -811,6 +831,7 @@ impl Proofs {
             change,
             receipts,
             signed,
+            signoff_unproved,
             objections,
             open_finding,
             evidence: evidence.max(signed_at),
