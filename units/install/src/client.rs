@@ -619,7 +619,7 @@ impl Host {
             system: RealSystem,
             limit: Duration::from_secs(self.limits().command_seconds.into()),
             setting: "limits.command_seconds",
-            expired: &self.expired,
+            expired: Some(&self.expired),
         }
     }
 
