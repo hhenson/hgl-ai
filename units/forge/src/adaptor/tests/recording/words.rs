@@ -166,9 +166,13 @@ impl Rig {
 
     /// The rule names another issue now.
     async fn new_rule(&self, issue: u64) {
+        self.new_rule_in("demo", issue).await;
+    }
+
+    async fn new_rule_in(&self, repo: &str, issue: u64) {
         let hub = self.bus.connect("rules");
         let doc = hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
-        let rules = json!({"deputy":{"decisions_issue":{"repo":"demo","issue":issue}}});
+        let rules = json!({"deputy":{"decisions_issue":{"repo":repo,"issue":issue}}});
         hub.doc_update(&doc.name, rules, doc.revision)
             .await
             .unwrap();
@@ -687,6 +691,42 @@ async fn in_a_followed_repository_nothing_is_written_and_nothing_is_owed() {
     // It is over, also once the repository is served.
     rig.restart().await;
     assert_eq!((rig.all(), rig.owed()), (0, None));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_comment_does_not_say_that_a_followed_issue_has_the_decision() {
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    let service = Arc::get_mut(&mut rig.ingress).unwrap();
+    let other = followed::Followed::of(&["other"]);
+    service.rows = binding::rows(&["demo"]).following(other);
+    rig.go();
+    rig.rule(30).await;
+    rig.decide("e-1", decision("dec-1")).await;
+    // The rules put it on a followed issue now.
+    rig.new_rule_in("other", 5).await;
+    let corrected = json!({"what":"corrected"});
+    rig.decide("e-2", with(decision("dec-1"), corrected)).await;
+    assert_eq!((rig.at(30).len(), rig.all(), rig.owed()), (2, 2, None));
+    let unwritten = "other#5, in a repository that v3 only follows, so it is not recorded there.";
+    let ruled = format!("It states no issue. The rules now put it on {unwritten}");
+    has(&rig.at(30)[1], &["It was recorded on demo#30.", &ruled]);
+    // A correction states that issue, and the next one takes it away again.
+    let there = json!({"what":"corrected","issue":"other#5","was_issue":"demo#30"});
+    rig.decide("e-3", with(decision("dec-1"), there)).await;
+    assert_eq!((rig.at(30).len(), rig.all(), rig.owed()), (3, 3, None));
+    let moved = format!("It was recorded on demo#30. It is now about {unwritten}");
+    has(&rig.at(30)[2], &[&moved]);
+    let back = json!({"what":"corrected","issue":"demo#31","was_issue":"other#5"});
+    rig.decide("e-4", with(decision("dec-1"), back)).await;
+    assert_eq!((rig.at(30).len(), rig.at(31).len()), (4, 1));
+    let text = rig.at(31).remove(0);
+    has(
+        &text,
+        &["It was recorded on demo#30. It is now about demo#31."],
+    );
+    assert!(!text.contains("other#5"), "{text}");
 }
 
 #[tokio::test(start_paused = true)]

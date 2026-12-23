@@ -691,8 +691,8 @@ async fn record(
     }
     // Where v3 only follows, nothing is written and nothing is owed.
     let followed = ingress.rows.followed();
-    let mut to = item.to.clone();
-    to.retain(|issue| !followed.has(&issue.repo));
+    let all = item.to.iter().cloned();
+    let (unwritten, to): (Vec<_>, Vec<_>) = all.partition(|issue| followed.has(&issue.repo));
     if let Some(key) = key {
         // Before anything can fail, so that no later one comes first on any of them.
         decisions.change(key, |open| {
@@ -749,6 +749,7 @@ async fn record(
         entry,
         thread.as_ref(),
         &item.to,
+        &unwritten,
         later.map(|p| &p.on),
         &figures,
     );

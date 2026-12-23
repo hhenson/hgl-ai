@@ -223,8 +223,8 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     Ok(Waiting { asked, turn, end })
 }
 
-/// Without a row, or where v3 only follows it, the repository is another's to write, but for a new issue: so a fault
-/// that is found here reaches who serves it (page 8).
+/// Without a row, or where v3 only follows it, the repository is another's to write, but
+/// for a new issue: so a fault that is found here reaches who serves it (page 8).
 fn served(ingress: &Ingress, asked: &Asked) -> Result<(), String> {
     let repo = &asked.repo;
     if !ingress.repos.values().any(|r| r.repo == *repo) {
