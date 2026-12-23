@@ -45,6 +45,11 @@
     "verdict": {
       "const": "clean"
     },
+    "request": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Added (hgl-ai#3784): the place on the notes stream of the note.signoff that this sign-off answers, as `receipt_checkout.request` is for a receipt (evt.roles.receipt). Absent on older sign-offs."
+    },
     "evidence": {
       "type": "string"
     },
