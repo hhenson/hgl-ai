@@ -521,18 +521,17 @@ impl Dispatch {
             .completed
             .max((labels > step.trigger).then_some(labels));
         let held_class = journal.row.work.class;
-        let mut outcome = self.resolve(hub, journal, &mut revision, retry).await?;
+        let mut outcome = Box::pin(self.resolve(hub, journal, &mut revision, retry)).await?;
         if matches!(outcome, Handled::Refused(_))
             && let Some(trigger) = retry_at
         {
             // The void is proven. Replace the old reservation and consume
             // the trigger together, before asking for a fresh bind.
-            self.admit(hub, journal, (trigger, false), held_class)
-                .await?;
+            Box::pin(self.admit(hub, journal, (trigger, false), held_class)).await?;
             outcome = if let Some(next) = &mut journal.row.pending {
                 next.replay = Some(replay);
                 revision = journal.save(hub, Some(revision)).await?;
-                self.resolve(hub, journal, &mut revision, false).await?
+                Box::pin(self.resolve(hub, journal, &mut revision, false)).await?
             } else {
                 Handled::Done
             };
@@ -909,7 +908,7 @@ impl Dispatch {
             let retry = j.row.pending.is_some();
             if !retry {
                 let class = j.row.work.class;
-                let in_hand = self.admit(hub, &mut j, (trigger, true), class).await?;
+                let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
                 if let Some(step) = refused
                     && (j.row.closing.replayed != trigger || hub.fetch(&step.id()).await?.is_some())
@@ -1236,7 +1235,7 @@ impl Dispatch {
         task: Task,
         initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
-        self.fold_one(hub, m, fact, task, initial, false).await
+        Box::pin(self.fold_one(hub, m, fact, task, initial, false)).await
     }
 
     /// With `replay`, of a lifetime that began before this event, only change
@@ -1542,8 +1541,7 @@ impl Dispatch {
             // The room is offered once, when all is folded.
             journal.row.wants_room = true;
         } else if attempt {
-            self.admit(hub, &mut journal, (trigger, woken), previous_class)
-                .await?;
+            Box::pin(self.admit(hub, &mut journal, (trigger, woken), previous_class)).await?;
         }
         let row = &mut journal.row;
         if (changed || attempt) && !replay && !row.work.ended && row.review.active() {
