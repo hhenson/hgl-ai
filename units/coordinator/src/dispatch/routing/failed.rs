@@ -1,0 +1,89 @@
+//! A worker's failed turn is run again (#3645). The bridge has ended its note
+//! with it and nothing else retries it, so the same request goes out once more
+//! to the binding that the worker has, up to `failed_turn_tries` times in a
+//! row. After the last try the controller is told (report.rs).
+//!
+//! An implementor's request is kept in the row and sent as one that ran out of
+//! allowance is (quota.rs). A reviewer's is planned again by the route.
+use super::report;
+use super::*;
+
+/// The failed turns of one worker since its last clean one.
+#[derive(Default, Serialize, Deserialize)]
+pub(in crate::dispatch) struct Failures {
+    /// The EVT place of the last end that was judged.
+    at: u64,
+    /// How often its request went out again.
+    pub(super) tries: usize,
+}
+
+impl Row {
+    /// A clean turn sets its worker's count back. A round end alone names no
+    /// note: it can follow each failure, and proves nothing of the request.
+    pub(super) fn ended_clean(&mut self, m: &Message) -> Result<()> {
+        let b = &m.body;
+        if b["phase"] != "ended"
+            || b["outcome"] != "clean"
+            || b["seat"]["kind"] != "worker"
+            || b["notes"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Ok(());
+        }
+        let worker: Worker = serde_json::from_value(b["seat"].clone())?;
+        if worker.task == self.task {
+            let last = self.failures.entry(worker.role).or_default();
+            if last.at < m.place.seq {
+                *last = Failures {
+                    at: m.place.seq,
+                    tries: 0,
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Dispatch {
+    /// Keep the request of this failed turn, to send it again. False if the
+    /// controller has to know of the turn instead. The caller saves the row.
+    pub(super) async fn turn_again(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        m: &Message,
+        worker: &Worker,
+    ) -> Result<bool> {
+        let at = m.place.seq;
+        let last = row.failures.entry(worker.role.clone()).or_default();
+        if last.at >= at {
+            // Judged before, or the worker has ended a later turn.
+            return Ok(true);
+        }
+        last.at = at;
+        let tries = last.tries + 1;
+        let author = worker.role == "impl";
+        if author {
+            // A cut one before it still owes its decision.
+            self.finish_repeat(hub, row).await?;
+        }
+        let limit = self.tuning.get().failed_turn_tries;
+        if m.body["outcome"] == "displaced" || tries > limit {
+            return Ok(false);
+        }
+        // A row that was made anew does not know that the controller was told.
+        if hub.fetch(&report::id(&row.task, at)).await?.is_some() {
+            return Ok(false);
+        }
+        let again = if author {
+            self.keep_request(hub, row, m, Some(tries)).await?
+        } else if crate::worker::review(&worker.role) {
+            self.keep_review(hub, row, m, worker).await?
+        } else {
+            false
+        };
+        if again && let Some(last) = row.failures.get_mut(&worker.role) {
+            last.tries = tries;
+        }
+        Ok(again)
+    }
+}
