@@ -1742,6 +1742,10 @@ impl Hub for Fence {
         self.hub.doc_watch(name).await
     }
 
+    async fn doc_watch_all(&self, prefix: &str) -> Result<Revisions> {
+        self.hub.doc_watch_all(prefix).await
+    }
+
     async fn doc_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.hub.doc_keys(prefix).await
     }

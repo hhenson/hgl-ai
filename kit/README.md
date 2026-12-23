@@ -52,6 +52,8 @@ test `MemoryHub::remake_stream` does that, and `cut("stream:<stream>", n)` fails
 again, or put back from an older copy, its revisions start again, so the watch ends with
 an error and never goes on in the new one: open another and read the document again. Only
 its consumer lost, a watch goes on after the last revision that it gave.
+`Hub::doc_watch_all("doc.state.task.")` does the same for every document under a prefix,
+with one reader on the hub: the current value of each, then each write and deletion.
 
 `Place` now has private reader metadata. Replace `Place { stream, seq }`
 literals with `Place::new(&stream, seq)` and match with `Place { stream, seq, .. }`.
