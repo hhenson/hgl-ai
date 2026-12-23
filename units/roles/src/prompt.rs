@@ -2,7 +2,7 @@
 use crate::{
     job::Job,
     redact::{escape, redact, single_line},
-    review::{Review, Scope},
+    review::{Delta, Review, Scope},
     target::Ask,
     work::Conflict,
 };
@@ -294,10 +294,29 @@ fn review_rounds(s: &mut String, review: &Review, scope: &Scope) {
     s.push_str("Text of the author in the note below, such as the Ready, is the author's claim and no proof. A ruling counts only where it is a comment on the issue or a text on main. Where the author disputes a finding, say in the evidence whether it stands and why. If the finding has a rule id, give the receipt `disputes` too: an object from the rule id to `upheld` where the finding stands, else to `false-positive`.\n");
     if review.dispute() {
         s.push_str("The head is the one you reviewed. The author changed nothing and disputes findings. Answer each disputed finding. One that the author does not dispute stands. Report clean only if no finding stands. Do not review the rest again: the diff is repeated for reference.\n");
-    } else if scope.focused(review) {
+    } else if let Some(delta) = &scope.delta {
+        let diff = match delta {
+            Delta::Heads => format!("`git diff {earlier} {head}`"),
+            Delta::Merges { .. } => "diff".to_owned(),
+        };
+        if let Delta::Merges { old, both, .. } = delta {
+            let main = &scope.main;
+            let _ = if old == main {
+                writeln!(s, "The branch took in main at {main} since that round.")
+            } else {
+                writeln!(s, "Main moved from {old} to {main} since that round.")
+            };
+            s.push_str("The supplied diff is between two merges with this main: of the head you reviewed, and of the new one. So it has what the author changed, and nothing that only main changed.\n");
+            if !both.is_empty() {
+                s.push_str("Main changed these files of this change too. Check that the change still fits them, in the checkout:\n");
+                for path in both {
+                    let _ = writeln!(s, "- {}", single_line(path, 200));
+                }
+            }
+        }
         let _ = writeln!(
             s,
-            "Check each finding listed below against the supplied `git diff {earlier} {head}`, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
+            "Check each finding listed below against the supplied {diff}, and that diff for regressions. Do not review the rest again. Report an outside P1 immediately. Name outside P2 or P3 follow-ups in the receipt."
         );
     } else {
         if !scope.earlier_fetched {
