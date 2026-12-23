@@ -213,6 +213,17 @@ impl Remotes {
         })
     }
 
+    /// Delete the staged ref of a change that landed, unless it holds another
+    /// merge by now.
+    pub async fn unstage(&self, staged: &Staged) -> Result<()> {
+        let name = landing_ref(staged.pr);
+        let there = self.ws.remote_ref(&self.mirror, &name).await?;
+        if there.as_ref() != Some(&staged.merge) {
+            return Ok(());
+        }
+        self.ws.delete_ref(&self.mirror, &name, &staged.merge).await
+    }
+
     /// What can be checked before the evidence is read for the last time.
     pub async fn ready(&self, staged: &Staged, mark: &str) -> Result<()> {
         ensure!(

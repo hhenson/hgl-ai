@@ -7,7 +7,8 @@ use super::{
     ForgejoForge, Ingress,
     due::{Due, Job, Trouble},
     figures::Source,
-    ready, risk,
+    missed::Missed,
+    ready, risk, sync,
 };
 use crate::{
     MAX_JSON,
@@ -15,7 +16,7 @@ use crate::{
     http::{Method, Request},
     sha_at,
 };
-use hgl_ai_kit::{Check, EventStep, Handled, Hub, HubError, Message, Place, hub::EVENTS};
+use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -62,6 +63,9 @@ struct Landed {
     /// The task's issue was not known to be closed when this was settled.
     #[serde(default)]
     left_open: bool,
+    /// When the lander said so. None: the document is from before #3716.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<Time>,
 }
 
 impl Landed {
@@ -99,6 +103,7 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
         merge: merge.ok_or_else(refuse)?.to_owned(),
         settled: false,
         left_open: false,
+        at: Some(msg.env.time),
     })
 }
 
@@ -107,30 +112,9 @@ pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
     open: Mutex<BTreeMap<String, Landed>>,
-    gone: Mutex<Option<Gone>>,
-}
-
-/// Places that the start could not read, since EVT no longer holds them.
-#[derive(Clone, Copy)]
-struct Gone {
-    first: u64,
-    last: u64,
-    events: u64,
-}
-
-impl std::fmt::Display for Gone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            first,
-            last,
-            events,
-        } = self;
-        write!(
-            f,
-            "{events} events from EVT/{first} to EVT/{last} were gone before the start read \
-             them: a landing among them may not be closed"
-        )
-    }
+    /// The last settled landing of each issue, by repository and number.
+    last: Mutex<BTreeMap<(String, u64), Time>>,
+    missed: Missed,
 }
 
 impl Landings {
@@ -139,31 +123,29 @@ impl Landings {
             figures: Source::new(figures, file, |cfg| cfg.landed.valid()),
             due: Due::new("a landed pull request is not closed"),
             open: Mutex::default(),
-            gone: Mutex::default(),
+            last: Mutex::default(),
+            missed: Missed::new(SUBJECT, THROUGH, "a landing among them may not be closed"),
         }
-    }
-
-    fn lost(&self, first: u64, last: u64) {
-        let mut gone = self.gone.lock().unwrap();
-        let events = last - first + 1;
-        *gone = Some(match *gone {
-            None => Gone {
-                first,
-                last,
-                events,
-            },
-            Some(old) => Gone {
-                first: old.first,
-                last,
-                events: old.events + events,
-            },
-        });
     }
 
     fn add(&self, landed: Landed, now: hgl_ai_kit::Time) {
         let key = landed.key();
         self.open.lock().unwrap().insert(key.clone(), landed);
         self.due.add(key, now);
+    }
+
+    /// `written`: when its document was, which stands in for a time that it lacks.
+    fn settled(&self, landed: &Landed, written: Time) {
+        let Some(issue) = landed.issue else { return };
+        let at = landed.at.unwrap_or(written);
+        let mut last = self.last.lock().unwrap();
+        let entry = last.entry((landed.repo.clone(), issue)).or_insert(at);
+        *entry = at.max(*entry);
+    }
+
+    fn last(&self, repo: &str, issue: u64) -> Option<Time> {
+        let last = self.last.lock().unwrap();
+        last.get(&(repo.to_owned(), issue)).copied()
     }
 
     /// Whether this issue or pull request has landed and may still have to be closed.
@@ -176,8 +158,11 @@ impl Landings {
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
-        let gone = *self.gone.lock().unwrap();
-        let told = gone.map(|gone| format!("; {gone}")).unwrap_or_default();
+        let gone = self.missed.gone();
+        let told = gone
+            .as_ref()
+            .map(|gone| format!("; {gone}"))
+            .unwrap_or_default();
         match (self.due.trouble(), wrong) {
             (None, None) if gone.is_none() => Check::ok("landed", figures),
             (None, None) => Check::warn(
@@ -203,7 +188,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     match landed(msg) {
         Ok(landed) => match save(ingress, hub, landed).await {
             Ok(()) => {
-                passed(hub, &msg.place).await;
+                ingress.landings.missed.passed(hub, &msg.place).await;
                 Handled::Done
             }
             Err(_) => Handled::Stuck("could not save the landing".into()),
@@ -245,31 +230,6 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, mut landed: Landed) -> crate::Re
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-struct Through {
-    /// When the stream was made: another one counts anew.
-    stream: String,
-    seq: u64,
-}
-
-/// The consumer gives the landings in order, so all up to this one are saved. If this
-/// is not written, the next start only reads more.
-async fn passed(hub: &dyn Hub, place: &Place) {
-    let Ok(Some(doc)) = hub.doc_get(THROUGH).await else {
-        return;
-    };
-    // In a stream that was made again since the start, the old name makes the next
-    // start read all of it.
-    let Ok(mut through) = serde_json::from_value::<Through>(doc.value) else {
-        return;
-    };
-    // One that is given again, as by an unskip, is an older one.
-    if place.stream == EVENTS && place.seq > through.seq {
-        through.seq = place.seq;
-        let _ = hub.doc_update(THROUGH, json!(through), doc.revision).await;
-    }
-}
-
 /// Before the first event: what a stop left, and each landing in EVT since the last
 /// one that was saved. The consumer alone does not give one that it passed before this kind was
 /// among its filters (#3469), and gives the others only after the scan.
@@ -278,53 +238,28 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let unread = |_| crate::invalid("could not read the landings");
     for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
         let doc = hub.doc_get(&key).await.map_err(unread)?;
-        let Some(doc) = doc.filter(|doc| doc.value["settled"] != true) else {
+        let Some(doc) = doc else { continue };
+        if doc.value["settled"] == true {
+            if let Ok(landed) = serde_json::from_value::<Landed>(doc.value) {
+                ingress.landings.settled(&landed, doc.created);
+            }
             continue;
-        };
+        }
         match serde_json::from_value::<Landed>(doc.value) {
             Ok(landed) => ingress.landings.add(landed, hub.clock().now()),
             // Its attempt says so in the health check.
             Err(_) => ingress.landings.due.add(key, hub.clock().now()),
         }
     }
-    let state = hub.stream_state(SUBJECT).await.map_err(unread)?;
-    let stream = state.created.to_rfc3339();
-    let saved = hub.doc_get(THROUGH).await.map_err(unread)?;
-    let revision = saved.as_ref().map(|doc| doc.revision);
-    let from = saved
-        .and_then(|doc| serde_json::from_value::<Through>(doc.value).ok())
-        .filter(|through| through.stream == stream)
-        .map_or(0, |through| through.seq);
-    let kinds = [SUBJECT.to_owned()];
-    let tail = Place::new(EVENTS, state.last);
-    let mut at = Place::new(EVENTS, from);
-    loop {
-        let step = hub.event_next(&kinds, &at, &tail).await.map_err(unread)?;
-        let Some(place) = step.place() else { break };
-        at = place.clone();
-        if let EventStep::Gap { first, last } = &step {
-            ingress.landings.lost(first.seq, last.seq);
-        }
+    let missed = &ingress.landings.missed;
+    let mut scan = missed.scan(hub).await.map_err(unread)?;
+    while let Some(msg) = scan.next().await.map_err(unread)? {
         // One that is not valid is refused when it is delivered.
-        if let EventStep::Event(msg) = step
-            && let Ok(landed) = landed(&msg)
-        {
+        if let Ok(landed) = landed(&msg) {
             save(ingress, hub, landed).await?;
         }
     }
-    if let Some(gone) = *ingress.landings.gone.lock().unwrap() {
-        tracing::warn!("{gone}");
-    }
-    let through = json!(Through {
-        stream,
-        seq: at.seq
-    });
-    match revision {
-        Some(revision) => hub.doc_update(THROUGH, through, revision).await,
-        None => hub.doc_create(THROUGH, through).await,
-    }
-    .map_err(unread)?;
-    Ok(())
+    scan.finish().await.map_err(unread)
 }
 
 struct Close<'a>(&'a Ingress);
@@ -380,21 +315,52 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         landed.left_open = !closed.map_err(|why| (landed.name(), why))?;
     }
     landed.settled = true;
+    // The document is written anew now, so keep the time that it had.
+    landed.at = landed.at.or(Some(doc.created));
     match hub.doc_update(key, json!(landed), doc.revision).await {
         Ok(_) | Err(HubError::Conflict { .. }) => (),
         Err(_) => return Err((landed.name(), HUB.into())),
     }
+    ingress.landings.settled(&landed, doc.created);
     ingress.landings.open.lock().unwrap().remove(key);
     if let Some((repo, _)) = ours(ingress, &landed) {
         // What the scan left out, and a closure whose webhook did not come.
         ingress.defer(repo, landed.pr);
-        // A read of an open issue can state it as opened, and after a landing the
-        // coordinator takes that for a reopening (#3707).
-        if let Some(issue) = landed.issue.filter(|_| !landed.left_open) {
+        // One that was left open can have been opened again before it was settled.
+        if let Some(issue) = landed.issue {
             ingress.defer(repo, issue);
         }
     }
     Ok(())
+}
+
+/// Whether this open issue has been open since its last landing, or that is not settled
+/// yet: then it is read again. To state it as opened would queue the landed task again
+/// (#3716).
+pub(super) async fn left_open(
+    ingress: &Ingress,
+    repo: &ForgejoForge,
+    issue: u64,
+) -> crate::Result<bool> {
+    // In this order: a landing is among the last ones before it is no longer held.
+    if ingress.landings.holds(&repo.repo, issue) {
+        return Ok(true);
+    }
+    let Some(landed) = ingress.landings.last(&repo.repo, issue) else {
+        return Ok(false);
+    };
+    let path = format!("{}/issues/{issue}/timeline", repo.repo_api(&repo.repo)?);
+    for row in repo.list("issue timeline", &path).await? {
+        if row["type"] == "reopen" {
+            let at = sync::date(&row["created_at"]);
+            let at = at.ok_or_else(|| crate::invalid("a reopening has no time"))?;
+            // Both are in whole seconds. In the same one, rather state it.
+            if at >= landed {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the task's issue is known to be closed now.

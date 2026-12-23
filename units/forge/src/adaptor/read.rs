@@ -1,6 +1,10 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers};
-use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
+use crate::{
+    Error, MAX_JSON, Result,
+    fact::{Event, ForgeFact},
+    invalid,
+};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
 use serde_json::{Value, json};
@@ -390,7 +394,17 @@ impl Ingress {
             // Its read waits for this lock, so it follows the snapshot.
             self.pulls.due(&repo.repo, number, hub.clock().now());
         }
-        let (facts, payload) = self.snapshot(hub, repo, number, issue).await?;
+        let (mut facts, payload) = self.snapshot(hub, repo, number, issue).await?;
+        // The operator's own read states it all the same.
+        let opened = |fact: &Event| matches!(fact.forge, ForgeFact::IssueOpened { .. });
+        if request.is_none()
+            && facts.iter().any(opened)
+            && landings::left_open(self, repo, number)
+                .await
+                .map_err(|_| fail)?
+        {
+            facts.retain(|fact| !opened(fact));
+        }
         record::publish(hub, &self.risk, repo, facts, &payload, request).await?;
         if pull && let Some(id) = request {
             self.risk.read_asked(&repo.repo, number, id);

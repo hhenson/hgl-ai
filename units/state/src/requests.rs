@@ -1,7 +1,12 @@
 //! A result answers an envelope, even when a retry changes the work ID.
 //! The publisher is the builder or tester. Only the result names the asker.
 use super::*;
-use hgl_ai_kit::hub::Seat;
+use hgl_ai_kit::hub::{Seat, is_host};
+
+/// The singleton tester or the tester of one fleet host.
+pub(super) fn is_tester(sender: &str) -> bool {
+    sender == "tester" || sender.strip_prefix("tester.").is_some_and(is_host)
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Request {
@@ -326,7 +331,7 @@ impl Requests {
 
     pub fn started(&mut self, e: &Event) {
         let b = e.b;
-        if e.msg.env.sender.split('.').next() != Some("tester") {
+        if !is_tester(&e.msg.env.sender) {
             return;
         }
         let seat = serde_json::from_value::<Seat>(b["asker"].clone())

@@ -606,6 +606,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     checks.extend(crate::tools::checks(&RealSystem, host, &s));
     if s.program.contains_key("forge") {
         checks.extend(main_rules(&RealSystem, host));
+        checks.extend(crate::worker::checks(&RealSystem, host, &s));
     }
     checks.push(Check::ok(
         "adaptor limit",

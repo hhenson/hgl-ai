@@ -1,0 +1,153 @@
+//! What no change may bring to `main`: v2's `hygiene_files` and `hygiene_lines`
+//! with their defaults (crates/config/src/github.rs, crates/gh/src/gate.rs).
+use crate::{landing::Staged, standing::blocked};
+use anyhow::{Result, ensure};
+use regex::Regex;
+use std::{collections::BTreeSet, sync::LazyLock};
+
+/// How many files and how many lines a refusal names.
+const NAMED: usize = 5;
+
+fn patterns(texts: &[&str]) -> Vec<Regex> {
+    let one = |text: &&str| Regex::new(text).expect("hygiene pattern");
+    texts.iter().map(one).collect()
+}
+
+static FILES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    patterns(&[
+        r"(^|/)__pycache__/",
+        r"\.pyc$",
+        r"(^|/)target/",
+        r"\.keep/",
+        r"\.orig$",
+        r"\.rej$",
+        r"(^|/)\.venv",
+        r"\.log$",
+    ])
+});
+// Written so that the patterns do not match their own text.
+static LINES: LazyLock<Vec<Regex>> =
+    LazyLock::new(|| patterns(&["/home/[a-z]", "/tmp/claude[-]", "/Users/[A-Za-z]"]));
+
+fn bad(text: &str, patterns: &[Regex]) -> bool {
+    patterns.iter().any(|p| p.is_match(text))
+}
+
+/// The file and the number of each added line of this diff that names a local
+/// path. The diff has no context lines and no prefix before a file's name.
+fn lines(diff: &str) -> Vec<String> {
+    let (mut file, mut at, mut within) = ("", 0_u64, false);
+    let mut found = Vec::new();
+    for line in diff.split('\n') {
+        if line.starts_with("diff --git ") {
+            within = false;
+        } else if let Some(hunk) = line.strip_prefix("@@ ") {
+            within = true;
+            let to = hunk.split(' ').find_map(|part| part.strip_prefix('+'));
+            let from = to.and_then(|to| to.split(',').next()?.parse().ok());
+            at = from.unwrap_or(0);
+        } else if !within {
+            file = line.strip_prefix("+++ ").map_or(file, str::trim_end);
+        } else if let Some(added) = line.strip_prefix('+') {
+            if bad(added, &LINES) {
+                found.push(format!("{file}:{at}"));
+            }
+            at += 1;
+        }
+    }
+    found
+}
+
+fn named(what: &str, found: &[String]) -> Option<String> {
+    let more = found.len().saturating_sub(NAMED);
+    let shown = found[..found.len() - more].join(", ");
+    match (found.len(), more) {
+        (0, _) => None,
+        (_, 0) => Some(format!("{what}: {shown}")),
+        _ => Some(format!("{what}: {shown} and {more} more")),
+    }
+}
+
+/// `files`: each path that the merge adds or changes on `main`.
+fn judge(files: &BTreeSet<String>, diff: &str) -> Result<()> {
+    let files: Vec<_> = files.iter().filter(|f| bad(f, &FILES)).cloned().collect();
+    let why = [
+        named("files that do not belong in Git", &files),
+        named("lines with a local path", &lines(diff)),
+    ];
+    let why: Vec<_> = why.into_iter().flatten().collect();
+    match why.is_empty() {
+        true => Ok(()),
+        false => Err(blocked(why.join("; "))),
+    }
+}
+
+/// The outer error is git's, the inner ends the ask. What `main` has already
+/// is not this change's.
+pub(crate) async fn check(ws: &crate::git::GitWorkspace, staged: &Staged) -> Result<Result<()>> {
+    let diff = async |args: &[&str]| {
+        let fixed = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+        let ends = [staged.main.as_str(), &staged.merge, "--"];
+        let args = [&fixed[..], args, &ends].concat();
+        let out = ws.run_raw(&args, None, None).await?;
+        ensure!(out.status.success(), "git diff failed");
+        // A name or a line that is not UTF-8 is read as far as it can be.
+        Ok::<_, anyhow::Error>(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let names = ["--name-only", "-z", "--no-renames", "--diff-filter=AMT"];
+    let names = diff(&names).await?;
+    // A file that only moves adds no line.
+    let text = diff(&["--unified=0", "--find-renames", "--dst-prefix="]).await?;
+    let names = names.split_terminator('\0').map(String::from).collect();
+    Ok(judge(&names, &text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // In two parts, so that this file passes the check itself.
+    const LOCAL: &str = concat!("/ho", "me/someone/x");
+
+    fn said(files: &[&str], diff: &str) -> Option<String> {
+        let files = files.iter().map(|f| f.to_string()).collect();
+        judge(&files, diff).err().map(|e| e.to_string())
+    }
+
+    #[test]
+    fn generated_files_are_refused_by_name() {
+        for file in [
+            "units/demo/__pycache__/x.py",
+            "a.pyc",
+            "target/x",
+            "a/target/x",
+            "a.orig",
+            "b/a.rej",
+            ".venv/x",
+            "run.log",
+        ] {
+            let why = said(&["src/lib.rs", file], "").unwrap();
+            assert_eq!(why, format!("files that do not belong in Git: {file}"));
+        }
+        assert_eq!(said(&["src/target.rs", "docs/log.md", "a.logs"], ""), None);
+        let many: Vec<_> = (0..7).map(|n| format!("{n}.log")).collect();
+        let many: Vec<_> = many.iter().map(String::as_str).collect();
+        assert!(said(&many, "").unwrap().ends_with("4.log and 2 more"));
+    }
+
+    #[test]
+    fn only_an_added_line_with_a_local_path_is_refused() {
+        let diff = |lines: &str| {
+            format!(
+                "diff --git a/docs/a.md docs/a.md\nindex 1..2 100644\n--- a/docs/a.md\n\
+                 +++ docs/a.md\n@@ -3,1 +7,2 @@ see {LOCAL}\n{lines}\n"
+            )
+        };
+        assert_eq!(said(&[], &diff(&format!("-{LOCAL}\n+x"))), None);
+        let why = said(&[], &diff(&format!("+x\n+see {LOCAL}"))).unwrap();
+        assert_eq!(why, "lines with a local path: docs/a.md:8");
+        // A line that begins as the header of a file does.
+        let why = said(&[], &diff(&format!("+++ {LOCAL}"))).unwrap();
+        assert_eq!(why, "lines with a local path: docs/a.md:7");
+    }
+}

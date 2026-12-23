@@ -340,6 +340,13 @@ PR in `doc.forge.tier.*`, and one worker adds `tier-N` to the PR on the forge if
 no tier label as high is there. It removes none: the highest governs. A decision
 that comes again writes nothing.
 
+At the start it reads the decisions that EVT got since the last one that it saved or
+the last start, whichever is later (`doc.forge.tiers` has the place): the consumer does
+not give one that it passed before it had this filter (#3469). The first start reads
+all of EVT, one call for each event. If EVT no longer holds some of those events, the
+log and the health check `tier` name the places until the next start, as for a landing
+below: set by hand a tier label that the lander waits for.
+
 Nothing is written where the repository has no `[[forge.ready]]` row or the task's verified
 binding is with another PR, so nothing in a repository that v3 only follows, or
 where the PR is closed or its live head is no longer the decision's.
@@ -381,9 +388,14 @@ the task waits for a new Ready.
   scan would report a landed task's issue as opened, and the coordinator would take
   it as a new task. What cannot be closed yet is left out of the scan, and is read
   once it is settled. The first start reads all of EVT, one call for each event.
-- An issue that the landing leaves open is not read again then: the read could report
-  it as opened, and the coordinator would queue the landed task again. The scan of a
-  later start still can, so close it by hand before that.
+- An issue that the landing leaves open is not stated as opened by a later start or
+  repeated read, whatever else changes on it: the coordinator would queue the landed task
+  again. It is stated once the issue's timeline has a reopening since the landing, also
+  one from while the adaptor was away. Until the landing is settled such a read states no
+  opening at all, and the issue is read again after that. The times are the lander's and
+  the forge's, so their clocks must agree. A document from before #3716 has no time of the
+  landing: the time of its last write counts. The override `read` states the issue in any
+  case.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves

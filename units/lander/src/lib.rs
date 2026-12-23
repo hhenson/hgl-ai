@@ -6,6 +6,7 @@ pub mod count;
 pub mod evidence;
 pub mod git;
 pub mod history;
+mod hygiene;
 pub mod journal;
 pub mod landing;
 pub mod overrides;
