@@ -1,8 +1,8 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-It only reads: nothing on it acts for a user yet, and no message is sent for the page. Who
-is at it is known by a passkey, for the parts that will.
+Everybody who reaches it reads it. It sends one thing, the answer to a question, for an owner
+who signed in with a passkey.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
@@ -27,8 +27,8 @@ is at it is known by a passkey, for the parts that will.
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
-  and what came of it, and is found by its words. The page takes no answer: it does not know
-  yet who reads it (hgl-ai#3857, question 3).
+  and what came of it, and is found by its words. A signed-in reader answers an open one on its card
+  (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what
@@ -111,6 +111,25 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
   what is missing.
 
+## The owner's answer
+
+`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
+the one thing that the page sends: `req.owner.answer` to unit owner, which checks and records
+it. The card then shows the record.
+
+- **What was tapped is what is sent:** the option by its label, also the recommended one;
+  none of them; or the owner's own words. A note can go with the first two. An answer is
+  final, so choosing and sending are two steps.
+- **Under the handle, never the email,** since the record is read without a sign-in. A user
+  without a handle cannot answer.
+- **Once:** unit owner takes one answer to an open question. Each try is a request of its
+  own, so one that got no reply within `answer_seconds` is safe to send again.
+- **A failure stays on the card** with its reason, and what was written stays in the tab, also
+  over a sign-in.
+- **The right to send it** is in the contracts, but `units/install` leaves it out of the
+  console's key (`ASK_NOTHING`) until the console has a login of its own. Until then each
+  answer fails as "not sent".
+
 ## Settings
 
 `[console]` of the host file. It is read again at each check of the hub, so no change needs a
@@ -164,6 +183,7 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |

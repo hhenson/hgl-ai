@@ -6,6 +6,9 @@ let info = null;
  *  acts for them carries. */
 export const signedIn = () => (info?.csrf ? info : null);
 
+/** Whether someone could sign in: not where no sign-in is set up. */
+export const canSignIn = () => info?.sign_in === true;
+
 async function send(path) {
   const answer = await fetch(path, {
     method: "POST",
@@ -49,10 +52,12 @@ function show() {
   }
 }
 
-async function ask() {
+/** Ask who is signed in. The page hears `session` when that is known. */
+export async function ask() {
   const answer = await fetch("api/session", { credentials: "same-origin" });
   info = await answer.json();
   show();
+  document.dispatchEvent(new Event("session"));
 }
 
 // Without an answer the page is as it is for a reader.

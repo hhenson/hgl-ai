@@ -1,4 +1,5 @@
 import * as model from "./model.js";
+import { ask, canSignIn, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -175,8 +176,79 @@ function statusView({ active, queue }, day, open) {
       persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null));
 }
 
-/** One question as a card. It takes no answer: the page does not know yet who reads it. */
+/** What the reader has chosen and written, by question. It outlives a sign-in in this tab. */
+const drafts = JSON.parse(sessionStorage.getItem("drafts") ?? "{}");
+function drafted(id, change) {
+  if (change) drafts[id] = { ...drafts[id], ...change };
+  else delete drafts[id];
+  sessionStorage.setItem("drafts", JSON.stringify(drafts));
+}
+/** What became of the last try, by question: `busy`, or `why` it failed. */
+const tries = new Map();
+
+const pick = (q, value, ...says) => {
+  const id = `${value} ${q.id}`.replaceAll(" ", "-");
+  return h("label", { for: id }, h("input", { type: "radio", id, name: q.id, value, "data-draft": q.id, "data-field": "choice", checked: drafts[q.id]?.choice === value ? "" : null }), " ", ...says);
+};
+
+/** Its text is a property and not in the markup, so writing does not draw the page again. */
+function field(q, name, label) {
+  const box = h("textarea", { id: `${name}-${q.id}`, rows: "2", "data-draft": q.id, "data-field": name });
+  box.value = drafts[q.id]?.[name] ?? "";
+  return h("label", { class: "field" }, label, box);
+}
+
+/** The end of an open question's card: the button, or how it is answered without one. */
+function answering(q) {
+  const { busy, why } = tries.get(q.id) ?? {};
+  const failed = why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null;
+  if (!signedIn()) {
+    return h("div", { class: "answer quiet" }, failed, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to answer it here."]
+      : h("small", null, "This page cannot take an answer: no sign-in is set up. Give it to the operator with the question's name, ", h("code", null, q.id), "."));
+  }
+  const { choice } = drafts[q.id] ?? {};
+  const { says } = model.reply(q, drafts[q.id]);
+  return h("div", { class: "answer" },
+    choice === "other" ? field(q, "text", "Your answer") : choice ? field(q, "note", "A note with it, if you like") : null,
+    h("button", { type: "button", id: `send-${q.id}`, "data-send": q.id, disabled: busy ? "" : null }, busy ? "Sending…" : says ? `Send: ${says}` : "Send"),
+    " ", h("small", null, "It cannot be taken back."), failed);
+}
+
+async function send(id) {
+  const q = model.questions(state.docs, state.status).open.find((x) => x.id === id);
+  if (!q || tries.get(id)?.busy) return;
+  const { send: said, why } = model.reply(q, drafts[id]);
+  const ended = (what) => { tries.set(id, what); draw(); };
+  if (why) return ended({ why });
+  ended({ busy: true });
+  try {
+    const got = await fetch(`api/threads/${id}/answer`, {
+      method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ csrf: signedIn()?.csrf ?? "", ...said }),
+    });
+    if (got.ok) {
+      // The button stays off until the question's own record says that it is answered.
+      drafted(id);
+      state.answered = { id, asks: q.asks };
+      return draw();
+    }
+    const { error } = await got.json().catch(() => ({}));
+    if (got.status === 401) {
+      ended({ why: "You are no longer signed in. What you wrote is kept in this tab." });
+      return await ask();
+    }
+    ended({ why: error || `The console said HTTP ${got.status}.` });
+  } catch (e) {
+    ended({ why: `The console did not reply, so it is not known whether your answer was recorded (${e.message}). If this card stays open, send it again.` });
+  }
+}
+
+/** One question as a card. A signed-in reader answers an open one on it. */
 function questionCard(q) {
+  const mine = q.open && signedIn();
+  const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
+    o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
+    o.best && q.reason ? h("span", { class: "more quiet" }, "Why: ", prose(q.reason)) : null];
   const tags = [q.priority && q.priority.toUpperCase(), `asked ${model.when(q.since, now())}`, `by ${q.seat}`].filter(Boolean).join(", ");
   return h("article", { class: `card ask${q.open ? " open" : ""}` },
     h("p", { class: "tags" }, q.open ? h("b", null, "● Question for you") : null, " ", h("small", null, tags)),
@@ -186,17 +258,20 @@ function questionCard(q) {
     rich(q.context),
     q.example ? [h("p", { class: "quiet" }, "For example"), h("div", { class: "example" }, rich(q.example))] : null,
     q.options.length ? h("ul", { class: "options" }, q.options.map((o) =>
-      h("li", { class: o.best ? "best" : null }, h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
-        o.consequence ? h("div", null, prose(o.consequence)) : null,
-        o.best && q.reason ? h("div", { class: "quiet" }, "Why: ", prose(q.reason)) : null))) : null,
+      h("li", { class: o.best ? "best" : null }, mine ? pick(q, `option ${o.label}`, says(o)) : says(o)))) : null,
+    mine ? h("ul", { class: "options" }, q.options.length ? h("li", null, pick(q, "reject", "None of these")) : null, h("li", null, pick(q, "other", "Something else"))) : null,
     q.answer ? h("p", null, h("b", null, "Your answer: "), prose(q.answer)) : null,
     q.became.length ? h("ol", { class: "became" }, q.became.map((b) => h("li", { class: b.bad ? "bad" : null }, b.bad ? "▲ " : "", prose(b.says), b.at === null ? "" : h("small", null, ` ${clock(b.at)}`)))) : null,
     q.ended ? h("p", null, h("b", null, q.ended)) : null,
     q.messages.length ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
       q.older ? h("p", { class: "quiet" }, `${q.older} older not shown.`) : null,
       h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
-    q.open ? h("p", { class: "quiet" }, h("small", null, "This page cannot take an answer yet. Give it to the operator with the question's name, ", h("code", null, q.id), ".")) : null);
+    q.open ? answering(q) : null);
 }
+
+/** An answered card leaves the first screen, so that says where it went. */
+const answeredNote = () =>
+  state.answered ? h("p", { class: "quiet", role: "status" }, "✓ Your answer is recorded: ", prose(state.answered.asks), " ", h("a", { href: "#questions" }, "What comes of it")) : null;
 
 function questionsView() {
   const { open, over } = model.questions(state.docs, state.status);
@@ -262,6 +337,7 @@ function tasksView() {
   const { open } = model.questions(state.docs, state.status);
   const status = statusView(all, day, open);
   return [
+    answeredNote(),
     open.length ? h("div", { class: "beside even" }, status, h("section", null, questionCard(open[0]),
       open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null)) : status,
     h("div", { class: "beside" },
@@ -455,10 +531,12 @@ function view(hash) {
 
 let drawn = "";
 let pending = false;
+let composing = false;
 
 /** Draw once for a burst of changes, and only what is not there already. */
 function draw() {
-  if (pending) return;
+  // What is being composed with an input method would be lost.
+  if (pending || composing) return;
   pending = true;
   requestAnimationFrame(() => {
     pending = false;
@@ -484,23 +562,34 @@ function draw() {
     drawn = next.outerHTML;
     // The link that has the focus keeps it.
     const focus = document.activeElement?.getAttribute("href");
-    const typing = document.activeElement?.id === "words" ? document.activeElement.selectionStart : null;
+    const { id: at, selectionStart: from, selectionEnd: to } = document.activeElement ?? {};
     const main = document.getElementById("main");
     main.replaceChildren(...next.childNodes);
-    if (typing !== null) {
-      const words = document.getElementById("words");
-      words?.focus({ preventScroll: true });
-      words?.setSelectionRange(typing, typing);
-    }
+    const same = at ? main.querySelector(`#${CSS.escape(at)}`) : null;
+    same?.focus({ preventScroll: true });
+    if (typeof from === "number") same?.setSelectionRange(from, to);
     if (focus) main.querySelector(`a[href="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   });
 }
 
 document.addEventListener("input", (e) => {
+  const { draft, field } = e.target.dataset;
+  if (draft) {
+    drafted(draft, { [field]: e.target.value });
+    if (field === "choice") { tries.delete(draft); draw(); }
+  }
   if (e.target.id !== "words") return;
   state.words = e.target.value;
   draw();
 });
+document.addEventListener("click", (e) => {
+  const id = e.target.dataset?.send;
+  if (id) send(id);
+});
+document.addEventListener("session", draw);
+for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
+  document.addEventListener(name, () => { composing = on; draw(); });
+}
 window.addEventListener("hashchange", () => {
   draw();
   if ((!location.hash || VIEWS[location.hash] || location.hash.startsWith("#task/"))) window.scrollTo(0, 0);
