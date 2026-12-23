@@ -169,6 +169,16 @@ time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
 default systemd also signals each cap, which ends its step, and kills after 90
 seconds.
 
+One tester works in a `root` at a time, by `tester.lock`. One that starts while
+another has the lock is a standby: it sends its `up` and answers `health`, whose
+`standby` check says so, and takes no event and no other request. It gives such a
+request back, for the other tester or for itself later. Once the other has ended,
+however it ended, the standby takes the lock, ends the commands that were left,
+and only then takes work, first the runs that are still `queued`. In a roll the old
+tester thus sends the result of the test that it runs, and until its end the
+host starts no other. A signal ends a standby at once. A standby that cannot take
+over, as where a launch record proves nothing, ends with the error.
+
 A step that fails is tried once more. If a stop cuts off that retry, the step
 keeps the exit, errors, tests and log of its first attempt, and its reason ends
 in `the retry was stopped`. It counts as failed if another step's failure
@@ -268,10 +278,12 @@ is full or away a read waits for it. `progress_wait_seconds` (0 to 600, default 
 how long an ended run waits for its last progress events.
 `step_artifacts_mib` (0 to 1048576, default 256, 0 for no limit) is what the
 files that one test step leaves may take together. `build_artifacts_gib` (1 to
-1024, default 16) is what a run takes of one build. The builder has its own
+1024, default 16) is what a run takes of one build. `standby_return_seconds` (1
+to 300, default 2) is after how long a request that a standby gave back is given
+again. The builder has its own
 `step_artifacts_mib` for what a build step leaves, so a build can be larger
 than a tester takes. The refusal then names the file, its size and this limit.
-The running service reads these five, and `peers`, again before each use, so a
+The running service reads these six, and `peers`, again before each use, so a
 change needs no restart. A run keeps the `step_artifacts_mib` that it started
 with. A value out of range, or a file that does not load, keeps the last
 good ones.
@@ -318,5 +330,5 @@ profile and the grants of a step. It needs a checkout, so `tests.toml` does not 
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
-program, stops it with a signal, and runs two of it as two hosts, on a
-`nats-server` from `PATH` (hgl-ai#3740).
+program, stops it with a signal, rolls it with a test running, kills it, and runs
+two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).

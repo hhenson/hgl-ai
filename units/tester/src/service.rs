@@ -231,11 +231,13 @@ impl Tester {
 #[async_trait]
 impl Unit for Tester {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
+        use hgl_ai_kit::Check;
         let lane = &self.jobs.lane;
-        vec![
-            hgl_ai_kit::Check::ok("tester", &lane.cfg.host),
-            lane.figures_check(),
-        ]
+        let mut checks = vec![Check::ok("tester", &lane.cfg.host), lane.figures_check()];
+        if self.jobs.serving.lock().unwrap().is_none() {
+            checks.push(Check::ok("standby", "no work until the other tester ends"));
+        }
+        checks
     }
     async fn request_host(
         &self,
@@ -336,6 +338,7 @@ mod publish;
 #[cfg(all(test, feature = "integration"))]
 mod recovery_tests;
 mod request;
+mod standby;
 
 type Active = Arc<Mutex<HashMap<String, (Cancel, tokio::sync::watch::Receiver<bool>)>>>;
 enum Recovery {

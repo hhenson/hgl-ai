@@ -8,6 +8,7 @@ use hgl_ai_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const OVERDUE_AFTER: u64 = 30 * 60;
@@ -42,10 +43,11 @@ pub struct LandAsk {
     pub under_way: bool,
 }
 
-// The hub may give a retry a new place after acknowledgment. Keep the
-// immutable request even after a renewal, replacement, drop or settlement.
+// The hub may give a retry a new place after acknowledgment. The request is
+// known even after a renewal, replacement, drop or settlement: here while its
+// entry is open, then as a [Spent] document of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Accepted {
+pub(crate) struct Accepted {
     seq: u64,
     intake: Time,
     fixed: Value,
@@ -53,6 +55,91 @@ struct Accepted {
     /// The entry of an earlier ask that this one joined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     joined: Option<String>,
+    /// That entry is a [Spent] one, so it is not among these.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gone: bool,
+}
+
+/// What is kept of a request that the dispatch document no longer holds, under
+/// its own id. It never changes, so whoever writes it writes the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Spent {
+    seq: u64,
+    intake: Time,
+    /// Of the fixed envelope and the body.
+    digest: String,
+    /// The entry that took it: its own, or the one that it joined.
+    entry: String,
+}
+
+/// The newest of a pull request's spent asks. It says which head is wanted
+/// when an older ask comes after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Newest {
+    pub seq: u64,
+    request: String,
+    entry: String,
+    head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue: Option<u64>,
+}
+
+/// What the documents beside the queue say of one ask.
+#[derive(Debug, Default)]
+pub(crate) struct Past {
+    pub spent: Option<Spent>,
+    pub newest: Option<Newest>,
+    /// The spent request that had the REQ place of this ask.
+    pub place: Option<String>,
+}
+
+fn digest(fixed: &Value, body: &Value) -> String {
+    format!("{:x}", Sha256::digest(json!([fixed, body]).to_string()))
+}
+
+impl Accepted {
+    fn is(&self, m: &Message) -> bool {
+        self.fixed == m.env.fixed() && self.body == m.body
+    }
+
+    pub(crate) fn pr(&self) -> Option<u64> {
+        self.fixed["about"]["pr"].as_u64()
+    }
+
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    fn entry(&self, id: &str) -> String {
+        self.joined.clone().unwrap_or_else(|| id.into())
+    }
+
+    pub(crate) fn spent(&self, id: &str) -> Spent {
+        Spent {
+            seq: self.seq,
+            intake: self.intake,
+            digest: digest(&self.fixed, &self.body),
+            entry: self.entry(id),
+        }
+    }
+
+    pub(crate) fn newest(&self, id: &str) -> Newest {
+        let about = &self.fixed["about"];
+        Newest {
+            seq: self.seq,
+            request: id.into(),
+            entry: self.entry(id),
+            head: about["head"].as_str().unwrap_or_default().into(),
+            issue: about["issue"].as_u64().filter(|i| Some(*i) != self.pr()),
+        }
+    }
+}
+
+impl Spent {
+    /// The entry, if it was this very request.
+    pub(crate) fn entry_of(self, m: &Message) -> Option<String> {
+        (self.digest == digest(&m.env.fixed(), &m.body)).then_some(self.entry)
+    }
 }
 
 /// Private dispatch state. The public queue is a sorted projection and
@@ -111,6 +198,19 @@ fn check_land(fixed: &Value, body: &Value) -> Result<()> {
 pub(crate) fn token(repo: &str) -> Result<String> {
     ensure!(hub::is_repo(repo), "invalid queue repository");
     hub::key_token(repo).map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn spent_key(repo: &str, id: &str) -> Result<String> {
+    ensure!(hub::is_id(id), "invalid Land id");
+    Ok(format!("doc.lander.spent.{}.{id}", token(repo)?))
+}
+
+pub(crate) fn place_key(repo: &str, seq: u64) -> Result<String> {
+    Ok(format!("doc.lander.place.{}.{seq}", token(repo)?))
+}
+
+pub(crate) fn newest_key(repo: &str, pr: u64) -> Result<String> {
+    Ok(format!("doc.lander.newest.{}.{pr}", token(repo)?))
 }
 
 pub(crate) fn public_key(repo: &str) -> Result<String> {
@@ -302,7 +402,7 @@ impl Queue {
                     && r.seq > 0
                     && r.joined
                         .as_ref()
-                        .is_none_or(|e| e != id && accepted.contains_key(e))
+                        .is_none_or(|e| e != id && (r.gone || accepted.contains_key(e)))
                     && places.insert(r.seq),
                 "invalid accepted Land request"
             );
@@ -352,15 +452,39 @@ impl Queue {
         json!({"repo":self.repo,"asks":self.display_order()})
     }
 
-    /// Whether this very request was taken, even if its entry has left since.
+    /// Whether this very request was taken and is still held here. The journal
+    /// also knows the spent ones.
     pub fn accepted(&self, m: &Message) -> bool {
-        self.accepted
-            .get(&m.env.id)
-            .is_some_and(|a| a.fixed == m.env.fixed() && a.body == m.body)
+        self.accepted.get(&m.env.id).is_some_and(|a| a.is(m))
+    }
+
+    pub(crate) fn holds(&self, request: &str) -> bool {
+        self.accepted.contains_key(request)
+    }
+
+    /// Take out requests that no open entry needs, the `most` oldest. One stays
+    /// until it is in the `saved` queue: before that it was not taken. The one at
+    /// `through` stays too, so that a restart can check the position.
+    pub(crate) fn compact(&mut self, saved: &Queue, most: usize) -> BTreeMap<String, Accepted> {
+        let open: BTreeSet<_> = self.asks.iter().map(|a| &a.request).collect();
+        let spent = self
+            .accepted
+            .iter()
+            .filter(|(id, a)| !open.contains(id) && a.seq != self.through && saved.holds(id));
+        let mut spent: Vec<_> = spent.map(|(id, a)| (a.seq, id.clone())).collect();
+        spent.sort_unstable();
+        spent.truncate(most);
+        let spent = spent.into_iter();
+        let spent = spent.filter_map(|(_, id)| self.accepted.remove_entry(&id));
+        let spent: BTreeMap<_, _> = spent.collect();
+        for a in self.accepted.values_mut() {
+            a.gone |= a.joined.as_ref().is_some_and(|e| spent.contains_key(e));
+        }
+        spent
     }
 
     /// The entry that took this request, by its own request, even if it has
-    /// left since.
+    /// left since. `None` for a request that is not held here.
     pub fn entry_of<'a>(&'a self, request: &'a str) -> Option<&'a str> {
         let a = self.accepted.get(request)?;
         Some(a.joined.as_deref().unwrap_or(request))
@@ -374,6 +498,12 @@ impl Queue {
     /// Fold each accepted ID once. While a push is unresolved, settle it
     /// before accepting a replacement or another dispatch.
     pub fn apply(&mut self, m: &Message, intake: Time) -> Result<()> {
+        self.apply_after(m, intake, Past::default())
+    }
+
+    /// [Self::apply], with what is kept of this request and of its pull request
+    /// beside the queue.
+    pub(crate) fn apply_after(&mut self, m: &Message, intake: Time, past: Past) -> Result<()> {
         let env = &m.env;
         ensure!(env.check().is_ok(), "invalid Land request");
         let fixed = env.fixed();
@@ -389,24 +519,24 @@ impl Queue {
         ensure!(full_head(head), "invalid Land head");
         let issue = about.issue.filter(|i| *i != pr);
         ensure!(pr > 0 && issue != Some(0), "invalid task binding");
-        if let Some(prior) = self.accepted.get(&env.id) {
+        let seq = m.place.seq;
+        // The original of a place is known also once it is spent.
+        let mut held = self.accepted.iter();
+        let other = past.place.is_some_and(|id| id != env.id)
+            || held.any(|(id, a)| a.seq == seq && *id != env.id);
+        let prior = self.accepted.get(&env.id).map(|a| a.spent(&env.id));
+        if let Some(prior) = prior.or(past.spent) {
             ensure!(
-                prior.fixed == fixed && prior.body == m.body,
+                prior.digest == digest(&fixed, &m.body),
                 "Land ID names another request"
             );
             ensure!(
-                (m.place.seq == prior.seq && intake == prior.intake)
-                    || (m.place.seq > prior.seq
-                        && !self.accepted.values().any(|other| other.seq == m.place.seq)),
+                (m.place.seq == prior.seq && intake == prior.intake) || (seq > prior.seq && !other),
                 "conflicting REQ delivery"
             );
             return Ok(());
         }
-        let seq = m.place.seq;
-        ensure!(
-            !self.accepted.values().any(|other| other.seq == seq),
-            "conflicting REQ delivery"
-        );
+        ensure!(!other, "conflicting REQ delivery");
         // Before the ask is judged: the push can end the entry it would meet.
         ensure!(!self.asks.iter().any(|a| a.under_way), PENDING);
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
@@ -414,17 +544,18 @@ impl Queue {
         }
         // One that the lander stopped over comes again behind newer ones. The
         // newest ask for a pull request says which head is wanted.
-        let newer = self.accepted.iter();
-        let newer = newer.filter(|(_, a)| a.seq > seq && a.fixed["about"]["pr"] == pr);
+        let held = self.accepted.iter().filter(|(_, a)| a.pr() == Some(pr));
+        let held = held.map(|(id, a)| a.newest(id));
+        let newer = held.chain(past.newest).filter(|n| n.seq > seq);
         let mut joined = None;
-        if let Some((id, a)) = newer.max_by_key(|(_, a)| a.seq) {
-            let of = &a.fixed["about"];
+        if let Some(newer) = newer.max_by_key(|n| n.seq) {
             ensure!(
-                of["head"] == *head && of["issue"].as_u64().filter(|i| *i != pr) == issue,
-                "a newer ask for this pull request was taken: {id}"
+                newer.head == *head && newer.issue == issue,
+                "a newer ask for this pull request was taken: {}",
+                newer.request
             );
             // Its entry can have left since.
-            joined = self.entry_of(id).map(str::to_owned);
+            joined = Some(newer.entry);
         }
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
             current.bump()?;
@@ -444,6 +575,7 @@ impl Queue {
             });
         }
         self.through = self.through.max(seq);
+        let gone = joined.as_ref().is_some_and(|e| !self.holds(e));
         self.accepted.insert(
             env.id.clone(),
             Accepted {
@@ -452,6 +584,7 @@ impl Queue {
                 fixed,
                 body: m.body.clone(),
                 joined,
+                gone,
             },
         );
         let accepted = &self.accepted;

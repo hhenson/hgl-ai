@@ -34,6 +34,9 @@ pub struct Fences {
     // each group with no known landing of the unit or a release in between.
     #[serde(skip_serializing_if = "Map::is_empty")]
     landings: Map<String, Vec<(u64, u64)>>,
+    // Unit to the time and the commit of the newest landing dropped.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    landed_until: Map<String, (i64, String)>,
     // Request ID to its time, and the time of the newest one dropped.
     requests: Map<String, String>,
     requests_before: String,
@@ -55,19 +58,21 @@ fn raise_at(fences: &mut Map<String, u64>, key: &str, at: u64) {
 }
 
 impl Fences {
-    // `known` has the places that stay apart.
-    fn drop_landings(&mut self, unit: &str, dropped: Vec<u64>, known: &Set<u64>) {
+    // `known` has the places that stay apart, and so do the newest `most` groups.
+    fn drop_landings(&mut self, unit: &str, dropped: Vec<u64>, known: &Set<u64>, most: usize) {
         if dropped.is_empty() {
             return;
         }
         let groups = self.landings.entry(unit.into()).or_default();
         groups.extend(dropped.into_iter().map(|at| (at, at)));
         groups.sort_unstable();
+        let old = groups.len().saturating_sub(most);
         let mut merged: Vec<(u64, u64)> = Vec::new();
-        for (first, last) in groups.drain(..) {
+        for (n, (first, last)) in groups.drain(..).enumerate() {
             match merged.last_mut() {
                 Some(group)
-                    if first <= group.1 || known.range(group.1..=first).next().is_none() =>
+                    if first <= group.1
+                        || n < old && known.range(group.1..=first).next().is_none() =>
                 {
                     group.1 = last.max(group.1);
                 }
@@ -246,6 +251,21 @@ impl Plan {
         let dropped = fences.and_then(|f| f.landings.get(unit));
         let mut dropped = dropped.into_iter().flatten();
         dropped.any(|(first, last)| *last > at && *first <= end)
+    }
+
+    /// A landing at this place that is a copy of one that was dropped, or of an
+    /// older one: a copy has the time of the first event.
+    pub(crate) fn dropped_landing(&self, unit: &str, head: &str, at: u64, time: i64) -> bool {
+        let Some(fences) = &self.fences else {
+            return false;
+        };
+        let last = fences.landings.get(unit).and_then(|all| all.last());
+        !self.landing_known(unit, self.version_at(unit, head))
+            && last.is_some_and(|(_, last)| at > *last)
+            && fences
+                .landed_until
+                .get(unit)
+                .is_some_and(|(until, newest)| time < *until || time == *until && head == newest)
     }
 
     fn known_build(&self, id: &str) -> bool {
@@ -473,6 +493,7 @@ impl Plan {
             version: roll.version.clone(),
             reason: reason.into(),
             at: at.into(),
+            roll: None,
         });
         self.trim_closed();
         Some(roll)
@@ -640,6 +661,13 @@ impl Plan {
     /// Only between flights: a request with an order under way has begun.
     pub(crate) fn close_requests(&mut self, hosts: &Map<String, Host>, now: hgl_ai_kit::Time) {
         let at = utc_stamp(now);
+        let (rolls, wanted) = (self.places.as_ref().map(|p| &p.rolls), &self.wanted);
+        self.closed.retain(|c| {
+            let roll = rolls.and_then(|rolls| rolls.get(&c.unit));
+            c.roll.is_none()
+                || wanted.get(&c.unit) != Some(&c.version)
+                || roll.is_none_or(|(version, at)| *version != c.version || c.roll != Some(*at))
+        });
         self.close_retried(&at);
         let limit = self.requests.wait();
         let mut ended = Vec::new();
@@ -687,19 +715,22 @@ impl Plan {
                 let wanted = self.wanted.get(&r.unit).filter(|now| **now != r.version)?;
                 Some((
                     id.clone(),
+                    r.set_at,
                     format!("{wanted} landed or was asked for later"),
                 ))
             })
             .collect();
-        for (id, reason) in replaced {
+        for (id, roll, reason) in replaced {
             self.end(&id, &reason, &at);
+            if let Some(closed) = self.closed.last_mut().filter(|c| c.id == id) {
+                closed.roll = roll;
+            }
         }
     }
 
     // A package keeps every version that its release tree packs. The first
-    // event of a landing can still come and put another one before it, so the
-    // landing before each latest one stays with it: that of a unit, and that
-    // of a unit before each release in use.
+    // event of a landing can still come and put another one before it, so
+    // `landings` of them stay: of a unit, and of a unit before each release in use.
     fn live_versions(&self, hosts: &Map<String, Host>) -> Set<(String, String)> {
         let mut live = Set::new();
         let mut add = |unit: &str, version: &str| {
@@ -731,13 +762,20 @@ impl Plan {
             }
         }
         let units: Vec<_> = self.places.iter().flat_map(|p| p.landings.keys()).collect();
+        let most = self.limits.landings;
         let latest = |unit: &str, end: u64| {
-            let landings = self.landings_to(unit, end).into_iter().take(2);
+            let landings = self.landings_to(unit, end).into_iter().take(most);
             let of = |(version, _): (&String, u64)| (unit.to_owned(), version.clone());
             landings.map(of).collect::<Vec<_>>()
         };
         for unit in &units {
             live.extend(latest(unit, u64::MAX));
+            // It is wanted once the last roll is withdrawn.
+            let found = self.places.as_ref().and_then(|p| p.found.get(*unit));
+            let own = |version: &String| found.is_none_or(|found| !found.contains(version));
+            let mut landings = self.landings_to(unit, u64::MAX).into_iter();
+            let last = landings.find(|(version, _)| own(version));
+            live.extend(last.map(|(version, _)| ((*unit).clone(), version.clone())));
         }
         let mut packed = Vec::new();
         for (_, release) in live.iter().filter(|(unit, _)| unit == "release") {
@@ -750,6 +788,21 @@ impl Plan {
         }
         live.extend(packed);
         live
+    }
+
+    // The builds that a host has, or that an order or the release set names.
+    fn used_builds<'a>(&'a self, hosts: &'a Map<String, Host>) -> impl Iterator<Item = &'a String> {
+        let records = hosts.values().flat_map(|h| h.units.values());
+        let hosts = records.flat_map(|r| std::iter::once(&r.build).chain(&r.prior_build));
+        let flights = self.flight.iter().chain(self.ended.values());
+        let flights = flights.flat_map(|f| [&f.op().build, &f.prior_build]);
+        let asks = self.asks.values().flat_map(|roll| {
+            let signed = roll.signed.iter().map(|s| &s.order.operation.build);
+            roll.builds.values().chain(signed)
+        });
+        let entries = self.release.units.values();
+        let release = entries.flat_map(|entry| entry.builds.values());
+        hosts.chain(flights).chain(asks).chain(release)
     }
 
     // A landing or its results can still come for a version in neither list.
@@ -847,36 +900,28 @@ impl Proof<'_> {
     pub(crate) async fn prune(&self, p: &mut Plan, hosts: &Map<String, Host>) -> Result<()> {
         p.settle_pins(hosts, &stamp(self.hub));
         let mut live = p.live_versions(hosts);
-        let packages = p.builds.iter().filter(|(_, a)| {
-            a.unit == "release" && live.contains(&(a.unit.clone(), a.version.clone()))
-        });
-        let packages = packages.map(|(id, _)| id.clone()).collect();
+        // What a host has or an order names, and the one that would roll. Another
+        // package proves nothing, and each one is read at each tick.
+        let mut packages = Set::new();
+        for (unit, version) in live.iter().filter(|(unit, _)| unit == "release") {
+            let builds = p.builds.values();
+            let of = builds.filter(|a| a.unit == *unit && a.version == *version);
+            let platforms: Set<_> = of.map(|a| &a.platform).collect();
+            for platform in platforms {
+                let last = p.latest_attempt(unit, version, platform, None);
+                packages.extend(last.map(|(id, _)| id.clone()));
+            }
+        }
+        packages.extend(p.used_builds(hosts).cloned());
+        packages.retain(|id| p.builds.get(id).is_some_and(|a| a.unit == "release"));
         self.find_origins(p, &packages).await;
         live.extend(p.live_versions(hosts));
         let in_use = |a: &Artifact| live.contains(&(a.unit.clone(), a.version.clone()));
         let mut walk = Walk::default();
-        for r in hosts.values().flat_map(|h| h.units.values()) {
-            walk.build(p, &r.build);
-            if let Some(id) = &r.prior_build {
-                walk.build(p, id);
-            }
-        }
-        for f in p.flight.iter().chain(p.ended.values()) {
-            walk.build(p, &f.op().build);
-            walk.build(p, &f.prior_build);
-        }
-        for roll in p.asks.values() {
-            for id in roll.builds.values() {
-                walk.build(p, id);
-            }
-            if let Some(s) = &roll.signed {
-                walk.build(p, &s.order.operation.build);
-            }
+        for id in p.used_builds(hosts) {
+            walk.build(p, id);
         }
         for entry in p.release.units.values() {
-            for id in entry.builds.values() {
-                walk.build(p, id);
-            }
             for id in entry.runs.values() {
                 walk.todo.push(("tester", id.clone()));
             }
@@ -974,14 +1019,20 @@ impl Proof<'_> {
         let releases: Set<_> = releases.flat_map(|all| all.values().copied()).collect();
         for (unit, versions) in landings {
             let (mut kept, mut dropped) = (releases.clone(), Vec::new());
+            let times = p.places.as_ref().map(|p| &p.times);
             for (version, at) in versions {
                 if known.contains(&(unit.clone(), version.clone())) {
                     kept.insert(*at);
                 } else {
                     dropped.push(*at);
+                    if let Some(time) = times.and_then(|times| times.get(at)) {
+                        let last = (*time, p.head(unit, version).to_owned());
+                        let until = fences.landed_until.entry(unit.clone()).or_default();
+                        *until = last.max(std::mem::take(until));
+                    }
                 }
             }
-            fences.drop_landings(unit, dropped, &kept);
+            fences.drop_landings(unit, dropped, &kept, p.limits.dropped);
         }
         p.fences = Some(fences);
         p.builds.retain(|id, _| keep.contains(id));
@@ -1016,6 +1067,8 @@ impl Proof<'_> {
         for (unit, versions) in &mut places.landings {
             versions.retain(|version, _| known.contains(&(unit.clone(), version.clone())));
         }
+        let kept: Set<_> = places.landings.values().flat_map(|v| v.values()).collect();
+        places.times.retain(|at, _| kept.contains(at));
         for (unit, versions) in &mut places.found {
             versions.retain(|version| known.contains(&(unit.clone(), version.clone())));
         }
@@ -1317,6 +1370,91 @@ mod tests {
         }
     }
 
+    fn landing(at: u64, head: &str, second: u32) -> Message {
+        let env = json!({"id":format!("e{at}"),"kind":"evt.lander.landed","v":1,
+            "time":format!("20261218T0000{second:02}Z"),"sender":"lander","about":{"repo":"r"}});
+        Message {
+            env: serde_json::from_value(env).unwrap(),
+            body: json!({"merge":{"resulting_main":head},
+                "units":[{"unit":"builder","platforms":["linux-x86_64"]}]}),
+            place: hgl_ai_kit::Place::new("EVT", at),
+        }
+    }
+
+    #[test]
+    fn a_landing_published_again_is_not_the_newest_for_health() {
+        let mut p = plan();
+        p.ingest(&landing(1, "a", 1), "r");
+        p.ingest(&landing(2, "b", 2), "r");
+        p.ingest(&landing(3, "a", 1), "r");
+        assert_eq!((p.main.as_str(), p.wanted["builder"].as_str()), ("b", "b"));
+        // Given again at its place, the newest one stays the newest.
+        p.ingest(&landing(2, "b", 2), "r");
+        assert_eq!(p.main, "b");
+    }
+
+    #[test]
+    fn a_place_that_becomes_known_late_is_not_in_doubt() {
+        let mut fences = Fences::default();
+        fences.drop_landings("builder", vec![5, 40, 50], &Set::new(), 16);
+        let p = Plan {
+            fences: Some(fences),
+            ..Default::default()
+        };
+        // X at 20 is the last one before the release at 30.
+        assert!(!p.landing_gap("builder", 20, 30));
+        assert!(p.landing_gap("builder", 20, 40));
+        // The older ones join, and the newest stay apart.
+        let mut fences = p.fences.unwrap();
+        fences.drop_landings("builder", vec![60], &Set::new(), 2);
+        assert_eq!(fences.landings["builder"], [(5, 40), (50, 50), (60, 60)]);
+        fences.drop_landings("builder", vec![30], &Set::new(), 2);
+        assert_eq!(fences.landings["builder"], [(5, 40), (50, 50), (60, 60)]);
+    }
+
+    #[test]
+    fn a_request_whose_landing_proves_older_is_no_longer_listed_as_ended() {
+        let mut p = plan();
+        let now = "2026-12-18T00:00:00Z".parse().unwrap();
+        let (old, new) = ("2".repeat(40), "3".repeat(40));
+        p.ingest(&landing(1, &old, 1), "r");
+        p.seq = 10;
+        let mut ask = roll();
+        ask.since = utc_stamp(now);
+        p.asks.insert("ask".into(), ask);
+        p.set_target("ask");
+        // A copy comes before the skipped first event.
+        p.ingest(&landing(12, &new, 0), "r");
+        p.close_requests(&Map::new(), now);
+        assert_eq!((p.closed.len(), &p.wanted["builder"]), (1, &new));
+        p.close_requests(&Map::new(), now);
+        assert_eq!(p.closed.len(), 1);
+        p.ingest(&landing(3, &new, 0), "r");
+        p.close_requests(&Map::new(), now);
+        assert_eq!((p.closed.len(), &p.wanted["builder"]), (0, &old));
+    }
+
+    #[test]
+    fn the_landing_that_a_request_would_fall_back_to_stays_in_use() {
+        let mut p = plan();
+        for (at, head) in [(1, "a"), (40, "l")] {
+            p.ingest(&landing(at, head, at as u32), "r");
+        }
+        let places = p.places.as_mut().unwrap();
+        // Two later ones are known from the records of packages alone.
+        for (at, version) in [(50, "x"), (60, "y")] {
+            let landings = places.landings.get_mut("builder").unwrap();
+            landings.insert(version.into(), at);
+            let found = places.found.entry("builder".into()).or_default();
+            found.insert(version.into());
+        }
+        p.set_roll("builder", Some(("a".into(), 70)));
+        let live = p.live_versions(&Map::new());
+        assert!(live.contains(&("builder".into(), "l".into())), "{live:?}");
+        p.set_roll("builder", None);
+        assert_eq!(p.wanted["builder"], "l");
+    }
+
     #[test]
     fn a_request_that_names_its_builds_waits_for_those_alone() {
         let op = |host: &str, build: &str| Operation {
@@ -1538,7 +1676,8 @@ mod tests {
             answers.insert(id, json!({"outcome":"stopped"}));
             host.restarts.insert(id, Restart::Done);
         }
-        host.restarts.insert(3, Restart::Waiting(boot.clone()));
+        host.restarts
+            .insert(3, Restart::Waiting(boot.clone().into()));
         // The set goes first. The agent would act on an answer again.
         host.drop_restarts(&Set::new(), p.drains.get("demo"));
         assert_eq!(host.restarts.len(), 40);

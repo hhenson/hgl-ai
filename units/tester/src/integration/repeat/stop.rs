@@ -116,3 +116,48 @@ async fn serve_ends_with_its_run_or_at_the_second_signal() {
         server.abort();
     }
 }
+
+/// What the kit is given while another tester has the lock, and after it.
+#[tokio::test]
+async fn a_standby_is_given_health_alone_until_it_is_opened() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (built, server) = pack(&p).await;
+    let h = p.connect("tester");
+    let (hub, open) = worker(dir.path()).standby(h.clone()).unwrap();
+    let filters = ["evt.builder.built".to_owned()];
+    let mut events = hub.consume("tester", &filters).await.unwrap();
+    let mut requests = hub.requests("tester").await.unwrap();
+
+    p.give_raw("evt.builder.built.v1", &built).unwrap();
+    let log = fixture(&p, "req.tester.log.v1", "step.json");
+    let log = p.give_raw("req.tester.log.v1", &log).unwrap();
+    let (asker, until) = (
+        p.connect("operator"),
+        h.clock().now() + chrono::Duration::minutes(5),
+    );
+    let health = hgl_ai_kit::Draft::new("req.tester.health", json!({}));
+    let asked = tokio::spawn(async move { asker.request(health, until).await });
+
+    let given = requests.next().await.unwrap().unwrap();
+    assert_eq!(given.subject, "req.tester.health");
+    given.ack().await.unwrap();
+    assert!(futures::poll!(requests.next()).is_pending());
+    assert!(futures::poll!(events.next()).is_pending());
+    // The other tester would still be given the event.
+    let mut other = h.consume("tester", &filters).await.unwrap();
+    drop(other.next().await.unwrap().unwrap());
+    drop(other);
+
+    open.send_replace(true);
+    let given = events.next().await.unwrap().unwrap();
+    assert_eq!(given.message.as_ref().unwrap().body, built["body"]);
+    // The hub has the returned request again after `standby_return_seconds`.
+    assert!(futures::poll!(requests.next()).is_pending());
+    p.clock.advance(chrono::Duration::seconds(2));
+    let given = requests.next().await.unwrap().unwrap();
+    assert_eq!((given.place(), given.delivered), (&log, 2));
+    asked.abort();
+    server.abort();
+}

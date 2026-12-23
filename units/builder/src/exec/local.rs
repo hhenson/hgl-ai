@@ -1163,24 +1163,66 @@ fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
 /// Pin the root and each directory before enumerating or opening an artifact.
 /// Publish only a complete regular file. Replacing a destination name atomically also
 /// avoids following a pre-existing destination symlink.
+/// Whether the host failed, and not what the step left there.
+fn host_fault(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| {
+        ![
+            libc::ENOENT,
+            libc::ENOTDIR,
+            libc::ELOOP,
+            libc::EACCES,
+            libc::EPERM,
+            // A socket.
+            libc::ENXIO,
+            libc::EOPNOTSUPP,
+        ]
+        .contains(&code)
+    })
+}
+
+/// `None`: the file grew over `budget` meanwhile. An error is a fault of the host, as the
+/// file is open already.
 fn copy_artifact(
-    file: std::fs::File,
+    file: &std::fs::File,
     meta: &std::fs::Metadata,
     dest: &Path,
     to: &Path,
     budget: u64,
-) -> std::io::Result<u64> {
+) -> std::io::Result<Option<u64>> {
     use std::{io::Read as _, os::unix::fs::PermissionsExt};
     std::fs::create_dir_all(dest)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
     let bytes = std::io::copy(&mut file.take(budget.saturating_add(1)), &mut tmp)?;
     if bytes > budget {
-        return Err(std::io::Error::other("it grew over the limit meanwhile"));
+        return Ok(None);
     }
     let permissions = std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777);
     tmp.as_file().set_permissions(permissions)?;
     tmp.persist(to)?;
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+/// The names in `dir` that match `pat`, and those of them that are not UTF-8.
+fn artifact_names(
+    ws: &Workspace,
+    dir: &Path,
+    pat: &str,
+) -> std::io::Result<(std::os::fd::OwnedFd, Vec<String>, Vec<String>)> {
+    let directory = artifact_directory(ws, dir)?;
+    let (mut names, mut odd) = (Vec::new(), Vec::new());
+    for entry in rustix::fs::Dir::read_from(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy();
+        if name == "." || name == ".." || !wildcard(pat, &name) {
+            continue;
+        }
+        match entry.file_name().to_str() {
+            Ok(name) => names.push(name.to_owned()),
+            Err(_) => odd.push(name.into_owned()),
+        }
+    }
+    names.sort();
+    Ok((directory, names, odd))
 }
 
 fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
@@ -1785,7 +1827,7 @@ cargo fetch --offline --locked --target "$host""#;
         let dest = target.dir;
         let base = Path::new(&ws.src).join(cwd);
         let mut out = super::Collected::default();
-        for p in patterns {
+        'patterns: for p in patterns {
             let p = expand_vars(p, env);
             let full = if Path::new(&p).is_absolute() {
                 PathBuf::from(&p)
@@ -1796,40 +1838,47 @@ cargo fetch --offline --locked --target "$host""#;
                 (Some(d), Some(f)) => (d.to_path_buf(), f.to_string_lossy().into_owned()),
                 _ => continue,
             };
-            let Ok(directory) = artifact_directory(ws, &dir) else {
-                continue;
-            };
-            let Ok(entries) = rustix::fs::Dir::read_from(&directory) else {
-                continue;
-            };
-            let mut names = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy();
-                if name == "." || name == ".." || !wildcard(&pat, &name) {
-                    continue;
+            let (directory, names, odd) = loop {
+                match artifact_names(ws, &dir, &pat) {
+                    Ok(found) => break found,
+                    Err(e) if !host_fault(&e) => continue 'patterns,
+                    Err(_) if target.again.again(cancel) => {}
+                    Err(_) if cancel.is_cancelled() => return out,
+                    Err(e) => {
+                        out.lose(&p, format!("could not be listed: {e}"));
+                        continue 'patterns;
+                    }
                 }
-                match entry.file_name().to_str() {
-                    Ok(name) => names.push(name.to_owned()),
-                    Err(_) => out.leave(&name, "has a name that is not UTF-8"),
-                }
+            };
+            for name in odd {
+                out.leave(&name, "has a name that is not UTF-8");
             }
-            names.sort();
             for n in names {
+                use rustix::fs::{Mode, OFlags, openat};
+                let open = || {
+                    openat(
+                        &directory,
+                        n.as_str(),
+                        OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map(std::fs::File::from)
+                    .map_err(std::io::Error::from)
+                    .and_then(|file| file.metadata().map(|meta| (file, meta)))
+                };
+                let mut opened = open();
+                while opened.as_ref().is_err_and(host_fault) && target.again.again(cancel) {
+                    opened = open();
+                }
                 if cancel.is_cancelled() {
                     return out;
                 }
-                use rustix::fs::{Mode, OFlags, openat};
-                let opened = openat(
-                    &directory,
-                    n.as_str(),
-                    OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map(std::fs::File::from)
-                .map_err(std::io::Error::from)
-                .and_then(|file| file.metadata().map(|meta| (file, meta)));
-                let (file, meta) = match opened {
+                let (mut file, meta) = match opened {
                     Ok(opened) => opened,
+                    Err(e) if host_fault(&e) => {
+                        out.lose(&n, format!("could not be opened: {e}"));
+                        continue;
+                    }
                     Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                         out.leave(&n, super::NOT_REGULAR);
                         continue;
@@ -1865,13 +1914,22 @@ cargo fetch --offline --locked --target "$host""#;
                         continue;
                     }
                 };
-                match copy_artifact(file, &meta, dest, &to, budget) {
-                    Ok(bytes) => {
-                        target.spent.files += 1;
-                        target.spent.bytes += bytes;
-                        out.files.push(to);
+                loop {
+                    let copied = std::io::Seek::rewind(&mut file)
+                        .and_then(|()| copy_artifact(&file, &meta, dest, &to, budget));
+                    match copied {
+                        Ok(Some(bytes)) => {
+                            target.again.copied();
+                            target.spent.files += 1;
+                            target.spent.bytes += bytes;
+                            out.files.push(to);
+                        }
+                        Ok(None) => out.leave(&n, "grew over the limit while it was copied"),
+                        Err(_) if target.again.again(cancel) => continue,
+                        Err(_) if cancel.is_cancelled() => return out,
+                        Err(e) => out.lose(&n, e),
                     }
-                    Err(e) => out.leave(&n, format!("could not be copied: {e}")),
+                    break;
                 }
             }
         }

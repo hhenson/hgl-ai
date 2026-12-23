@@ -11,9 +11,16 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 | Command | Rules |
 | --- | --- |
 | `change` | `one-area`, `unit-name` |
-| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `example-changed`, `version-in-use` |
+| `contracts` | `not-json`, `no-example`, `field-removed`, `required-added`, `stricter`, `closed-list`, `open-list`, `example-changed`, `version-in-use` |
 | `units` | `unit-toml`, `unknown-contract`, `unprovided`, `recipe`, `tests`, `lock-source`, `lock-lag` |
 | `literals` | `deployment-literal`, with the protocol list in `protocol.tsv` |
+
+`closed-list` refuses, inside a major version, a new value in an `enum`, a new branch in a
+`oneOf`, and an `enum` or a `const` that goes: a reader with the old schema refuses the new
+value. A branch beside one that matches everything only rules out, so it may come. An open
+list is a string with a `pattern` whose `description` holds ``Open list: `a`, `b`; a reader
+takes any other as "other".`` `open-list` refuses one that is not written so, or that has no
+`ok` example with an unknown value (hgl-ai#4095; `contracts/README.md`, "Lists of values").
 
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`

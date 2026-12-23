@@ -168,6 +168,39 @@ async fn end_cancels_a_queued_build_even_with_every_slot_taken() {
     worker.drained().await;
 }
 
+/// hgl-ai#3319: such a build has left this worker with its record still pending.
+#[tokio::test(start_paused = true)]
+async fn an_end_does_not_wait_for_a_build_whose_last_write_failed() {
+    let (_hub, h) = hub();
+    let root = tempfile::tempdir().unwrap();
+    let worker = worker(root.path()).await;
+    h.doc_create(&key(FIRST), record(FIRST, "running"))
+        .await
+        .unwrap();
+    let cancel = Cancel::default();
+    let running = |id: &str| (id.to_owned(), cancel.clone());
+    worker
+        .active
+        .lock()
+        .unwrap()
+        .extend([running(FIRST), running(SECOND)]);
+    let end = worker.end(h.as_ref(), FIRST);
+    tokio::pin!(end);
+    assert!(end.as_mut().now_or_never().is_none());
+    assert!(cancel.is_cancelled());
+    for (id, ends) in [(SECOND, false), (FIRST, true)] {
+        worker.active.lock().unwrap().remove(id);
+        worker.finished.send_replace(());
+        match end.as_mut().now_or_never() {
+            Some(ended) => {
+                assert!(ends);
+                assert_eq!(ended.unwrap_err().to_string(), "builder unavailable");
+            }
+            None => assert!(!ends),
+        }
+    }
+}
+
 struct Activation;
 impl Admin for Activation {
     fn remove_place(&self, key: &str) -> Result<Value> {
@@ -1408,7 +1441,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let shown = watch.next().await.unwrap();
     let first = json!({"reread":"30s","kept_retry":"3600s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s"});
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
+        "artifact_retry":"5s"});
     assert_eq!(shown, json!({ "in_force": first }));
 
     // A wait that runs takes up the change, without a restart.
@@ -1424,7 +1458,8 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let shown = watch.next().await.unwrap();
     let good = json!({"reread":"30s","kept_retry":"30s","owner_retry":"30s","fetch_main":"600s","remote_grace":"10s",
         "step_output":"5s","cap_grace":"25s","alive_every":"30s","alive_for":"120s","rules_retry":"30s",
-        "result_retry":"15s","reply_kept":"30s"});
+        "result_retry":"15s","reply_kept":"30s","look_retry":"30s","artifact_copy":"60s",
+        "artifact_retry":"5s"});
     assert_eq!(shown, json!({ "in_force": good }));
     kept.await.unwrap();
 

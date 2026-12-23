@@ -227,6 +227,20 @@ async fn a_restored_process_is_still_asked_after_the_agent_was_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_time_for_a_healthy_answer_is_a_setting_of_a_running_agent() {
+    let seconds = std::time::Duration::from_secs;
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    limits::write_limits(&f, "health_seconds = 90");
+    let start = tokio::time::Instant::now();
+    apply(&f, &p, &local, &[says("old", true)]).await;
+    assert!((seconds(90)..seconds(91)).contains(&start.elapsed()));
+    assert_eq!(state(&f).await, "restoring");
+    assert_eq!(f.report().await["limits"]["health_seconds"], 90);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
     let seconds = std::time::Duration::from_secs;
     let (f, running) = memory().await;
@@ -256,7 +270,7 @@ async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
     assert_eq!(limits["health_every_seconds"], 50);
     assert_eq!(limits["health_restored_seconds"], 100);
     let refused = limits["refused"].as_str().unwrap();
-    assert!(refused.contains("1000 <= 300"), "{refused}");
+    assert!(refused.contains("1000 <= health_seconds 300"), "{refused}");
     running.stop().await.unwrap();
 }
 
@@ -385,4 +399,35 @@ async fn a_repaired_service_ends_its_flight_only_once_it_has_started() {
     let done = ends::outcome(&f, &mut running, "e2", flight).await;
     assert_eq!(done["before"]["unit"], "builder");
     running.stop().await.unwrap();
+}
+
+// The clock is set between the start of the agent and that of the new process.
+#[tokio::test(start_paused = true)]
+async fn a_new_process_of_the_same_boot_is_kept_whatever_its_clock_said() {
+    for (id, same) in [("this", true), ("another", false)] {
+        let (f, running) = memory().await;
+        as_service(&f).await;
+        let h = f.hub("deploy");
+        let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
+        doc.value["boot_id"] = json!("this");
+        h.doc_update(HOST, doc.value, doc.revision).await.unwrap();
+        let local = Fake::new(false);
+        f.apply(&f.tick().await, &local).await.unwrap();
+        let mut up = example("common/up.v1.examples/ok/started")["body"].clone();
+        up["running_commit"] = json!(MAIN);
+        // The other boot has this one's stamp.
+        up["boot"] = json!(if same { "20260101T000000Z" } else { BOOT });
+        up["boot_id"] = json!(id);
+        up["host"] = json!("demo");
+        up["id"] = json!("new");
+        f.check("up.v1", &up);
+        let up = Draft::new("evt.builder.up", up);
+        f.hub("builder").publish(up).await.unwrap();
+        let p = f.tick().await;
+        let asked = apply(&f, &p, &local, &[says("new", true)]).await;
+        assert_eq!(asked, usize::from(same), "{id}");
+        let expected = if same { "idle" } else { "verifying" };
+        assert_eq!(state(&f).await, expected, "{id}");
+        running.stop().await.unwrap();
+    }
 }

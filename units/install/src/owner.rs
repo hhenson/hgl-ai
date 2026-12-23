@@ -1516,22 +1516,25 @@ impl Owner<'_> {
             let get = |key: &str| table.get(key).and_then(|v| v.as_str()).unwrap_or_default();
             self.reviewed(Path::new(get("path")), get("sha256"), unit)?;
         }
-        // The profile, after a line with the hub's generation.
-        let profile = || -> Result<(String, String)> {
+        // The profile, after a line with the hub's generation, and one with that of what it
+        // has by now where a reload changed it. A snapshot has the name of the latter.
+        let profile = || -> Result<([String; 2], String)> {
             let text = self.run(
                 v3().args(["install", "profile"]),
                 "reading the running v3 hub's settings",
             )?;
-            let generation = text
-                .lines()
-                .next()
-                .and_then(|l| l.strip_prefix("# hgl-v3-"));
-            let generation = generation
-                .filter(|g| g.len() >= 12 && g.bytes().all(|b| b.is_ascii_hexdigit()))
-                .context("the v3 hub has no generation")?;
-            Ok((generation.to_owned(), text.clone()))
+            let after = |mark: &str| {
+                let mut lines = text.lines().take(2);
+                let generation = lines.find_map(|l| l.strip_prefix(mark))?;
+                let sha =
+                    generation.len() >= 12 && generation.bytes().all(|b| b.is_ascii_hexdigit());
+                sha.then(|| generation.to_owned())
+            };
+            let started = after("# hgl-v3-").context("the v3 hub has no generation")?;
+            let now = after("# now hgl-v3-").unwrap_or_else(|| started.clone());
+            Ok(([now, started], text.clone()))
         };
-        let (generation, hub_text) = profile()?;
+        let (generations, hub_text) = profile()?;
         let hub: Profile =
             toml::from_str(&hub_text).map_err(|_| anyhow::anyhow!("invalid hub profile"))?;
         hub.validate()?;
@@ -1553,7 +1556,10 @@ impl Owner<'_> {
         );
         self.protected(&dir.join("x"))?;
         // Each snapshot stops the hub, which a running service would lose.
-        if upgrade || !self.taken(&snapshot(dir, "after", &generation)) {
+        // So one from before a reload is enough where this run does not change the hub.
+        let after = |generation: &String| self.taken(&snapshot(dir, "after", generation));
+        let copied = !upgrade && generations.iter().any(after);
+        if !copied {
             self.install(v3(), &["hub", "free"], String::new(), limit)?;
         }
 
@@ -1616,12 +1622,16 @@ impl Owner<'_> {
                 lock_seconds: plan.limits.lock_seconds,
             };
             if upgrade {
-                self.snapshot(&snap, "before", &generation)?;
+                self.snapshot(&snap, "before", &generations[0])?;
                 report!("v3 hub:");
                 self.install(v3(), &["apply"], hub_text.clone(), limit)?;
             }
-            let (generation, _) = profile()?;
-            self.snapshot(&snap, "after", &generation)?;
+            if copied {
+                report!("the snapshot from after the hub's upgrade is already there");
+            } else {
+                let ([now, _], _) = profile()?;
+                self.snapshot(&snap, "after", &now)?;
+            }
 
             report!("forge:");
             if !open || self.restart_is_due() {
@@ -1937,6 +1947,8 @@ mod tests {
         /// The secret files of the v3 user, and whether the hub is upgraded.
         kept: RefCell<BTreeMap<String, String>>,
         applied: Cell<bool>,
+        /// The hub has taken changes by a reload, which left it its name.
+        reloaded: Cell<bool>,
         /// What the forge says of the pushes that the adaptor cannot see.
         unseen: Cell<&'static str>,
         /// What the forge says that the adaptor's stored token lacks.
@@ -2114,13 +2126,17 @@ mod tests {
                 }
                 Output::success("")
             } else if line.ends_with(" install profile") {
+                let now = if self.applied.get() { "b" } else { "a" }.repeat(64);
+                let generation = match self.reloaded.get() {
+                    true => format!("{}\n# now hgl-v3-{now}", "c".repeat(64)),
+                    false => now,
+                };
                 Output::success(format!(
-                    "# hgl-v3-{}\nmachine = \"m\"\naccount = \"svc\"\nuid = 7\n\
+                    "# hgl-v3-{generation}\nmachine = \"m\"\naccount = \"svc\"\nuid = 7\n\
                      home = \"/home/svc\"\n\
                      host = \"one\"\nlisten = \"10.0.0.7\"\nloopback = \"127.0.0.1\"\n\
                      client = 4322\nlocal = 4323\nmonitor = 8323\nmemory_mib = 4096\n\
                      file_mib = 65536\n",
-                    if self.applied.get() { "b" } else { "a" }.repeat(64)
                 ))
             } else if line.ends_with(" install receiver-key") {
                 Output::success(KEY)
@@ -2162,6 +2178,7 @@ mod tests {
                 refuse: Default::default(),
                 kept: Default::default(),
                 applied: Default::default(),
+                reloaded: Default::default(),
                 unseen: Cell::new("all seen"),
                 lacks: Default::default(),
                 cannot_push: Default::default(),
@@ -2439,6 +2456,35 @@ mod tests {
         "backup",
     ];
 
+    /// hgl-ai#4080
+    #[test]
+    fn a_snapshot_has_the_name_of_what_the_hub_has_and_not_of_its_start() {
+        let host = Host::new();
+        host.reloaded.set(true);
+        let copy = |name: &str, g: &str| {
+            host.file(&format!("base/backup/v3/{name}-{}", g.repeat(12)))
+                .join("manifest.json")
+        };
+        // Those of an earlier run, when the hub started.
+        for name in ["before", "after"] {
+            let file = copy(name, "c");
+            let dir = file.parent().unwrap();
+            fs::create_dir_all(dir).unwrap();
+            for dir in [dir, dir.parent().unwrap()] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::write(file, "{}").unwrap();
+        }
+        let copies = |ran: &[String]| ran.iter().filter(|c| *c == "copy store").count();
+        assert_eq!(copies(&host.run().unwrap()), 2);
+        assert!(copy("before", "a").exists() && copy("after", "b").exists());
+        // Without a change of the hub that of its start is enough, and no service stops.
+        fs::remove_dir_all(copy("after", "b").parent().unwrap()).unwrap();
+        let ran = host.run().unwrap();
+        assert_eq!(copies(&ran), 0);
+        assert!(!ran.iter().any(|c| c == "hub free"));
+    }
+
     #[test]
     fn every_check_comes_first_and_a_second_run_makes_nothing_new() {
         let host = Host::new();
@@ -2533,7 +2579,6 @@ mod tests {
         let again: Vec<&str> = CHECKS
             .into_iter()
             .chain([
-                "profile",
                 "access Users",
                 "access Feed",
                 "token-lacks",
