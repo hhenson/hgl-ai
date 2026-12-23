@@ -148,6 +148,57 @@ async fn a_waiver_removes_nothing_but_the_receipt() -> Result<()> {
     Ok(())
 }
 
+/// With a rule for the change, with none, and with one whose condition is not known.
+#[tokio::test]
+async fn a_finding_on_a_waived_change_needs_a_clean_review_of_this_main() -> Result<()> {
+    for when in [
+        json!({}),
+        json!({"authors_within":["nobody"]}),
+        json!({"class":["complex"]}),
+    ] {
+        let (hub, _) = MemoryHub::scripted();
+        let r = Rig::new().await?;
+        let (mut journal, mut peers) = fences::ready(&hub, &r).await?;
+        waive(peers.settings.path(), WAIVES)?;
+        // The task has no `complexity:` label.
+        peers.events[0].body["names"] = json!(["risk:ordinary"]);
+        let mut document = earlier_credit_rules()?;
+        if when != json!({}) {
+            document["review"]["rule"][0]["when"] = when.clone();
+        }
+        let rules = hub.connect("rules");
+        let old = rules.doc_get("doc.rules.rules").await?.unwrap().revision;
+        rules.doc_update("doc.rules.rules", document, old).await?;
+
+        let clean = peers.events[5].clone();
+        peers.events[5] = second_review(&clean, "finding", 21, "findings")?;
+        let mut other = second_review(&clean, "other-main", 22, "clean")?;
+        other.place.seq = 10;
+        other.body["main"] = json!(r.staged.head);
+        other.body["receipt_checkout"]["main"] = other.body["main"].clone();
+        peers.events.push(other);
+        let error = attempt(&mut journal, &r, r.mark.clone(), &peers)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error, "missing: a clean review of the current main after the findings at EVT 6",
+            "{when}"
+        );
+        assert!(journal.record().is_none(), "{when}");
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.main);
+
+        let mut fresh = second_review(&clean, "fresh-clean", 23, "clean")?;
+        fresh.place.seq = 11;
+        peers.events.push(fresh);
+        attempt(&mut journal, &r, r.mark.clone(), &peers).await?;
+        assert_eq!(r.primary.resolve_commit(MAIN).await?, r.staged.merge);
+        let review = json!(journal.record().unwrap().review);
+        assert_eq!(review["outcome"], json!({"waived":{"tier":2}}), "{when}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_status_says_that_the_settings_waive_the_review() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;

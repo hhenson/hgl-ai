@@ -190,11 +190,12 @@ fn tier_paths_and_precedence() {
     }
 }
 
-/// The table is for the coordinator too (#3267): `for_routing` gives the same tier,
-/// receipt and bar. It raises a tier label that is `below` by itself. Here such a label
-/// leaves the tier unknown, and then the review is required.
+/// The coordinator's `for_routing` has to give the same tier, receipt and bar. No test of
+/// that unit reads this table yet: its half is a change of its own, still owed under
+/// #3267. It raises a tier label that is `below` by itself. Here such a label leaves the
+/// tier unknown, and then the review is required.
 #[test]
-fn the_review_requirement_follows_the_shared_table() {
+fn the_review_requirement_follows_the_table() {
     let table: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/review-receipt.json")).unwrap();
     let cases = table["cases"].as_array().unwrap();

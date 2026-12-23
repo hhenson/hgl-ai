@@ -126,8 +126,10 @@ coordinator asks for reviews by the same value.
 - Still needed: no open finding, no contradictory receipts, an unbroken chain of turns, no
   freeze and the sign-off of a bar. The attempt still binds `doc.rules`, and rules that
   cannot be read stop the landing.
-- An open finding needs a later clean review, as at any tier. If that review saw an older
-  `main`, line 2 is `missing` until there is one of the current `main`.
+- An open finding needs a later clean review that the matched rule takes. Where no rule
+  is matched, it is one of a family that did not write the change, of the current `main`
+  or of one that is proved disjoint. If only the `main` it saw is too old, line 2 is
+  `missing` until there is one of the current `main`.
 - Where the tier is unknown, the review is required.
 - The saved attempt names the waiver. A lander from before #3267 does not start on it.
 

@@ -424,9 +424,9 @@ impl<'a> Checked<'a> {
 
     /// The last finding at this head that no later clean review answers. A receipt that
     /// can earn no credit answers nothing: none of a seat that wrote the change, and none
-    /// that every stage of the rule in `judged` refuses. Without a rule only a receipt of
-    /// a family that wrote the change is left out: no review holds then, unless the landing
-    /// settings waive it.
+    /// that every stage of the rule in `judged` refuses. Without a rule none of a family
+    /// that wrote the change, and none of a `main` that is not carried to the current one:
+    /// the landing settings can waive the review, and then this alone stops the landing.
     pub(crate) fn unanswered_finding(
         &self,
         policy: Result<&PolicyDoc, &str>,
@@ -440,7 +440,7 @@ impl<'a> Checked<'a> {
         let judged = judged.filter(|j| j.rule().is_some());
         let eligible = |r: &Receipt| match judged {
             Some(j) => j.takes(policy, &self.change, r),
-            None => !self.by_writer_family(r),
+            None => !self.by_writer_family(r) && !matches!(r.main, MainFact::NotCarried(_)),
         };
         let mut old_main = false;
         for r in &self.receipts {
