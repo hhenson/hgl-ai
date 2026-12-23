@@ -537,8 +537,13 @@ prepare_runner() {
     mv "$manifest" "$runner/Cargo.toml" || die "cannot publish runner manifest"
   fi
 }
+# Another gate may make the link at the same time (hgl-ai#3836). `ln` without -f removes
+# nothing and fails where a link is, which passes if that link is the right one.
 link_input() {
-  [ "$(readlink "$2")" = "$1" ] || ln -sfn "$1" "$2"
+  at=$(readlink "$2") && [ "$at" = "$1" ] && return
+  [ -z "$at" ] || rm -f "$2" || return
+  said=$(ln -sn "$1" "$2" 2>&1) && return
+  [ "$(readlink "$2")" = "$1" ] || { printf '%s\n' "$said" >&2; return 1; }
 }
 
 gate_unit() {
