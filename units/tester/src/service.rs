@@ -37,7 +37,37 @@ fn fit_rows(run: &mut Value) -> Result<bool> {
     Ok(serde_json::to_vec(run)?.len() <= RUN_LIMIT)
 }
 
+/// Halve what the failed tests show of their output, but for the first line of each. False
+/// if there is no more to give. Then only the first tests stay.
+fn shorten_failures(run: &mut Value) -> bool {
+    let Some(rows) = run["tests"]["failures"].as_array_mut() else {
+        return false;
+    };
+    let mut shorter = false;
+    for row in rows.iter_mut() {
+        let lines: Vec<_> = row["message"]
+            .as_str()
+            .unwrap_or_default()
+            .split('\n')
+            .collect();
+        if let [first, rest @ ..] = &lines[..]
+            && !rest.is_empty()
+        {
+            let kept = &rest[rest.len().div_ceil(2)..];
+            row["message"] = [&[*first], kept].concat().join("\n").into();
+            shorter = true;
+        }
+    }
+    if !shorter && rows.len() > crate::render::SHOWN {
+        rows.truncate(crate::render::SHOWN);
+        shorter = true;
+    }
+    shorter
+}
+
 fn fit_result(run: &mut Value) -> Result<()> {
+    // The output is also in the log. A verdict and its rows are only here.
+    while serde_json::to_vec(run)?.len() > RUN_LIMIT && shorten_failures(run) {}
     if !fit_rows(run)? {
         // A partial list cannot substantiate a verdict. Keep the evidence
         // local and report why the result could not be delivered.
@@ -1487,6 +1517,28 @@ mod tests {
             run["steps"][3999],
             json!({"name":"suite-3999","status":"skipped","selection":"unrelated"})
         );
+    }
+
+    #[test]
+    fn a_result_that_is_too_large_loses_output_before_rows() {
+        let shown = format!("why{}\nlast", "\nx".repeat(5000));
+        let failures = vec![json!({"step":"unit","name":"t","message":shown}); 200];
+        let mut run = json!({"status":"fail","steps":[{"name":"unit","status":"fail","exit":101}],
+            "tests":{"passed":0,"failed":200,"skipped":0,"failures":failures}});
+        let steps = run["steps"].clone();
+        fit_result(&mut run).unwrap();
+        assert!(serde_json::to_vec(&run).unwrap().len() <= RUN_LIMIT);
+        assert_eq!((&run["status"], &run["steps"]), (&json!("fail"), &steps));
+        assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 200);
+        let message = run["tests"]["failures"][199]["message"].as_str().unwrap();
+        assert!(message.starts_with("why\nx\n") && message.ends_with("\nlast"));
+
+        // Without more output to lose, the first tests stay.
+        let failures = vec![json!({"step":"unit","name":"n".repeat(300)}); 4000];
+        run["tests"]["failures"] = json!(failures);
+        fit_result(&mut run).unwrap();
+        assert_eq!((&run["status"], &run["steps"]), (&json!("fail"), &steps));
+        assert_eq!(run["tests"]["failures"].as_array().unwrap().len(), 20);
     }
 
     #[tokio::test(start_paused = true)]

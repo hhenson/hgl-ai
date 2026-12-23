@@ -10,6 +10,7 @@ use crate::utc_now_stamp;
 pub mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+mod failed;
 #[cfg(target_os = "macos")]
 mod mac_cpu;
 mod peaks;
@@ -67,6 +68,8 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// What the files that each step leaves may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
+    /// What a failed step shows of its output.
+    pub failed: crate::config::Failed,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
 }
