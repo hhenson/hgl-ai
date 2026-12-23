@@ -48,6 +48,8 @@ pub struct Tuning {
     pub land_valid_seconds: usize,
     /// How often one operator's step is tried before it is answered.
     pub step_tries: usize,
+    /// Seconds until an operator's step that is still open is tried again.
+    pub step_retry_seconds: usize,
     /// Bytes of an operator's reason in the note and the decision of a step.
     pub step_reason_bytes: usize,
 }
@@ -70,6 +72,7 @@ impl Default for Tuning {
             land_retry_seconds: 300,
             land_valid_seconds: 1_209_600,
             step_tries: 3,
+            step_retry_seconds: 300,
             step_reason_bytes: 4096,
         }
     }
@@ -81,7 +84,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 16] = [
+const KEYS: [Key; 17] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -161,6 +164,11 @@ const KEYS: [Key; 16] = [
         name: "step_tries",
         range: 1..=100,
         slot: |t| &mut t.step_tries,
+    },
+    Key {
+        name: "step_retry_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.step_retry_seconds,
     },
     Key {
         name: "step_reason_bytes",
@@ -308,7 +316,7 @@ mod tests {
                     sendback_evidence_bytes = 4096\nsendback_note_bytes = 5000\n\
                     lander_text_bytes = 200\nland_ask_seconds = 45\n\
                     land_retry_seconds = 90\nland_valid_seconds = 172800\n\
-                    step_tries = 5\nstep_reason_bytes = 500";
+                    step_tries = 5\nstep_retry_seconds = 70\nstep_reason_bytes = 500";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -326,6 +334,7 @@ mod tests {
             land_retry_seconds: 90,
             land_valid_seconds: 172_800,
             step_tries: 5,
+            step_retry_seconds: 70,
             step_reason_bytes: 500,
         };
         assert_eq!(t, first);
@@ -338,7 +347,7 @@ mod tests {
                      sendback_evidence_bytes = 65537\nsendback_note_bytes = 1000001\n\
                      lander_text_bytes = 63\nland_ask_seconds = 0\n\
                      land_retry_seconds = 86401\nland_valid_seconds = 86400\n\
-                     step_tries = 0\nstep_reason_bytes = 63\n\
+                     step_tries = 0\nstep_retry_seconds = 0\nstep_reason_bytes = 63\n\
                      other = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
@@ -365,6 +374,7 @@ mod tests {
                 "land_retry_seconds is 86401, not an integer from 1 to 86400",
                 "land_valid_seconds is 86400, not an integer from 86401 to 31536000",
                 "step_tries is 0, not an integer from 1 to 100",
+                "step_retry_seconds is 0, not an integer from 1 to 86400",
                 "step_reason_bytes is 63, not an integer from 64 to 65536",
                 "unknown key other",
             ]

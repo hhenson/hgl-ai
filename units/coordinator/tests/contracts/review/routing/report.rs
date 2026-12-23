@@ -1,0 +1,347 @@
+//! The controller is told of a worker that stands still (#3643).
+use super::sendbacks::stopped;
+use super::*;
+
+const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
+
+/// A task whose worker is bound and has no Ready yet. The hub's own EVT
+/// places lie after those of the setup.
+async fn coding() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = setup_unopened(19, true, None, Some(writer(3))).await;
+    upgrade(&p, 20);
+    (p, unit, ctx)
+}
+
+fn turn(p: &Player, example: &str, id: &str, edit: impl FnOnce(&mut Message)) -> Message {
+    let path = format!("bridge/evt.bridge.turn.v2.examples/ok/{example}");
+    let mut m = event(&path, 0);
+    m.env.id = id.into();
+    m.env.about.as_mut().unwrap().issue = Some(12);
+    m.body["id"] = json!(format!("20261220T100000Z-host-a-{id}"));
+    m.body["seat"] = writer(3).body["seat"].clone();
+    m.body["task"] = json!({"repo":"demo","issue":12});
+    m.body["family"] = json!("gpt");
+    m.body["model"] = json!("model-a");
+    m.body["start_head"] = json!(HEAD);
+    m.body["end_head"] = json!(HEAD);
+    edit(&mut m);
+    inject(p, &mut m);
+    m
+}
+
+fn idle(p: &Player, id: &str, edit: impl FnOnce(&mut Message)) -> Message {
+    turn(p, "ended-idle-ready-build-refused", id, edit)
+}
+
+fn failed(p: &Player, id: &str, edit: impl FnOnce(&mut Message)) -> Message {
+    turn(p, "failed", id, edit)
+}
+
+fn blocked(p: &Player, id: &str, seat: Option<Value>) -> Message {
+    let mut m = event("roles/evt.roles.blocked.v1.examples/ok/blocked", 0);
+    m.env.id = id.into();
+    if let Some(seat) = seat {
+        m.env.seat = None;
+        m.env.seat_parts = Some(serde_json::from_value::<Seat>(seat).unwrap().into());
+    }
+    m.body["text"] = json!("[claude] Blocked: demo#12 waits on demo#41.\ntoken=sekrit-0123456789");
+    inject(p, &mut m);
+    m
+}
+
+fn worker() -> Option<Value> {
+    Some(writer(3).body["seat"].clone())
+}
+
+/// What the controller is told of workers.
+fn told(p: &Player) -> Vec<Message> {
+    let mut said = decisions(p, "escalate");
+    let rules = ["worker-stalled", "turn-failed", "worker-blocked"];
+    said.retain(|m| rules.iter().any(|r| m.body["rule"] == *r));
+    said
+}
+
+fn reason(m: &Message) -> &str {
+    m.body["reason"].as_str().unwrap()
+}
+
+async fn close(p: &Player, ctx: &Ctx) {
+    let mut m = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
+    m.env.about.as_mut().unwrap().repo = Some("demo".into());
+    m.body["number"] = json!(12);
+    inject(p, &mut m);
+    play(ctx, &m).await;
+}
+
+#[tokio::test]
+async fn each_event_gives_one_decision_and_no_note_from_the_live_service() {
+    let (mut p, unit, ctx) = coding().await;
+    let stalled = idle(&p, "idle-1", |m| {
+        let why = format!("token=sekrit-0123456789 {}", "x".repeat(480));
+        m.body["idle"]["refused"][0]["reason"] = json!(why);
+    });
+    let failure = failed(&p, "failed-1", |m| {
+        m.body["error"] = json!("no session\nat /home/someone/x")
+    });
+    let spoke = blocked(&p, "blocked-1", worker());
+    revise(&p, "bridge.host-a", IMPL, |d| {
+        d["turn"] = json!({"id":"20261218T160000Z-host-a-now","started_at":"20261218T160000Z",
+            "notes":["n"],"end_id":"e","binding":1});
+    })
+    .await;
+    let bare = turn(&p, "ended-idle-nothing-refused", "idle-2", |_| ());
+    let events = [&stalled, &failure, &spoke, &bare];
+    for m in events.iter().chain(&events) {
+        play(&ctx, m).await;
+    }
+    // The same event at a later place is the same event.
+    let mut again = spoke.clone();
+    again.place.seq += 1000;
+    play(&ctx, &again).await;
+
+    let said = told(&p);
+    let rules: Vec<_> = said
+        .iter()
+        .map(|m| m.body["rule"].as_str().unwrap())
+        .collect();
+    let want = [
+        "worker-stalled",
+        "turn-failed",
+        "worker-blocked",
+        "worker-stalled",
+    ];
+    assert_eq!(rules, want);
+    for (m, of) in said.iter().zip(events) {
+        assert_eq!(m.body["to"], "controller");
+        assert_eq!(m.body["state"], "applied");
+        assert_eq!(m.body["trigger"], of.place.seq);
+        let about = m.env.about.as_ref().unwrap();
+        assert_eq!(
+            (about.repo.as_deref(), about.issue),
+            (Some("demo"), Some(12))
+        );
+        let why = reason(m);
+        assert!(!why.contains("sekrit") && !why.contains("someone"), "{why}");
+        assert!(why.len() <= 1024 + "…".len(), "{}", why.len());
+        assert!(!why.contains('\n'));
+    }
+    assert!(reason(&said[0]).contains("idle-1"));
+    assert!(reason(&said[0]).contains("req.builder.run req-3640-7c1e was refused: "));
+    assert!(reason(&said[1]).contains("failed-1"));
+    assert!(reason(&said[1]).contains("error: no session"));
+    assert!(reason(&said[1]).contains("ending crashed"));
+    assert!(reason(&said[2]).contains("20261218T160000Z-host-a-now"));
+    assert!(reason(&said[2]).contains("waits on demo#41"));
+    assert!(reason(&said[3]).contains("no Ready in hand"));
+    assert!(all(&p, "note.escalate").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_idle_end_counts_only_without_a_ready_in_hand() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    upgrade(&p, 20);
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    // Under review.
+    play(&ctx, &idle(&p, "idle-1", |_| ())).await;
+    assert!(told(&p).is_empty(), "{:?}", told(&p));
+    // Its own words count all the same.
+    play(&ctx, &blocked(&p, "blocked-1", worker())).await;
+    assert_eq!(told(&p).len(), 1);
+
+    let mut finding = receipt(&asks(&p)[0], 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    play(&ctx, &finding).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    // This turn ended as the note went out. The next one takes it in.
+    play(&ctx, &idle(&p, "idle-2", |_| ())).await;
+    assert_eq!(told(&p).len(), 1);
+    let after = idle(&p, "idle-3", |m| {
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    for _ in 0..2 {
+        play(&ctx, &after).await;
+    }
+    let said = told(&p);
+    assert_eq!(said.len(), 2);
+    assert!(reason(&said[1]).contains("idle-3"));
+
+    // A new head is in hand from its Ready on, before the forge states it.
+    let next = |id| {
+        idle(&p, id, |m| {
+            m.body["end_head"] = json!(NEXT);
+            m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+        })
+    };
+    play(&ctx, &next("idle-4")).await;
+    assert_eq!(told(&p).len(), 3);
+    let mut m = ready(0, NEXT, Some(40));
+    m.env.id = "ready-2".into();
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    play(&ctx, &next("idle-5")).await;
+    assert_eq!(told(&p).len(), 3);
+    assert!(answering.findings().is_empty());
+}
+
+/// The forge's refusal of the Ready is a send-back too.
+#[tokio::test]
+async fn a_refused_ready_is_not_in_hand() {
+    let (p, _, ctx) = coding().await;
+    let mut m = ready(0, HEAD, None);
+    m.env.id = "ready-1".into();
+    inject(&p, &mut m);
+    play(&ctx, &m).await;
+    // No pull request yet.
+    play(&ctx, &idle(&p, "idle-1", |_| ())).await;
+    assert!(told(&p).is_empty());
+    let path = "forge/evt.forge.refused.v1.examples/ok/outside-to-the-worker";
+    let mut no = event(path, 0);
+    no.env.id = "refused-1".into();
+    no.env.about = m.env.about.clone();
+    no.body["ready"] = json!(m.env.id);
+    inject(&p, &mut no);
+    play(&ctx, &no).await;
+    let back = all(&p, "note.sendback").pop().unwrap();
+    let after = idle(&p, "idle-2", |m| {
+        m.body["notes"] = json!([{"id":back.env.id,"kind":"sendback"}]);
+    });
+    play(&ctx, &after).await;
+    assert_eq!(told(&p).len(), 1);
+}
+
+#[tokio::test]
+async fn others_words_a_quota_and_a_worker_that_is_not_bound_give_nothing() {
+    let (p, _, ctx) = coding().await;
+    let quiet = [
+        // By its written name, as a control seat's.
+        blocked(&p, "by-name", None),
+        blocked(
+            &p,
+            "by-topic",
+            Some(json!({"kind":"topic","name":"arch","repo":"demo","issue":12})),
+        ),
+        failed(&p, "quota", |m| m.body["outcome"] = json!("quota")),
+        failed(&p, "topic", |m| {
+            m.body["seat"] = json!({"kind":"topic","name":"arch","repo":"demo","issue":12});
+            m.body["can_write"] = json!(false);
+        }),
+        turn(&p, "ended", "ended", |_| ()),
+    ];
+    for m in &quiet {
+        play(&ctx, m).await;
+    }
+    for (id, edit) in [
+        (
+            "sender",
+            (|m: &mut Message| m.env.sender = "roles".into()) as fn(&mut Message),
+        ),
+        ("text", |m| m.body["text"] = json!("")),
+        ("task", |m| {
+            m.env.about.as_mut().unwrap().issue = Some(13);
+        }),
+    ] {
+        let mut m = blocked(&p, "kept", worker());
+        m.env.id = format!("bad-{id}");
+        edit(&mut m);
+        let outcome = service().handle(&ctx, &m).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
+    }
+    revise(&p, "bridge.host-a", IMPL, |d| d["cleared"] = json!(true)).await;
+    play(&ctx, &failed(&p, "cleared", |_| ())).await;
+    assert!(told(&p).is_empty(), "{:?}", told(&p));
+}
+
+/// The coordinator refuses each, so the contract can have them as bad
+/// examples (#3659).
+#[tokio::test]
+async fn an_idle_that_breaks_its_contract_is_refused() {
+    let (p, _, ctx) = coding().await;
+    for (id, edit) in [
+        (
+            "empty",
+            (|b: &mut Value| b["idle"]["refused"] = json!([])) as fn(&mut Value),
+        ),
+        ("no-reason", |b| {
+            let item = &mut b["idle"]["refused"][0];
+            item.as_object_mut().unwrap().remove("reason");
+        }),
+        ("no-object", |b| b["idle"] = json!(true)),
+        ("outcome", |b| b["outcome"] = json!("stopped")),
+        ("no-notes", |b| b["notes"] = json!([])),
+        (
+            "topic",
+            |b| b["seat"] = json!({"kind":"topic","name":"arch","repo":"demo","issue":12}),
+        ),
+        ("failed", |b| {
+            b["phase"] = json!("failed");
+            b["ending"] = json!({"kind":"crashed"});
+        }),
+    ] {
+        let m = idle(&p, id, |m| edit(&mut m.body));
+        let outcome = service().handle(&ctx, &m).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{id}: {outcome:?}");
+    }
+    assert!(told(&p).is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_at_any_write_tells_it_once_and_not_after_the_end() {
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("evt.coordinator.decision", 0),
+    ] {
+        for ends in [false, true] {
+            let at = format!("{point} {after} {ends}");
+            let (p, _, ctx) = coding().await;
+            let m = blocked(&p, "blocked-1", worker());
+            stopped(&p, &ctx, &m, point, after).await;
+            let out = told(&p).len();
+            if ends {
+                close(&p, &ctx).await;
+            }
+            for _ in 0..2 {
+                play(&ctx, &m).await;
+            }
+            let want = if ends { out } else { 1 };
+            assert_eq!(told(&p).len(), want, "{at}");
+            play(&ctx, &failed(&p, "failed-1", |_| ())).await;
+            assert_eq!(told(&p).len(), want + usize::from(!ends), "{at}");
+        }
+    }
+}
+
+/// Once a service sends `note.escalate`, the note that was kept back goes
+/// out, unless the worker went on meanwhile.
+#[tokio::test]
+async fn a_kept_note_goes_out_once_or_ends_with_the_next_turn() {
+    for goes_on in [false, true] {
+        let (p, _, ctx) = coding().await;
+        let m = blocked(&p, "blocked-1", worker());
+        play(&ctx, &m).await;
+        if goes_on {
+            let started = turn(&p, "started", "started-1", |_| ());
+            play(&ctx, &started).await;
+        }
+        for _ in 0..2 {
+            assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+        }
+        let notes = all(&p, "note.escalate");
+        assert_eq!(notes.len(), usize::from(!goes_on));
+        let said = told(&p);
+        assert_eq!(said.len(), 1);
+        if let Some(note) = notes.first() {
+            let step = &note.env.about.as_ref().unwrap().step;
+            assert_eq!(step.as_ref(), Some(&said[0].env.id));
+            let text = note.body["text"].as_str().unwrap();
+            assert!(text.contains("demo#12") && text.contains("waits on demo#41"));
+            assert!(!text.contains("sekrit"));
+        }
+    }
+}

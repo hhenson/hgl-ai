@@ -28,6 +28,7 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     land_retry_seconds 300 (default 300), \
                     land_valid_seconds 1209600 (default 1209600), \
                     step_tries 3 (default 3), \
+                    step_retry_seconds 300 (default 300), \
                     step_reason_bytes 4096 (default 4096)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));

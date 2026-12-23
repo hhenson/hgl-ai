@@ -734,7 +734,15 @@ async fn the_built_program_starts_the_task_that_the_operator_names() {
         String::from_utf8(out.stdout).unwrap()
     };
     let (said, seat) = tokio::join!(ask(), played.bind(&mut binds));
-    assert_eq!(said, "done ov-1\n");
+    // By the operator's identity, from the kit's record on the hub.
+    let aside: Vec<_> = said.lines().collect();
+    assert_eq!(
+        aside[..2],
+        ["done ov-1", "  set aside: tasks in hand: 1 of 1"]
+    );
+    assert_eq!(aside.len(), 3, "{said}");
+    assert!(aside[2].starts_with("  set aside: hgl-ai#2386 review-final needs"));
+    assert!(aside[2].contains(r#"{\"family-1\"}"#), "{said}");
     assert!(matches!(seat, Seat::Worker { issue: SECOND, .. }));
     let notes = played.notes(&seat, &["note.assign"]).await;
     assert!(
@@ -744,7 +752,7 @@ async fn the_built_program_starts_the_task_that_the_operator_names() {
             .contains("first of all")
     );
     // The hub takes the ID once, so this is the first answer again.
-    assert_eq!(ask().await, "done ov-1\n");
+    assert_eq!(ask().await, said);
     assert_eq!(stored(&live, NOTES).await, ["note.assign", "note.assign"]);
 }
 

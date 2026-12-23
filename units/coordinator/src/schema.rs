@@ -24,9 +24,11 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "lander" / "evt.lander.landed.v1",
         "roles" / "evt.roles.receipt.v2",
         "roles" / "evt.roles.signoff.v2",
+        "roles" / "evt.roles.blocked.v1",
         "bridge" / "seat-ref.v1",
         "bridge" / "seat-parts.v1",
         "bridge" / "evt.bridge.seat.v1",
+        "bridge" / "evt.bridge.turn.v2",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
         "coordinator" / "override.coordinator.v2"
@@ -92,6 +94,11 @@ fn resolve<'a>(root: &'a Value, r: &str) -> Option<(&'a Value, &'a Value)> {
 
 pub fn accepts(id: &str, v: &Value) -> bool {
     FILES.get(id).is_some_and(|s| check(s, s, v, 0))
+}
+/// Whether a part of a body holds, by its place in the schema.
+pub fn accepts_at(id: &str, place: &str, v: &Value) -> bool {
+    let root = FILES.get(id).and_then(|s| resolve(s, place));
+    root.is_some_and(|(root, s)| check(root, s, v, 0))
 }
 fn of_type(t: &Value, v: &Value) -> bool {
     match t.as_str() {

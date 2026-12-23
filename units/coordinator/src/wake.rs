@@ -159,11 +159,13 @@ pub async fn wakes(hub: &dyn Hub) -> Result<()> {
     Ok(())
 }
 
-/// Wake each parked row and each land ask that is due again.
+/// Wake each parked row, and each land ask and operator's step that is due
+/// again.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     tokio::select! {
         ended = timelines(hub.clone()) => ended,
-        ended = crate::again::watch(hub) => ended,
+        ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
+        ended = crate::again::watch(&crate::again::STEP, hub) => ended,
     }
 }
 

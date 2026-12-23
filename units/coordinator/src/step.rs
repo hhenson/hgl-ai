@@ -99,7 +99,7 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
 /// operator's identity alone.
 pub async fn send(hub: &dyn Hub, asked: Asked) -> Result<Done> {
     let until = hub.clock().now() + chrono::Duration::seconds(asked.wait.into());
-    let reply = match hub.request(asked.request, until).await? {
+    let mut reply = match hub.request(asked.request, until).await? {
         Answer::Reply(m) => m.body,
         // It may still be taken. Only the same ID asks about the same step.
         Answer::NoAnswer { id } => {
@@ -117,5 +117,34 @@ pub async fn send(hub: &dyn Hub, asked: Asked) -> Result<Done> {
         return Err(WithValue::new(anyhow::Error::msg(why), reply).into());
     }
     let again = if answer.repeated { " before" } else { "" };
-    Ok(Done::new(reply, format!("done{again} {id}\n")))
+    let mut said = format!("done{again} {id}\n");
+    // The kit's answer has no value. Its record is written before the answer.
+    match set_aside(hub, &id).await {
+        Ok(found) => {
+            for what in &found {
+                // The service has masked and escaped it.
+                let what = what.replace(char::is_control, " ");
+                said += &format!("  set aside: {what}\n");
+            }
+            reply["value"] = json!({"set_aside":found});
+        }
+        // The step is done all the same.
+        Err(e) => {
+            let e = single_line(&e.to_string(), usize::MAX);
+            said += &format!("  what it set aside cannot be read ({e}); the decision has it\n");
+        }
+    }
+    Ok(Done::new(reply, said))
+}
+
+/// What the step went over, from the kit's record of the request.
+async fn set_aside(hub: &dyn Hub, id: &str) -> Result<Vec<String>> {
+    let doc = hub
+        .doc_get(&format!("doc.coordinator.override.{id}"))
+        .await?;
+    let record = doc.context("no record of the request")?.value;
+    Ok(match record.get("set_aside") {
+        Some(list) => serde_json::from_value(list.clone())?,
+        None => Vec::new(),
+    })
 }

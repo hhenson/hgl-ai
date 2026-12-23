@@ -105,11 +105,12 @@ service one level above the test program, never from a build-time path.
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
-| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, and a line or a path of the forge's refusal of a Ready |
+| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
+| `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
 
 An escalation can quote the judge's text, so its detail is cut by the two
@@ -318,6 +319,34 @@ out. Until it is out, a newer Ready or the task's end takes it back. A note
 that is out still gets its decision. If EVT no longer holds the Ready, the
 refusal counts if its head is that of the newest Ready in the row. A refusal
 does not stop the review of a pull request that is open at the same head.
+
+### A worker that stands still
+
+Nothing starts a bound worker again after these events, so each gives one
+`escalate` for the controller while the task is not over (#3643):
+
+| Event | Rule | When |
+| --- | --- | --- |
+| `evt.bridge.turn` ended, with `idle` | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
+| `evt.bridge.turn` failed, outcome not `quota` | `turn-failed` | always |
+| `evt.roles.blocked` of a worker | `worker-blocked` | always |
+
+A Ready is in hand while it waits for review, signoff or landing. One that was
+sent back, or that the forge refused, is not. One whose push the forge has yet
+to state is. An idle end is passed over if a note of this unit to the
+implementor is not over and the turn did not take it in: it went out as the
+turn ended and starts the next one.
+
+The reason gives the turn and each refusal, the turn's error or the worker's
+words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
+record of the worker gives it by the time. A control seat's `blocked` is
+ignored, by the seat's parts. A turn whose `idle` breaks its contract is
+refused.
+
+IDs come from the event's place. What to say is saved in the task's row with
+the event, and the task's end takes back what is not out. The note is kept
+back, as every escalation's is, until a live service sends `note.escalate`. It
+then goes out, unless the worker's next turn has started.
 
 ### Not ported
 
@@ -551,11 +580,17 @@ So `unit.toml` does not list the contract in `provides`.
 | has a worker, and `--account` is given | binds that worker again, on this account |
 
 Against a step that binds, these do not stand: N, the repository cap, account
-limits and usage, a hold, `start_labels` and a missing place in the queue. The
-answer and the decision's reason name what was set aside; where N is full, the
-repository cap is not looked at. The candidate with the fewest against it is taken, then the order of the mix. The task counts
-toward N from then on. A step that binds needs a class, and an account and
-model that the mix offers for it.
+limits and usage, a hold, `start_labels`, a missing place in the queue and the
+review plan (room for every review, by a reviewer who stays independent). The
+command prints what was set aside, from the kit's record of the request, and
+the decision's reason names it too. Where N is full, the repository cap is not
+looked at. The candidate with the fewest against it is taken, then the order
+of the mix. The task counts toward N from then on. A step that binds needs a
+class, and an account and model that the mix offers: for that class, or for
+any class if `--model` names the model.
+
+A hold is set aside for the bind alone. The bridge starts no turn under it, so
+the note waits until the hold ends, also for a worker that is bound already.
 
 A step is refused, with what stands in the way, while a turn of the worker
 runs, while its last note is not over (`doc.bridge.note.*` has no end), and
@@ -565,9 +600,18 @@ the task waits on as before.
 The step is saved in the task's row before anything goes out, and its IDs come
 from the request. A restart finishes it once. Its decision has the rule
 `override` and names the request. If a bind has no answer after `step_tries`,
-the command says that the outcome is not known. The bind stays open. It is
-finished when the bridge states it, or by the next step for the task, which
-is then refused and says so.
+the command says that the outcome is not known. The bind stays open and keeps
+its place in N and on the account. It is finished when the bridge states it, or
+by the next step for the task, which is then refused and says so.
+
+Without either, a timer tries it again (#3585). `doc.coordinator.steps` lists
+each step from before its bind goes out until it is over. A watcher publishes a
+`step-again` decision when `step_retry_seconds` have passed, which the
+coordinator consumes to ask once more. No answer then holds up no other event:
+the step waits for the next time. If the bridge refuses the bind, one `park`
+decision says so, and the task waits on as before. Then the tasks that wait are
+offered the room. The health check `open-steps` warns while a step has no
+answer, and `why` shows each new try.
 
 ## Why a task stands where it does
 

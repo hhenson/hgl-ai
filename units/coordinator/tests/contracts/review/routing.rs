@@ -1103,5 +1103,8 @@ mod landing;
 #[path = "routing/unserved.rs"]
 mod unserved;
 
+#[path = "routing/report.rs"]
+mod report;
+
 #[path = "routing/closing.rs"]
 mod closing;
