@@ -3,6 +3,7 @@ use crate::{ok, private};
 use serde_json::Value;
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -30,9 +31,9 @@ fn admin(root: &Path, args: &[&str]) -> Command {
     cmd.arg("--config").arg(root.join("app.ini")).args(args);
     // The hooks find the receiver on this path, as on a forge's host.
     let path = std::env::var("PATH").unwrap();
-    // Forgejo writes Git's global configuration: that of its home, never the caller's.
+    // Forgejo writes Git's global configuration: this file, never one of the caller's.
     cmd.env("HOME", root)
-        .env_remove("GIT_CONFIG_GLOBAL")
+        .env("GIT_CONFIG_GLOBAL", root.join("forgejo.gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("PATH", format!("{}/bin:{path}", root.display()));
     cmd
@@ -87,10 +88,14 @@ impl Forge {
             );
             private(&root.join(format!("{name}.gitconfig")), &git);
         }
-        let ready = tokio::net::UnixDatagram::bind(root.join("ready")).unwrap();
+        // A socket's address has room for about 100 bytes and the path of a step's
+        // directory can be longer, so it goes through a descriptor of the directory.
+        let open = std::fs::File::open(root).unwrap();
+        let at_ready = format!("/proc/{}/fd/{}/ready", std::process::id(), open.as_raw_fd());
+        let ready = tokio::net::UnixDatagram::bind(&at_ready).unwrap();
         let log = std::fs::File::create(root.join("forgejo.log")).unwrap();
         let mut web = admin(root, &["web"]);
-        web.env("NOTIFY_SOCKET", root.join("ready"))
+        web.env("NOTIFY_SOCKET", &at_ready)
             .stdout(log.try_clone().unwrap())
             .stderr(log);
         let mut server = tokio::process::Command::from(web)

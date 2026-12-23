@@ -1,15 +1,13 @@
 # The release tests of the unit `repository` of hgl-ai (file.tester.tests.v1), run whole on
-# a build's artifacts. The test of the ci/v3-* scripts is a step of recipe.toml.
+# a build's artifacts. The tester runs each command without a shell: it expands no variable
+# and takes no assignment, so the test finds its two programs in the pack's bin/.
 repo = "hgl-ai"
 unit = "repository"
 
 # The real lander with the real receiver (integration/landing/README.md).
 [[step]]
 name = "landing"
-run = """
-tar -xf artifacts/compile/contracts.tar &&
-LANDING_LANDER="$PWD/bin/hgl-ai-lander" LANDING_FORGE="$PWD/bin/hgl-ai-forge" tests/landing --nocapture
-"""
+run = "tar -xf artifacts/compile/contracts.tar && tests/landing --nocapture"
 parser = "cargo"
 platforms = ["linux"]
 needs = ["tool:tar", "tool:git", "tool:sqlite3", "tool:forgejo", "tool:nats-server"]

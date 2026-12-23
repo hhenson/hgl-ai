@@ -5,7 +5,10 @@ use futures::StreamExt;
 use hgl_ai_kit::{
     About, Answer, Deliveries, Draft, Hub, Message, Reply, State, UtcClock,
     hub::{Doc, nats::NatsHub},
-    testing::layout::{LaidOut, Layout},
+    testing::{
+        contract::pack,
+        layout::{LaidOut, Layout},
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -22,6 +25,8 @@ use tokio::{io::AsyncReadExt, net::unix::pipe, process::Child};
 mod forge;
 #[path = "landing/peers.rs"]
 mod peers;
+#[path = "landing/release.rs"]
+mod release;
 use forge::{Forge, MAIN, MARK};
 
 const BRANCH: &str = "tasks/demo-1";
@@ -54,10 +59,14 @@ fn private(path: &Path, text: &str) {
     put(path, text, 0o600);
 }
 
-/// A program of the two units, which `run.sh` has built.
+/// A program of the two units, in the pack that this test runs from.
 fn program(name: &str) -> PathBuf {
-    let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set: use run.sh"));
-    PathBuf::from(path)
+    pack().expect("a pack").join("bin").join(name)
+}
+
+/// A path as one word of a shell script.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"))
 }
 
 /// Prints the programs' logs unless the test came to its end.
@@ -150,7 +159,7 @@ fn install(root: &Path, forge: &Forge, hub: &LaidOut) {
             hub.url()
         ),
     );
-    let mut init = Command::new(program("LANDING_FORGE"));
+    let mut init = Command::new(program("hgl-ai-forge"));
     init.args(["receive", "--config"]).arg(&file);
     init.arg("--state")
         .arg(&state)
@@ -162,19 +171,20 @@ fn install(root: &Path, forge: &Forge, hub: &LaidOut) {
             .split_once(&format!("`hooks/{name}`:\n\n```sh\n"))
             .unwrap();
         let (hook, _) = after.split_once("```").unwrap();
-        let hook = hook.replace("FILE", &file.display().to_string());
+        let hook = hook.replace("FILE", &quoted(&file));
         put(
             &hooks.join(name),
-            &hook.replace("STATE", &state.display().to_string()),
+            &hook.replace("STATE", &quoted(&state)),
             0o755,
         );
     }
     ok(Command::new("mkfifo")
         .arg(root.join("held"))
         .arg(root.join("open")));
+    let [once, held, open] = ["once", "held", "open"].map(|name| quoted(&root.join(name)));
     let barrier = format!(
         "#!/bin/sh\ncase $(cat) in *{MAIN}*) ;; *) exit 0 ;; esac\n\
-         mkdir {dir}/once 2>/dev/null || exit 0\necho held > {dir}/held\nread x < {dir}/open\n"
+         mkdir {once} 2>/dev/null || exit 0\necho held > {held}\nread x < {open}\n"
     );
     put(&hooks.join("pre-receive.d/barrier"), &barrier, 0o755);
 }
@@ -189,14 +199,18 @@ async fn health(operator: &NatsHub, unit: &str) {
     }
 }
 
+/// From a checkout this test packs itself and has the tester run the pack.
 #[tokio::test]
 async fn the_lander_and_the_receiver_land_a_change_together() {
+    if pack().is_none() {
+        return release::run();
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut logs = Logs(root.into(), false);
     std::fs::create_dir(root.join("bin")).unwrap();
     let on_path = root.join("bin/hgl-ai-forge");
-    std::os::unix::fs::symlink(program("LANDING_FORGE"), on_path).unwrap();
+    std::os::unix::fs::symlink(program("hgl-ai-forge"), on_path).unwrap();
 
     // The hub, with the rights that the contracts give.
     let contracts = hgl_ai_kit::testing::contract::root().join("contracts");
@@ -305,7 +319,7 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
     forge
         .api("owner", "POST", &format!("{repo}/hooks"), made)
         .await;
-    let mut adaptor = start(root, "adaptor", &program("LANDING_FORGE"), &[]);
+    let mut adaptor = start(root, "adaptor", &program("hgl-ai-forge"), &[]);
 
     // The lander. Its second host is a bare repository.
     ok(Command::new("git")
@@ -323,7 +337,7 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
             forge.at,
         ),
     );
-    let mut lander = start(root, "lander", &program("LANDING_LANDER"), &["serve"]);
+    let mut lander = start(root, "lander", &program("hgl-ai-lander"), &["serve"]);
     let recipe = Sha256::digest(RECIPE);
     let recipe = u64::from_be_bytes(recipe[..8].try_into().unwrap()) >> 1;
     let gate = peers::gate(
