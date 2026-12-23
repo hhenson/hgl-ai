@@ -127,8 +127,7 @@ async fn ready_requires_one_exact_branch_among_prefix_matches() {
 #[tokio::test(start_paused = true)]
 async fn deleted_forks_do_not_reserve_an_owned_branch() {
     let (bus, _) = MemoryHub::scripted();
-    let mut fork = pull(39, BRANCH);
-    fork["state"] = json!("closed");
+    let fork = pull(39, BRANCH);
     let state = Arc::new(StdMutex::new(Forge {
         pulls: vec![fork],
         ..Default::default()
@@ -164,15 +163,18 @@ async fn deleted_forks_do_not_reserve_an_owned_branch() {
     assert_eq!(state.lock().unwrap().posts, 1);
 }
 
-// v2 forgejo_2b_branch_pulls B1-B3. Ready searches all states.
+// The forge finds a pull request to main by its branch. One to another base is
+// in the list only.
 #[tokio::test(start_paused = true)]
 async fn branch_lookup_needs_every_page_before_creation() {
     for fail in [false, true] {
         let (bus, _) = MemoryHub::scripted();
         let mut fork = pull(39, BRANCH);
         fork["head"]["repo"]["full_name"] = json!("fork/demo");
+        let mut other = pull(40, BRANCH);
+        other["base"]["ref"] = json!("other");
         let state = Arc::new(StdMutex::new(Forge {
-            pulls: vec![fork, pull(40, BRANCH)],
+            pulls: vec![fork, other],
             paged: true,
             fail_page: fail,
             ..Default::default()
@@ -194,6 +196,34 @@ async fn branch_lookup_needs_every_page_before_creation() {
                 .is_empty()
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_makes_as_many_reads_with_2000_more_pull_requests() {
+    let mut counts = Vec::new();
+    for old in [0, 2000] {
+        let (bus, _) = MemoryHub::scripted();
+        let mut forge = Forge::default();
+        forge.pulls.extend((0..old).map(|n| {
+            let mut pull = pull(1000 + n, &format!("old/{n}"));
+            pull["state"] = json!("closed");
+            pull
+        }));
+        let state = Arc::new(StdMutex::new(forge));
+        let service = start(&bus, &state);
+        // The first opens the pull request, and the second has its number.
+        for open_lists in [1, 0] {
+            state.lock().unwrap().reads.clear();
+            assert_eq!(apply(&service, &ready_note(&service)).await, Handled::Done);
+            let f = state.lock().unwrap();
+            let lists = f.reads.iter().filter(|path| path.starts_with("pulls?"));
+            assert_eq!(lists.count(), open_lists, "{:?}", f.reads);
+            counts.push(f.reads.len());
+        }
+        assert_eq!(state.lock().unwrap().posts, 1);
+    }
+    assert_eq!(counts[..2], counts[2..]);
+    assert!(counts.iter().all(|&count| count < 100), "{counts:?}");
 }
 
 #[tokio::test(start_paused = true)]

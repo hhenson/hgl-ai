@@ -183,65 +183,99 @@ impl Ready<'_> {
         Ok(Live { base, allowed })
     }
 
-    // v2 read_branch_pulls. Forgejo cannot filter by head branch. Include
-    // closed PRs: a closed result after a lost response still spent the key.
-    pub(super) async fn branch_pr(&self) -> Result<Option<u64>> {
-        let full = self.repo.full(&self.repo.repo);
-        let pulls = self
+    /// The pull request of the branch. `known`: its number, where the claim has one.
+    // Forgejo answers by base and head for a pull request of any state, so a
+    // closed one is found too. Of several it names one, but it makes no second
+    // open one between the same two branches. One to another base is found by
+    // its known number or, before there is a number, among the open ones. The
+    // list of all grows with each task (hgl-ai#4211).
+    pub(super) async fn branch_pr(&self, known: Option<u64>) -> Result<Option<u64>> {
+        let pulls = format!("{}/pulls", self.api()?);
+        let branch = &self.work.branch;
+        let mut found = self
+            .own_pull(&format!("{pulls}/{}/{branch}", self.base))
+            .await?;
+        if let Some(known) = known {
+            return match found {
+                Some(other) if other != known => Err(self.two(known, other)),
+                Some(_) => Ok(found),
+                None => self.own_pull(&format!("{pulls}/{known}")).await,
+            };
+        }
+        let open = self
             .repo
-            .list(
-                "pull requests by branch",
-                &format!("{}/pulls?state=all", self.api()?),
-            )
+            .list("open pull requests", &format!("{pulls}?state=open"))
             .await
-            .map_err(|_| unread("the list of pull requests"))?;
-        let mut found = None;
-        for pull in pulls {
-            if pull["head"]["ref"]
-                .as_str()
-                .ok_or_else(|| unread("the list of pull requests"))?
-                != self.work.branch
+            .map_err(|_| unread("the list of open pull requests"))?;
+        for pull in &open {
+            let Some(number) = self.own(pull)? else {
+                continue;
+            };
+            if let Some(first) = found.replace(number)
+                && first != number
             {
-                continue;
-            }
-            // A deleted fork can leave its branch name in the PR history.
-            let repo = &pull["head"]["repo"];
-            if repo.is_null() {
-                continue;
-            }
-            let name = repo["full_name"]
-                .as_str()
-                .filter(|name| {
-                    name.split_once('/')
-                        .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
-                })
-                .ok_or_else(|| unread("the list of pull requests"))?;
-            if !name.eq_ignore_ascii_case(&full) {
-                continue;
-            }
-            let number = pull["number"]
-                .as_u64()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| unread("the list of pull requests"))?;
-            let branch = &self.work.branch;
-            if pull["state"] != "open" {
-                return Err(refuse(
-                    Cause::Branch,
-                    format!(
-                        "pull request #{number} of branch {branch} is closed: a branch and a task have one pull request, so the operator has to act"
-                    ),
-                ));
-            }
-            if let Some(first) = found.replace(number) {
-                return Err(refuse(
-                    Cause::Branch,
-                    format!(
-                        "branch {branch} has two pull requests, #{first} and #{number}: close the foreign one"
-                    ),
-                ));
+                return Err(self.two(first, number));
             }
         }
         Ok(found)
+    }
+
+    /// As [`Self::own`], of the one at `path`. None also if the forge has none there.
+    async fn own_pull(&self, path: &str) -> Result<Option<u64>> {
+        let pull = self
+            .repo
+            .get_opt("pull request by branch", path, MAX_JSON)
+            .await
+            .map_err(|_| unread("the branch's pull request"))?;
+        pull.map_or(Ok(None), |pull| self.own(&pull))
+    }
+
+    /// Its number, if it is of the branch in this repository. A closed one is
+    /// refused: after a lost response it still spent the claim.
+    fn own(&self, pull: &Value) -> Result<Option<u64>> {
+        let unusable = || unread("the branch's pull request");
+        let branch = &self.work.branch;
+        if pull["head"]["ref"].as_str().ok_or_else(unusable)? != branch {
+            return Ok(None);
+        }
+        // A deleted fork can leave its branch name in the PR history.
+        let repo = &pull["head"]["repo"];
+        if repo.is_null() {
+            return Ok(None);
+        }
+        let name = repo["full_name"]
+            .as_str()
+            .filter(|name| {
+                name.split_once('/')
+                    .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
+            })
+            .ok_or_else(unusable)?;
+        if !name.eq_ignore_ascii_case(&self.repo.full(&self.repo.repo)) {
+            return Ok(None);
+        }
+        let number = pull["number"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .ok_or_else(unusable)?;
+        if pull["state"] != "open" {
+            return Err(refuse(
+                Cause::Branch,
+                format!(
+                    "pull request #{number} of branch {branch} is closed: a branch and a task have one pull request, so the operator has to act"
+                ),
+            ));
+        }
+        Ok(Some(number))
+    }
+
+    fn two(&self, first: u64, second: u64) -> Stop {
+        refuse(
+            Cause::Branch,
+            format!(
+                "branch {} has two pull requests, #{first} and #{second}: close the foreign one",
+                self.work.branch
+            ),
+        )
     }
 
     // v2 open_pull_request, always to the configured base. No model text

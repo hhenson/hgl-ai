@@ -248,7 +248,7 @@ fn unread(what: &str) -> Stop {
 fn failed(status: StatusCode, what: &str, branch: &str) -> Stop {
     match status {
         sync::NO_PUSH => retry(format_args!(
-            "the repository's activity feed was read to its end and has no push of branch {branch}. \
+            "the repository's activity feed has no push of branch {branch}, back to the start of its task. \
              The adaptor's user may not be allowed to see the pusher's activity: an account that is \
              `private` or hides its activity is left out. Set it to `limited`, or let it show its activity"
         )),
@@ -820,9 +820,9 @@ async fn publish(
             );
         }
         let pr = ready
-            .branch_pr()
+            .branch_pr(known)
             .await?
-            .ok_or_else(|| retry("the pull request is not in the forge's list yet"))?;
+            .ok_or_else(|| retry("the forge does not show the pull request yet"))?;
         if pr == issue {
             return Err(own_number(pr));
         }
@@ -897,11 +897,11 @@ async fn publish(
     record::check_binding(hub, name, issue, head, &files)
         .map_err(|e| publication_error(e, &work.branch))?;
 
-    let existing = ready.branch_pr().await?;
+    let existing = ready.branch_pr(tracking).await?;
     let (number, revision) = match revision {
-        // An empty all-states listing cannot prove non-creation.
+        // No answer of the forge can prove non-creation.
         Some(r) if !intent.unsent => (
-            existing.ok_or_else(|| retry("the pull request is not in the forge's list yet"))?,
+            existing.ok_or_else(|| retry("the forge does not show the pull request yet"))?,
             r,
         ),
         prior => {
@@ -972,9 +972,9 @@ async fn publish(
             }
             (
                 ready
-                    .branch_pr()
+                    .branch_pr(intent.created)
                     .await?
-                    .ok_or_else(|| retry("the pull request is not in the forge's list yet"))?,
+                    .ok_or_else(|| retry("the forge does not show the pull request yet"))?,
                 saved,
             )
         }

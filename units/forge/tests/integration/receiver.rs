@@ -957,6 +957,11 @@ async fn a_source_change_that_wins_refuses_both_refs() {
                 forge
                     .api("writer", "PATCH", &format!("{api}/pulls/1"), pull)
                     .await;
+                // The adaptor finds a branch's closed pull request by this path.
+                let path = format!("{api}/pulls/main/task");
+                let found = forge.api("writer", "GET", &path, Value::Null).await;
+                assert_eq!(found["number"], 1);
+                assert_eq!(found["state"], "closed");
                 "is not open onto main"
             }
             _ => {
