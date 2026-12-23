@@ -894,11 +894,11 @@ impl Dispatch {
         let answered = match &fact {
             Fact::Lander(a) => {
                 let keep = |r: &mut crate::refusal::Refusals| {
-                    let status = matches!(a.what, crate::lander::What::Status(_));
+                    let status = matches!(a.what, crate::lander::What::Status(..));
                     let request = a.request.as_ref().filter(|_| status);
-                    request.is_some_and(|id| r.asked(id, a.seq))
-                        || r.dropped(a, None)
-                        || r.report(a, None)
+                    let asked = request.is_some_and(|id| r.asked(id, a.seq));
+                    // What it says of the review counts once a step stands.
+                    r.hear(a, None) | asked | r.dropped(a, None) | r.report(a, None)
                 };
                 Some((
                     crate::pull::Observation::answered(hub, (&a.repo, a.pr), keep).await?,
@@ -1193,14 +1193,15 @@ impl Dispatch {
             Fact::Lander(a) => {
                 // A drop names the queue's entry, not when it was asked for.
                 if let Some(request) = &a.request
-                    && matches!(a.what, crate::lander::What::Status(_))
+                    && matches!(a.what, crate::lander::What::Status(..))
                 {
                     row.refusals.asked(request, a.seq);
                 }
                 let now = row.review.visit();
                 row.refusals.dropped(&a, now.as_ref());
                 row.refusals.report(&a, now.as_ref());
-                row.routing.answered(a, now.as_ref());
+                row.refusals.hear(&a, now.as_ref());
+                row.routing.answered(&a);
                 false
             }
             Fact::Closed(_, Some(landing)) => {

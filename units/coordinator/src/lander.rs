@@ -28,13 +28,13 @@ pub(crate) struct Answer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum What {
     /// Where the ask stands. It never ends the ask.
-    Status(Review),
+    Status(Review, Signoff),
     /// The operator took the ask out of the queue: the entry's issue, or its
     /// PR where that is its own task. `None` if the record does not say.
     Dropped(Option<u64>),
     /// The watcher reports a gate that waits as not run (workflow 4): the
-    /// `main` of the attempt, and the builds and test runs it lacked.
-    NotRun { main: String, ids: Vec<String> },
+    /// builds and test runs that the attempt lacked.
+    NotRun { ids: Vec<String> },
 }
 
 /// What the lander says of the review.
@@ -50,12 +50,35 @@ pub(crate) enum Review {
     Breaks(String),
 }
 
+/// What the lander says of the signoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Signoff {
+    Holds,
+    Missing,
+    /// It judges in order, and did not come to this.
+    Unjudged,
+}
+
+fn unmet(b: &Value, name: &str) -> bool {
+    let line = |l: &Value| l["name"] == name && l["status"] != "holds";
+    b["lines"].as_array().into_iter().flatten().any(line)
+}
+
+impl Signoff {
+    fn read(b: &Value) -> Self {
+        if !unmet(b, "sign-off") {
+            Self::Holds
+        } else if unmet(b, "receipt") || unmet(b, "pull request") {
+            Self::Unjudged
+        } else {
+            Self::Missing
+        }
+    }
+}
+
 impl Review {
     fn read(b: &Value) -> Self {
-        let unmet = |name: &str| {
-            let line = |l: &Value| l["name"] == name && l["status"] != "holds";
-            b["lines"].as_array().into_iter().flatten().any(line)
-        };
+        let unmet = |name: &str| unmet(b, name);
         if !unmet("receipt") {
             return Self::Holds;
         }
@@ -108,7 +131,11 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             );
             let t = target(b)?;
             ensure!(named(&t, &about), "status names another change");
-            (t, text(&b["request"]), What::Status(Review::read(b)))
+            (
+                t,
+                text(&b["request"]),
+                What::Status(Review::read(b), Signoff::read(b)),
+            )
         }
         ("evt.lander.override", 1) => {
             ensure!(
@@ -141,7 +168,6 @@ pub(crate) fn read(m: &Message) -> Result<Option<Answer>> {
             ensure!(named(&t, &about), "stall names another change");
             let ids = b["ids"].as_array().into_iter().flatten();
             let what = What::NotRun {
-                main: text(&b["main"]).context("missing main")?,
                 ids: ids.filter_map(text).collect(),
             };
             (t, None, what)
@@ -191,7 +217,10 @@ mod tests {
             // Text that claims otherwise changes nothing.
             v["body"]["summary"] = json!("missing: receipt; all hold");
             let a = answer(&v).unwrap().unwrap();
-            assert_eq!(a.what, What::Status(review), "{name}");
+            let What::Status(said, _) = a.what else {
+                panic!("{name}");
+            };
+            assert_eq!(said, review, "{name}");
             assert_eq!(a.request.as_deref(), v["body"]["request"].as_str());
             assert_eq!((a.repo.as_str(), a.pr, a.seq), ("hgl-ai", 2410, 9));
         }
@@ -200,10 +229,18 @@ mod tests {
     #[test]
     fn a_receipt_that_was_not_judged_is_not_missing() {
         let mut v = example("lander/evt.lander.status.v1.examples/ok/ready.json");
-        for (line, review) in [(1, Review::Missing), (0, Review::Unjudged)] {
+        let said = |v: &Value| answer(v).unwrap().unwrap().what;
+        let holds = What::Status(Review::Holds, Signoff::Holds);
+        assert_eq!(said(&v), holds);
+        assert_eq!(v["body"]["lines"][2]["name"], "sign-off");
+        // It judges in order: what comes after an unmet line says nothing.
+        for (line, review, signoff) in [
+            (2, Review::Holds, Signoff::Missing),
+            (1, Review::Missing, Signoff::Unjudged),
+            (0, Review::Unjudged, Signoff::Unjudged),
+        ] {
             v["body"]["lines"][line]["status"] = json!("missing");
-            let a = answer(&v).unwrap().unwrap();
-            assert_eq!(a.what, What::Status(review));
+            assert_eq!(said(&v), What::Status(review, signoff));
         }
     }
 
@@ -232,10 +269,9 @@ mod tests {
 
         let mut stall = example("watcher/evt.watcher.stall.v1.examples/ok/not-run-wait-gate.json");
         let a = answer(&stall).unwrap().unwrap();
-        let main = "dd89230b3cad6c215c3fa63ace259db25906413a".into();
         let ids = ["20261218-172959-0c1d2e", "20261218-172240-4b5c6d"];
         let ids = ids.map(str::to_owned).to_vec();
-        assert_eq!((a.pr, a.what), (2420, What::NotRun { main, ids }));
+        assert_eq!((a.pr, a.what), (2420, What::NotRun { ids }));
         stall["env"]["about"]["pr"] = json!(2421);
         assert!(answer(&stall).is_err());
         let build = example("watcher/evt.watcher.stall.v1.examples/ok/not-run-wait.json");
