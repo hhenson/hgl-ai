@@ -376,8 +376,12 @@ run as root, puts it there:
 ```toml
 account = "hgl-v3"                  # the v3 service login
 login = "hgl-v3-console"            # the default: the console's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
 health_wait = "60s"                 # the default
 step_wait = "10m"                   # the default, for each step
+restart_wait = "10s"                # the default, before a failed console starts again
+reload_seconds = 30                 # the default, for the hub to read its file again
+reload_check_ms = 100               # the default, between two questions whether it has
 
 [program]                           # the reviewed build
 path = "/reviewed/hgl-ai-console"
@@ -389,7 +393,7 @@ port = PORT                         # below 1024 and free
 url = "https://hub.example:HTTPS"   # the proxy's name for it
 issue_url = "https://forge.example/owner/{repo}/issues/{n}"
 pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
-[settings.sign_in]                  # `hub` and `dir` are the command's to set
+[settings.sign_in]                  # with a user; `hub` and `dir` are the command's to set
 users = [{ email = "owner@example.com", handle = "Owner" }]
 ```
 
@@ -403,20 +407,31 @@ useradd --system --user-group --no-create-home --home-dir "$dir" \
 own="-o hgl-v3-console -g hgl-v3-console"
 install -d -m 0700 $own "$dir" "$dir/sign-in"
 install -m 0600 $own "$v2_data/console/passkeys.json" "$dir/sign-in/"
-hgl-ai-install install console FILE
 tailscale serve --bg --https=HTTPS PORT
+hgl-ai-install install console FILE
 ```
 
-- **It checks first.** The login has no further group, no sudo rule lets the hub's login
-  run commands as it, and its home is its own. A refusal has changed nothing.
-- **The key** is made by the console's login and never leaves it. The hub's login gets the
-  public half, and its earlier key of the console goes. The hub takes the change by a
-  reload, so no v3 service stops. A console that runs under the hub's login stops for good.
+The proxy goes first: the command stops an earlier console of the hub's login for good, and
+its port, which any program can then take, must no longer be served.
+
+- **It checks first.** The login has no further group and its home is its own. sudo lets none
+  of the logins with agents run commands as it: the hub's, those in `agents`, and each user
+  as whom one of these may run any. The command reads their lists of rules. It refuses a rule
+  for all users, one whose users it cannot tell, such as an alias or a group, and an answer
+  of sudo that is not clear. It prints each command that one of them may run as root: judge
+  those yourself. A refusal has changed nothing.
+- **The key** is made by the console's login and never leaves it. Root keeps the public half
+  in `/etc/hgl-v3/console.pub`, and the installer takes the console's key from there alone,
+  so no file of the hub's login says whose it is. The hub's login gives up its earlier key.
+  The hub takes the change by a reload, so no v3 service stops.
 - **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
   `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
-  a key under its own login may. One that the hub's login holds only reads.
-- **The port is below 1024**, which no agent can take. Else one could stand in for the page
-  behind the same proxy while the console is stopped, and get the owner's session.
+  a key under its own login may, and the command puts none there without a user in
+  `sign_in`. One that the hub's login holds only reads.
+- **The port is below 1024**, so no agent can take this one and stand in for the page while
+  the console is stopped. That is all it holds. The session's cookie also goes to every other
+  HTTPS port of the same name, and an agent behind one of those gets it (#4030). So does one
+  whose login may change the proxy.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.
@@ -873,7 +888,8 @@ Apply writes the key, the definition of the service and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
 waits on them stay. No reload changes the server's name, so the file keeps it, with
 the generation of the new text beside it. Apply ends once the hub knows every key.
-It waits `reload_seconds` of the profile for that, 30 if not set, and prints the value.
+It waits `reload_seconds` of the profile for that, 30 if not set, asks every
+`reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
 The console's key may also change, or go to a login of its own, this way.
