@@ -1,6 +1,7 @@
 //! The `usage` hub service: consumes `evt.bridge.account.v1` and its own
 //! `evt.usage.override`, serves `req.usage.override` (`rewrite`), and keeps
-//! `doc.usage.account.<runtime>.<account>`.
+//! `doc.usage.account.<runtime>.<account>`. Counts `evt.roles.run.v2` by the bindings of
+//! `evt.bridge.seat.v1` and states `evt.usage.cost.v1` ([`crate::task`]).
 
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::fold::{
 use crate::record::{UsageBucket, UsageRecord, rewrite_doc_name, usage_doc_name};
 use crate::schema;
 use crate::store;
+use crate::task;
 use crate::way::REWRITE as REWRITE_WAY;
 
 /// Idempotency and crash-recovery journal for a `rewrite` override (`doc.usage.rewrite.<id>`).
@@ -50,17 +52,27 @@ pub struct UsageService {
 }
 
 /// Start the `usage` service on `hub`, settling any pending rewrite journals first so no
-/// subsequent reading or rewrite can erase their recovery evidence.
+/// subsequent reading or rewrite can erase their recovery evidence, and counting the runs
+/// from before usage first read them.
 pub async fn start(hub: Arc<dyn Hub>) -> hub::Result<Running> {
     let svc = UsageService::default();
-    if let Err(err) = svc.settle_all_pending(hub.as_ref()).await {
+    let ready = async {
+        svc.settle_all_pending(hub.as_ref()).await?;
+        task::count_history(hub.as_ref()).await
+    };
+    if let Err(err) = ready.await {
         return Err(match err.downcast::<HubError>() {
             Ok(hub_err) => hub_err,
             Err(other) => HubError::Invalid(other.to_string()),
         });
     }
     Service::new("usage", env!("CARGO_PKG_VERSION"), hub)
-        .consume(&["evt.bridge.account", "evt.usage.override"])
+        .consume(&[
+            "evt.bridge.account",
+            "evt.usage.override",
+            task::RUN,
+            task::SEAT,
+        ])
         .ways(&[REWRITE_WAY])
         .start(svc)
         .await
@@ -138,13 +150,9 @@ impl UsageService {
         if !schema::accepts("evt.bridge.account.v1", &msg.body) {
             return Handled::Refused("invalid evt.bridge.account.v1".into());
         }
-        // Each host's bridge has its own identity, which the hub proves, and reports the
-        // logins of that host alone (hgl-ai#2987; the rules unit checks the same).
-        let Some(host) = msg.env.sender.strip_prefix("bridge.") else {
-            return Handled::Refused("missing bridge host".into());
-        };
-        if msg.body.get("host").is_some_and(|named| named != host) {
-            return Handled::Refused("wrong bridge host".into());
+        // The rules unit checks the same.
+        if let Err(why) = task::bridge_host(msg) {
+            return Handled::Refused(why);
         }
         if msg.body["signed_in"] == false {
             return Handled::Done;
@@ -212,6 +220,21 @@ impl UsageService {
             store::supersede(hub, rec).await?;
         }
         Ok(Handled::Done)
+    }
+
+    async fn handle_task(&self, hub: &dyn Hub, msg: &Message) -> Handled {
+        let (task, change) = match task::read(msg) {
+            Ok(Some(read)) => read,
+            Ok(None) => return Handled::Done,
+            Err(why) => return Handled::Refused(why),
+        };
+        // Held to the event's end, so that no older figure is stated after a newer one.
+        let _guard = self.write_lock.lock().await;
+        match task::count(hub, &task, &change).await {
+            Ok(Ok(())) => Handled::Done,
+            Ok(Err(why)) => Handled::Refused(why),
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
     }
 
     async fn handle_override(&self, hub: &dyn Hub, msg: &Message) -> Handled {
@@ -623,6 +646,7 @@ impl Unit for UsageService {
         match msg.env.kind.as_str() {
             "evt.bridge.account" => self.handle_account(ctx.hub.as_ref(), msg).await,
             "evt.usage.override" => self.handle_override(ctx.hub.as_ref(), msg).await,
+            task::RUN | task::SEAT => self.handle_task(ctx.hub.as_ref(), msg).await,
             other => Handled::Refused(format!("{other} is not read by usage")),
         }
     }
