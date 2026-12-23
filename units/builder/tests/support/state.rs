@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::{fs, path::Path};
 
 pub async fn seed(hub: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
-    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"fixture"})).unwrap();
     // A drained contract worker needs no child launcher or Linux cap probe.
     let lane = Lane::for_shell(cfg).await.unwrap();
     // Exercise admission and replay on a drained worker. No process may

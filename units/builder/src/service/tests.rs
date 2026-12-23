@@ -148,7 +148,7 @@ async fn a_waiting_follower_leaves_a_queued_leader_at_a_stop_and_keeps_a_running
 }
 
 async fn worker(root: &std::path::Path) -> Worker {
-    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":root,"tree":"unused","checks":"unused","toolchain":"example"})).unwrap();
     Worker::new(Lane::new(cfg).await.unwrap())
 }
 
@@ -433,7 +433,7 @@ async fn a_failed_listing_of_the_landings_is_tried_again() {
     let others = "[builder.waits]\nreread = '1h'\nkept_retry = '1h'\nalive_every = '20m'\nalive_for = '1h'\n";
     std::fs::write(&file, others).unwrap();
     let mut cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a",
-        "root":root.path(),"contracts":"unused","tree":tree,"checks":"unused",
+        "root":root.path(),"tree":tree,"checks":"unused",
         "toolchain":"example"}))
     .unwrap();
     cfg.waits = crate::waits::Live::of(file);
@@ -650,7 +650,7 @@ async fn task_removal_waits_for_the_landed_artifact_and_survives_restart() {
             &tree,
         )
         .unwrap();
-        let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let cfg:crate::lane::Settings=serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
         let worker = Worker::new(Lane::new(cfg.clone()).await.unwrap());
         for (id, purpose, issue) in [(FIRST, "gate", 40), (SECOND, "iterate", 12)] {
             let mut item = record(id, "pass");
@@ -1026,8 +1026,7 @@ async fn log_access_is_limited_to_summary_steps_and_artifacts() {
 #[tokio::test(start_paused = true)]
 async fn macos_remote_is_refused_before_connect_or_advertisement() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg=serde_json::from_value(json!({"host":"host-a","root":dir.path(),"contracts":"unused",
-       "tree":"unused","checks":"unused","toolchain":"example",
+    let cfg=serde_json::from_value(json!({"host":"host-a","root":dir.path(),"tree":"unused","checks":"unused","toolchain":"example",
        "remote":{"platform":"macos","dialect":"sh","ssh":"unused","arch":"aarch64","alias":"mac","root":"work"}})).unwrap();
     let err = Lane::new(cfg).await.err().unwrap();
     assert!(err.to_string().contains("macOS builder must run locally"));
@@ -1112,7 +1111,7 @@ async fn check_salvage(contracts: Contracts, action: &str, decision_first: bool,
     )
     .unwrap();
     let cfg: crate::lane::Settings = serde_json::from_value(json!({"host":"host-a","root":root,
-        "contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"}))
+        "tree":tree,"checks":"unused","toolchain":"example"}))
     .unwrap();
     let ctx = Ctx {
         unit: "builder".into(),
@@ -1235,7 +1234,7 @@ async fn task_end_cleans_up_the_gate_even_if_the_build_finishes_during_cancellat
             &tree,
         )
         .unwrap();
-        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"contracts":"unused","tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
+        let cfg = serde_json::from_value(json!({"host":"host-a","root":root,"tree":tree,"checks":"unused","toolchain":"example"})).unwrap();
         let worker = Worker::new(Lane::new(cfg).await.unwrap());
         let mut gate = record(FIRST, "running");
         gate["purpose"] = "gate".into();
@@ -1419,8 +1418,7 @@ async fn a_running_builder_takes_up_changed_waits_and_shows_them() {
     let set = |waits: &str| std::fs::write(&file, format!("[builder.waits]\n{waits}")).unwrap();
     let start = async |h: &Bus| {
         let mut cfg: crate::lane::Settings = serde_json::from_value(
-            json!({"host":"host-a","root":root.path().join("root"),"contracts":"unused",
-                "tree":"unused","checks":"unused","toolchain":"example"}),
+            json!({"host":"host-a","root":root.path().join("root"),"tree":"unused","checks":"unused","toolchain":"example"}),
         )
         .unwrap();
         cfg.waits = crate::waits::Live::of(file.clone());
