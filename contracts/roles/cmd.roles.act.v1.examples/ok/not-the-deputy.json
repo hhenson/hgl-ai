@@ -1,0 +1,21 @@
+{
+  "args": [
+    "task",
+    "--thread",
+    "c-39640001",
+    "--sentence",
+    "File a task: the builder keeps its log after a restart.",
+    "--repo",
+    "demo",
+    "--title",
+    "The builder keeps its log after a restart",
+    "--body",
+    "The log of a build is gone after the builder restarts.",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "hgl-ai act: only a turn of the deputy proposes an act",
+    "code": "not-the-deputy"
+  }
+}

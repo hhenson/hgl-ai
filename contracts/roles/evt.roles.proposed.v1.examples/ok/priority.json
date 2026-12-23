@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "evt-3964-0002",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-priority",
+    "act": "priority",
+    "request": {
+      "kind": "req.forge.write",
+      "body": {
+        "op": "add_label",
+        "key": "deputy:prop-3964-priority",
+        "repo": "demo",
+        "number": 12,
+        "label": "priority"
+      }
+    },
+    "sentence": "Put demo#12 first.",
+    "note": "note-3964-0001"
+  }
+}

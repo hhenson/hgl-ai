@@ -1,0 +1,26 @@
+{
+  "env": {
+    "id": "evt-3964-0016",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-decision-with-neither-request-nor-line",
+    "act": "decision",
+    "sentence": "Record: a release every two weeks.",
+    "message": "req-3964-0001",
+    "issue": "demo#12",
+    "instead_of": {
+      "thread": "q-0badc0de",
+      "id": "dec-3947-0001"
+    },
+    "note": "note-3964-0001"
+  }
+}

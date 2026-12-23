@@ -6,4 +6,5 @@ identity = "deploy"
 
 [[request]]
 name = "req.deploy.roll"
-senders = ["deploy", "console", "slack", "operator"]
+senders = ["deploy", "owner", "operator"]
+note = "owner at the owner's tap"

@@ -1,0 +1,20 @@
+{
+  "args": [
+    "end-run",
+    "--thread",
+    "c-39640001",
+    "--sentence",
+    "End the run on demo#12.",
+    "--turn",
+    "20261223T150000Z-host-a-impl-demo-12-1-1",
+    "--reason",
+    "The owner stopped it.",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "prop-3964-end_run",
+    "act": "end_run",
+    "state": "proposed"
+  }
+}
