@@ -177,7 +177,8 @@ fails alone and is tried again as before.
 When the seat loop ends, for whatever reason, the service ends in its error,
 so `Bridge::start(..).await?.join().await?` returns it. `Bridge::serve`, and so
 the program, ends at once in that error, for its manager to start it again: exit
-10 where the hub was away for longer than the lease. An outage
+10 where the hub was away for longer than the lease. The error names the loop's
+own call that waited, not one of the service's beside it. An outage
 while the bridge still starts ends it in the same way.
 
 ## Notes that wait
