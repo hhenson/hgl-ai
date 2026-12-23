@@ -100,6 +100,7 @@ esac
 
 [ "${1:-}" = -p ] || die "unknown arguments: $*"
 if [ "${2:-}" = /usage ]; then
+  [ "${3:-}" = --strict-mcp-config ] || die "MCP servers of other scopes are on"
   signed_in || die "not signed in"
   cat "$fixtures/claude-usage.txt"
   exit 0
@@ -108,11 +109,15 @@ fi
 model=
 resume=
 strict=
+denied=
+settings=
 while [ $# -gt 0 ]; do
   case $1 in
     --model) model=$2; shift ;;
     --resume) resume=$2; shift ;;
     --strict-mcp-config) strict=1 ;;
+    --disallowedTools) denied=$2; shift ;;
+    --settings) settings=$2; shift ;;
     --effort | --output-format | --permission-mode | --add-dir) shift ;;
   esac
   shift
@@ -120,11 +125,17 @@ done
 [ -n "$model" ] || die "no --model"
 # Nor may a run load the MCP servers of the user or the project.
 [ -n "$strict" ] || die "MCP servers of other scopes are on"
+# hgl-ai#3684: nor may it start with a tool that reaches the account's other sessions.
+for tool in RemoteTrigger ListAgents; do
+  case ,$denied, in *,$tool,*) ;; *) die "$tool is on" ;; esac
+done
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
 prompt=$(cat)
 # `hang`: the run never ends by itself, as one that cap ends from outside; its process
 # id is written first, so that the test can end it.
 case $prompt in *hang*) echo $$ >"$CLAUDE_CONFIG_DIR/run.pid" ;; esac
+# `settings`: keeps the settings it was given, for the test to read.
+case $prompt in *settings*) printf %s "$settings" >"$CLAUDE_CONFIG_DIR/given.json" ;; esac
 
 project=$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')
 if [ -n "$resume" ]; then
