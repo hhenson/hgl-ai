@@ -19,19 +19,19 @@ has() {
     "$helper" status > out
     grep -Fx "installed $(image "$2")" out
 }
-busy='so the program is in use'
+busy='so the pair is in use'
 
 # A pair that never ran. An ordinary install still wants a running slot.
 boot
 refuse 'is not running alone' give install two 2
-give place two 2
+give install-idle two 2
 has two 2
 [ "$("$helper" selection)" = a ]
 ctl enable --now v3-a.service
 serves a two
 
 # It runs: no.
-refuse "$busy" give place three 3
+refuse "$busy" give install-idle three 3
 has two 2
 serves a two
 stage three 3
@@ -41,9 +41,9 @@ serves b three
 
 # Taken out of use, and into use again. The slot stays the selected one.
 ctl stop v3-b.service
-refuse "$busy" give place four 4
+refuse "$busy" give install-idle four 4
 ctl disable v3-b.service
-give place four 4
+give install-idle four 4
 [ "$("$helper" selection)" = b ]
 ctl enable --now v3-b.service
 serves b four
@@ -65,17 +65,20 @@ sed -i '1i [Unit]\nAfter=hold.service' "$units/v3-a.service"
 ctl daemon-reload
 ctl start --no-block hold.service
 ctl start --no-block v3-a.service
-refuse "$busy" give place six 6
+refuse "$busy" give install-idle six 6
 ctl stop v3-a.service hold.service
 
-# The services are not written yet, or no longer there.
+give install-idle six 6
+has six 6
+
+# Without its services it is no pair.
 rm "$units/v3-a.service" "$units/v3-b.service"
 ctl daemon-reload
-give place six 6
+refuse "$busy" give install-idle seven 7
 has six 6
 
 # A helper without a manager has no pair to fill.
 sed -i '/^manager/d' profile
 ( . ./common.sh; read_profile; for d in private/*/new private/*/old; do
     [ ! -e "$d/digests" ] || { manifest "$base/$d" > d; cp d "$d/digests"; }; done )
-refuse 'not a service' give place seven 7
+refuse 'not a service' give install-idle seven 7

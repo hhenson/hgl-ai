@@ -28,10 +28,10 @@ fn a_unit_that_hands_over_keeps_its_old_process_until_its_work_has_ended() {
 }
 
 /// While nothing runs from a pair, its program can be replaced without a roll. Once a
-/// slot runs, is enabled or has a job, it cannot.
+/// slot runs, has a job or is enabled, it cannot.
 #[test]
 fn a_pair_that_is_not_in_use_takes_a_program_without_a_roll() {
-    rehearse("rehearse-place.sh");
+    rehearse("rehearse-idle.sh");
 }
 
 fn rehearse(script: &str) {

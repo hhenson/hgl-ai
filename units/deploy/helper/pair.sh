@@ -79,7 +79,8 @@ settled() {
 }
 
 # Nothing runs the program, and nothing will by itself: both slots are idle,
-# with no job, and not enabled. A slot that has no service yet is both.
+# with no job, and disabled. `is-enabled` also fails on an error, so the property
+# is read.
 unused() {
     run /bin/sh -c '
         for unit in "$2" "$3"; do
@@ -88,11 +89,11 @@ unused() {
             job=$(/usr/bin/systemctl "$1" show --property=Job --value "$unit") || exit 20
             case $job in ""|0) ;; *) exit 21 ;; esac
             file=$(/usr/bin/systemctl "$1" show --property=UnitFileState --value "$unit") || exit 20
-            case $file in ""|disabled) ;; *) exit 21 ;; esac
+            [ "$file" = disabled ] || exit 21
         done' unused "$scope" "$1" "$2" && return
     case $? in
         20) die "$where does not answer" ;;
-        21) die "$1 or $2 runs, is enabled or has a job, so the program is in use" ;;
+        21) die "$1 or $2 runs, has a job or is not disabled, so the pair is in use" ;;
         124) die "$where: no answer within $limit" ;;
         *) die "cannot ask $where" ;;
     esac
