@@ -19,7 +19,7 @@
     "args",
     "exit"
   ],
-  "description": "cmd.roles.ask: `hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N] [--context C | --context-file FILE] [--option LABEL:LINE]... [--suggest LABEL] [--json]` (v2 AskArgs, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question of type `ask`, whose env.about.ask is the id it prints. Left out: v2's `--from`, the seat the bridge stamps. v2's `hgl-ai thread reply ID` and `thread withdraw ID` send the question's other two types and stay as v2 has them; the task's table names no contract for them. A debugger's or a test writer's message is from its own tree, which roles sets by the role (cmd.roles.turn `target`); no flag names a tree.",
+  "description": "cmd.roles.ask: `hgl-ai ask --title T --priority p1|p2|p3 --question Q [--issue R#N] [--context C | --context-file FILE] [--option LABEL:LINE]... [--consequence LABEL:TEXT]... [--suggest LABEL] [--reason TEXT] [--example TEXT] [--json]` (v2 AskArgs, crates/hgl-ai/src/cmd/owner.rs). It sends evt.roles.question of type `ask`, whose env.about.ask is the id it prints. Left out: v2's `--from`, the seat the bridge stamps. v2's `hgl-ai thread reply ID` and `thread withdraw ID` send the question's other two types and stay as v2 has them; the task's table names no contract for them. A debugger's or a test writer's message is from its own tree, which roles sets by the role (cmd.roles.turn `target`); no flag names a tree. Added (#3859): `--consequence`, what follows from the option of that label, at most once for each; `--reason`, why the suggested one is recommended, only with `--suggest`; `--example`, one short example.",
   "oneOf": [
     {
       "properties": {

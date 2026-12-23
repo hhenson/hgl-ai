@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
+  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
   "type": "object",
   "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "seq"],
   "properties": {
@@ -22,11 +22,14 @@
         "required": ["label", "line"],
         "properties": {
           "label": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,16}$" },
-          "line": { "type": "string" }
+          "line": { "type": "string" },
+          "consequence": { "description": "Added (#3859): what follows if the owner takes this option.", "type": "string" }
         }
       }
     },
     "suggested": { "type": "string" },
+    "reason": { "description": "Added (#3859): why `suggested` is recommended.", "type": "string" },
+    "example": { "description": "Added (#3859): one short example of what the question is about.", "type": "string" },
     "answer": {
       "type": "object",
       "required": ["choice", "user", "at"],
@@ -38,7 +41,10 @@
         "user": { "description": "The signed-in user who answered (`github:<login>`, `slack:<id>`, ...).", "type": "string" },
         "handle": { "type": "string" },
         "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-        "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" }
+        "relayed": { "description": "Added: true where the operator relayed the owner's answer.", "type": "boolean" },
+        "taken_by": { "description": "Added (#3859): the seat whose turn took the owner's words, written as `seat`. Absent while their note waits. The answer's own message says the same.", "type": "string", "minLength": 1 },
+        "taken_at": { "description": "Added (#3859): when that turn took them.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+        "dropped": { "description": "Added (#3859): no seat takes the owner's words: why their note was given up. Never beside `taken_by`.", "type": "string", "minLength": 1 }
       }
     },
     "messages": {
@@ -48,12 +54,17 @@
         "type": "object",
         "required": ["sender", "at", "body"],
         "properties": {
+          "id": { "description": "Added (#3859): the id of the event or the request that the message came by, so that it is recorded once.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
           "sender": { "description": "A seat, `owner`, or `operator` for the way out `close`.", "type": "string" },
           "user": { "type": "string" },
           "handle": { "type": "string" },
           "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
           "body": { "type": "string" },
-          "relayed": { "description": "Added: true where the operator relayed the owner's words.", "type": "boolean" }
+          "relayed": { "description": "Added: true where the operator relayed the owner's words.", "type": "boolean" },
+          "outcome": { "description": "Added (#3859): true on a seat's message that says what came of the owner's answer. The newest one counts.", "type": "boolean" },
+          "taken_by": { "description": "Added (#3859): the seat whose turn took the owner's words, written as `seat`. Only on a message of the owner. Absent while their note waits.", "type": "string", "minLength": 1 },
+          "taken_at": { "description": "Added (#3859): when that turn took them.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+          "dropped": { "description": "Added (#3859): no seat takes the owner's words: why their note was given up. Never beside `taken_by`.", "type": "string", "minLength": 1 }
         }
       }
     },

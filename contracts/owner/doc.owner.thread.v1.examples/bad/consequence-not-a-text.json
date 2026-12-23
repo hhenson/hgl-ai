@@ -1,0 +1,75 @@
+{
+  "id": "q-4567cdef",
+  "kind": "question",
+  "title": "Drain wording",
+  "issue": "demo#12",
+  "priority": "p2",
+  "state": "answered",
+  "seat": "impl-demo#12",
+  "created_at": "20261218T163400Z",
+  "updated_at": "20261218T181000Z",
+  "question": "Keep the v2 drain wording?",
+  "options": [
+    {
+      "label": "a",
+      "line": "Keep it",
+      "consequence": [
+        "one",
+        "two"
+      ]
+    },
+    {
+      "label": "b",
+      "line": "Use the card's",
+      "consequence": "One wording everywhere; the old one is gone from the logs."
+    }
+  ],
+  "suggested": "b",
+  "reason": "The page shows the card already.",
+  "example": "`draining: 2 turns left` (v2) or `finishing 2 turns` (card)",
+  "answer": {
+    "choice": "accept",
+    "option": "b",
+    "user": "github:owner-login",
+    "handle": "owner-a",
+    "at": "20261218T170000Z",
+    "taken_by": "impl-demo#12",
+    "taken_at": "20261218T170210Z"
+  },
+  "messages": [
+    {
+      "id": "req-0031-7c1e",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "handle": "owner-a",
+      "at": "20261218T164500Z",
+      "body": "Remind me what draining means.",
+      "taken_by": "impl-demo#12",
+      "taken_at": "20261218T164630Z"
+    },
+    {
+      "id": "evt-0032-7c1e",
+      "sender": "impl-demo#12",
+      "at": "20261218T165000Z",
+      "body": "The host takes no new turn and ends those that run."
+    },
+    {
+      "id": "req-0033-7c1e",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "handle": "owner-a",
+      "at": "20261218T170000Z",
+      "body": "Answer: accept b: Use the card's [owner-a, 18 Dec 17:00]",
+      "taken_by": "impl-demo#12",
+      "taken_at": "20261218T170210Z"
+    },
+    {
+      "id": "evt-0027-7c1e",
+      "sender": "impl-demo#12",
+      "at": "20261218T181000Z",
+      "body": "The drain line now has the card's wording, from the next release.",
+      "outcome": true
+    }
+  ],
+  "seq": 41
+}
