@@ -10,7 +10,8 @@ pub(super) fn lands() -> Dispatch {
 /// The repositories' rows, with these settings of v2's ways to land.
 fn lands_with(v2: Value) -> Dispatch {
     let mut gate = json!({"review_receipt":false,"tiers":{"3":{"review_receipt":true}},
-        "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"]});
+        "tier3_paths":["sensitive/"],"owner_bar":true,"signoff_paths":["design/"],
+        "units":{"repository":{"verdicts":["linux-x86_64"]}}});
     gate.as_object_mut()
         .unwrap()
         .extend(v2.as_object().unwrap().clone());

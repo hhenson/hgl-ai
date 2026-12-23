@@ -33,7 +33,7 @@ pub use dispatch::*;
 pub use evt::read_history;
 pub use review::{Candidate, ReviewDecision};
 pub use rotation::*;
-pub use tier::{Assessment, Bar, LandingSettings};
+pub use tier::{Area, Assessment, Bar, LandingSettings};
 pub use tuning::{Live, Tuning};
 pub use wake::{wakes, watch};
 pub use worker::*;

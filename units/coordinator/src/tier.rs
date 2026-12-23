@@ -5,7 +5,11 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{Error, IgnoredAny, MapAccess, Visitor},
 };
-use std::{collections::BTreeMap, fmt, num::NonZeroU64};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    num::NonZeroU64,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct LandingSettings {
@@ -101,8 +105,7 @@ struct Gate {
     _wait: Option<NonZeroU64>,
     #[serde(rename = "hosted")]
     _hosted: Option<Hosted>,
-    #[serde(rename = "units")]
-    _units: BTreeMap<String, Unit>,
+    units: BTreeMap<String, Unit>,
 }
 
 // Only an omitted field leaves the defaults unresolved. An explicit
@@ -136,10 +139,78 @@ enum Hosted {
 
 #[derive(Debug, Deserialize)]
 struct Unit {
-    #[serde(rename = "verdicts")]
-    _verdicts: Vec<Platform>,
+    verdicts: Vec<Platform>,
     #[serde(default, rename = "left_out")]
     _left_out: Vec<Platform>,
+    /// The prefixes that the row `repository` covers. Absent: every path that
+    /// no other target owns.
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+}
+
+/// The reserved targets, whose names no directory under `units/` has
+/// (contracts/README.md).
+const REPOSITORY: &str = "repository";
+const KIT: &str = "kit";
+const CONTRACTS: &str = "contracts";
+
+impl Gate {
+    /// The settings say that the repository has no `units/`.
+    fn whole(&self) -> bool {
+        self.units.len() == 1 && self.units.contains_key(REPOSITORY)
+    }
+
+    fn covers(&self, path: &str) -> bool {
+        self.units.get(REPOSITORY).is_some_and(|row| {
+            row.paths.as_ref().is_none_or(|listed| {
+                listed
+                    .iter()
+                    .any(|p| !p.is_empty() && path.starts_with(p.as_str()))
+            })
+        })
+    }
+
+    /// The target that owns a path, as the lander chooses the gate (`unit_of`
+    /// in units/lander/src/plan.rs).
+    fn target<'a>(&self, path: &'a str) -> Result<&'a str, String> {
+        if !self.whole() {
+            match path.split_once('/') {
+                Some(("units", rest)) => {
+                    if let Some((unit, _)) = rest.split_once('/') {
+                        if matches!(unit, REPOSITORY | KIT | CONTRACTS) {
+                            return Err(format!("a reserved name under units/: {path}"));
+                        }
+                        return Ok(unit);
+                    }
+                }
+                Some((top @ (KIT | CONTRACTS), _)) => return Ok(top),
+                _ => (),
+            }
+        }
+        if self.covers(path) {
+            Ok(REPOSITORY)
+        } else {
+            Err(format!("no gate covers {path}"))
+        }
+    }
+
+    /// Whether one row serves all these paths.
+    fn serves(&self, files: &[String]) -> Result<(), String> {
+        let mut targets = BTreeSet::new();
+        for path in files {
+            targets.insert(self.target(path)?);
+        }
+        let mut targets = targets.into_iter();
+        let target = targets.next().ok_or("the change touches no path")?;
+        if let Some(other) = targets.next() {
+            return Err(format!("the change needs two gates, {target} and {other}"));
+        }
+        let row = self.units.get(target);
+        if row.is_none_or(|row| row.verdicts.is_empty()) {
+            return Err(format!("the landing settings have no gate for {target}"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,6 +244,23 @@ pub struct Assessment {
     pub tier: u8,
     pub review_receipt: bool,
     pub bar: Option<Bar>,
+}
+
+/// What the change's paths and the owner's rows say of its gate.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Area {
+    /// It touches `contracts/`, so the designer reads it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contracts: bool,
+    /// Why no single gate serves it. Then nothing asks for its landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unserved: Option<String>,
+}
+
+impl Area {
+    pub(crate) fn plain(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 const TIER_LABELS: [(u8, &str); 3] = [(3, "tier-3"), (2, "tier-2"), (1, "tier-1")];
@@ -234,6 +322,20 @@ impl LandingSettings {
             .filter_map(|r| r.through_seq.map(NonZeroU64::get))
             .max()
     }
+    pub(crate) fn area(&self, repo: &str, files: &[String]) -> Area {
+        let Some(gate) = self.github.gate.get(repo) else {
+            return Area {
+                contracts: false,
+                unserved: Some("missing landing settings".into()),
+            };
+        };
+        let contract = |p: &String| p.split_once('/').is_some_and(|(top, _)| top == CONTRACTS);
+        Area {
+            contracts: !gate.whole() && files.iter().any(contract),
+            unserved: gate.serves(files).err(),
+        }
+    }
+
     pub(crate) fn for_routing(
         &self,
         repo: &str,
@@ -584,6 +686,54 @@ mod tests {
                 .for_routing("absent", &[], &[], &[], ordinary)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_area_has_one_gate_or_a_reason() {
+        use serde_json::{Value, json};
+        let row = json!({"verdicts":["linux-x86_64"]});
+        let area = |units: &Value, files: &[&str]| {
+            let settings: LandingSettings = serde_json::from_value(json!({
+                "github":{"gate":{"demo":{"tier3_paths":[],"units":units}}},
+                "landing":{"overriders":[]}
+            }))
+            .unwrap();
+            let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+            settings.area("demo", &files)
+        };
+        let units = json!({"contracts":row,"tree":row,"none":{"verdicts":[]},
+            "repository":{"verdicts":["linux-x86_64"],"paths":["docs/"]}});
+        let cases: &[(&[&str], bool, Option<&str>)] = &[
+            (&["contracts/a", "contracts/b"], true, None),
+            (&["units/tree/a"], false, None),
+            (&["docs/a"], false, None),
+            // The name alone is no directory.
+            (&["contracts"], false, Some("no gate covers")),
+            (&[], false, Some("touches no path")),
+            (&["contracts/a", "units/tree/a"], true, Some("two gates")),
+            (&["contracts/a", "docs/a"], true, Some("two gates")),
+            (&["kit/a"], false, Some("no gate for kit")),
+            (&["units/other/a"], false, Some("no gate for other")),
+            (&["units/none/a"], false, Some("no gate for none")),
+            (&["units/contracts/a"], false, Some("reserved name")),
+            (&["src/a"], false, Some("no gate covers src/a")),
+        ];
+        for &(files, contracts, why) in cases {
+            let found = area(&units, files);
+            assert_eq!(found.contracts, contracts, "{files:?}");
+            let text = found.unserved.unwrap_or_default();
+            match why {
+                None => assert_eq!(text, "", "{files:?}"),
+                Some(why) => assert!(text.contains(why), "{files:?}: {text}"),
+            }
+        }
+        // Without a row for it, a contract change still needs its read.
+        for units in [json!({"tree":row}), json!({})] {
+            let found = area(&units, &["contracts/a"]);
+            assert!(found.contracts && found.unserved.is_some());
+        }
+        // A repository without units/ has one gate for every path.
+        assert!(area(&json!({"repository":row}), &["contracts/a", "src/b"]).plain());
     }
 
     #[test]

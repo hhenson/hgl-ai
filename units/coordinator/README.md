@@ -283,6 +283,54 @@ review that it did not count gives no such baseline. Only the lander proves
 Git carry. A configured architect
 outside the contributors can sign the current visit independently.
 
+### The designer's read of a contract
+
+A change to `contracts/`, in a repository with units, needs the designer's read
+before its last review, so before the only review of a one-stage path (#2693).
+It adapts `plan_item`, `review_note` and `decision_event` of
+`crates/gh/src/routing.rs` and `routing/events.rs` at `9fb8f993`. The control
+step is new. It is no reviewer kind and no receipt: it binds nobody and takes no
+place in N. Earlier stages and the signoff do not wait for it.
+
+Each visit of a head gets one `note.assign` to the designer's topic of the task,
+then one `forward` decision with the rule `contract-read` that names the note.
+The request is saved first, so a lost answer to either repeats neither. A new
+head or another pull request gets a new request, and what came of the old one
+counts no more. A change of the policy keeps the request.
+
+The read holds by two events of one bridge that is not revoked:
+
+- `evt.roles.done` of that topic, role `designer`, whose `about` has the task,
+  `pr`, `head` and `step` of the request. If it names a `note`, it is this one.
+- the clean end of the turn whose `notes` has the request's note, at a later
+  EVT place than the done.
+
+| The designer | Next |
+| --- | --- |
+| has not finished | wait |
+| sends `evt.roles.blocked` with the same `about` | `escalate` with its text, unless a later done of the same turn lifts it |
+| ends the turn without that done, or the turn fails | `escalate` |
+| is not configured, or not alone in its role | `escalate` |
+| wrote part of the change, by the bridge's turns that can write | `escalate` |
+
+Each `escalate` has the rule `contract-read` and goes out once the last review is
+due. No finding goes to the author by itself: a `blocked` can also say that the
+designer could not read. After one, only a new head gets a new request.
+
+A last review that was asked for before the read held does not count, and is
+asked for again. Its receipt can still take an earlier stage.
+
+### The area of a change
+
+The lander gives a change one gate, by the rows `units` of the landing settings.
+The coordinator applies the same rule to the whole comparison and asks for no
+landing if it finds no gate: no path, a path that no row covers, two targets, a
+reserved name under `units/`, or a target without a row that has platforms. One
+`escalate` with the rule `area-unserved` gives the reason once the change could
+land. `kit/` and `contracts/` are targets of their own, each served only by a row
+of its name. Add the row for `contracts` when the lander has that gate (#2695).
+The settings are read at the start, so restart the coordinator after a change.
+
 ## Send-backs
 
 Slice 4 adapts the findings branch, `plan_item`, `execute` and supersession

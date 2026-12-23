@@ -35,6 +35,61 @@ pub(crate) struct Unserved {
     pub paths: Vec<String>,
 }
 
+/// The designer's word on one step of this unit (#2693): done, or blocked.
+pub(crate) struct Said {
+    pub id: String,
+    pub seq: u64,
+    pub sender: String,
+    pub seat: Seat,
+    pub step: String,
+    /// The note, if it names that too.
+    pub note: Option<String>,
+    pub pr: u64,
+    pub head: String,
+    pub text: String,
+    /// The designer objects, or could not read the change.
+    pub objects: bool,
+}
+
+impl Said {
+    /// None if the message is not a designer topic's, or names no step, PR
+    /// and head: such words answer no request.
+    fn read(m: &Message, objects: bool) -> Result<Option<(Task, Self)>> {
+        let seat = m.env.seat_parts.as_ref().map(|p| p.seat.clone());
+        let (Some(seat @ Seat::Topic { .. }), Some(about)) = (seat, &m.env.about) else {
+            return Ok(None);
+        };
+        let (Some(step), Some(pr), Some(head)) = (&about.step, about.pr, &about.head) else {
+            return Ok(None);
+        };
+        if m.env.role.as_deref() != Some("designer") {
+            return Ok(None);
+        }
+        ensure!(
+            m.env.sender.strip_prefix("bridge.").is_some_and(is_host),
+            "designer's word from an unverified sender"
+        );
+        let task: Task = serde_json::from_value(json!(seat))?;
+        ensure!(
+            about.repo.as_ref() == Some(&task.repo) && about.issue == Some(task.issue),
+            "designer's word for another task"
+        );
+        let said = Self {
+            id: m.env.id.clone(),
+            seq: m.place.seq,
+            sender: m.env.sender.clone(),
+            seat,
+            step: step.clone(),
+            note: about.note.clone(),
+            pr,
+            head: head.clone(),
+            text: m.body["text"].as_str().unwrap_or_default().to_owned(),
+            objects,
+        };
+        Ok(Some((task, said)))
+    }
+}
+
 pub(crate) enum Fact {
     Rules,
     Receipt(Task, Box<crate::proof::Seen>),
@@ -56,6 +111,8 @@ pub(crate) enum Fact {
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
+    /// The designer's answer to a contract read.
+    Said(Task, Box<Said>),
     WriterConflict(Task),
     // Whether either copy is an architect signoff, and each copy's PR and head.
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
@@ -89,6 +146,7 @@ impl Fact {
             | Self::Again(t)
             | Self::StepAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
+            Self::Said(t, _) => Some(t),
             Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules
             | Self::Allowance
@@ -496,6 +554,9 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 bridge && crate::schema::accepts("evt.roles.blocked.v1", b),
                 "invalid blocked event"
             );
+            if let Some((task, said)) = Said::read(m, true)? {
+                return Ok(Fact::Said(task, Box::new(said)));
+            }
             // A control seat's own words must never be escalated back to it.
             let Some(seat @ Seat::Worker { .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat)
             else {
@@ -511,7 +572,10 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 "missing text"
             );
             if b.get("for").is_none() && b.get("ask").is_none() {
-                return Ok(Fact::Other);
+                return Ok(match Said::read(m, false)? {
+                    Some((task, said)) => Fact::Said(task, Box::new(said)),
+                    None => Fact::Other,
+                });
             }
             let about = about()?;
             let ask = b["ask"]

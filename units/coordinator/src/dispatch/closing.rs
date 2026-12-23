@@ -48,6 +48,9 @@ struct End {
     binds: Vec<Asked>,
     // A send-back whose note may be out with no decision that names it.
     told: Option<routing::Order>,
+    // The same of a contract read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<routing::Order>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -383,6 +386,7 @@ impl Journal {
             recipients: Vec::new(),
             binds,
             told: row.routing.told().cloned(),
+            read: row.routing.untold_read().cloned(),
         };
         for (key, doc) in keyed(hub, SEATS).await? {
             if let Some(seat) = in_force(&key, &doc, &task)? {
@@ -471,6 +475,10 @@ impl Dispatch {
         // What was issued before the end is on record before it.
         self.hand_back(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
+            self.record_told(hub, &j.row.task, &order).await?;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.read.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
             *rev = j.save(hub, Some(*rev)).await?;
         }
