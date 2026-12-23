@@ -568,7 +568,7 @@ comes first and refuses both refs, or follows both.
   references that the forge recorded from any of its texts, and the history of
   the labels with who added and removed each. An issue that the PR closes counts
   like a named one, in whichever repository of the forge it is. The question need
-  not name it. Of each of these the length of the timeline and its last record
+  not name it. The order of the named issues and repeats do not count. Of each of these the length of the timeline and its last record
   count too. So anything new on one of them, of whatever kind, refuses an attempt
   from before it, and the lander asks again.
 - **Hub places:** stream, its creation time, subject and sequence for each
@@ -611,7 +611,13 @@ comes first and refuses both refs, or follows both.
   otherwise. So `renew` waits until that push has ended, and says which process
   it waits for. After `renew` no older attempt moves a ref. Run it where the
   forge's own process numbers are visible, not from outside its container.
-- **Mark:** only the lander can move it, always forward from the last one.
+- **Mark:** only the lander can move it, always forward from the last one. Nobody
+  else can push any ref at or below `refs/lander`: one could keep Git from making the
+  first mark. A ref left there from before the set-up goes with
+  `git -c core.hooksPath=/dev/null update-ref -d REF` in the repository.
+- **Packing:** `git gc` and `git pack-refs` pass, because they move no ref. If the
+  mark or `main` moves, or a ref is deleted, at the same moment, the hook can refuse
+  the pack. The next `gc` does it.
 - **Question** (`receiver-question.v1`): the lander pushes any object to
   `refs/lander/probe/<new id>` with the options `hgl-pr=N` and `hgl-issues=N,N`.
   The push is always refused. Its `hgl-receiver` line (`receiver-answer.v1`) gives
@@ -682,13 +688,17 @@ in `hub_wait`. If it does not, the log says so. No unit reads that event yet, so
 the operator has to look at the log or the stream.
 
 The file is read once for each hook that Git runs. A bad one keeps the last good
-settings, and `show` prints those in force. With neither, only pushes to the mark
+settings, and `show` prints those in force. With neither, only pushes to `refs/lander`
 and to the branch in `STATE/receiver.main` are refused. `init` and each new good
 file write that name. If it is gone too, every push to a branch is refused.
 The reason for a refusal reaches the lander from `pre-receive`. If a change comes
 after that check, it is certain only in the forge's log.
 
 Limits:
+- The identity holds over a restart only if the file system's number (`f_fsid`) does.
+  On ext4 it comes from the UUID. On XFS it is the device number, which can change
+  at a restart: every older attempt then "names another receiver", and the lander
+  has to ask again.
 - `contracts/receiver/hub.toml` defines the `receiver` identity and its rights. Each
   hub must also have its key deployed (`units/install/README.md`). Live landing stays
   closed until then.

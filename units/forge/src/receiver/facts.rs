@@ -286,11 +286,10 @@ impl Binding {
         let closing: Vec<Number> = db.rows(&format!(
             "SELECT DISTINCT issue_id AS n {closes} ORDER BY n;"
         ))?;
-        for issue in closing {
-            if !ids.contains(&issue.n) {
-                ids.push(issue.n);
-            }
-        }
+        ids.extend(closing.iter().map(|issue| issue.n));
+        // An attempt may name the issues in another order than its question.
+        ids.sort_unstable();
+        ids.dedup();
         let mut hash = Sha256::new();
         for query in [
             format!(
