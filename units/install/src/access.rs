@@ -274,7 +274,7 @@ impl<'a> Api<'a> {
         }
     }
 
-    fn send(&self, method: &str, path: &str, body: &Value) -> Result<()> {
+    pub fn send(&self, method: &str, path: &str, body: &Value) -> Result<()> {
         let (status, _) = self.call(method, path, Some(body))?;
         ensure!(
             (200..300).contains(&status),
@@ -1099,6 +1099,8 @@ mod tests {
         /// The administrators' names, and what the forge refuses.
         admins: RefCell<Vec<String>>,
         refuse: std::cell::Cell<&'static str>,
+        /// The tokens with the name of the go-live's: number, user and name.
+        tokens: RefCell<Vec<(u64, &'static str, &'static str)>>,
     }
 
     const TEMP: &str = "hgl-v3-tmp-1";
@@ -1186,6 +1188,12 @@ mod tests {
                 }
                 return Ok(Output::success(out));
             }
+            if cmd.program == "sqlite3" {
+                assert!(line.contains("glob 'hgl-v3-worker-*'") && line.contains("<> 'v3-worker'"));
+                let tokens = self.tokens.borrow();
+                let rows = tokens.iter().map(|(id, u, n)| format!("{id}\t{u}\t{n}\n"));
+                return Ok(Output::success(rows.collect::<String>()));
+            }
             if cmd.program != "curl" {
                 let word = |key: &str| {
                     let at = cmd.args.iter().position(|a| a == key).unwrap();
@@ -1216,6 +1224,16 @@ mod tests {
                 panic!("no request")
             };
             let text = std::str::from_utf8(text).unwrap();
+            if text.contains("request = \"DELETE\"") {
+                // The forge takes no token here.
+                assert!(text.contains("user = \"hgl-v3-tmp-1:pw\"") && !text.contains("token adm"));
+                let mut tokens = self.tokens.borrow_mut();
+                let path = |t: &(u64, &str, &str)| format!("/users/{}/tokens/{}\"", t.1, t.0);
+                let before = tokens.len();
+                tokens.retain(|t| refused == "revoke" || !text.contains(&path(t)));
+                let gone = tokens.len() < before;
+                return Ok(Output::success(if gone { "\n204" } else { "{}\n404" }));
+            }
             if text.contains("git-receive-pack") {
                 let url = "http://f/o/one.git/info/refs?service=git-receive-pack";
                 assert!(
@@ -1242,11 +1260,14 @@ mod tests {
     fn setup() -> (hgl_ai_kit::testing::hub_process::OwnedDir, Forge, Request) {
         let dir = hgl_ai_kit::testing::hub_process::OwnedDir::new("access").unwrap();
         let admin_token = dir.path().join("admin.token");
+        let database = dir.path().join("forge.db");
+        std::fs::write(&database, "").unwrap();
         let forge = Forge {
             users: Default::default(),
             members: RefCell::new([("v2".into(), "write".into())].into()),
             admins: RefCell::new(vec!["root1".into()]),
             refuse: Default::default(),
+            tokens: Default::default(),
             rule: RefCell::new(json!({
                 "enable_push": true, "enable_push_whitelist": true,
                 "push_whitelist_usernames": ["v2"], "required_approvals": 1,
@@ -1277,6 +1298,11 @@ mod tests {
                 ..user("v3-lander")
             },
             adaptor: user("v3-forge"),
+            worker: User {
+                writes: vec!["o/one".into()],
+                ..user("v3-worker")
+            },
+            database,
             feed_rows: 100,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
@@ -1305,10 +1331,12 @@ mod tests {
         let members = [
             "PUT /repos/o/one/collaborators/v3-lander",
             "PUT /repos/o/one/collaborators/v3-forge",
+            "PUT /repos/o/one/collaborators/v3-worker",
         ];
         assert_eq!(go(Step::Users), members);
         assert_eq!(forge.members.borrow()["v3-lander"], "write");
         assert_eq!(forge.members.borrow()["v3-forge"], "read");
+        assert_eq!(forge.members.borrow()["v3-worker"], "write");
         assert_eq!(go(Step::Users), Vec::<String>::new());
         assert_eq!(go(Step::Hook), ["POST /repos/o/one/hooks"]);
         assert_eq!(go(Step::Hook), ["PATCH /repos/o/one/hooks/5"]);
@@ -1337,8 +1365,10 @@ mod tests {
         at(&r, Step::Allow).unwrap();
         let mut elsewhere = r.clone();
         elsewhere.lander.repositories.clear();
+        elsewhere.worker.repositories.clear();
+        elsewhere.worker.writes.clear();
         at(&elsewhere, Step::Check).unwrap();
-        elsewhere.adaptor.writes = vec!["o/one".into()];
+        elsewhere.worker = r.worker.clone();
         let on = "enable_merge_whitelist";
         for (key, value, why) in [
             (on, json!(false), "has no merge whitelist"),
@@ -1347,6 +1377,16 @@ mod tests {
                 "merge_whitelist_usernames",
                 json!(["v2", "V3-Forge"]),
                 "names v3-forge",
+            ),
+            (
+                "merge_whitelist_usernames",
+                json!(["v2", "V3-Worker"]),
+                "names v3-worker, which must not merge",
+            ),
+            (
+                "push_whitelist_usernames",
+                json!(["v2", "V3-Worker"]),
+                "names v3-worker, which must not push it",
             ),
         ] {
             let whole = forge.rule.borrow().clone();
@@ -1364,6 +1404,46 @@ mod tests {
             forge.rule.replace(whole);
         }
         at(&elsewhere, Step::Check).unwrap();
+    }
+
+    #[test]
+    fn the_earlier_tokens_of_the_workers_go_and_no_other() {
+        let (_dir, forge, r) = setup();
+        let at = |step: Step| {
+            crate::MESSAGES.set(Some(vec![]));
+            let done = Request { step, ..r.clone() }.run(&forge);
+            let said = crate::MESSAGES.take().unwrap().join("\n");
+            assert!(!said.contains("'pw'"), "{said}");
+            done.map(|()| said).map_err(|e| format!("{e:#}"))
+        };
+        let file = || std::fs::read_to_string(&r.admin_token).unwrap();
+        // With none to remove, the administrator's password is not kept.
+        assert_eq!(file(), "hgl-v3-tmp-1\nadmintoken\n");
+        assert_eq!(at(Step::Retire).unwrap(), "");
+        let old = [
+            (4, "hgl-bot", "hgl-v3-worker-20261223"),
+            (9, "hgl-bot", "hgl-v3-worker-20261224"),
+        ];
+        forge.tokens.borrow_mut().extend(old);
+        let why = at(Step::Retire).unwrap_err();
+        assert!(why.contains("came during this run"), "{why}");
+        at(Step::Close).unwrap();
+        at(Step::Open).unwrap();
+        assert_eq!(file(), "hgl-v3-tmp-1\nadmintoken\npw\n");
+        let said = at(Step::Check).unwrap();
+        assert!(said.contains("hgl-v3-worker-20261223 of hgl-bot will be removed"));
+        assert_eq!(forge.tokens.borrow().len(), 2);
+        forge.refuse.set("revoke");
+        assert!(at(Step::Retire).unwrap_err().contains("answered 404"));
+        forge.refuse.set("");
+        let said = at(Step::Retire).unwrap();
+        for (_, user, name) in old {
+            assert!(said.contains(&format!("removed the token {name} of {user}")));
+        }
+        assert!(forge.tokens.borrow().is_empty());
+        assert_eq!(at(Step::Retire).unwrap(), "");
+        at(Step::Close).unwrap();
+        assert!(!r.admin_token.exists());
     }
 
     #[test]
@@ -1446,7 +1526,7 @@ mod tests {
         let lacks = |r: &Request, own: u16, issue_: u16, branch_: u16| {
             let says = [("GET /user", own), (issue, issue_), (branch, branch_)];
             let forge = Token(says.into(), "V3-Forge");
-            let said = r.lacks(&forge, "tok9\n");
+            let said = r.lacks(&forge, &r.adaptor, "tok9\n");
             said.map(|l| l.join(",")).map_err(|e| format!("{e:#}"))
         };
         assert_eq!(lacks(&r, 200, 422, 422).unwrap(), "");
@@ -1460,9 +1540,12 @@ mod tests {
             assert!(why.contains("the forge answered"), "{why}");
         }
         let other = Token([("GET /user", 200)].into(), "v3-lander");
-        let why = r.lacks(&other, "tok9").unwrap_err().to_string();
+        let why = r.lacks(&other, &r.adaptor, "tok9").unwrap_err().to_string();
         assert!(why.contains("another user's token"), "{why}");
-        let why = r.lacks(&other, "no token\n").unwrap_err().to_string();
+        let why = r
+            .lacks(&other, &r.adaptor, "no token\n")
+            .unwrap_err()
+            .to_string();
         assert!(why.contains("holds no token"), "{why}");
 
         r.adaptor.scopes = "read:user,read:issue,read:repository".into();
@@ -1473,7 +1556,21 @@ mod tests {
             ("GET /repos/o/none", 403),
         ];
         let said = Token(reads.into(), "v3-forge");
-        assert_eq!(r.lacks(&said, "tok9").unwrap(), ["read:repository"]);
+        assert_eq!(
+            r.lacks(&said, &r.adaptor, "tok9").unwrap(),
+            ["read:repository"]
+        );
+
+        // The workers' token may not even ask who it is.
+        r.worker.scopes = "write:repository".into();
+        for (own, branch_, wants) in [
+            (403, 422, &[][..]),
+            (403, 403, &["write:repository"]),
+            (401, 500, &["write:repository"]),
+        ] {
+            let says = Token([("GET /user", own), (branch, branch_)].into(), "");
+            assert_eq!(r.lacks(&says, &r.worker, "tok9").unwrap(), wants, "{own}");
+        }
     }
 
     /// The activity of one repository, newest first: row, kind and account. The
@@ -1679,7 +1776,13 @@ mod tests {
         forge.users.borrow_mut().clear();
         let mut one = r.clone();
         one.adaptor.name = "V3-Lander".into();
-        assert!(refused(&one).contains("two users"));
+        assert!(refused(&one).contains("three users"));
+        let mut one = r.clone();
+        one.worker.name = "V3-Forge".into();
+        assert!(refused(&one).contains("three users"));
+        let mut reads = r.clone();
+        reads.worker.repositories.push("o/none".into());
+        assert!(refused(&reads).contains("has no o/none, which builds read"));
         forge.rule.borrow_mut()["enable_push_whitelist"] = false.into();
         assert!(refused(&r).contains("names no users"));
         forge.rule.replace(Value::Null);

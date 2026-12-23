@@ -788,6 +788,20 @@ esac
         let mut early = forge.request.clone();
         (early.lander, early.credential) = ("nobody".into(), None);
         run(&early).await.unwrap();
+        // The workers' user, once it is made: its branches pass, and it may
+        // never be one of those who push main.
+        database(
+            &forge.request.database,
+            "insert into user values (7, 'work', 1, 0)",
+        );
+        let stops =
+            |id: i64| move |r: &mut Request| drop(r.settings.insert("stops".into(), id.into()));
+        let why = forge.refused(stops(7)).await;
+        assert!(why.contains("would stop the v3 workers' push"), "{why}");
+        let why = forge.refused(|r| r.worker = "v2".into()).await;
+        assert!(why.contains("lets the v3 workers' user push main"), "{why}");
+        early.worker = "work".into();
+        run(&early).await.unwrap();
         // A receiver that would stop v2's own pushes, tried before it is on.
         let why = forge
             .refused(|r| drop(r.settings.insert("stops".into(), 2.into())))

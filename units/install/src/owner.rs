@@ -1840,6 +1840,8 @@ mod tests {
         unseen: Cell<&'static str>,
         /// What the forge says that the adaptor's stored token lacks.
         lacks: Cell<&'static [&'static str]>,
+        /// The same of the workers' token.
+        cannot_push: Cell<bool>,
         /// How often the forge started, and starts that fail.
         starts: Cell<u32>,
         failing: Cell<u32>,
@@ -1873,7 +1875,7 @@ mod tests {
                 Input::Secret(b) => String::from_utf8(b.clone()).unwrap(),
                 _ => String::new(),
             };
-            for secret in [KEY, "tok1", "tok2"] {
+            for secret in [KEY, "tok1", "tok2", "tok3"] {
                 assert!(!line.contains(secret), "a secret on a command line");
             }
             if let Some(rest) = line.strip_prefix("nsenter --target ") {
@@ -1923,6 +1925,35 @@ mod tests {
                 if !refused && asks("feed") {
                     self.ran.borrow_mut().push((words.clone(), input));
                     let said = serde_json::json!({"ok": true, "messages": [self.unseen.get()]});
+                    return Ok(Output::success(said.to_string()));
+                }
+                if !refused && first == "git-login" {
+                    let login: Login = serde_json::from_str(&input).unwrap();
+                    let path = words.split(' ').nth(1).unwrap().to_owned();
+                    let mut kept = self.kept.borrow_mut();
+                    let mut said = vec![];
+                    if last != "--keep" {
+                        assert!(login.token.is_none());
+                        let old = kept.get(&path).and_then(|l| l.split_once(':'));
+                        said.extend(old.map(|(user, _)| user.to_owned()));
+                    } else if let Some(token) = login.token {
+                        kept.insert(path, format!("{}:{token}", login.user));
+                        self.cannot_push.set(false);
+                        said.push("kept".into());
+                    }
+                    drop(kept);
+                    let words = words.replace(" /home/svc/.config/hgl-v3/worker.git", "");
+                    self.ran.borrow_mut().push((words, input));
+                    let said = serde_json::json!({"ok": true, "messages": said});
+                    return Ok(Output::success(said.to_string()));
+                }
+                if !refused && first == "token-lacks" && last == "--git" {
+                    self.ran.borrow_mut().push((words.clone(), input));
+                    let said: &[&str] = match self.cannot_push.get() {
+                        true => &["write:repository"],
+                        false => &[],
+                    };
+                    let said = serde_json::json!({"ok": true, "messages": said});
                     return Ok(Output::success(said.to_string()));
                 }
                 if !refused && first == "token-lacks" {
@@ -1989,6 +2020,8 @@ mod tests {
                 Output::success("tok1\n")
             } else if line.contains(" install token v3-forge ") {
                 Output::success("tok2\n")
+            } else if line.contains(" install token v3-worker ") {
+                Output::success("tok3\n")
             } else if line.contains(" /usr/bin/cat ") {
                 Output::success(self.kept.borrow()[last].clone())
             } else {
@@ -2022,6 +2055,7 @@ mod tests {
                 applied: Default::default(),
                 unseen: Cell::new("all seen"),
                 lacks: Default::default(),
+                cannot_push: Default::default(),
                 starts: Default::default(),
                 failing: Default::default(),
                 busy: Default::default(),
@@ -2255,7 +2289,8 @@ mod tests {
                     "systemctl" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "token" => l.split(' ').take(2).collect::<Vec<_>>().join(" "),
                     "secret" => l.replace("/home/svc/s/", ""),
-                    "hub" | "start" | "stop" => l.to_owned(),
+                    "hub" | "start" | "stop" | "git-login" => l.to_owned(),
+                    "token-lacks" if l.ends_with(" --git") => "token-lacks --git".into(),
                     "runuser" => "read secret".into(),
                     _ => word.to_owned(),
                 }
@@ -2272,8 +2307,9 @@ mod tests {
         }
     }
 
-    const CHECKS: [&str; 11] = [
+    const CHECKS: [&str; 12] = [
         "getent",
+        "git-login",
         "profile",
         "prepare",
         "verify",
@@ -2298,7 +2334,7 @@ mod tests {
     fn every_check_comes_first_and_a_second_run_makes_nothing_new() {
         let host = Host::new();
         // Only a run that stops the hub asks whether a service uses it.
-        let (before, after) = CHECKS.split_at(6);
+        let (before, after) = CHECKS.split_at(7);
         let first: Vec<&str> = before
             .iter()
             .chain(&["hub free"])
@@ -2315,6 +2351,10 @@ mod tests {
                 "token v3-forge",
                 "secret forge.token",
                 "secret hook.secret",
+                "token v3-worker",
+                "git-login --keep",
+                "token-lacks --git",
+                "access Retire",
                 "read secret",
                 "access Hook",
                 "stage",
@@ -2355,12 +2395,19 @@ mod tests {
             let mut all = ran.iter().filter(|(l, _)| l == word);
             all.nth(n).unwrap().1.clone()
         };
-        let hook: access::Request = serde_json::from_str(&input("access", 5)).unwrap();
+        let hook: access::Request = serde_json::from_str(&input("access", 6)).unwrap();
         let secret = kept["/home/svc/s/hook.secret"].trim_end();
         assert_eq!(hook.hook.secret.as_deref(), Some(secret));
         // Each token has its own user, and only the rights that it needs.
         assert_eq!(hook.lander.scopes, "write:repository");
         assert_eq!(hook.adaptor.scopes, ADAPTOR_READS);
+        assert_eq!(hook.worker.scopes, "write:repository");
+        assert_eq!(hook.worker.writes, hook.lander.repositories);
+        assert_eq!(hook.database, Path::new("/f/data/f.db"));
+        assert_eq!(
+            kept["/home/svc/.config/hgl-v3/worker.git"],
+            "v3-worker:tok3"
+        );
         assert_eq!(
             (hook.api.as_str(), hook.main.as_str()),
             ("http://127.0.0.1:3/api/v1", "main")
@@ -2369,7 +2416,16 @@ mod tests {
         assert_eq!(on.credential.as_deref(), Some(KEY));
         assert_eq!(on.state, Path::new("/f/data/hgl-receiver"));
         assert!(on.program.starts_with(LIBEXEC));
-        assert!(input("stage", 0).contains("/etc/hgl-v3/landing.toml"));
+        let stage: toml::Table = toml::from_str(&input("stage", 0)).unwrap();
+        let landing = stage["landing"]["path"].as_str();
+        assert_eq!(landing, Some("/etc/hgl-v3/landing.toml"));
+        let worker: Worker = stage["worker"].clone().try_into().unwrap();
+        assert_eq!(worker.user, "v3-worker");
+        assert_eq!(
+            worker.file,
+            Path::new("/home/svc/.config/hgl-v3/worker.git")
+        );
+        assert_eq!((worker.writes, worker.reads), (hook.worker.writes, vec![]));
 
         let again: Vec<&str> = CHECKS
             .into_iter()
@@ -2378,6 +2434,9 @@ mod tests {
                 "access Users",
                 "access Feed",
                 "token-lacks",
+                "token-lacks --git",
+                "git-login --keep",
+                "access Retire",
                 "read secret",
                 "access Hook",
                 "stage",
@@ -2508,6 +2567,64 @@ mod tests {
             ready(rows);
             assert!(host.run().unwrap_err().contains(reason), "{reason}");
         }
+    }
+
+    #[test]
+    fn the_workers_get_a_user_of_their_own_and_the_earlier_login_goes_last() {
+        let host = Host::new();
+        let file = "/home/svc/.config/hgl-v3/worker.git";
+        let hold = |login: &str| host.kept.borrow_mut().insert(file.into(), login.into());
+        hold("hgl-bot:old");
+        let steps = host.run().unwrap();
+        let at = |step: &str| steps.iter().position(|s| s == step).unwrap();
+        // Its rights, its token, Git's login and the proof of it, then the old token.
+        let order = [
+            "access Users",
+            "token v3-worker",
+            "git-login --keep",
+            "token-lacks --git",
+            "access Retire",
+        ];
+        assert!(order.windows(2).all(|two| at(two[0]) < at(two[1])));
+        assert_eq!(host.kept.borrow()[file], "v3-worker:tok3");
+
+        // A token that the forge takes no longer gives way to a new one.
+        hold("v3-worker:lost");
+        host.cannot_push.set(true);
+        assert!(host.run().unwrap().contains(&"token v3-worker".into()));
+        assert_eq!(host.kept.borrow()[file], "v3-worker:tok3");
+
+        // Without a login that works, the earlier token stays.
+        hold("hgl-bot:old");
+        for step in [
+            "install token v3-worker",
+            "worker.git --keep",
+            "worker.git --git",
+        ] {
+            host.refuse.replace(Some(step));
+            host.run().unwrap_err();
+            assert!(!host.steps().contains(&"access Retire".into()), "{step}");
+        }
+        host.refuse.replace(None);
+
+        // It also writes where v3 does not land yet, and reads what builds need.
+        host.plan(|t| {
+            let forge = t["program"]["forge"]["settings"].as_table_mut().unwrap();
+            forge.insert("repositories".into(), vec!["hgl-ai", "std"].into());
+            forge.extend::<toml::Table>(toml::from_str("[[ready]]\nrepo = 'std'").unwrap());
+            let reads = "worker_reads = ['o/std', 'p/core']";
+            t.insert(
+                "forge".into(),
+                toml::Value::Table(toml::from_str(reads).unwrap()),
+            );
+        });
+        host.run().unwrap();
+        let ran = host.ran.borrow();
+        let stage = &ran.iter().find(|(l, _)| l == "stage").unwrap().1;
+        let stage: toml::Table = toml::from_str(stage).unwrap();
+        let worker: Worker = stage["worker"].clone().try_into().unwrap();
+        assert_eq!(worker.writes, ["o/hgl-ai", "o/std"]);
+        assert_eq!(worker.reads, ["p/core"]);
     }
 
     #[test]
@@ -2734,6 +2851,7 @@ mod tests {
             "install prepare",
             "install first-event",
             "install admission",
+            "install git-login",
             "install hub free",
             "systemctl",
             "install access",
@@ -2763,7 +2881,7 @@ mod tests {
         );
         host.ini("loopback");
         type Change = fn(&mut toml::Table);
-        let bad: [(&str, Change); 10] = [
+        let bad: [(&str, Change); 13] = [
             ("not the reviewed file", |t| {
                 t["landing"]["sha256"] = "0".into();
             }),
@@ -2781,6 +2899,18 @@ mod tests {
             }),
             ("must be under /home/svc", |t| {
                 t["program"]["forge"]["settings"]["token_file"] = "~/../x".into();
+            }),
+            ("forge.worker_file must be under", |t| {
+                let forge = toml::from_str("worker_file = '/etc/x'").unwrap();
+                t.insert("forge".into(), toml::Value::Table(forge));
+            }),
+            ("secret files are the same", |t| {
+                let forge = toml::from_str("worker_file = '~/s/hook.secret'").unwrap();
+                t.insert("forge".into(), toml::Value::Table(forge));
+            }),
+            ("is no owner/name", |t| {
+                let forge = toml::from_str("worker_reads = ['core']").unwrap();
+                t.insert("forge".into(), toml::Value::Table(forge));
             }),
             ("names no rules", |t| {
                 t["program"].as_table_mut().unwrap().remove("rules");
@@ -2958,6 +3088,8 @@ mod tests {
             "install apply",
             "install token v3-forge",
             "secret /home/svc/s/forge.token",
+            "install token v3-worker",
+            "worker.git --keep",
             "install stage",
             "install receiver-key",
             "install start",
@@ -2984,7 +3116,7 @@ mod tests {
         // Made once only, whichever run got that far.
         let kept = host.kept.borrow().clone();
         host.run().unwrap();
-        assert_eq!((kept.len(), &kept), (3, &*host.kept.borrow()));
+        assert_eq!((kept.len(), &kept), (4, &*host.kept.borrow()));
 
         // Other landing rules that are already in force are never replaced.
         let policy = host.file("base/etc/hgl-v3/landing.toml");
