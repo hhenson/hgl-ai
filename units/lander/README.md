@@ -165,10 +165,10 @@ No ask, label or result adds to it or takes from it.
 
 - **Platforms** are the `verdicts` of each target's own row, and a row that is too short
   lets nothing land. `kit` and `contracts` need `linux-x86_64` and `macos-arm64`. A unit
-  needs each platform that both its `unit.toml` on main and the repository's own
-  `verdicts` name. Of a unit that is new, its own `unit.toml` counts. If one is lacking,
-  line 1 `fails` with the row and the platform, and the ask waits. A row with `left_out` is
-  refused, as before.
+  needs each platform that the repository's own `verdicts` name and its `unit.toml` too,
+  on main or in the merge: a change drops none, and one that it adds counts at once. If
+  one is lacking, line 1 `fails` with the row and the platform, and the ask waits. A row
+  with `left_out` is refused, as before.
 - **Inventory**, for `kit`: each unit has `unit.toml`, `recipe.toml` and `tests.toml`, and
   the rows name exactly the units of the tree. If not, line 1 `fails` with the unit's name,
   no build is asked for and the ask waits. A change that adds or removes a unit or one of
@@ -187,17 +187,35 @@ No ask, label or result adds to it or takes from it.
 
 **The designer's read** (`src/contract_read.rs`, by the coordinator's rules of #2693). The
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
-rule `contract-read` for the PR and head names the designer and the note. That designer's
-topic of the task sent `evt.roles.done` with the PR, the head and the decision's ID as
-`step`, and its turn that took that note in ended clean later on the same bridge. A
-later `evt.roles.blocked` or a turn of the designer that could write undoes it. Until it
-holds, line 1 is `missing` and no gate is asked for. A review whose turn did not start
-after that end cannot take the last stage. Where the settings waive the review, the read
-is needed all the same. An attempt binds these event kinds too then.
+rule `contract-read` for the PR and head names the designer and the note. Until the read
+holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
+
+- The decision is of this visit, and its `trigger` is no earlier than the push that brought
+  the branch back to this head, if it ever left. One that puts an older note on record does
+  not count.
+- The designer is the only one that `doc.rules` names now.
+- That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
+  decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
+  (`for`, `ask`) is none.
+- It came between the start and the clean end of one turn, on one bridge, that took the
+  note in and could not write (`can_write` false).
+- That bridge is not revoked, or only through a place before the `trigger`.
+
+A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
+
+A review takes the last stage only if it was asked for after that end. The turn that took
+the receipt's request in names the note, and the coordinator's `review` decision for that
+note has to be later than the end: it goes out before its note. Of a request made again
+(`asked`) the note is first, so the request that it repeats has to be later. If no decision
+shows the order, the review does not count. The copy of the events has `review` decisions
+only from this version on. Where the settings waive the review, the read is needed all the
+same. An attempt binds these event kinds too then.
 
 **Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
 until it can pack them (#2689), and no role can send the designer's read
-(`units/coordinator/README.md`). With a row, an ask would end or wait for good.
+(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
+either, and its own check does without: until both change, a done by the words of that note
+is held here. With a row, an ask would end or wait for good.
 
 ### A review that the settings waive
 

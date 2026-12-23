@@ -810,7 +810,7 @@ impl<'a> Search<'a> {
         }
         let last = self.path.stage.last();
         if last.is_some_and(|s| s.id == stage.id) && self.change.early.contains(&r.seq) {
-            return Some("not begun after the designer's read".into());
+            return Some("not asked for after the designer's read".into());
         }
         // First, so that a missing review shows that it needs another family.
         if !stage.writer_family_counts
