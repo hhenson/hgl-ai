@@ -1337,3 +1337,74 @@ async fn a_credential_is_the_identity_the_hub_knows_its_key_as() {
     let hub = NatsHub::connect_with(f.hub.url(), f.hub.credential("stamp"), clock).await;
     assert_eq!(hub.unwrap().identity(), "stamp");
 }
+
+/// Does nothing but run.
+struct Runs;
+impl hgl_ai_kit::Unit for Runs {}
+
+/// Two units on a real hub state that they run, and a unit that consumes `alive.v1` reads
+/// both records as they move on, and no other document of theirs (hgl-ai#3889).
+#[tokio::test]
+async fn a_consumer_of_alive_reads_every_units_sign_and_nothing_else() {
+    let toml = |name: &str, consumes: &str| {
+        let text = format!("name = \"{name}\"\nconsumes = [{consumes}]\n");
+        (format!("units/{name}/unit.toml"), text)
+    };
+    let units = [
+        unit("one", ""),
+        unit("two", "per_host = true\n"),
+        unit("page", ""),
+    ];
+    let files = [
+        toml("one", ""),
+        toml("two", ""),
+        toml("page", "\"alive.v1\""),
+    ];
+    let layout = layout(&units).with_units(&files).unwrap();
+    let hub = LaidOut::start(&layout, &["one", "two.host-b", "page"]).await;
+    let clock = ScriptedClock::at_epoch();
+    let as_ = async |id: &str| -> Arc<dyn Hub> {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        let hub: Arc<dyn Hub> = Arc::new(hub.connect(id, c).await.unwrap());
+        hub
+    };
+    let dir = OwnedDir::new("kit-alive").unwrap();
+    let file = dir.path().join("host.toml");
+    let page = as_("page").await;
+    let mut running = Vec::new();
+    let mut watched = Vec::new();
+    for (name, identity, host) in [("one", "one", "host-a"), ("two", "two.host-b", "host-b")] {
+        let own = as_(identity).await;
+        let secret = format!("doc.{name}.secret");
+        own.doc_create(&secret, json!(1)).await.unwrap();
+        let mut signs = page
+            .doc_watch_all(&format!("doc.{name}.alive."))
+            .await
+            .unwrap();
+        let service = hgl_ai_kit::Service::new(name, "0.1.0", own)
+            .boot(clock.now(), Some(host))
+            .host_file(&file);
+        running.push(service.start(Runs).await.unwrap());
+        let sign = signs.next().await.unwrap().unwrap();
+        assert_eq!(sign.name, format!("doc.{name}.alive.{host}"));
+        assert_eq!(sign.value["at"], "20261218T000000Z");
+        watched.push((sign.name, signs));
+
+        let denied = page.doc_get(&secret).await;
+        assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
+        let all = page.doc_watch_all(&format!("doc.{name}.")).await;
+        assert!(matches!(all, Err(HubError::Denied { .. })));
+    }
+    let denied = as_("one").await.doc_get("doc.two.alive.host-b").await;
+    assert!(matches!(denied, Err(HubError::Denied { .. })), "{denied:?}");
+
+    // One stops: its sign stays as it was, and the other's moves on.
+    running.remove(0).stop().await.unwrap();
+    clock.advance(chrono::Duration::seconds(60));
+    let (name, signs) = &mut watched[1];
+    let sign = signs.next().await.unwrap().unwrap();
+    assert_eq!(sign.value["at"], "20261218T000100Z", "{name}");
+    let stopped = page.doc_get(&watched[0].0).await.unwrap().unwrap();
+    assert_eq!(stopped.value["at"], "20261218T000000Z");
+    running.remove(0).stop().await.unwrap();
+}
