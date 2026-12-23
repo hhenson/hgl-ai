@@ -7,7 +7,7 @@ mod review;
 
 use super::*;
 use futures::FutureExt;
-use hgl_ai_kit::{Draft, Place, ScriptedClock, State, hub::memory::MemoryHub};
+use hgl_ai_kit::{Clock, Draft, Place, ScriptedClock, State, hub::memory::MemoryHub};
 use serde_json::{Value, json};
 
 fn fixture() -> (MemoryHub, Ctx) {
