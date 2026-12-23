@@ -545,6 +545,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         ("evt.bridge.turn", 2) => {
             ensure!(bridge, "invalid turn sender");
             turn(b)?;
+            // The deputy answers the owner. Its turn can name the task that
+            // the thread is about, yet is no work on it. One that claims to
+            // write goes on, so that the task's writers refuse it.
+            if b["role"] == "deputy" && b["can_write"] != true && b["phase"] != "round-end-done" {
+                return Ok(Fact::Other);
+            }
             match crate::cap::turn_task(b) {
                 Ok(task) => {
                     if b["can_write"] == true || b["phase"] == "round-end-done" {
