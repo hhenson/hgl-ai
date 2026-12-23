@@ -12,9 +12,14 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    path::PathBuf,
     process::{Child, Command},
     sync::Arc,
 };
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
 
 struct Daemon(Child);
 impl Drop for Daemon {
@@ -25,13 +30,34 @@ impl Drop for Daemon {
 }
 
 fn example(name: &str) -> Value {
-    serde_json::from_slice(&fs::read(format!("../../contracts/{name}.json")).unwrap()).unwrap()
+    serde_json::from_str(&CONTRACTS[&format!("{name}.json")]).unwrap()
+}
+
+fn layout() -> Layout {
+    let hubs = CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.ends_with("/hub.toml"));
+    let hubs: Vec<_> = hubs
+        .map(|(name, text)| (name.clone(), text.clone()))
+        .collect();
+    Layout::from_files(&hubs).unwrap()
+}
+
+/// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        dir.with_file_name("bin").join("hgl-ai-rules")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-rules").into()
+    }
 }
 
 #[tokio::test]
 async fn startup_refuses_a_legacy_review_plan_before_and_after_the_bucket_write() {
     use hgl_ai_rules::{RULES, start};
-    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let layout = layout();
     let live = LaidOut::start(&layout, &["rules", "lander"]).await;
     let writer = live.connect("rules", Arc::new(UtcClock)).await.unwrap();
     let reader = live.connect("lander", Arc::new(UtcClock)).await.unwrap();
@@ -92,7 +118,7 @@ async fn startup_refuses_a_legacy_review_plan_before_and_after_the_bucket_write(
 #[tokio::test]
 async fn operator_can_replace_settled_legacy_review_after_startup() {
     use hgl_ai_rules::{RULES, command::run, runbook::revision_key, start};
-    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let layout = layout();
     let live = LaidOut::start(
         &layout,
         &["rules", "operator", "lander", "scheduler", "bridge.host-a"],
@@ -170,7 +196,7 @@ async fn operator_can_replace_settled_legacy_review_after_startup() {
 
 #[tokio::test]
 async fn hold_commands_and_review_history() {
-    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let layout = layout();
     let live = LaidOut::start(
         &layout,
         &[
@@ -198,7 +224,7 @@ async fn hold_commands_and_review_history() {
         .unwrap();
     }
     let binary = |who: &str| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-rules"));
+        let mut cmd = Command::new(program());
         cmd.env("HGL_AI_HOST_FILE", dir.path().join(who));
         cmd
     };
