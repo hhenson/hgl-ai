@@ -48,7 +48,11 @@ impl command::Command for Coordinator {
                     return Ok(command::Done::new(serde_json::Value::Null, ""));
                 };
                 let hub = connect(&reader(&path)?).await?;
-                why::why(&hub, &task).await
+                let (done, beside) = why::why(&hub, &task).await?;
+                for line in beside {
+                    eprintln!("coordinator: {line}");
+                }
+                Ok(done)
             })
     }
 }

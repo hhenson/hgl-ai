@@ -12,6 +12,8 @@ const REVIEW: &str = "coordinator/evt.coordinator.decision.v2.examples/ok/review
 struct Why {
     hub: Arc<dyn Hub>,
     runtime: tokio::runtime::Runtime,
+    /// What the program says on standard error beside the last result.
+    beside: std::cell::RefCell<Vec<String>>,
 }
 
 impl command::Command for Why {
@@ -31,7 +33,10 @@ impl command::Command for Why {
             }
             .into());
         }
-        self.runtime.block_on(why::why(self.hub.as_ref(), &task))
+        let read = why::why(self.hub.as_ref(), &task);
+        let (done, beside) = self.runtime.block_on(read)?;
+        self.beside.replace(beside);
+        Ok(done)
     }
 }
 
@@ -52,7 +57,11 @@ impl Rig {
         let hub = player.connect("coordinator");
         Self {
             player,
-            cmd: Why { hub, runtime },
+            cmd: Why {
+                hub,
+                runtime,
+                beside: Default::default(),
+            },
         }
     }
 
@@ -247,6 +256,10 @@ fn an_unknown_or_malformed_task_fails_and_a_lost_decision_hides_no_other() {
         reasons(&rig.json("hgl-ai#2385")),
         ["rules r8: kept", "rules r8: after the gap"]
     );
+    assert_eq!(
+        *rig.cmd.beside.borrow(),
+        ["decision d-1 at EVT/1 is no longer on the hub"]
+    );
 
     // A rebuild leaves such a document where the task has gone.
     let gone = json!({"repo":"hgl-ai","issue":2387,"rows":[],"withdrawn":true,
@@ -272,9 +285,61 @@ fn an_unknown_or_malformed_task_fails_and_a_lost_decision_hides_no_other() {
         &["why", "hgl-ai#2385", "--all"],
         &["why", "hgl-ai#2385", "hgl-ai#2386"],
         &["how", "hgl-ai#2385"],
+        // The front passes a bare group on. It asks nothing and starts nothing.
+        &["coordinator"],
+        &["coordinator", "serve"],
     ] {
         let (code, out, err) = rig.ask(args);
         assert_eq!((code, out.as_str()), (1, ""), "{args:?}");
         assert!(err.contains("why REPO#N"), "{args:?}: {err}");
     }
+}
+
+#[test]
+fn only_the_launchers_words_start_the_service() {
+    let asked = |args: &[&str]| {
+        why::asked(&command::Ctx {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            ..Default::default()
+        })
+    };
+    let service: [&[&str]; 2] = [&[], &["serve"]];
+    for args in service {
+        assert!(asked(args).unwrap().is_none(), "{args:?}");
+    }
+    for args in [&["coordinator"][..], &["coordinator", "serve"]] {
+        assert!(asked(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn an_unreadable_decision_is_named_and_hides_no_other() {
+    let rig = Rig::new();
+    let broken = || rig.player.hub.inject(DECISION, b"{}".to_vec());
+    let kept = rig.event(&decision("d-1", 2385, "rules r7: kept"));
+    let mut named = kept.clone();
+    named.env.id = "d-2".into();
+    named.place = broken();
+    rig.timeline(2385, &[&kept, &named]);
+    // After the fold: one of nobody knows which task, one that breaks its
+    // contract, the same of another task, and a good one.
+    broken();
+    for (id, issue) in [("d-4", 2385), ("d-5", 2386)] {
+        let mut event = decision(id, issue, "rules r8: broken");
+        event["body"]["action"] = json!("unheard-of");
+        rig.event(&event);
+    }
+    rig.event(&decision("d-6", 2385, "rules r8: after them"));
+    assert_eq!(
+        reasons(&rig.json("hgl-ai#2385")),
+        ["rules r7: kept", "rules r8: after them"]
+    );
+    assert_eq!(
+        *rig.cmd.beside.borrow(),
+        [
+            "decision d-2 at EVT/2 cannot be read",
+            "a decision at EVT/3 cannot be read, of this task or another",
+            "decision d-4 at EVT/4 breaks its contract",
+        ]
+    );
 }

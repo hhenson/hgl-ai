@@ -20,13 +20,14 @@ const DECISION: &str = "evt.coordinator.decision";
 const AHEAD: usize = 64;
 
 /// The task that the arguments ask about, or none where they start the
-/// service. Any other invocation fails, before a file or the hub is read.
+/// service. Any other invocation fails, before a file or the hub is read. The
+/// front passes its group word on, and only a question may come that way: a
+/// group with no verb must not start a second service.
 pub fn asked(ctx: &command::Ctx) -> Result<Option<Task>> {
     ensure!(ctx.request.is_none(), "no request file is taken; {USAGE}");
     let args: Vec<&str> = ctx.args.iter().map(String::as_str).collect();
-    // The front passes its group on. The service is started with no words.
-    match args.strip_prefix(&["coordinator"]).unwrap_or(&args) {
-        ["why", task] => Ok(Some(named(task)?)),
+    match args.as_slice() {
+        ["why", task] | ["coordinator", "why", task] => Ok(Some(named(task)?)),
         [] | ["serve"] => Ok(None),
         _ => bail!(USAGE),
     }
@@ -49,43 +50,54 @@ fn named(text: &str) -> Result<Task> {
         .with_context(|| format!("{text:?} is not a task; {USAGE}"))
 }
 
-/// The task's decisions by EVT place, and what is known of them but gone.
+/// The task's decisions by EVT place, and what could not be shown.
 #[derive(Default)]
 struct Record {
     decisions: BTreeMap<u64, Message>,
-    gone: Vec<String>,
+    /// For a person: the result has no field for these.
+    beside: Vec<String>,
 }
 
 impl Record {
-    fn add(&mut self, task: &Task, m: Message) -> Result<()> {
+    fn add(&mut self, task: &Task, m: Message) {
         let about = m.env.about.as_ref();
         // The issue names the task. The PR has a number of its own.
         if !about
             .is_some_and(|a| a.repo.as_ref() == Some(&task.repo) && a.issue == Some(task.issue))
         {
-            return Ok(());
+            return;
         }
-        ensure!(
-            m.env.sender == "coordinator"
-                && m.env.v == 2
-                && crate::schema::accepts("evt.coordinator.decision.v2", &m.body),
-            "invalid decision at {}",
-            m.place
-        );
+        if m.env.sender != "coordinator"
+            || m.env.v != 2
+            || !crate::schema::accepts("evt.coordinator.decision.v2", &m.body)
+        {
+            let what = format!("decision {} at {} breaks its contract", m.env.id, m.place);
+            self.beside.push(what);
+            return;
+        }
         // A copy published again keeps the first one's place.
         if !self.decisions.values().any(|d| d.env.id == m.env.id) {
             self.decisions.insert(m.place.seq, m);
         }
-        Ok(())
     }
 }
 
+/// One step of EVT: what is at the place `seq`.
+async fn at(hub: &dyn Hub, seq: u64) -> hgl_ai_kit::hub::Result<EventStep> {
+    let after = Place::new(EVENTS, seq.saturating_sub(1));
+    let through = Place::new(EVENTS, seq);
+    hub.event_next(&[DECISION.to_owned()], &after, &through)
+        .await
+}
+
 /// State's timeline says where the decisions of a task are. It can be behind,
-/// so read EVT itself from the place that the timeline is folded through.
+/// and says only which event of the task came last, not how far state has read.
+/// So read every EVT place after that one. A record that cannot be read hides
+/// no other.
 async fn record(hub: &dyn Hub, task: &Task) -> Result<Record> {
-    let known = hub.doc_get(&timeline::key(task)).await?;
+    let first = hub.doc_get(&timeline::key(task)).await?;
     ensure!(
-        known.is_some_and(|d| d.value["withdrawn"] != true),
+        first.is_some_and(|d| d.value["withdrawn"] != true),
         "no record of task {}#{}",
         task.repo,
         task.issue
@@ -93,37 +105,45 @@ async fn record(hub: &dyn Hub, task: &Task) -> Result<Record> {
     let (rows, folded) = timeline::events(hub, task, DECISION).await?;
     let folded = folded.context("the timeline moved while it was read; ask again")?;
     let mut record = Record::default();
-    let mut read = futures::stream::iter(rows)
-        .map(|(id, seq)| async move {
-            let found = hub.read_at(&Place::new(EVENTS, seq)).await;
-            (id, found)
-        })
+    let mut known = futures::stream::iter(rows)
+        .map(|(id, seq)| async move { (id, seq, at(hub, seq).await) })
         .buffered(AHEAD);
-    while let Some((id, found)) = read.next().await {
-        match found?.filter(|m| m.env.id == id) {
-            Some(m) => record.add(task, m)?,
-            None => record.gone.push(id),
-        }
+    while let Some((id, seq, step)) = known.next().await {
+        let why = match step? {
+            EventStep::Event(m) if m.env.id == id => {
+                record.add(task, *m);
+                continue;
+            }
+            EventStep::Unread(_) => "cannot be read",
+            _ => "is no longer on the hub",
+        };
+        let what = format!("decision {id} at {} {why}", Place::new(EVENTS, seq));
+        record.beside.push(what);
     }
 
-    let filters = &[DECISION.to_owned()];
     let tail = hub.events_tail().await?;
     // What has aged out since the fold is one gap, however long.
     let after = Place::new(EVENTS, folded);
-    let from = match hub.event_next(filters, &after, &tail).await? {
+    let first = hub
+        .event_next(&[DECISION.to_owned()], &after, &tail)
+        .await?;
+    let from = match first {
         EventStep::Gap { last, .. } => last.seq,
         _ => folded,
     };
     let mut steps = futures::stream::iter(from..tail.seq)
-        .map(|before| async move {
-            let (after, at) = (Place::new(EVENTS, before), Place::new(EVENTS, before + 1));
-            hub.event_next(filters, &after, &at).await
-        })
+        .map(|before| at(hub, before + 1))
         .buffered(AHEAD);
     while let Some(step) = steps.next().await {
         match step? {
-            EventStep::Event(m) => record.add(task, *m)?,
-            EventStep::Unread(m) => bail!("unreadable decision at {}", m.place),
+            EventStep::Event(m) => record.add(task, *m),
+            EventStep::Unread(m) => {
+                let what = format!(
+                    "a decision at {} cannot be read, of this task or another",
+                    m.place
+                );
+                record.beside.push(what);
+            }
             _ => {}
         }
     }
@@ -241,17 +261,10 @@ async fn blocked(hub: &dyn Hub, task: &Task) -> Result<Value> {
     Ok(value)
 }
 
-pub async fn why(hub: &dyn Hub, task: &Task) -> Result<Done> {
-    let Record { decisions, gone } = record(hub, task).await?;
+/// The result, and a line for each decision that it could not show.
+pub async fn why(hub: &dyn Hub, task: &Task) -> Result<(Done, Vec<String>)> {
+    let Record { decisions, beside } = record(hub, task).await?;
     let blocked = blocked(hub, task).await?;
-    if !gone.is_empty() {
-        // The result has no field for these, so say it beside the result.
-        eprintln!(
-            "coordinator: {} earlier decision(s) are no longer on the hub: {}",
-            gone.len(),
-            gone.join(", ")
-        );
-    }
     let mut out = format!(
         "{}#{}: {} decision(s)\n",
         task.repo,
@@ -280,5 +293,5 @@ pub async fn why(hub: &dyn Hub, task: &Task) -> Result<Done> {
     // No task is taken from a seat in v3: doc.bridge.seat.v2 replaced the
     // document that held a release, and has none.
     let value = json!({"task":task,"decisions":decisions,"taken":[],"blocked":blocked});
-    Ok(Done::new(value, out))
+    Ok((Done::new(value, out), beside))
 }
