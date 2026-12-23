@@ -14,6 +14,8 @@ pub struct Figures {
     pub retry_s: u32,
     /// A call of the hub that failed within a refresh or an answer is made again after this.
     pub hub_retry_s: u32,
+    /// A kept answer that could not be removed is tried again after this.
+    pub kept_retry_s: u32,
     /// Most requests that one refresh answers. The contract allows 64.
     pub asks: usize,
     /// Most bytes of a document with a result. The default leaves just the room
@@ -27,6 +29,7 @@ impl Default for Figures {
             references: 64,
             retry_s: 30,
             hub_retry_s: 1,
+            kept_retry_s: 30,
             asks: MAX_ASKS,
             result_bytes: LIMIT,
         }
@@ -35,7 +38,7 @@ impl Default for Figures {
 
 impl Figures {
     pub(in crate::adaptor) fn valid(self) -> crate::Result<Self> {
-        let seconds = [self.retry_s, self.hub_retry_s];
+        let seconds = [self.retry_s, self.hub_retry_s, self.kept_retry_s];
         let counts = [self.references, self.asks, self.result_bytes];
         if seconds.contains(&0) || counts.contains(&0) {
             return Err(crate::invalid("a figure of [forge.risk] is 0"));
@@ -58,13 +61,14 @@ impl std::fmt::Display for Figures {
             references,
             retry_s,
             hub_retry_s,
+            kept_retry_s,
             asks,
             result_bytes,
         } = self;
         write!(
             f,
             "references {references}, retry_s {retry_s}, hub_retry_s {hub_retry_s}, \
-             asks {asks}, result_bytes {result_bytes}"
+             kept_retry_s {kept_retry_s}, asks {asks}, result_bytes {result_bytes}"
         )
     }
 }

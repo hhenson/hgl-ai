@@ -316,6 +316,16 @@ fn service_on(hub: Arc<dyn Hub>, world: &Shared) -> Arc<Ingress> {
     fixture(hub, provider(Arc::new(script)))
 }
 
+/// A host file with these lines after its other settings.
+fn host_file(file: &std::path::Path, risk: &str) {
+    let text = format!(
+        "[forge]\nurl='http://127.0.0.1:1/h'\nevents=[]\nsecret_file='s'\ntoken_file='t'\n\
+         api_base='a'\nowner='o'\nrepositories=[]\nmain_branch='main'\nreview_bot='b'\n\
+         [forge.hub]\nurl='u'\ncredential='c'\n{risk}"
+    );
+    std::fs::write(file, text).unwrap();
+}
+
 async fn bind(bus: &MemoryHub, pr: u64, issue: u64) {
     let intent = json!({"repository":"Owner/alpha","issue":issue,"branch":"work","base":"main",
         "writer_id":7,"marker":"m","pr":pr});

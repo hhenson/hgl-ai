@@ -406,6 +406,23 @@ fn sender_and_version_are_checked_at_intake_and_on_private_reload() {
     }
 }
 
+/// The hub lets these ask, so an ask of each has to be taken and read again.
+#[test]
+fn every_sender_of_the_hubs_rights_is_taken() {
+    let rights: Value = toml::from_str(include_str!("../../../contracts/lander/hub.toml")).unwrap();
+    let requests = rights["request"].as_array().unwrap();
+    let land = requests.iter().find(|r| r["name"] == "req.lander.land");
+    let senders = land.unwrap()["senders"].as_array().unwrap();
+    assert!(!senders.is_empty());
+    for sender in senders {
+        let mut m = request();
+        m.env.sender = sender.as_str().unwrap().into();
+        let mut q = Queue::new("hgl-ai").unwrap();
+        q.apply(&m, intake()).unwrap();
+        assert_eq!(Queue::restore("hgl-ai", &json!(q)).unwrap(), q, "{sender}");
+    }
+}
+
 #[test]
 fn zero_head_cannot_replace_a_live_ask_or_survive_a_restart() {
     let mut q = Queue::new("hgl-ai").unwrap();

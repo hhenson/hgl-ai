@@ -201,8 +201,8 @@ fn no(e: &anyhow::Error) -> Reply {
 
 /// Only the coordinator asks by itself. Everybody else who can ask brings the
 /// word of a person, and that is the way to admit a dropped head again.
-const DROPPED: &str = "an operator dropped this head: only the console, Slack or the operator can \
-                       ask for it again, until it is pushed anew";
+const DROPPED: &str = "an operator dropped this head: only the owner or the operator can ask for \
+                       it again, until it is pushed anew";
 
 fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
