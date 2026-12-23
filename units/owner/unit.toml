@@ -4,6 +4,7 @@ platforms = ["linux-x86_64", "linux-arm64"]
 provides = [
   "doc.owner.thread.v1", "evt.owner.answer.v1", "evt.owner.said.v1", "evt.owner.decided.v1",
   "req.owner.answer.v1", "req.owner.find.v1", "find-result.v1",
+  "req.owner.import.v1",
   "override.owner.v1", "note.answer.v1", "note.said.v1",
 ]
 # Its own events too: its durable read of each sends the note, and the bridge's says what

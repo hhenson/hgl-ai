@@ -152,6 +152,47 @@ message('14. a completion by the program', async s => {
   await s.change('engine', 'read @units/owner')
 }, `read @un${MARK}`)
 
+// The rest of the 14 cases of hgl-ai#3857, comment 142805. The first two are what the program
+// raises for a long paste: a change by `engine`, not an edit.
+message('15. a long paste alone', async s => {
+  await s.change('engine', '[Pasted text #1 +3 lines]')
+  return '\n\n<pasted_content id="0a">\nsecret\n</pasted_content id="0a">\n\n'
+}, '')
+message('16. a long paste between typed words, as the program raises it', async s => {
+  await s.type('see ')
+  await s.change('engine', 'see [Pasted text #1 +3 lines]')
+  await s.type(' ok')
+  return 'see \n\n<pasted_content id="0a">\nsecret\n</pasted_content id="0a">\n\n ok'
+}, `see ${MARK} ok`)
+message('17. all of it typed and cut, then the same text pasted', async s => {
+  await s.type('482913')
+  await s.edit('', { key: { key: 'u', ctrl: true }, start: 0, end: 6 })
+  await s.paste('482913')
+}, '')
+message('18. the box cleared, then the same text pasted', async s => {
+  await s.type('482913')
+  await s.change('clear', '')
+  await s.paste('482913')
+}, '')
+message('19. keys that arrive in bundles', async s => {
+  for (const part of ['a bur', 'st of', ' five']) await s.edit(part)
+}, '')
+message('20. an undo, then typed on', async s => {
+  await s.type('undo this')
+  await s.change('undo', 'undo ')
+  await s.type('that')
+}, 'undo that')
+message('21. cut and put back, then typed on', async s => {
+  await s.type('kill')
+  await s.edit('', { key: { key: 'u', ctrl: true }, start: 0, end: 4 })
+  await s.edit('kill', { key: { key: 'y', ctrl: true } })
+  await s.type(' yank')
+}, `${MARK} yank`)
+message('22. a message that is not what stands in the box', async s => {
+  await s.type('ok')
+  return 'abc123'
+}, '')
+
 // ---- The table of page 9 ----
 test('a message in which nothing is typed is one line, and counted', async () => {
   const s = await Session.start()

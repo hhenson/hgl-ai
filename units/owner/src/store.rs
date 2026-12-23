@@ -39,7 +39,7 @@ pub const SAID: &str = "evt.owner.said";
 const DECIDED: &str = "evt.owner.decided";
 pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
-const OPENED: &str = "doc.owner.opened.";
+pub const OPENED: &str = "doc.owner.opened.";
 /// `<thread>.<message id>`: a message that the record has shortened or dropped ([`Whole`]).
 const WHOLE: &str = "doc.owner.whole.";
 /// An answer that the record has shortened.
@@ -77,6 +77,9 @@ pub struct Opened {
     /// The question, whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// A thread of v2: the digest of what came in ([`crate::import`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,7 +145,7 @@ fn task(about: Option<&About>) -> Option<About> {
 
 // ---- The record ----
 
-async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread, Revision)>> {
+pub(crate) async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread, Revision)>> {
     let Some(doc) = hub.doc_get(&format!("{THREAD}{id}")).await? else {
         return Ok(None);
     };
@@ -151,7 +154,30 @@ async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread, Revision)
 }
 
 async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
-    read(hub, &format!("{OPENED}{id}")).await
+    Ok(opened_at(hub, id).await?.map(|(how, _)| how))
+}
+
+/// How a thread was opened, and the revision that says it.
+pub(crate) async fn opened_at(hub: &dyn Hub, id: &str) -> Result<Option<(Opened, Revision)>> {
+    let Some(doc) = hub.doc_get(&format!("{OPENED}{id}")).await? else {
+        return Ok(None);
+    };
+    let revision = doc.revision;
+    Ok(Some((decode(doc)?, revision)))
+}
+
+/// Write `value` over `revision`, or where nothing is yet.
+pub(crate) async fn put<T: Serialize>(
+    hub: &dyn Hub,
+    name: &str,
+    value: &T,
+    revision: Option<Revision>,
+) -> Result<()> {
+    match revision {
+        Some(r) => hub.doc_update(name, encode(value), r).await?,
+        None => hub.doc_create(name, encode(value)).await?,
+    };
+    Ok(())
 }
 
 /// The record with the question whole: an answer's note and message quote it and the
@@ -168,7 +194,7 @@ fn with_question(mut t: Thread, opened: Option<&Opened>) -> Thread {
 }
 
 /// Keep beside the record what it leaves out, before it is written over `of`.
-async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revision>) -> Result<()> {
+pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revision>) -> Result<()> {
     for c in &left.changes {
         create(hub, &format!("{CHANGE}{id}.{}", c.id), c).await?;
     }
@@ -331,7 +357,7 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
 // ---- Decisions and changes ----
 
 /// The message `id` of `t`, whole, also where the record has dropped it.
-async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Option<model::Message>> {
+pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Option<model::Message>> {
     let kept = t.messages.iter().find(|m| m.id.as_deref() == Some(id));
     let whole = match t.partial() {
         true => read::<Whole>(hub, &format!("{WHOLE}{}.{id}", t.id)).await?,
@@ -407,7 +433,7 @@ async fn decided(
 }
 
 /// Refused where `older` is not there, or another decision has replaced it.
-async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()> {
+pub(crate) async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()> {
     let there = match thread_doc(hub, &older.thread).await? {
         Some((t, _)) => with_decision(hub, t, &older.id).await?,
         None => return Err(refuse(format!("no thread {}", older.thread)).into()),
@@ -438,7 +464,7 @@ async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Resu
 }
 
 /// Mark the decision `older` as replaced by `newer` in its own thread, once.
-async fn replace(
+pub(crate) async fn replace(
     hub: &dyn Hub,
     older: &DecisionRef,
     newer: &DecisionRef,
@@ -607,6 +633,7 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
             seat,
             about: task(about),
             ask: Some(ask.clone()),
+            import: None,
         };
         if !create(hub, &format!("{OPENED}{}", ev.thread), &how).await?
             && opened(hub, &ev.thread).await?.map(|o| o.by).as_ref() != Some(&ev.id)
@@ -641,7 +668,7 @@ pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<Se
 }
 
 /// The id of the conversation that `by` opens, and whether it is opened.
-async fn conversation(hub: &dyn Hub, by: &str) -> Result<(String, bool)> {
+pub(crate) async fn conversation(hub: &dyn Hub, by: &str) -> Result<(String, bool)> {
     let mut salt = 0;
     loop {
         let thread = conversation_id(by, salt);
@@ -696,6 +723,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                         ..About::default()
                     }),
                     ask: None,
+                    import: None,
                 };
                 (thread, Some(how))
             }
@@ -717,6 +745,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
                 },
                 about: None,
                 ask: None,
+                import: None,
             };
             (thread, (!there).then_some(how))
         }

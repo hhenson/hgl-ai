@@ -23,6 +23,7 @@ pub mod forge;
 mod further;
 mod hub;
 mod isolation;
+mod limits;
 mod linux;
 mod login;
 mod managed;
@@ -331,9 +332,9 @@ async fn install(args: &[&str]) -> Result<()> {
             };
             owner::stop_by_signals();
             if rest == ["--policy"] {
-                return owner.replace_policy(file.as_ref());
+                return whole(owner.replace_policy(file.as_ref()));
             }
-            return owner.landing(file.as_ref(), !rest.is_empty());
+            return whole(owner.landing(file.as_ref(), !rest.is_empty()));
         }
         ["install", "console", file] => {
             let owner = owner::Owner {
@@ -399,17 +400,17 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "receiver"] => return whole(receiver::run(&request()?).await),
         ["install", "access"] => {
             let request: access::Request = request()?;
-            return whole(request.run(&sys::RealSystem));
+            return whole(request.run(&request.limits.system()));
         }
         ["install", "token", user, label] => {
             let request: access::Request = request()?;
-            print!("{}", request.issue(&sys::RealSystem, user, label)?);
-            return Ok(());
+            let made = request.issue(&request.limits.system(), user, label);
+            return whole(made.map(|token| print!("{token}")));
         }
         ["install", "token-lacks", path] => {
             let request: access::Request = request()?;
             let token = client::secret(&home()?, path.as_ref())?;
-            for scope in request.lacks(&sys::RealSystem, &request.adaptor, &token)? {
+            for scope in request.lacks(&request.limits.system(), &request.adaptor, &token)? {
                 report!("{scope}");
             }
             return Ok(());
@@ -418,7 +419,7 @@ async fn install(args: &[&str]) -> Result<()> {
             let request: access::Request = request()?;
             let user = &request.worker;
             let token = worker::token(&home()?, path.as_ref(), &request.api, &user.name)?;
-            for scope in request.lacks(&sys::RealSystem, user, &token)? {
+            for scope in request.lacks(&request.limits.system(), user, &token)? {
                 report!("{scope}");
             }
             return Ok(());

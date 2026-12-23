@@ -21,7 +21,7 @@ use hgl_ai_kit::{
 use serde_json::{Value, json};
 
 use crate::{
-    model::{Thread, check_id, derived},
+    model::{Thread, check_id, derived, message_id},
     schema,
     settings::Live,
     store::{self, Error},
@@ -49,8 +49,7 @@ impl Entry {
     fn new(mut thread: Thread, version: u64, before: Option<Entry>) -> Self {
         for (n, m) in (thread.older..).zip(&mut thread.messages) {
             // Its number never changes, so nor does the id made from it.
-            let made = || derived("message", &format!("{}.{n}", thread.id));
-            m.id.get_or_insert_with(made);
+            m.id.get_or_insert_with(|| message_id(&thread.id, n));
         }
         let t = &thread;
         let mut moments = before.map(|e| e.moments).unwrap_or_default();
@@ -115,6 +114,15 @@ fn lines(day: &str, doc: &Value) -> Vec<Line> {
         }
     })
     .collect()
+}
+
+impl Held {
+    /// The thread that has the decision `id`.
+    pub fn decided_in(&self, id: &str) -> Option<String> {
+        let mut threads = self.threads.values().map(|e| &e.thread);
+        let there = threads.find(|t| t.decision(id).is_some());
+        there.map(|t| t.id.clone())
+    }
 }
 
 /// What is held.

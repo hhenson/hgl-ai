@@ -1,0 +1,564 @@
+//! `req.owner.import` and `thread import`, on the hub in memory.
+
+use hgl_ai_owner::old;
+
+use super::*;
+
+/// The id of the message `n` of a thread that came with none.
+fn made(thread: &str, n: u64) -> String {
+    hgl_ai_owner::model::message_id(thread, n)
+}
+
+/// A thread as v2's `thread list --json` prints it: no message has an id.
+fn answered(id: &str) -> Value {
+    json!({ "id": id, "kind": "question", "title": "Which rule?", "issue": "demo#12",
+        "priority": "p1", "state": "answered", "seat": "w7", "context": "Two apply.",
+        "created_at": "20261201T080000Z", "updated_at": "20261201T100000Z",
+        "question": "Which one lowers first?", "suggested": "a", "seq": 3045,
+        "options": [{ "label": "a", "line": "The first" }, { "label": "b", "line": "The other" }],
+        "answer": { "choice": "accept", "option": "a", "user": "owner-a@example.org",
+            "handle": "HPH", "at": "20261201T090000Z" },
+        "messages": [
+            { "sender": "owner", "user": "slack:T1:U1", "at": "20261201T083000Z",
+              "body": "Why two?" },
+            { "sender": "owner", "user": "owner-a@example.org", "handle": "HPH",
+              "at": "20261201T090000Z", "body": "Answer: accept a: The first" },
+            { "sender": "w7", "at": "20261201T100000Z", "body": "Done in demo#13." },
+        ] })
+}
+
+fn open(id: &str) -> Value {
+    let mut t = answered(id);
+    let fields = t.as_object_mut().unwrap();
+    fields.remove("answer");
+    fields["state"] = json!("open");
+    fields["updated_at"] = json!("20261201T083000Z");
+    fields["messages"].as_array_mut().unwrap().truncate(1);
+    t
+}
+
+fn row(id: &str, thread: &str, line: &str, at: &str) -> Value {
+    json!({ "id": id, "thread": thread, "line": line, "at": at, "by": "seat-a",
+        "issue": "tools#7", "link": "https://forge.example/tools/issues/7#issuecomment-1" })
+}
+
+fn text(rows: &[Value]) -> String {
+    rows.iter().map(|r| format!("{r}\n")).collect()
+}
+
+impl Fleet {
+    /// `hgl-ai thread import` of the file `text`: its value, and whether it succeeded.
+    async fn brings(&self, text: &str, dry: bool) -> (Value, bool) {
+        let hub = self.bus.connect("operator");
+        let wait = Duration::hours(1);
+        let dry = dry.then(|| Live::default().refresh().limits());
+        let done = old::bring(&hub, old::rows(text), dry, wait).await;
+        match done {
+            Ok(done) => (done.value, true),
+            Err(e) => {
+                let with = e.downcast::<hgl_ai_kit::command::WithValue>().unwrap();
+                (with.value, false)
+            }
+        }
+    }
+
+    /// Every document of the unit's own words, but for the kit's.
+    fn written(&self) -> usize {
+        let all = self.bus.writes().into_iter();
+        let own = [
+            "thread", "opened", "whole", "answered", "decision", "change",
+        ];
+        all.filter(|w| {
+            own.iter()
+                .any(|k| w.name.starts_with(&format!("doc.owner.{k}.")))
+        })
+        .count()
+    }
+}
+
+/// How many are in, were there already and are refused.
+fn counts(v: &Value, of: &str) -> [u64; 3] {
+    ["in", "same", "refused"].map(|k| v[of][k].as_u64().unwrap())
+}
+
+#[tokio::test]
+async fn an_old_thread_comes_in_once() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let file = text(&[answered(Q)]);
+    let (dry, ok) = fleet.brings(&file, true).await;
+    assert!(ok && counts(&dry, "threads") == [1, 0, 0] && fleet.written() == 0);
+    assert_eq!(
+        counts(&fleet.brings(&file, false).await.0, "threads"),
+        [1, 0, 0]
+    );
+    let t = fleet.thread(Q).await;
+    let old = answered(Q);
+    for field in [
+        "id",
+        "kind",
+        "title",
+        "issue",
+        "priority",
+        "state",
+        "seat",
+        "context",
+        "question",
+        "options",
+        "answer",
+        "created_at",
+        "updated_at",
+    ] {
+        assert_eq!(t[field], old[field], "{field}");
+    }
+    for n in 0..3 {
+        let (new, old) = (&t["messages"][n], &old["messages"][n]);
+        for field in ["sender", "user", "handle", "at", "body"] {
+            assert_eq!(new[field], old[field], "{n} {field}");
+        }
+        assert_eq!(new["id"], json!(made(Q, n as u64)));
+    }
+    let via: Vec<_> = (0..3).map(|n| t["messages"][n]["via"].clone()).collect();
+    assert_eq!(via, [json!("slack"), json!("page"), Value::Null]);
+    assert_eq!(t["projects"], json!(["demo"]));
+    let d = &t["decisions"][0];
+    assert_eq!(
+        (&d["line"], &d["by"], &d["at"], &d["issue"], &d["message"]),
+        (
+            &json!("Which rule? The first"),
+            &json!("owner"),
+            &json!("20261201T090000Z"),
+            &json!("demo#12"),
+            &json!(made(Q, 1))
+        )
+    );
+    // It is there for the search, and nothing went out for it.
+    let find = json!({ "words": "lowers", "to": "20261202T000000Z" });
+    let found = fleet
+        .request("console", "req.owner.find", "f-1", find)
+        .await;
+    assert_eq!(found.value.unwrap()["threads"][0]["id"], Q);
+    assert!(fleet.sent("note.").is_empty() && fleet.sent("evt.owner.").len() == 1);
+
+    // The same again changes nothing, also after a decision was struck here.
+    let decision = d["id"].as_str().unwrap().to_owned();
+    fleet.decides("s-1", strike(Q, &decision)).await;
+    let before = fleet.written();
+    for dry in [true, false] {
+        assert_eq!(
+            counts(&fleet.brings(&file, dry).await.0, "threads"),
+            [0, 1, 0]
+        );
+    }
+    assert_eq!(fleet.written(), before);
+    // More words in v2, after words that were said here: both are there, and it stays struck.
+    fleet.said("r-0", say(Q, "Said here.")).await;
+    let mut more = answered(Q);
+    let late = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Landed.",
+        "outcome": true });
+    more["messages"].as_array_mut().unwrap().push(late);
+    let file = text(&[more]);
+    assert_eq!(
+        counts(&fleet.brings(&file, false).await.0, "threads"),
+        [1, 0, 0]
+    );
+    let t = fleet.thread(Q).await;
+    let said: Vec<_> = t["messages"].as_array().unwrap().iter().collect();
+    let has = |body: &str| said.iter().filter(|m| m["body"] == body).count();
+    assert_eq!((has("Landed."), has("Said here."), said.len()), (1, 1, 6));
+    assert!(t["decisions"][0]["struck_at"].is_string() && t["decisions"][1].is_null());
+    assert_eq!(
+        counts(&fleet.brings(&file, false).await.0, "threads"),
+        [0, 1, 0]
+    );
+    // Another thread under the id, and one that is not whole.
+    let mut other = answered(Q);
+    other["title"] = json!("Another");
+    let mut cut = answered("q-00000002");
+    cut["older"] = json!(3);
+    let mine = fleet.said("r-1", start("Here")).await;
+    let mut taken = answered(&mine);
+    taken["kind"] = json!("conversation");
+    let (v, ok) = fleet.brings(&text(&[other, cut, taken]), false).await;
+    assert!(!ok && counts(&v, "threads") == [0, 0, 3]);
+    let why: Vec<_> = (0..3)
+        .map(|n| v["rows"][n]["reason"].as_str().unwrap())
+        .collect();
+    assert!(
+        why[0].contains("is another thread now") && why[1].contains("not whole"),
+        "{why:?}"
+    );
+    assert!(why[2].contains("another thread"), "{why:?}");
+}
+
+#[tokio::test]
+async fn an_open_question_stays_v2s() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    fleet.brings(&text(&[open(Q)]), false).await;
+    let t = fleet.thread(Q).await;
+    let mark = &t["messages"][1];
+    assert_eq!(
+        (&t["state"], &mark["sender"]),
+        (&json!("open"), &json!("operator"))
+    );
+    assert!(
+        mark["body"]
+            .as_str()
+            .unwrap()
+            .contains("v2 takes the answer")
+    );
+    for (id, body) in [("r-1", accept(Q)), ("r-2", say(Q, "Well."))] {
+        let refused = fleet.owner_says("console", id, body).await;
+        assert!(refusal(&refused).contains("v2's until v2 is retired"));
+    }
+    // An old decision goes into it all the same, and stays when v2's answer comes in.
+    let old = row("dec-1", Q, "Ask v2.", "20261130T080000Z");
+    let file = text(&[open(Q), old]);
+    let (v, _) = fleet.brings(&file, false).await;
+    assert_eq!(
+        (counts(&v, "threads"), counts(&v, "decisions")),
+        ([0, 1, 0], [1, 0, 0])
+    );
+    let before = fleet.written();
+    let (v, _) = fleet.brings(&file, false).await;
+    assert_eq!(
+        (counts(&v, "threads"), counts(&v, "decisions")),
+        ([0, 1, 0], [0, 1, 0])
+    );
+    assert_eq!(fleet.written(), before);
+    let (v, _) = fleet.brings(&text(&[answered(Q)]), false).await;
+    assert_eq!(counts(&v, "threads"), [1, 0, 0]);
+    let t = fleet.thread(Q).await;
+    assert_eq!(
+        (&t["state"], t["messages"].as_array().unwrap().len()),
+        (&json!("answered"), 4)
+    );
+    assert_eq!(t["decisions"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        counts(
+            &fleet.brings(&text(&[answered(Q)]), false).await.0,
+            "threads"
+        ),
+        [0, 1, 0]
+    );
+    // It is a thread as any other now.
+    fleet.said("r-3", say(Q, "Thanks.")).await;
+
+    // One that the operator closed here is not opened again by the same file.
+    let second = text(&[open("q-00000002")]);
+    fleet.brings(&second, false).await;
+    let close = json!({ "way": "close", "item": { "id": "q-00000002" }, "reason": "over" });
+    fleet
+        .request("operator", "req.owner.override", "o-1", close)
+        .await;
+    assert_eq!(
+        counts(&fleet.brings(&second, false).await.0, "threads"),
+        [0, 1, 0]
+    );
+    // Nor by one with more words, which come in.
+    let mut more = open("q-00000002");
+    let word = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Any news?" });
+    more["messages"].as_array_mut().unwrap().push(word);
+    assert_eq!(
+        counts(&fleet.brings(&text(&[more]), false).await.0, "threads"),
+        [1, 0, 0]
+    );
+    let t = fleet.thread("q-00000002").await;
+    let mut said = t["messages"].as_array().unwrap().iter();
+    assert!(t["state"] == "closed" && said.any(|m| m["body"] == "Any news?"));
+}
+
+#[tokio::test]
+async fn old_decisions_come_in_once() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let mut newer = row("dec-2", Q, "Every two weeks.", "20261203T080000Z");
+    let mut of_day = row("", Q, "Weekly.", "20261202T080000Z");
+    for field in ["id", "thread"] {
+        of_day.as_object_mut().unwrap().remove(field);
+    }
+    of_day["day"] = json!("2026-12-02");
+    // The id that the unit's command gives it: the same one always.
+    let made = old::rows(&text(&[of_day.clone()])).remove(0).id;
+    let c = hgl_ai_owner::model::conversation_id("day:2026-12-02", 0);
+    newer["replaces"] = json!({ "thread": c, "id": made });
+    // The newer one stands first in the file, and before its thread.
+    let file = text(&[newer.clone(), of_day, answered(Q)]);
+    for dry in [true, false] {
+        let (v, ok) = fleet.brings(&file, dry).await;
+        assert!(ok, "{dry}: {v}");
+        let all = (counts(&v, "threads"), counts(&v, "decisions"));
+        assert_eq!(all, ([1, 0, 0], [2, 0, 0]), "{dry}");
+    }
+    let day = fleet.thread(&c).await;
+    assert_eq!(day["title"], "The terminal, 2 December 2026");
+    assert_eq!(day["created_at"], "20261202T080000Z");
+    let d = &day["decisions"][0];
+    assert_eq!(
+        (&d["by"], &d["line"]),
+        (&json!("seat-a"), &json!("Weekly."))
+    );
+    assert_eq!(d["replaced_by"], json!({ "thread": Q, "id": "dec-2" }));
+    // The link is on the message that the decision rests on.
+    let m = &day["messages"][0];
+    assert_eq!(
+        (&d["message"], &m["at"]),
+        (&m["id"], &json!("20261202T080000Z"))
+    );
+    assert_eq!(
+        m["links"],
+        json!([{ "to": "https://forge.example/tools/issues/7#issuecomment-1" },
+            { "to": "tools#7" }])
+    );
+    assert_eq!(day["projects"], json!(["tools"]));
+    // The terminal's words of that day go into the same conversation.
+    let said = fleet
+        .recorded("w-1", record("2026-12-02", "owner", "Weekly."))
+        .await;
+    assert_eq!(said, c);
+
+    let before = fleet.written();
+    let (v, ok) = fleet.brings(&file, false).await;
+    assert!(ok && counts(&v, "decisions") == [0, 2, 0] && fleet.written() == before);
+    // The owner strikes one: it stays struck.
+    fleet.decides("s-1", strike(Q, "dec-2")).await;
+    let (v, _) = fleet.brings(&file, false).await;
+    assert_eq!(counts(&v, "decisions"), [0, 2, 0]);
+    let struck = &fleet.thread(Q).await["decisions"][1];
+    assert!(struck["struck_at"].is_string(), "{struck}");
+    // An id that is taken, in this thread and by another, a thread and a day that are none.
+    let mut line = newer.clone();
+    line["line"] = json!("Never.");
+    let elsewhere = row("dec-2", &c, "Every two weeks.", "20261203T080000Z");
+    let nowhere = row("dec-3", "q-ffffffff", "x", "20261203T080000Z");
+    let mut no_day = row("dec-4", Q, "x", "20261203T080000Z");
+    no_day.as_object_mut().unwrap().remove("thread");
+    no_day["day"] = json!("2026-02-30");
+    let bad = text(&[line, elsewhere, nowhere, no_day]);
+    for dry in [true, false] {
+        let (v, ok) = fleet.brings(&bad, dry).await;
+        assert!(!ok && counts(&v, "decisions") == [0, 0, 4], "{v}");
+    }
+    assert!(fleet.sent("note.").is_empty() && fleet.decided().len() == 1);
+}
+
+#[tokio::test]
+async fn a_bad_row_holds_up_no_other() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let mut untitled = answered("q-00000002");
+    untitled.as_object_mut().unwrap().remove("title");
+    let mut no_link = row("dec-1", Q, "x", "20261203T080000Z");
+    no_link.as_object_mut().unwrap().remove("link");
+    let file = format!(
+        "{}\n{{\"id\": \"q-0000\n{}\n{}\n\n{}\n",
+        answered(Q),
+        untitled,
+        no_link,
+        answered("q-00000003")
+    );
+    let (v, ok) = fleet.brings(&file, false).await;
+    assert!(!ok);
+    let rows = v["rows"].as_array().unwrap().iter();
+    let mut rows: Vec<_> = rows
+        .map(|r| (r["row"].as_u64().unwrap(), r["state"].as_str().unwrap()))
+        .collect();
+    rows.sort_unstable();
+    let refused = "refused";
+    assert_eq!(
+        rows,
+        [
+            (1, "in"),
+            (2, refused),
+            (3, refused),
+            (4, refused),
+            (5, "in")
+        ]
+    );
+
+    // As `thread show --json` prints them, one after another, and as a list.
+    let pretty = [answered(Q), answered("q-00000003")];
+    let shown: String = pretty.iter().map(|t| format!("{t:#}\n")).collect();
+    for file in [shown, json!(pretty).to_string()] {
+        assert_eq!(
+            counts(&fleet.brings(&file, false).await.0, "threads"),
+            [0, 2, 0]
+        );
+    }
+    let console = json!({ "thread": answered("q-00000004") });
+    let hub = fleet.bus.connect("console");
+    let until = hub.clock().now() + Duration::hours(1);
+    let asked = hub
+        .request(Draft::new("req.owner.import", console), until)
+        .await;
+    assert!(asked.is_err(), "{asked:?}");
+}
+
+/// The hub is lost at each write in turn: the same file again finishes it, and no message is
+/// lost or there twice.
+#[tokio::test]
+async fn a_stopped_import_goes_on() {
+    let mut long = answered(Q);
+    let said = |n: u32| {
+        json!({ "sender": "w7", "at": "20261201T100000Z",
+        "body": format!("message {n}") })
+    };
+    let all = long["messages"].as_array_mut().unwrap();
+    all.extend((3..200).map(said));
+    all[100]["body"] = json!("w".repeat(20 << 10));
+    let mut newer = row("dec-2", Q, "Then so.", "20261203T080000Z");
+    newer["replaces"] = json!({ "thread": Q, "id": "dec-1" });
+    let file = text(&[
+        long.clone(),
+        row("dec-1", Q, "So.", "20261202T080000Z"),
+        newer,
+    ]);
+    let opened = format!("doc.owner.opened.{Q}");
+    let whole = format!("doc.owner.whole.{Q}.{}", made(Q, 70));
+    let thread = format!("doc.owner.thread.{Q}");
+    for (name, after) in [
+        (&opened, 0),
+        (&whole, 0),
+        (&thread, 0),
+        (&thread, 1),
+        (&thread, 2),
+        (&thread, 3),
+    ] {
+        let fleet = Fleet::new().await;
+        fleet.bus.cut(name, after);
+        let up = fleet.start().await;
+        let (v, ok) = fleet.brings(&file, false).await;
+        assert!(!ok, "{name} {after}: {v}");
+        up.stop().await.unwrap();
+        let _up = fleet.start().await;
+        let (v, ok) = fleet.brings(&file, false).await;
+        assert!(ok, "{name} {after}: {v}");
+        let full = fleet.show(&["show", Q]).await.unwrap().value;
+        let got = full["messages"].as_array().unwrap().iter();
+        let got: Vec<_> = got.map(|m| m["body"].clone()).collect();
+        let want = long["messages"].as_array().unwrap().iter();
+        let want: Vec<_> = want.map(|m| m["body"].clone()).collect();
+        assert_eq!((&got[..200], got.len()), (&want[..], 202), "{name} {after}");
+        let decisions = full["decisions"].as_array().unwrap();
+        assert_eq!(
+            (decisions.len(), &decisions[1]["replaced_by"]["id"]),
+            (3, &json!("dec-2"))
+        );
+        assert_eq!(
+            counts(&fleet.brings(&file, false).await.0, "decisions"),
+            [0, 2, 0]
+        );
+    }
+}
+
+/// The same where a later file has more words of a thread that is here.
+#[tokio::test]
+async fn a_stopped_update_goes_on() {
+    let mut more = answered(Q);
+    let late = json!({ "sender": "w7", "at": "20261202T100000Z", "body": "Landed." });
+    more["messages"].as_array_mut().unwrap().push(late);
+    let more = text(&[more]);
+    for doc in ["thread", "opened"] {
+        let fleet = Fleet::new().await;
+        let up = fleet.start().await;
+        fleet.brings(&text(&[answered(Q)]), false).await;
+        fleet.bus.cut(&format!("doc.owner.{doc}.{Q}"), 0);
+        let (v, ok) = fleet.brings(&more, false).await;
+        assert!(!ok, "{doc}: {v}");
+        up.stop().await.unwrap();
+        let _up = fleet.start().await;
+        for state in [[1, 0, 0], [0, 1, 0]] {
+            let (v, _) = fleet.brings(&more, false).await;
+            assert_eq!(counts(&v, "threads"), state, "{doc}: {v}");
+            let t = fleet.thread(Q).await;
+            let said = t["messages"].as_array().unwrap().iter();
+            assert_eq!(said.filter(|m| m["body"] == "Landed.").count(), 1, "{doc}");
+        }
+    }
+}
+
+/// The dry run says of each row what the import then does, in the same words (designer2's
+/// cases on #4124), and writes nothing. So do both for the same file again.
+#[tokio::test]
+async fn the_dry_run_says_what_the_import_does() {
+    let of_day = |id: &str, line: &str, at: &str| {
+        let mut r = row(id, Q, line, at);
+        r.as_object_mut().unwrap().remove("thread");
+        r["day"] = json!("2026-12-03");
+        r
+    };
+    let day = hgl_ai_owner::model::conversation_id("day:2026-12-03", 0);
+    let answer = hgl_ai_owner::model::decision_id(&format!("import:{Q}"));
+    let with = |mut r: Value, thread: &str, id: &str| {
+        r["replaces"] = json!({ "thread": thread, "id": id });
+        r
+    };
+    let old = || of_day("dec-1", "Old.", "20261203T080000Z");
+    let new = || of_day("dec-2", "New.", "20261203T090000Z");
+    let in_thread = || row("dec-2", Q, "New.", "20261203T090000Z");
+    let newer = || of_day("dec-3", "Newer.", "20261203T100000Z");
+    // The rows, and why the last of them is refused.
+    let cases = [
+        (vec![answered(Q), with(new(), Q, &answer)], None),
+        (vec![answered(Q), with(in_thread(), Q, &answer)], None),
+        (vec![old(), with(new(), &day, "dec-1")], None),
+        (
+            vec![answered(Q), with(in_thread(), Q, "d-000000000000")],
+            Some(format!("no decision d-000000000000 in {Q}")),
+        ),
+        (
+            vec![answered(Q), old(), with(new(), Q, "dec-1")],
+            Some(format!("no decision dec-1 in {Q}")),
+        ),
+        (
+            vec![
+                old(),
+                with(new(), &day, "dec-1"),
+                with(newer(), &day, "dec-1"),
+            ],
+            Some(format!("is replaced already, by {day}/dec-2")),
+        ),
+        (
+            vec![
+                answered(Q),
+                with(in_thread(), Q, &answer),
+                with(newer(), Q, &answer),
+            ],
+            Some(format!("is replaced already, by {Q}/dec-2")),
+        ),
+        // The id of an answer's decision, and one of another row, for something else.
+        (
+            vec![answered(Q), row(&answer, Q, "x", "20261203T080000Z")],
+            Some(format!("{answer} is another decision, in {Q}")),
+        ),
+        (
+            vec![answered(Q), old(), row("dec-1", Q, "x", "20261203T090000Z")],
+            Some(format!("dec-1 is another decision, in {day}")),
+        ),
+    ];
+    for (rows, why) in cases {
+        let fleet = Fleet::new().await;
+        let _up = fleet.start().await;
+        let file = text(&rows);
+        for again in [false, true] {
+            let before = fleet.written();
+            let (dry, dry_ok) = fleet.brings(&file, true).await;
+            assert_eq!(fleet.written(), before);
+            let (v, ok) = fleet.brings(&file, false).await;
+            assert_eq!((&dry["rows"], dry_ok), (&v["rows"], ok), "{again}");
+            assert_eq!(ok, why.is_none(), "{v}");
+            let ends = v["rows"].as_array().unwrap();
+            let (last, others) = ends.split_last().unwrap();
+            let there = if again { "same" } else { "in" };
+            assert!(others.iter().all(|r| r["state"] == there), "{v}");
+            match &why {
+                None => assert_eq!(last["state"], there, "{v}"),
+                Some(why) => {
+                    let said = last["reason"].as_str().unwrap();
+                    assert!(said.contains(why), "{said}");
+                }
+            }
+        }
+    }
+}

@@ -451,6 +451,8 @@ tailscale serve --bg --https=HTTPS PORT
 hgl-ai-install install console FILE
 ```
 
+FILE is a plain file of root's, no link, that no other user can change.
+
 The proxy goes first: the command stops an earlier console of the hub's login for good, and
 its port, which any program can then take, must no longer be served. Two conditions of the
 proxy are yours to check before the command, which cannot see them (#4030):
@@ -762,7 +764,8 @@ Then, in this order:
 3. If the forge sends no webhook to its own host: `loopback` joins
    `[webhook] ALLOWED_HOST_LIST` in its settings, beside what is there, after a
    copy to `/etc/hgl-v3/app.ini.before`. Then one restart, once the forge runs
-   no push or merge. The forge must answer, take a push, and still let everyone
+   no push or merge, and no `forgejo serv` of the host's own sshd. The forge must
+   answer, take a push, and still let everyone
    write who may push `main`. If not, the earlier settings come back.
 4. On the forge: a user for the lander, one for the adaptor and one for the
    workers, what each may do in the named repositories, their tokens, the webhook
@@ -781,8 +784,9 @@ service user or as the forge's user, and secrets pass between them on pipes.
 
 `install landing FILE --undo` first takes the lander's right to push `main`
 away, then the hooks. Then it puts the copy of the forge's settings back, with one
-restart, unless they have changed since: then they stay, and it says so. Users,
-tokens, webhook and services stay. If the forge
+restart, unless they have changed since: then they stay, and it says so. Without
+`loopback` the forge sends v3's adaptor nothing any more, so stop
+`hgl-v3-forge.service` then. Users, tokens, webhook and services stay. If the forge
 does not answer, the hooks stay too. To take them off by hand, stop the v3
 lander, remove `hooks/reference-transaction` in the repository's directory and
 then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
@@ -791,11 +795,19 @@ then `hooks/pre-receive.d/receiver`, and run `--undo` once the forge answers.
 account = "v3"                      # the v3 service login
 policy = "/etc/hgl-v3/landing.toml" # the default
 health_wait = "60s"                 # the default, for each service and the forge
-step_wait = "10m"                   # the default, for each step
+step_wait = "10m"                   # the default, for each step; one that starts services
+                                    # has health_wait for each of them besides
 
 [landing]                           # the reviewed landing rules
 path = "/reviewed/landing.toml"
 sha256 = "..."
+
+[limits]                            # the defaults, shown at the start of each run
+command_seconds = 60                # each command that has no wait of its own
+call_seconds = 30                   # each call to the forge
+retry_seconds = 1                   # between two looks at the forge
+lock_seconds = 30                   # how long the snapshot waits for the forge's database
+answer_mib = 4                      # the largest answer of the forge or its database
 
 [snapshot]                          # made if missing, better on another disk
 dir = "/var/backups/hgl-v3"         # the default
@@ -869,9 +881,16 @@ service = "forgejo.service"         # the default
   pushes a task's branch. Set the account to `limited`: on Forgejo 15.0.12 a `PATCH` of
   the user to `public` answers 200 and changes nothing. Only the account itself can
   show its activity again. A pending Ready then goes on by itself.
-- **Needed first.** The v3 user can read `landing.path` and each program,
-  manifest and credential that the file names. `main` protected with named users who may push it and a merge whitelist, and any other credential that
-  the settings name, such as the mirror's. What is missing is named.
+- **The webhook's secret.** Forgejo 15.0.12 answers 200 to a new secret for a webhook
+  and keeps the old one. So a webhook with another secret than the adaptor's file gives
+  way to a new one.
+- **Approvals.** An approval by a user who may write counts, unless the rule of `main`
+  names those who may approve. If one by the adaptor's or the workers' user would count, a
+  `WARNING` line says so.
+- **Needed first.** FILE is a plain file of root's, no link, that no other user can
+  change. The v3 user can read each program, manifest and credential that it names, and
+  root `landing.path`. `main` protected with named users who may push it and a merge
+  whitelist, and any other credential that the settings name, such as the mirror's. What is missing is named.
 - **v2.** The list of users who may push `main` gets one more name. v2's own checks
   of that list expect its lander alone and report the difference, and its
   `forge provision` takes the name away again. v2 needs a setting for it first.
@@ -899,7 +918,17 @@ tester.
 - **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the
   forge, once the new login is in place and the forge has taken its token. The forge
   removes another user's token only for a password. So in a run that finds such a
-  token, the file of the temporary administrator also holds its password until the end.
+  token, the file of the temporary administrator also holds its password until the
+  tokens are gone. A run with `--undo` removes none.
+  **This is for the whole forge:** every token of that name goes, whichever home uses it.
+  Confirm first that no other home does. It would get 401.
+- **Further tokens of its own.** The forge takes each until it is removed there. If it
+  takes more than one, a `WARNING` line names them.
+- **Another login for the forge** is looked for as an `extraHeader` in the Git files of the
+  system and of the account alone. One in a repository's own settings, the environment,
+  `.netrc` or a credential helper is not seen.
+- **Restricted.** If somebody ends that for one of the three users, the command refuses.
+  `--undo` still works.
 - **A new repository** gets the right at the next run with it in the file. One that
   leaves the file keeps its right: doctor names it, take the user off there.
 - **Doctor** has a `worker login` row, one `worker OWNER/NAME` row for each repository,
