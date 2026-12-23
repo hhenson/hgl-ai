@@ -1076,7 +1076,7 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             .unwrap();
         site.worker.admit();
         if per_host {
-            let alive = "doc.builder.alive.host-a";
+            let alive = "doc.builder.sign.host-a";
             let mut signs = site.h.doc_watch(alive).await.unwrap();
             signs.next().await.unwrap().unwrap();
         }

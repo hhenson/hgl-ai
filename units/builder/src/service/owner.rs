@@ -440,6 +440,7 @@ impl Worker {
         } else {
             futures::stream::pending().boxed()
         };
+        alive::drop_old(h.as_ref(), &self.lane.cfg.host).await?;
         let mut late = h.doc_watch(&late_doc(&self.lane.cfg.host)).await?;
         self.reconcile_runs(h.clone()).await?;
         let mut look = Look {
