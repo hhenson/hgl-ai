@@ -2,20 +2,23 @@
 //! decision (#3382). The decision is saved first, so a forge that is away holds
 //! back no other event, and one worker writes the labels. It only adds one: the
 //! highest on the pull request governs, so nothing here lowers a tier.
-use super::{ForgejoForge, Ingress, figures::Source, ready};
+use super::{
+    ForgejoForge, Ingress,
+    due::{Due, Job, Trouble},
+    figures::Source,
+    ready,
+};
 use crate::{
     MAX_JSON,
     fact::{digest, exact_commit},
     http::{Method, Request},
     sha_at,
 };
-use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, Time};
+use hgl_ai_kit::{Check, Handled, Hub, HubError, Message};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
+use std::sync::Arc;
 
 pub(super) const SUBJECT: &str = "evt.coordinator.decision";
 const PREFIX: &str = "doc.forge.tier.";
@@ -98,86 +101,26 @@ fn wanted(msg: &Message) -> Result<Option<Wanted>, Handled> {
     }))
 }
 
-#[derive(Default)]
-struct Entry {
-    /// None: it is tried now, and no decision came since.
-    due: Option<Time>,
-    /// The pull request, and why it has no label.
-    trouble: Option<(String, String)>,
-}
-
 /// What is not settled, by document. A start finds it in the documents again.
 pub(super) struct Tiers {
     figures: Source<Figures>,
-    entries: Mutex<BTreeMap<String, Entry>>,
-    wake: Notify,
-    /// How often the worker had nothing to do.
-    #[cfg(test)]
-    waits: tokio::sync::watch::Sender<usize>,
+    due: Due,
 }
 
 impl Tiers {
     pub fn new(figures: Figures, file: Option<PathBuf>) -> Self {
         Self {
             figures: Source::new(figures, file, |cfg| cfg.tier.valid()),
-            entries: Mutex::default(),
-            wake: Notify::new(),
-            #[cfg(test)]
-            waits: Default::default(),
-        }
-    }
-
-    fn due(&self, key: String, now: Time) {
-        self.entries.lock().unwrap().entry(key).or_default().due = Some(now);
-        self.wake.notify_one();
-    }
-
-    // The next one, or until when there is none.
-    fn take(&self, now: Time) -> Result<String, Option<Time>> {
-        let mut entries = self.entries.lock().unwrap();
-        let waiting = entries.iter_mut().filter(|(_, e)| e.due.is_some());
-        match waiting.min_by_key(|(_, e)| e.due) {
-            Some((key, entry)) if entry.due <= Some(now) => {
-                entry.due = None;
-                Ok(key.clone())
-            }
-            next => Err(next.and_then(|(_, e)| e.due)),
-        }
-    }
-
-    fn settle(&self, key: &str, outcome: Result<(), (String, String)>, now: Time) {
-        let retry_s = self.figures.now().0.retry_s;
-        let mut entries = self.entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(key) else {
-            return;
-        };
-        match outcome {
-            Ok(()) if entry.due.is_none() => {
-                entries.remove(key);
-            }
-            // Another decision came meanwhile, and is due already.
-            Ok(()) => entry.trouble = None,
-            Err(trouble) => {
-                if entry.trouble.as_ref() != Some(&trouble) {
-                    tracing::warn!(pr=%trouble.0, why=%trouble.1, "no tier label");
-                }
-                entry.trouble = Some(trouble);
-                let later = now + chrono::Duration::seconds(retry_s.into());
-                entry.due.get_or_insert(later);
-            }
+            due: Due::new("no tier label"),
         }
     }
 
     pub fn check(&self) -> Check {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
-        let entries = self.entries.lock().unwrap();
-        let mut troubles = entries.values().filter_map(|e| e.trouble.as_ref());
-        let first = troubles.next();
-        let more = troubles.count();
-        match (first, wrong) {
+        match (self.due.trouble(), wrong) {
             (None, None) => Check::ok("tier", figures),
-            (Some((pr, why)), _) => Check::warn(
+            (Some(((pr, why), more)), _) => Check::warn(
                 "tier",
                 format!("{figures}; {pr} has no tier label: {why}; {more} more"),
                 "define tier-1, tier-2 and tier-3 in the repository and let the forge token set labels",
@@ -204,7 +147,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
     match save(hub, &wanted).await {
         Ok(due) => {
             if due {
-                ingress.tiers.due(wanted.key(), hub.clock().now());
+                ingress.tiers.due.add(wanted.key(), hub.clock().now());
             }
             Handled::Done
         }
@@ -241,40 +184,31 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
         let doc = hub.doc_get(&key).await.map_err(unread)?;
         if doc.is_some_and(|doc| doc.value["settled"] != true) {
-            ingress.tiers.due(key, hub.clock().now());
+            ingress.tiers.due.add(key, hub.clock().now());
         }
     }
     Ok(())
 }
 
-pub(super) async fn work(ingress: Arc<Ingress>) {
-    let clock = ingress.hub.clock();
-    let tiers = &ingress.tiers;
-    loop {
-        match tiers.take(clock.now()) {
-            Ok(key) => {
-                let outcome = attempt(&ingress, &key).await;
-                tiers.settle(&key, outcome, clock.now());
-            }
-            Err(until) => {
-                #[cfg(test)]
-                tiers.waits.send_modify(|n| *n += 1);
-                let sleep = async {
-                    match until {
-                        Some(at) => clock.until(at).await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    () = tiers.wake.notified() => (),
-                    () = sleep => (),
-                }
-            }
-        }
+struct Label<'a>(&'a Ingress);
+
+#[async_trait::async_trait]
+impl Job for Label<'_> {
+    fn retry_s(&self) -> u32 {
+        self.0.tiers.figures.now().0.retry_s
+    }
+
+    async fn attempt(&self, key: &str) -> Result<(), Trouble> {
+        attempt(self.0, key).await
     }
 }
 
-async fn attempt(ingress: &Ingress, key: &str) -> Result<(), (String, String)> {
+pub(super) async fn work(ingress: Arc<Ingress>) {
+    let clock = ingress.hub.clock();
+    ingress.tiers.due.work(&*clock, &Label(&ingress)).await;
+}
+
+async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     const HUB: &str = "the hub could not be read or written";
     let hub = ingress.hub.as_ref();
     let failed = |_| (key.to_owned(), HUB.to_owned());
@@ -363,10 +297,7 @@ async fn label(repo: &ForgejoForge, wanted: &Wanted) -> Result<(), String> {
 #[cfg(test)]
 impl Tiers {
     /// Once the worker has tried all that is due by now.
-    pub async fn idle(&self, now: Time) {
-        let mut waits = self.waits.subscribe();
-        let later = |e: &Entry| e.due.is_some_and(|at| at > now);
-        let idle = waits.wait_for(|_| self.entries.lock().unwrap().values().all(later));
-        idle.await.unwrap();
+    pub async fn idle(&self, now: hgl_ai_kit::Time) {
+        self.due.idle(now).await;
     }
 }

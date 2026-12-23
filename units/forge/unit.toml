@@ -9,6 +9,6 @@ provides = [
 ]
 consumes = [
   "evt.roles.ready.v1", "doc.bridge.seat.v2", "evt.coordinator.decision.v2",
-  "landing-attempt.v1", "receiver-question.v1"
+  "evt.lander.landed.v1", "landing-attempt.v1", "receiver-question.v1"
 ]
 commands = []

@@ -1,5 +1,5 @@
 //! Current open records at startup and an explicit read of one issue or PR.
-use super::{Delivery, ForgejoForge, Ingress, record, risk, sync, sync::Origin, tiers};
+use super::{Delivery, ForgejoForge, Ingress, landings, record, risk, sync, sync::Origin, tiers};
 use crate::{Error, MAX_JSON, Result, fact::Event, invalid};
 use axum::http::StatusCode;
 use hgl_ai_kit::{Changed, Ctx, Hub, HubError, Message, Override, Reply, Unit, WayOutcome};
@@ -19,6 +19,7 @@ impl Unit for Reader {
         checks.push(self.0.risk.check());
         checks.push(self.0.pulls.check());
         checks.push(self.0.tiers.check());
+        checks.push(self.0.landings.check());
         checks
     }
 
@@ -26,6 +27,9 @@ impl Unit for Reader {
         let hub = ctx.hub.as_ref();
         if msg.env.kind == tiers::SUBJECT {
             return tiers::handle(&self.0, hub, msg).await;
+        }
+        if msg.env.kind == landings::SUBJECT {
+            return landings::handle(&self.0, hub, msg).await;
         }
         super::ready::handle(&self.0, hub, msg).await
     }
@@ -239,7 +243,8 @@ impl Ingress {
                 }
             }
             for number in listed.into_iter().chain(missed) {
-                if gone.contains(&(&repo.repo, number)) {
+                // One that is still to be closed after its landing is read then.
+                if gone.contains(&(&repo.repo, number)) || self.landings.holds(&repo.repo, number) {
                     continue;
                 }
                 match self.read(hub, repo, number, None).await {

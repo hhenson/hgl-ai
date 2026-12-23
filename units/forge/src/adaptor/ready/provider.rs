@@ -388,6 +388,6 @@ impl Intent {
             && pull["user"]["id"] == self.writer_id
             && pull["head"]["ref"] == self.branch
             && pull["base"]["ref"] == self.base
-            && (self.pr.is_some() || pull["body"] == self.body())
+            && (self.pr.is_some() || self.wrote(&pull["body"]))
     }
 }

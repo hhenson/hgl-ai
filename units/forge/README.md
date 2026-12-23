@@ -355,6 +355,38 @@ retry_s = 30   # the wait after a label that could not be written
 
 It works like `[forge.risk]` below. The health check `tier` shows it.
 
+## After a landing
+
+On `evt.lander.landed` the adaptor writes one comment on the pull request, with the
+landed commit and the head, and closes it. It closes the task's issue only if the
+pull request says that it closes it: the last thing that the forge recorded on the
+issue about this pull request is a closing reference. The pull request that the
+adaptor makes says `Closes #N`. To keep the issue open, edit that before the landing.
+No other issue is closed.
+
+- The pull request ends as closed, not as merged: the adaptor's user may not merge.
+  One that the forge already shows as merged gets no comment.
+- The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.
+  A repeat finds the comment by its marker and the author, and closes only what is
+  open. Once all is done nothing is closed again, so what a person opens later stays
+  open.
+- At the start, before the scan of the open items, it reads the landings that EVT got
+  since the last start (`doc.forge.landings` has the place) and closes them. Else the
+  scan would report a landed task's issue as opened, and the coordinator would take
+  it as a new task. What cannot be closed yet is left out of the scan, and is read
+  once it is settled. The first start reads all of EVT, one call for each event.
+- Nothing is written where the repository has no `[[forge.ready]]` row.
+
+While something could not be done, the health check `landed` names the pull request
+and the reason, and it is tried again. Other events do not wait.
+
+```toml
+[forge.landed]
+retry_s = 30   # the wait after a comment or closure that could not be made
+```
+
+It works like `[forge.risk]` below. The health check `landed` shows it.
+
 ## Risk evidence
 
 The adaptor keeps `doc.forge.risk.<repo>.<pr>` for each open PR

@@ -135,11 +135,19 @@ impl Intent {
         !self.unsent && self.pr.or(self.created).is_none()
     }
 
+    /// The landing closes the task's issue if the pull request still says so then.
     fn body(&self) -> String {
-        format!(
-            "Refs #{}\n\n<!-- forge-task-{} -->",
-            self.issue, self.marker
-        )
+        self.text("Closes")
+    }
+
+    fn text(&self, verb: &str) -> String {
+        let Self { issue, marker, .. } = self;
+        format!("{verb} #{issue}\n\n<!-- forge-task-{marker} -->")
+    }
+
+    /// Also as it was made before #3695.
+    fn wrote(&self, body: &serde_json::Value) -> bool {
+        *body == self.body() || *body == self.text("Refs")
     }
 
     async fn replay_tips(

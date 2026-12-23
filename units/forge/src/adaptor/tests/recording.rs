@@ -14,6 +14,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         risk: risk::Risk::new(&repos, Figures::default(), None),
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
+        landings: landings::Landings::new(LandedFigures::default(), None),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
         turns: Default::default(),
@@ -142,7 +143,7 @@ async fn contracts_for_signed_facts_and_read() {
         tokio::spawn(risk::work(ingress.clone()));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
-            .consume(&[ready::SUBJECT, tiers::SUBJECT])
+            .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
             .ways(&["read"])
             .start(read::Reader(ingress))
             .await
