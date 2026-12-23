@@ -6,6 +6,55 @@
       "type": "string",
       "minLength": 1,
       "description": "v2 Note.body, named `text` here, since `body` is the message's own part: UTF-8 Markdown; the first line names the runtime and the action (PROTO-11)."
+    },
+    "commit_refused": {
+      "type": "object",
+      "properties": {
+        "turn": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The id of the turn whose commit was refused (evt.bridge.turn.v2 `id`)."
+        },
+        "at": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "rule": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "description": "The rule by name. Open list: `home-path`, `session-path`, `cache-file`, `build-output`, `leftover-file`, `virtual-env`, `log-file`; a reader takes any other as \"other\"."
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "The file, from the root of the checkout. Masked, escaped and cut: to be read, not opened."
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The added line, counted in the file as the turn left it. None where the rule is of the file's name."
+              }
+            },
+            "required": [
+              "rule",
+              "path"
+            ]
+          },
+          "description": "What was refused, in the order found: at most 10. Never the text that a rule found."
+        },
+        "omitted": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How many more were found and are not listed."
+        }
+      },
+      "required": [
+        "turn",
+        "at"
+      ],
+      "description": "Added (hgl-ai#4242): the role's own word, not the model's, that the check of the commit refused what the turn left. That turn ends with outcome `blocked` and `forge_has` false, not as a crash: the same tree is refused again, so only a change of the files helps. The files stay in the checkout and the next writer's prompt has the refusal. Sent once for each turn whose files were refused; a round end that runs again alone and is refused for the same reason sends none. `text` says the same in words, with how to write such an example. Without this field the role's model says that it is blocked."
     }
   },
   "required": [
