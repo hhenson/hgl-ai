@@ -4,6 +4,9 @@ use super::*;
 use crate::{fleet::Fleet, pipeline::Table, redact::single_line};
 use serde::Serialize;
 
+// The coordinator's rule for work that was not run (hgl-ai#3908).
+const NOT_RUN: &str = "not-run";
+
 #[derive(Clone, Serialize)]
 struct LastNote {
     seq: u64,
@@ -160,7 +163,7 @@ enum NoteState {
 
 // A wait for a seat holds its note address: the decision, the bridge and the
 // role's own event can each name one control seat in another form.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Wait {
     Note(String, String),
     Bound(String),
@@ -205,6 +208,9 @@ pub(super) struct Work {
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
     waiting: BTreeMap<Wait, (String, String)>,
+    // The wait that each report of work that was not run began, by the
+    // report's EVT place. The coordinator's decision names that place.
+    not_run: BTreeMap<u64, Wait>,
     // The question of each evt.roles.blocked that named one, by its place.
     blocked_asks: BTreeMap<u64, String>,
     holds: BTreeSet<String>,
@@ -340,8 +346,26 @@ impl Work {
         *entry = row;
     }
     fn wait(&mut self, key: Wait, on: &str, detail: &str) {
+        self.not_run.retain(|_, known| *known != key);
         self.waiting
             .insert(key, (on.into(), single_line(detail, 200)));
+    }
+    fn wait_not_run(&mut self, key: Wait, on: &str, detail: &str, place: u64) {
+        self.wait(key.clone(), on, detail);
+        let waiting = &self.waiting;
+        self.not_run.retain(|_, known| waiting.contains_key(known));
+        self.not_run.insert(place, key);
+    }
+    // The coordinator says that nothing runs, why, and what follows. Its
+    // word is for the wait of that report alone, if it still stands.
+    fn explain_not_run(&mut self, b: &Value) {
+        let reason = text(&b["reason"]);
+        if !reason.is_empty()
+            && let Some(key) = b["trigger"].as_u64().and_then(|at| self.not_run.get(&at))
+            && let Some((_, detail)) = self.waiting.get_mut(key)
+        {
+            *detail = single_line(reason, 200);
+        }
     }
     fn observe_note(&mut self, id: &str, e: &Event) -> &NoteState {
         let state = self
@@ -492,6 +516,10 @@ impl Work {
     }
     fn decision(&mut self, e: &Event, current: bool, fleet: &Fleet) {
         let b = e.b;
+        // Such a decision is mostly `not-acted`, since nothing runs.
+        if b["rule"] == NOT_RUN {
+            self.explain_not_run(b);
+        }
         if b["state"] != "applied" {
             return;
         }
@@ -857,7 +885,12 @@ impl Work {
             }
             "evt.lander.refused" => {
                 self.landing = false;
-                self.wait(Wait::Landing, "change", text(&b["failure"]));
+                if b["failure"] == "build_not_run" {
+                    let place = e.msg.place.seq;
+                    self.wait_not_run(Wait::Landing, "build", text(&b["line"]), place);
+                } else {
+                    self.wait(Wait::Landing, "change", text(&b["failure"]));
+                }
             }
             "evt.usage.cost" => {
                 self.row["cost"] = b["cost"].clone();
@@ -908,14 +941,16 @@ impl Work {
                         self.waiting.retain(
                             |k, _| !matches!(k, Wait::Request { key, .. } if key == request),
                         );
-                        self.wait(
-                            Wait::Request {
-                                key: request.clone(),
-                                pr: e.pr().map(|(_, n)| n),
-                            },
-                            text(&wait["on"]),
-                            text(&wait["reason"]),
-                        );
+                        let key = Wait::Request {
+                            key: request.clone(),
+                            pr: e.pr().map(|(_, n)| n),
+                        };
+                        let (on, why) = (text(&wait["on"]), text(&wait["reason"]));
+                        if wait["result"] == "not-run" {
+                            self.wait_not_run(key, on, why, place);
+                        } else {
+                            self.wait(key, on, why);
+                        }
                     }
                     return;
                 }
@@ -933,10 +968,11 @@ impl Work {
                         work: result,
                         pr: e.pr().map(|(_, n)| n),
                     };
-                    self.wait(
+                    self.wait_not_run(
                         key,
                         if e.unit == "builder" { "build" } else { "test" },
                         text(&b["reason"]),
+                        e.msg.place.seq,
                     );
                 }
             }
@@ -972,17 +1008,25 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "");
         }
-        if let Some((on, detail)) = self
-            .waiting
-            .values()
-            .min_by_key(|(on, _)| match on.as_str() {
-                "hold" => 0,
-                "allowance" | "push" => 1,
-                "review" | "signoff" => 2,
-                "turn" => 4,
-                _ => 3,
-            })
+        if let Some((key, (on, detail))) =
+            self.waiting
+                .iter()
+                .min_by_key(|(_, (on, _))| match on.as_str() {
+                    "hold" => 0,
+                    "allowance" | "push" => 1,
+                    "review" | "signoff" => 2,
+                    "turn" => 4,
+                    _ => 3,
+                })
         {
+            // The gate's wait has a platform's reason alone. The landing that
+            // it stopped says that the gate was not run.
+            if *key == Wait::Gate
+                && self.not_run.values().any(|known| *known == Wait::Landing)
+                && let Some((_, detail)) = self.waiting.get(&Wait::Landing)
+            {
+                return ("WAITING", on, detail);
+            }
             return ("WAITING", on, detail);
         }
         ("QUEUED", "", "")
@@ -1258,6 +1302,7 @@ fn first_note(b: &Value, fixing: bool) -> (&'static str, &'static str) {
 fn summary(e: &Event) -> Option<String> {
     let b = e.b;
     match e.kind {
+        "evt.coordinator.decision" if b["rule"] == NOT_RUN => Some(text(&b["reason"]).to_owned()),
         "evt.bridge.seat" | "evt.coordinator.decision" => Some(format!(
             "{} {} {}",
             text(b.get("state")?),

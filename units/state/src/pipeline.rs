@@ -667,7 +667,7 @@ pub(super) fn is_result(kind: &str) -> bool {
 
 // Restatements identify the original work. A test also depends on
 // the build that supplied its artifacts, even without a known base.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ResultWork {
     pub id: String,
     build: Option<String>,
