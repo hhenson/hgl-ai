@@ -1,7 +1,8 @@
-//! The retained risk document of each open pull request, `doc.forge.risk.*`
-//! (contracts/forge/doc.forge.risk.v1). One worker makes every attempt: it
-//! writes `refreshing`, reads the forge, and commits what it read at that
-//! revision. The document is current only after that second write.
+//! The two retained documents of each open pull request: its risk,
+//! `doc.forge.risk.*` (contracts/forge/doc.forge.risk.v1), and the owner's
+//! review, `doc.forge.owner-review.*`. Each has its own queue, with one worker
+//! that makes every attempt: it writes `refreshing`, reads the forge, and commits
+//! what it read at that revision. A document is current only after that second write.
 use super::{ForgejoForge, Ingress, figures::Source, read::pause, read::transient_lookup, ready};
 use crate::{MAX_JSON, invalid};
 use chrono::SecondsFormat;
@@ -18,12 +19,12 @@ use tokio::sync::{Notify, oneshot};
 mod evidence;
 mod figures;
 mod memory;
+mod owner;
 mod request;
 pub use figures::Figures;
-pub(super) use request::{REFRESHED, REQUEST, Waiting, answer};
+pub(super) use request::{REFRESHED, Waiting, answer};
 
 const HUB: &str = "the hub could not be read or written";
-const PREFIX: &str = "doc.forge.risk.";
 // Both are the contract's: a result leaves this much for the next
 // `refreshing`, which names at most so many requests. The figures can only be
 // smaller, so any document can still be marked `refreshing`.
@@ -33,9 +34,38 @@ const MAX_ASKS: usize = 64;
 /// A pull request: the repository's bare name and the number.
 type Target = (String, u64);
 
-fn name(target: &Target) -> Result<String, HubError> {
-    let repo = key_token(&target.0).map_err(HubError::Invalid)?;
-    Ok(format!("{PREFIX}{repo}.{}", target.1))
+/// Which of the documents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Risk,
+    OwnerReview,
+}
+
+impl Kind {
+    /// The document that this request asks for.
+    pub fn of(request: &str) -> Option<Self> {
+        let mut all = [Self::Risk, Self::OwnerReview].into_iter();
+        all.find(|kind| kind.request() == request)
+    }
+
+    pub fn request(self) -> &'static str {
+        match self {
+            Self::Risk => "req.forge.refresh-risk",
+            Self::OwnerReview => "req.forge.refresh-owner-review",
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Risk => "doc.forge.risk.",
+            Self::OwnerReview => "doc.forge.owner-review.",
+        }
+    }
+
+    fn name(self, target: &Target) -> Result<String, HubError> {
+        let repo = key_token(&target.0).map_err(HubError::Invalid)?;
+        Ok(format!("{}{repo}.{}", self.prefix(), target.1))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -112,6 +142,8 @@ struct Entry {
     /// document names the issue yet, so none has them: a stop loses them.
     passed: BTreeSet<(IssueRef, String)>,
     trouble: Option<&'static str>,
+    /// The last result that says what the owner decided.
+    decided: Option<Value>,
 }
 
 impl Entry {
@@ -192,7 +224,7 @@ pub(super) enum Subject {
 /// While this is held, no result is committed for its documents, and each is
 /// `refreshing`. The attempt that takes the change in comes after it.
 pub(super) struct Fence<'a> {
-    risk: &'a Risk,
+    queue: &'a Queue,
     targets: Vec<Target>,
     issue: Option<IssueRef>,
     cause: Cause,
@@ -201,7 +233,7 @@ pub(super) struct Fence<'a> {
 impl Fence<'_> {
     async fn write(&self, hub: &dyn Hub, sighting: &Sighting) -> Result<(), HubError> {
         for target in &self.targets {
-            keep(hub, target, sighting, Some(self.cause)).await?;
+            keep(hub, self.queue.kind, target, sighting, Some(self.cause)).await?;
         }
         Ok(())
     }
@@ -209,7 +241,7 @@ impl Fence<'_> {
     /// The hub has the binding that this fence is for. Without this, the next
     /// attempt looks whether it has.
     pub fn saved(self) {
-        let mut state = self.risk.state.lock().unwrap();
+        let mut state = self.queue.state.lock().unwrap();
         for target in &self.targets {
             state.doubts.remove(target);
         }
@@ -220,7 +252,7 @@ impl Fence<'_> {
 
 impl Drop for Fence<'_> {
     fn drop(&mut self) {
-        let mut state = self.risk.state.lock().unwrap();
+        let mut state = self.queue.state.lock().unwrap();
         for target in &self.targets {
             let entry = state.entry(target);
             entry.held -= 1;
@@ -233,13 +265,14 @@ impl Drop for Fence<'_> {
             state.changed(issue);
         }
         drop(state);
-        self.risk.wake();
+        self.queue.wake();
     }
 }
 
 /// What is due, in memory. A stop loses it: the start makes an attempt for
 /// every open pull request and every document that is there.
-pub(super) struct Risk {
+pub(super) struct Queue {
+    kind: Kind,
     /// The full name of each configured repository.
     full: BTreeMap<String, String>,
     figures: Source<Figures>,
@@ -281,13 +314,101 @@ enum Outcome {
     Failed(&'static str),
 }
 
-impl Risk {
+/// The fences of one change, each for the documents of one kind.
+pub(super) struct Fences<'a>([Option<Fence<'a>>; 2]);
+
+impl Fences<'_> {
+    /// The hub has the binding that these are for.
+    pub fn saved(self) {
+        self.0.into_iter().flatten().for_each(Fence::saved);
+    }
+}
+
+pub(super) struct Documents {
+    pub risk: Queue,
+    pub review: Queue,
+}
+
+impl Documents {
+    /// Both go by the figures of `[forge.risk]`.
     pub fn new(
         repos: &BTreeMap<String, ForgejoForge>,
         figures: Figures,
         file: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
+            risk: Queue::new(Kind::Risk, repos, figures, file.clone()),
+            review: Queue::new(Kind::OwnerReview, repos, figures, file),
+        }
+    }
+
+    fn queue(&self, kind: Kind) -> &Queue {
+        match kind {
+            Kind::Risk => &self.risk,
+            Kind::OwnerReview => &self.review,
+        }
+    }
+
+    fn all(&self) -> [&Queue; 2] {
+        [&self.risk, &self.review]
+    }
+
+    /// The scan at the start found this pull request open.
+    pub fn found_open(&self, repo: &str, pr: u64) {
+        for queue in self.all() {
+            queue.found_open(repo, pr);
+        }
+    }
+
+    /// An explicit `read` of the pull request, under the override's id.
+    pub fn read_asked(&self, repo: &str, pr: u64, id: &str) {
+        for queue in self.all() {
+            queue.read_asked(repo, pr, id);
+        }
+    }
+
+    /// As [`Queue::before`]. `decides`: the owner's review can be another one now.
+    pub async fn before(
+        &self,
+        hub: &dyn Hub,
+        repo: &str,
+        about: Subject,
+        names: &[Value],
+        decides: bool,
+    ) -> Result<Fences<'_>, HubError> {
+        let risk = self.risk.before(hub, repo, about, names).await?;
+        // The document of a closed pull request goes when its task is over.
+        let review = if decides || matches!(about, Subject::Issue(_)) {
+            self.review.before(hub, repo, about, &[]).await?
+        } else {
+            None
+        };
+        Ok(Fences([risk, review]))
+    }
+
+    /// As [`Queue::bind`].
+    pub async fn bind(
+        &self,
+        hub: &dyn Hub,
+        repo: &str,
+        pr: u64,
+        issue: u64,
+    ) -> Result<Fences<'_>, HubError> {
+        let risk = self.risk.bind(hub, repo, pr, issue).await?;
+        let review = self.review.bind(hub, repo, pr, issue).await?;
+        Ok(Fences([risk, review]))
+    }
+}
+
+impl Queue {
+    fn new(
+        kind: Kind,
+        repos: &BTreeMap<String, ForgejoForge>,
+        figures: Figures,
+        file: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            kind,
             full: repos
                 .iter()
                 .map(|(full, r)| (r.repo.clone(), full.clone()))
@@ -346,7 +467,7 @@ impl Risk {
             state.coming.push(issue.clone());
         }
         Fence {
-            risk: self,
+            queue: self,
             targets,
             issue,
             cause,
@@ -372,6 +493,8 @@ impl Risk {
         let who = IssueRef::new(full, number);
         let target = (repo.to_owned(), number);
         let sighting = Sighting::shown(&who, names);
+        // What an issue says is no part of the owner's review.
+        let risk = self.kind == Kind::Risk;
         let fence = {
             let mut state = self.state.lock().unwrap();
             let is_task = |t: &Target| t.0 == repo && state.bound.get(t) == Some(&number);
@@ -384,7 +507,7 @@ impl Risk {
                     let named = state
                         .entries
                         .iter()
-                        .filter(|(t, e)| e.known.contains(&who) || is_task(t))
+                        .filter(|(t, e)| e.known.contains(&who) || (risk && is_task(t)))
                         .map(|(t, _)| t);
                     // A label on a task is kept also before the first document.
                     let tasks = state
@@ -406,7 +529,7 @@ impl Risk {
                     }
                 }
             }
-            let issue = (!pull).then_some(who);
+            let issue = (!pull && risk).then_some(who);
             self.fence(&mut state, targets, issue, Cause::Event)
         };
         fence.write(hub, &sighting).await?;
@@ -476,6 +599,18 @@ impl Risk {
         let (found, rest) = passed.partition(|(who, _)| issues.contains(who));
         entry.passed = rest;
         found
+    }
+
+    /// The last result that says what the owner decided, given the one that is
+    /// replaced. One that is unknown has no room for what was before it, so that is
+    /// in memory alone.
+    fn earlier(&self, target: &Target, read: Option<&Value>) -> Option<Value> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.entry(target);
+        if let Some(read) = read.filter(|read| read["decision"]["state"] != "unknown") {
+            entry.decided = Some(read.clone());
+        }
+        entry.decided.clone()
     }
 
     /// The wait before a call of the hub that failed is made again.
@@ -712,17 +847,25 @@ impl Risk {
             .filter_map(|((repo, pr), e)| Some(format!("{repo}#{pr}: {}", e.trouble?)));
         let first = troubles.next();
         let more = troubles.count();
-        match (wrong, first) {
-            (None, None) => Check::ok("risk", figures.to_string()),
-            (Some(why), _) => Check::warn(
+        let (name, what, repair) = match self.kind {
+            Kind::Risk => (
                 "risk",
+                "evidence",
+                "repair the forge, or shorten what the pull request closes",
+            ),
+            Kind::OwnerReview => ("owner-review", "read of the reviews", "repair the forge"),
+        };
+        match (wrong, first) {
+            (None, None) => Check::ok(name, figures.to_string()),
+            (Some(why), _) => Check::warn(
+                name,
                 format!("{figures}, as last read: {why}"),
                 "correct [forge.risk] in the host file",
             ),
             (None, Some(first)) => Check::warn(
-                "risk",
-                format!("{figures}; no evidence for {first}; {more} more"),
-                "repair the forge, or shorten what the pull request closes",
+                name,
+                format!("{figures}; no {what} for {first}; {more} more"),
+                repair,
             ),
         }
     }
@@ -741,24 +884,29 @@ pub(super) fn see(doc: &mut Value, who: &Value, label: &str) {
 /// Before the first event is published: which issues each document has.
 pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not read the risk documents");
+    let unread = |_| invalid("could not read the retained documents");
     for (full, pr, issue) in ready::bindings(hub).await? {
         // Another owner's repository can have the same bare name.
         if let Some(repo) = ingress.repos.get(&full.to_ascii_lowercase()) {
-            let mut state = ingress.risk.state.lock().unwrap();
-            state.bound.insert((repo.repo.clone(), pr), issue);
+            for queue in ingress.docs.all() {
+                let mut state = queue.state.lock().unwrap();
+                state.bound.insert((repo.repo.clone(), pr), issue);
+            }
         }
     }
-    for key in hub.doc_keys(PREFIX).await.map_err(unread)? {
-        let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
-            continue;
-        };
-        // Also one of a repository that is no longer configured: it must not
-        // stay current.
-        if let (Some(repo), Some(pr)) = (doc.value["repo"].as_str(), doc.value["pr"].as_u64()) {
-            ingress.risk.found_open(repo, pr);
-            let target = (repo.to_owned(), pr);
-            ingress.risk.watch(&target, &memory::known(&doc.value));
+    for queue in ingress.docs.all() {
+        for key in hub.doc_keys(queue.kind.prefix()).await.map_err(unread)? {
+            let Some(doc) = hub.doc_get(&key).await.map_err(unread)? else {
+                continue;
+            };
+            // Also one of a repository that is no longer configured: it must not
+            // stay current.
+            let (repo, pr) = (&doc.value["repo"], &doc.value["pr"]);
+            if let (Some(repo), Some(pr)) = (repo.as_str(), pr.as_u64()) {
+                queue.found_open(repo, pr);
+                let target = (repo.to_owned(), pr);
+                queue.watch(&target, &memory::known(&doc.value));
+            }
         }
     }
     Ok(())
@@ -768,46 +916,49 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
 /// current any more. The worker then makes the attempts.
 pub(super) async fn start(ingress: &Ingress) -> crate::Result<()> {
     let hub = ingress.hub.as_ref();
-    let unread = |_| invalid("could not begin the risk refreshes");
-    let targets = {
-        let state = ingress.risk.state.lock().unwrap();
-        let due = state.entries.iter().filter(|(_, e)| e.due());
-        due.map(|(target, _)| target.clone()).collect::<Vec<_>>()
-    };
+    let unread = |_| invalid("could not begin the refreshes");
     let causes = BTreeSet::from([Cause::Start]);
-    for target in targets {
-        begin(hub, &target, &causes, &[]).await.map_err(unread)?;
+    for queue in ingress.docs.all() {
+        let targets = {
+            let state = queue.state.lock().unwrap();
+            let due = state.entries.iter().filter(|(_, e)| e.due());
+            due.map(|(target, _)| target.clone()).collect::<Vec<_>>()
+        };
+        for target in targets {
+            let begun = begin(hub, queue.kind, &target, &causes, &[]).await;
+            begun.map_err(unread)?;
+        }
     }
     Ok(())
 }
 
-pub(super) async fn work(ingress: Arc<Ingress>) {
+pub(super) async fn work(ingress: Arc<Ingress>, kind: Kind) {
     let clock = ingress.hub.clock();
-    let risk = &ingress.risk;
+    let queue = ingress.docs.queue(kind);
     loop {
         let now = clock.now();
-        let next = risk.next(now);
+        let next = queue.next(now);
         #[cfg(test)]
         if let Next::Wait(until) = &next {
-            risk.waits.send_modify(|turns| *turns += 1);
+            queue.waits.send_modify(|turns| *turns += 1);
             assert!(until.is_none_or(|at| at > now), "it would not sleep");
         }
         match next {
-            Next::Run(target) => run(&ingress, &target).await,
-            Next::Wait(None) => risk.wake.notified().await,
+            Next::Run(target) => run(&ingress, queue, &target).await,
+            Next::Wait(None) => queue.wake.notified().await,
             Next::Wait(Some(at)) => tokio::select! {
-                () = risk.wake.notified() => (),
+                () = queue.wake.notified() => (),
                 () = clock.until(at) => (),
             },
         }
     }
 }
 
-async fn run(ingress: &Ingress, target: &Target) {
-    let mut taken = ingress.risk.take(target);
-    let outcome = attempt(ingress, target, &mut taken).await;
+async fn run(ingress: &Ingress, queue: &Queue, target: &Target) {
+    let mut taken = queue.take(target);
+    let outcome = attempt(ingress, queue, target, &mut taken).await;
     let now = ingress.hub.clock().now();
-    ingress.risk.settle(target, taken, outcome, now);
+    queue.settle(target, taken, outcome, now);
 }
 
 struct Begun {
@@ -816,6 +967,8 @@ struct Begun {
     revision: Revision,
     /// The last complete result, from the document that this one replaces.
     complete: Option<Value>,
+    /// The last result there, complete or not.
+    read: Option<Value>,
     memory: Memory,
 }
 
@@ -832,11 +985,12 @@ async fn refresh(hub: &dyn Hub, causes: &BTreeSet<Cause>) -> Result<Value, HubEr
 
 async fn begin(
     hub: &dyn Hub,
+    kind: Kind,
     target: &Target,
     causes: &BTreeSet<Cause>,
     asks: &[Ask],
 ) -> Result<Begun, HubError> {
-    let name = name(target)?;
+    let name = kind.name(target)?;
     let mut refresh = refresh(hub, causes).await?;
     if !asks.is_empty() {
         refresh["asks"] = json!(asks.iter().map(|a| &a.id).collect::<Vec<_>>());
@@ -848,6 +1002,7 @@ async fn begin(
         let mut complete = None;
         let old = doc.as_ref().map_or(&Value::Null, |doc| &doc.value);
         let memory = Memory::of(old);
+        let read = old.get("read").cloned();
         if let Some(seen) = old.get("seen") {
             value["seen"] = seen.clone();
         }
@@ -872,6 +1027,7 @@ async fn begin(
                     refresh,
                     revision,
                     complete,
+                    read,
                     memory,
                 });
             }
@@ -881,26 +1037,26 @@ async fn begin(
     }
 }
 
-async fn attempt(ingress: &Ingress, target: &Target, taken: &mut Taken) -> Outcome {
+async fn attempt(ingress: &Ingress, queue: &Queue, target: &Target, taken: &mut Taken) -> Outcome {
     let hub = ingress.hub.as_ref();
     let Some(repo) = ingress.repos.values().find(|r| r.repo == target.0) else {
         return Outcome::Gone { waits_for: None };
     };
     // The save of a binding failed, or its answer was lost. The hub knows.
-    while let Some((issue, turn)) = ingress.risk.doubt(target) {
-        if ingress.risk.held(target) {
+    while let Some((issue, turn)) = queue.doubt(target) {
+        if queue.held(target) {
             return Outcome::Again;
         }
         let Ok(saved) = ready::is_bound(hub, repo, target.1, issue).await else {
             return Outcome::Failed(HUB);
         };
-        ingress.risk.reconcile(target, turn, saved);
-        taken.task = ingress.risk.task(&target.0, target.1);
+        queue.reconcile(target, turn, saved);
+        taken.task = queue.task(&target.0, target.1);
     }
-    let Ok(mut begun) = begin(hub, target, &taken.causes, &taken.asks).await else {
+    let Ok(mut begun) = begin(hub, queue.kind, target, &taken.causes, &taken.asks).await else {
         return Outcome::Failed(HUB);
     };
-    let outcome = result(ingress, repo, target, taken.task, &mut begun).await;
+    let outcome = result(ingress, queue, repo, target, taken.task, &mut begun).await;
     if matches!(
         outcome,
         Outcome::Read { .. } | Outcome::Gone { waits_for: None }
@@ -912,31 +1068,41 @@ async fn attempt(ingress: &Ingress, target: &Target, taken: &mut Taken) -> Outco
     if sighting.is_empty() {
         return outcome;
     }
-    while let Err(e) = keep(hub, target, &sighting, None).await {
+    while let Err(e) = keep(hub, queue.kind, target, &sighting, None).await {
         if !transient_lookup(&e) {
             return Outcome::Failed(HUB);
         }
-        ingress.risk.wait(hub).await;
+        queue.wait(hub).await;
     }
     outcome
 }
 
 async fn result(
     ingress: &Ingress,
+    queue: &Queue,
     repo: &ForgejoForge,
     target: &Target,
     task: Option<u64>,
     begun: &mut Begun,
 ) -> Outcome {
     let hub = ingress.hub.as_ref();
-    let figures = ingress.risk.figures.now().0;
-    let most = figures.references;
-    let read = evidence::read(ingress, repo, target, task, most, &mut begun.memory);
-    let evidence = match read.await {
+    let figures = queue.figures.now().0;
+    let seen = match queue.kind {
+        Kind::Risk => {
+            let most = figures.references;
+            evidence::read(ingress, repo, target, task, most, &mut begun.memory).await
+        }
+        Kind::OwnerReview => {
+            let earlier = queue.earlier(target, begun.read.as_ref());
+            let refresh = &begun.refresh["id"];
+            owner::read(hub, repo, target.1, refresh, earlier.as_ref()).await
+        }
+    };
+    let evidence = match seen {
         Seen::Read(evidence) => evidence,
         Seen::Moved => return Outcome::Again,
         Seen::Unreadable(why) => return Outcome::Failed(why),
-        Seen::Closed => return gone(hub, repo, task, begun).await,
+        Seen::Closed => return gone(hub, queue, repo, target, task, begun).await,
     };
     let mut read = evidence.value.clone();
     read["refresh"] = begun.refresh.clone();
@@ -965,11 +1131,11 @@ async fn result(
     }
     // This attempt can have begun after the fence wrote its `refreshing`. A fence that
     // comes after this look has yet to write, so it replaces the result or prevents it.
-    if ingress.risk.held(target) {
+    if queue.held(target) {
         return Outcome::Again;
     }
     // Where an event or a new task came meanwhile, the document has moved.
-    match commit(ingress, &begun.name, value, begun.revision).await {
+    match commit(hub, queue, &begun.name, value, begun.revision).await {
         Ok(Some(revision)) => Outcome::Read {
             evidence,
             revision,
@@ -985,11 +1151,12 @@ async fn result(
 // attempt that runs cannot commit.
 async fn keep(
     hub: &dyn Hub,
+    kind: Kind,
     target: &Target,
     sighting: &Sighting,
     cause: Option<Cause>,
 ) -> Result<(), HubError> {
-    let name = name(target)?;
+    let name = kind.name(target)?;
     loop {
         let doc = hub.doc_get(&name).await?;
         let mut value = match (&doc, cause) {
@@ -1020,17 +1187,17 @@ async fn keep(
 // None: another write came first, so this result is discarded. A lost answer
 // can hide a commit, which the next write then finds.
 async fn commit(
-    ingress: &Ingress,
+    hub: &dyn Hub,
+    queue: &Queue,
     name: &str,
     value: Value,
     revision: Revision,
 ) -> Result<Option<Revision>, HubError> {
-    let hub = ingress.hub.as_ref();
     loop {
         match hub.doc_update(name, value.clone(), revision).await {
             Ok(revision) => return Ok(Some(revision)),
             Err(HubError::Conflict { .. }) => break,
-            Err(e) if transient_lookup(&e) => ingress.risk.wait(hub).await,
+            Err(e) if transient_lookup(&e) => queue.wait(hub).await,
             Err(e) => return Err(e),
         }
     }
@@ -1042,8 +1209,21 @@ async fn commit(
 }
 
 // The document goes once the pull request is closed and its task is over.
-async fn gone(hub: &dyn Hub, repo: &ForgejoForge, task: Option<u64>, begun: &Begun) -> Outcome {
+async fn gone(
+    hub: &dyn Hub,
+    queue: &Queue,
+    repo: &ForgejoForge,
+    target: &Target,
+    task: Option<u64>,
+    begun: &Begun,
+) -> Outcome {
     if let Some(issue) = task {
+        // Until now no event of the task concerned the owner's review. One that comes
+        // after the read below must begin an attempt.
+        if queue.kind == Kind::OwnerReview {
+            let task = IssueRef::new(&repo.full(&repo.repo), issue);
+            queue.watch(target, &BTreeSet::from([task]));
+        }
         let Ok(api) = repo.repo_api(&repo.repo) else {
             return Outcome::Failed(HUB);
         };

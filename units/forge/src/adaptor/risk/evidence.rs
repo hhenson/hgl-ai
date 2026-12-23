@@ -74,13 +74,20 @@ pub(super) enum Seen {
 
 // What must be the same at the end of a read as at its start.
 #[derive(PartialEq)]
-struct Stand {
-    head: String,
+pub(super) struct Stand {
+    pub head: String,
     /// The branch and its commit. The repository is the configured one.
     base: [String; 2],
     labels: BTreeSet<String>,
     revision: fact::Revision,
     push: Option<(u64, Option<String>)>,
+}
+
+impl Stand {
+    /// Whether this is the same stay at the same head, on the same base.
+    pub fn stays(&self, now: &Self) -> bool {
+        self.head == now.head && self.base == now.base && self.push == now.push
+    }
 }
 
 const PULL: &str = "the pull request could not be read";
@@ -188,7 +195,7 @@ async fn order(
 
 /// What one look at the pull request showed, also where it then failed.
 #[derive(Default)]
-struct Look {
+pub(super) struct Look {
     labels: Vec<String>,
     records: Glimpse,
 }
@@ -214,7 +221,7 @@ fn shown(row: &Value) -> impl Iterator<Item = &str> {
 }
 
 // None: it is closed. Not found is no answer to that.
-async fn stand(
+pub(super) async fn stand(
     repo: &ForgejoForge,
     number: u64,
     look: &mut Look,
@@ -297,7 +304,7 @@ pub(super) async fn read(
         // One that came earlier in this attempt is remembered here.
         let found = [Some(named.clone()), to.clone()].into_iter().flatten();
         let found = found.collect::<BTreeSet<_>>();
-        for (who, label) in ingress.risk.watch(target, &found) {
+        for (who, label) in ingress.docs.risk.watch(target, &found) {
             seen.push((to.clone().unwrap_or(who), label));
         }
         watched.extend(found);
@@ -329,7 +336,7 @@ pub(super) async fn read(
         Err(reason) => unknown(reason),
     };
     complete &= known;
-    ingress.risk.came(&watched).await;
+    ingress.docs.risk.came(&watched).await;
     // The timelines that were read for other purposes, each with the reference
     // that it was read by.
     let outside = memory.outside(&subjects);
@@ -409,7 +416,7 @@ pub(super) async fn read(
 
 // The visit has the number that evt.forge.pr gave it, so it needs both the
 // published cursor and the forge's own record. Never a guess.
-async fn visit(
+pub(super) async fn visit(
     hub: &dyn Hub,
     repo: &ForgejoForge,
     number: u64,
@@ -506,13 +513,14 @@ async fn resolve(repo: &ForgejoForge, named: &IssueRef) -> (Value, Option<IssueR
 }
 
 // The one account that may clear a risk, for every subject.
-struct Owner<'a> {
-    login: &'a str,
-    id: Option<u64>,
+pub(super) struct Owner<'a> {
+    pub login: &'a str,
+    /// None: the forge did not confirm the account.
+    pub id: Option<u64>,
 }
 
 impl<'a> Owner<'a> {
-    async fn read(repo: &'a ForgejoForge) -> Self {
+    pub async fn read(repo: &'a ForgejoForge) -> Self {
         let login = repo.owner.as_str();
         let id = repo
             .get("owner account", &format!("users/{login}"), MAX_JSON)

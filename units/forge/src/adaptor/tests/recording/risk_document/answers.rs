@@ -36,7 +36,8 @@ impl Served {
 
 async fn rig() -> Rig {
     let rig = Rig::new().await;
-    rig.bus.only(risk::REQUEST, &["lander", "coordinator"]);
+    rig.bus
+        .only(risk::Kind::Risk.request(), &["lander", "coordinator"]);
     rig.bus.only("req.forge.health", &["operator"]);
     rig.idle().await;
     rig
@@ -46,7 +47,7 @@ async fn rig() -> Rig {
 fn sent(rig: &Rig, who: &str, id: &str) -> JoinHandle<Message> {
     let hub = rig.bus.connect(who);
     let about = rig.request(id, HEAD, Value::Null).env.about.unwrap();
-    let ask = Draft::new(risk::REQUEST, json!({"visit":{"by":"opened"}}));
+    let ask = Draft::new(risk::Kind::Risk.request(), json!({"visit":{"by":"opened"}}));
     let ask = ask.about(about).id(id);
     tokio::spawn(async move {
         let until = hub.clock().now() + chrono::Duration::minutes(1);
@@ -63,12 +64,12 @@ async fn the_service_goes_on_while_the_forge_is_read_and_one_attempt_answers_two
     let served = Served::new(&rig).await;
     // An attempt is under way, so both wait for the next one.
     let begin = rig.bus.gate(&format!("put:{DOC}"));
-    rig.ingress.risk.read_asked("alpha", 40, "first");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "first");
     begin.reached().await;
     let asks = [("lander", "ask-1"), ("coordinator", "ask-2")];
     let asks = asks.map(|(who, id)| sent(&rig, who, id));
     // The second is heard while the first waits, and so is another request.
-    rig.ingress.risk.asked(2).await;
+    rig.ingress.docs.risk.asked(2).await;
     let operator = rig.bus.connect("operator");
     let until = operator.clock().now() + chrono::Duration::minutes(1);
     let health = Draft::new("req.forge.health", json!({}));
@@ -94,10 +95,10 @@ async fn a_request_that_a_stop_left_unanswered_is_answered_after_the_start() {
     let rig = rig().await;
     let served = Served::new(&rig).await;
     let begin = rig.bus.gate(&format!("put:{DOC}"));
-    rig.ingress.risk.read_asked("alpha", 40, "first");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "first");
     begin.reached().await;
     let ask = sent(&rig, "lander", "ask-1");
-    rig.ingress.risk.asked(1).await;
+    rig.ingress.docs.risk.asked(1).await;
     served.stop().await;
     assert!(!ask.is_finished());
     let rig = rig.restarted().await;
@@ -132,14 +133,19 @@ async fn a_request_given_again_while_it_is_open_asks_for_no_other_read() {
     let rig = rig().await;
     let work = tokio::spawn(later::work(rig.ingress.clone()));
     let begin = rig.bus.gate(&format!("put:{DOC}"));
-    rig.ingress.risk.read_asked("alpha", 40, "first");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "first");
     begin.reached().await;
     let msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
     let count = Arc::new(watch::Sender::new(0));
     // As the kit does with each delivery of the one record.
     for delivered in 1..=3 {
         let acker = Box::new(Counted(count.clone()));
-        let d = Delivery::new(risk::REQUEST.into(), Ok(msg.clone()), delivered, acker);
+        let d = Delivery::new(
+            risk::Kind::Risk.request().into(),
+            Ok(msg.clone()),
+            delivered,
+            acker,
+        );
         let d = later::wrapped(&rig.ingress, d);
         assert_eq!(rig.ask(&msg).await.state, ReplyState::Accepted);
         d.ack().await.unwrap();
@@ -215,7 +221,7 @@ async fn nothing_ends_well_under_a_fence_that_the_attempt_began_after() {
         let point = if written { "wrote" } else { "put" };
         let begin = rig.bus.gate(&format!("{point}:{DOC}"));
         let hub = rig.bus.connect(ROLE);
-        let risk = &rig.ingress.risk;
+        let risk = &rig.ingress.docs.risk;
         let msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
         let (reply, under) = tokio::join!(rig.ask(&msg), async {
             begin.reached().await;

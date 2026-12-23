@@ -1,14 +1,13 @@
-//! `req.forge.refresh-risk`: a fresh read for the coordinator or the lander. The hub
-//! holds who may send it. The answer is kept under the request's id
-//! until its `until`.
-use super::{Answered, Ask, HUB, Visit};
+//! `req.forge.refresh-risk` and `req.forge.refresh-owner-review`: a fresh read for
+//! the coordinator or the lander. The hub holds who may send it. The answer is kept
+//! under the request's id until its `until`.
+use super::{Answered, Ask, HUB, Kind, Visit};
 use crate::adaptor::{Ingress, read::transient_lookup};
 use crate::fact::{digest, exact_commit};
 use hgl_ai_kit::{Hub, HubError, Message, Reply, Time};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
-pub(in crate::adaptor) const REQUEST: &str = "req.forge.refresh-risk";
 /// The kept answers, by the request's id.
 pub(in crate::adaptor) const REFRESHED: &str = "doc.forge.refreshed.";
 const LATE: &str = "the forge was not read in time";
@@ -20,6 +19,7 @@ fn bound(msg: &Message) -> String {
 }
 
 struct Wanted {
+    kind: Kind,
     repo: String,
     pr: u64,
     head: String,
@@ -27,9 +27,9 @@ struct Wanted {
 }
 
 fn wanted(ingress: &Ingress, msg: &Message) -> Result<Wanted, &'static str> {
-    if msg.env.v != 1 {
-        return Err("not a request of req.forge.refresh-risk.v1");
-    }
+    let Some(kind) = Kind::of(&msg.env.kind).filter(|_| msg.env.v == 1) else {
+        return Err("not a request for a refresh in version 1");
+    };
     let visit = &msg.body["visit"];
     let push = visit.get("push");
     let visit = match (visit["by"].as_str(), push.and_then(Value::as_u64)) {
@@ -41,10 +41,11 @@ fn wanted(ingress: &Ingress, msg: &Message) -> Result<Wanted, &'static str> {
     let (Some(repo), Some(pr), Some(head)) = (about.repo, about.pr, about.head) else {
         return Err("the request names no repository, pull request and head");
     };
-    if pr == 0 || !exact_commit(&head) || !ingress.risk.full.contains_key(&repo) {
+    if pr == 0 || !exact_commit(&head) || !ingress.docs.queue(kind).full.contains_key(&repo) {
         return Err("the pull request is not this adaptor's");
     }
     Ok(Wanted {
+        kind,
         repo,
         pr,
         head,
@@ -92,7 +93,7 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
         return Err(Reply::refused(LATE));
     }
     let (send, receive) = oneshot::channel();
-    ingress.risk.ask(
+    ingress.docs.queue(wanted.kind).ask(
         &(wanted.repo, wanted.pr),
         Ask {
             id: msg.env.id.clone(),
@@ -152,7 +153,7 @@ impl Waiting {
                         _ => Reply::refused(HUB),
                     };
                 }
-                Err(e) if transient_lookup(&e) => ingress.risk.wait(hub).await,
+                Err(e) if transient_lookup(&e) => ingress.docs.risk.wait(hub).await,
                 Err(_) => return Reply::refused(HUB),
             }
         }
@@ -168,7 +169,7 @@ async fn saved(
     let doc = loop {
         match hub.doc_get(key).await {
             Ok(doc) => break doc,
-            Err(e) if transient_lookup(&e) => ingress.risk.wait(hub).await,
+            Err(e) if transient_lookup(&e) => ingress.docs.risk.wait(hub).await,
             Err(e) => return Err(e),
         }
     };

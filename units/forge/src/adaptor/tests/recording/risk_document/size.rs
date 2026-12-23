@@ -58,7 +58,7 @@ async fn a_result_one_byte_over_the_limit_is_not_committed_and_the_last_one_stay
     assert_eq!(doc["state"], "refreshing");
     assert_eq!(doc["read"]["complete"], true);
     assert_eq!(doc["read"]["refresh"]["asks"], json!(["ask-0"]));
-    assert!(rig.ingress.risk.check().line().contains("too large"));
+    assert!(rig.ingress.docs.risk.check().line().contains("too large"));
     // It is not repeated for its size.
     let calls = rig.world(|w| w.calls.len());
     rig.clock.advance(chrono::Duration::hours(1));
@@ -72,12 +72,12 @@ async fn the_longest_refreshing_fits_beside_the_largest_result() {
     let rig = rig.restarted().await;
     rig.idle().await;
     let hold = rig.bus.gate(&format!("put:{DOC}"));
-    rig.ingress.risk.read_asked("alpha", 40, "ask-2");
+    rig.ingress.docs.risk.read_asked("alpha", 40, "ask-2");
     hold.reached().await;
     let ask = |i: usize| rig.request(&format!("{i:0160}"), HEAD, json!({"by":"opened"}));
     let asks = (0..65).map(ask).collect::<Vec<_>>();
     let largest = async {
-        rig.ingress.risk.asked(65).await;
+        rig.ingress.docs.risk.asked(65).await;
         hold.open();
         let doc = rig.when(|v| {
             let asks = v["refreshing"]["asks"].as_array();

@@ -136,7 +136,7 @@ async fn finish(ingress: &Ingress, open: Open) {
         }
         match hub.answer(&msg, body.clone()).await {
             Ok(()) => break,
-            Err(HubError::Unreachable { .. }) => ingress.risk.wait(hub).await,
+            Err(HubError::Unreachable { .. }) => ingress.docs.risk.wait(hub).await,
             // As the kit too: one that the hub does not let this unit answer.
             Err(error) => {
                 tracing::warn!(%id, %error, "cannot answer");
@@ -160,7 +160,7 @@ async fn forget(ingress: &Ingress) {
     let keys = loop {
         match hub.doc_keys(risk::REFRESHED).await {
             Ok(keys) => break keys,
-            Err(HubError::Unreachable { .. }) => ingress.risk.wait(hub).await,
+            Err(HubError::Unreachable { .. }) => ingress.docs.risk.wait(hub).await,
             Err(error) => {
                 tracing::warn!(%error, "could not list the kept answers");
                 break Vec::new();
@@ -277,7 +277,7 @@ impl LaterHub {
 
 pub(super) fn wrapped(ingress: &Arc<Ingress>, d: Delivery) -> Delivery {
     let place = match &d.message {
-        Ok(msg) if msg.env.kind == risk::REQUEST => at(&msg.place),
+        Ok(msg) if risk::Kind::of(&msg.env.kind).is_some() => at(&msg.place),
         _ => return d,
     };
     let given = &ingress.later.given;

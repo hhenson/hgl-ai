@@ -14,6 +14,7 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   `crates/gh/src/forge/tests/forgejo.rs` and `gate.rs`
 - `forgejo.rs` closing references, `tier_issue`, `issue_labels` and
   `label_history`, and the owner rule of `crates/gh/src/tier.rs`
+- `forgejo.rs` `owner_reviews` and `latest_owner_review` of `forge.rs`
 - `forgejo.rs` commit statuses and their summary, `crates/gh/src/bot.rs`
   and the owner's request of `bot_request.rs`, as `table.rs::pr_info`
   puts them together
@@ -321,7 +322,8 @@ the read is made again after `retry_s`. It is published like the other events, s
 a stop at any point publishes it once.
 
 `unresolved` counts every conversation, also one that does not block. `bot` is by
-the configured login, as in v2. The read begins no attempt at the risk evidence.
+the configured login, as in v2. The read begins no attempt at the risk evidence
+or at the owner's review.
 
 ```toml
 [forge.read]
@@ -534,6 +536,34 @@ A document that is larger than a new `result_bytes` can still be marked
 `refreshing`. All are read from the host file again at each attempt. A bad value
 changes nothing: the last good ones stay in force. The health check `risk`
 shows them, with what is wrong and the first PR without evidence.
+
+## Owner's review
+
+The adaptor keeps `doc.forge.owner-review.<repo>.<pr>` for each open PR
+(`contracts/forge/doc.forge.owner-review.v1`), and `req.forge.refresh-owner-review`
+asks for a fresh read. It works as the risk document does: the same attempt, fences,
+start, kept answers and deletion, and the figures of `[forge.risk]`. It has its own
+queue and worker, so neither waits for the other. The health check `owner-review`
+names the first PR whose read failed.
+
+These begin an attempt: an event of the PR other than `pull-request-read`; a review
+event, but not `review-threads`; a webhook of a changed inline comment, or of a review
+that was dismissed, edited or deleted, which publishes nothing; a new binding; a
+request; an explicit `read`; and the start. An event of an issue begins none, but for
+the task of a closed PR, whose document goes when the task is over.
+
+The decision is the owner's review with the greatest ID across the whole PR, also if it
+is dismissed or of another commit. Only a reader compares its commit with the head. The
+PR is read before and after the list. If its head, latest push or base moved, nothing is
+committed and the attempt begins again.
+
+The decision is `unknown`, never `none`, if the list could not be read, a row is
+malformed, an ID repeats, or the owner's login and account ID do not agree. As for the
+risk, such a result is not read again by itself.
+
+`withdrawn` says what became of the decision before. It stays while the decision does,
+with the attempt that found it. An `unknown` result has no room for the decision before
+it. That is then in memory alone, so a stop at that point loses it.
 
 ## Receiver
 

@@ -15,7 +15,7 @@ async fn a_refresh_answers_at_most_the_configured_number_of_requests() {
     rig.idle().await;
     let begin = rig.bus.gate(&format!("put:{DOC}"));
     for id in ["a", "b", "c"] {
-        rig.ingress.risk.read_asked("alpha", 40, id);
+        rig.ingress.docs.risk.read_asked("alpha", 40, id);
     }
     begin.reached().await;
     begin.open();

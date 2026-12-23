@@ -31,8 +31,12 @@ pub(super) enum Delivery {
     Issue,
     IssueLabel,
     PullLabel,
-    Comment { pull: bool },
+    Comment {
+        pull: bool,
+    },
     Review(ReviewVerdict),
+    /// A review was dismissed, edited or deleted. It publishes nothing.
+    ReviewChanged(ReviewVerdict),
     Threads,
     Push,
     PullRequest,
@@ -88,6 +92,13 @@ impl Delivery {
                 "pull_request_comment" | "pull_request_review_comment",
                 "created" | "edited" | "deleted",
             ) => Self::Threads,
+            ("pull_request_approved", "dismissed" | "edited" | "deleted") => {
+                Self::ReviewChanged(ReviewVerdict::Approved)
+            }
+            ("pull_request_rejected", "dismissed" | "edited" | "deleted") => {
+                Self::ReviewChanged(ReviewVerdict::ChangesRequested)
+            }
+            ("pull_request_comment", "dismissed") => Self::ReviewChanged(ReviewVerdict::Commented),
             ("push", _) => Self::Push,
             ("pull_request", "label_updated" | "label_cleared") => Self::PullLabel,
             ("pull_request", "opened" | "reopened" | "edited" | "closed") => Self::PullRequest,
@@ -121,7 +132,7 @@ impl Delivery {
         names.filter(usable).cloned().collect()
     }
 
-    /// Which risk documents it concerns. A closed pull request gets none.
+    /// Which documents it concerns. A closed pull request gets none.
     pub(super) fn concerns(self, number: u64, payload: &Value) -> Subject {
         match self {
             Self::Issue | Self::IssueLabel | Self::Comment { pull: false } => {
@@ -143,9 +154,14 @@ impl Delivery {
             Self::PullLabel => "pull_request_label",
             Self::Comment { pull: false } => "issue_comment",
             Self::Comment { pull: true } => "pull_request_comment",
-            Self::Review(ReviewVerdict::Approved) => "pull_request_review_approved",
-            Self::Review(ReviewVerdict::ChangesRequested) => "pull_request_review_rejected",
-            Self::Review(ReviewVerdict::Commented) => "pull_request_review_comment",
+            Self::Review(ReviewVerdict::Approved)
+            | Self::ReviewChanged(ReviewVerdict::Approved) => "pull_request_review_approved",
+            Self::Review(ReviewVerdict::ChangesRequested)
+            | Self::ReviewChanged(ReviewVerdict::ChangesRequested) => {
+                "pull_request_review_rejected"
+            }
+            Self::Review(ReviewVerdict::Commented)
+            | Self::ReviewChanged(ReviewVerdict::Commented) => "pull_request_review_comment",
             Self::Threads => "pull_request_review_comment",
             Self::Push => "push",
             Self::PullRequest => "pull_request",
@@ -158,8 +174,10 @@ impl Delivery {
         event_type.is_none_or(|actual| actual == expected)
             && subscriptions.iter().any(|sub| {
                 sub == expected
-                    || (matches!(self, Self::Review(_) | Self::Threads)
-                        && sub == "pull_request_review")
+                    || (matches!(
+                        self,
+                        Self::Review(_) | Self::ReviewChanged(_) | Self::Threads
+                    ) && sub == "pull_request_review")
             })
     }
 
@@ -210,7 +228,7 @@ impl Delivery {
                 )
                 .await;
             }
-            Self::Threads => return Ok(Normalized::default()),
+            Self::ReviewChanged(_) | Self::Threads => return Ok(Normalized::default()),
             Self::Push => {
                 let after = string(&payload["after"])?;
                 if after == "0000000000000000000000000000000000000000" {
