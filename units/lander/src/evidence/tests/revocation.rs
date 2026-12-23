@@ -26,7 +26,8 @@ fn assess(events: &[Message], cutoff: Option<u64>) -> Checked<'static> {
 
 fn judge_review(facts: &Checked<'_>) -> anyhow::Result<Judgement> {
     let doc = policy(7, DEC14);
-    facts.require_review(Ok(&doc), judge(Ok(&doc), &facts.change, &facts.receipts))
+    let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+    facts.require_review(Ok(&doc), judged, &Limits::default())
 }
 
 #[test]

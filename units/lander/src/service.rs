@@ -1005,6 +1005,7 @@ impl Lander {
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
             hold_labels: &|| s.hold_labels.clone(),
+            limits: s.figures.review(),
             unit: &unit,
             rows: Some(&j.rows),
             work: &j.work,
@@ -1196,6 +1197,7 @@ impl Lander {
             risk_wait: seconds(s.figures.risk_seconds),
             // Of now, at each check: an owner's new hold stops this attempt.
             hold_labels: &|| self.settings.current().hold_labels,
+            limits: s.figures.review(),
             unit,
             rows: Some(&judged.rows),
             work: &judged.work,
