@@ -1014,7 +1014,7 @@ path = "/reviewed/helper"
 sha256 = "..."                      # see below
 
 [unit.lander]                       # one for each unit
-path = "/reviewed/hgl-ai-land"      # the program that is staged now
+path = "/reviewed/hgl-ai-lander"      # the program that is staged now
 sha256 = "..."
 release = "COMMIT.BUILD"            # the commit, and the builder's ID of its build
 hands_over = false                  # the default: true for bridge, builder and tester
@@ -1025,7 +1025,7 @@ that directory. The digests in FILE cover the helper and the programs, so the co
 names two digests, of the installer and of FILE, and root uses its own copies of both:
 
 ```sh
-sudo sh -euc 'umask 077; dir=$(mktemp -d /root/pairs.XXXXXXXX)
+sudo sh -euc 'umask 077; dir=$(mktemp -d ~root/pairs.XXXXXXXX)
 cp -- "$1" "$dir/install"; cp -- "$2" "$dir/pairs.toml"; cd "$dir"
 printf "%s  install\n%s  pairs.toml\n" "$3" "$4" | sha256sum -c --strict
 chmod 700 install; ./install install pairs pairs.toml' pairs INSTALLER FILE SHA256 SHA256
@@ -1060,7 +1060,7 @@ on them: the single service ends its work with systemd's own limit.
    helper = "/opt/hgl-v3/units/lander/hgl-ai-deploy"
    stage = "/opt/hgl-v3/units/lander/stage"
    binary = "/opt/hgl-v3/units/lander/bin/lander"
-   artifact = "compile/hgl-ai-land"
+   artifact = "compile/hgl-ai-lander"
    service = true                    # false for deploy itself
    ```
 
@@ -1087,7 +1087,7 @@ pair`, and doctor shows them:
 | --- | --- | --- |
 | `start_seconds` | 0, none | How long systemd gives a slot to get ready. The helper has `manager_seconds`. |
 | `stop_seconds` | 0, none | How long bridge, builder or tester may take to end its work. |
-| `agent_start_seconds` | 300 | How long deploy's agent may take to get ready. |
+| `agent_start_seconds` | 300 | How long deploy's agent, or its `serve`, may take to get ready. No helper starts them. |
 | `wait_seconds` | 120 | How long `install pair` waits for the slot that it starts. |
 
 Two things stay as they were staged: the commands that a unit has in `.local/bin/v3`, and

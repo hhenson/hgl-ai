@@ -33,7 +33,7 @@ pub struct Limits {
     pub start_seconds: u32,
     /// How long one that hands over may take to end its work. 0: no limit.
     pub stop_seconds: u32,
-    /// How long deploy's agent may take until it is ready.
+    /// How long a service of deploy, which no helper starts, may take until it is ready.
     pub agent_start_seconds: u32,
     /// How long `install pair` waits for the service that it starts.
     pub wait_seconds: u32,
@@ -68,7 +68,7 @@ impl Limits {
             n => format!("{n} s"),
         };
         format!(
-            "start {} (start_seconds), stop {} (stop_seconds), deploy's agent {} s \
+            "start {} (start_seconds), stop {} (stop_seconds), deploy's own start {} s \
              (agent_start_seconds), wait {} s (wait_seconds), of [limits.pair]",
             or_none(self.start_seconds),
             or_none(self.stop_seconds),
@@ -370,11 +370,12 @@ impl Unit {
             env += &format!("Environment=HGL_AI_CAP={}\n", cap.display());
         }
         if self.name == ALONE {
+            // No helper starts it, so only systemd can end a start that takes too long.
+            start = limits.agent_start_seconds.to_string();
             // Its own exit for a new program is no failure, or it would be put back.
             more += &format!("SuccessExitStatus={REPLACED}\nRestartForceExitStatus={REPLACED}\n");
         }
         if app == AGENT {
-            start = limits.agent_start_seconds.to_string();
             head += &format!("OnFailure={BACK}\n");
         }
         let program = self.program.display();
@@ -730,10 +731,9 @@ fn ready(unit: &Unit, io: &impl Io) -> Result<()> {
 /// Move `name` from its pair to its single service, with the program that it has now.
 pub fn back(root: &Path, host: &mut Host, name: &str, io: &impl Io) -> Result<()> {
     let unit = Unit::open(root, host, name)?;
-    ensure!(
-        unit.apps.iter().any(|app| in_use(&host.home, app)),
-        "{name} is no pair here"
-    );
+    // Its files go last, so what is left of them is a way back that was cut off.
+    let left = |app: &&str| there(unit_dir(&host.home).join(slot(app, SLOTS[0])));
+    ensure!(unit.apps.iter().any(left), "{name} is no pair here");
     unit.unserved(host, "first")?;
     let release = unit.installed(io)?;
     let now = unit.selected(io)?;
@@ -845,7 +845,7 @@ mod tests {
         // back, for `serve` rolls nothing.
         let deploy = unit("deploy", &["deploy", "deploy-agent"], false);
         for (app, words, start, back) in [
-            ("deploy", "serve", "60", false),
+            ("deploy", "serve", "30", false),
             ("deploy-agent", "agent", "30", true),
         ] {
             let text = deploy.service(app, "a", &limits);

@@ -21,7 +21,7 @@ if [ "$1" = inside ]; then
     cd $root
     umask 022
     mkdir -p usr/local/bin etc/sudoers.d opt proc sys dev run/user run/systemd/system tmp \
-        var/lib/systemd/linger var/tmp root t/real t/units t/given
+        var/tmp root t/real t/units t/given
     for dir in /usr/*; do
         [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$dir" != /usr/local ] || continue
         mkdir ".$dir"
@@ -49,7 +49,6 @@ if [ "$1" = inside ]; then
     mkdir -p t/home/.local/state/hgl-v3/logs
     chmod 700 t/home/.local/state t/home/.local/state/hgl-v3 t/home/.local/state/hgl-v3/logs
     chown -R 1:1 t/home "$group"
-    touch "var/lib/systemd/linger/$login"
 
     # The host's system manager knows nothing of this login's manager.
     cp /usr/bin/systemctl t/real/
@@ -59,6 +58,10 @@ case $1 in
     --system) [ "$*" = "--system is-active --quiet user@1.service" ] ;;
     *) exec /t/real/systemctl "$@" ;;
 esac
+SCRIPT
+    cat > t/loginctl <<'SCRIPT'
+#!/bin/sh
+[ "$*" = "show-user --property=Linger --value $(id -nu 1)" ] && echo yes
 SCRIPT
     cp /usr/bin/setpriv t/real/
     chmod 4755 t/real/setpriv
@@ -84,7 +87,7 @@ uid=$(id -u "$2")
 shift 3
 exec setpriv --reuid="$uid" --regid="$uid" --clear-groups -- "$@"
 SCRIPT
-    for tool in systemctl sudo runuser; do
+    for tool in systemctl loginctl sudo runuser; do
         chmod 755 "t/$tool" t/allowed
         path=$(readlink -f "/usr/bin/$tool" || readlink -f "/usr/sbin/$tool")
         [ -e "$path" ] || path=$(readlink -f "/usr/sbin/$tool")
@@ -192,7 +195,7 @@ sha256 = '$(sum "given/$1")'
 release = '$(release "$2")'
 FILE
     # The owner's command, as the README has it.
-    sh -euc 'umask 077; dir=$(mktemp -d /root/pairs.XXXXXXXX)
+    sh -euc 'umask 077; dir=$(mktemp -d ~root/pairs.XXXXXXXX)
 cp -- "$1" "$dir/install"; cp -- "$2" "$dir/pairs.toml"; cd "$dir"
 printf "%s  install\n%s  pairs.toml\n" "$3" "$4" | sha256sum -c --strict
 chmod 700 install; ./install install pairs pairs.toml' pairs hgl-ai-install /root/pairs.toml \
@@ -262,6 +265,7 @@ bridge)
     runs $single
     cmp given/two home/.local/share/hgl-v3/services/bin/bridge
     [ ! -e "$units/$a" ] && [ ! -e "$units/$b" ]
+    refuse 'is no pair here' install pair bridge --back
 
     # The single service went on alone. The pair starts with its version.
     ctl stop $single

@@ -334,9 +334,11 @@ impl Owner<'_> {
                 path.display()
             );
         }
-        let linger = Path::new("/var/lib/systemd/linger").join(account);
+        // Fails also for a login that systemd does not know, so has no manager.
+        let ask = ["show-user", "--property=Linger", "--value", account];
+        let linger = self.sys.run(&Cmd::new("loginctl").args(ask))?;
         ensure!(
-            self.at(&linger).exists(),
+            linger.ok() && linger.stdout.trim() == "yes",
             "{account} has no user manager of its own: loginctl enable-linger {account}"
         );
         let there = self.units(account)?;
@@ -447,6 +449,8 @@ mod tests {
                 Output::failure(1, "")
             } else if line == "getent passwd svc" {
                 Output::success(format!("svc:x:{uid}:{gid}::/home/svc:/bin/sh\n"))
+            } else if line == "loginctl show-user --property=Linger --value svc" {
+                Output::success("yes\n")
             } else if line.ends_with("hgl-ai-deploy status") {
                 Output::success("installed x\nprevious none\n")
             } else {
@@ -473,8 +477,6 @@ mod tests {
             for dir in ["base/usr/bin", "base/etc/sudoers.d", "helper"] {
                 fs::create_dir_all(host.file(dir)).unwrap();
             }
-            fs::create_dir_all(host.at("/var/lib/systemd/linger")).unwrap();
-            fs::write(host.at("/var/lib/systemd/linger/svc"), "").unwrap();
             for tool in TOOLS {
                 fs::write(host.at("/usr/bin").join(tool), "").unwrap();
             }
@@ -482,9 +484,8 @@ mod tests {
                 let mode = fs::Permissions::from_mode(0o755);
                 fs::set_permissions(host.file(dir), mode).unwrap();
             }
-            for dir in ["/etc/sudoers.d", "/var"] {
-                fs::set_permissions(host.at(dir), fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            fs::set_permissions(host.at("/etc/sudoers.d"), fs::Permissions::from_mode(0o755))
+                .unwrap();
             host.helper("1");
             for name in ["bridge", "lander", "deploy"] {
                 fs::write(host.file(name), format!("{name} 1")).unwrap();
@@ -695,7 +696,7 @@ mod tests {
             "/usr/bin/jq is missing",
         );
         refused(
-            &|h| fs::remove_file(h.at("/var/lib/systemd/linger/svc")).unwrap(),
+            &|h| h.refuse.set(Some("loginctl")),
             &["bridge"],
             "",
             "enable-linger svc",
