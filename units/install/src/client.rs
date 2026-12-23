@@ -367,7 +367,7 @@ pub struct Host {
     pub expired: RefCell<Vec<String>>,
 }
 
-fn identity(tool: &str, arg: &str) -> Result<String> {
+pub(crate) fn identity(tool: &str, arg: &str) -> Result<String> {
     let o = RealSystem.run(&Cmd::new(tool).arg(arg).bounded_output(1024))?;
     ensure!(o.ok() && !o.stdout_invalid, "cannot verify local identity");
     Ok(o.stdout.trim().to_owned())
@@ -436,6 +436,8 @@ fn put_file(dir: &File, dest: &str, bytes: &[u8], replace: bool) -> Result<()> {
         } else {
             RenameFlags::NOREPLACE
         };
+        #[cfg(test)]
+        crate::managed::cut()?;
         renameat_with(dir, &stage, dir, dest, flags)?;
         dir.sync_all()?;
         Ok(())

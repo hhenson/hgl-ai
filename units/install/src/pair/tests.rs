@@ -1,0 +1,202 @@
+use super::*;
+use hgl_ai_kit::testing::hub_process::OwnedDir;
+use std::os::unix::fs::symlink;
+
+mod moves;
+
+fn unit(name: &str, apps: &[&'static str], hands_over: bool) -> Unit {
+    let dir = Path::new(ROOT).join(name);
+    Unit {
+        name: name.into(),
+        program: dir.join("bin").join(name),
+        dir,
+        apps: apps.to_vec(),
+        hands_over,
+        home: "/home/svc".into(),
+    }
+}
+
+#[test]
+fn a_service_of_a_pair_starts_the_protected_program_as_its_launcher_did() {
+    let has = |text: &str, line: &str| text.lines().any(|l| l == line);
+    let limits = Limits::DEFAULT;
+    let lander = unit("lander", &["lander"], false).service("lander", "b", &limits, None);
+    for line in [
+        "Description=HGL v3 lander, slot b of its pair",
+        // So a start of either one waits for the end of the other.
+        "Conflicts=hgl-v3-lander.service",
+        "After=hgl-v3-nats.service hgl-v3-lander.service",
+        "Type=notify",
+        "Environment=HGL_AI_HOST_FILE=/home/svc/.local/share/hgl-v3/services/lander.toml",
+        "ExecStart=/opt/hgl-v3/units/lander/bin/lander",
+        // The helper's own limit, manager_seconds, is the one that counts.
+        "TimeoutStartSec=infinity",
+    ] {
+        assert!(has(&lander, line), "{line} in {lander}");
+    }
+    // Nobody waits for its work, so systemd's own limit for a stop stays.
+    assert!(!lander.contains("KillMode") && !lander.contains("TimeoutStopSec"));
+
+    let limits = Limits {
+        start_seconds: 60,
+        stop_seconds: 7200,
+        agent_start_seconds: 30,
+        agent_back_seconds: 40,
+        ..limits
+    };
+    let builder = unit("builder", &["builder"], true).service("builder", "a", &limits, None);
+    for line in [
+        "Environment=HGL_AI_CAP=/home/svc/.local/bin/v3/bin/cap",
+        "ExecStart=/opt/hgl-v3/units/builder/bin/builder builder serve",
+        "KillMode=mixed",
+        "TimeoutStopSec=7200",
+        "TimeoutStartSec=60",
+    ] {
+        assert!(has(&builder, line), "{line} in {builder}");
+    }
+    let bridge = unit("bridge", &["bridge"], true).service("bridge", "a", &limits, None);
+    let file = "Environment=HGL_AI_HOST_FILE=/home/svc/.local/share/hgl-v3/bridge/host.toml";
+    assert!(has(&bridge, file), "{bridge}");
+
+    // Deploy's two services end by themselves for a new program. Only the agent is put
+    // back, for `serve` rolls nothing.
+    let deploy = unit("deploy", &["deploy", "deploy-agent"], false);
+    for (app, words, lock) in [
+        ("deploy", "serve", None),
+        ("deploy-agent", "agent", Some("/x/agent.lock")),
+    ] {
+        let text = deploy.service(app, "a", &limits, lock);
+        for line in [
+            format!("ExecStart=/opt/hgl-v3/units/deploy/bin/deploy {words}").as_str(),
+            "TimeoutStartSec=30",
+            "SuccessExitStatus=75",
+            "RestartForceExitStatus=75",
+        ] {
+            assert!(has(&text, line), "{line} in {text}");
+        }
+        // systemd runs it between the end of the agent and its next start, and nothing here
+        // stops the agent, which would end that start (hgl-ai#4069).
+        let back = " back /x/agent.lock.rolling /opt/hgl-v3/units/deploy/hgl-ai-deploy \
+                    /opt/hgl-v3/units/deploy/bin/deploy";
+        let by = |l: &str| l.starts_with("ExecStopPost=/bin/sh -uc '") && l.ends_with(back);
+        assert_eq!(text.lines().any(by), lock.is_some());
+        assert_eq!(has(&text, "TimeoutStopSec=40"), lock.is_some());
+        assert!(!text.contains("systemctl") && !text.contains("OnFailure"));
+    }
+}
+
+#[test]
+fn a_service_is_known_by_the_slot_that_is_enabled() {
+    let dir = OwnedDir::new("pair").unwrap();
+    let home = dir.path();
+    let units = unit_dir(home);
+    let wants = units.join("default.target.wants");
+    fs::create_dir_all(&wants).unwrap();
+    let on = |service: &str| symlink("x", wants.join(service)).unwrap();
+    let off = |service: &str| fs::remove_file(wants.join(service)).unwrap();
+    let state = |state: &'static str| move |_: &[&str]| Ok(state.to_owned());
+    let (single, a, b) = (single("state"), slot("state", "a"), slot("state", "b"));
+
+    // Never staged, and then the single service, on or off.
+    assert_eq!(label(home, "state"), single);
+    on(&single);
+    for file in [&single, &a, &b] {
+        fs::write(units.join(file), "").unwrap();
+    }
+    assert_eq!(label(home, "state"), single);
+    assert!(!in_use(home, "state"));
+    assert!(!busy(home, "state", state("inactive")).unwrap());
+    // A move that was cut off left a slot that runs and is not enabled.
+    let runs = |which: String| {
+        move |args: &[&str]| -> Result<String> {
+            let is = args.last().unwrap() == &which;
+            Ok(if is { "active" } else { "inactive" }.into())
+        }
+    };
+    assert!(busy(home, "state", runs(b.clone())).unwrap());
+    assert_eq!(to_stop(home, "state", runs(b.clone())).unwrap(), b);
+    assert_eq!(
+        to_stop(home, "state", runs(single.clone())).unwrap(),
+        single
+    );
+    assert_eq!(to_stop(home, "state", state("inactive")).unwrap(), single);
+
+    // In the middle of a move both are enabled. The pair is what a start would take.
+    on(&b);
+    assert_eq!(label(home, "state"), b);
+    off(&single);
+    assert_eq!(to_start(home, "state").unwrap(), b);
+    assert!(busy(home, "state", state("inactive")).unwrap());
+    // A way back that was cut off left the single service, not enabled yet.
+    assert_eq!(
+        to_stop(home, "state", runs(single.clone())).unwrap(),
+        single
+    );
+
+    // Down. Which slot is next only the helper knows.
+    off(&b);
+    assert!(in_use(home, "state"));
+    assert!(!busy(home, "state", state("inactive")).unwrap());
+    assert!(busy(home, "state", state("deactivating")).unwrap());
+    let why = to_start(home, "state").unwrap_err().to_string();
+    assert!(why.ends_with("install pair state"), "{why}");
+    assert_eq!(shown(&b, "state").unwrap(), "slot b of its pair");
+    assert_eq!(shown(&single, "state"), None);
+}
+
+#[test]
+fn only_a_unit_of_the_hubs_login_can_have_a_directory() {
+    for unit in ["bridge", "lander", "deploy"] {
+        known(unit).unwrap();
+    }
+    // The agent is the other half of deploy's unit.
+    for unit in ["console", "deploy-agent", "nats", "tree", "../x", ""] {
+        assert!(known(unit).is_err(), "{unit}");
+    }
+    let commit = "0a".repeat(20);
+    assert!(is_release(&format!("{commit}.20261218-161000-2b3c4d")));
+    for bad in [
+        commit.clone(),
+        format!("{commit}."),
+        format!("{commit}.20261218-161000"),
+        format!("{commit}.20261218-161000-2B3C4D"),
+        format!("{commit}.20261218-161000-2b3c4d-1"),
+        format!("{}.20261218-161000-2b3c4d", &commit[1..]),
+        format!("{commit}.20261218-161000-2b3c4d\n"),
+    ] {
+        assert!(!is_release(&bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_stage_changes_the_figures_that_it_names_and_no_wait_is_nothing() {
+    let own = |text: &str| toml::from_str::<Figures>(text).map(|f| f.over(Limits::DEFAULT));
+    let limits = own("wait_seconds=30\nstart_seconds=900").unwrap();
+    limits.validate().unwrap();
+    assert_eq!((limits.wait_seconds, limits.start_seconds), (30, 900));
+    assert_eq!(limits.agent_start_seconds, 300);
+    assert!(
+        limits
+            .shown()
+            .contains("start 900 s (start_seconds), stop none")
+    );
+    assert!(own("wait_seconds=0").unwrap().validate().is_err());
+    assert!(own("agent_start_seconds=0").unwrap().validate().is_err());
+    assert!(own("agent_back_seconds=0").unwrap().validate().is_err());
+    assert!(own("wait=1").is_err());
+}
+
+#[test]
+fn a_start_is_read_to_the_microsecond() {
+    let of = |said| started(said).map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap());
+    let some = Duration::from_micros(1_797_577_111_036_331);
+    assert_eq!(of("Fri 2026-12-18 06:58:31.036331 UTC"), Some(some));
+    for bad in [
+        "",
+        "n/a",
+        "Fri 2026-12-18 06:58:31 UTC",
+        "Fri 2026-12-18 06:58:31.036331 CET",
+    ] {
+        assert_eq!(of(bad), None, "{bad}");
+    }
+}
