@@ -40,6 +40,10 @@ pub(crate) fn review(role: &str) -> bool {
     role == "review" || role.starts_with("review-")
 }
 
+/// Why a worker of before the reopening is not bound yet.
+pub(crate) const NOT_CLEARED: &str =
+    "the issue was opened again, and the bridge has yet to clear its earlier worker";
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Binding {
     pub number: u64,
@@ -424,13 +428,15 @@ impl Pool<'_> {
         named: Option<Named<'_>>,
     ) -> Result<Vec<Candidate>, String> {
         let history = self.snapshot.workers.get(w);
-        if history.is_some_and(|h| h.cleared) {
+        if history.is_some_and(|h| h.cleared && !h.again) {
             return Err("worker cleared".into());
         }
         let number = history
             .map_or(0, |h| h.last_number)
             .checked_add(1)
             .ok_or("no next binding number")?;
+        // One of an earlier lifetime gives the next number and nothing else.
+        let history = history.filter(|h| !h.cleared);
         let last = history.and_then(|h| h.current.as_ref());
         if request != Request::Bind && last.is_none() {
             return Err("no previous binding".into());
@@ -624,7 +630,8 @@ impl Pool<'_> {
         if s.pending.contains_key(w) {
             return Err("binding pending".into());
         }
-        let current = s.workers.get(w).and_then(|h| h.current.as_ref());
+        let history = s.workers.get(w).filter(|h| !h.cleared);
+        let current = history.and_then(|h| h.current.as_ref());
         let request = if current.is_some() {
             Request::Rebind
         } else {
@@ -673,6 +680,7 @@ impl Pool<'_> {
             .snapshot
             .workers
             .get(w)
+            .filter(|h| !h.cleared)
             .and_then(|h| h.current.as_ref());
         let request = if current.is_some() {
             Request::Rebind
@@ -766,6 +774,11 @@ impl Pool<'_> {
         }
         if s.pending.contains_key(w) {
             return Err("binding pending".into());
+        }
+        // The bridge would refuse it. Its word that the worker is cleared tries
+        // the task again.
+        if s.workers.get(w).is_some_and(|h| h.set_aside) {
+            return Err(NOT_CLEARED.into());
         }
         if request != Request::Failover && w.helper() && s.ask_open(w) {
             return Err("earlier ask open".into());

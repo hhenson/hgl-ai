@@ -277,6 +277,11 @@ impl Row {
         !self.work.ended && (binds || self.spent.is_some() || self.routing.quota.is_some())
     }
 
+    /// Whether an earlier lifetime of the task ended before this one.
+    fn reopened(&self) -> bool {
+        self.closing.started > 0
+    }
+
     fn key(task: &Task) -> String {
         format!("doc.coordinator.task.{}", task.key())
     }
@@ -360,12 +365,10 @@ impl Journal {
         for doc in documents(hub, "doc.bridge.seat.").await? {
             s.seat(doc)?;
         }
-        // Only a bind is settled by the bridge consuming its number.
-        self.reservations.retain(|(w, b)| {
-            !s.workers
-                .get(w)
-                .is_some_and(|h| h.cleared || h.last_number >= b.number)
-        });
+        // Only a bind is settled by the bridge consuming its number. A worker
+        // can still show as cleared while its next lifetime's bind is open.
+        self.reservations
+            .retain(|(w, b)| s.workers.get(w).is_none_or(|h| h.last_number < b.number));
         s.pending.extend(self.reservations.iter().cloned());
         for r in &self.reserved_asks {
             s.pending.insert(r.worker.clone(), r.binding.clone());
@@ -373,7 +376,7 @@ impl Journal {
         if let Some(history) = s.tasks.remove(&self.row.task) {
             self.row.work.writers.extend(history.writers);
         }
-        s.set_aside(&self.row.task, &self.row.work.prior);
+        s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
         Ok(s)
     }
 
@@ -446,7 +449,7 @@ async fn reconcile(
     if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
-        let mut fenced = doc["cleared"] == true;
+        let mut fenced = doc["cleared"] == true && !step.again;
         for entry in doc["bindings"].as_array().into_iter().flatten() {
             if entry["step"] == step.id {
                 ensure!(
@@ -668,7 +671,7 @@ impl Dispatch {
             );
         } else if let Ok(pick) = &step.choice {
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let bind = step.request();
+            let bind = step.request().again(journal.row.reopened());
             let request = bind.bind();
             let id = request.id.clone().unwrap();
             let Answer::Reply(answer) = hub.request(request, until).await? else {
@@ -867,12 +870,13 @@ impl Dispatch {
         for task in tasks {
             if task != *current {
                 let row = Row::read(hub, &task).await?;
+                let again = row.reopened();
                 ends.insert(task.clone(), row.closing);
                 let mut work = row.work;
                 if let Some(history) = s.tasks.remove(&task) {
                     work.writers.extend(history.writers);
                 }
-                s.set_aside(&task, &work.prior);
+                s.set_aside(&task, &work.prior, again);
                 s.tasks.insert(task, work);
             }
         }
@@ -1514,7 +1518,8 @@ impl Dispatch {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.scope.is_some());
-            let woken = matches!(fact, Fact::Wake(_)) && journal.row.closing.replayed != trigger;
+            let woken = matches!(fact, Fact::Wake(_) | Fact::Cleared(_))
+                && journal.row.closing.replayed != trigger;
             // The bind of a repeated request is not the event's own either.
             let resent = journal.row.pending.as_ref();
             let resent = resent.is_some_and(|p| p.resent.is_some());
@@ -1806,6 +1811,12 @@ impl Dispatch {
             Fact::Wake(_) => {
                 changed = true;
                 woken = row.awaits.is_some() && row.pending.is_none();
+                woken
+            }
+            // An implementor that was still to be cleared when the issue was
+            // opened again can be bound now.
+            Fact::Cleared(w) => {
+                woken = w.role == "impl" && row.wants_room && row.pending.is_none();
                 woken
             }
             // Nothing new is known. The route below tries the ask again.
