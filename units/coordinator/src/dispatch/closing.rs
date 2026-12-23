@@ -415,7 +415,7 @@ impl Journal {
         row.closing.retired.extend(old);
         row.closing.end = Some(end);
         row.review.close(by);
-        row.routing = Default::default();
+        *row.routing = Default::default();
         row.routing.land = land;
         row.refusals = Default::default();
         row.proofs = Default::default();
