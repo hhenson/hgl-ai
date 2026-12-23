@@ -88,7 +88,7 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    /// `hgl-ai/owner/terminal` of the caller's `$XDG_STATE_HOME`, else of `~/.local/state`.
+    /// `hgl-ai/owner/terminal` of the caller's `$XDG_STATE_HOME`, else of `.local/state` at home.
     pub fn of(env: &BTreeMap<OsString, OsString>) -> Result<Self> {
         let absolute = |name: &str| {
             let path = env.get(OsStr::new(name)).map(PathBuf::from);

@@ -73,7 +73,7 @@ no event, no note, so no turn.
   that `record` prints.
 
 Each message is a file of the caller's own (mode 0600) in `hgl-ai/owner/terminal` of
-`$XDG_STATE_HOME`, else of `~/.local/state`, from before it is sent until the unit has it. So with
+`$XDG_STATE_HOME`, else of `.local/state` at home, from before it is sent until the unit has it. So with
 no hub the words wait, the command says so in one line and fails (10 where the hub is not
 reached), and the next `record` sends them first, under their id and day. The time on a message is
 when the hub got it, and after such a gap the order can differ. `thread health` says how many wait.
