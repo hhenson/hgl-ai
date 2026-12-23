@@ -9,6 +9,51 @@ pub(super) struct Change {
     pub suite: Option<String>,
 }
 
+/// The rows of a run that goes on, as its record states them.
+#[derive(Clone, PartialEq)]
+struct Rows {
+    steps: Value,
+    total: Option<u32>,
+}
+
+impl Rows {
+    fn of(s: &Summary) -> Self {
+        Self {
+            steps: json!(crate::summary::bounded(s).steps),
+            total: s.total_steps,
+        }
+    }
+}
+
+/// Keep the record's rows at the driver's last ones. While the hub is slow a
+/// later state takes the place of an earlier one, and the program goes on.
+async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver<Option<Rows>>) {
+    let mut stated = None;
+    while rows.changed().await.is_ok() {
+        if *rows.borrow() == stated {
+            continue;
+        }
+        let write = || async {
+            let now = rows.borrow().clone();
+            if let Some(now) = &now {
+                amend(h, id, |r| {
+                    ensure!(r["status"] == "running", "ended");
+                    r["steps"] = now.steps.clone();
+                    r["total_steps"] = json!(now.total.unwrap_or_default());
+                    ensure!(fit_rows(r)?, "the rows exceed the hub message limit");
+                    Ok(true)
+                })
+                .await?;
+            }
+            Ok(now)
+        };
+        match retry_unreachable(h, id, write).await {
+            Ok(now) => stated = now,
+            Err(e) => tracing::warn!(%id, %e, "steps not stated"),
+        }
+    }
+}
+
 impl Worker {
     pub(super) async fn execute(
         &self,
@@ -19,13 +64,17 @@ impl Worker {
     ) -> Result<Summary> {
         let (send, queued) = tokio::sync::mpsc::unbounded_channel();
         let (over, stop) = tokio::sync::watch::channel(false);
+        let id = field(r, "id")?;
+        let record = h.clone();
         let telling = tokio::spawn(tell(h, r.clone(), queued, stop, self.lane.clone()));
-        let result = tokio::task::spawn_blocking(move || {
+        let (rows, stated) = tokio::sync::watch::channel(None);
+        let running = tokio::task::spawn_blocking(move || {
             let mut running = BTreeSet::<String>::new();
             let mut first = true;
             let times = u64::from(job.opts.times);
             let mut progress = |s: &Summary| {
                 let _ = crate::store::write_status(&job.opts.log_dir, s);
+                rows.send_replace(Some(Rows::of(s)));
                 let done = s
                     .steps
                     .iter()
@@ -81,8 +130,9 @@ impl Worker {
                 tracing::warn!(%e, id = %d.summary.id, "could not persist local test result");
             }
             Ok(d.summary)
-        })
-        .await;
+        });
+        // The result has every row, so its write need not wait for these.
+        let result = line::beside(running, keep_rows(record.as_ref(), id, stated)).await;
         // No progress may follow the run's end, nor hold it back for long.
         over.send_replace(true);
         let _ = telling.await;

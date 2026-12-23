@@ -20,6 +20,14 @@ It only reads: no button, no route that writes, and no message sent for the page
   - Each build and test run that goes on: what it is for, its machine and step, its time
     against the usual one where that is stated. Then those that wait, with the reason.
   - The queue in its order, and what landed that day by project.
+  - Each account in short: its longest window, with a mark at the use that lasts until the
+    reset at an even pace, the other windows, how many workers of open tasks are bound to
+    it, and whether it is spent or is forecast to be.
+- **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
+  from each, which is recommended and why. Those that hold up a task come first, then the
+  oldest; the first one stands beside the status. An answered one says who took the answer
+  and what came of it, and is found by its words. The page takes no answer: it does not know
+  yet who reads it (hgl-ai#3857, question 3).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what
@@ -36,8 +44,10 @@ It only reads: no button, no route that writes, and no message sent for the page
 
 It derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
-issues that it names. The unit stands behind it. `for: room` is in the queue and is never
-shown as a question to a person. Open issues that are not labelled ready are counted, not
+issues that it names. The unit stands behind it. A landed one whose title has a priority
+(`[P2]`, `P2 —`) is a fault, and "Fixed" stands before it. `for: room` is in the queue and is
+never shown as a question to a person. Nor is `for: owner` of a task without a worker: the
+coordinator parked it, and its words stand beside it. Open issues that are not labelled ready are counted, not
 listed. A state, a reason or an event that this version does not know is shown as it is
 stated. A document that is not as its contract has it is named on the page and not shown.
 Known secrets and home paths are masked.
@@ -45,11 +55,15 @@ Known secrets and home paths are masked.
 Missing in the documents, asked for on hgl-ai#3825:
 
 - `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
-  place.
+  place (hgl-ai#3888, #3886). Until then a task that a person blocked before it had a worker
+  stands in the queue too.
 - How long a step usually takes, so no task is marked as late (hgl-ai#3880).
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
+  A fault without a priority in its title is not marked as fixed: no document of a landed
+  task has the issue's labels, and no contract has a pull request's title.
 - `doc.builder.build` and `doc.tester.run`: the rows of `steps` while it runs. Until then
   the step comes from the task's `progress`, and work without a task has none.
+- Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
 - `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
   installed it, and `units` holds only that it started, without the time.
 

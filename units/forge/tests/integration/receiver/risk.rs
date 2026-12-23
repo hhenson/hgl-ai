@@ -211,3 +211,166 @@ async fn each_input_of_the_risk_evidence_changes_the_digest() {
     add(&forge, &api, &issue(&forge, &api).await, &label).await;
     assert_eq!(facts(), last);
 }
+
+/// The task as the adaptor saves it for the pull request, so that the evidence has it.
+async fn bind(s: &Setup<'_>) {
+    let hub = s.r.forge.hub.connect("forge", Arc::new(UtcClock)).await;
+    let task: u64 = s.task.parse().unwrap();
+    let key = <Sha256 as sha2::Digest>::digest(json!([s.r.name, task]).to_string());
+    let intent = json!({"repository": format!("owner/{}", s.r.name), "issue": task,
+        "branch": "task", "base": "main", "writer_id": 3, "marker": "m", "pr": 1});
+    let key = format!("doc.forge.binding.{}", hex::encode(key));
+    hub.unwrap().doc_create(&key, intent).await.unwrap();
+}
+
+/// The adaptor on this forge and this hub. No webhook tells it anything.
+fn adaptor(s: &Setup<'_>) -> tokio::process::Child {
+    let forge = s.r.forge;
+    let private = |name: &str, text: &str| {
+        let path = forge.path(name);
+        write(&path, text, 0o600);
+        path
+    };
+    let token = &forge.tokens.iter().find(|t| t.0 == "owner").unwrap().1;
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hook = format!("http://{}/hook", free.local_addr().unwrap());
+    drop(free);
+    let settings = json!({"forge": {
+        "hub": {"url": forge.hub.url(),
+            "credential": private("forge.key", &forge.hub.credential("forge").render())},
+        "url": hook, "api_base": format!("http://{}/api/v1", forge.at), "owner": "owner",
+        "repositories": [s.r.name], "main_branch": "main", "review_bot": "advisory",
+        "events": ["issues"], "token_file": private("forge.token", token),
+        "secret_file": private("forge.secret", "fixture signing key"),
+    }});
+    let file = private("host.toml", &toml::to_string(&settings).unwrap());
+    tokio::process::Command::new(program())
+        .env("HGL_AI_HOST_FILE", file)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+/// The lander asks the adaptor, and has the document that the answer names.
+async fn evidence(s: &Setup<'_>) -> Value {
+    let lander = s.r.forge.hub.connect("lander", Arc::new(UtcClock)).await;
+    let lander = lander.unwrap();
+    let ask = Draft::new("req.forge.refresh-risk", json!({"visit": {"by": "opened"}})).about(
+        hgl_ai_kit::About {
+            repo: Some(s.r.name.clone()),
+            pr: Some(1),
+            head: Some(s.r.head.clone()),
+            ..Default::default()
+        },
+    );
+    let until = lander.clock().now() + chrono::Duration::minutes(5);
+    let hgl_ai_kit::Answer::Reply(reply) = lander.request(ask, until).await.unwrap() else {
+        panic!("no answer");
+    };
+    assert_eq!(reply.body["state"], "done", "{}", reply.body);
+    let name = format!("doc.forge.risk.{}.1", s.r.name);
+    let doc = lander.doc_get(&name).await.unwrap().unwrap();
+    assert_eq!(reply.body["value"]["revision"], doc.revision.0);
+    doc.value["read"].clone()
+}
+
+/// Where the adaptor, the lander and the receiver meet: the adaptor reads the API and the
+/// receiver the database of one forge, and both name the same subjects.
+#[tokio::test]
+async fn the_adaptor_and_the_receiver_find_the_same_subjects() {
+    let forge = Forge::start().await;
+    let s = setup(&forge, "evidence").await;
+    let other = issue(&forge, &s.api).await;
+    let named = issue(&forge, &s.api).await;
+    let (api, there, label) = elsewhere(&s, "tools").await;
+    add(&forge, &api, &there, &label).await;
+    comment(&s, &format!("closes #{other}")).await;
+    // A reference that closes nothing.
+    comment(&s, &format!("see #{named}")).await;
+    // The history of the task's label begins on the second page of 50.
+    let path = format!("{}/issues/{}", s.api, s.task);
+    for n in 0..55 {
+        let text = json!({"body": format!("note {n}")});
+        let path = format!("{path}/comments");
+        forge.api("writer", "POST", &path, text).await;
+    }
+    add(&forge, &s.api, &s.task, &s.label).await;
+    let label = format!("{path}/labels/{}", s.label);
+    forge.api("owner", "DELETE", &label, Value::Null).await;
+    bind(&s).await;
+
+    let mut child = adaptor(&s);
+    let read = tokio::select! {
+        status = child.wait() => panic!("the adaptor exited {status:?}"),
+        read = evidence(&s) => read,
+    };
+    child.kill().await.unwrap();
+
+    assert_eq!(read["closing"]["state"], "known", "{read:#}");
+    assert_eq!(read["task"]["to"]["number"].to_string(), s.task);
+    let subjects = read["subjects"].as_array().unwrap();
+    let id = |s: &Value| format!("{}#{}", s["full_repo"].as_str().unwrap(), s["number"]);
+    let sql = |text: &str| {
+        let mut db = Command::new("sqlite3");
+        db.args(["-batch", "-bail", "-readonly", "-init", "/dev/null"]);
+        ok(db.arg(forge.path("forge.db")).arg(text))
+    };
+    // The pull request, the task and what the forge's own record says that it closes.
+    let mut wanted = sql(
+        "SELECT DISTINCT u.lower_name || '/' || r.lower_name || '#' || i.\"index\" \
+         FROM comment c JOIN issue i ON i.id = c.issue_id JOIN repository r ON r.id = i.repo_id \
+         JOIN user u ON u.id = r.owner_id WHERE c.ref_action IN (1, 2);",
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    let closing = [
+        format!("owner/evidence#{other}"),
+        format!("owner/tools#{there}"),
+    ];
+    for issue in &closing {
+        assert!(wanted.contains(issue), "{issue}: {wanted:?}");
+    }
+    wanted.extend(["1", s.task.as_str()].map(|n| format!("owner/evidence#{n}")));
+    wanted.sort();
+    let mut found = subjects.iter().map(id).collect::<Vec<_>>();
+    found.sort();
+    assert_eq!(found, wanted);
+
+    // The histories are whole, the paged one too, as far as the receiver's.
+    for subject in subjects {
+        let history = &subject["transitions"];
+        assert_eq!(history["state"], "known", "{subject:#}");
+        let (full, n) = (&subject["full_repo"], &subject["number"]);
+        let name = full.as_str().unwrap().strip_prefix("owner/").unwrap();
+        let last = sql(&format!(
+            "SELECT coalesce(max(c.id), 0) FROM issue i JOIN repository r ON r.id = i.repo_id \
+             LEFT JOIN comment c ON c.issue_id = i.id \
+             WHERE r.lower_name = '{name}' AND i.\"index\" = {n};"
+        ));
+        assert_eq!(history["last"].to_string(), last, "{subject:#}");
+    }
+    let label_of = |who: &str| {
+        let subject = subjects.iter().find(|s| id(s) == who).unwrap();
+        let latest = subject["transitions"]["latest"].as_array().unwrap();
+        assert_eq!(latest.len(), 1, "{subject:#}");
+        assert_eq!(latest[0]["label"], "risk-high");
+        assert_eq!(latest[0]["actor"]["owner"], true);
+        (
+            subject["labels"]["names"].clone(),
+            latest[0]["action"].clone(),
+        )
+    };
+    let task = format!("owner/evidence#{}", s.task);
+    assert_eq!(label_of(&task), (json!([]), json!("removed")));
+    assert_eq!(
+        label_of(&closing[1]),
+        (json!(["risk-high"]), json!("added"))
+    );
+
+    // The lander names only the task. The adaptor's subjects add nothing to that digest.
+    let facts = |issues: &str| s.r.probe(Some(issues)).source.unwrap().facts;
+    let all = format!("{},{other}", s.task);
+    assert_eq!(facts(&all), facts(&s.task));
+    assert_ne!(facts(&format!("{},{named}", s.task)), facts(&s.task));
+}

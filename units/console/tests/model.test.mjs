@@ -10,6 +10,7 @@ const STATUS = {
   landed_hours: 24,
 };
 const task = (issue, state, more = {}) => ({ repo: "demo", issue, ...(state && { state }), ...more });
+const WORKERS = [{ worker: { role: "impl" }, model: "claude-opus-5-5", account: "claude-a", host: "host-a" }];
 const docs = (...tasks) =>
   Object.fromEntries(tasks.map((t) => [`doc.state.task.${t.repo}.${t.issue}`, t]));
 const shown = ({ active, queue, landed }) =>
@@ -21,7 +22,7 @@ test("each task is in one group, by its state", () => {
   const all = docs(
     task(1, { name: "CODING", since: at }),
     task(2, { name: "LANDING", since: "20261223T090000Z" }),
-    task(3, waiting("owner")),
+    task(3, waiting("owner"), { workers: WORKERS }),
     task(4, waiting("review")),
     task(5, waiting("room")),
     task(6, { name: "QUEUED", since: at }, { queue: { priority: false, created_at: "2026-12-20T00:00:00Z" } }),
@@ -29,15 +30,51 @@ test("each task is in one group, by its state", () => {
     task(8, { name: "DONE", since: at }, { landed: { place: 9 } }),
     task(9, { name: "DONE", since: "20261222T100000Z" }, { landed: { place: 8 } }),
     task(10, { name: "DONE", since: at }, { closed_at: "2026-12-23T10:00:00Z" }),
+    task(11, waiting("owner"), { queue: { priority: false, created_at: "2026-12-21T00:00:00Z" } }),
+    task(12, waiting("owner"), { workers: [] }),
   );
   assert.deepEqual(shown(model.tasks(all, STATUS, NOW)), {
     // First what waits for a person, then the nearest to landing.
     active: ["demo#3", "demo#2", "demo#4", "demo#1"],
     // A task that only waits for a free place is no question to a person.
-    queue: ["demo#6", "demo#5"],
+    queue: ["demo#6", "demo#11", "demo#5", "demo#12"],
     landed: ["demo#8"],
   });
   assert.equal(model.tasks(all, STATUS, NOW).unready, 1);
+});
+
+test("a task that is parked without a worker waits for a place, and one with a worker for a person", () => {
+  const parked = { name: "WAITING", for: "owner", since: "20261223T100000Z", detail: "claude-a: account limit" };
+  const all = docs(task(1, parked), task(2, parked, { workers: WORKERS }));
+  const { active, queue } = model.tasks(all, STATUS, NOW);
+  assert.deepEqual(queue.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#1", "Waits for a free place", "claude-a: account limit", false]]);
+  assert.deepEqual(active.map((r) => [r.name, r.step, r.detail, r.person]), [["demo#2", "Waits for a person", "claude-a: account limit", true]]);
+  // Its own page says the same.
+  assert.equal(model.task(all, "demo.1", STATUS).step, "Waits for a free place");
+  // So does its story, for the time before it had a worker.
+  const at = (time, kind, from, to, reason) => ({ kind, at: `20261223T${time}Z`, change: { from, to, for: reason } });
+  const rows = [
+    at("080000", "evt.coordinator.decision", "QUEUED", "WAITING", "owner"),
+    at("090000", "evt.bridge.seat", "WAITING", "WAITING", "turn"),
+    at("091000", "evt.bridge.turn", "WAITING", "CODING"),
+    at("100000", "evt.roles.blocked", "CODING", "WAITING", "owner"),
+    at("110000", "evt.bridge.turn", "WAITING", "CODING"),
+  ];
+  const waits = (rows) => model.story(rows, [], NOW).rounds[0].steps.map((s) => s.waits.map((w) => w.for));
+  assert.deepEqual(waits(rows), [["for a free place", "for its next turn to start"], ["for a person"]]);
+  // A timeline whose beginning is gone still tells that there was a worker.
+  assert.deepEqual(waits(rows.slice(3)), [["for a person"]]);
+});
+
+test("a fault that is mended says so, by the priority in its title", () => {
+  const titles = ["[P2] v3 builder: a retry loses its error (#7)", "P1 — A set loses a member", "P0: the release fails", "[P2/P3] v3 lander — late answers", "v3 kit: a clock", "P4x is a name"];
+  const row = (title, t) => model.row("demo.7", task(7, t.state, t), STATUS, title).title;
+  const landed = { state: { name: "DONE", since: "20261223T100000Z" }, landed: { place: 9 } };
+  assert.deepEqual(titles.map((t) => row(t, landed)),
+    ["Fixed: A retry loses its error", "Fixed: A set loses a member", "Fixed: The release fails", "Fixed: Late answers", "A clock", "P4x is a name"]);
+  // Until it has landed, nothing is fixed.
+  assert.equal(row(titles[0], { state: { name: "CODING" } }), "A retry loses its error");
+  assert.equal(row("", landed), "demo#7");
 });
 
 test("the queue is in the order of hgl-ai status", () => {
@@ -246,8 +283,9 @@ test("a time of today is the time alone, 24 hours, in the reader's zone", () => 
     assert.equal(at("20261223T133000Z"), "17:30");
     // Midnight is the zone's own, and it is 00, not 24.
     assert.equal(at("20261222T201500Z"), "00:15");
-    assert.equal(at("20261222T195900Z"), "Dec 22, 2026, 23:59");
-    assert.equal(at("20261223T201500Z"), "Dec 24, 2026, 00:15");
+    assert.equal(at("20261222T195900Z"), "Tue 23:59");
+    assert.equal(at("20261223T201500Z"), "Thu 00:15");
+    assert.equal(at("20261212T081500Z"), "Dec 12, 2026, 12:15");
     assert.equal(at(null), "");
   } finally {
     if (zone === undefined) delete process.env.TZ;
@@ -311,4 +349,69 @@ test("a story ends with the landing, and one without events is empty", () => {
   const rows = [event("06:10", "bridge.turn", "LANDING"), event("06:20", "lander.landed", "DONE")];
   assert.deepEqual(model.story(rows, [], NOW).rounds.map((r) => told(r.steps)), [[["Landing tried", "", "10 min", ""], ["Landed", "", null, ""]]]);
   assert.deepEqual(model.story([], [], NOW), { rounds: [], spent: [] });
+});
+
+test("a question has its options, what it holds up and what came of its answer", () => {
+  const ask = (id, more) => [`doc.owner.thread.${id}`, {
+    id, kind: "question", title: `Title of ${id}`, state: "open", seat: "impl-demo#7", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", ...more,
+  }];
+  const options = [{ label: "a", line: "Keep it", consequence: "Nothing changes." }, { label: "b", line: "Drop it" }];
+  const answer = { choice: "accept", at: "20261223T110000Z", note: "but slowly" };
+  const all = {
+    ...docs(task(7, { name: "WAITING", for: "owner", since: "20261223T100000Z" }, { workers: WORKERS }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+    ...Object.fromEntries([
+      ask("q-1", { created_at: "20261223T080000Z", issue: "demo#8" }),
+      ask("q-2", { issue: "demo#7", question: "Keep `it`?", options, suggested: "a", reason: "It works." }),
+      ask("q-3", { state: "answered", updated_at: "20261223T113000Z", options, suggested: "b",
+        answer: { ...answer, taken_by: "impl-demo#7", taken_at: "20261223T110200Z" },
+        messages: [{ sender: "owner", at: "20261223T110000Z", body: "b" }, { sender: "impl-demo#7", at: "20261223T113000Z", body: "It is gone.", outcome: true }] }),
+      ask("q-4", { state: "answered", answer: { choice: "option", option: "a", at: "20261223T110000Z", dropped: "the seat was cleared" }, options }),
+      ask("q-5", { state: "withdrawn", updated_at: "20261223T090000Z" }),
+      ask("q-6", { state: "answered", updated_at: "20261223T080000Z", answer: { choice: "other", text: "Ask me later", at: "20261223T080000Z" } }),
+      ask("c-7", { kind: "conversation" }),
+    ]),
+  };
+  const { open, over } = model.questions(all, STATUS);
+  // The one that holds up a task comes before the older one.
+  assert.deepEqual(open.map((q) => [q.id, q.holds]), [["q-2", true], ["q-1", false]]);
+  assert.deepEqual([open[0].asks, open[0].about.says, open[0].about.key], ["Keep `it`?", "A clock", "demo.7"]);
+  assert.deepEqual(open[0].options.map((o) => [o.label, o.best]), [["a", true], ["b", false]]);
+  assert.deepEqual(over.map((q) => [q.id, q.answer, q.ended, q.became.map((b) => b.says)]), [
+    ["q-3", "b: Drop it. but slowly", "", ["Received", "Taken by impl-demo#7", "It is gone."]],
+    ["q-4", "a: Keep it", "", ["Received", "Nobody takes it: the seat was cleared"]],
+    ["q-5", "", "Withdrawn by the seat that asked", []],
+    ["q-6", "Ask me later", "", ["Received", "Still on its way to who asked"]],
+  ]);
+  assert.deepEqual(model.found(over, " GONE  drop ").map((q) => q.id), ["q-3"]);
+  assert.equal(model.found(over, "").length, 4);
+});
+
+test("an account in short has its even pace, its workers and whether it is spent", () => {
+  const bucket = (window, used_pct, resets_at, scope = "all") => ({ scope, window, used_pct, ...(resets_at && { resets_at }) });
+  const account = (login, buckets, more) => [`doc.usage.account.${login}`, { runtime: "claude", account: login, login, host: "host-a", observed_at: "20261223T115900Z", buckets, ...more }];
+  const works = (n, account, state = "CODING") => task(n, { name: state, since: "20261223T100000Z" }, { workers: [{ worker: { role: "impl" }, account, model: "m" }] });
+  const all = {
+    ...docs(works(1, "a"), works(2, "a"), works(3, "a", "DONE"), works(4, "b")),
+    ...Object.fromEntries([
+      // The week ends in 42 of its 168 hours.
+      account("a", [bucket("5h", 20, "20261223T140000Z"), bucket("week", 50, "20261225T060000Z")], { forecast: [{ scope: "all", window: "week", spent_at: "20261226T000000Z" }] }),
+      account("b", [bucket("5h", 100, "20261223T140000Z"), bucket("week", 60, "20261225T060000Z"), bucket("week", 100, "20261225T060000Z", "opus")]),
+      account("c", [bucket("month", 90)], { forecast: [{ scope: "all", window: "month", spent_at: "20261224T000000Z" }] }),
+      account("d", [], { limit_reached: "primary" }),
+      account("e", [bucket("week", 100, "20261223T110000Z")]),
+    ]),
+  };
+  const rows = model.allowances(all, NOW);
+  assert.deepEqual(rows.map((x) => [x.name, x.main?.name, x.pace, x.workers, x.spent, x.until, x.soon]), [
+    // It lasts beyond its reset, so nothing is said of the forecast.
+    ["a", "Week", 75, 2, false, null, null],
+    // One model's window does not spend the account.
+    ["b", "Week", 75, 1, true, "20261223T140000Z", null],
+    ["c", "Month", null, 0, false, null, "20261224T000000Z"],
+    ["d", undefined, null, 0, true, null, null],
+    // Read before its reset, which has passed.
+    ["e", "Week", null, 0, false, null, null],
+  ]);
+  assert.deepEqual(rows[1].others.map((w) => w.name), ["5 hours", "Week, opus"]);
 });

@@ -502,7 +502,10 @@ row of `seen` that does not fit is left out. `whole` is then false, and
 `seen.from` is the greatest `from` left out.
 
 `req.forge.refresh-risk` asks for a fresh attempt. It publishes no event.
-Answers are kept in `doc.forge.refreshed.*`. The document is deleted once
+The service goes on while the forge is read, and one attempt can answer
+several requests. Each answer is kept in `doc.forge.refreshed.<id>` until
+the request's `until`, and then removed. One that has no `until` is removed
+at the next start. The risk document is deleted once
 the PR is closed and the task's issue is closed or no task is bound.
 
 ```toml

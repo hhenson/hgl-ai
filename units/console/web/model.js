@@ -9,6 +9,7 @@ const RUN = "doc.tester.run.";
 const DEPLOYED = "doc.deploy.host.";
 const HOST = "doc.state.host.";
 const ACCOUNT = "doc.usage.account.";
+const ASKED = "doc.owner.thread.";
 
 /** The documents under a prefix, each with the rest of its name. */
 const under = (docs, prefix) =>
@@ -94,6 +95,19 @@ export function step(name, reason) {
   return STEPS[name] ?? name ?? "";
 }
 
+/**
+ * The task's state. Unit state writes `for: owner` for each task that the coordinator
+ * parked, and most of them only wait for a place (hgl-ai#3888, #3886). One without a worker
+ * has nobody who could ask: it waits for a place, and `detail` has the coordinator's words.
+ */
+function stateOf(t) {
+  const parked = t.state?.name === "WAITING" && t.state.for === "owner" && !t.workers?.length;
+  return parked ? { ...t.state, for: "room" } : t.state;
+}
+
+/** Whether a person has to do something before the task goes on. */
+const person = (t) => stateOf(t)?.for === "owner";
+
 function detail(state) {
   if (!state?.detail) return "";
   return (state.for === "turn" && NOTES[state.detail]) || state.detail;
@@ -132,13 +146,13 @@ const since = (t) => time(t.state?.since) ?? 0;
 
 /** Which group a task is in, by its own fields; `null`: it is not shown. */
 function group(t, now, landedHours) {
-  const state = t.state?.name;
+  const { name: state, for: reason } = stateOf(t) ?? {};
   if (state === "DONE") {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
   if (t.closed_at) return null;
   // A task that only waits for a free place is in the queue: it asks nobody.
-  if (state && state !== "QUEUED" && t.state.for !== "room") return "active";
+  if (state && state !== "QUEUED" && reason !== "room") return "active";
   if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
@@ -160,12 +174,15 @@ export function part(state) {
   return (state.for === "turn" ? TURN[state.detail] : PART[state.for]) ?? null;
 }
 
+/** A priority in front of a title: `[P2]`, `[P2/P3]`, `P2:` or `P2 —`. Only a fault has one. */
+const PRIORITY = /^(?:\[P\d(?:\/P\d)*\]\s*|P\d\s*(?::|—)\s*)+/;
+
 /**
  * An issue's title as a sentence, and the part of the project that it names in front:
  * `[P2] v3 builder: a retry loses its error (#7)` is `A retry loses its error`, of `builder`.
  */
 export function sentence(title) {
-  const plain = title.replace(/^(?:\[P\d\]\s*|P\d:\s*)+/, "").replace(/\s*\([^()]*#\d+[^()]*\)$/, "").trim();
+  const plain = title.replace(PRIORITY, "").replace(/\s*\([^()]*#\d+[^()]*\)$/, "").trim();
   const m = /^(?:v\d\s+)?([a-z][\w-]*(?:,\s*[a-z][\w-]*)*)?\s*(?::|—)\s+(.+)$/.exec(plain);
   const [area, says] = m && m[1] !== "unit" ? [m[1] ?? "", m[2]] : ["", plain];
   // A name stays as it is written, such as `ok_value` or `isOpen`.
@@ -187,17 +204,21 @@ function rounds({ round, state }) {
 export function row(key, t, status, title = "") {
   const name = `${t.repo}#${t.issue}`;
   const { area, says } = sentence(title);
+  const state = stateOf(t);
+  const landed = t.landed && state?.name === "DONE";
+  // The title of a fault says what was wrong, so alone it reads as if that had landed.
+  const fixed = landed && PRIORITY.test(title) ? "Fixed: " : "";
   return {
     key,
     name,
     repo: t.repo,
-    title: says || name,
+    title: says ? fixed + says : name,
     area,
     issue: link(status.issue_url, t.repo, t.issue),
-    step: t.landed && t.state?.name === "DONE" ? "Landed" : step(t.state?.name ?? "QUEUED", t.state?.for),
-    part: part(t.state),
-    waits: t.state?.name === "WAITING",
-    detail: detail(t.state),
+    step: landed ? "Landed" : step(state?.name ?? "QUEUED", state?.for),
+    part: part(state),
+    waits: state?.name === "WAITING",
+    detail: detail(state),
     since: t.state?.since ?? null,
     workers: workers(t),
     round: t.round || null,
@@ -219,7 +240,7 @@ export function tasks(docs, status, now) {
     const id = group(t, now, status.landed_hours);
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    named.set(t, { ...row(key, t, status, titled(docs, key)), person: t.state?.for === "owner" });
+    named.set(t, { ...row(key, t, status, titled(docs, key)), person: person(t) });
     of[id].push(t);
   }
   const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
@@ -326,6 +347,77 @@ export const timeline = (rows) =>
     sender: r.sender,
   })).reverse();
 
+// ---- Questions ------------------------------------------------------------------------
+
+const ENDED = { withdrawn: "Withdrawn by the seat that asked", closed: "Closed by the operator" };
+
+/** What was answered, in the words of the option that it took. */
+function answered(q) {
+  const { choice, option, text: own, note: more } = q.answer;
+  const label = choice === "accept" ? option ?? q.suggested : option;
+  const line = q.options?.find((o) => o.label === label)?.line;
+  const said = choice === "reject" ? "None of these" : [label, line].filter(Boolean).join(": ");
+  return [said, own, more].filter(Boolean).join(". ") || choice;
+}
+
+/** What became of the answer, in its order: received, taken, what came of it. */
+function became({ answer, messages = [] }) {
+  const out = [{ at: time(answer.at), says: answer.relayed ? "Received, through the operator" : "Received" }];
+  if (answer.taken_by) out.push({ at: time(answer.taken_at), says: `Taken by ${answer.taken_by}` });
+  else if (answer.dropped) out.push({ at: null, says: `Nobody takes it: ${answer.dropped}`, bad: true });
+  else out.push({ at: null, says: "Still on its way to who asked" });
+  const came = messages.findLast((m) => m.outcome);
+  if (came) out.push({ at: time(came.at), says: came.body });
+  return out;
+}
+
+/**
+ * The questions to the owner: the open ones, those that hold up a task first and then the
+ * oldest; and those that are over, the newest first.
+ */
+export function questions(docs, status) {
+  const rows = under(docs, ASKED).filter(([, q]) => q.kind === "question").map(([, q]) => {
+    const [, repo, n] = /^([\w.-]+)#(\d+)$/.exec(q.issue ?? "") ?? [];
+    const key = repo ? `${repo}.${n}` : null;
+    const t = docs[TASK + key];
+    return {
+      id: q.id,
+      title: q.title,
+      open: q.state === "open",
+      asks: q.question || q.title,
+      context: q.context ?? "",
+      example: q.example ?? "",
+      reason: q.reason ?? "",
+      options: (q.options ?? []).map((o) => ({ ...o, best: o.label === q.suggested })),
+      about: repo ? { key: t ? key : null, url: link(status.issue_url, repo, n), says: sentence(titled(docs, key)).says || q.issue } : null,
+      // The task itself says that it waits for an answer.
+      holds: Boolean(t && !t.closed_at && person(t)),
+      priority: q.priority ?? "",
+      seat: q.seat,
+      since: q.created_at,
+      last: q.updated_at,
+      answer: q.answer ? answered(q) : "",
+      became: q.answer ? became(q) : [],
+      ended: ENDED[q.state] ?? "",
+      messages: (q.messages ?? []).map((m) => ({ who: m.sender === "owner" ? "You" : m.sender, at: time(m.at), says: m.body })),
+      older: q.older ?? 0,
+    };
+  });
+  return {
+    open: rows.filter((q) => q.open).sort((a, b) => b.holds - a.holds || text(a.since, b.since)),
+    over: rows.filter((q) => !q.open).sort((a, b) => text(b.last, a.last)),
+  };
+}
+
+/** Those that have every word of `words`, in any part of them. */
+export function found(rows, words) {
+  const all = words.toLowerCase().split(/\s+/).filter(Boolean);
+  return rows.filter((q) => {
+    const said = [q.id, q.title, q.asks, q.context, q.answer, q.about?.says, ...q.options.map((o) => o.line), ...q.messages.map((m) => m.says)].join(" ").toLowerCase();
+    return all.every((w) => said.includes(w));
+  });
+}
+
 // ---- A task's story -------------------------------------------------------------------
 
 /** A step that is over, in words, and what its time is counted as. */
@@ -381,9 +473,12 @@ export function story(rows, reviews, now) {
     }
     open = null;
   };
-  let asked = false;
+  let [asked, bound] = [false, false];
   for (const r of rows) {
     const at = time(r.at);
+    // As in `stateOf`: before it had a worker, it can only have waited for a place.
+    bound ||= r.kind.startsWith("evt.bridge.") || !["QUEUED", "WAITING", undefined].includes(r.change?.from);
+    const reason = r.change?.for === "owner" && !bound ? "room" : r.change?.for;
     const [name, words, fixed] = OUTCOME[r.kind] ?? [];
     if (name) {
       const says = fixed ?? words[r.summary?.split(" ")[0]] ?? "";
@@ -398,12 +493,12 @@ export function story(rows, reviews, now) {
       } else if (says) open.outcomes.push(says);
       asked ||= name === "REVIEWING" && says === VERDICT.findings;
     }
-    if (!r.change || (open && open.name === r.change.to && open.for === r.change.for)) continue;
+    if (!r.change || (open && open.name === r.change.to && open.for === reason)) continue;
     close(at);
     const to = r.change.to;
     const next = to === "FIXING" && asked;
     if (next) asked = false;
-    open = { name: to, for: r.change.for, from: at, to: null, outcomes: [], waits: [], next };
+    open = { name: to, for: reason, from: at, to: null, outcomes: [], waits: [], next };
     if (to !== "WAITING") [open.waits, waits] = [waits, []];
     steps.push(open);
   }
@@ -580,6 +675,45 @@ export function accounts(docs) {
     .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
 }
 
+/** How long a window is, by its name; `null` for one whose name does not say it. */
+function span(window) {
+  const minutes = /^(\d+)m$/.exec(window)?.[1];
+  return { "5h": 5 * 3_600_000, week: 7 * 86_400_000 }[window] ?? (minutes ? minutes * 60_000 : null);
+}
+
+/**
+ * Each account in short: its longest window with the use that would last until the reset
+ * at an even pace, its other windows, the workers bound to it, and whether it is spent.
+ */
+export function allowances(docs, now) {
+  const bound = new Map();
+  for (const [, t] of under(docs, TASK)) {
+    if (t.closed_at || t.state?.name === "DONE") continue;
+    for (const w of t.workers ?? []) if (w.account) bound.set(w.account, (bound.get(w.account) ?? 0) + 1);
+  }
+  return accounts(docs).map((x) => {
+    const a = docs[ACCOUNT + x.id];
+    const windows = a.buckets.map((b, i) => ({ ...x.windows[i], scope: b.scope, long: span(b.window) }));
+    const all = windows.filter((w) => w.scope === "all");
+    const [main = null] = [...(all.length ? all : windows)].sort((p, q) => (q.long ?? Infinity) - (p.long ?? Infinity));
+    const left = main?.long && main.resets ? time(main.resets) - now : null;
+    const pace = left === null || left < 0 || left > main.long ? null : 100 * (1 - left / main.long);
+    // Spent for all its models. Of several windows the last reset counts.
+    const spent = [...all.filter((w) => w.used >= 100).map((w) => w.resets),
+      ...(a.exhaustion ?? []).filter((e) => e.scope === "all").map((e) => e.resets_at)]
+      .filter((r) => r === null || time(r) > now).sort().at(-1);
+    const soon = windows.filter((w) => w.spent && time(w.spent) > now && (!w.resets || time(w.spent) < time(w.resets))).map((w) => w.spent).sort()[0];
+    return {
+      id: x.id, name: x.name, runtime: x.runtime, read: x.read, main, pace,
+      others: windows.filter((w) => w !== main),
+      workers: bound.get(a.login) ?? 0,
+      spent: Boolean(x.limit) || spent !== undefined,
+      until: spent ?? null,
+      soon: soon ?? null,
+    };
+  });
+}
+
 /** When a time is, seen from now. */
 export function when(stamp, now) {
   const at = time(stamp);
@@ -593,5 +727,7 @@ export function clock(ms, now, locale = []) {
   const [at, today] = [new Date(ms), new Date(now)];
   const time = at.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   if (at.toDateString() === today.toDateString()) return time;
+  // Of the days around today the weekday says enough.
+  if (Math.abs(ms - now) < 6 * 86_400_000) return `${at.toLocaleDateString(locale, { weekday: "short" })} ${time}`;
   return `${at.toLocaleDateString(locale, { dateStyle: "medium" })}, ${time}`;
 }
