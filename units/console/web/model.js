@@ -137,69 +137,132 @@ function group(t, now, landedHours) {
     return t.landed && now - since(t) < landedHours * 3_600_000 ? "landed" : null;
   }
   if (t.closed_at) return null;
-  if (state === "WAITING") {
-    if (t.state.for === "owner") return "person";
-    return t.state.for === "room" ? "queue" : "waits";
-  }
-  if (state && state !== "QUEUED") return "work";
+  // A task that only waits for a free place is in the queue: it asks nobody.
+  if (state && state !== "QUEUED" && t.state.for !== "room") return "active";
+  if (state === "WAITING") return "queue";
   return t.queue ? "queue" : "unready";
 }
 
+/** Its parts on the way from the first line to `main`. */
+export const WAY = ["Write", "Build", "Test", "Review", "Land"];
+
+/** The part of the way that a state belongs to. A state that does not tell has none. */
+const PART = {
+  CODING: 0, FIXING: 0, DEBUGGING: 0, BUILDING: 1, TESTING: 2, REVIEWING: 3, LANDING: 4,
+  push: 0, build: 1, test: 2, review: 3, signoff: 3, family: 3, queue: 4,
+};
+/** The same for a wait for a turn, by the kind of its note. */
+const TURN = { assign: 0, sendback: 0, debug: 0, build: 0, report: 0, answer: 0, "write-tests": 2, test: 2, review: 3, signoff: 3 };
+
+/** Where on the way a task is, as an index of `WAY`; `null` where its state does not tell. */
+export function part(state) {
+  if (state?.name !== "WAITING") return PART[state?.name] ?? null;
+  return (state.for === "turn" ? TURN[state.detail] : PART[state.for]) ?? null;
+}
+
+/**
+ * An issue's title as a sentence, and the part of the project that it names in front:
+ * `[P2] v3 builder: a retry loses its error (#7)` is `A retry loses its error`, of `builder`.
+ */
+export function sentence(title) {
+  const plain = title.replace(/^(?:\[P\d\]\s*|P\d:\s*)+/, "").replace(/\s*\([^()]*#\d+[^()]*\)$/, "").trim();
+  const m = /^(?:v\d\s+)?([a-z][\w-]*(?:,\s*[a-z][\w-]*)*)?\s*(?::|—)\s+(.+)$/.exec(plain);
+  const [area, says] = m && m[1] !== "unit" ? [m[1] ?? "", m[2]] : ["", plain];
+  // A name stays as it is written, such as `ok_value` or `isOpen`.
+  const first = says.split(/\s/)[0];
+  const name = /[^a-z'’,;-]/.test(first) || /^h(gl|graph)$/.test(first);
+  return { area, says: name ? says : says.charAt(0).toUpperCase() + says.slice(1) };
+}
+
+const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
+
 /** `title` is the issue's, from the task's thread. */
 export function row(key, t, status, title = "") {
+  const name = `${t.repo}#${t.issue}`;
+  const { area, says } = sentence(title);
   return {
     key,
-    name: `${t.repo}#${t.issue}`,
-    title,
+    name,
+    repo: t.repo,
+    title: says || name,
+    area,
     issue: link(status.issue_url, t.repo, t.issue),
-    group: null,
     step: t.landed && t.state?.name === "DONE" ? "Landed" : step(t.state?.name ?? "QUEUED", t.state?.for),
+    part: part(t.state),
+    waits: t.state?.name === "WAITING",
     detail: detail(t.state),
     since: t.state?.since ?? null,
     workers: workers(t),
-    round: t.round ?? null,
+    round: t.round || null,
     priority: t.priority === true,
     pr: t.pr ? { name: `#${t.pr.number}`, url: link(status.pr_url, t.repo, t.pr.number) } : null,
   };
 }
 
-export const GROUPS = [
-  { id: "work", title: "In work", empty: "No task is in work." },
-  { id: "person", title: "Waits for a person", empty: "Nothing waits for a person." },
-  { id: "waits", title: "Waits for something else", empty: "No other task waits." },
-  { id: "queue", title: "Queue", empty: "The queue is empty." },
-  { id: "landed", title: "Landed", empty: "Nothing landed in this time." },
-];
-
-const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
-
-/** The groups with their rows, and how many open issues are in none of them. */
+/**
+ * The tasks: those on their way, the queue in its order, and what landed, the newest
+ * first. Of those on their way, first what waits for a person, then the nearest to `main`.
+ */
 export function tasks(docs, status, now) {
-  const of = Object.fromEntries(GROUPS.map((g) => [g.id, []]));
+  const of = { active: [], queue: [], landed: [] };
   let unready = 0;
-  const keys = new Map();
-  for (const [name, t] of Object.entries(docs)) {
-    if (!name.startsWith(TASK)) continue;
+  const named = new Map();
+  for (const [key, t] of under(docs, TASK)) {
     const id = group(t, now, status.landed_hours);
     if (id === "unready") unready += 1;
     if (!of[id]) continue;
-    keys.set(t, name.slice(TASK.length));
+    named.set(t, { ...row(key, t, status, titled(docs, key)), person: t.state?.for === "owner" });
     of[id].push(t);
   }
-  of.queue = inOrder(of.queue, docs[RULES]?.queue_priority ?? []);
-  for (const id of ["work", "person", "waits"]) of[id].sort((a, b) => since(a) - since(b));
+  const [first, place] = [(t) => named.get(t).person, (t) => named.get(t).part ?? -1];
+  of.active.sort((a, b) => first(b) - first(a) || place(b) - place(a) || since(a) - since(b));
   of.landed.sort((a, b) => since(b) - since(a));
-  const groups = GROUPS.map((g) => ({
-    ...g,
-    title: g.id === "landed" ? `Landed in the last ${status.landed_hours} h` : g.title,
-    rows: of[g.id].map((t) => ({ ...row(keys.get(t), t, status, titled(docs, keys.get(t))), group: g.id })),
-  }));
-  return { groups, unready };
+  of.queue = inOrder(of.queue, docs[RULES]?.queue_priority ?? []);
+  const rows = Object.fromEntries(Object.entries(of).map(([id, list]) => [id, list.map((t) => named.get(t))]));
+  return { ...rows, unready };
 }
 
-export const task = (docs, key, status, now) => {
+/** How many of each, the most first: `[["builder", 3], ["lander", 1]]`. */
+function count(names) {
+  const of = new Map();
+  for (const n of names) of.set(n, (of.get(n) ?? 0) + 1);
+  return [...of].sort((a, b) => b[1] - a[1]);
+}
+
+/** What the rows are about: the part that each title names, or else its project. */
+export const about = (rows) => count(rows.map((r) => r.area.split(",")[0] || r.repo));
+
+/** What the rows wait for, in the words of their steps. */
+export const waits = (rows) => count(rows.map((r) => r.step.replace(/^Waits:? /, "").replace(/^Held/, "held")));
+
+/** The rows by the day on which they landed, in the reader's zone, and by project. */
+export function days(rows, now, locale = []) {
+  const [today, yesterday] = [new Date(now), new Date(now)];
+  yesterday.setDate(today.getDate() - 1);
+  const names = { [today.toDateString()]: "today", [yesterday.toDateString()]: "yesterday" };
+  const out = new Map();
+  for (const r of rows) {
+    const at = new Date(time(r.since));
+    const key = at.toDateString();
+    if (!out.has(key)) {
+      const date = at.toLocaleDateString(locale, { weekday: "long", day: "numeric", month: "long" });
+      out.set(key, { day: names[key] ?? `on ${date}`, rows: [], of: new Map() });
+    }
+    const day = out.get(key);
+    day.rows.push(r);
+    if (!day.of.has(r.repo)) day.of.set(r.repo, []);
+    day.of.get(r.repo).push(r);
+  }
+  return [...out.values()].map((d) => ({
+    day: d.day,
+    rows: d.rows,
+    projects: [...d.of].map(([repo, list]) => ({ repo, rows: list })),
+  }));
+}
+
+export const task = (docs, key, status) => {
   const t = docs[TASK + key];
-  return t ? { ...row(key, t, status, titled(docs, key)), group: group(t, now, status.landed_hours) } : null;
+  return t ? row(key, t, status, titled(docs, key)) : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */

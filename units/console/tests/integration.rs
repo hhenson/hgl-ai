@@ -277,7 +277,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     for (path, holds) in [
         ("/", "app.js"),
         ("/app.js", "model.js"),
-        ("/model.js", "Queue"),
+        ("/model.js", "export function tasks"),
     ] {
         let (status, text) = body(&address, path);
         assert!(status == 200 && text.contains(holds), "{path}");

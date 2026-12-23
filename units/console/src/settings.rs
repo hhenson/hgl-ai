@@ -35,7 +35,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            landed_hours: 24,
+            landed_hours: 168,
             hub_check_seconds: 5,
             hub_answer_seconds: 5,
             beat_seconds: 10,
@@ -326,6 +326,6 @@ mod tests {
             ..Settings::default()
         });
         let shown = live.check().detail;
-        assert!(shown.contains("landed_hours 48 (default 24)"), "{shown}");
+        assert!(shown.contains("landed_hours 48 (default 168)"), "{shown}");
     }
 }

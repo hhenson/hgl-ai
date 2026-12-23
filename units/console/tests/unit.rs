@@ -94,7 +94,7 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
         // Of the rules the page is given the queue's order alone.
         let order = json!({ "queue_priority": all["queue_priority"] });
         assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
-        assert_eq!(whole["status"]["landed_hours"], 24);
+        assert_eq!(whole["status"]["landed_hours"], 168);
 
         let mut changed = building();
         changed["round"] = json!(2);
@@ -208,7 +208,8 @@ async fn a_task_that_ended_long_ago_is_not_given_to_a_new_page() {
     let page = Page::new();
     let state = page.hub.connect("state");
     let now = page.hub.connect("console").clock().now();
-    for (n, hours) in [(1, 23), (2, 25)] {
+    let kept = i64::from(hgl_ai_console::settings::Tuning::default().landed_hours);
+    for (n, hours) in [(1, kept - 1), (2, kept + 1)] {
         let since = hgl_ai_kit::clock::utc_stamp(now - chrono::Duration::hours(hours));
         let done = json!({ "repo": "hgl-ai", "issue": n, "landed": { "place": 9 },
             "folded": { "place": 9, "id": "evt-9" },

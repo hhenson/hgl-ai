@@ -12,8 +12,8 @@ const STATUS = {
 const task = (issue, state, more = {}) => ({ repo: "demo", issue, ...(state && { state }), ...more });
 const docs = (...tasks) =>
   Object.fromEntries(tasks.map((t) => [`doc.state.task.${t.repo}.${t.issue}`, t]));
-const shown = (d) => Object.fromEntries(
-  model.tasks(d, STATUS, NOW).groups.map((g) => [g.id, g.rows.map((r) => r.name)]));
+const shown = ({ active, queue, landed }) =>
+  Object.fromEntries(Object.entries({ active, queue, landed }).map(([id, rows]) => [id, rows.map((r) => r.name)]));
 
 test("each task is in one group, by its state", () => {
   const at = "20261223T100000Z";
@@ -30,10 +30,9 @@ test("each task is in one group, by its state", () => {
     task(9, { name: "DONE", since: "20261222T100000Z" }, { landed: { place: 8 } }),
     task(10, { name: "DONE", since: at }, { closed_at: "2026-12-23T10:00:00Z" }),
   );
-  assert.deepEqual(shown(all), {
-    work: ["demo#2", "demo#1"],
-    person: ["demo#3"],
-    waits: ["demo#4"],
+  assert.deepEqual(shown(model.tasks(all, STATUS, NOW)), {
+    // First what waits for a person, then the nearest to landing.
+    active: ["demo#3", "demo#2", "demo#4", "demo#1"],
     // A task that only waits for a free place is no question to a person.
     queue: ["demo#6", "demo#5"],
     landed: ["demo#8"],
@@ -74,13 +73,67 @@ test("a row says the step, the wait, the workers and the links in words", () => 
   assert.equal(model.link(null, "demo", 7), null);
 });
 
-test("a row has the title that the task's thread states", () => {
+test("a task has its place on the way where its state tells it", () => {
+  const at = (name, reason, detail) => model.WAY[model.part({ name, for: reason, detail })] ?? null;
+  assert.deepEqual(["CODING", "FIXING", "BUILDING", "TESTING", "REVIEWING", "LANDING"].map((n) => at(n)),
+    ["Write", "Write", "Build", "Test", "Review", "Land"]);
+  assert.deepEqual(["push", "build", "test", "review", "family", "queue"].map((n) => at("WAITING", n)),
+    ["Write", "Build", "Test", "Review", "Review", "Land"]);
+  assert.deepEqual(["sendback", "test", "review"].map((n) => at("WAITING", "turn", n)), ["Write", "Test", "Review"]);
+  // A hold or a question can come at any place, and a new state is not guessed.
+  assert.deepEqual([at("WAITING", "hold"), at("WAITING", "owner"), at("WAITING", "turn", "moon"), at("SLEEPING")], [null, null, null, null]);
+});
+
+test("a title is a sentence, without what only the project needs", () => {
+  const says = (t) => Object.values(model.sentence(t));
+  assert.deepEqual(says("[P2] v3 builder: a retry stopped by another step hides the first (#3823)"), ["builder", "A retry stopped by another step hides the first"]);
+  assert.deepEqual(says("v3 forge, lander: a base that is changed is not noticed"), ["forge, lander", "A base that is changed is not noticed"]);
+  assert.deepEqual(says("v3 coordinator — a failed turn is never run again (#2409, #2410)"), ["coordinator", "A failed turn is never run again"]);
+  assert.deepEqual(says("v3 — a pin update enters the gate by its own Ready"), ["", "A pin update enters the gate by its own Ready"]);
+  // Names keep their letters, and what is not a part in front stays.
+  assert.deepEqual(says("v3 contracts: hgl_core has a pin"), ["contracts", "hgl_core has a pin"]);
+  assert.deepEqual(says("v3 tester: hgl progress lines are no errors"), ["tester", "hgl progress lines are no errors"]);
+  assert.deepEqual(says("v3 unit: lander"), ["", "v3 unit: lander"]);
+  assert.deepEqual(says("Design: a chat with the system"), ["", "Design: a chat with the system"]);
+  assert.deepEqual(says("The fold of `a: b` (slowly) loses a value"), ["", "The fold of `a: b` (slowly) loses a value"]);
+});
+
+test("a row has the title that the task's thread states, or else its number", () => {
   const all = {
-    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T110000Z" })),
     "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
   };
-  assert.deepEqual(model.tasks(all, STATUS, NOW).groups[0].rows.map((r) => r.title), ["v3 kit: a clock", ""]);
-  assert.equal(model.task(all, "demo.7", STATUS, NOW).title, "v3 kit: a clock");
+  assert.deepEqual(model.tasks(all, STATUS, NOW).active.map((r) => [r.title, r.area]), [["A clock", "kit"], ["demo#8", ""]]);
+  assert.equal(model.task(all, "demo.7", STATUS).title, "A clock");
+});
+
+test("what landed is by day and project, and says what it was about", () => {
+  const done = (repo, issue, since) => ({ repo, issue, state: { name: "DONE", since }, landed: { place: issue } });
+  const all = docs(done("demo", 1, "20261223T090000Z"), done("other", 2, "20261223T100000Z"),
+    done("demo", 3, "20261223T110000Z"), done("demo", 4, "20261222T230000Z"), done("demo", 5, "20261220T100000Z"));
+  for (const [n, title] of [[1, "v3 kit: a clock"], [3, "v3 kit, forge: a bell"], [4, "v3 forge: a door"]]) {
+    all[`doc.state.thread.demo.${n}`] = { issue_text: { title } };
+  }
+  const zone = process.env.TZ;
+  process.env.TZ = "UTC";
+  try {
+    const { landed } = model.tasks(all, { ...STATUS, landed_hours: 168 }, NOW);
+    const days = model.days(landed, NOW, "en-US");
+    assert.deepEqual(days.map((d) => [d.day, d.projects.map((p) => [p.repo, p.rows.map((r) => r.name)])]), [
+      ["today", [["demo", ["demo#3", "demo#1"]], ["other", ["other#2"]]]],
+      ["yesterday", [["demo", ["demo#4"]]]],
+      ["on Sunday, December 20", [["demo", ["demo#5"]]]],
+    ]);
+    assert.deepEqual(model.about(days[0].rows), [["kit", 2], ["other", 1]]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test("what the tasks wait for is counted in words", () => {
+  const wait = (n, reason) => model.row(`demo.${n}`, task(n, { name: "WAITING", for: reason }), STATUS);
+  assert.deepEqual(model.waits([wait(1, "review"), wait(2, "hold"), wait(3, "review")]), [["for a review", 2], ["held back by a hold", 1]]);
 });
 
 test("a length of time", () => {
