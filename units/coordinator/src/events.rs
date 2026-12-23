@@ -63,6 +63,8 @@ pub(crate) enum Fact {
     Wake(Task),
     /// A land ask is due again.
     Again(Task),
+    /// An account can be used again, for a task that waits.
+    Allowance,
     /// An operator's step is still open.
     StepAgain(Task),
     Done(Worker, String),
@@ -87,6 +89,7 @@ impl Fact {
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules
+            | Self::Allowance
             | Self::Other
             | Self::Pull(_)
             | Self::Refusal(_)
@@ -517,6 +520,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Allowance)
             } else {
                 Ok(Fact::Other)
             }

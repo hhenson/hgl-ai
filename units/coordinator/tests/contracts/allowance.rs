@@ -1,0 +1,245 @@
+//! Room that no end of a task makes: an allowance that is back, a helper's
+//! finished ask, and a first bind that the bridge refused (#2994).
+use super::room::{assigned, end, label, roomy};
+use super::*;
+use hgl_ai_kit::clock::utc_stamp;
+
+const HOUR: chrono::Duration = chrono::Duration::hours(1);
+const WAITS: &str = "doc.coordinator.allowances";
+
+fn resets(p: &Player) -> Vec<Message> {
+    let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+    sent.filter(|m| m.body["rule"] == "allowance-reset")
+        .collect()
+}
+
+fn binds(p: &Player) -> usize {
+    let mut sent = p.hub.sent_calls();
+    sent.retain(|(subject, _)| subject.starts_with("req.bridge.bind"));
+    sent.len()
+}
+
+async fn waiting(ctx: &Ctx) -> Vec<Value> {
+    let doc = ctx.hub.doc_get(WAITS).await.unwrap();
+    let waits = doc.map(|d| d.value["waits"].as_array().unwrap().clone());
+    waits.unwrap_or_default()
+}
+
+/// Edit each account's reading.
+async fn readings(p: &Player, ctx: &Ctx, edit: impl Fn(&mut Value)) {
+    for key in ctx.hub.doc_keys("doc.usage.account.").await.unwrap() {
+        revise(p, "usage", &key, &edit).await;
+    }
+}
+
+fn clear(r: &mut Value) {
+    r.as_object_mut().unwrap().remove("limit_reached");
+}
+
+/// Every account is spent, by a window that resets in an hour or by a limit
+/// that only a reading clears. Tasks 2385 and 77 wait, and N is `n`.
+async fn spent(n: u64, timed: bool) -> (Player, UnitToml, Ctx, Message) {
+    let (p, unit, ctx, m) = setup().await;
+    roomy(&p, n).await;
+    let now = p.clock.now();
+    readings(&p, &ctx, |r| {
+        if timed {
+            r["exhaustion"] = json!([{"scope":"all","window":"5h",
+                "observed_at":utc_stamp(now),"resets_at":utc_stamp(now + HOUR)}]);
+        } else {
+            r["limit_reached"] = json!("primary");
+        }
+    })
+    .await;
+    let other = label(&p, &m, 2, ("hgl-ai", 77)).await;
+    for m in [&m, &other] {
+        assert_eq!(dispatch().handle(&ctx, m).await, Handled::Done);
+    }
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+    assert_eq!(waiting(&ctx).await.len(), 2);
+    (p, unit, ctx, m)
+}
+
+/// The one decision that the watcher publishes after this change.
+async fn reset(p: &Player, ctx: &Ctx, change: impl Future<Output = ()>) -> Message {
+    let watch = tokio::spawn(hgl_ai_coordinator::watch(ctx.hub.clone()));
+    change.await;
+    p.hub.until(|_| !resets(p).is_empty()).await;
+    watch.abort();
+    resets(p).remove(0)
+}
+
+#[tokio::test]
+async fn an_allowance_that_is_back_starts_each_waiting_task_once() {
+    for timed in [true, false] {
+        let (mut p, unit, ctx, _) = spent(2, timed).await;
+        let answering = p.answer_requests(&unit).await;
+        // Nothing is back yet.
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        assert!(resets(&p).is_empty());
+        let wake = reset(&p, &ctx, async {
+            if timed {
+                p.clock.advance(HOUR);
+            } else {
+                readings(&p, &ctx, clear).await;
+            }
+        })
+        .await;
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+            assert_eq!(assigned(&p), [2385, 77], "{timed}");
+        }
+        assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn an_allowance_gives_the_one_place_to_the_first_and_an_end_to_the_next() {
+    let (p, unit, ctx, m) = spent(1, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let wake = reset(&p, &ctx, readings(&p, &ctx, clear)).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385]);
+    // The other waits for a place now, and for no allowance.
+    assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+    let end = end(&m, 101, true);
+    assert_eq!(dispatch().handle(&ctx, &end).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_reset_that_does_not_help_is_tried_once_until_the_next() {
+    let (p, unit, ctx, _) = spent(2, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let look = async || {
+        hgl_ai_coordinator::wakes(ctx.hub.as_ref()).await.unwrap();
+        resets(&p).len()
+    };
+    let wake = reset(&p, &ctx, readings(&p, &ctx, clear)).await;
+    // It is spent again before the coordinator comes to the decision.
+    readings(&p, &ctx, |r| r["limit_reached"] = json!("primary")).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+    assert_eq!(waiting(&ctx).await.len(), 2);
+    let before = resets(&p).len();
+    for _ in 0..2 {
+        assert_eq!(look().await, before);
+    }
+    readings(&p, &ctx, clear).await;
+    assert_eq!(look().await, before + 1);
+    let again = resets(&p).pop().unwrap();
+    assert_eq!(dispatch().handle(&ctx, &again).await, Handled::Done);
+    assert_eq!(assigned(&p), [2385, 77]);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_task_that_left_the_queue_while_it_waited_does_not_start() {
+    let (p, unit, ctx, m) = spent(2, false).await;
+    let answering = p.answer_requests(&unit).await;
+    // One is closed, and the other is blocked or has lost its label.
+    let closed = end(&m, 50, false);
+    assert_eq!(dispatch().handle(&ctx, &closed).await, Handled::Done);
+    assert_eq!(waiting(&ctx).await.len(), 1);
+    revise(&p, "state", "doc.state.task.hgl-ai.77", |r| {
+        r.as_object_mut().unwrap().remove("queue");
+    })
+    .await;
+    let wake = reset(&p, &ctx, readings(&p, &ctx, clear)).await;
+    assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+    assert_eq!(assigned(&p), Vec::<u64>::new());
+    assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+    assert_eq!(binds(&p), 0);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_cut_at_the_reset_assigns_each_task_once() {
+    let mut cuts = 0;
+    for point in [
+        "doc.coordinator.pool",
+        WAITS,
+        "evt.coordinator.decision",
+        "req.bridge.bind",
+        IMPL_INBOX,
+    ] {
+        for after in 0.. {
+            let (p, unit, ctx, _) = spent(2, false).await;
+            let answering = p.answer_requests(&unit).await;
+            let wake = reset(&p, &ctx, readings(&p, &ctx, clear)).await;
+            p.hub.cut(point, after);
+            let first = dispatch().handle(&ctx, &wake).await;
+            if first == Handled::Done {
+                break;
+            }
+            cuts += 1;
+            assert!(matches!(first, Handled::Stuck(_)), "{point} {after}");
+            assert_eq!(dispatch().handle(&ctx, &wake).await, Handled::Done);
+            assert_eq!(assigned(&p), [2385, 77], "{point} {after}");
+            assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
+            let sent = p.hub.stored().into_iter().map(|s| s.decode().unwrap());
+            let decided = sent.filter(|m| m.body["action"] == "assign").count();
+            assert_eq!(decided, 2, "{point} {after}");
+            assert!(answering.findings().is_empty());
+        }
+    }
+    assert!(cuts >= 7, "{cuts}");
+}
+
+/// The label's own bind has no other event that would try it again.
+#[tokio::test]
+async fn a_first_bind_that_is_refused_is_tried_once_at_each_later_room() {
+    let (mut p, unit, ctx, m) = setup().await;
+    roomy(&p, 1).await;
+    let refused = Reply::refused("tree in use");
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", refused);
+    let answering = p.answer_requests(&unit).await;
+    let first = dispatch().handle(&ctx, &m).await;
+    assert_eq!(first, Handled::Refused("tree in use".into()));
+    assert_eq!(dispatch().handle(&ctx, &m).await, Handled::Done);
+    assert_eq!(binds(&p), 1);
+
+    let mut other = end(&m, 50, false);
+    other.body["number"] = json!(66);
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &other).await, Handled::Done);
+        assert_eq!(binds(&p), 2);
+    }
+    drop(answering);
+
+    p.fixtures = p.fixtures.reply("req.bridge.bind.v1", Reply::done());
+    let _answering = p.answer_requests(&unit).await;
+    let changed = example("rules/evt.rules.changed.v1.examples/ok/set.json");
+    let changed = serde_json::to_vec(&changed).unwrap();
+    let changed = Message::decode(&changed, Place::new("EVT", 51)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(dispatch().handle(&ctx, &changed).await, Handled::Done);
+        assert_eq!(assigned(&p), [2385]);
+        assert_eq!(binds(&p), 3);
+    }
+}
+
+#[tokio::test]
+async fn a_finished_ask_gives_its_place_on_the_account_to_a_waiting_task() {
+    for role in ["debug", "test"] {
+        let (p, unit, ctx, m) = setup().await;
+        let hub = ctx.hub.as_ref();
+        let answering = p.answer_requests(&unit).await;
+        let (helper, _, done) = bound_helpers(&p, &ctx, &m, role).await;
+        let ask = done.body["ask"].as_str().unwrap();
+        dispatch().reserve_ask(hub, &helper, ask).await.unwrap();
+        dispatch().open_ask(hub, &helper, ask).await.unwrap();
+        helper_limits(&p, 2, 2).await;
+        let mut next = next_task(&p, &m).await;
+        try_start(&p, &ctx, &mut next, Some("account limit")).await;
+        assert_eq!(assigned(&p), [2385]);
+        for _ in 0..2 {
+            assert_eq!(dispatch().handle(&ctx, &done).await, Handled::Done);
+            assert_eq!(assigned(&p), [2385, 1234], "{role}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}

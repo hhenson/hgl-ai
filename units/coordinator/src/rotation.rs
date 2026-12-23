@@ -73,6 +73,19 @@ fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, String> {
 }
 
 impl Policy {
+    /// When the next stop ends with no new reading: a spent window's reset,
+    /// or the end of a reservation.
+    pub(crate) fn next_release(&self, records: &[UsageRecord], now: Time) -> Option<Time> {
+        let resets = records.iter().flat_map(|r| &r.exhaustion);
+        let resets = resets.map(|e| e.resets_at.as_str());
+        let ends = self.reservations.iter().filter_map(|r| r.until.as_deref());
+        resets
+            .chain(ends)
+            .filter_map(parse_stamp)
+            .filter(|t| *t > now)
+            .min()
+    }
+
     /// Return the fullest applicable bucket, for ordering accounts that pass.
     pub(crate) fn profile_usage(
         &self,

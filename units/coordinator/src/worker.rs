@@ -2,6 +2,7 @@
 //! an ordered group of eligible accounts, in place of a standing seat pool.
 use crate::{
     Complexity, Counts, Policy, Snapshot, Task, Tuning, UsageRecord,
+    allowance::Offered,
     review_facts::{Change, Fact},
     review_judge::possible,
     review_policy,
@@ -278,6 +279,30 @@ impl Rules {
             .iter()
             .filter(move |row| row.role == w.role && class.is_none_or(|c| row.class == c))
             .flat_map(|row| &row.models)
+    }
+
+    /// Whether usage lets this model take work on this account now.
+    pub(crate) fn usable(&self, o: &Offered, usage: &[UsageRecord], now: Time) -> bool {
+        self.accounts.get(&o.account).is_some_and(|account| {
+            self.usage_dispatch
+                .profile_usage(&o.account, account, &o.model, usage, now)
+                .is_ok()
+        })
+    }
+
+    /// What the mix offers and usage holds back now, for any role: a task also
+    /// waits for the accounts of its reviews.
+    pub(crate) fn spent(&self, usage: &[UsageRecord], now: Time) -> BTreeSet<Offered> {
+        let offers = self.mix.iter().flat_map(|row| &row.models);
+        offers
+            .flat_map(|offer| {
+                offer.accounts.iter().map(move |account| Offered {
+                    account: account.clone(),
+                    model: offer.model.clone(),
+                })
+            })
+            .filter(|o| !self.usable(o, usage, now))
+            .collect()
     }
 
     pub(crate) fn family(&self, model: &str) -> Result<&str, String> {
