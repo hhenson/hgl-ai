@@ -24,6 +24,7 @@ async fn repository(p: &Player, plan: &Value) -> (Value, tokio::task::JoinHandle
     built["env"]["v"] = 2.into();
     built["body"]["unit"] = "repository".into();
     built["body"]["test_plan"] = plan.clone();
+    built["body"]["compared"] = built["body"]["base_sha"].clone();
     record(p, &built, |_| {}).await;
     (built, server)
 }
@@ -123,6 +124,42 @@ async fn a_plan_that_cannot_be_followed_gives_a_reason_and_no_verdict() {
         assert_eq!(ended.len(), 1);
         let reason = ended[0].body["reason"].as_str().unwrap();
         assert!(reason.contains(why), "{reason}");
+        service.stop().await.unwrap();
+        w.shutdown().await;
+        server.abort();
+    }
+}
+
+/// The builder's contract accepts both of these.
+#[tokio::test]
+async fn a_plan_of_another_unit_or_without_its_comparison_is_not_run() {
+    for (field, value, why) in [
+        ("unit", json!("builder"), "only a gate or Ready build"),
+        ("compared", Value::Null, "names no compared commit"),
+    ] {
+        let e = Examples::new();
+        let manifest = UnitToml::load(&e.manifest()).unwrap();
+        let mut p = Player::new(&e.roots()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut built, server) = repository(&p, &by_path()).await;
+        let body = built["body"].as_object_mut().unwrap();
+        match value {
+            Value::Null => drop(body.remove(field)),
+            value => drop(body.insert(field.into(), value)),
+        }
+        record(&p, &built, |_| {}).await;
+        let (w, mut service) = start(&p, &e, dir.path()).await;
+        deliver(&mut p, &mut service, BUILT, &built).await;
+        w.drained().await;
+        assert!(events(&p, "evt.tester.verdict").is_empty());
+        let ended = events(&p, "evt.tester.not_run");
+        assert_eq!(ended.len(), 1);
+        let reason = ended[0].body["reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{reason}");
+        // The plan is judged before anything is fetched.
+        assert!(events(&p, "req.builder.artifact").is_empty());
+        let errors = p.check_published(&manifest);
+        assert!(errors.is_empty(), "{errors:?}");
         service.stop().await.unwrap();
         w.shutdown().await;
         server.abort();

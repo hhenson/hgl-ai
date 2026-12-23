@@ -18,7 +18,9 @@ Named runs can repeat a test. Only release runs produce verdicts.
 A gate or Ready build of the unit `repository` can have a `test_plan`
 (hgl-ai#3548). Its release run then follows that plan in place of each
 step's `on`. The tester reads the plan from the build's record, also on a
-restart and for `again`. The plan needs one row for each step of the packed
+restart and for `again`. A plan on any other build that a release run tests,
+or one that leaves out a step by path where the build names no `compared`
+commit, ends the run as not run, with that reason. The plan needs one row for each step of the packed
 `tests.toml` for this platform and processor. A name twice, a missing row or
 an unknown step ends the run as not run, with that reason. A step left out is
 a row `skipped` with the plan's word, and a run that leaves out every step

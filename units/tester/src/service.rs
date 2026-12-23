@@ -775,6 +775,8 @@ impl Worker {
         );
         crate::asker::check_build(r, &b)?;
         ensure!(b["replaced"].is_null(), "build replaced");
+        // Before admission, so that no reused verdict answers for a bad plan.
+        plan::check_plan(r, &b)?;
         // `full` is from the event, and the steps that run are from the record.
         ensure!(
             r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
