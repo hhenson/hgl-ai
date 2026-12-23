@@ -26,6 +26,8 @@ mod alive;
 mod attempts;
 #[path = "roll/cancelled.rs"]
 mod cancelled;
+#[path = "roll/ends.rs"]
+mod ends;
 #[path = "roll/evidence.rs"]
 mod evidence;
 #[path = "roll/hand_over.rs"]
