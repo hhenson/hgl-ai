@@ -17,8 +17,15 @@
 //! its shared consumer and addressed requests through its host consumer, and
 //! answers on `_reply.<unit>.>`. It sends each request whose row
 //! names it and reads the replies to its own identity only; its `access` rows add what
-//! v2's `Target`s give. It reads every event, note and document: `unit.toml`'s
-//! `consumes`, which would narrow that, is of no unit yet.
+//! v2's `Target`s give.
+//!
+//! What a unit reads is in its `unit.toml`, which [`Layout::with_units`] takes: its own
+//! names, what its `consumes` lists and what its `access` rows add ([`Layout::reads_of`]).
+//! The hub holds it to the buckets and keys of the documents, and to the notes or none.
+//! Of the events it gives the whole stream, as JetStream checks no right against the
+//! filters of a consumer that has several, and the kit's client refuses the subjects that
+//! are not listed. A layout with no `unit.toml` leaves every read open. The operator, no
+//! unit, reads everything in both.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -37,10 +44,11 @@ use crate::clock::Clock;
 use crate::hub::cred::{Credential, inbox_of};
 use crate::hub::nats::{
     API_PREFIX, HISTORY, HOST_MARK, IDENTITY_MARK, MAX_DOC_BYTES, MAX_MESSAGE_BYTES, NatsHub,
-    REPLIES, REPLY_PREFIX, REQUESTS, USER_INFO, bucket, host_consumer, request_consumer,
+    READ_MARK, REPLIES, REPLY_PREFIX, REQUESTS, USER_INFO, bucket, host_consumer, request_consumer,
 };
-use crate::hub::{HOST_PREFIX, HubError, host_subject, is_host, is_sender};
+use crate::hub::{HOST_PREFIX, HubError, covers, host_subject, is_host, is_sender};
 use crate::testing::hub_process::{HubOptions, OwnedDir, TestHub};
+use crate::testing::player::{UnitToml, reads_of, split_version};
 
 /// The account that holds the streams and buckets, and the administrator.
 pub const HUB_ACCOUNT: &str = "HUB";
@@ -135,6 +143,20 @@ fn consumers(s: &str) -> Vec<Service> {
         api(&format!("CONSUMER.INFO.{s}.*")),
         api_stream(&format!("CONSUMER.MSG.NEXT.{s}.*")),
         api(&format!("CONSUMER.LIST.{s}")),
+    ]
+}
+
+/// The keys of `bucket` that `keys` matches, and no other: the last value of each, and a
+/// reader made with that filter in its subject, which the hub holds its filter to. The
+/// stream's state comes with them. The list of readers does not: a pull names its reader,
+/// and only the one that made it knows the name.
+fn some_keys(bucket: &str, keys: &str) -> [Service; 4] {
+    let s = format!("KV_{bucket}");
+    [
+        api(&format!("STREAM.INFO.{s}")),
+        api_stream(&format!("DIRECT.GET.{s}.$KV.{bucket}.{keys}")),
+        api(&format!("CONSUMER.CREATE.{s}.*.$KV.{bucket}.{keys}")),
+        api_stream(&format!("CONSUMER.MSG.NEXT.{s}.*")),
     ]
 }
 
@@ -304,6 +326,9 @@ pub struct Layout {
     pub streams: Vec<StreamRow>,
     pub units: Vec<UnitRights>,
     pub requests: Vec<RequestRow>,
+    /// What each unit's `consumes` lets it read, as filters, by unit. `None`: the layout
+    /// was given no `unit.toml`, and every read is open.
+    pub consumed: Option<BTreeMap<String, Vec<String>>>,
 }
 
 /// A unit's name: `^[a-z][a-z0-9-]{0,31}$`.
@@ -313,6 +338,16 @@ fn is_unit(s: &str) -> bool {
     first
         && s.len() <= 32
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// A contract's id, as `file.unit.v1` has it: `<token>...v<N>`.
+fn is_contract(id: &str) -> bool {
+    let token = |t: &str| {
+        t.starts_with(|c: char| c.is_ascii_lowercase())
+            && t.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
+    };
+    split_version(id).is_some_and(|(stem, v)| v > 0 && stem.split('.').all(token))
 }
 
 /// `file.hub.v1`'s request name: `req.<unit>.<word>...`, of `unit`, or `*` where none.
@@ -437,7 +472,108 @@ impl Layout {
             streams,
             units,
             requests,
+            consumed: None,
         })
+    }
+
+    /// [`Self::read`], and each `<unit>/unit.toml` of a tree's `units/`
+    /// ([`Self::with_units`]).
+    pub fn read_with_units(contracts: &Path, units: &Path) -> Result<Self, String> {
+        let failed = |at: &Path, e: std::io::Error| format!("{}: {e}", at.display());
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(units).map_err(|e| failed(units, e))? {
+            let path = entry
+                .map_err(|e| failed(units, e))?
+                .path()
+                .join("unit.toml");
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path).map_err(|e| failed(&path, e))?;
+                files.push((path.display().to_string(), text));
+            }
+        }
+        files.sort();
+        Self::read(contracts)?.with_units(&files)
+    }
+
+    /// This layout with the reads of each unit those of its `unit.toml`, of `files`, each a
+    /// name, for errors, and the text. A unit with an identity and no file here, as the
+    /// forge's receiver, reads what its `access` rows name and its own bucket. A file of a
+    /// unit with no identity gives nothing.
+    pub fn with_units(mut self, files: &[(String, String)]) -> Result<Self, String> {
+        let mut consumed = BTreeMap::new();
+        for (name, text) in files {
+            let unit: UnitToml = toml::from_str(text).map_err(|e| format!("{name}: {e}"))?;
+            if !is_unit(&unit.name) {
+                return Err(format!("{name}: {:?} is not a unit's name", unit.name));
+            }
+            if let Some(id) = unit.consumes.iter().find(|id| !is_contract(id)) {
+                return Err(format!("{name}: consumes {id:?}, not a contract's id"));
+            }
+            let reads = reads_of(&unit);
+            if consumed.insert(unit.name.clone(), reads).is_some() {
+                return Err(format!("{name}: a second unit.toml of {}", unit.name));
+            }
+        }
+        self.consumed = Some(consumed);
+        Ok(self)
+    }
+
+    /// What `account` reads, as filters of `evt.`, `note.` and `doc.`: its own names, what
+    /// it consumes, and what its `access` rows add. `None`: every read is open to it.
+    pub fn reads_of(&self, account: &str) -> Option<Vec<String>> {
+        let consumed = self.consumed.as_ref()?;
+        let unit = self.units.iter().find(|u| u.unit == account)?;
+        let mut out = vec![format!("evt.{account}.>"), format!("doc.{account}.>")];
+        out.extend(consumed.get(account).into_iter().flatten().cloned());
+        for row in unit.access.iter().filter(|row| row.access.reads()) {
+            match &row.target {
+                Target::Keys { bucket, keys } | Target::DirectKeys { bucket, keys } => {
+                    let unit = bucket.strip_prefix("doc_");
+                    out.extend(unit.map(|u| format!("doc.{u}.{keys}")));
+                }
+                Target::Stream { stream }
+                | Target::BySequence { stream }
+                | Target::Feed { stream, .. }
+                | Target::ProvisionedFeed { stream, .. } => {
+                    let unit = stream.strip_prefix("KV_doc_");
+                    out.extend(unit.map(|u| format!("doc.{u}.>")));
+                    let of = self.streams.iter().filter(|s| s.name == *stream);
+                    out.extend(of.flat_map(|s| s.subjects.iter().cloned()));
+                }
+                Target::LastForSubject { subject, .. } => out.push(subject.clone()),
+                Target::AccountInfo {}
+                | Target::StreamInfo { .. }
+                | Target::Subjects { .. }
+                | Target::Canary { .. } => {}
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
+    /// The services of what `unit` consumes: each stream that holds one of its events, its
+    /// own too, or a note; and the keys of each document, a whole bucket where it is that.
+    fn consumed_services(&self, unit: &str, reads: &[String]) -> BTreeSet<Service> {
+        let own = format!("evt.{unit}.>");
+        let holds = |s: &&StreamRow| {
+            let mut wanted = reads.iter().chain([&own]);
+            wanted.any(|r| s.subjects.iter().any(|held| covers(held, r)))
+        };
+        let mut out = BTreeSet::new();
+        for s in self.streams.iter().filter(holds) {
+            let stream = s.name.clone();
+            out.extend(Target::Stream { stream }.services(Access::R));
+        }
+        let docs = reads.iter().filter_map(|r| r.strip_prefix("doc."));
+        for (of, keys) in docs.filter_map(|d| d.split_once('.')) {
+            let (bucket, keys) = (bucket(of), keys.to_owned());
+            match keys.as_str() {
+                ">" => out.extend(Target::Keys { bucket, keys }.services(Access::R)),
+                _ => out.extend(some_keys(&bucket, &keys)),
+            }
+        }
+        out
     }
 
     /// Each account but `HUB`: one for each unit with an identity, and the operator's.
@@ -473,8 +609,10 @@ impl Layout {
     /// The services `HUB` exports to `account`, each once: what follows its names, its
     /// requests and their replies, and its exceptions.
     pub fn services(&self, account: &str) -> BTreeSet<Service> {
+        let unit = self.units.iter().find(|u| u.unit == account);
+        let narrow = self.consumed.as_ref().filter(|_| unit.is_some());
         let mut rows: Vec<(Target, Access)> = Vec::new();
-        for s in &self.streams {
+        for s in self.streams.iter().filter(|_| narrow.is_none()) {
             rows.push((
                 Target::Stream {
                     stream: s.name.clone(),
@@ -484,10 +622,10 @@ impl Layout {
         }
         for u in self.units.iter().filter(|u| u.identity.is_some()) {
             let (bucket, keys) = (bucket(&u.unit), ">".to_owned());
-            let access = if u.unit == account {
-                Access::Rw
-            } else {
-                Access::R
+            let access = match u.unit == account {
+                true => Access::Rw,
+                false if narrow.is_some() => continue,
+                false => Access::R,
             };
             rows.push((Target::Keys { bucket, keys }, access));
         }
@@ -496,7 +634,6 @@ impl Layout {
                 rows.push((Target::Subjects { subject }, Access::W));
             }
         }
-        let unit = self.units.iter().find(|u| u.unit == account);
         if let Some(u) = unit {
             for subject in [
                 format!("evt.{account}.>"),
@@ -507,6 +644,18 @@ impl Layout {
             rows.extend(u.access.iter().map(|a| (a.target.clone(), a.access)));
         }
         let mut out: BTreeSet<Service> = rows.iter().flat_map(|(t, a)| t.services(*a)).collect();
+        if let Some(reads) = narrow.and_then(|c| c.get(account)) {
+            out.extend(self.consumed_services(account, reads));
+        }
+        if narrow.is_some() {
+            // One right within another, as some keys of a bucket and all of them, would be
+            // two imports that both answer a request.
+            let all = out.clone();
+            let within = |s: &Service, o: &Service| {
+                o != s && o.stream == s.stream && covers(&o.subject, &s.subject)
+            };
+            out.retain(|s| !all.iter().any(|o| within(s, o)));
+        }
         // A per-host key's second consumer is added when the layout knows the key.
         if let Some(u) = unit {
             let c = request_consumer(account);
@@ -607,10 +756,12 @@ impl Layout {
                         .extend(addressed(&account, Some(host)).map(|s| local_subject(&s.subject)));
                     marks.push(format!("{HOST_MARK}.{host}"));
                 }
+                let reads = self.reads_of(&account).into_iter().flatten();
+                marks.extend(reads.map(|r| format!("{READ_MARK}.{r}")));
                 let publish = conf_list(&allow);
                 let subscribe = conf_list(&[format!("{}.>", inbox_of(nkey))]);
-                // The mark by which the hub names the identity of this key: denied, so it
-                // grants nothing.
+                // The marks by which the hub names the identity of this key and what it
+                // reads: denied, so they grant nothing.
                 let mark = conf_list(&marks);
                 s += &format!(
                     "      {{ nkey: {}, permissions: {{ publish: {{ allow: {publish} }}, subscribe: {{ allow: {subscribe}, deny: {mark} }} }} }}  # {identity}\n",
@@ -964,6 +1115,148 @@ mod tests {
         assert!(!allow("operator").iter().any(|a| a.starts_with("evt.")));
         // Every export names its accounts.
         assert!(l.exports().values().all(|a| !a.is_empty()));
+    }
+
+    fn unit_toml(name: &str, consumes: &[&str]) -> (String, String) {
+        let text = format!(
+            "name = \"{name}\"\njob = \"x\"\nplatforms = []\nconsumes = {}\n",
+            conf_list(&consumes.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>())
+        );
+        (format!("units/{name}/unit.toml"), text)
+    }
+
+    /// With each `unit.toml`, a unit reads its own names, what it consumes and what its
+    /// rows add; the operator, and a layout with none, read everything.
+    #[test]
+    fn a_unit_reads_what_it_consumes() {
+        let open = layout(&[
+            "unit = \"tester\"\nidentity = \"tester\"\n",
+            "unit = \"rules\"\nidentity = \"rules\"\n",
+            "unit = \"state\"\nidentity = \"state\"\n",
+            "unit = \"receiver\"\nidentity = \"receiver\"\n[[access]]\naccess = \"r\"\n\
+             target = { kind = \"by-sequence\", stream = \"EVT\" }\n[[access]]\naccess = \"r\"\n\
+             target = { kind = \"by-sequence\", stream = \"KV_doc_rules\" }\n",
+        ]);
+        assert_eq!(open.reads_of("state"), None);
+        let l = open
+            .clone()
+            .with_units(&[
+                unit_toml("tester", &[]),
+                unit_toml("state", &["doc.tester.run.v1", "doc.rules.v2", "up.v1"]),
+                unit_toml("cap", &["file.x.y.v1"]),
+            ])
+            .unwrap();
+        assert_eq!(
+            l.reads_of("state").unwrap(),
+            [
+                "doc.rules.>",
+                "doc.state.>",
+                "doc.tester.run",
+                "doc.tester.run.>",
+                "evt.*.up",
+                "evt.state.>",
+            ]
+        );
+        assert_eq!(
+            l.reads_of("receiver").unwrap(),
+            ["doc.receiver.>", "doc.rules.>", "evt.>", "evt.receiver.>"]
+        );
+        assert_eq!(l.reads_of("operator"), None);
+        assert_eq!(l.services("operator"), open.services("operator"));
+        let has = |account: &str, subject: &str| {
+            let services = l.services(account);
+            services.iter().any(|s| s.subject == subject)
+        };
+        for (want, account, subject) in [
+            (true, "state", "$JS.API.CONSUMER.CREATE.EVT.>"),
+            (true, "state", "$KV.doc_state.>"),
+            (
+                true,
+                "state",
+                "$JS.API.DIRECT.GET.KV_doc_tester.$KV.doc_tester.run.>",
+            ),
+            (
+                true,
+                "state",
+                "$JS.API.CONSUMER.CREATE.KV_doc_tester.*.$KV.doc_tester.run.>",
+            ),
+            (true, "state", "$JS.API.DIRECT.GET.KV_doc_rules"),
+            (false, "state", "$JS.API.DIRECT.GET.KV_doc_tester"),
+            (false, "state", "$JS.API.STREAM.MSG.GET.KV_doc_tester"),
+            (false, "state", "$JS.API.CONSUMER.CREATE.KV_doc_tester.>"),
+            (false, "state", "$JS.API.STREAM.INFO.KV_doc_receiver"),
+            (true, "tester", "$JS.API.STREAM.INFO.EVT"),
+            (false, "tester", "$JS.API.STREAM.INFO.KV_doc_state"),
+            (true, "receiver", "$JS.API.STREAM.MSG.GET.EVT"),
+            (true, "receiver", "$JS.API.STREAM.MSG.GET.KV_doc_rules"),
+            (false, "receiver", "$JS.API.CONSUMER.CREATE.EVT.>"),
+            (false, "receiver", "$JS.API.DIRECT.GET.KV_doc_rules"),
+        ] {
+            assert_eq!(has(account, subject), want, "{account} {subject}");
+        }
+        // The mark of each read is on the key; a layout with no unit.toml has none.
+        let users = [("state".to_owned(), "USTATE".to_owned())];
+        let conf = l.render_accounts(&[], &users).unwrap();
+        assert!(conf.contains("\"_identity.state\", \"_read.doc.rules.>\""));
+        assert!(conf.contains("\"_read.evt.*.up\""));
+        let conf = open.render_accounts(&[], &users).unwrap();
+        assert!(!conf.contains("_read."));
+    }
+
+    /// The notes are of a unit that consumes one, or the envelopes of all.
+    #[test]
+    fn only_a_unit_that_consumes_a_note_has_the_notes() {
+        let common = "operator = \"operator\"\n[[stream]]\nname = \"EVT\"\n\
+             subjects = [\"evt.>\"]\n[[stream]]\nname = \"NOTE\"\nsubjects = [\"note.>\"]\n";
+        let unit = |u: &str| format!("unit = \"{u}\"\nidentity = \"{u}\"\n");
+        let (a, b, c) = (unit("a"), unit("b"), unit("c"));
+        let l = read(&[("common", common), ("a", &a), ("b", &b), ("c", &c)]).unwrap();
+        let l = l.with_units(&[
+            unit_toml("a", &["note.assign.v1"]),
+            unit_toml("b", &["envelope.v1"]),
+            unit_toml("c", &["evt.a.x.v1"]),
+        ]);
+        let l = l.unwrap();
+        for (account, want) in [("a", true), ("b", true), ("c", false), ("operator", true)] {
+            let services = l.services(account);
+            let has = services.iter().any(|s| s.subject.contains(".NOTE"));
+            assert_eq!(has, want, "{account}");
+        }
+    }
+
+    /// Two rights of one request are one: a row for a whole bucket takes in some keys of it.
+    #[test]
+    fn a_right_within_another_is_left_out() {
+        let l = layout(&[
+            "unit = \"tester\"\nidentity = \"tester\"\n",
+            "unit = \"state\"\nidentity = \"state\"\n[[access]]\naccess = \"r\"\n\
+             target = { kind = \"keys\", bucket = \"doc_tester\", keys = \">\" }\n",
+        ]);
+        let l = l
+            .with_units(&[unit_toml("state", &["doc.tester.run.v1"])])
+            .unwrap();
+        let services = l.services("state");
+        let gets: Vec<&str> = services
+            .iter()
+            .map(|s| s.subject.as_str())
+            .filter(|s| s.contains(".$KV.doc_tester."))
+            .collect();
+        assert_eq!(gets, ["$JS.API.DIRECT.GET.KV_doc_tester.$KV.doc_tester.>"]);
+    }
+
+    #[test]
+    fn a_unit_toml_that_names_no_contract_is_refused() {
+        let l = layout(&["unit = \"x\"\nidentity = \"x\"\n"]);
+        for bad in ["evt.>", "evt.a.b", "evt.a.*.v1", "evt..b.v1", "doc.a.b.v0"] {
+            let err = l.clone().with_units(&[unit_toml("x", &[bad])]).unwrap_err();
+            assert!(
+                err.contains("units/x/unit.toml") && err.contains(bad),
+                "{err}"
+            );
+        }
+        let twice = [unit_toml("x", &[]), unit_toml("x", &[])];
+        assert!(l.clone().with_units(&twice).is_err());
+        assert!(l.with_units(&[unit_toml("X", &[])]).is_err());
     }
 
     #[test]

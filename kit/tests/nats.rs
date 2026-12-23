@@ -606,6 +606,258 @@ async fn a_publish_that_the_layout_does_not_grant_is_refused() {
     assert_eq!(second.subject, "req.lander.health");
 }
 
+fn unit_toml(name: &str, consumes: &[&str]) -> (String, String) {
+    let text = format!("name = \"{name}\"\nconsumes = {}\n", json!(consumes));
+    (format!("units/{name}/unit.toml"), text)
+}
+
+/// A hub whose layout has each `unit.toml`, with an event, a note and documents on it.
+/// `reader` consumes some of them, `noted` the notes, and `sender` writes notes and
+/// consumes nothing. `receiver` has no `unit.toml` and a row for the events by sequence.
+struct Read {
+    hub: LaidOut,
+    clock: ScriptedClock,
+    /// `evt.feed.say`, `evt.feed.other`, `evt.feed.up` and a note, each under its last
+    /// token as its id.
+    say: Place,
+    other: Place,
+    note: Place,
+}
+
+impl Read {
+    async fn start() -> Self {
+        let row = |target: &str, access: &str| {
+            format!("[[access]]\naccess = \"{access}\"\ntarget = {{ {target} }}\n")
+        };
+        let writes = row("kind = \"subjects\", subject = \"note.>\"", "w");
+        let events = row("kind = \"by-sequence\", stream = \"EVT\"", "r");
+        let layout = layout(&[
+            unit("feed", ""),
+            unit("keeper", ""),
+            unit("whole", ""),
+            unit("reader", ""),
+            unit("noted", ""),
+            unit("sender", &writes),
+            unit("receiver", &events),
+        ])
+        .with_units(&[
+            unit_toml("feed", &[]),
+            unit_toml("keeper", &[]),
+            unit_toml("whole", &[]),
+            unit_toml(
+                "reader",
+                &[
+                    "evt.feed.say.v1",
+                    "up.v1",
+                    "doc.keeper.shelf.v1",
+                    "doc.whole.v1",
+                ],
+            ),
+            unit_toml("noted", &["note.assign.v1"]),
+            unit_toml("sender", &[]),
+        ])
+        .expect("the units' reads");
+        let ids = [
+            "feed", "keeper", "whole", "reader", "noted", "sender", "receiver", "operator",
+        ];
+        let hub = LaidOut::start(&layout, &ids).await;
+        let clock = ScriptedClock::at_epoch();
+        let connect = async |id: &str| {
+            let c: Arc<dyn Clock> = Arc::new(clock.clone());
+            hub.connect(id, c).await.unwrap()
+        };
+        let feed = connect("feed").await;
+        let mut places = Vec::new();
+        for name in ["say", "other", "up"] {
+            let event = Draft::new(format!("evt.feed.{name}"), json!({})).id(name);
+            places.push(feed.publish(event).await.unwrap().place);
+        }
+        let keeper = connect("keeper").await;
+        for name in ["shelf.a", "shelfy.a", "mine.b"] {
+            let name = format!("doc.keeper.{name}");
+            keeper.doc_create(&name, json!(name)).await.unwrap();
+        }
+        let whole = connect("whole").await;
+        whole.doc_create("doc.whole.k", json!(1)).await.unwrap();
+        let note = Draft::new("note.assign", json!({})).id("note");
+        let note = connect("sender").await.send_note("w1", note).await.unwrap();
+        Self {
+            say: places[0].clone(),
+            other: places[1].clone(),
+            note: note.place,
+            hub,
+            clock,
+        }
+    }
+
+    async fn connect(&self, id: &str) -> NatsHub {
+        let clock: Arc<dyn Clock> = Arc::new(self.clock.clone());
+        self.hub.connect(id, clock).await.unwrap()
+    }
+}
+
+fn refused<T>(r: Result<T, HubError>) {
+    match r {
+        Err(HubError::Denied { .. }) => {}
+        Err(e) => panic!("not a refusal: {e:?}"),
+        Ok(_) => panic!("read"),
+    }
+}
+
+/// What a unit's `consumes` lists it reads, in each way that the hub reads (hgl-ai#2479).
+#[tokio::test]
+async fn a_unit_reads_what_its_unit_toml_consumes() {
+    let f = Read::start().await;
+    let reader = f.connect("reader").await;
+    // Events: consumed, several filters in one durable in the stream's order, and fetched.
+    let filters = ["evt.feed.say".into(), "evt.*.up".into()];
+    let mut events = reader.consume("d", &filters).await.unwrap();
+    for id in ["say", "up"] {
+        let got = events.next().await.unwrap().unwrap();
+        assert_eq!(got.message.as_ref().unwrap().env.id, id);
+        got.ack().await.unwrap();
+        assert!(reader.fetch(id).await.unwrap().is_some());
+    }
+    assert!(reader.read_at(&f.say).await.unwrap().is_some());
+    let start = Place::new("EVT", 0);
+    let step = reader.event_next(&filters, &start, &f.say).await.unwrap();
+    assert_eq!(step.place(), Some(&f.say));
+    // No such event, and no note that it could have sent.
+    assert_eq!(reader.fetch("none").await.unwrap(), None);
+    // Documents: one contract's keys, and a bucket that is one contract.
+    let keeper = f.connect("keeper").await;
+    let whole = f.connect("whole").await;
+    for (name, prefix, owner) in [
+        ("doc.keeper.shelf.a", "doc.keeper.shelf.", &keeper),
+        ("doc.whole.k", "doc.whole.", &whole),
+    ] {
+        let first = reader.doc_get(name).await.unwrap().unwrap();
+        let mut watch = reader.doc_watch(name).await.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap(), first);
+        let second = owner.doc_update(name, json!(2), first.revision).await;
+        let second = second.unwrap();
+        assert_eq!(watch.next().await.unwrap().unwrap().revision, second);
+        // At each revision, and at one that is not its own.
+        let at = reader.doc_get_at(name, first.revision).await.unwrap();
+        assert_eq!(at, Some(first));
+        let at = reader.doc_get_at(name, second).await.unwrap().unwrap();
+        assert_eq!((at.revision, at.value), (second, json!(2)));
+        let past = hgl_ai_kit::hub::Revision(second.0 + 1);
+        assert_eq!(reader.doc_get_at(name, past).await.unwrap(), None);
+        assert_eq!(reader.doc_keys(prefix).await.unwrap(), [name]);
+        assert!(reader.stream_state(&format!("{prefix}>")).await.is_ok());
+    }
+    // Its own names, which no unit.toml lists.
+    let own = Draft::new("evt.reader.x", json!({})).id("own");
+    reader.publish(own).await.unwrap();
+    assert!(reader.fetch("own").await.unwrap().is_some());
+    let mine = ["evt.reader.>".into()];
+    drop(reader.consume("own", &mine).await.unwrap());
+    reader.doc_create("doc.reader.k", json!(1)).await.unwrap();
+    assert!(reader.doc_get("doc.reader.k").await.unwrap().is_some());
+    // The notes, of a unit that consumes one.
+    let noted = f.connect("noted").await;
+    let mut notes = noted.consume("n", &["note.w1".into()]).await.unwrap();
+    assert_eq!(notes.next().await.unwrap().unwrap().place(), &f.note);
+    assert!(noted.fetch("note").await.unwrap().is_some());
+    assert!(noted.read_at(&f.note).await.unwrap().is_some());
+    // The operator is no unit, and reads everything.
+    let operator = f.connect("operator").await;
+    assert!(operator.fetch("other").await.unwrap().is_some());
+    let doc = operator.doc_get("doc.keeper.mine.b").await.unwrap();
+    assert!(doc.is_some());
+    // A row's read is kept where there is no unit.toml.
+    let receiver = f.connect("receiver").await;
+    assert!(receiver.read_at(&f.other).await.unwrap().is_some());
+}
+
+/// What a unit's `consumes` does not list is `Denied`, in each way that the hub reads.
+#[tokio::test]
+async fn a_unit_is_denied_what_its_unit_toml_does_not_consume() {
+    let f = Read::start().await;
+    let reader = f.connect("reader").await;
+    for filter in ["evt.feed.other", "evt.feed.>", "evt.>", "note.w1"] {
+        // Alone, and beside one that it consumes.
+        refused(reader.consume("d", &[filter.into()]).await);
+        let both = ["evt.feed.say".into(), filter.into()];
+        refused(reader.consume("d", &both).await);
+    }
+    refused(reader.fetch("other").await);
+    refused(reader.read_at(&f.other).await);
+    refused(reader.read_at(&f.note).await);
+    refused(reader.stream_state("evt.>").await);
+    let (start, filters) = (Place::new("EVT", 0), ["evt.>".into()]);
+    refused(reader.event_next(&filters, &start, &f.other).await);
+    let seat = Seat::Control { name: "w1".into() };
+    refused(reader.note_inbox("w1", &seat).await);
+    // Another contract's keys in a bucket that it reads some of, and other buckets.
+    let first = hgl_ai_kit::hub::Revision(1);
+    for name in [
+        "doc.keeper.mine.b",
+        "doc.keeper.shelfy.a",
+        "doc.feed.k",
+        "doc.sender.k",
+    ] {
+        refused(reader.doc_get(name).await);
+        refused(reader.doc_get_at(name, first).await);
+        refused(reader.doc_watch(name).await);
+    }
+    for prefix in [
+        "doc.keeper.",
+        "doc.keeper.shelf",
+        "doc.keeper.mine.",
+        "doc.feed.",
+    ] {
+        refused(reader.doc_keys(prefix).await);
+    }
+    // A unit that consumes nothing, and a sender of notes that may not read them back: it
+    // is not told that its own note is not there.
+    let sender = f.connect("sender").await;
+    refused(sender.fetch("say").await);
+    refused(sender.fetch("note").await);
+    refused(sender.doc_get("doc.whole.k").await);
+    // No unit.toml: its rows only.
+    let receiver = f.connect("receiver").await;
+    refused(receiver.consume("d", &["evt.feed.say".into()]).await);
+    refused(receiver.doc_get("doc.keeper.shelf.a").await);
+}
+
+/// The hub holds a reader of some keys to them by itself: the filter that the subject of
+/// the request names is the one that the consumer has.
+#[tokio::test]
+async fn the_hub_refuses_a_reader_of_other_keys_than_its_subject_names() {
+    let f = Read::start().await;
+    let cred = f.hub.credential("reader");
+    let client = async_nats::ConnectOptions::new()
+        .nkey(cred.keypair().seed().unwrap())
+        .custom_inbox_prefix(cred.inbox_prefix())
+        .connect(f.hub.url())
+        .await
+        .unwrap();
+    let open = async |name: &str, key: &str| {
+        let subject =
+            format!("JS.HUB.API.CONSUMER.CREATE.KV_doc_keeper.{name}.$KV.doc_keeper.shelf.a");
+        let config = json!({
+            "stream_name": "KV_doc_keeper",
+            "config": {
+                "name": name,
+                "deliver_policy": "all",
+                "ack_policy": "none",
+                "replay_policy": "instant",
+                "filter_subject": format!("$KV.doc_keeper.{key}"),
+                "inactive_threshold": 5_000_000_000_u64,
+                "mem_storage": true
+            }
+        });
+        let asked = client.request(subject, config.to_string().into()).await;
+        serde_json::from_slice::<serde_json::Value>(&asked.unwrap().payload).unwrap()
+    };
+    let made = open("fair", "shelf.a").await;
+    assert_eq!(made["num_pending"], 1, "{made}");
+    let sly = open("sly", "mine.b").await;
+    assert!(sly["error"].is_object(), "{sly}");
+}
+
 /// The sample unit of hgl-ai#2383 on the hub on NATS, under its own identity: it says
 /// what `feed` publishes, publishes `up`, and answers the operator's `health`.
 #[tokio::test]
