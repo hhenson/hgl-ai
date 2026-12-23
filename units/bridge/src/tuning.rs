@@ -53,6 +53,11 @@ pub struct Tuning {
     /// How long after one event of this host's free room and trees the next is
     /// made. Each walks every tree.
     pub host_every_s: u32,
+    /// How long the hub's monitor port may take to state how full the hub's store
+    /// is, and at most `load_every_s`.
+    pub hub_store_wait_s: u32,
+    /// The most bytes that its answer may have.
+    pub hub_store_answer_bytes: u32,
 }
 
 impl Default for Tuning {
@@ -73,12 +78,14 @@ impl Default for Tuning {
             load_history_every_s: 600,
             load_history_s: 86400,
             host_every_s: 600,
+            hub_store_wait_s: 5,
+            hub_store_answer_bytes: 1 << 20,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 15] {
+    fn rows(&self) -> [(&'static str, u32); 17] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -95,6 +102,8 @@ impl Tuning {
             ("load_history_every_s", self.load_history_every_s),
             ("load_history_s", self.load_history_s),
             ("host_every_s", self.host_every_s),
+            ("hub_store_wait_s", self.hub_store_wait_s),
+            ("hub_store_answer_bytes", self.hub_store_answer_bytes),
         ]
     }
 
@@ -265,6 +274,8 @@ mod tests {
             "load_history_every_s=299",
             "load_history_s=172801",
             "host_every_s=0",
+            "hub_store_wait_s=0",
+            "hub_store_answer_bytes=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

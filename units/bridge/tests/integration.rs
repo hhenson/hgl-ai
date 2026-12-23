@@ -8,7 +8,7 @@ use hgl_ai_kit::{
     About, Answer, Clock, Deliveries, Draft, Hub, Message, Place, UtcClock,
     hub::{EventStep, Seat, nats::NatsHub},
     testing::{
-        hub_process::OwnedDir,
+        hub_process::{HubOptions, OwnedDir, TestHub},
         layout::{LaidOut, Layout},
     },
 };
@@ -128,8 +128,32 @@ impl Drop for Program {
     }
 }
 
+const STORE_LIMIT: u64 = 1 << 30;
+
+/// A hub and the address of its monitor port, which the server chose.
+fn monitored(dir: &Path) -> (TestHub, String) {
+    let conf = format!(
+        "host: 127.0.0.1\nport: -1\nhttp: \"127.0.0.1:-1\"\n\
+         jetstream {{\n  store_dir: \"{}\"\n  max_file_store: {STORE_LIMIT}\n}}\n",
+        dir.join("store").display()
+    );
+    let hub = HubOptions::conf(conf).dir(dir).start();
+    let log = fs::read_to_string(hub.ports_dir().join("nats-server.stderr")).unwrap();
+    let at = log.lines().find_map(|l| {
+        Some(
+            l.split_once("Starting http monitor on ")?
+                .1
+                .trim()
+                .to_owned(),
+        )
+    });
+    (hub, at.unwrap_or_else(|| panic!("no monitor port: {log}")))
+}
+
 struct Rig {
     live: LaidOut,
+    /// A hub with a monitor port, which that of `live` has not.
+    _monitored: TestHub,
     dir: OwnedDir,
     coordinator: NatsHub,
     operator: NatsHub,
@@ -179,11 +203,13 @@ impl Rig {
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::write(dir.path().join("key"), live.credential(&bridge).render()).unwrap();
+        let (monitored, monitor) = monitored(&dir.path().join("monitored"));
         let file = format!(
             "[bridge]\nhost = '{HOST}'\nroles = '{at}/bin/roles'\ndata_dir = '{at}/bridge'\n\
              contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
              [bridge.logins.login]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n\
              [tree]\nwork_root = '{at}/work'\n\
+             [hub_store]\nmonitor = '{monitor}'\nwarn_percent = 60\nfail_percent = 85\n\
              [install]\nbase = '{at}'\n[seat-codex]\nhost = '{HOST}'\n",
             contracts.display(),
             live.url(),
@@ -193,6 +219,7 @@ impl Rig {
         let (coordinator, operator) = (connect("coordinator").await, connect("operator").await);
         Self {
             live,
+            _monitored: monitored,
             dir,
             coordinator,
             operator,
@@ -454,6 +481,8 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     for figure in ["cores", "load_1", "mem_used_bytes", "disk_total_bytes"] {
         assert!(load["now"][figure].is_number(), "{figure}: {load}");
     }
+    let store = json!({"used_bytes":0,"limit_bytes":STORE_LIMIT,"level":"ok"});
+    assert_eq!(load["hub_store"], store, "{load}");
 
     // Its free room and its trees, as `tree list` has them.
     let room = next(&mut rooms, |_| true).await;
