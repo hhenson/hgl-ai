@@ -457,6 +457,104 @@ async fn in_force(bus: &Bus, of: &str, work: &Value) -> Result<bool> {
         .is_some_and(|from| from.get("replaced").is_none()))
 }
 
+/// The ids of the build and test waits that the `assign` `msg` ends, which are
+/// all that its worker has: no reply comes for any of them (hgl-ai#4213). None
+/// where one may still have its reply, and the note waits as any other.
+pub(super) async fn given_up(bus: &Bus, value: &Value, msg: &Message) -> Vec<Value> {
+    let mut ids = Vec::new();
+    if dispatch::assigns(value, msg) {
+        for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
+            if !fruitless(bus, value, ask).await {
+                return Vec::new();
+            }
+            ids.push(ask["id"].clone());
+        }
+    }
+    ids
+}
+
+/// Whether the work that `ask` waits for is over with no result: every attempt
+/// at it was stopped or not run, and none is under way. No reply is sent for
+/// such work. A record that cannot be read proves nothing.
+pub(super) async fn fruitless(bus: &Bus, value: &Value, ask: &Value) -> bool {
+    match over_without_result(bus, value, ask).await {
+        Ok(over) => over,
+        Err(error) => {
+            tracing::warn!("the work of an ask is not known to be over: {error:#}");
+            false
+        }
+    }
+}
+
+async fn over_without_result(bus: &Bus, value: &Value, ask: &Value) -> Result<bool> {
+    let of = if ask["kind"] == "test" { RUNS } else { BUILDS };
+    let Some(id) = ask["ref"].as_str() else {
+        return Ok(false);
+    };
+    let Some(first) = origin(bus, of, value, ask, id).await? else {
+        return Ok(false);
+    };
+    let request = &first["asked"]["request"];
+    let tries = attempts(bus, of, id, |r| r["asked"]["request"] == *request).await?;
+    let mut passed = tries.iter().filter(|r| !without_result(r));
+    let Some(build) = passed.next() else {
+        return Ok(!tries.is_empty());
+    };
+    // A build that passed is no reply where its tests are awaited.
+    let mut row = ask.clone();
+    if row.get("expected").is_none() {
+        let kind = ask["kind"].as_str().unwrap_or_default();
+        plan(&mut row, kind, &request["body"]);
+    }
+    let tests = matches!(row["expected"].as_str(), Some("release" | "custom"));
+    if of != BUILDS || !tests || build["status"] != "pass" || passed.next().is_some() {
+        return Ok(false);
+    }
+    let id = build["id"].as_str().context("missing build id")?;
+    let runs = attempts(bus, RUNS, id, |r| {
+        let event = &r["asked"]["event"];
+        event["ask"] == ask["id"] && event["build"] == id
+    })
+    .await?;
+    Ok(!runs.is_empty() && runs.iter().all(without_result))
+}
+
+/// The records of the work that `ours` takes, from `id` on, less those that a
+/// `fresh` replaced. None at all where one that replaces another is not written
+/// yet. An id starts with the second in which its work was asked for, by the
+/// clock of the host that asked: records an hour older are not read.
+async fn attempts(
+    bus: &Bus,
+    of: &str,
+    id: &str,
+    ours: impl Fn(&Value) -> bool,
+) -> Result<Vec<Value>> {
+    const SECOND: &str = "%Y%m%d-%H%M%S";
+    let made = |id: &str| {
+        let second = id.get(.."20261217-000000".len())?;
+        chrono::NaiveDateTime::parse_from_str(second, SECOND).ok()
+    };
+    let from = made(id).map(|at| at - chrono::Duration::hours(1));
+    let mut found = Vec::new();
+    for name in bus.hub.doc_keys(of).await? {
+        if made(name.strip_prefix(of).unwrap_or_default()) < from {
+            continue;
+        }
+        if let Some(doc) = bus.hub.doc_get(&name).await?
+            && ours(&doc.value)
+        {
+            found.push(doc.value);
+        }
+    }
+    let written = |by: &Value| found.iter().any(|r| r["id"] == *by);
+    let mut replaced = found.iter().filter_map(|r| r.get("replaced"));
+    if !replaced.all(|r| written(&r["by"])) {
+        return Ok(Vec::new());
+    }
+    found.retain(|r| r.get("replaced").is_none());
+    Ok(found)
+}
+
 /// What a record and a summary both state is equal.
 fn agrees(record: &Value, body: &Value) -> bool {
     [
