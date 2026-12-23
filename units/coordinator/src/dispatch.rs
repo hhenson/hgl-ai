@@ -190,6 +190,9 @@ struct Row {
     // The implementor's last refused commit (#4243).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_commit: Option<routing::RefusedCommit>,
+    // The workers that stand still, and the turns that the controller gave.
+    #[serde(default)]
+    one_more: Box<routing::OneMore>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -206,6 +209,9 @@ struct Unassigned {
     /// No bind: a reviewer was to be asked again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     review: bool,
+    /// No bind: the controller's one more turn did not go out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    turn: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,6 +266,7 @@ impl Row {
             spent: None,
             failures: BTreeMap::new(),
             refused_commit: None,
+            one_more: Default::default(),
         }
     }
 
@@ -823,6 +830,7 @@ impl Dispatch {
             offered,
             told: false,
             review: false,
+            turn: false,
         }
     }
 
@@ -831,7 +839,9 @@ impl Dispatch {
         let Some(owed) = j.row.unassigned.as_mut().filter(|u| !u.told) else {
             return Ok(rev);
         };
-        if owed.review {
+        if owed.turn {
+            crate::wake::not_given(hub, &j.row.task, owed.at, &owed.why).await?;
+        } else if owed.review {
             crate::wake::unasked(hub, &j.row.task, owed.at, &owed.why).await?;
         } else {
             crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
@@ -2202,6 +2212,10 @@ impl Unit for Dispatch {
     async fn way(&self, ctx: &Ctx, req: &Message, ov: &Override) -> WayOutcome {
         self.tuning.refresh();
         self.take_step(ctx.hub.as_ref(), req, ov).await
+    }
+    async fn request(&self, ctx: &Ctx, req: &Message) -> Reply {
+        self.tuning.refresh();
+        Box::pin(self.take_again(ctx.hub.as_ref(), req)).await
     }
     async fn handle(&self, ctx: &Ctx, m: &Message) -> Handled {
         self.tuning.refresh();

@@ -570,6 +570,38 @@ the event, and the task's end takes back what is not out. The note is kept
 back, as every escalation's is, until a live service sends `note.escalate`. It
 then goes out, unless the worker's next turn has started.
 
+### One more turn at the controller's word
+
+`hgl-ai coordinator again ESCALATION --reason TEXT` answers one of these
+escalations from the controller's turn (#3683). It sends `req.coordinator.again`
+by the relay of the turn. The text of an escalation that it can answer names the
+command. The relay reads no event, so the command finds the task by the end of
+the escalation's ID, among the tasks that state has.
+
+The worker keeps its binding, session and branch. An implementor gets a
+`note.assign`, a reviewer its standing `note.review` again, for the same head and
+with the same stamp. The text has the controller's reason. The decision has the
+rule `asked`, names the request, the seat, the worker and the note, and
+supersedes the escalation. IDs come from the request, so the same one twice is
+one note. A cut one is finished as an operator's step is (see below).
+
+It is refused, with the reason, if
+
+- the escalation has another rule than the three above, or is of another task;
+- it was answered before, or a later turn of the worker for a note has started,
+  the worker was bound again, or its review request was replaced;
+- the worker had such a turn at this head before;
+- a turn of the worker runs, its last note is not over, or the task is over.
+
+An implementor's head is where its last turn ended, a reviewer's the one that it
+is asked to review. One that cannot be read counts as the same.
+
+After such a turn the next escalation of the worker at that head is the owner's:
+it is `applied`, its `to` is null, its reason starts with that, and no note goes
+out for it. State shows the task as waiting for the owner. A new head makes the
+next one the controller's again. An operator's step does not count as such a
+turn, and is not refused by this rule.
+
 ### A turn that failed
 
 The bridge ends a turn's note when the turn fails, and nothing else retries it.
