@@ -25,6 +25,7 @@ use std::{
 };
 
 mod console;
+mod sudo;
 
 /// Set by a signal to stop. A run then ends at its next step, and still
 /// deletes its temporary administrator and starts what it stopped.

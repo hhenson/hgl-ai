@@ -65,6 +65,9 @@ struct Profile {
     /// How long the hub may take to read its configuration again.
     #[serde(default = "reload_seconds")]
     reload_seconds: u32,
+    /// How often it is asked in that time whether it has.
+    #[serde(default = "reload_check_ms")]
+    reload_check_ms: u32,
     #[serde(default)]
     other_hosts: Vec<String>,
     #[serde(default)]
@@ -73,6 +76,9 @@ struct Profile {
 
 fn reload_seconds() -> u32 {
     30
+}
+fn reload_check_ms() -> u32 {
+    100
 }
 
 impl Profile {
@@ -146,6 +152,10 @@ impl Profile {
         ensure!(
             (1..=3600).contains(&self.reload_seconds),
             "reload_seconds must be 1 to 3600"
+        );
+        ensure!(
+            (10..=10_000).contains(&self.reload_check_ms),
+            "reload_check_ms must be 10 to 10000"
         );
         Ok(())
     }

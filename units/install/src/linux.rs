@@ -385,6 +385,7 @@ mod tests {
             memory_mib: 128,
             file_mib: 256,
             reload_seconds: 30,
+            reload_check_ms: 100,
             other_hosts: vec![],
             remove_hosts: vec![],
         }
@@ -466,13 +467,18 @@ LISTEN 0 64 127.0.0.1:18003 *:* users:((\"nats-server\",pid=72,fd=5))";
     #[test]
     fn a_profile_from_before_the_reload_wait_has_its_default() {
         let text = toml::to_string(&profile()).unwrap();
-        let old = text.replace("reload_seconds = 30\n", "");
+        let old = text.replace("reload_seconds = 30\nreload_check_ms = 100\n", "");
         assert_ne!(old, text);
         let mut p: Profile = toml::from_str(&old).unwrap();
-        assert_eq!(p.reload_seconds, 30);
+        assert_eq!((p.reload_seconds, p.reload_check_ms), (30, 100));
         p.validate().unwrap();
         for bad in [0, 3601] {
             p.reload_seconds = bad;
+            assert!(p.validate().is_err());
+        }
+        p.reload_seconds = 30;
+        for bad in [9, 10_001] {
+            p.reload_check_ms = bad;
             assert!(p.validate().is_err());
         }
     }

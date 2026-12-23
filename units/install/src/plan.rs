@@ -425,6 +425,7 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
         reload_seconds: crate::reload_seconds(),
+        reload_check_ms: crate::reload_check_ms(),
         other_hosts: text
             .lines()
             .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
@@ -639,7 +640,7 @@ impl Plan {
         }
         for (principal, id) in principals {
             if present(&creds)?
-                && let Some(key) = hub::apart(managed, &creds, &principal)?
+                && let Some(key) = hub::apart(&p.home, &principal)?
             {
                 apart.push((id, key));
                 continue;
@@ -994,8 +995,9 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     }
     if reload {
         report!(
-            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds)",
-            p.reload_seconds
+            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds) and asks every {} ms (reload_check_ms)",
+            p.reload_seconds,
+            p.reload_check_ms
         );
     }
     report!("#2479 pending: all units can read all events, notes and identified buckets");
@@ -1031,7 +1033,8 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     let before = host.loaded()?;
                     host.control(&["kill", "--signal=HUP", SERVICE])?;
                     let read = || Ok(host.loaded()? != before);
-                    plan.keys.known(&host.url(), p.reload_seconds, read).await?;
+                    let (seconds, ms) = (p.reload_seconds, p.reload_check_ms);
+                    plan.keys.known(&host.url(), seconds, ms, read).await?;
                 } else {
                     host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
                 }

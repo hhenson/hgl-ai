@@ -694,7 +694,7 @@ impl Host {
 
     /// The public key of a service that runs under a login of its own.
     pub fn apart(&self, role: &str) -> Result<Option<String>> {
-        crate::hub::apart(&self.managed, &self.credentials(), role)
+        crate::hub::apart(&self.home, role)
     }
 
     // v2 users/audit: the exact layout now comes from the contract renderer.
