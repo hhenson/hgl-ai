@@ -272,10 +272,11 @@ repeated member or a positional row refuses the whole file. Unknown
 members are skipped unread.
 A proof after its sender's revocation cutoff counts once EVT shows no
 earlier copy at or below the cutoff. Read every place in that range: from
-the request's trigger for a checkout answer, from place 1 for a signoff or
-an unverified finding. The acknowledgement floor and the state timeline
+the request's trigger for a checkout answer or a signoff that states its
+`request`, from place 1 for any other signoff or an unverified finding. The acknowledgement floor and the state timeline
 cannot show this. If a place is gone, the proof earns no credit and one
-`proof-history` decision names it. A finding still ends earlier credit.
+`proof-history` decision names it. For a signoff, ask the architect once
+more: the answer states its request. A finding still ends earlier credit.
 Keep a digest of each fixed turn envelope and full body. Starts for the
 same turn must agree on the whole body. One completion ID can settle
 each owed end. A takeover bridge can republish a decided end unchanged.

@@ -600,6 +600,18 @@ impl Dispatch {
             order.sent = true;
             rev = j.save(hub, Some(rev)).await?;
         }
+        if let Some(order) = &mut j.row.routing.signoff
+            && !order.sent
+            && order.intent.action == "signoff"
+            && let Some(to) = &order.intent.recipient
+            && published(hub, &order.decision(task), None).await?.is_some()
+            && let Some(note) = order.note(task, self.notes.as_ref())
+            && let Some(seq) = published(hub, &note, Some(to)).await?
+        {
+            j.row.proofs.requested(seq, order.trigger);
+            order.sent = true;
+            rev = j.save(hub, Some(rev)).await?;
+        }
         // The recovered request bounds the history its answer needs. Read it
         // before parking, since EVT can expire those places before the wake.
         if self.prove(hub, task, &mut j).await? {
@@ -768,6 +780,11 @@ impl Dispatch {
                         why += &format!(
                             "; the lander finds no signoff that counts (EVT {after}): sign again, a copy of the same text does not count"
                         );
+                    }
+                    // The same words each time: this asks once more, and not
+                    // again for each answer that cannot be proved either.
+                    if checked.as_ref().is_ok_and(|v| v.signoff_unproved) {
+                        why += "; EVT no longer shows that an earlier signoff is new: sign again, in answer to this request";
                     }
                     Intent::new(c, "signoff", signer, why)
                 } else {
@@ -1210,6 +1227,9 @@ impl Dispatch {
             } else {
                 self.notes.send(hub, to, note).await?
             };
+            if order.intent.action == "signoff" {
+                j.row.proofs.requested(seq, order.trigger);
+            }
             if order.intent.action == "review"
                 && let Some((w, b)) = &order.intent.reviewer
             {
