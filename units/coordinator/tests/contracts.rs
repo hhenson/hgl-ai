@@ -4,6 +4,7 @@ use hgl_ai_kit::{
     Ctx, Draft, Handled, Hub, Message, Place, Reply, Service, Unit,
     testing::{
         contract,
+        hub_process::OwnedDir,
         player::{Fixtures, Player, UnitToml},
     },
 };
@@ -124,7 +125,44 @@ fn dispatch() -> Dispatch {
 
 #[tokio::test]
 async fn service_plays_examples() {
-    contract::service_with(&contracts(), &manifest(), fixtures, |hub| async move {
+    play_examples(&contracts()).await.assert_clean();
+}
+
+/// The public contracts lack this bad Ready until they can take it (#2958).
+#[tokio::test]
+async fn service_refuses_the_example_of_an_empty_ready_branch() {
+    let dir = OwnedDir::new("coordinator-contracts").unwrap();
+    copy_dir(Path::new(CONTRACTS), dir.path());
+    let mut bad = example("roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json");
+    bad["body"]["branch"] = json!("");
+    let file = dir
+        .path()
+        .join("roles/evt.roles.ready.v1.examples/bad/empty-branch.json");
+    std::fs::write(&file, bad.to_string()).unwrap();
+    let roots: Vec<_> = contracts()
+        .iter()
+        .map(|root| dir.path().join(root.file_name().unwrap()))
+        .collect();
+    let report = play_examples(&roots).await;
+    report.assert_clean();
+    assert!(report.played.contains(&file.display().to_string()));
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let from = entry.unwrap().path();
+        let to = to.join(from.file_name().unwrap());
+        if from.is_dir() {
+            copy_dir(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+async fn play_examples(roots: &[PathBuf]) -> contract::Report {
+    contract::service_with(roots, &manifest(), fixtures, |hub| async move {
         let now = hub.clock().now();
         dispatch()
             .start(
@@ -135,7 +173,6 @@ async fn service_plays_examples() {
             .await
     })
     .await
-    .assert_clean();
 }
 
 /// The bridge's document for the implementor of the labelled issue.

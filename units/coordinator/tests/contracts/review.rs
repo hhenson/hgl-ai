@@ -572,6 +572,9 @@ async fn only_authenticated_complete_envelopes_supply_a_ready_or_a_binding() {
 #[path = "review/regressions.rs"]
 mod regressions;
 
+#[path = "review/ready_branch.rs"]
+mod ready_branch;
+
 #[path = "review/reconciliation.rs"]
 mod reconciliation;
 
