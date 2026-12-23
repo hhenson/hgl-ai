@@ -1,0 +1,15 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "read": {
+      "doc": "doc.state.task.demo.12"
+    }
+  },
+  "reply": {
+    "ok": {
+      "missing": true,
+      "value": {},
+      "revision": 40
+    }
+  }
+}
