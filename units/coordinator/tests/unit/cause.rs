@@ -319,6 +319,54 @@ fn a_limit_that_no_end_of_a_task_can_free_is_the_owners() {
     says(&f, For::Room);
 }
 
+/// The task holds that place until it ends itself.
+#[test]
+fn a_place_that_the_tasks_own_reviewer_holds_is_the_owners() {
+    for (issue, word) in [(1, For::Owner), (9, For::Room)] {
+        let mut f = reviewed();
+        f.limit("b", 1);
+        f.bound(issue, "review", "b", "frontier");
+        let last = task(1).worker("review-final");
+        let refusal = f
+            .pool()
+            .recommend(&last, CLASS, Request::Bind, None)
+            .unwrap_err();
+        assert_eq!(refusal.word(), Some(word), "{refusal:?}");
+    }
+}
+
+/// The last review has `b` and `d`. The first one fits on `c`, but has to be on
+/// `b` here, and would take its one place from the last.
+#[test]
+fn a_place_that_the_pick_takes_from_the_tasks_last_review_is_no_wait() {
+    type Edit = fn(&mut Fixture);
+    let cases: [(Edit, For); 3] = [
+        (|f| f.limit("d", 0), For::Owner),
+        (|f| f.hold_account("d"), For::Hold),
+        // Another task's worker there ends.
+        (|f| f.full("d"), For::Room),
+    ];
+    for (edit, word) in cases {
+        let mut f = reviewed();
+        f.rules.accounts.insert(
+            "d".into(),
+            serde_json::from_value(json!({"host":"d","user":"user","runtime":"codex"})).unwrap(),
+        );
+        f.usage.push(record("d", "d", 50., NOW, NOW));
+        f.rules.mix[2].models[0].accounts.push("d".into());
+        f.bound(1, "impl", "a", "balanced");
+        f.limit("b", 1);
+        let pick = |f: &Fixture| {
+            let first = task(1).worker("review");
+            f.pool().recommend(&first, CLASS, Request::Bind, Some("b"))
+        };
+        assert_eq!(pick(&f).unwrap().binding.host, "b");
+        edit(&mut f);
+        let refusal = pick(&f).unwrap_err();
+        assert_eq!(refusal.word(), Some(word), "{refusal:?}");
+    }
+}
+
 #[test]
 fn an_author_that_waits_for_a_place_does_not_hide_a_review_that_has_none() {
     let mut f = reviewed();

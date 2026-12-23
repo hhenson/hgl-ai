@@ -45,7 +45,7 @@ fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
 impl Routing {
     pub(in crate::dispatch) fn short(&self) -> Option<&Short> {
         let review = self.quota.as_ref().and_then(|q| q.short.as_ref());
-        review.or(self.dispute_short.as_ref())
+        review.or(self.review_short.as_ref())
     }
 
     pub(super) fn unread(&self, order: Option<&Order>) -> bool {
@@ -55,16 +55,16 @@ impl Routing {
 
     /// Whether a review request is kept that an allowance can be short for.
     pub(super) fn waits_for_account(&self) -> bool {
-        self.quota.is_some() || self.dispute_short.is_some()
+        self.quota.is_some() || self.review_short.is_some()
     }
 
-    /// Keep what the request waits for: one that ran out, or that of a dispute
-    /// that is not out yet. Whether that is new.
+    /// Keep what the request waits for: one that ran out, or one that is not
+    /// out yet. Whether that is new.
     pub(super) fn await_usage(&mut self, trigger: u64, spent: BTreeSet<Offered>) -> bool {
         let short = listed(trigger, spent);
         let (kept, other) = match &mut self.quota {
-            Some(unread) => (&mut unread.short, self.dispute_short.take()),
-            None => (&mut self.dispute_short, None),
+            Some(unread) => (&mut unread.short, self.review_short.take()),
+            None => (&mut self.review_short, None),
         };
         let new = *kept != short || other.is_some();
         *kept = short;

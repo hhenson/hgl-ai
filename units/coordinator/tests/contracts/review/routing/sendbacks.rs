@@ -517,7 +517,7 @@ async fn pin_ready(n: u64) -> (Player, UnitToml, Ctx, Message) {
 
 const PIN: &str = "doc.bridge.seat.worker.pin.demo.12";
 
-async fn started(p: &Player) {
+pub(super) async fn started(p: &Player) {
     let (decision, note) = sent_back(p, ["decision", "note"]);
     assert_eq!(note.env.recipient(), Some(author()));
     assert_eq!(decision.body["rule"], "gate-failed");

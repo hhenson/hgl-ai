@@ -227,6 +227,15 @@ fn turn(b: &Value) -> Result<()> {
                 .is_some_and(|f| f.is_null() || f.is_string()),
         "turn identity"
     );
+    // A round end names no role. Any other name must be the contract's.
+    ensure!(
+        b.get("role").is_none_or(|role| crate::schema::accepts_at(
+            "evt.bridge.turn.v2",
+            "#/properties/role",
+            role
+        )),
+        "unknown turn role"
+    );
     if let Some(idle) = b.get("idle") {
         ensure!(
             b["phase"] == "ended"

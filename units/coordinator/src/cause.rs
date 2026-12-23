@@ -88,6 +88,19 @@ impl fmt::Display for Refusal {
     }
 }
 
+/// A text alone states no cause.
+impl From<String> for Refusal {
+    fn from(why: String) -> Self {
+        Self::plain(why)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(why: &str) -> Self {
+        Self::plain(why)
+    }
+}
+
 impl From<Refusal> for String {
     fn from(refusal: Refusal) -> Self {
         refusal.why
@@ -123,6 +136,13 @@ impl Refusal {
 
     pub fn word(&self) -> Option<For> {
         self.cause.map(Cause::word)
+    }
+
+    /// The word of a wait that ends with no person's help: a place comes free,
+    /// or an allowance is back (#4138).
+    pub(crate) fn wait(&self) -> Option<For> {
+        self.word()
+            .filter(|word| matches!(word, For::Room | For::Allowance))
     }
 
     /// The same cause in another text.

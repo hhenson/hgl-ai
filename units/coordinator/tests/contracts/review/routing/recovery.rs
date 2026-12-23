@@ -142,7 +142,7 @@ async fn landing_frees_the_reviewer_account_before_rerouting_other_prs() {
     let answering = p.answer_requests(&unit).await;
     play(&ctx, &m).await;
     assert!(asks(&p).is_empty());
-    assert_eq!(decisions(&p, "escalate").len(), 1);
+    assert!(decisions(&p, "escalate").is_empty());
     let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 10);
     let about = landed.env.about.as_mut().unwrap();
     about.repo = Some("demo".into());

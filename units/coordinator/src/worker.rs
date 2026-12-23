@@ -258,8 +258,9 @@ impl From<Refusal> for Passed {
 #[derive(Default)]
 struct Landing {
     landed: BTreeSet<Task>,
-    // Rule 4 diagnostics only. The score is always the number landed.
-    wait: Option<Refusal>,
+    // Rule 4 diagnostics only: what holds each other task up. The score is
+    // always the number landed.
+    waits: Vec<(Task, Refusal)>,
 }
 
 struct Reviews {
@@ -430,13 +431,13 @@ impl Pool<'_> {
         &self,
         w: &Worker,
         class: Complexity,
-        request: Request,
         counts: &Counts,
+        own: &Counts,
         writers: &BTreeSet<String>,
-        required_host: Option<&str>,
     ) -> Result<Vec<Binding>, Refusal> {
+        let request = Request::Bind;
         let (found, passed) =
-            self.candidates(w, class, request, counts, writers, required_host, None)?;
+            self.candidates(w, class, request, counts, own, writers, None, None)?;
         if found.is_empty() {
             return Err(Self::none_left(w, class, None, passed));
         }
@@ -479,7 +480,8 @@ impl Pool<'_> {
         refusal.told(|why| format!("{} {class:?}: {why}", w.role))
     }
 
-    /// The candidates in order, and the accounts passed over. For an
+    /// The candidates in order, and the accounts passed over. `own` are the
+    /// places that no end of another task frees ([`Self::kept`]). For an
     /// operator's step a hold, a limit and the usage are no refusal: the ones
     /// with the fewest of them go first.
     #[allow(clippy::too_many_arguments)]
@@ -489,6 +491,7 @@ impl Pool<'_> {
         class: Complexity,
         request: Request,
         counts: &Counts,
+        own: &Counts,
         writers: &BTreeSet<String>,
         required_host: Option<&str>,
         named: Option<Named<'_>>,
@@ -539,7 +542,6 @@ impl Pool<'_> {
             };
             return Ok((vec![only], Vec::new()));
         }
-        let seats = self.seats();
         let mut eligible = Vec::new();
         let mut passed = Vec::new();
         // A model that the operator names needs no offer for the class.
@@ -591,7 +593,7 @@ impl Pool<'_> {
                     // Then what can end. All of it must.
                     let holds = &self.rules.dispatch_hold;
                     let holds: Vec<_> = holds.over(&w.role, Some(w), host, Some(login)).collect();
-                    let standing = self.standing(&holds, login, account, model, counts, &seats);
+                    let standing = self.standing(&holds, login, account, model, counts, own);
                     let against = standing.refusals();
                     let used = standing.used;
                     let familiar = self
@@ -684,9 +686,10 @@ impl Pool<'_> {
             active.insert(w.task.clone());
         }
         let counts = self.counts(Some(w), &BTreeSet::new());
+        let own = self.kept(&w.task, w, None);
         let none = BTreeSet::new();
         let (mut options, passed) =
-            self.candidates(w, class, request, &counts, &none, None, Some(named))?;
+            self.candidates(w, class, request, &counts, &own, &none, None, Some(named))?;
         if options.is_empty() {
             return Err(Self::none_left(w, class, Some(named), passed).into());
         }
@@ -724,7 +727,7 @@ impl Pool<'_> {
         w: &Worker,
         class: Complexity,
         mut eligible: impl FnMut(&Binding) -> Result<(), String>,
-    ) -> Result<Binding, String> {
+    ) -> Result<Binding, Refusal> {
         let current = self
             .snapshot
             .workers
@@ -736,22 +739,29 @@ impl Pool<'_> {
         } else {
             Request::Bind
         };
-        self.recommend_filtered(w, class, request, None, |options| {
+        let kept = |b: Binding| match current {
+            Some(old) if old.model == b.model && old.account == b.account && old.host == b.host => {
+                old.clone()
+            }
+            _ => b,
+        };
+        self.recommend_filtered(w, class, request, None, |options, passed| {
             let mut skipped = BTreeSet::new();
             let mut fits = Vec::new();
-            for mut b in options {
-                if let Some(old) = current
-                    && old.model == b.model
-                    && old.account == b.account
-                    && old.host == b.host
-                {
-                    b = old.clone();
-                }
+            for b in options.into_iter().map(kept) {
                 match eligible(&b) {
                     Ok(()) => fits.push(b),
                     Err(why) => {
                         skipped.insert(why);
                     }
+                }
+            }
+            // What ends on an account that the stage does not take is no help.
+            for p in passed.iter_mut() {
+                if let Some(b) = p.binding.clone()
+                    && let Err(why) = eligible(&kept(b))
+                {
+                    p.why = Refusal::plain(format!("{}, {why}", p.why));
                 }
             }
             let time = self.now.format("%H:%M").to_string();
@@ -791,14 +801,15 @@ impl Pool<'_> {
                 )
             });
             if fits.is_empty() {
-                let skipped: Vec<_> = skipped.into_iter().collect();
-                Err(Refusal::plain(skipped.join(", ")))
-            } else {
-                Ok(fits)
+                passed.extend(
+                    skipped
+                        .into_iter()
+                        .map(|why| Passed::from(Refusal::plain(why))),
+                );
             }
+            fits
         })
         .map(|r| r.binding)
-        .map_err(String::from)
     }
 
     pub fn recommend(
@@ -808,7 +819,7 @@ impl Pool<'_> {
         request: Request,
         host: Option<&str>,
     ) -> Result<Recommendation, Refusal> {
-        self.recommend_filtered(w, class, request, host, Ok)
+        self.recommend_filtered(w, class, request, host, |options, _| options)
     }
 
     fn recommend_filtered(
@@ -817,7 +828,7 @@ impl Pool<'_> {
         class: Complexity,
         request: Request,
         host: Option<&str>,
-        filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, Refusal>,
+        filter: impl FnOnce(Vec<Binding>, &mut Vec<Passed>) -> Vec<Binding>,
     ) -> Result<Recommendation, Refusal> {
         let s = self.snapshot;
         if s.ended(&w.task) {
@@ -864,7 +875,7 @@ impl Pool<'_> {
         request: Request,
         host: Option<&str>,
         active: &BTreeSet<Task>,
-        filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, Refusal>,
+        filter: impl FnOnce(Vec<Binding>, &mut Vec<Passed>) -> Vec<Binding>,
     ) -> Result<Recommendation, Refusal> {
         let s = self.snapshot;
         let start = w.role == "impl" && request == Request::Bind;
@@ -875,13 +886,12 @@ impl Pool<'_> {
             BTreeSet::new()
         };
         // Rules 1 and 4. Waiting keeps the current binding, even if spent.
-        let floor = if start {
-            active.len()
+        let fit = if start {
+            active.clone()
         } else {
-            self.can_land_all(active, w, class, None, false)?
-                .landed
-                .len()
+            self.can_land_all(active, w, class, None, false)?.landed
         };
+        let floor = fit.len();
         let ordered = |why: Refusal| {
             if floor < active.len() {
                 why.told(|why| format!("no landing order: {why}"))
@@ -889,13 +899,12 @@ impl Pool<'_> {
                 why
             }
         };
+        let own = self.kept(&w.task, w, None);
         let (found, mut passed) = self
-            .candidates(w, class, request, &counts, &writers, host, None)
+            .candidates(w, class, request, &counts, &own, &writers, host, None)
             .map_err(ordered)?;
-        let mut eligible: Vec<_> = found.into_iter().map(|c| c.binding).collect();
-        if !eligible.is_empty() {
-            eligible = filter(eligible).map_err(ordered)?;
-        }
+        let found = found.into_iter().map(|c| c.binding).collect();
+        let eligible = filter(found, &mut passed);
         // A host whose bridge does not answer takes no new task, which would
         // hold a place for nothing. A task in hand has its place, so there such
         // a host only comes last. The binding in force needs no bind.
@@ -929,7 +938,13 @@ impl Pool<'_> {
             };
             let score = after.landed.len();
             if score < floor {
-                let why = after.wait.expect("unfinished review");
+                // Only what this pick would hold up is a cause.
+                let lost = after
+                    .waits
+                    .into_iter()
+                    .filter(|(task, _)| fit.contains(task));
+                let lost = cause::all(lost.map(|(_, why)| why));
+                let why = lost.expect("a task that no longer lands");
                 refused.push(why.told(|why| {
                     format!(
                         "no landing order: only {score} of {} tasks could land, down from {floor}: {why}",
@@ -1071,6 +1086,7 @@ impl Pool<'_> {
         &self,
         reviews: &Reviews,
         counts: &Counts,
+        own: &Counts,
         room: &mut crate::cap::Room,
     ) -> Result<(), Refusal> {
         if let Some(why) = &reviews.conflict {
@@ -1079,41 +1095,29 @@ impl Pool<'_> {
         // Each stage needs a place, so a later one can hold the task up for
         // longer than the first that has none.
         let refused = reviews.stages.iter().filter_map(|stage| {
-            self.pick(
-                stage,
-                reviews.class,
-                Request::Bind,
-                counts,
-                &reviews.writers,
-                None,
-            )
-            .and_then(|options| {
-                room.reserve(self.rules, counts, stage, &options)
-                    .then_some(())
-                    .ok_or_else(|| Refusal::new(Cause::Full, "no room in limits"))
-            })
-            .err()
-            .map(|why| {
-                why.told(|why| {
-                    format!(
-                        "{}#{} {} needs an independent family outside {:?}: {why}",
-                        stage.task.repo, stage.task.issue, stage.role, reviews.writers
-                    )
+            self.pick(stage, reviews.class, counts, own, &reviews.writers)
+                .and_then(|options| {
+                    room.reserve(self.rules, counts, stage, &options)
+                        .then_some(())
+                        .ok_or_else(|| Refusal::new(Cause::Full, "no room in limits"))
                 })
-            })
+                .err()
+                .map(|why| {
+                    why.told(|why| {
+                        format!(
+                            "{}#{} {} needs an independent family outside {:?}: {why}",
+                            stage.task.repo, stage.task.issue, stage.role, reviews.writers
+                        )
+                    })
+                })
         });
         cause::all(refused).map_or(Ok(()), Err)
     }
 
-    /// Whether the limits have a place for each stage of this task beside its
-    /// own workers and the control seats. If not, no other task's end helps.
-    fn fits_alone(
-        &self,
-        task: &Task,
-        reviews: &Reviews,
-        worker: &Worker,
-        charge: Option<&Binding>,
-    ) -> bool {
+    /// The places of the control seats and of this task's own workers, with
+    /// `charge` as the binding of this one. The task holds them until it ends
+    /// itself.
+    fn kept(&self, task: &Task, worker: &Worker, charge: Option<&Binding>) -> Counts {
         let s = self.snapshot;
         let mut counts = self.seats();
         let own: BTreeSet<_> = s
@@ -1128,6 +1132,12 @@ impl Pool<'_> {
         if let Some(binding) = charge.filter(|_| *task == worker.task) {
             counts.bind(binding);
         }
+        counts
+    }
+
+    /// Whether the limits have a place for each stage of this task beside its
+    /// own workers and the control seats. If not, no other task's end helps.
+    fn fits_alone(&self, reviews: &Reviews, own: &Counts) -> bool {
         let mut room = crate::cap::Room::default();
         reviews.stages.iter().all(|stage| {
             let mut options = Vec::new();
@@ -1147,7 +1157,7 @@ impl Pool<'_> {
                     }
                 }
             }
-            room.reserve(self.rules, &counts, stage, &options)
+            room.reserve(self.rules, own, stage, &options)
         })
     }
 
@@ -1196,6 +1206,17 @@ impl Pool<'_> {
                 .next()
                 .filter(|_| !worker.helper() || s.ask_open(worker))
         });
+        // Why a task's reviews have no place. One that the task itself takes
+        // never comes free for it.
+        let refusal =
+            |task: &Task, reviews: &Reviews, counts: &Counts, room: &mut crate::cap::Room| {
+                let own = self.kept(task, worker, charge);
+                let mut why = self.reserve_reviews(reviews, counts, &own, room).err()?;
+                if why.cause == Some(Cause::Full) && !self.fits_alone(reviews, &own) {
+                    why.cause = Some(Cause::Off);
+                }
+                Some(why)
+            };
         let mut plan = Landing::default();
         while !remaining.is_empty() {
             let mut counts = self.counts(Some(worker), &plan.landed);
@@ -1207,15 +1228,9 @@ impl Pool<'_> {
             // #2490 admission alone requires every task to fit at once.
             if start {
                 let mut shared = crate::cap::Room::default();
-                let refused = remaining.iter().filter_map(|(task, reviews)| {
-                    let mut why = self.reserve_reviews(reviews, &counts, &mut shared).err()?;
-                    if why.cause == Some(Cause::Full)
-                        && !self.fits_alone(task, reviews, worker, charge)
-                    {
-                        why.cause = Some(Cause::Off);
-                    }
-                    Some(why)
-                });
+                let refused = remaining
+                    .iter()
+                    .filter_map(|(task, reviews)| refusal(task, reviews, &counts, &mut shared));
                 if let Some(why) = cause::all(refused) {
                     return Err(why);
                 }
@@ -1223,15 +1238,15 @@ impl Pool<'_> {
                 break;
             }
             let previous = remaining.len();
-            plan.wait = None;
+            plan.waits.clear();
             remaining.retain(|task, reviews| {
-                match self.reserve_reviews(reviews, &counts, &mut crate::cap::Room::default()) {
-                    Ok(()) => {
+                match refusal(task, reviews, &counts, &mut crate::cap::Room::default()) {
+                    None => {
                         plan.landed.insert((*task).clone());
                         false
                     }
-                    Err(why) => {
-                        plan.wait.get_or_insert(why);
+                    Some(why) => {
+                        plan.waits.push(((*task).clone(), why));
                         true
                     }
                 }

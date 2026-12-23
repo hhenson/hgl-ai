@@ -185,6 +185,8 @@ pub struct ModelState {
 
 impl Pool<'_> {
     /// All that stands against this model on this account, with these holds.
+    /// `own` are the places that no end of another task frees: those of the
+    /// control seats, and for a pick those of its own task.
     pub(crate) fn standing(
         &self,
         holds: &[&Value],
@@ -192,19 +194,19 @@ impl Pool<'_> {
         account: &Account,
         model: &str,
         counts: &Counts,
-        seats: &Counts,
+        own: &Counts,
     ) -> Standing {
         let mut limits = Vec::new();
         if let Some(limit) = account.workers
             && counts.account(login) >= limit
         {
-            let places = limit.saturating_sub(seats.account(login));
+            let places = limit.saturating_sub(own.account(login));
             limits.push(Refusal::limit(places, "account limit").into());
         }
         if let Some(limit) = account.models.get(model).map(|l| l.workers)
             && counts.model(login, model) >= limit
         {
-            let places = limit.saturating_sub(seats.model(login, model));
+            let places = limit.saturating_sub(own.model(login, model));
             limits.push(Refusal::limit(places, format!("model limit for {model}")).into());
         }
         let policy = &self.rules.usage_dispatch;

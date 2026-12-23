@@ -97,7 +97,19 @@ stands against one account must end, and the author and each review need a
 place, so there the last counts. An account that is out of the choice, such as
 one on another host than the one required, counts for nothing. A refusal without
 a word, as for a task that has ended, has no `for`. The word is made with the
-refusal (`src/cause.rs`) and never read from its text.
+refusal (`src/cause.rs`) and never read from its text. A place that the task's
+own workers hold, or that the pick itself would take from a later review of the
+task, never comes free for it, so it is `owner` too.
+
+A refused review or takeover of a pin update follows the same words (#4138).
+With `room` or `allowance` it is an applied `park` with that word, and no
+question to the owner. An account counts only if the missing stage takes it. The review is tried
+again at the end of any task or ask, when a worker is bound anew elsewhere, when
+the rules change, and at an `allowance-reset`, for which it is listed as below,
+also where a full account is the first cause. It says something new only if its
+word or its stage changes. With any other word a refused review is an `escalate`,
+and a refused takeover a `park` that is `not-acted` and has no `for`, which state
+does not show. Both are as before.
 
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
@@ -220,6 +232,8 @@ up a decision.
 - A limit that the vendor names with no window (`limit_reached`) is the spent
   window that the reading shows. If it shows none, no end is known.
 - A model without a family is `off`: the picker takes it for nothing.
+- A limit that control seats hold whole is `off`. One that a task's own workers
+  hold is `full` here, since another task can get the place.
 - An account on a host whose bridge gave no answer to a bind is `hold`, with no
   `until`: the picker gives it no new task. The detail names the host, as the
   health check `open-binds` does. A task that is listed for that host can still
@@ -382,7 +396,8 @@ rounds. The pool records the order before binding, then the decision
 precedes the note. Replay checks both IDs.
 
 A missing route records one `escalate` decision for the controller with
-the rule, stage and constraint. Changes to the explanation keep the same
+the rule, stage and constraint, unless a place or an allowance is all that is
+short (see `for` above). Changes to the explanation keep the same
 step under that head and policy. Live delivery stays pending until #2947
 and its readers land. A played recipient checks the note and lost reply.
 An assignment would change task admission.
@@ -542,8 +557,8 @@ gave them. Its stamp has that head as `earlier` and that reviewer's findings. Th
 | a Ready while a failed gate or a conflict of this head stands | one wait |
 
 No other binding is asked: none has read the change. While that one cannot be
-used, one `escalate` says so, and each later event that routes the task tries
-again. If its allowance is spent, the task is listed for the `allowance-reset`
+used, one `escalate` says so, or a `park` if only a place or its allowance is
+short, and each later event that routes the task tries again. If its allowance is spent, the task is listed for the `allowance-reset`
 of that account, also where the dispute's own turn ran out.
 
 Each head and stage has one dispute, also if a push returns to the head. It is
@@ -605,7 +620,7 @@ The reason gives the turn and each refusal, the turn's error or the worker's
 words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
 record of the worker gives it by the time. A control seat's `blocked` is
 ignored, by the seat's parts. A turn whose `idle` breaks its contract is
-refused.
+refused, and so is one whose `role` the contract does not have (#4161).
 
 The deputy, the control seat that answers the owner, works on no task (#3857).
 Its `evt.bridge.turn` and `evt.bridge.seat` are read and change nothing, also
