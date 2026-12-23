@@ -291,18 +291,18 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         // The parts of `landing`, each run as the user whose files it handles.
         ["install", "profile"] => {
-            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let home = home()?;
             let (generation, profile) = plan::profile(&home)?;
             print!("# {generation}\n{}", toml::to_string(&profile)?);
             return Ok(());
         }
         ["install", "buckets"] => {
-            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let home = home()?;
             print!("{}", plan::buckets(&home)?);
             return Ok(());
         }
         ["install", "first-event"] => {
-            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let home = home()?;
             let service = ["is-enabled", "hgl-v3-lander.service"];
             if linux::control(&home, &service).is_ok_and(|s| s == "enabled") {
                 return Ok(());
@@ -332,9 +332,27 @@ async fn install(args: &[&str]) -> Result<()> {
             print!("{}", request.issue(&sys::RealSystem, user, label)?);
             return Ok(());
         }
-        ["install", "secret", path] => return client::keep_secret(path.as_ref(), &read_input()?),
+        ["install", "token-lacks", path] => {
+            let request: access::Request = request()?;
+            let token = client::secret(&home()?, path.as_ref())?;
+            for scope in request.lacks(&sys::RealSystem, &token)? {
+                report!("{scope}");
+            }
+            return Ok(());
+        }
+        ["install", "secret", path] => {
+            return client::keep_secret(&home()?, path.as_ref(), &read_input()?, false);
+        }
+        ["install", "secret", path, "--replace"] => {
+            return client::keep_secret(&home()?, path.as_ref(), &read_input()?, true);
+        }
+        ["install", "stop", name] => {
+            anyhow::ensure!(hub::APPLICATIONS.contains(name), "{name} is no service");
+            linux::control(&home()?, &["stop", &format!("hgl-v3-{name}.service")])?;
+            return Ok(());
+        }
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
-            let home = PathBuf::from(std::env::var_os("HOME").context("missing home")?);
+            let home = home()?;
             return start::hub(verb, |args| linux::control(&home, args));
         }
         ["install", "start", wait, names @ ..] => {
@@ -391,6 +409,11 @@ async fn install(args: &[&str]) -> Result<()> {
 /// With every cause: the owner sees only this line of a step's failure.
 fn whole(result: Result<()>) -> Result<()> {
     result.map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+fn home() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("missing home")?;
+    Ok(home.into())
 }
 
 fn read_input() -> Result<String> {

@@ -2,8 +2,11 @@
 //! own users with their tokens, a webhook, and the lander's right to push
 //! main. It runs as the forge's user, which owns the forge's admin command.
 //! Secrets go through pipes alone: never a command line, a message or a log.
-use crate::sys::{Cmd, System};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    forge::rights::PROBES,
+    sys::{Cmd, System},
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -63,6 +66,8 @@ pub struct User {
     pub name: String,
     /// `owner/name` of each repository that this user can see.
     pub repositories: Vec<String>,
+    /// Those of them where it may write.
+    pub writes: Vec<String>,
     pub scopes: String,
     /// Its token file is there already.
     pub has_token: bool,
@@ -536,7 +541,7 @@ impl Request {
     }
 
     fn users(&self, sys: &dyn System, api: &Api) -> Result<()> {
-        for (user, may) in [(&self.lander, "write"), (&self.adaptor, "read")] {
+        for user in [&self.lander, &self.adaptor] {
             let name = &user.name;
             if !self.user(api, user)? {
                 // Restricted: it sees no repository that it is not given. Nobody
@@ -555,7 +560,8 @@ impl Request {
                 report!("made the forge user {name}");
             }
             for repo in &user.repositories {
-                self.permission(api, repo, name, may)?;
+                let writes = user.writes.contains(repo);
+                self.permission(api, repo, name, if writes { "write" } else { "read" })?;
             }
         }
         Ok(())
@@ -617,6 +623,67 @@ impl Request {
                 Ok(())
             }
         }
+    }
+
+    /// The scopes that the adaptor's stored token `text` lacks. Only the forge
+    /// knows them. It is asked once the user has its rights in the repositories,
+    /// so that a refusal is the token's. A request for a write has an empty
+    /// body, which no route takes, so nothing changes.
+    pub fn lacks(&self, sys: &dyn System, text: &str) -> Result<Vec<&str>> {
+        let user = &self.adaptor;
+        let again = "Remove the file, then run the same command again";
+        let token = token(text)
+            .map_err(|_| anyhow!("the file of {} holds no token. {again}", user.name))?;
+        let api = Api {
+            sys,
+            base: &self.api,
+            admin: Admin {
+                name: user.name.clone(),
+                token: token.to_owned(),
+            },
+        };
+        let scopes: Vec<_> = user.scopes.split(',').collect();
+        let (own, found) = api.call("GET", "/user", None)?;
+        match own {
+            // The forge knows this token no longer.
+            401 => return Ok(scopes),
+            200 => ensure!(
+                found["login"].as_str().is_some_and(|n| same(n, &user.name)),
+                "the file of {} holds another user's token. {again}",
+                user.name
+            ),
+            403 => (),
+            status => bail!("the forge answered {status} to GET /user"),
+        }
+        let mut lacks = Vec::new();
+        for scope in scopes {
+            let status = if scope == "read:user" {
+                own
+            } else {
+                let probe = PROBES.iter().find(|p| p.scope == scope);
+                let probe = probe.with_context(|| format!("no request shows {scope}"))?;
+                let all = if probe.is_write() {
+                    &user.writes
+                } else {
+                    &user.repositories
+                };
+                let repo = all.first().and_then(|r| r.split_once('/'));
+                let (owner, repo) = repo.context("no repository to ask about")?;
+                let body = probe.is_write().then(|| json!({}));
+                let path = probe.path_for(owner, repo);
+                let (status, _) = api.call(probe.method, &path, body.as_ref())?;
+                ensure!(
+                    status == 403 || probe.allowed.contains(&status),
+                    "the forge answered {status} to {}",
+                    probe.line()
+                );
+                status
+            };
+            if status == 403 {
+                lacks.push(scope);
+            }
+        }
+        Ok(lacks)
     }
 
     /// A new token of `name`, for the caller's pipe alone.
@@ -828,6 +895,7 @@ mod tests {
         let user = |name: &str| User {
             name: name.into(),
             repositories: vec!["o/one".into()],
+            writes: vec![],
             scopes: "read:repository".into(),
             has_token: false,
         };
@@ -841,7 +909,10 @@ mod tests {
             wait: 7,
             api: "http://f/api/v1/".into(),
             main: "main".into(),
-            lander: user("v3-lander"),
+            lander: User {
+                writes: vec!["o/one".into()],
+                ..user("v3-lander")
+            },
             adaptor: user("v3-forge"),
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
@@ -892,6 +963,87 @@ mod tests {
         assert_eq!(forge.rule.borrow()["required_approvals"], 1);
         assert_eq!(r.issue(&forge, "v3-lander", "t").unwrap(), "abc123");
         assert!(r.issue(&forge, "v2", "t").is_err());
+    }
+
+    #[test]
+    fn the_adaptor_writes_only_where_a_ready_row_says() {
+        let (_dir, forge, mut r) = setup();
+        r.step = Step::Users;
+        for (writes, may) in [(vec![], "read"), (vec!["o/one".into()], "write")] {
+            r.adaptor.writes = writes;
+            r.run(&forge).unwrap();
+            assert_eq!(forge.members.borrow()["v3-forge"], may);
+            assert_eq!(forge.members.borrow()["v3-lander"], "write");
+        }
+    }
+
+    /// The forge's answers to one token: `method path` and the status.
+    struct Token(BTreeMap<&'static str, u16>, &'static str);
+    impl System for Token {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            assert!(!cmd.line().contains("tok9"), "a secret on a command line");
+            let Input::Secret(text) = &cmd.input else {
+                panic!("no request")
+            };
+            let text = std::str::from_utf8(text).unwrap();
+            assert!(text.contains("Authorization: token tok9"));
+            let get = |key: &str| {
+                let line = text.lines().find_map(|l| l.strip_prefix(key)).unwrap();
+                line.trim_start_matches(" = \"")
+                    .trim_end_matches('"')
+                    .to_owned()
+            };
+            let path = get("url")
+                .strip_prefix("http://f/api/v1")
+                .unwrap()
+                .to_owned();
+            let asked = format!("{} {path}", get("request"));
+            // A write that the forge could take would be one.
+            assert!(asked.starts_with("GET ") || get("data-raw") == "{}");
+            let status = self.0.get(asked.as_str()).unwrap_or(&500);
+            let body = json!({"login": self.1});
+            Ok(Output::success(format!("{body}\n{status}")))
+        }
+    }
+
+    #[test]
+    fn the_forge_says_what_a_stored_token_lacks() {
+        let (_dir, _forge, mut r) = setup();
+        r.adaptor.repositories = vec!["o/none".into(), "o/one".into()];
+        r.adaptor.writes = vec!["o/one".into()];
+        r.adaptor.scopes = "read:user,write:issue,write:repository".into();
+        let (issue, branch) = ("POST /repos/o/one/issues", "POST /repos/o/one/branches");
+        let lacks = |r: &Request, own: u16, issue_: u16, branch_: u16| {
+            let says = [("GET /user", own), (issue, issue_), (branch, branch_)];
+            let forge = Token(says.into(), "V3-Forge");
+            let said = r.lacks(&forge, "tok9\n");
+            said.map(|l| l.join(",")).map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(lacks(&r, 200, 422, 422).unwrap(), "");
+        assert_eq!(lacks(&r, 200, 403, 422).unwrap(), "write:issue");
+        assert_eq!(lacks(&r, 403, 403, 403).unwrap(), r.adaptor.scopes);
+        // One that the forge no longer knows.
+        assert_eq!(lacks(&r, 401, 500, 500).unwrap(), r.adaptor.scopes);
+        // An answer that says nothing of the token replaces none.
+        for (own, issue_) in [(500, 422), (200, 404), (200, 201), (200, 500)] {
+            let why = lacks(&r, own, issue_, 422).unwrap_err();
+            assert!(why.contains("the forge answered"), "{why}");
+        }
+        let other = Token([("GET /user", 200)].into(), "v3-lander");
+        let why = r.lacks(&other, "tok9").unwrap_err().to_string();
+        assert!(why.contains("another user's token"), "{why}");
+        let why = r.lacks(&other, "no token\n").unwrap_err().to_string();
+        assert!(why.contains("holds no token"), "{why}");
+
+        r.adaptor.scopes = "read:user,read:issue,read:repository".into();
+        r.adaptor.writes.clear();
+        let reads = [
+            ("GET /user", 200),
+            ("GET /repos/o/none/issues?limit=1", 200),
+            ("GET /repos/o/none", 403),
+        ];
+        let said = Token(reads.into(), "v3-forge");
+        assert_eq!(r.lacks(&said, "tok9").unwrap(), ["read:repository"]);
     }
 
     #[test]

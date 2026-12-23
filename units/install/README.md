@@ -591,8 +591,16 @@ service = "forgejo.service"         # the default
   that they are gone, or names what is left.
 - **Rights.** Both users are restricted: they see only the repositories they are
   given. The lander's token may only write repositories. The adaptor's may only
-  read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
-  file and run the command again. Remove the old token on the forge.
+  read, unless `[[forge.ready]]` has rows. Then it may also write issues and
+  repositories (`write:issue,write:repository`), since it sets the labels and opens
+  the pull request, and its user may write in the repositories that the rows name.
+  It is never one of those who may push `main`.
+- **A stored token that lacks a right.** Each run asks the forge what the adaptor's
+  token may do. If it lacks a scope, or the forge no longer knows it, the run stops
+  the adaptor, makes a new token, replaces the file and starts the adaptor. The old
+  token still works: remove it on the forge. A token that may do too much is not
+  noticed, and the lander's is not asked about. For those remove the file and run
+  the command again.
 - **Needed first.** The v3 user can read `landing.path` and each program,
   manifest and credential that the file names. `main` protected with named users, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
