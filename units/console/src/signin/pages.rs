@@ -370,8 +370,8 @@ pub async fn register_finish(
     match app.auth.register_finish(&t, &cred) {
         Ok(s) => {
             // The session that asked for one more passkey ends with it.
-            if let Some(old) = session(&app, &h) {
-                app.auth.sign_out(&old.id);
+            if let Some(Err(e)) = session(&app, &h).map(|old| app.auth.sign_out(&old)) {
+                return json_auth_error(e);
             }
             signed_in(&app, &s, ENROL_COOKIE)
         }
@@ -409,12 +409,68 @@ pub async fn login_finish(
     }
 }
 
+/// The user's passkeys, and a way to take a lost device's off.
+pub async fn passkeys(State(app): AppState, h: HeaderMap) -> Response {
+    let Some(s) = session(&app, &h) else {
+        return Redirect::to("/signin").into_response();
+    };
+    let own = match app.auth.own_passkeys(&s) {
+        Ok(own) => own,
+        Err(e) => return auth_failure(e),
+    };
+    let rows: String = (own.iter())
+        .map(|p| {
+            let act = if p.id == s.passkey {
+                "<strong>You are signed in with this one.</strong>".into()
+            } else {
+                format!(
+                    "<button type=\"button\" data-remove=\"{}\">Remove</button>",
+                    esc(&p.id)
+                )
+            };
+            format!(
+                "<li>Added {}, last used {} {act}</li>",
+                esc(&p.added_at),
+                esc(p.last_used.as_deref().unwrap_or("never"))
+            )
+        })
+        .collect();
+    let body = format!(
+        "<p>Each device that can sign in as you. Remove a lost one: it is signed out at once.</p>\
+         <ul class=\"passkeys\" data-csrf=\"{}\">{rows}</ul>\
+         <p id=\"auth-status\" role=\"status\" aria-live=\"polite\"></p>\
+         <p>Then sign the device out at GitHub, Apple and Google too, or it can register a new passkey through them.</p>",
+        esc(&s.csrf)
+    );
+    Html(page("Your passkeys", &body)).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct Removal {
+    #[serde(default)]
+    csrf: String,
+    id: String,
+}
+
+pub async fn remove(State(app): AppState, h: HeaderMap, Json(r): Json<Removal>) -> Response {
+    let s = match poster(&app, &h, &r.csrf) {
+        Ok(s) => s,
+        Err(refused) => return refused.into_response(),
+    };
+    match app.auth.remove_own(&s, &r.id) {
+        Ok(()) => Json(json!({ "removed": r.id })).into_response(),
+        Err(e) => json_auth_error(e),
+    }
+}
+
 pub async fn signout(State(app): AppState, h: HeaderMap, Form(f): Form<CsrfForm>) -> Response {
     let s = match poster(&app, &h, &f.csrf) {
         Ok(s) => s,
         Err(r) => return r.into_response(),
     };
-    app.auth.sign_out(&s.id);
+    if let Err(e) = app.auth.sign_out(&s) {
+        return json_auth_error(e);
+    }
     with_cookies(
         Redirect::to("/").into_response(),
         [Ok(app.auth.clear_cookie(SESSION_COOKIE))],

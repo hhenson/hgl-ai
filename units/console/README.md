@@ -7,7 +7,8 @@ who signed in with a passkey.
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
   only the fields that it shows (`SOURCES` in `src/feed.rs`).
-- Commands: `hgl-ai console serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
+- Commands: `hgl-ai console serve`, `health`, `passkeys [remove ID]`,
+  `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
 
@@ -92,7 +93,8 @@ Plain HTTP on loopback, behind the TLS proxy of the private network, as v2's con
 a certificate. **Who reaches the proxy reads the page, without a sign-in.** A request
 must name the console in `Host`, by `url` or its loopback address, so a page of another site
 cannot read it through a name of its own. All links in the page are relative, so the proxy
-may give it a path. A sign-in needs the root of an origin.
+may give it a path. A sign-in needs the root of an origin. The `port` is below 1024, or
+another login of the host could take it while the console is down and be given the cookies.
 
 ## Sign-in
 
@@ -103,7 +105,18 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   it is set up, or by a passkey that is known already: sign in with the phone's, then "Add a
   passkey for this device". That is offered for `pending_minutes` after such a sign-in, not
   for the whole session. **No header of the network lets anyone in.**
-- **Only `users`** get in. One who is taken off the list is out at once.
+- **Only `users`** get in. One who is taken off the list is out at once. But a `users` with a
+  mistake in it is not taken, and the list before stays: look at the health check `settings`.
+- **A lost device:**
+  1. "Passkeys" in the page's header lists the user's own, each with when it was added and
+     last used. Remove the lost one, and any that was added since the loss. The one in use can
+     be removed only from another device.
+  2. The passkey and every sign-in that began with it are over at once, without a restart. So
+     they are when it is taken out of `passkeys.json` by hand.
+  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them.
+
+  Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
+  the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
   `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
   v2's own code wrote and a passkey in software; not with the owner's.
@@ -112,10 +125,15 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   sends with `send(path, said)` of `session.js`, which adds the token, and hears by
   `onSession(act)` when a sign-in is known or has ended.
 - **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
-  `doc.console.session.<hash>`, without what the cookie holds, so a restart keeps them.
-- **The login:** who can read or write `dir` as the service can sign in as anyone. So the
-  service belongs to a login **under which no agent runs**. The console cannot check that. It
-  refuses a `dir` or a file in it that group or others may open.
+  `doc.console.session.<hash>`, without what the cookie holds, so a restart keeps them. A
+  sign-out is written to `dir` first, so it holds after a restart that the hub does not hear
+  of it before.
+- **The login:** who can read or write `dir` as the service, or change the host file, can sign
+  in as anyone. So the service belongs to a login **under which no agent runs**, which
+  `hgl-ai install console` sets up (`units/install`). The console cannot check that. It
+  refuses a `dir` or a file in it that group or others may open. While
+  the host file or its directory can be written by group or others, or belongs to a login other
+  than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
 - The cookies have names of their own, since v2's console on the same host name gets them too.
 - Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
   what is missing.
@@ -180,7 +198,8 @@ jwks_url = "https://apple.example/keys"
 
 A user is found by `github`, else by an email that GitHub has verified, and by `apple` or
 `google`, else by `email`. A provider sends the browser back to
-`<url>/auth/<github, apple or google>/callback`, which must be entered there.
+`<url>/auth/<github, apple or google>/callback`, which must be entered there. Its addresses
+are `https`, or on this host.
 `[console.sign_in.google]` has
 `client_id`, `secret_file` and Apple's last four. The providers' real addresses are the
 defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of its
@@ -198,11 +217,13 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | --- | --- | --- | --- |
 | `session_days` | 30 | 1 to 365 | How long a sign-in lasts; v2 has 7 |
 | `pending_minutes` | 10 | 1 to 60 | How long a started sign-in stays valid, and how long after one another passkey can be added |
+| `pending_most` | 1000 | 10 to 100000 | How many started sign-ins of a kind are kept; one more ends the oldest |
 | `provider_seconds` | 15 | 1 to 120 | How long a provider's answer is waited for |
 | `keys_hours` | 24 | 1 to 168 | How long a provider's signing keys are kept at most |
 | `keys_unstated_minutes` | 60 | 1 to 1440 | The same where the provider states no time |
 | `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
 | `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
+| `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
 
 ## Source in v2
 
@@ -214,10 +235,10 @@ Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
 | The headers and the embedded files of `crates/console/src/lib.rs` | `src/web.rs` | No route of an owner action |
 | The rule for `listen` in `crates/config/src/console.rs` | `src/settings.rs` | `port`: loopback alone, with no certificate of its own |
 | The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
-| `crates/console/src/auth.rs` | `src/signin/auth.rs` | The hub's clock and the settings in force; the files are opened once there are users; a known passkey may add another |
+| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
 | `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
 | `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path |
-| `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way |
+| `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |
 | The users and providers of `crates/config/src/console.rs` | `src/signin/settings.rs` | No address and no file has a default |
 | `web/public/passkey.js`, `signin.css` there | `web/` | |
 | `crates/console/tests/signin.rs`, `tests/common/mod.rs` | `tests/signin.rs`, `tests/support/signin.rs` | |

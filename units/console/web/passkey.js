@@ -94,7 +94,22 @@ function wire(id, fn) {
   });
 }
 
+/** Take a lost device's passkey off. */
+function wireRemovals() {
+  const list = document.querySelector(".passkeys");
+  for (const b of list?.querySelectorAll("[data-remove]") ?? []) {
+    b.addEventListener("click", () => {
+      if (!window.confirm("Remove this passkey? The device is signed out at once.")) return;
+      b.disabled = true;
+      post("/auth/passkey/remove", { csrf: list.dataset.csrf, id: b.dataset.remove })
+        .then(() => window.location.reload())
+        .catch((e) => { say("Not removed: " + e.message); b.disabled = false; });
+    });
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  wireRemovals();
   wire("passkey-register", register);
   wire("passkey-signin", signin);
 });
