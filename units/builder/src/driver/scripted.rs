@@ -526,8 +526,8 @@ const CHANGED: &str = "crates/a/src/lib.rs crates/b/tests/it.rs";
 const CHANGED_ALL: &str = "crates/a/src/lib.rs crates/b/tests/it.rs rust-toolchain.toml";
 
 /// hgl-ai#1698: an iteration build gives a matched step that asks its changed paths, and
-/// marks it narrowed; a gate build of the same comparison never does, so its result can
-/// be a verdict. Neither gives them to a step that does not ask, nor to a step chosen for
+/// marks it narrowed; a gate or Ready build of the same comparison never does, so its result
+/// can be a verdict. Neither gives them to a step that does not ask, nor to a step chosen for
 /// another reason.
 #[test]
 fn only_an_iteration_build_gives_a_step_its_changed_paths() {
@@ -564,7 +564,8 @@ paths = ['crates/**']
         seen.lock().unwrap().push((step.name.clone(), given));
         pass()
     });
-    for (gate, gate_rerun) in [(false, false), (true, false), (false, true)] {
+    for proof in ["", "gate", "gate_rerun", "ready"] {
+        let whole = !proof.is_empty();
         seen.lock().unwrap().clear();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().display().to_string();
@@ -582,8 +583,9 @@ paths = ['crates/**']
                 base: Some("a".repeat(40)),
                 full: false,
             },
-            gate,
-            gate_rerun,
+            gate: proof == "gate",
+            gate_rerun: proof == "gate_rerun",
+            ready: proof == "ready",
             log_dir: tmp.path().join("logs"),
             ..Default::default()
         };
@@ -597,7 +599,7 @@ paths = ['crates/**']
             &mut |_| {},
         )
         .summary;
-        assert_eq!(s.status, BuildStatus::Pass, "gate {gate}");
+        assert_eq!(s.status, BuildStatus::Pass, "{proof}");
         let mut seen = seen.lock().unwrap().clone();
         seen.sort();
         // Every step sets both, empty without an offer, so a value the executor would
@@ -608,7 +610,7 @@ paths = ['crates/**']
                 "HGL_AI_CHANGED_ALL=".to_owned(),
             ]
         };
-        let test = if gate || gate_rerun {
+        let test = if whole {
             empty()
         } else {
             vec![
@@ -623,12 +625,12 @@ paths = ['crates/**']
                 ("prep".to_owned(), empty()),
                 ("test".to_owned(), test),
             ],
-            "gate {gate}"
+            "{proof}"
         );
         let counts: Vec<_> = s.steps.iter().map(|st| st.changed_paths).collect();
-        let want = if gate || gate_rerun { None } else { Some(2) };
-        assert_eq!(counts, [None, want, None], "gate {gate}");
-        assert_eq!(s.narrowed(), !(gate || gate_rerun));
+        let want = if whole { None } else { Some(2) };
+        assert_eq!(counts, [None, want, None], "{proof}");
+        assert_eq!(s.narrowed(), !whole);
         assert!(!s.ran_full());
     }
 }

@@ -80,6 +80,8 @@ pub struct Options {
     pub admission: Option<BuildAdmission>,
     /// Only these steps.
     pub only: Option<Vec<String>>,
+    /// The plan that the lane made, by step name. A step without a row runs.
+    pub plan: Option<BTreeMap<String, selection::StepPlan>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
     pub left_out: BTreeSet<String>,
@@ -793,14 +795,19 @@ fn drive_at_width<const WIDTH: usize>(
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
-    let mut planned = selection::plan_release(
-        exec,
-        ws,
-        plan,
-        &opts.trigger,
-        recipe.named_patterns().as_deref(),
-        recipe.release.as_ref().map(|r| r.globs()).as_deref(),
-    );
+    let mut planned = if let Some(made) = &opts.plan {
+        let row = |step: &crate::Step| made.get(&step.name).copied().unwrap_or_default();
+        plan.into_iter().map(|step| (step, row(step))).collect()
+    } else {
+        selection::plan_release(
+            exec,
+            ws,
+            plan,
+            &opts.trigger,
+            recipe.named_patterns().as_deref(),
+            recipe.release.as_ref().map(|r| r.globs()).as_deref(),
+        )
+    };
     for (step, plan) in &mut planned {
         if opts.without.as_ref() == Some(&step.name) || opts.left_out.contains(&step.name) {
             *plan = selection::StepPlan {
@@ -819,8 +826,8 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     }
-    // A gate step always runs its whole suite (hgl-ai#1698).
-    let changed = if opts.gate || opts.gate_rerun {
+    // A step of a gate or of Ready always runs its whole suite (hgl-ai#1698, #3595).
+    let changed = if opts.gate || opts.gate_rerun || opts.ready {
         BTreeMap::new()
     } else {
         selection::changed_paths(exec, ws, &planned, &opts.trigger)

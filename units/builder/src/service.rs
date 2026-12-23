@@ -36,6 +36,8 @@ mod routing;
 mod tests;
 type Bus = Arc<dyn Hub>;
 const PREFIX: &str = "doc.builder.build.";
+/// What a record says of the plan of a whole repository (hgl-ai#3548).
+const PLAN: [&str; 2] = ["compared", "test_plan"];
 fn key(id: &str) -> String {
     format!("{PREFIX}{id}")
 }
@@ -521,6 +523,11 @@ impl Worker {
         {
             r["fingerprint"] = proof["fingerprint"].clone();
             r["work_key"] = proof["work_key"].clone();
+            for k in PLAN {
+                if !proof[k].is_null() {
+                    r[k] = proof[k].clone();
+                }
+            }
             return self.complete(h.as_ref(), d, summary, cancel).await;
         }
         if r["purpose"] == "gate" {
@@ -565,6 +572,12 @@ impl Worker {
         }
         if let Some(k) = job.ready_key.as_ref() {
             r["ready_key"] = k.clone().into();
+        }
+        if let Some(whole) = &job.whole {
+            r["test_plan"] = whole.test_plan.clone();
+            if let Some(base) = &whole.compared {
+                r["compared"] = base.clone().into();
+            }
         }
         r["planned"] = json!(job.recipe.steps.iter().map(|s| &s.name).collect::<Vec<_>>());
         let name = job.identity.key();
@@ -1103,6 +1116,9 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
     let event = if judged(r) {
         "evt.builder.built"
     } else {
+        for k in PLAN {
+            body.as_object_mut().unwrap().remove(k);
+        }
         "evt.builder.not_run"
     };
     // Two seats can have one written name, so a worker or topic goes by its parts only.
@@ -1112,8 +1128,13 @@ async fn publish(h: &dyn Hub, r: &Value) -> Result<()> {
         None if parts.is_null() => None,
         None => Some(serde_json::from_value(parts.clone())?),
     };
-    // v1 of a result has no parts. A reader of v1 would take the result for unasked.
-    let v = if judged(r) && !parts.is_null() { 2 } else { 1 };
+    // v1 of a result has no parts and no plan. A reader of v1 would take the result for
+    // unasked, or a step that the plan left out for one that ran.
+    let v = if judged(r) && (!parts.is_null() || PLAN.iter().any(|k| !r[*k].is_null())) {
+        2
+    } else {
+        1
+    };
     let mut draft = Draft::new(event, body.clone())
         .v(v)
         .id(format!("result-{id}"));
