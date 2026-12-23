@@ -99,15 +99,15 @@ fn encoded(s: &str) -> usize {
 }
 
 /// One review or refusal: what names it, then what it says.
-struct Item {
-    seq: u64,
-    head: String,
-    parts: Vec<String>,
+pub(super) struct Item {
+    pub seq: u64,
+    pub head: String,
+    pub parts: Vec<String>,
 }
 
 /// Join the items within `max_bytes` as JSON. Every item stays named by its
 /// place while there is room at all. What they say is cut first, from the end.
-fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
+pub(super) fn fit(title: String, items: &[Item], max_bytes: usize) -> String {
     let more = |n: usize, seq: u64| format!("\nand {n} more, the last at EVT {seq}\n");
     let mut room = max_bytes.saturating_sub(encoded(&title));
     let mut named = 0;

@@ -37,7 +37,8 @@ pub struct Tuning {
     pub sendback_evidence_bytes: usize,
     /// Bytes of a whole send-back text, as its note encodes it.
     pub sendback_note_bytes: usize,
-    /// Bytes kept of the text that comes with a lander's answer.
+    /// Bytes kept of the text that comes with a lander's answer, and of a
+    /// line or a path in the forge's refusal of a Ready.
     pub lander_text_bytes: usize,
     /// Seconds that one land request waits for the lander's reply.
     pub land_ask_seconds: usize,

@@ -21,11 +21,25 @@ pub(crate) struct Landing {
     pub base: String,
 }
 
+/// A Ready that the forge adaptor does not act on, as the adaptor wrote it.
+pub(crate) struct Unserved {
+    /// The Ready's event ID.
+    pub ready: String,
+    pub head: String,
+    pub pr: Option<u64>,
+    pub cause: String,
+    /// The worker can put it right.
+    pub worker: bool,
+    pub line: String,
+    pub paths: Vec<String>,
+}
+
 pub(crate) enum Fact {
     Rules,
     Receipt(Task, Box<crate::proof::Seen>),
     Seat(Worker),
     Ready(Task),
+    Unserved(Task, Unserved),
     Pull(crate::pull::Observation),
     // The lander names the PR. Its task comes from the verified binding.
     Refusal(crate::refusal::Refusal),
@@ -54,6 +68,7 @@ impl Fact {
     pub(crate) fn task(&self) -> Option<&Task> {
         match self {
             Self::Ready(t)
+            | Self::Unserved(t, _)
             | Self::Labelled(t, _)
             | Self::Closed(t, _)
             | Self::Reopened(t)
@@ -312,6 +327,30 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 );
             }
             Ok(Fact::Ready(t))
+        }
+        ("evt.forge.refused", 1) => {
+            let a = about()?;
+            ensure!(
+                m.env.sender == "forge"
+                    && a.head.as_deref().is_some_and(commit)
+                    && a.pr != Some(0)
+                    && crate::schema::accepts("evt.forge.refused.v1", b),
+                "invalid refusal of a Ready"
+            );
+            let text = |k: &str| b[k].as_str().unwrap_or_default().to_owned();
+            let refusal = Unserved {
+                ready: text("ready"),
+                head: a.head.clone().context("missing head")?,
+                pr: a.pr,
+                cause: text("cause"),
+                worker: b["to"] == "worker",
+                line: text("line"),
+                paths: match b.get("paths") {
+                    Some(paths) => serde_json::from_value(paths.clone())?,
+                    None => Vec::new(),
+                },
+            };
+            Ok(Fact::Unserved(task(a.issue)?, refusal))
         }
         ("evt.lander.landed", 1) => {
             let about = about()?;

@@ -28,7 +28,7 @@ const RULES: &str = "doc.rules.rules";
 
 /// What others say of a task. The rules and the coordinator's own decisions
 /// are of none.
-const TASK_EVENTS: [&str; 13] = [
+const TASK_EVENTS: [&str; 14] = [
     "evt.forge.issue",
     "evt.roles.ready",
     "evt.roles.receipt",
@@ -39,6 +39,7 @@ const TASK_EVENTS: [&str; 13] = [
     "evt.lander.override",
     "evt.watcher.stall",
     "evt.forge.pr",
+    "evt.forge.refused",
     "evt.bridge.turn",
     "evt.roles.done",
     "evt.lander.landed",
@@ -146,6 +147,9 @@ struct Row {
     // The operator's last step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stepped: Option<step::Stepped>,
+    // Readies that the forge refused, until each is handed back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unserved: Vec<routing::HandBack>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,6 +193,7 @@ impl Row {
             wants_room: false,
             last_note: None,
             stepped: None,
+            unserved: Vec::new(),
         }
     }
 
@@ -1304,6 +1309,13 @@ impl Dispatch {
                 }
                 let now = row.review.visit();
                 row.refusals.record(&m.env.id, refusal, now.as_ref());
+                false
+            }
+            Fact::Unserved(_, refusal) => {
+                let why = self.unserved(hub, &mut journal, trigger, &refusal).await?;
+                if let Some(why) = why {
+                    return Ok(Handled::Refused(why.into()));
+                }
                 false
             }
             Fact::Receipt(_, proof) => {

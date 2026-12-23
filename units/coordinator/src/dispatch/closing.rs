@@ -448,6 +448,7 @@ impl Dispatch {
         rev: &mut Revision,
     ) -> Result<()> {
         // What was issued before the end is on record before it.
+        self.hand_back(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
             *rev = j.save(hub, Some(*rev)).await?;

@@ -1,0 +1,279 @@
+//! A Ready that the forge refused goes back to its worker, or to the
+//! controller (#3613).
+use super::sendbacks::stopped;
+use super::*;
+
+const IMPL: &str = "doc.bridge.seat.worker.impl.demo.12";
+
+/// A task whose worker is bound and has no pull request yet. The hub's own
+/// EVT places lie after those of the setup.
+async fn coding() -> (Player, UnitToml, Ctx) {
+    let (p, unit, ctx) = setup_unopened(19, true, None, Some(writer(3))).await;
+    upgrade(&p, 20);
+    (p, unit, ctx)
+}
+
+/// The worker's Ready, stored on the hub and folded.
+async fn sent(p: &Player, ctx: &Ctx, id: &str) -> Message {
+    let mut m = ready(0, HEAD, None);
+    m.env.id = id.into();
+    inject(p, &mut m);
+    play(ctx, &m).await;
+    m
+}
+
+/// The adaptor's refusal of it.
+fn refused(p: &Player, ready: &Message, to: &str) -> Message {
+    let name = match to {
+        "worker" => "outside-to-the-worker",
+        _ => "unbound-to-the-operator",
+    };
+    let mut m = event(&format!("forge/evt.forge.refused.v1.examples/ok/{name}"), 0);
+    m.env.id = format!("refused-{to}-{}", ready.env.id);
+    m.env.about = ready.env.about.clone();
+    m.body["ready"] = json!(ready.env.id);
+    m.body["to"] = json!(to);
+    inject(p, &mut m);
+    m
+}
+
+fn handed(p: &Player) -> Vec<Message> {
+    let mut all = all(p, "evt.coordinator.decision");
+    all.retain(|m| m.body["rule"] == "ready-refused");
+    all
+}
+
+fn text(m: &Message) -> &str {
+    m.body["text"].as_str().unwrap()
+}
+
+/// Nothing went to the worker or the controller.
+fn silent(p: &Player) {
+    assert!(handed(p).is_empty());
+    assert!(all(p, "note.sendback").is_empty());
+    assert!(all(p, "note.escalate").is_empty());
+}
+
+/// The one send-back, with its decision and note tied to each other.
+fn sent_back(p: &Player) -> (Message, Message) {
+    let (mut said, mut notes) = (handed(p), all(p, "note.sendback"));
+    assert_eq!((said.len(), notes.len()), (1, 1));
+    let (decision, note) = (said.remove(0), notes.remove(0));
+    assert_eq!(decision.body["action"], "sendback");
+    assert_eq!(decision.body["note"]["id"], note.env.id);
+    assert_eq!(decision.body["note"]["seq"], note.place.seq);
+    let about = note.env.about.as_ref().unwrap();
+    assert_eq!(about.step.as_ref(), Some(&decision.env.id));
+    for about in [about, decision.env.about.as_ref().unwrap()] {
+        assert_eq!((about.issue, about.pr), (Some(12), None));
+        assert_eq!(about.head.as_deref(), Some(HEAD));
+    }
+    let calls = p.hub.sent_calls();
+    let times = calls.iter().filter(|(_, id)| *id == note.env.id).count();
+    assert_eq!(times, 1);
+    (decision, note)
+}
+
+#[tokio::test]
+async fn a_worker_that_can_put_it_right_gets_the_line_and_the_paths_once() {
+    let (mut p, unit, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    let mut m = refused(&p, &ready, "worker");
+    // Not masked by the sender, and long.
+    m.body["line"] = json!(format!(
+        "token=sekrit-0123456789abcdef {}",
+        "x".repeat(2000)
+    ));
+    m.body["paths"] = json!(["kit/src/hub.rs", "/home/someone/secret.rs"]);
+    m.env.id.push_str("-long");
+    inject(&p, &mut m);
+    for _ in 0..2 {
+        play(&ctx, &m).await;
+    }
+    let (decision, note) = sent_back(&p);
+    let worker: Seat =
+        serde_json::from_value(json!({"kind":"worker","role":"impl","repo":"demo","issue":12}))
+            .unwrap();
+    assert_eq!(note.env.recipient(), Some(worker.clone()));
+    assert_eq!(decision.body["worker"], json!(worker));
+    let said = text(&note);
+    assert!(said.contains("cause outside"), "{said}");
+    assert!(said.contains("\n> kit/src/hub.rs\n"), "{said}");
+    assert!(said.contains("send a new Ready"), "{said}");
+    let reason = decision.body["reason"].as_str().unwrap();
+    assert!(reason.contains("stays bound"), "{reason}");
+    for shown in [said, reason] {
+        assert!(!shown.contains("sekrit") && !shown.contains("someone"));
+        assert!(!shown.contains(&"x".repeat(1024)), "{}", shown.len());
+        assert!(shown.contains('…'));
+    }
+    assert!(decisions(&p, "escalate").is_empty());
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_controller_gets_what_no_worker_can_put_right() {
+    for (to, cleared) in [("operator", false), ("worker", true)] {
+        let (mut p, unit, ctx) = coding().await;
+        if cleared {
+            revise(&p, "bridge.host-a", IMPL, |d| d["cleared"] = json!(true)).await;
+        }
+        let ready = sent(&p, &ctx, "ready-1").await;
+        let m = refused(&p, &ready, to);
+        // The live service has no note for the controller yet.
+        play(&ctx, &m).await;
+        play(&ctx, &m).await;
+        assert!(all(&p, "note.escalate").is_empty());
+        for _ in 0..2 {
+            assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+        }
+        let (said, notes) = (handed(&p), all(&p, "note.escalate"));
+        assert_eq!((said.len(), notes.len()), (1, 1), "{to}");
+        assert_eq!(said[0].body["action"], "escalate");
+        assert_eq!(said[0].body["to"], "controller");
+        let about = said[0].env.about.as_ref().unwrap();
+        assert_eq!((about.issue, about.pr), (Some(12), None));
+        let line = "The worker of demo#31 has no binding";
+        let line = if cleared { "2 changed paths" } else { line };
+        let reason = said[0].body["reason"].as_str().unwrap();
+        assert!(reason.contains(line), "{reason}");
+        assert_eq!(reason.contains("no worker is bound"), cleared, "{reason}");
+        assert!(text(&notes[0]).contains(line));
+        let step = &notes[0].env.about.as_ref().unwrap().step;
+        assert_eq!(step.as_ref(), Some(&said[0].env.id));
+        assert!(all(&p, "note.sendback").is_empty());
+        // The live service sends no `note.escalate`, so unit.toml has none.
+        let mut found = p.check_published(&unit);
+        found.retain(|f| !f.contains("publishes note.escalate.v1, which unit.toml"));
+        assert_eq!(found, Vec::<String>::new());
+    }
+}
+
+/// EVT keeps an event for 14 days, and a Ready can wait longer.
+#[tokio::test]
+async fn a_ready_that_the_hub_has_dropped_counts_by_the_newest_head() {
+    for (head, times) in [(HEAD, 1), (NEXT, 0)] {
+        let (p, _, ctx) = coding().await;
+        // Folded, and not on the hub.
+        let mut ready = ready(30, head, None);
+        ready.env.id = "ready-gone".into();
+        play(&ctx, &ready).await;
+        let mut m = refused(&p, &ready, "worker");
+        m.env.about.as_mut().unwrap().head = Some(HEAD.into());
+        m.env.id.push_str("-of-head");
+        play(&ctx, &m).await;
+        assert_eq!(all(&p, "note.sendback").len(), times);
+        assert_eq!(handed(&p).len(), times);
+    }
+}
+
+#[tokio::test]
+async fn only_the_newest_ready_of_an_open_task_is_handed_back() {
+    let (p, _, ctx) = coding().await;
+    let first = sent(&p, &ctx, "ready-1").await;
+    let second = sent(&p, &ctx, "ready-2").await;
+    for to in ["worker", "operator"] {
+        play(&ctx, &refused(&p, &first, to)).await;
+    }
+    silent(&p);
+
+    // Not the adaptor's, of another head, or of no Ready that is known.
+    for (n, edit) in [
+        (|m: &mut Message| m.env.sender = "lander".into()) as fn(&mut Message),
+        |m| m.env.about.as_mut().unwrap().head = Some(NEXT.into()),
+        |m| m.env.about.as_mut().unwrap().issue = Some(13),
+        |m| m.body["ready"] = json!("refused-worker-ready-1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = refused(&p, &second, "worker");
+        m.env.id = format!("bad-{n}");
+        edit(&mut m);
+        let outcome = service().handle(&ctx, &m).await;
+        assert!(matches!(outcome, Handled::Refused(_)), "{n}: {outcome:?}");
+    }
+    silent(&p);
+
+    // The task closed before the refusal came.
+    let mut closed = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
+    closed.env.about.as_mut().unwrap().repo = Some("demo".into());
+    closed.body["number"] = json!(12);
+    inject(&p, &mut closed);
+    play(&ctx, &closed).await;
+    for to in ["worker", "operator"] {
+        play(&ctx, &refused(&p, &second, to)).await;
+    }
+    silent(&p);
+}
+
+/// What came between a cut and the redelivery.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Meanwhile {
+    Nothing,
+    Ready,
+    Closed,
+}
+
+#[tokio::test]
+async fn a_restart_at_any_write_hands_it_back_once_or_not_at_all() {
+    use Meanwhile::*;
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("inbox", 0),
+        ("inbox-ack", 0),
+        ("evt.coordinator.decision", 0),
+    ] {
+        for then in [Nothing, Ready, Closed] {
+            let at = format!("{point} {after} {then:?}");
+            let (p, _, ctx) = coding().await;
+            let ready = sent(&p, &ctx, "ready-1").await;
+            let m = refused(&p, &ready, "worker");
+            stopped(&p, &ctx, &m, point, after).await;
+            let told = !all(&p, "note.sendback").is_empty();
+            match then {
+                Nothing => (),
+                Ready => drop(sent(&p, &ctx, "ready-2").await),
+                Closed => {
+                    let mut end = event("forge/evt.forge.issue.v1.examples/ok/closed", 0);
+                    end.env.about.as_mut().unwrap().repo = Some("demo".into());
+                    end.body["number"] = json!(12);
+                    inject(&p, &mut end);
+                    play(&ctx, &end).await;
+                }
+            }
+            play(&ctx, &m).await;
+            play(&ctx, &m).await;
+            if then == Nothing || told {
+                sent_back(&p);
+            } else {
+                assert!(all(&p, "note.sendback").is_empty(), "{at}");
+                assert!(handed(&p).is_empty(), "{at}");
+            }
+        }
+    }
+}
+
+/// A lost answer to the controller's note, then a second try.
+#[tokio::test]
+async fn a_lost_answer_repeats_no_escalation_and_a_newer_ready_takes_it_back() {
+    let (p, _, ctx) = coding().await;
+    let ready = sent(&p, &ctx, "ready-1").await;
+    let m = refused(&p, &ready, "operator");
+    let lost = played(true).handle(&ctx, &m).await;
+    assert!(matches!(lost, Handled::Stuck(_)), "{lost:?}");
+    assert_eq!(played(false).handle(&ctx, &m).await, Handled::Done);
+    assert_eq!((handed(&p).len(), all(&p, "note.escalate").len()), (1, 1));
+
+    // The live service keeps the note back until a newer Ready.
+    let next = sent(&p, &ctx, "ready-2").await;
+    play(&ctx, &refused(&p, &next, "operator")).await;
+    assert_eq!(handed(&p).len(), 2);
+    let mut third = super::ready(0, NEXT, None);
+    third.env.id = "ready-3".into();
+    inject(&p, &mut third);
+    assert_eq!(played(false).handle(&ctx, &third).await, Handled::Done);
+    assert_eq!(all(&p, "note.escalate").len(), 1);
+}
