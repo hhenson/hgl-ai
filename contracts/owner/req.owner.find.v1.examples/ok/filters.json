@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "req-3948-0003",
+    "kind": "req.owner.find",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "operator",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "from": "20261216T000000Z",
+    "to": "20261223T000000Z",
+    "projects": [
+      "demo",
+      "example-repo"
+    ],
+    "changes": [
+      "rule",
+      "land"
+    ],
+    "via": "page"
+  }
+}

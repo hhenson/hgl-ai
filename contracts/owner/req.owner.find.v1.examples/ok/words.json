@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "req-3948-0002",
+    "kind": "req.owner.find",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "slack",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "words": "cadence \"two weeks\"",
+    "limit": 20
+  }
+}

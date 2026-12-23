@@ -1,0 +1,11 @@
+{
+  "env": {
+    "id": "req-3948-0021",
+    "kind": "req.owner.import",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "operator",
+    "until": "20261223T170200Z"
+  },
+  "body": {}
+}

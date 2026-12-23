@@ -21,3 +21,8 @@ note = "The lander asks for each dispatch, under its landing lease; the coordina
 name = "req.forge.refresh-owner-review"
 senders = ["lander"]
 note = "The lander asks for each dispatch, under its landing lease, before it counts the owner's approval. It writes nothing on the forge."
+
+[[request]]
+name = "req.forge.find"
+senders = ["bridge", "operator"]
+note = "A bridge asks for any of its roles. It reads the adaptor's own copy of the issues and nothing on the forge."

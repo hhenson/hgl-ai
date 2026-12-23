@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "forge-find-result.v1: the value of a `done` reply to req.forge.find (hgl-ai#3948). A part: an example is the value. New: v2 has no such reply. Forge text is untrusted data: bound and escape it before printing.",
+  "type": "object",
+  "required": [
+    "issues",
+    "as_of"
+  ],
+  "properties": {
+    "issues": {
+      "description": "The issues, the newest `updated_at` first.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "repo",
+          "issue",
+          "title",
+          "state",
+          "updated_at"
+        ],
+        "properties": {
+          "repo": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$"
+          },
+          "issue": {
+            "description": "The issue's number in `repo`.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "title": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed"
+            ]
+          },
+          "updated_at": {
+            "description": "When the forge last changed it.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          },
+          "hits": {
+            "description": "The places that were found. Absent or empty where the words are only in the title.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "hit"
+              ],
+              "properties": {
+                "comment": {
+                  "description": "The comment's id. Absent: in the issue's own text.",
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "before": {
+                  "description": "The text before the hit, in its sentence.",
+                  "type": "string"
+                },
+                "hit": {
+                  "description": "The words that were found, as they stand in the text.",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "after": {
+                  "description": "The text after the hit, in its sentence.",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "next": {
+      "description": "There is more: `after` of the next request, with the same fields. Opaque.",
+      "type": "string",
+      "minLength": 1
+    },
+    "as_of": {
+      "description": "The time to which the copy is complete. What the forge took later can be missing.",
+      "type": "string",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+    }
+  }
+}
