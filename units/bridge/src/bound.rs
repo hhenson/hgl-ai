@@ -334,6 +334,16 @@ impl Bound {
         self.inbox.is_some() && self.here(host)
     }
 
+    /// The notes of a worker served here that wait for its turn, once all that
+    /// were given before a restart came again. None: another host's, or too soon.
+    pub(super) fn asks_here(
+        &self,
+        host: &str,
+        now: Time,
+    ) -> Option<std::collections::vec_deque::Iter<'_, Delivery>> {
+        (self.worker() && self.serves(host) && !self.owed.out(now)).then(|| self.pending.iter())
+    }
+
     fn cleared(&self) -> bool {
         self.seen["cleared"] == true
     }

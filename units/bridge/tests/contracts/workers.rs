@@ -11,6 +11,9 @@ mod idle;
 mod logins;
 #[path = "settling.rs"]
 mod settling;
+#[cfg(feature = "integration")]
+#[path = "unreported.rs"]
+mod unreported;
 
 const DOC: &str = "doc.bridge.seat.worker.impl.demo.12";
 const HANDOFF: &str = "doc.bridge.handoff.worker.impl.demo.12";
