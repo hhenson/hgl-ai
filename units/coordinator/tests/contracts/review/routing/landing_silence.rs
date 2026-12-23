@@ -116,7 +116,7 @@ async fn a_renewal_waits_for_the_ended_entry_by_the_timer() {
     let (mut p, unit, ctx, answering) = queued(carries).await;
     let first = asked(&p)[0].clone();
     unrun(&p, 42, MAIN, Some(46)).await;
-    let no = refusal(42, "build_not_run", "BLOCKED", false);
+    let no = no_gate(42, 46);
     give(&ctx, &re(&p, no)).await;
     // The ended entry is still listed, and no event tells when it leaves.
     give(&ctx, &stall(46)).await;

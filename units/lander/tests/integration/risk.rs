@@ -903,6 +903,67 @@ async fn a_label_put_on_between_the_ask_and_the_push_stops_it() -> Result<()> {
     Ok(())
 }
 
+/// #3389: the owner adds a name to `hold_labels` once the attempt is saved,
+/// before or after its second check. The label is on already.
+#[tokio::test]
+async fn a_name_added_to_hold_labels_after_the_save_stops_the_push() -> Result<()> {
+    for after_the_check in [false, true] {
+        let (fleet, hub) = Fleet::on_memory(Played::Pass).await?;
+        fleet.publish(&fleet.facts().await?).await?;
+        let (lander, running) = fleet.start(fleet.site()).await?;
+        fleet.ask("coordinator", fleet.landing()).await?;
+        let file = fleet.dir.path().join("host.toml");
+        let before = std::fs::read_to_string(&file)?;
+        let held = before.replacen("[lander]\n", "[lander]\nhold_labels=['tier-2']\n", 1);
+        assert_ne!(held, before);
+        // Both checks held once it says ready: the last reads follow.
+        let point = match after_the_check {
+            true => format!("get:{}", adaptor::key(34)),
+            false => format!("put:{KEY}"),
+        };
+        let act = async {
+            loop {
+                let call = hub.gate(&point);
+                call.reached().await;
+                let now = match after_the_check {
+                    true => readies(&hub) == 1,
+                    false => saved(&hub),
+                };
+                if now {
+                    std::fs::write(&file, &held)?;
+                    call.open();
+                    break;
+                }
+                call.open();
+            }
+            let missed = |hub: &MemoryHub| {
+                let mut writes = hub.writes().into_iter();
+                writes.any(|w| w.name == KEY && w.value["attempt"]["state"] == "Missed")
+            };
+            hub.until(|hub| missed(hub) || landed(hub)).await;
+            assert!(!landed(&hub), "{after_the_check}");
+            wake(&fleet, "read-held").await?;
+            hub.until(|hub| held_by(hub, "tier-2") || landed(hub)).await;
+            assert!(!landed(&hub), "{after_the_check}");
+            assert!(attempts(&fleet.rig.primary).is_empty());
+            assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+            assert_eq!(readies(&hub), usize::from(after_the_check));
+            std::fs::write(&file, &before)?;
+            wake(&fleet, "read-free").await?;
+            hub.until(landed).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            done = act => done?,
+            ended = lander.work() => panic!("{ended:?}"),
+        }
+        assert!(stated(&hub, REFUSED).is_empty());
+        running.stop().await?;
+    }
+    Ok(())
+}
+
 /// Only the read asked for by the attempt shows the label. The status after
 /// that attempt names it.
 #[tokio::test]

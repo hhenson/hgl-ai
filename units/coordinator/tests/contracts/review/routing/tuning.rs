@@ -58,7 +58,8 @@ async fn health_shows_the_values_in_force_and_what_was_refused() {
                     sendback_note_bytes 262144 (default 262144), \
                     lander_text_bytes 1024 (default 1024), \
                     land_ask_seconds 30 (default 30), \
-                    land_retry_seconds 300 (default 300)";
+                    land_retry_seconds 300 (default 300), \
+                    land_valid_seconds 1209600 (default 1209600)";
     let now = shown().await;
     assert_eq!((now.level, now.detail.as_str()), (Level::Ok, defaults));
 

@@ -101,6 +101,25 @@ the owner. Only that instance checks the deadline and answers. A named request,
 `health` or `override` skips this step. The player runs a named or passed example
 under the destination identity and checks its reply.
 
+## Read rights
+
+`Layout::with_units` takes each `unit.toml` beside the `hub.toml` files
+(`Layout::read_with_units` reads both from a tree). A unit then reads its own names, what
+its `consumes` lists and what its `access` rows add. Any other read is `Denied`. One with
+no `unit.toml` has its rows and its own bucket. The operator is no unit and reads
+everything. Without `with_units` every read stays open, as **install** has it until it
+gives the files.
+
+| Read | Who refuses it |
+| --- | --- |
+| A document | The hub, by bucket and by the contract's keys. The names of a bucket's keys are not hidden from a unit that reads some of them. |
+| A note | The hub: all notes, for a unit that consumes one or `envelope.v1`, or none. |
+| An event | The kit's client, by the marks that the hub has on the unit's key. The hub gives each unit with a `unit.toml` the whole stream: JetStream checks no right against the filters of a consumer with several, nor against the subject behind a sequence. So a client that is not the kit's can read every event. |
+
+The marks are read on connecting. After a change of the layout a unit connects anew.
+`fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
+notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
+
 ## Tests from a pack
 
 The kit's test programs run from a pack with no checkout, which may be read-only:
@@ -202,8 +221,8 @@ A file that a unit reads is given by its own start, which knows its path and for
 it reads as, and expects it to accept each `ok` one and refuse each `bad` one.
 `contract::documents` does the same with each consumed document, good and bad, through
 the unit's reader on the hub as the unit connects, each as the only document, a good one with a
-field the reader does not know, beside any `Fixtures`. Live JetStream permissions are
-hgl-ai#2384's.
+field the reader does not know, beside any `Fixtures`. "Read rights" has those of a real
+hub.
 
 A unit's contract tests are one call: `testing::contract::service` or
 `testing::contract::command`, from its `unit.toml`. A service's own ways out,

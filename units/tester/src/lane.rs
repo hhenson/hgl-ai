@@ -708,6 +708,10 @@ impl Lane {
             release: r["kind"] == "release",
             times: crate::plan::times(&r["times"])?,
             only,
+            plan: crate::plan::test_plan(r, &b)
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
             trigger: r
                 .get("worktree_trigger")
                 .cloned()

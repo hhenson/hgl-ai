@@ -344,14 +344,30 @@ env = { HGL_AI_V3_TEST_SILENCE_SECONDS = "300" }
 on = ["nightly", "release"]
 run = "sh ci/v3-gate.sh --integration --hub landing"
 platforms = ["linux"]
-paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "ci/v3-*"]
+paths = ["contracts/**", "kit/**", "units/**", "integration/landing/**", "tests.toml", "ci/v3-*"]
 cargo_group = "v3-hub"
 parallel_safe = true
 memcap_gb = 16
 time = "30m"
 parser = "lines"
 patterns = { error = ['^v3-gate: FAIL (?P<message>.+)$'] }
-needs = ["tool:cargo", "tool:git", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
+needs = ["tool:cargo", "tool:git", "tool:tar", "tool:nats-server", "tool:forgejo", "tool:sqlite3"]
+
+[[step]]
+name = "v3-gate-integration"
+# The proof of ci/v3-gate.sh and its helpers, in fixture repositories. It compiles them, so
+# no step of v3 runs it: v3's tester compiles nothing. The gate runs offline, and the fetch
+# gets the packages of units/checks, which it builds (hgl-ai#3591).
+on = ["nightly", "release"]
+run = "cargo fetch --locked --manifest-path units/checks/Cargo.toml && sh ci/v3-gate-test.sh"
+platforms = ["linux"]
+paths = ["ci/v3-*", "kit/**", "units/checks/**"]
+cargo_group = "v3-hub"
+parallel_safe = true
+memcap_gb = 8
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:rustc", "tool:git"]
 
 [[step]]
 name = "test-time"

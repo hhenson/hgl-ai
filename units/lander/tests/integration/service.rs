@@ -753,7 +753,10 @@ async fn an_ask_without_evidence_holds_up_no_other() -> Result<()> {
         .ask("coordinator", fleet.landing_of("land-35", 35, &other))
         .await?;
     let reply = fleet.ask("coordinator", fleet.landing()).await?;
-    assert_eq!(reply.value, Some(json!({"place":2,"of":2})));
+    assert_eq!(
+        reply.value,
+        Some(json!({"request":"land-34","place":2,"of":2}))
+    );
     until(&lander, &hub, |hub| !stated(hub, LANDED).is_empty()).await;
     assert_eq!(
         stated(&hub, LANDED)[0].env.about.as_ref().unwrap().pr,
@@ -781,7 +784,8 @@ fn ended(hub: &MemoryHub) -> bool {
     !stated(hub, REFUSED).is_empty() && emptied(hub)
 }
 
-async fn refusal(work: Work) -> Result<(Message, Vec<Message>)> {
+/// The refusal, the statuses and the id of the build that the gate asked for.
+async fn refusal(work: Work) -> Result<(Message, Vec<Message>, Option<String>)> {
     let (fleet, hub) = Fleet::on_memory(work).await?;
     fleet.publish(&fleet.facts().await?).await?;
     let (lander, running) = fleet.start(fleet.site()).await?;
@@ -792,7 +796,10 @@ async fn refusal(work: Work) -> Result<(Message, Vec<Message>)> {
     let mut refused = stated(&hub, REFUSED);
     assert_eq!(refused.len(), 1);
     running.stop().await?;
-    Ok((refused.remove(0), stated(&hub, STATUS)))
+    let id = fleet.gates.lock().unwrap()[0].body["id"]
+        .as_str()
+        .map(Into::into);
+    Ok((refused.remove(0), stated(&hub, STATUS), id))
 }
 
 #[tokio::test]
@@ -808,7 +815,7 @@ async fn a_gate_that_did_not_pass_ends_the_ask_with_its_reason() -> Result<()> {
             "not run: no builder of the platform",
         ),
     ] {
-        let (m, statuses) = refusal(work).await?;
+        let (m, statuses, gate_id) = refusal(work).await?;
         assert_eq!(m.body["failure"], failure);
         assert_eq!(m.body["kind"], "BLOCKED");
         assert_eq!(m.body["retry"], false);
@@ -818,7 +825,36 @@ async fn a_gate_that_did_not_pass_ends_the_ask_with_its_reason() -> Result<()> {
         let last = statuses.last().unwrap();
         assert_eq!(row(last, 5).0, status);
         assert!(row(last, 5).1.contains(said), "{:?}", row(last, 5));
+        // The build that was not run, by the id its own record has.
+        let named = m.body.get("ids").map(|ids| ids[0].as_str().unwrap());
+        assert_eq!(named.is_some(), work == Work::NotRun, "{}", m.body);
+        if let Some(id) = named {
+            assert_eq!(gate_id.as_deref(), Some(id));
+        }
     }
+    Ok(())
+}
+
+/// #3389: the reply names the entry that a later ask joined, also once that
+/// entry has left the queue.
+#[tokio::test]
+async fn the_reply_names_the_entry_that_took_the_ask() -> Result<()> {
+    let (fleet, _) = Fleet::on_memory(Work::Silent).await?;
+    let ask = async |who: &str, id: &str| fleet.ask(who, fleet.landing().id(id)).await;
+    fleet.publish(&fleet.facts().await?).await?;
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let own = json!({"request":"console-1","place":1,"of":1});
+    assert_eq!(ask("console", "console-1").await?.value, Some(own.clone()));
+    assert_eq!(ask("coordinator", "land-34").await?.value, Some(own));
+    // The second ask renewed the entry.
+    let item = json!({"repo":"demo","pr":34,"head":fleet.rig.staged.head,"at":2,"id":"console-1"});
+    let body = json!({"way":"drop","item":item,"reason":"stuck"});
+    let drop = Draft::new("req.lander.override", body).id("drop-1");
+    assert_eq!(fleet.ask("operator", drop).await?.state, Said::Done);
+    // The same request sent again, whose answer was lost.
+    let again = ask("coordinator", "land-34").await?;
+    assert_eq!(again.value, Some(json!({"request":"console-1"})));
+    running.stop().await?;
     Ok(())
 }
 

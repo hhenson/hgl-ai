@@ -1662,6 +1662,29 @@
       },
       "description": "Added (hgl-ai#2705): v2's [github] repos, the configured repositories in their order. The queue uses the order for its ties: priority first, then the repositories of queue_priority in list order, then created_at oldest first, then this order, then the number (doc.state.task `queue`; v2's order and prioritise, crates/gh/src/backlog.rs). Absent: no order is configured, and a reader keeps its own fixed one. Two rules need words that the schema does not have, so rules enforces them at a set and at a revert: no name comes twice, and where `repos` is set each name of queue_priority is in it."
     },
+    "start_labels": {
+      "type": "object",
+      "description": "Added (hgl-ai#3606): by repository, as `repos` names it, the labels that its tasks start by. The coordinator starts a task of that repository by rule only if the issue has a listed label and has no unlisted label of the same scope. A label's scope is its text up to and with the first `:`; a label with no `:` has none. So with [unit:state], an issue with unit:state starts, and one with unit:kit, with both, or with no unit: label does not. A repository that is not in the map, or no map: every task in the queue starts, as before. A task in hand and a step that an operator names are not held by it.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A label's whole name on the forge, such as unit:state."
+        },
+        "oneOf": [
+          {
+            "const": [],
+            "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. It would start nothing, which a freeze says (`freezes`)."
+          },
+          {
+            "type": "array",
+            "description": "A list with at least one item."
+          }
+        ],
+        "description": "At least one."
+      }
+    },
     "freezes": {
       "type": "object",
       "additionalProperties": {

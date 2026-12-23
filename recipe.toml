@@ -19,6 +19,22 @@ parser = "cargo"
 needs = ["tool:cargo", "step:fmt"]
 time = "30m"
 
+# The program that builds and starts the test from a checkout: no other step reads it.
+[[step]]
+name = "launcher"
+run = "sh -n integration/landing/run.sh"
+needs = ["tool:sh"]
+time = "5m"
+
+# v2's guard, with its list ci/deployment-literals.tsv, while it exists: that of
+# units/checks reads contracts/, kit/ and units/ alone.
+[[step]]
+name = "literals"
+run = "cargo run --locked -p hgl-ai-ci -- deployment-literals"
+needs = ["tool:cargo", "tool:git"]
+memcap_gb = 4
+time = "10m"
+
 # The test, the two programs that it starts, and the hub's layout, which it reads.
 [[step]]
 name = "compile"
@@ -36,14 +52,3 @@ needs = ["tool:cargo", "tool:tar", "step:clippy"]
 platforms = ["linux"]
 memcap_gb = 8
 time = "30m"
-
-# The proof of ci/v3-gate.sh and its helpers, while they exist. It is a build step since
-# it compiles its fixtures, and the tester compiles nothing. The script is offline: the
-# fetch gets the packages of units/checks, which it builds.
-[[step]]
-name = "ci-scripts"
-run = "cargo fetch --locked --manifest-path units/checks/Cargo.toml && sh ci/v3-gate-test.sh"
-needs = ["tool:cargo", "tool:rustc", "tool:git"]
-platforms = ["linux"]
-memcap_gb = 8
-time = "15m"

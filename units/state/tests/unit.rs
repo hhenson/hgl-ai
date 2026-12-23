@@ -2642,6 +2642,30 @@ async fn settling_the_owing_turn_after_rebind_keeps_the_new_binding() {
 }
 
 #[tokio::test]
+async fn only_ready_queues_a_task_and_priority_orders_it() {
+    let (_, c) = context();
+    let p = Projector::default();
+    for (seq, (names, priority, queued)) in [
+        (vec!["priority"], true, false),
+        (vec!["ready"], false, true),
+        (vec!["priority", "ready"], true, true),
+        (vec!["priority"], true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = example("evt.forge.issue.v1", "labelled");
+        event["body"]["names"] = json!(names);
+        let created_at = event["body"]["created_at"].clone();
+        apply(&p, &c, event, 1 + seq as u64).await;
+        let task = get(&c, "task.hgl-ai.2385").await;
+        assert_eq!(task["priority"], priority, "{names:?}");
+        let queue = queued.then(|| json!({"priority":priority,"created_at":created_at}));
+        assert_eq!(task.get("queue"), queue.as_ref(), "{names:?}");
+    }
+}
+
+#[tokio::test]
 async fn status_orders_queue_by_rules_instant_and_fallback_repo_then_number() {
     use hgl_ai_kit::Hub;
     let (bus, c) = context();

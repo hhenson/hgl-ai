@@ -393,7 +393,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - `v3-integration`, `v3-hub-integration` and `v3-landing-integration` run v3's
     integration tier on nightly and release builds, or for one head with
     `hgl-ai build run --platform linux --steps v3-integration --head SHA`
-    (hgl-ai#3362). No other step names v3's paths.
+    (hgl-ai#3362). `v3-gate-integration` proves `ci/v3-gate.sh` on the same builds
+    (`ci/v3-gate-test.sh`, hgl-ai#3591). No other step names v3's paths.
     The gate keeps each target's pass under `HGL_AI_BUILD_DIR`. A retry in the same
     build, at the same tree and base, runs only the targets without one, and the file
     checks. The step passes only when every target has passed (hgl-ai#3322).

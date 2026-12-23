@@ -1,0 +1,58 @@
+{
+  "env": {
+    "id": "verdict-gate-step-left-out",
+    "kind": "evt.tester.verdict",
+    "v": 1,
+    "time": "20261223T100230Z",
+    "sender": "tester",
+    "about": {
+      "repo": "hgl_core",
+      "issue": 31,
+      "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+      "pr": 32
+    }
+  },
+  "body": {
+    "v": 1,
+    "id": "20261223-100200-ef3592",
+    "repo": "hgl_core",
+    "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+    "base_sha": "5a7c9e1f3b5d7f90a2c4e6f8b0d2f4a6c8e0f1b3",
+    "host": "test-a",
+    "platform": "linux",
+    "arch": "x86_64",
+    "executor": "local",
+    "recipe_rev": 3,
+    "started_at": "20261223T100200Z",
+    "log_dir": "",
+    "status": "pass",
+    "steps": [
+      {
+        "name": "test",
+        "status": "pass"
+      },
+      {
+        "name": "docs-links",
+        "status": "skipped",
+        "selection": "unrelated"
+      },
+      {
+        "name": "test-full",
+        "status": "skipped",
+        "trigger_skip": "trigger-mismatch"
+      }
+    ],
+    "tests": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "build": "20261223-100000-ab3592",
+    "builder": "build-a",
+    "full": false,
+    "kind": "release",
+    "purpose": "gate",
+    "unit": "repository",
+    "word": "pass"
+  }
+}

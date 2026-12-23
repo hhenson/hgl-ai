@@ -37,6 +37,38 @@ pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()
     Ok(())
 }
 
+/// The staged readers of the landing policy. Those that run are named, with the
+/// one that starts first at the front. `stop` leaves none running.
+pub fn readers(
+    verb: &str,
+    staged: impl Fn(&str) -> bool,
+    control: impl Fn(&[&str]) -> Result<String>,
+) -> Result<Vec<&'static str>> {
+    let staged = crate::doctor::POLICY_READERS
+        .into_iter()
+        .filter(|name| staged(name));
+    let state = |service: &str| control(&["show", "-p", "ActiveState", "--value", service]);
+    let mut running = vec![];
+    for name in staged {
+        let service = format!("hgl-v3-{name}.service");
+        if verb == "stop" {
+            control(&["stop", &service]).with_context(|| format!("cannot stop {name}"))?;
+        }
+        match state(&service)?.as_str() {
+            "inactive" | "failed" => (),
+            "active" if verb != "stop" => {
+                ensure!(
+                    control(&["is-enabled", &service]).is_ok_and(|s| s == "enabled"),
+                    "{name} runs but is not enabled. Enable {service} or stop it first"
+                );
+                running.push(name);
+            }
+            other => anyhow::bail!("{service} is {other:?}, neither running nor stopped"),
+        }
+    }
+    Ok(running)
+}
+
 pub async fn run(
     host: &Host,
     names: &[&str],
@@ -127,6 +159,52 @@ mod tests {
         // Starting it again never depends on the services.
         super::hub("start", control("is-active hgl-v3-rules.service")).unwrap();
         assert_eq!(calls.take(), ["start hgl-v3-nats.service"]);
+    }
+
+    #[test]
+    fn the_readers_of_the_policy_are_seen_to_run_or_to_be_stopped() {
+        // The state of each service, and whether a stop works.
+        let go = |verb: &str, lander: &str, coordinator: &str, enabled: bool, stops: bool| {
+            let stopped = RefCell::new(vec![]);
+            let found = readers(
+                verb,
+                |_| true,
+                |args| {
+                    let service = args.last().unwrap().to_string();
+                    let state = match service.as_str() {
+                        "hgl-v3-lander.service" => lander,
+                        "hgl-v3-coordinator.service" => coordinator,
+                        _ => panic!("{args:?}"),
+                    };
+                    Ok(match args[0] {
+                        "stop" => {
+                            stopped.borrow_mut().push(service);
+                            ""
+                        }
+                        "is-enabled" if enabled => "enabled",
+                        "is-enabled" => "disabled",
+                        _ if stops && stopped.borrow().contains(&service) => "inactive",
+                        _ => state,
+                    }
+                    .into())
+                },
+            );
+            (found.map_err(|e| e.to_string()), stopped.into_inner().len())
+        };
+        let all = Ok(vec!["lander", "coordinator"]);
+        assert_eq!(go("running", "active", "active", true, true), (all, 0));
+        let one = Ok(vec!["coordinator"]);
+        assert_eq!(go("running", "failed", "active", true, true), (one, 0));
+        let why = go("running", "active", "active", false, true).0;
+        assert!(why.unwrap_err().contains("not enabled"));
+        // Between two starts it could still read the old policy.
+        let why = go("running", "activating", "active", true, true).0;
+        assert!(why.unwrap_err().contains("neither running nor stopped"));
+        let none = Ok(vec![]);
+        assert_eq!(go("stop", "active", "activating", true, true), (none, 2));
+        assert!(go("stop", "active", "active", true, false).0.is_err());
+        let none = readers("stop", |_| false, |_| panic!("nothing is staged"));
+        assert_eq!(none.unwrap(), Vec::<&str>::new());
     }
 }
 

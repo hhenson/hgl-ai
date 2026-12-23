@@ -1,5 +1,6 @@
 //! v2 admission, recovery and publication cases on the scripted hub.
 use super::*;
+mod askers;
 mod hosts;
 #[cfg(feature = "integration")]
 mod serving;

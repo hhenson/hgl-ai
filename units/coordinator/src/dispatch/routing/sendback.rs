@@ -219,15 +219,16 @@ async fn text(
     Ok(fit(title, &items, tuning.sendback_note_bytes))
 }
 
-/// Whether this visit's faults start an implementor for a pin update.
+/// Whether this visit's faults start an implementor for a pin update. `entry`
+/// is the newest `main` that is known, and the queue's entry in force.
 pub(super) fn starts(
     row: &Row,
     c: &Candidate,
     pool: &Pool<'_>,
     objections: &[Objection],
-    main: Option<(u64, &str)>,
+    entry: (Option<(u64, &str)>, Option<&str>),
 ) -> bool {
-    (!objections.is_empty() || !row.faults(main).is_empty())
+    (!objections.is_empty() || !row.faults(entry).is_empty())
         && matches!(author(row, c, pool), Ok(Author::Pin))
 }
 
@@ -238,10 +239,10 @@ pub(super) async fn correct(
     c: &Candidate,
     pool: &Pool<'_>,
     objections: &[Objection],
-    main: Option<(u64, &str)>,
+    entry: (Option<(u64, &str)>, Option<&str>),
     tuning: &Tuning,
 ) -> Result<Option<Intent>> {
-    let faults = row.faults(main);
+    let faults = row.faults(entry);
     let mut why = Vec::new();
     if !objections.is_empty() {
         why.push(("receipt-findings", "review findings"));
@@ -294,11 +295,13 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    fn faults(&self, main: Option<(u64, &str)>) -> Vec<(&Refusal, Fault)> {
+    fn faults(&self, (main, newer): (Option<(u64, &str)>, Option<&str>)) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
         visit.map_or_else(Vec::new, |now| {
             let mut found = self.refusals.faults(&now, main);
-            found.retain(|(r, _)| !self.routing.replaced(&now, r));
+            found.retain(|(r, _)| {
+                newer.is_none_or(|request| r.request == request) && !self.routing.replaced(&now, r)
+            });
             found
         })
     }

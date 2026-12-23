@@ -18,7 +18,11 @@
       }
     },
     "env": {"type": "object", "additionalProperties": {"type": "string"}},
-    "inert": {"type": "array", "items": {"type": "string"}},
+    "inert": {
+      "description": "v2 `inert`: patterns of the files that no step reads. Where the list is present, even empty, a changed path that neither it nor a step's `paths` names selects every step. For the unit `repository` it counts for the steps of `tests.toml` too, which has no list of its own.",
+      "type": "array",
+      "items": {"type": "string"}
+    },
     "step": {"type": "array", "items": {"$ref": "step.v1.schema.json"}},
     "source": {
       "type": "array",

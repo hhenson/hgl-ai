@@ -56,6 +56,8 @@ pub struct Options {
     pub admission: Option<BuildAdmission>,
     /// Only these steps.
     pub only: Option<Vec<String>>,
+    /// The build's own plan of these steps, in place of the run's scope.
+    pub plan: Option<Vec<selection::PlanRow>>,
     /// Keep an explicit omission visible in the plan and in the receipt.
     pub without: Option<String>,
     pub keep_going: bool,
@@ -117,13 +119,17 @@ pub struct Driven {
     /// retried, not reported as failed.
     pub unreachable: bool,
 }
-/// Why the run's scope leaves out a step, whoever named it.
-fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
+/// Why no run on this host has the step.
+fn elsewhere(step: &Step, platform: Platform) -> Option<&'static str> {
     if !step.applies(platform) {
         return Some("does not run on this platform");
     }
-    if !step.on_arch(Some(std::env::consts::ARCH)) {
-        return Some("does not run on this processor");
+    (!step.on_arch(Some(std::env::consts::ARCH))).then_some("does not run on this processor")
+}
+/// Why the run's scope leaves out a step, whoever named it.
+fn scope_exclusion(step: &Step, platform: Platform, opts: &Options) -> Option<&'static str> {
+    if let Some(why) = elsewhere(step, platform) {
+        return Some(why);
     }
     let selected = match (opts.release, &opts.trigger) {
         // The night adds to a release: a step without `on` is no night's test.
@@ -196,7 +202,25 @@ fn drive_at_width<const WIDTH: usize>(
         Err(e) => return failed(s, e.to_string()),
     };
     let platform = exec.platform();
-    let left_out = |step: &Step| scope_exclusion(step, platform, opts);
+    // A plan has a row for each step of this host, so it alone decides there.
+    let by_plan = match &opts.plan {
+        None => None,
+        Some(rows) => {
+            let mut here = steps.clone();
+            here.retain(|step| elsewhere(step, platform).is_none());
+            match selection::by_step(rows, &here) {
+                Ok(plan) => Some(plan),
+                Err(why) => return failed(s, why),
+            }
+        }
+    };
+    let row = |step: &Step| by_plan.as_ref().and_then(|p| p.get(&step.name)).copied();
+    let left_out = |step: &Step| match row(step) {
+        Some(plan) => plan
+            .is_skipped()
+            .then_some("the build's test plan leaves out"),
+        None => scope_exclusion(step, platform, opts),
+    };
     let named = opts.only.is_some();
     // Whoever names a step is shown what became of it, so the plan keeps one
     // that its trigger leaves out. A processor is refused, as a platform is.
@@ -213,16 +237,14 @@ fn drive_at_width<const WIDTH: usize>(
     }
     let planned: Vec<_> = steps
         .into_iter()
-        .filter(|step| named || left_out(step).is_none())
+        .filter(|step| named || row(step).is_some() || left_out(step).is_none())
         .map(|step| {
-            (
-                step,
-                selection::StepPlan {
-                    omitted: opts.without.as_ref() == Some(&step.name),
-                    trigger_skip: left_out(step).and_then(|_| step.trigger_skip(&opts.trigger)),
-                    ..Default::default()
-                },
-            )
+            let plan = row(step).unwrap_or_else(|| selection::StepPlan {
+                omitted: opts.without.as_ref() == Some(&step.name),
+                trigger_skip: left_out(step).and_then(|_| step.trigger_skip(&opts.trigger)),
+                ..Default::default()
+            });
+            (step, plan)
         })
         .collect();
     // A named plan drops a prerequisite by not naming it, and an omission
@@ -242,9 +264,12 @@ fn drive_at_width<const WIDTH: usize>(
             ))
         })
         .collect();
-    if planned.iter().all(|(_, plan)| plan.trigger_skip.is_some())
-        || opts.only.as_ref().is_some_and(|o| o.len() != planned.len())
-    {
+    // A build's plan can leave out every step, and its run passes.
+    let none = match by_plan {
+        Some(_) => planned.is_empty(),
+        None => planned.iter().all(|(_, plan)| plan.trigger_skip.is_some()),
+    };
+    if none || opts.only.as_ref().is_some_and(|o| o.len() != planned.len()) {
         return failed(s, "no matching test plan for this platform".into());
     }
     s.total_steps = Some(planned.len() as u32);

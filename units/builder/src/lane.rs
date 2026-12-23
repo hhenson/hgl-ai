@@ -9,7 +9,7 @@ use crate::{
     build::{BuildStatus, Platform, Summary},
     driver::{self, Meta, Options},
     exec::{
-        Cancel, Executor, Workspace,
+        Cancel, CargoPaths, Executor, Workspace,
         local::Local,
         ssh::{Conn, Dialect, Ssh},
     },
@@ -1057,6 +1057,7 @@ impl Lane {
                 active: matches!(purpose, "artifact" | "release"),
             }),
             env,
+            cargo: self.cargo_home(&ws)?,
             log_dir,
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,

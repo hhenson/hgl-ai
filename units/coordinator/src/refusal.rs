@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Message, hub};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -25,6 +26,11 @@ pub(crate) struct Refusal {
     pub main: Option<String>,
     /// Shown only, and as the sender wrote it until `bound`.
     pub line: String,
+    /// The builds and test runs of the ask's own gate that were not run, by
+    /// the ids that the watcher reports. None where the builder refused the
+    /// gate's request.
+    #[serde(default)]
+    pub ids: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +81,7 @@ impl Refusal {
             retry: b["retry"] == true,
             main: main.as_str().map(str::to_owned),
             line: text("line"),
+            ids: serde_json::from_value(b.get("ids").cloned().unwrap_or_else(|| json!([])))?,
         })
     }
 
@@ -117,16 +124,16 @@ pub(crate) struct Refusals {
     // What the watcher reported as not run, by the build's or run's ID.
     #[serde(default)]
     unrun: BTreeMap<String, Unrun>,
+    // The newest status of each ask, by its request.
+    #[serde(default)]
+    heard: BTreeMap<String, Answer>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Unrun {
     pr: u64,
     head: String,
-    main: String,
     seq: u64,
-    // A later ask has replaced the attempt that lacked it.
-    spent: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -171,6 +178,32 @@ impl Refusals {
         self.ended.extend(ended);
         self.drops.extend(old);
         self.unrun.extend(staged.unrun);
+        for a in staged.heard.into_values() {
+            self.hear(&a, None);
+        }
+    }
+
+    /// Keep the newest status of an ask, for a step that comes later or
+    /// adopts its entry later. True if it is new.
+    pub fn hear(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
+        let (What::Status(..), Some(request)) = (&a.what, &a.request) else {
+            return false;
+        };
+        // An entry can outlast a visit, and a status can come before the
+        // push of its head. The rest is of heads that have gone.
+        if let Some(now) = now {
+            self.heard
+                .retain(|_, h| h.head.as_ref() == Some(&now.head) || h.seq > now.after);
+        }
+        let newer = self.heard.get(request).is_none_or(|h| a.seq > h.seq);
+        if newer {
+            self.heard.insert(request.clone(), a.clone());
+        }
+        newer
+    }
+
+    pub fn heard(&self, request: &str) -> Option<&Answer> {
+        self.heard.get(request)
     }
 
     /// Keep an operator's drop, whether or not its entry was seen here.
@@ -207,7 +240,7 @@ impl Refusals {
 
     /// Keep the work that the watcher reports as not run. True if it is new.
     pub fn report(&mut self, a: &Answer, now: Option<&Visit>) -> bool {
-        let (What::NotRun { main, ids }, Some(head)) = (&a.what, &a.head) else {
+        let (What::NotRun { ids }, Some(head)) = (&a.what, &a.head) else {
             return false;
         };
         if let Some(now) = now {
@@ -219,33 +252,25 @@ impl Refusals {
             self.unrun.entry(id.clone()).or_insert_with(|| Unrun {
                 pr: a.pr,
                 head: head.clone(),
-                main: main.clone(),
                 seq: a.seq,
-                spent: false,
             });
         }
         self.unrun.len() > before
     }
 
-    /// A new ask replaces every attempt that was reported at this head.
-    pub fn spend(&mut self, now: &Visit) {
-        for u in self.unrun.values_mut() {
-            u.spent |= u.pr == now.pr && u.head == now.head;
-        }
-    }
-
-    pub fn spent(&self, id: &str) -> bool {
-        self.unrun.get(id).is_some_and(|u| u.spent)
-    }
-
     /// Whether the watcher reported the very attempt that this answer ended.
+    /// Its work alone says so: another ask of the head lacks other work, also
+    /// on the same `main`.
     pub fn reported(&self, r: &Refusal, now: &Visit) -> bool {
-        self.unrun.values().any(|u| {
-            !u.spent
-                && (u.pr, &u.head) == (r.pr, &r.head)
-                && r.main.as_ref().is_none_or(|main| *main == u.main)
-                && now.holds(u.seq)
-        })
+        r.ids
+            .iter()
+            .filter_map(|id| self.unrun.get(id))
+            .any(|u| (u.pr, &u.head) == (r.pr, &r.head) && now.holds(u.seq))
+    }
+
+    /// The answer at this visit that ended this request's own entry.
+    pub fn ended(&self, now: &Visit, request: &str) -> Option<&Refusal> {
+        self.at(now).into_iter().find(|r| r.request == request)
     }
 
     /// The newest answer that ended an ask at this visit, whoever asked.
