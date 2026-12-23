@@ -20,11 +20,13 @@ use sha2::{Digest, Sha256};
 
 mod ask_again;
 mod contract_read;
+mod failed;
 mod quota;
 mod report;
 mod rerun;
 mod sendback;
 mod unserved;
+pub(super) use failed::Failures;
 pub(super) use quota::Spent;
 pub(super) use report::Report;
 pub(super) use rerun::Rerun;
@@ -65,7 +67,8 @@ pub(super) struct Routing {
     // The designer's read of a contract change, with what came of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read: Option<contract_read::Read>,
-    // The review request whose turn ran out of allowance, until one is out.
+    // The review request whose turn ran out of allowance or failed, until one
+    // is out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) quota: Option<quota::Unread>,
 }
