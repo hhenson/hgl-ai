@@ -78,6 +78,18 @@ fn examples(contract: &str) -> impl Iterator<Item = (String, Value)> {
     })
 }
 
+/// `value` without who gave an answer or tapped, wherever that stands.
+fn without_who(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.retain(|name, _| name != "user" && name != "handle");
+            fields.values_mut().for_each(without_who);
+        }
+        Value::Array(all) => all.iter_mut().for_each(without_who),
+        _ => {}
+    }
+}
+
 fn ask(address: &str, path: &str, host: &str) -> (u16, BufReader<TcpStream>) {
     let mut stream = TcpStream::connect(address).unwrap();
     // A hang guard: the page has a beat each second.
@@ -209,13 +221,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
             hub.doc_create(&name, doc.clone()).await.unwrap();
             // Of a question's thread the page is not given who answered.
             if contract == "doc.owner.thread.v1" {
-                let said = doc["messages"].as_array_mut().into_iter().flatten();
-                for said in said.filter_map(Value::as_object_mut) {
-                    said.retain(|field, _| field != "user" && field != "handle");
-                }
-                if let Some(answer) = doc.get_mut("answer").and_then(Value::as_object_mut) {
-                    answer.retain(|field, _| field != "user" && field != "handle");
-                }
+                without_who(&mut doc);
             }
             // Of a thread only the title is shown.
             if contract == "doc.state.thread.v2" {
