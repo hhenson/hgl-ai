@@ -46,15 +46,7 @@ fn others() -> [Peer; 2] {
 impl Fleet {
     async fn new() -> Self {
         let e = Examples::new();
-        let rights = e.roots()[0].join("tester/hub.toml");
-        let text = std::fs::read_to_string(&rights).unwrap();
-        let own = "identity = \"tester\"\n";
-        assert!(text.contains(own));
-        std::fs::write(
-            &rights,
-            text.replace(own, &format!("{own}per_host = true\n")),
-        )
-        .unwrap();
+        Examples::per_host(&e.roots()[0], "tester", true);
         let manifest = UnitToml::load(&e.manifest()).unwrap();
         let p = Player::new(&e.roots()).unwrap();
         p.limit_reads(&manifest);

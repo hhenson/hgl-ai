@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{Driven, Meta, Options, Trigger, drive_at_width};
 use crate::build::{BuildStatus, Platform, StepStatus, Summary};
@@ -85,12 +85,17 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         _: &Workspace,
         _: &str,
-        _: &[String],
+        patterns: &[String],
         _: &[(String, String)],
-        _: crate::exec::ArtifactTarget<'_>,
+        target: crate::exec::ArtifactTarget<'_>,
         _: &Cancel,
-    ) -> Vec<PathBuf> {
-        Vec::new()
+    ) -> crate::exec::Collected {
+        let mut got = crate::exec::Collected::default();
+        // Files of these names are never kept.
+        for name in patterns.iter().filter(|p| p.ends_with(".large")) {
+            got.leave(name, format!("is over {}", target.limit));
+        }
+        got
     }
     fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
         let answer = |code: i32, stdout: String| {
@@ -675,6 +680,57 @@ fn retry_republishes_the_running_step_with_one_attempt_budget() {
     }
     check::<1>();
     check::<2>();
+}
+
+/// hgl-ai#3897: the reason names the files, and a second run would only leave out the same.
+#[test]
+fn a_step_whose_artifact_is_left_out_fails_without_a_retry() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    for (exit, artifacts, runs, reason) in [
+        (0, vec!["a.txt"], 1, None),
+        (
+            0,
+            vec!["a.large"],
+            1,
+            Some("artifact left out: a.large is over 7"),
+        ),
+        (
+            0,
+            vec!["a.large", "b.large", "c.large", "d.large", "e.large"],
+            1,
+            Some(
+                "artifact left out: a.large is over 7; b.large is over 7; c.large is over 7; and 2 more",
+            ),
+        ),
+        // It failed on its own, so it has its retry.
+        (
+            1,
+            vec!["a.large"],
+            2,
+            Some("artifact left out: a.large is over 7"),
+        ),
+    ] {
+        let mut build = Build::new(&[("test", &[])]);
+        build.recipe.steps[0].artifacts = artifacts.into_iter().map(String::from).collect();
+        build.opts.artifact_limit.set(7);
+        let ran = AtomicU32::new(0);
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            StepRun {
+                exit: Some(exit),
+                ..pass()
+            }
+        });
+        let done = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        let step = &done.summary.steps[0];
+        let status = match reason {
+            None => StepStatus::Pass,
+            Some(_) => StepStatus::Fail,
+        };
+        assert_eq!((step.status, step.reason.as_deref()), (status, reason));
+        assert_eq!((ran.into_inner(), step.exit), (runs, Some(exit)));
+        assert!(!step.flaky);
+    }
 }
 
 #[test]

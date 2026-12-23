@@ -19,6 +19,7 @@ use std::{cell::RefCell, collections::BTreeMap, ffi::OsStr, io::BufRead};
 pub struct Draft {
     kind: String,
     body: String,
+    headline: Option<String>,
     to: Option<String>,
     priority: Option<String>,
     build: Option<String>,
@@ -90,7 +91,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
             // A task turn always drops these claims.
             "--repo" | "--issue" | "--head" | "--from" => continue,
             "--kind" | "--to" | "--body" | "--body-file" | "--priority" | "--build" | "--run"
-            | "--times" | "--unit" | "--platform" => {}
+            | "--times" | "--unit" | "--platform" | "--headline" => {}
             _ => bail!("unsupported note option"),
         }
         ensure!(
@@ -111,6 +112,7 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
     Ok(Draft {
         kind: opts.remove("--kind").context("missing kind")?,
         body,
+        headline: opts.remove("--headline"),
         to: opts.remove("--to"),
         priority: opts.remove("--priority"),
         build: opts.remove("--build"),
@@ -119,6 +121,25 @@ fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Draft> {
         unit: opts.remove("--unit"),
         platform: opts.remove("--platform"),
     })
+}
+
+/// The longest `headline` of evt.roles.ready.v1, in characters.
+const MAX_HEADLINE: usize = 160;
+
+/// The author's sentence for the owner, masked (hgl-ai#3881). It fits before and after:
+/// a mask can be longer than what it hides, and can hide a line break.
+fn headline(given: Option<&str>) -> Result<String> {
+    let given = given.unwrap_or_default().trim();
+    let masked = redact(given);
+    let fits =
+        |s: &str| (1..=MAX_HEADLINE).contains(&s.chars().count()) && !s.contains(char::is_control);
+    ensure!(
+        fits(given) && fits(&masked),
+        "a Ready needs --headline: one line of at most {MAX_HEADLINE} characters, what this lets \
+         the user do or what no longer goes wrong, in plain words, with no unit name and no \
+         issue number"
+    );
+    Ok(masked)
 }
 
 fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()> {
@@ -133,6 +154,10 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     ensure!(
         d.kind == "ready" || (d.unit.is_none() && d.platform.is_none()),
         "--unit and --platform are for a Ready alone"
+    );
+    ensure!(
+        d.kind == "ready" || d.headline.is_none(),
+        "--headline is for a Ready alone"
     );
     if let Some(review) = review {
         let (kinds, expected): (&[&str], _) = if review.signoff {
@@ -182,11 +207,17 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     Ok(())
 }
 
+/// What the author says with a Ready, masked.
+pub struct Said {
+    pub headline: String,
+    pub text: String,
+}
+
 #[derive(Default)]
 pub struct Outbox {
     pub messages: Vec<Value>,
     /// The build to ask for, and what the author says with it.
-    pub ready: Option<(Choice, String)>,
+    pub ready: Option<(Choice, Said)>,
 }
 
 pub struct TurnHandler<'a> {
@@ -243,9 +274,12 @@ impl TurnHandler<'_> {
             }
             "ready" => {
                 ensure!(out.ready.is_none(), "already requested a Ready build");
+                let headline = headline(d.headline.as_deref())?;
                 let choice = Choice::new(d.unit, d.platform)?;
                 build = choice.check(self.trees)?;
-                out.ready = Some((choice, redact(&d.body)));
+                body["headline"] = json!(headline);
+                let text = redact(&d.body);
+                out.ready = Some((choice, Said { headline, text }));
                 "evt.roles.ready"
             }
             "blocked" => "evt.roles.blocked",
@@ -293,7 +327,15 @@ pub fn ready_build(job: &Job, head: &str, build: Value) -> Value {
 
 /// `branch` is the remote branch that has `head`. A first Ready has no pull request. The
 /// author's words, from the ask at this head, go to the reviewer with it (hgl-ai#3108).
-pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str, said: Option<&str>) -> Value {
+/// The headline comes first in them, and in a field of its own for the owner's page.
+pub fn stamp_ready(
+    job: &Job,
+    note: &Value,
+    branch: &str,
+    head: &str,
+    said: Option<&str>,
+    headline: Option<&str>,
+) -> Value {
     let mut about = job.task();
     about["head"] = json!(head);
     if let Some(pr) = note["env"]["about"]["pr"].as_u64().filter(|n| *n > 0) {
@@ -304,8 +346,9 @@ pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str, said: Opti
         Some(pr) => ("Ready:", pr),
         None => ("Ready for task", job.issue()),
     };
+    let first = headline.map(|h| format!("{h}\n\n")).unwrap_or_default();
     let text = format!(
-        "[{}] {ready} {}#{} at {head}\n\nFamily {}, model {}. Release tests passed on build {}.\n\n{}",
+        "[{}] {ready} {}#{} at {head}\n\n{first}Family {}, model {}. Release tests passed on build {}.\n\n{}",
         b.runtime,
         job.repo(),
         number,
@@ -314,7 +357,11 @@ pub fn stamp_ready(job: &Job, note: &Value, branch: &str, head: &str, said: Opti
         note["body"]["build"].as_str().unwrap(),
         said.unwrap_or("The author's text for this head is not at hand.")
     );
-    json!({"kind":"evt.roles.ready","about":about,"body":{"text":text,"branch":branch}})
+    let mut body = json!({"text":text,"branch":branch});
+    if let Some(headline) = headline {
+        body["headline"] = json!(headline);
+    }
+    json!({"kind":"evt.roles.ready","about":about,"body":body})
 }
 
 #[cfg(test)]
@@ -362,6 +409,7 @@ mod tests {
             "--kind debug --build 20261218-170500-9c2e41 --unit demo",
             "--kind blocked --platform linux",
             "--kind done --unit demo",
+            "--kind done --headline Faster.",
         ] {
             let args = format!("{draft} --body x")
                 .split_whitespace()
@@ -395,9 +443,35 @@ mod tests {
             "--arch x86_64",
             "--host linux",
             "--branch topic",
+            "--headline a --headline b",
+            "--headline",
         ] {
             assert!(parsed(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn a_headline_is_one_line_that_fits_and_shows_no_secret() {
+        let longest = "é".repeat(MAX_HEADLINE);
+        for (given, kept) in [
+            ("Builds start sooner.", "Builds start sooner."),
+            ("  Builds start sooner.\n", "Builds start sooner."),
+            (&longest, &longest),
+            ("It reads token=abc again.", "It reads [redacted] again."),
+        ] {
+            assert_eq!(headline(Some(given)).unwrap(), kept);
+        }
+        let long = "é".repeat(MAX_HEADLINE + 1);
+        // The mask makes it longer than the contract takes.
+        let masked = format!("{} token=a", "é".repeat(MAX_HEADLINE - 8));
+        assert_eq!(masked.chars().count(), MAX_HEADLINE);
+        // The mask would hide the line break.
+        let key = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
+        for bad in ["", " \n", "One.\nTwo.", "One.\rTwo.", &long, &masked, key] {
+            let why = headline(Some(bad)).unwrap_err().to_string();
+            assert!(why.contains("at most 160 characters"), "{bad}: {why}");
+            assert!(why.contains("what no longer goes wrong"), "{bad}: {why}");
+        }
+        assert!(headline(None).is_err());
     }
     #[tokio::test]
     async fn submit_refuses_an_endpoint_off_loopback() {

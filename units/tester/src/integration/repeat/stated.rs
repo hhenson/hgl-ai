@@ -122,8 +122,11 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     assert_eq!(events(&p, "evt.tester.run").len(), 1);
 
     gate.open();
-    until(&mut first, |r| r["status"] == "pass").await;
-    until(&mut second, runs_unit).await;
+    let first = until(&mut first, |r| r["status"] == "pass").await;
+    // The first of its kind had nothing to go by. The next has the first.
+    assert!(first["usual_ms"].is_null());
+    let usual = &first["wall_ms"];
+    let next = until(&mut second, |r| runs_unit(r) && r["usual_ms"] == *usual).await;
     until(&mut record, |r| waits(r, Some(1), place)).await;
     gate.open();
     until(&mut second, |r| r["status"] == "pass").await;
@@ -136,7 +139,7 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     assert_eq!(night["status"], "skipped");
     assert_eq!(night["trigger_skip"], "trigger-mismatch");
     let mut contracts = Contracts::open(&e.roots()).unwrap();
-    for r in [&queued, &running] {
+    for r in [&queued, &running, &next] {
         let errors = contracts.check("doc.tester.run.v2", r);
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -145,6 +148,8 @@ async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
     assert_eq!(ended["steps"][0]["status"], "pass");
     assert_eq!(ended["steps"][1], *night);
     assert!(ended["queue_position"].is_null() && ended["reason"].is_null());
+    // Neither of the two others ran just these tests.
+    assert!(ended["usual_ms"].is_null());
 
     w.drained().await;
     service.stop().await.unwrap();

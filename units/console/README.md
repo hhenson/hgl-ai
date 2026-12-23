@@ -1,12 +1,14 @@
 # Console
 
 One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-ai#3825).
-It only reads: no button, no route that writes, and no message sent for the page.
+Everybody who reaches it reads it. It sends one thing, the answer to a question, for an owner
+who signed in with a passkey.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
 - Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
   only the fields that it shows (`SOURCES` in `src/feed.rs`).
-- Commands: `hgl-ai console serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
+- Commands: `hgl-ai console serve`, `health`, `passkeys [remove ID]`,
+  `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
 
@@ -23,11 +25,13 @@ It only reads: no button, no route that writes, and no message sent for the page
   - Each account in short: its longest window, with a mark at the use that lasts until the
     reset at an even pace, the other windows, how many workers of open tasks are bound to
     it, and whether it is spent or is forecast to be.
+  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use.
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
-  and what came of it, and is found by its words. The page takes no answer: it does not know
-  yet who reads it (hgl-ai#3857, question 3).
+  and what came of it, and is found by its words. The login that gave it (`user`, `handle`)
+  is not in the page's data, since reading needs no sign-in. A signed-in reader answers an
+  open one on its card (below).
 - **Landed**: each day in the reader's zone, by project, with a link to the pull request.
 - **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
   first, each step with how long it took, what it waited for before, how it ended and what
@@ -38,7 +42,11 @@ It only reads: no button, no route that writes, and no message sent for the page
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. Of the steps
   that it runs, how many are done (`total_steps`). One that waits has its place in the line
-  of its host and the reason. Then each service on each host, as it was last stated.
+  of its host and the reason. Then each service on each host, as it was last stated. Then
+  each machine: all figures of its last sample, and CPU, memory and disk use over the time
+  that its document holds. A gap in a line is a time without a row. A machine whose last
+  sample is older than three times its `every_s` is silent: the page says since when, and
+  shows none of its figures of then as those of now.
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -62,6 +70,8 @@ Missing in the documents, asked for on hgl-ai#3825:
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
 - Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
+- How full the hub's store is. Doctor's `hub store` row has it (hgl-ai#3941), but no
+  document does, and doctor needs the hub's admin key.
 - `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
   installed it, and `units` holds only that it started, without the time.
 
@@ -80,10 +90,71 @@ change. A slow page is given the last of several changes. A beat comes where not
 ## Reach
 
 Plain HTTP on loopback, behind the TLS proxy of the private network, as v2's console without
-a certificate. **There is no sign-in yet: who reaches the proxy reads the page.** A request
+a certificate. **Who reaches the proxy reads the page, without a sign-in.** A request
 must name the console in `Host`, by `url` or its loopback address, so a page of another site
 cannot read it through a name of its own. All links in the page are relative, so the proxy
-may give it a path.
+may give it a path. A sign-in needs the root of an origin. The `port` is below 1024, or
+another login of the host could take it while the console is down and be given the cookies.
+
+## Sign-in
+
+A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
+`session_days`.
+
+- **A new device** is let in by GitHub, Sign in with Apple or Google, as in v2, each only if
+  it is set up, or by a passkey that is known already: sign in with the phone's, then "Add a
+  passkey for this device". That is offered for `pending_minutes` after such a sign-in, not
+  for the whole session. **No header of the network lets anyone in.**
+- **Only `users`** get in. One who is taken off the list is out at once. But a `users` with a
+  mistake in it is not taken, and the list before stays: look at the health check `settings`.
+- **A lost device:**
+  1. "Passkeys" in the page's header lists the user's own, each with when it was added and
+     last used. Remove the lost one, and any that was added since the loss. The one in use can
+     be removed only from another device.
+  2. The passkey and every sign-in that began with it are over at once, without a restart. So
+     they are when it is taken out of `passkeys.json` by hand.
+  3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them.
+
+  Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
+  the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
+- **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
+  `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
+  v2's own code wrote and a passkey in software; not with the owner's.
+- **A route that acts for the user** calls `signin::poster` first. It gives the user, or
+  refuses: not signed in, another page's request, or without the session's `csrf`. The page
+  sends with `send(path, said)` of `session.js`, which adds the token, and hears by
+  `onSession(act)` when a sign-in is known or has ended.
+- **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
+  `doc.console.session.<hash>`, without what the cookie holds, so a restart keeps them. A
+  sign-out is written to `dir` first, so it holds after a restart that the hub does not hear
+  of it before.
+- **The login:** who can read or write `dir` as the service, or change the host file, can sign
+  in as anyone. So the service belongs to a login **under which no agent runs**, which
+  `hgl-ai install console` sets up (`units/install`). The console cannot check that. It
+  refuses a `dir` or a file in it that group or others may open. While
+  the host file or its directory can be written by group or others, or belongs to a login other
+  than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
+- The cookies have names of their own, since v2's console on the same host name gets them too.
+- Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
+  what is missing.
+
+## The owner's answer
+
+`POST api/threads/<id>/answer`, for a session that a passkey opened (`signin::poster`). It is
+the one thing that the page sends: `req.owner.answer` to unit owner, which checks and records
+it. The card then shows the record.
+
+- **What was tapped is what is sent:** the option by its label, also the recommended one;
+  none of them; or the owner's own words. A note can go with the first two. An answer is
+  final, so choosing and sending are two steps.
+- **Under the handle, never the email,** since the record is read without a sign-in. A user
+  without a handle cannot answer.
+- **Once:** unit owner takes one answer to an open question. Each try is a request of its
+  own, so one that got no reply within `answer_seconds` is safe to send again.
+- **A failure stays on the card** with its reason, and what was written stays in the tab, also
+  over a sign-in.
+- **The right to send it** is in the contracts. The console's key has it once the console
+  has a login of its own (hgl-ai#3931). Until then each answer fails as "not sent".
 
 ## Settings
 
@@ -101,7 +172,37 @@ pr_url = "https://forge.example/owner/{repo}/pulls/{n}"       # optional
 [console.hub]
 url = "nats://hub.example"
 credential = "/path/to/console.nk"
+
+[console.sign_in]                                             # optional
+dir = "/path/to/private/directory"                            # made with 0700
+users = [{ email = "owner@example.com", handle = "Owner", github = "login" }]
+
+[console.sign_in.github]                                      # each provider is optional
+client_id = "ID"
+secret_file = "/path/to/github.secret"                        # 0600
+authorize_url = "https://github.example/authorize"
+token_url = "https://github.example/token"
+api_url = "https://api.github.example"
+
+[console.sign_in.apple]
+client_id = "com.example.console"
+team_id = "TEAM"
+key_id = "KEY"
+key_file = "/path/to/apple.p8"                                # 0600
+issuer = "https://apple.example"
+authorize_url = "https://apple.example/authorize"
+token_url = "https://apple.example/token"
+jwks_url = "https://apple.example/keys"
 ```
+
+A user is found by `github`, else by an email that GitHub has verified, and by `apple` or
+`google`, else by `email`. A provider sends the browser back to
+`<url>/auth/<github, apple or google>/callback`, which must be entered there. Its addresses
+are `https`, or on this host.
+`[console.sign_in.google]` has
+`client_id`, `secret_file` and Apple's last four. The providers' real addresses are the
+defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of its
+`token_url`, Google's that of its `authorize_url`.
 
 | `[console.tuning]` | Default | Range | |
 | --- | --- | --- | --- |
@@ -109,16 +210,41 @@ credential = "/path/to/console.nk"
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
+| `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+
+| `[console.sign_in]` | Default | Range | |
+| --- | --- | --- | --- |
+| `session_days` | 30 | 1 to 365 | How long a sign-in lasts; v2 has 7 |
+| `pending_minutes` | 10 | 1 to 60 | How long a started sign-in stays valid, and how long after one another passkey can be added |
+| `pending_most` | 1000 | 10 to 100000 | How many started sign-ins of a kind are kept; one more ends the oldest |
+| `provider_seconds` | 15 | 1 to 120 | How long a provider's answer is waited for |
+| `keys_hours` | 24 | 1 to 168 | How long a provider's signing keys are kept at most |
+| `keys_unstated_minutes` | 60 | 1 to 1440 | The same where the provider states no time |
+| `keys_again_seconds` | 60 | 1 to 3600 | Between two fetches for a signing key that is not among them |
+| `clock_leeway_seconds` | 60 | 0 to 300 | By how much a provider's clock may differ |
+| `apple_secret_seconds` | 300 | 60 to 3600 | How long a client secret made for Apple is valid |
 
 ## Source in v2
 
-Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`.
+Looked at `7e7fb5aa4897f95bbdd8ff064d8382f447ba4eeb`; the sign-in at
+`d49ccf71e86ca2f504d45e37093c7f5c6cd6c22e`.
 
 | From | To | Changed |
 | --- | --- | --- |
 | The headers and the embedded files of `crates/console/src/lib.rs` | `src/web.rs` | No route of an owner action |
 | The rule for `listen` in `crates/config/src/console.rs` | `src/settings.rs` | `port`: loopback alone, with no certificate of its own |
 | The tokens of `crates/console/web/src/index.css` | `web/app.css` | Dark by the browser's setting |
+| `crates/console/src/auth.rs` | `src/signin/auth.rs`, `store.rs` | The hub's clock and the settings in force; the files are opened once there are users, and the passkeys read at each use; a session ends with its passkey; a known passkey may add another |
+| `crates/console/src/jwt.rs` | `src/signin/jwt.rs` | Its times are settings |
+| `pages.rs`, `html.rs`, and `poster` and `session_info` of `api.rs` there | `src/signin/pages.rs` | The page is read without a sign-in; a set-up error names no path |
+| `restore` and `persist_loop` of `service.rs` there | `src/signin/keep.rs` | Sessions alone, as documents. A stop does not wait for a write under way, since a sign-out is kept in `dir` |
+| The users and providers of `crates/config/src/console.rs` | `src/signin/settings.rs` | No address and no file has a default |
+| `web/public/passkey.js`, `signin.css` there | `web/` | |
+| `crates/console/tests/signin.rs`, `tests/common/mod.rs` | `tests/signin.rs`, `tests/support/signin.rs` | |
+
+**Not taken of the sign-in:** the two earlier forms of an entry in `users`, without an email,
+which only old files have, with their test; and the two tests of the forge links in
+`/api/session`, which the page has from its settings.
 
 **Not taken:** `hub.ts`, `store.ts` and `tables.ts`, by which v2's page reads the hub's
 buckets itself with a viewer's key. v3 has no such key, and the documents already say what

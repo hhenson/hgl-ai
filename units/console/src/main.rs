@@ -1,10 +1,11 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
     sync::Arc,
 };
 
 use anyhow::{Context, Result};
-use hgl_ai_console::{service, settings::Live, way};
+use hgl_ai_console::{service, settings::Live, signin, way};
 use hgl_ai_kit::{UtcClock, command, hub::nats::NatsHub, settings};
 
 #[derive(serde::Deserialize)]
@@ -13,6 +14,36 @@ struct Settings {
 }
 
 struct Console;
+
+/// `passkeys` lists the devices that can sign in, `passkeys remove ID` takes one off. It
+/// needs no hub, and the service that runs no restart. It runs as the service's login, or
+/// as root, with the service's host file.
+fn passkeys(path: PathBuf, args: &[&str]) -> Result<command::Done> {
+    let dir = (Live::at(path).now().sign_in.dir)
+        .context("set dir in [console.sign_in] of the host file")?;
+    let (value, rows) = match args {
+        [] => {
+            let all = signin::passkeys(&dir)?;
+            (serde_json::to_value(&all)?, all)
+        }
+        ["remove", id] => {
+            let gone = signin::remove_passkey(&dir, id)?;
+            (serde_json::to_value(&gone)?, vec![gone])
+        }
+        _ => {
+            return Err(command::Usage("usage: hgl-ai console passkeys [remove ID]".into()).into());
+        }
+    };
+    let text = rows.iter().map(|p| {
+        let used = p.last_used.as_deref().unwrap_or("never");
+        let gone = if args.is_empty() { "" } else { "removed " };
+        format!(
+            "{gone}{}  {}  added {}  last used {used}\n",
+            p.id, p.user, p.added_at
+        )
+    });
+    Ok(command::Done::new(value, text.collect::<String>()))
+}
 
 impl command::Command for Console {
     fn unit(&self) -> &str {
@@ -28,14 +59,15 @@ impl command::Command for Console {
         let args = args.strip_prefix(&["console"]).unwrap_or(&args);
         // A way out is read whole before the hub is reached, and its list needs no hub.
         let order = match args {
-            ["override", ..] if ctx.request.is_some() => {
-                return Err(command::Usage("override takes no --request".into()).into());
+            [word @ ("override" | "passkeys"), ..] if ctx.request.is_some() => {
+                return Err(command::Usage(format!("{word} takes no --request")).into());
             }
+            ["passkeys", rest @ ..] => return passkeys(ctx.host_file()?, rest),
             ["override"] => return Ok(way::list()),
             ["override", rest @ ..] => Some(way::parse(rest)?),
             [] | ["serve"] => None,
             _ => {
-                let text = "usage: hgl-ai console serve | health | override";
+                let text = "usage: hgl-ai console serve | health | passkeys | override";
                 return Err(command::Usage(text.into()).into());
             }
         };

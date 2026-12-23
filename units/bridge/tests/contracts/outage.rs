@@ -316,6 +316,36 @@ async fn an_outage_longer_than_the_lease_ends_a_served_bridge() {
     assert_eq!(hgl_ai_kit::command::exit_code_for(&ended), 10, "{ended:#}");
 }
 
+/// The service's own calls wait for the hub beside the loop's, such as those of a
+/// request that came in time. The reason names the refresh that was overdue, not them.
+#[tokio::test(start_paused = true)]
+async fn the_reason_of_an_outage_is_the_seats_own_call() {
+    let mut h = H::new(json!([hold()])).await;
+    let hub = Away::new(&h, false);
+    let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(Bridge::serve(
+        Arc::new(hub.clone()),
+        h.opts.clone(),
+        h.p.clock.now(),
+        async { stopped.await.unwrap() },
+    ));
+    h.state("held", Some(0)).await;
+    hub.at(|point, value| point == SEAT && value.is_object());
+    h.beat();
+    hub.fails(1).await;
+    h.p.ask("bridge", "run", cancel("none", "desk")).unwrap();
+    // No time has passed since the refresh failed, so this is the request's.
+    hub.fails(2).await;
+    hub.stays(&h, 58).await;
+    h.p.clock.advance(chrono::Duration::seconds(2));
+    let ended = served.await.unwrap().unwrap_err();
+    let ended = format!("{ended:#}");
+    assert!(
+        ended.contains("seat lease refresh overdue") && ended.contains(SEAT),
+        "{ended}"
+    );
+}
+
 /// A stop does not wait for a hub that is away: the loop gives its call up,
 /// and the served bridge ends before the lease does.
 #[tokio::test(start_paused = true)]

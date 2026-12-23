@@ -191,3 +191,61 @@ fn stopped_removal_restores_the_record_and_checks_cleanliness_again() {
     assert_eq!(read_task(&f.dir).unwrap().start, f.file.start);
     f.script.done();
 }
+
+/// A v3 task tree with its record, as a listing finds it.
+fn place(trees: &Trees, issue: u64) -> PathBuf {
+    let file: TaskFile = serde_json::from_value(serde_json::json!({"repo":"demo","issue":issue,
+        "base":"main","start":"a".repeat(40),"created_at":"start"}))
+    .unwrap();
+    let dir = trees
+        .layout
+        .task_dir(&Seat::default(), &file.task(), false)
+        .unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    write_task(&dir, &file).unwrap();
+    dir
+}
+
+#[test]
+fn a_listing_states_the_size_of_each_build_directory() {
+    let f = fixture();
+    let built = place(&f.trees, 1);
+    std::fs::create_dir_all(built.join("build/deep")).unwrap();
+    std::fs::write(built.join("build/deep/out"), "12345").unwrap();
+    place(&f.trees, 2);
+    let linked = place(&f.trees, 3);
+    std::os::unix::fs::symlink(built.join("build"), linked.join("build")).unwrap();
+    let rows = f.trees.rows_measured(None, tree_sizes).unwrap();
+    let built_of = |key: &str| {
+        let rows = rows.as_array().unwrap();
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        assert!(row["size_bytes"].as_u64().unwrap() > 0, "{row}");
+        row.get("build_bytes").cloned()
+    };
+    assert_eq!(built_of("test=demo=1"), Some(5.into()));
+    assert_eq!(built_of("test=demo=2"), Some(serde_json::Value::Null));
+    assert_eq!(built_of("test=demo=3"), Some(serde_json::Value::Null));
+}
+
+#[test]
+fn a_tree_gone_by_the_end_of_its_measure_has_no_row() {
+    let f = fixture();
+    let gone = place(&f.trees, 1);
+    let kept = place(&f.trees, 2);
+    let rows = f
+        .trees
+        .rows_measured(None, |dir| {
+            if dir == gone {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+            tree_sizes(dir)
+        })
+        .unwrap();
+    let paths: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| PathBuf::from(r["path"].as_str().unwrap()))
+        .collect();
+    assert!(!paths.contains(&gone) && paths.contains(&kept), "{paths:?}");
+}

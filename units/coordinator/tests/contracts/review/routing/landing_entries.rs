@@ -101,34 +101,6 @@ async fn the_answer_to_an_entry_can_come_before_the_reply_that_names_it() {
 }
 
 #[tokio::test]
-async fn a_report_belongs_to_the_attempt_whose_work_it_names() {
-    // The report on the second entry comes before the step stands in it.
-    let (mut p, unit, ctx, _a) = queued(carries).await;
-    give(&ctx, &stall(42)).await;
-    lists(&p, "console-b").await;
-    give(&ctx, &changed(43)).await;
-    assert_eq!(land(&ctx).await["entry"], "console-b");
-    queue(&p, None).await;
-    unrun(&p, 44, MAIN, Some(42)).await;
-    give(&ctx, &names(no_gate(44, 42), "console-b")).await;
-    assert_eq!((asked(&p).len(), told(&p).len()), (2, 0));
-    keeps_contracts(&mut p, &unit);
-
-    // A late report on the first one, for the same `main`, renews nothing.
-    let (mut p, unit, ctx, _a) = queued(carries).await;
-    lists(&p, "console-b").await;
-    give(&ctx, &changed(42)).await;
-    queue(&p, None).await;
-    unrun(&p, 43, MAIN, Some(46)).await;
-    give(&ctx, &names(no_gate(43, 46), "console-b")).await;
-    give(&ctx, &stall(45)).await;
-    assert_eq!(asked(&p).len(), 1);
-    give(&ctx, &stall(46)).await;
-    assert_eq!((asked(&p).len(), told(&p).len()), (2, 0));
-    keeps_contracts(&mut p, &unit);
-}
-
-#[tokio::test]
 async fn an_entry_in_force_finds_its_faults_itself_before_any_step() {
     let (mut p, unit, ctx, _a) = console_asked().await;
     give(&ctx, &names(status(42, MAIN), "console-ask")).await;

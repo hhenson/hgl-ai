@@ -535,10 +535,7 @@ mod tests {
         hgl_ai_kit::clock::ScriptedClock,
     ) {
         let (hub, clock) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let mut layout: Value =
-            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
-        layout["per_host"] = true.into();
-        hub.rights(&layout);
+        hub.rights(&crate::rights(true));
         (hub, clock)
     }
     #[cfg(feature = "integration")]
@@ -642,7 +639,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_the_service_user_can_write_local_controls() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        hub.rights(&toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap());
+        hub.rights(&crate::rights(false));
         let builder = hub.connect("builder");
         let key = "doc.builder.control.host-a";
         let denied = control(&hub.connect("operator"), "host-a", "drain")
@@ -669,10 +666,7 @@ mod tests {
     async fn operator_requests_are_addressed_before_publication() {
         use futures::FutureExt;
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let mut layout: Value =
-            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
-        layout["per_host"] = true.into();
-        hub.rights(&layout);
+        hub.rights(&crate::rights(true));
         hub.only("req.builder.override", &["operator"]);
         let builder = hub.connect("builder.host-a");
         let op = hub.connect("operator");
@@ -745,10 +739,7 @@ mod tests {
     #[tokio::test]
     async fn a_builder_that_is_down_is_retired_from_another_host() {
         let (hub, _) = hgl_ai_kit::hub::memory::MemoryHub::scripted();
-        let mut layout: Value =
-            toml::from_str(include_str!("../../../contracts/builder/hub.toml")).unwrap();
-        layout["per_host"] = true.into();
-        hub.rights(&layout);
+        hub.rights(&crate::rights(true));
         let cfg: Settings = serde_json::from_value(json!({"host":"host-b","root":"r","tree":"t",
             "checks":"c","toolchain":"x","contracts":"c",
             "peers":{"host-a":{"platform":"linux","arch":"x86_64"}}}))

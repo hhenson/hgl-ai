@@ -25,7 +25,7 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
         r.reached("before", &mut push);
         match what {
             "freeze" => change(&forge.hub, "rules", RULES).await,
-            "replaced" => change(&forge.hub, "builder", BUILD).await,
+            "replaced" => change(&forge.hub, &builder(), BUILD).await,
             "thread" => {
                 let h = forge.hub.connect("owner", Arc::new(UtcClock)).await;
                 let h = h.unwrap();
@@ -33,7 +33,7 @@ async fn a_hub_change_before_the_receivers_read_refuses_both_refs() {
                     .await
                     .unwrap();
             }
-            "event" => event(&forge.hub, "builder", "evt.builder.built").await,
+            "event" => event(&forge.hub, &builder(), "evt.builder.built").await,
             _ => write(&forge.path("landing.toml"), "tier = 3\n", 0o600),
         }
         r.open("before");
@@ -84,9 +84,9 @@ fn ok_output(push: Child) {
 #[tokio::test]
 async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
     let forge = Forge::start().await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    // Bound to the end of the test, so that nobody else gets the port, and not listening.
+    let away = tokio::net::TcpSocket::new_v4().unwrap();
+    away.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     // It takes connections and never says a word.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for (n, (what, why)) in [
@@ -107,7 +107,7 @@ async fn an_absent_hub_or_a_late_check_refuses_both_refs() {
         let settings = std::fs::read_to_string(&file).unwrap();
         let hub = |port| settings.replace(forge.hub.url(), &format!("nats://127.0.0.1:{port}"));
         match what {
-            "away" => write(&file, &hub(port), 0o600),
+            "away" => write(&file, &hub(away.local_addr().unwrap().port()), 0o600),
             "silent" => {
                 write(&file, &hub(silent.local_addr().unwrap().port()), 0o600);
                 r.set("hub_wait = \"1s\"");
@@ -150,7 +150,7 @@ async fn an_acknowledged_write_is_always_seen_under_load() {
     let stop = Arc::new(AtomicBool::new(false));
     let mut load = Vec::new();
     for n in 0..4 {
-        let h = hub.connect("builder", Arc::new(UtcClock)).await.unwrap();
+        let h = hub.connect(&builder(), Arc::new(UtcClock)).await.unwrap();
         let stop = stop.clone();
         load.push(tokio::spawn(async move {
             let doc = format!("doc.builder.build.20261222-130000-ab000{n}");
@@ -226,7 +226,7 @@ async fn a_place_that_retention_has_passed_is_refused() {
         .await
         .unwrap();
     // The event that would refuse the attempt has aged out too.
-    event(&hub, "builder", "evt.builder.built").await;
+    event(&hub, &builder(), "evt.builder.built").await;
     event(&hub, "bridge.host-a", "evt.bridge.turn").await;
     events.purge().sequence(next + 1).await.unwrap();
     let err = reader.unchanged(&[bound]).await.unwrap_err().to_string();
@@ -243,7 +243,7 @@ async fn a_stream_made_again_is_refused_at_any_sequence() {
     let reader = Reader::connect(hub.url(), hub.credential("receiver"))
         .await
         .unwrap();
-    event(&hub, "builder", "evt.builder.built").await;
+    event(&hub, &builder(), "evt.builder.built").await;
     let bound = now(&hub, "EVT", "evt.builder.>").await;
     let old = hub.admin().get_stream("EVT").await.unwrap();
     let config = old.cached_info().config.clone();
@@ -301,8 +301,8 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
         hub.iter().find(find).unwrap().clone()
     };
     event(&forge.hub, "bridge.host-a", "evt.bridge.seat").await;
-    event(&forge.hub, "builder", "evt.builder.built").await;
-    event(&forge.hub, "builder", "evt.builder.built").await;
+    event(&forge.hub, &builder(), "evt.builder.built").await;
+    event(&forge.hub, &builder(), "evt.builder.built").await;
     let said = refused(r.landing(&r.mark_with(&r.mark, &old)));
     assert_eq!(said.nonce.as_ref(), Some(&old.nonce));
     let at = events(&old);
@@ -314,7 +314,7 @@ async fn a_refusal_states_the_attempt_and_the_place_that_the_hub_passed() {
     r.arm("before");
     let mut push = Repo::spawn(&mut r.landing(&r.mark_with(&r.mark, &late)));
     r.reached("before", &mut push);
-    event(&forge.hub, "builder", "evt.builder.built").await;
+    event(&forge.hub, &builder(), "evt.builder.built").await;
     r.open("before");
     let out = push.wait_with_output().unwrap();
     assert!(!out.status.success());

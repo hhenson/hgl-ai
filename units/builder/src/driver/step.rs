@@ -37,6 +37,8 @@ pub(super) struct Completion {
     pub summary: StepSummary,
     pub parsed: Parsed,
     pub unreachable: bool,
+    /// The command passed, and an artifact of it was left out. Another run changes nothing.
+    pub left_out: bool,
 }
 
 impl Completion {
@@ -329,6 +331,7 @@ impl StepContext<'_> {
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
+            || first.left_out
             || cancel.is_cancelled()
         {
             return first;
@@ -412,6 +415,7 @@ impl StepContext<'_> {
                     },
                     parsed: first.parsed,
                     unreachable: false,
+                    left_out: false,
                 };
             }
             for path in &mut failed.artifacts {
@@ -477,6 +481,7 @@ impl StepContext<'_> {
                 summary: st,
                 parsed: Parsed::default(),
                 unreachable: true,
+                left_out: false,
             };
         }
         st.exit = r.exit;
@@ -517,18 +522,23 @@ impl StepContext<'_> {
         };
         // Artifacts, then the parse (which may read XML reports among them).
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut left_out = false;
         if !step.artifacts.is_empty() {
             let dest = log_dir.join("artifacts").join(&step.name);
             let mut spent = crate::exec::Spent::default();
+            let mut all = crate::exec::Collected::default();
+            let limit = self.opts.artifact_limit.get();
             let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
                 let target = crate::exec::ArtifactTarget {
                     dir: &dest,
                     kept,
                     spent: &mut spent,
                     seen,
+                    limit,
                 };
-                let files = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
-                let named = files.into_iter().map(|p| {
+                let got = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
+                all.also(got.left_out);
+                let named = got.files.into_iter().map(|p| {
                     let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
                     (rel, p)
                 });
@@ -550,6 +560,20 @@ impl StepContext<'_> {
                 let mut written = versions.difference(&earlier).cloned().collect();
                 let left = collect(&mut written, &kept).into_iter().map(|(rel, _)| rel);
                 st.artifacts.extend(left);
+            }
+            // The next unit to need the file could not tell why it is not there. A step
+            // that has failed says so too, beside its own reason.
+            if let Some(why) = all.why()
+                && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
+            {
+                left_out = st.status == StepStatus::Pass;
+                st.status = StepStatus::Fail;
+                let own = st
+                    .reason
+                    .take()
+                    .map(|r| format!("{r}; "))
+                    .unwrap_or_default();
+                st.reason = Some(own + &why);
             }
         }
         let bytes = read_log(&log);
@@ -578,6 +602,7 @@ impl StepContext<'_> {
             summary: st,
             parsed,
             unreachable: false,
+            left_out,
         }
     }
 }

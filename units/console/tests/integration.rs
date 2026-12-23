@@ -24,6 +24,10 @@ use serde_json::{Map, Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "integration/answer.rs"]
+mod answer;
+#[path = "integration/signin.rs"]
+mod signin;
 
 const GUARD: Duration = Duration::from_secs(60);
 
@@ -141,7 +145,15 @@ impl Page {
 #[tokio::test]
 async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let units = [
-        "console", "state", "rules", "builder", "tester", "deploy", "usage", "owner",
+        "console",
+        "state",
+        "rules",
+        "builder",
+        "tester",
+        "deploy",
+        "usage",
+        "owner",
+        "bridge.host-a",
     ];
     let live = LaidOut::start(&layout(), &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
@@ -176,14 +188,29 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
         ("doc.usage.account", "doc.usage.account.v1"),
+        ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
     ] {
-        let unit = of.split('.').nth(1).unwrap();
+        // The bridge has an identity for each host.
+        let unit = match of.split('.').nth(1).unwrap() {
+            "bridge" => "bridge.host-a",
+            unit => unit,
+        };
         let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
         let before = others.len();
-        for (file, doc) in examples(contract) {
+        for (file, mut doc) in examples(contract) {
             let name = format!("{of}.{file}");
             hub.doc_create(&name, doc.clone()).await.unwrap();
+            // Of a question's thread the page is not given who answered.
+            if contract == "doc.owner.thread.v1" {
+                let said = doc["messages"].as_array_mut().into_iter().flatten();
+                for said in said.filter_map(Value::as_object_mut) {
+                    said.retain(|field, _| field != "user" && field != "handle");
+                }
+                if let Some(answer) = doc.get_mut("answer").and_then(Value::as_object_mut) {
+                    answer.retain(|field, _| field != "user" && field != "handle");
+                }
+            }
             // Of a thread only the title is shown.
             if contract == "doc.state.thread.v2" {
                 if let Some(title) = doc["issue_text"].get("title") {

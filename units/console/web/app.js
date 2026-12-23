@@ -1,4 +1,5 @@
 import * as model from "./model.js";
+import { canSignIn, onSession, send, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -175,8 +176,72 @@ function statusView({ active, queue }, day, open) {
       persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null));
 }
 
-/** One question as a card. It takes no answer: the page does not know yet who reads it. */
+/** What the reader has chosen and written, by question. It outlives a sign-in in this tab. */
+const drafts = JSON.parse(sessionStorage.getItem("drafts") ?? "{}");
+function drafted(id, change) {
+  if (change) drafts[id] = { ...drafts[id], ...change };
+  else delete drafts[id];
+  sessionStorage.setItem("drafts", JSON.stringify(drafts));
+}
+/** What became of the last try, by question: `busy`, or `why` it failed. */
+const tries = new Map();
+
+const pick = (q, value, ...says) => {
+  const id = `${value} ${q.id}`.replaceAll(" ", "-");
+  return h("label", { for: id }, h("input", { type: "radio", id, name: q.id, value, "data-draft": q.id, "data-field": "choice", checked: drafts[q.id]?.choice === value ? "" : null }), " ", ...says);
+};
+
+/** Its text is a property and not in the markup, so writing does not draw the page again. */
+function field(q, name, label) {
+  const box = h("textarea", { id: `${name}-${q.id}`, rows: "2", "data-draft": q.id, "data-field": name });
+  box.value = drafts[q.id]?.[name] ?? "";
+  return h("label", { class: "field" }, label, box);
+}
+
+/** The end of an open question's card: the button, or how it is answered without one. */
+function answering(q) {
+  const { busy, why } = tries.get(q.id) ?? {};
+  const failed = why ? h("p", { class: "failed", role: "alert" }, "▲ ", why) : null;
+  if (!signedIn()) {
+    return h("div", { class: "answer quiet" }, failed, canSignIn() ? [h("a", { href: "signin" }, "Sign in"), " to answer it here."]
+      : h("small", null, "This page cannot take an answer: no sign-in is set up. Give it to the operator with the question's name, ", h("code", null, q.id), "."));
+  }
+  const { choice } = drafts[q.id] ?? {};
+  const { says } = model.reply(q, drafts[q.id]);
+  return h("div", { class: "answer" },
+    choice === "other" ? field(q, "text", "Your answer") : choice ? field(q, "note", "A note with it, if you like") : null,
+    h("button", { type: "button", id: `send-${q.id}`, "data-send": q.id, disabled: busy ? "" : null }, busy ? "Sending…" : says ? `Send: ${says}` : "Send"),
+    " ", h("small", null, "It cannot be taken back."), failed);
+}
+
+async function reply(id) {
+  const q = model.questions(state.docs, state.status).open.find((x) => x.id === id);
+  if (!q || tries.get(id)?.busy) return;
+  const { send: said, why } = model.reply(q, drafts[id]);
+  const ended = (what) => { tries.set(id, what); draw(); };
+  if (why) return ended({ why });
+  const out = { why: "You are no longer signed in. What you wrote is kept in this tab." };
+  if (!signedIn()) return ended(out);
+  ended({ busy: true });
+  try {
+    await send(`api/threads/${id}/answer`, said);
+    // The button stays off until the question's own record says that it is answered.
+    drafted(id);
+    state.answered = { id, asks: q.asks };
+    draw();
+  } catch (e) {
+    if (e.status === 401) ended(out);
+    else if (e.status) ended({ why: e.message });
+    else ended({ why: `The console did not reply, so it is not known whether your answer was recorded (${e.message}). If this card stays open, send it again.` });
+  }
+}
+
+/** One question as a card. A signed-in reader answers an open one on it. */
 function questionCard(q) {
+  const mine = q.open && signedIn();
+  const says = (o) => [h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
+    o.consequence ? h("span", { class: "more" }, prose(o.consequence)) : null,
+    o.best && q.reason ? h("span", { class: "more quiet" }, "Why: ", prose(q.reason)) : null];
   const tags = [q.priority && q.priority.toUpperCase(), `asked ${model.when(q.since, now())}`, `by ${q.seat}`].filter(Boolean).join(", ");
   return h("article", { class: `card ask${q.open ? " open" : ""}` },
     h("p", { class: "tags" }, q.open ? h("b", null, "● Question for you") : null, " ", h("small", null, tags)),
@@ -186,17 +251,20 @@ function questionCard(q) {
     rich(q.context),
     q.example ? [h("p", { class: "quiet" }, "For example"), h("div", { class: "example" }, rich(q.example))] : null,
     q.options.length ? h("ul", { class: "options" }, q.options.map((o) =>
-      h("li", { class: o.best ? "best" : null }, h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
-        o.consequence ? h("div", null, prose(o.consequence)) : null,
-        o.best && q.reason ? h("div", { class: "quiet" }, "Why: ", prose(q.reason)) : null))) : null,
+      h("li", { class: o.best ? "best" : null }, mine ? pick(q, `option ${o.label}`, says(o)) : says(o)))) : null,
+    mine ? h("ul", { class: "options" }, q.options.length ? h("li", null, pick(q, "reject", "None of these")) : null, h("li", null, pick(q, "other", "Something else"))) : null,
     q.answer ? h("p", null, h("b", null, "Your answer: "), prose(q.answer)) : null,
     q.became.length ? h("ol", { class: "became" }, q.became.map((b) => h("li", { class: b.bad ? "bad" : null }, b.bad ? "▲ " : "", prose(b.says), b.at === null ? "" : h("small", null, ` ${clock(b.at)}`)))) : null,
     q.ended ? h("p", null, h("b", null, q.ended)) : null,
     q.messages.length ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
       q.older ? h("p", { class: "quiet" }, `${q.older} older not shown.`) : null,
       h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
-    q.open ? h("p", { class: "quiet" }, h("small", null, "This page cannot take an answer yet. Give it to the operator with the question's name, ", h("code", null, q.id), ".")) : null);
+    q.open ? answering(q) : null);
 }
+
+/** An answered card leaves the first screen, so that says where it went. */
+const answeredNote = () =>
+  state.answered ? h("p", { class: "quiet", role: "status" }, "✓ Your answer is recorded: ", prose(state.answered.asks), " ", h("a", { href: "#questions" }, "What comes of it")) : null;
 
 function questionsView() {
   const { open, over } = model.questions(state.docs, state.status);
@@ -227,6 +295,71 @@ function allowancesView() {
   const all = model.allowances(state.docs, now());
   return h("section", { class: "late" }, h("h2", null, "AI accounts ", h("small", null, "the line marks the use that lasts until the reset ", h("a", { href: "#accounts" }, "all windows"))),
     all.length ? h("ul", { class: "strip" }, all.map(allowance)) : h("p", { class: "empty card" }, "No account has been read."));
+}
+
+const LINE = document.createElement("template");
+LINE.innerHTML = `<svg class="line" viewBox="0 0 100 32" preserveAspectRatio="none" role="img"><path class="grid" d="M0 1H100M0 31H100"/><path class="past"/></svg>`;
+
+const share = (x) => `${Math.round(x)}%`;
+const at = ({ at, share: x }) => `${share(x)}, ${clock(at)}`;
+
+/** The past of one figure, 0 to 100 percent. What the pointer is on is said below it. */
+function line(host, { id, name, pieces, points, most }) {
+  const [from, to] = [points[0].at, points.at(-1).at];
+  const e = LINE.content.firstElementChild.cloneNode(true);
+  const place = (p) => `${((100 * (p.at - from)) / (to - from)).toFixed(1)} ${(31 - 0.3 * p.share).toFixed(1)}`;
+  e.querySelector(".past").setAttribute("d", pieces.map((x) => `M${x.map(place).join("L")}${x.length > 1 ? "" : "h.4"}`).join(""));
+  const says = `highest ${at(most)}`;
+  e.setAttribute("aria-label", `${name} of ${host} since ${clock(from)}, ${says}`);
+  e.dataset.line = `${host} ${id}`;
+  return h("div", { class: "past" }, h("div", { class: "ends" }, h("b", null, name), h("small", { "data-says": says }, says)), e,
+    h("div", { class: "ends" }, h("small", null, clock(from)), h("small", null, clock(to))));
+}
+document.addEventListener("pointermove", (e) => {
+  const on = e.target.closest?.(".line");
+  for (const says of document.querySelectorAll("[data-says]")) {
+    if (!on?.parentElement.contains(says) && says.textContent !== says.dataset.says) says.textContent = says.dataset.says;
+  }
+  if (!on) return;
+  const [host, id] = on.dataset.line.split(" ");
+  const found = model.machines(state.docs, now()).find((m) => m.host === host)?.past.find((p) => p.id === id);
+  if (!found) return;
+  const { left, width } = on.getBoundingClientRect();
+  on.parentElement.querySelector("[data-says]").textContent = at(model.nearest(found.points, (e.clientX - left) / width));
+});
+
+const silence = (m) => h("small", { class: "warn" }, `▲ Silent since ${clock(m.at)}`);
+
+const machine = (m) => {
+  const figure = (name, x) => x ? h("div", null, h("div", { class: "ends" }, h("small", null, name, x.says ? ` ${x.says}` : ""), h("span", null, share(x.share))), bar(x.share, null, false)) : null;
+  const figures = [figure("CPU", m.cpu), figure("Memory", m.memory), figure("Disk", m.disk)].filter(Boolean);
+  return h("li", { class: "card" }, h("b", null, m.host),
+    m.silent ? silence(m) : figures.length ? figures : h("small", null, "It states no figure."));
+};
+
+function machinesView() {
+  const all = model.machines(state.docs, now());
+  return h("section", { class: "late" }, h("h2", null, "Machines ", h("small", null, all.length ? h("a", { href: "#health" }, "all figures, and the past") : "")),
+    all.length ? h("ul", { class: "strip" }, all.map(machine)) : h("p", { class: "empty card" }, "No machine has stated its load."));
+}
+
+const machineRow = (m) => {
+  const figure = (label, x) => cell(label, null, x ? [share(x.share), x.says ? h("small", null, x.says) : null] : m.silent ? "" : h("span", { class: "quiet" }, "not stated"));
+  return h("tr", null,
+    cell("", null, m.host, m.silent ? silence(m) : null),
+    figure("CPU", m.cpu), figure("memory", m.memory), figure("disk", m.disk),
+    cell("disk busy", null, m.busy ? share(m.busy.share) : "", m.rate ? h("small", null, m.rate) : null),
+    cell("load of 1, 5, 15 min", null, m.loads),
+    cell("read", { class: "nowrap" }, clock(m.at)));
+};
+
+function loadView() {
+  const all = model.machines(state.docs, now());
+  return h("section", null, h("h2", null, "Machines"),
+    all.length ? table(["Machine", "CPU", "Memory", "Disk", "Disk busy", "Load of 1, 5, 15 min", "Read"], all.map(machineRow), "machines")
+      : h("p", { class: "empty card" }, "No machine has stated its load."),
+    all.filter((m) => m.past.length).map((m) => h("div", { class: "pasts" }, h("h3", null, m.host, " ", h("small", null, "each line from 0 to 100%")),
+      h("div", { class: "strip" }, m.past.map((x) => line(m.host, x))))));
 }
 
 const MOST = 5;
@@ -262,6 +395,7 @@ function tasksView() {
   const { open } = model.questions(state.docs, state.status);
   const status = statusView(all, day, open);
   return [
+    answeredNote(),
     open.length ? h("div", { class: "beside even" }, status, h("section", null, questionCard(open[0]),
       open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null)) : status,
     h("div", { class: "beside" },
@@ -276,6 +410,7 @@ function tasksView() {
           : h("p", { class: "empty card" }, "The queue is empty."),
         unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
     allowancesView(),
+    machinesView(),
     h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
       day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];
@@ -416,6 +551,7 @@ function healthView() {
       services.length ? table(["Service", "Host", "Last said", "Started", "Version"], services.map(serviceRow), "services")
         : h("p", { class: "empty card" }, "No service has said that it started."),
       h("p", { class: "quiet" }, "This is what was last said of each service. No document says yet whether it runs now.")),
+    loadView(),
   ];
 }
 
@@ -455,10 +591,12 @@ function view(hash) {
 
 let drawn = "";
 let pending = false;
+let composing = false;
 
 /** Draw once for a burst of changes, and only what is not there already. */
 function draw() {
-  if (pending) return;
+  // What is being composed with an input method would be lost.
+  if (pending || composing) return;
   pending = true;
   requestAnimationFrame(() => {
     pending = false;
@@ -484,23 +622,34 @@ function draw() {
     drawn = next.outerHTML;
     // The link that has the focus keeps it.
     const focus = document.activeElement?.getAttribute("href");
-    const typing = document.activeElement?.id === "words" ? document.activeElement.selectionStart : null;
+    const { id: at, selectionStart: from, selectionEnd: to } = document.activeElement ?? {};
     const main = document.getElementById("main");
     main.replaceChildren(...next.childNodes);
-    if (typing !== null) {
-      const words = document.getElementById("words");
-      words?.focus({ preventScroll: true });
-      words?.setSelectionRange(typing, typing);
-    }
+    const same = at ? main.querySelector(`#${CSS.escape(at)}`) : null;
+    same?.focus({ preventScroll: true });
+    if (typeof from === "number") same?.setSelectionRange(from, to);
     if (focus) main.querySelector(`a[href="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   });
 }
 
 document.addEventListener("input", (e) => {
+  const { draft, field } = e.target.dataset;
+  if (draft) {
+    drafted(draft, { [field]: e.target.value });
+    if (field === "choice") { tries.delete(draft); draw(); }
+  }
   if (e.target.id !== "words") return;
   state.words = e.target.value;
   draw();
 });
+document.addEventListener("click", (e) => {
+  const id = e.target.dataset?.send;
+  if (id) reply(id);
+});
+onSession(draw);
+for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
+  document.addEventListener(name, () => { composing = on; draw(); });
+}
 window.addEventListener("hashchange", () => {
   draw();
   if ((!location.hash || VIEWS[location.hash] || location.hash.startsWith("#task/"))) window.scrollTo(0, 0);

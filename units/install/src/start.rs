@@ -1,5 +1,8 @@
 //! Start staged services and wait for each one's own health report.
-use crate::{client::Host, hub};
+use crate::{
+    client::{Host, Settings},
+    hub,
+};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, UtcClock, hub::nats::NatsHub, testing::layout::Layout, way::Level};
 use std::{sync::Arc, time::Duration};
@@ -83,15 +86,44 @@ pub async fn run(
         );
     }
     let layout = hub::contracts()?;
-    let (keys, _, _) = host.audit(&settings)?;
-    let (_, js) = keys.admin(&settings.endpoint).await?;
-    let operator = keys
-        .users
-        .iter()
-        .find(|k| k.identity == layout.operator)
-        .context("missing operator")?;
-    let client = NatsHub::connect_with(&settings.endpoint, operator, Arc::new(UtcClock)).await?;
+    let (js, client) = operator(host, &settings).await?;
     each(&js, &client, &layout, &settings.host, names, wait, control).await
+}
+
+/// The connections of the administrator and of the operator to this host's hub.
+pub async fn operator(
+    host: &Host,
+    settings: &Settings,
+) -> Result<(async_nats::jetstream::Context, NatsHub)> {
+    let (keys, _, _) = host.audit(settings)?;
+    let (_, js) = keys.admin(&settings.endpoint).await?;
+    let id = hub::contracts()?.operator;
+    let operator = keys.users.iter().find(|k| k.identity == id);
+    let operator = operator.context("missing operator")?;
+    let client = NatsHub::connect_with(&settings.endpoint, operator, Arc::new(UtcClock)).await?;
+    Ok((js, client))
+}
+
+/// Wait for a started service's own report, and name what is not ready in it.
+pub async fn healthy(
+    client: &dyn Hub,
+    name: &str,
+    at: Option<&str>,
+    wait: Duration,
+    log: &str,
+) -> Result<()> {
+    let checks = crate::doctor::service_within(client, name, at, wait)
+        .await
+        .with_context(|| {
+            format!(
+                "{name} was started but gave no health report within {}s. Its log is {log}",
+                wait.as_secs()
+            )
+        })?;
+    for check in checks.iter().filter(|c| c.level != Level::Ok) {
+        report!("  not ready yet: {}", check.line());
+    }
+    Ok(())
 }
 
 async fn each(
@@ -116,22 +148,12 @@ async fn each(
         }
         let unit = layout.units.iter().find(|u| u.unit == *name);
         let at = unit.is_some_and(|u| u.per_host).then_some(host);
-        let checks = crate::doctor::service_within(client, name, at, wait)
-            .await
-            .with_context(|| {
-                format!(
-                    "{name} was started but gave no health report within {}s. Its log is \
-                     .local/state/hgl-v3/logs/{name}.log",
-                    wait.as_secs()
-                )
-            })?;
+        let log = format!(".local/state/hgl-v3/logs/{name}.log");
+        healthy(client, name, at, wait, &log).await?;
         report!(
             "{name} {}",
             if runs { "already runs" } else { "is started" }
         );
-        for check in checks.iter().filter(|c| c.level != Level::Ok) {
-            report!("  not ready yet: {}", check.line());
-        }
     }
     Ok(())
 }

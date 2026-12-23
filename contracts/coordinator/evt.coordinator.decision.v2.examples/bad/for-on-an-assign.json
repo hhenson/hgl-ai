@@ -1,0 +1,33 @@
+{
+  "env": {
+    "id": "bad-3888-for-on-an-assign",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261218T172001Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "hgl-ai",
+      "issue": 2399
+    }
+  },
+  "body": {
+    "trigger": 87990,
+    "candidates": [
+      "impl-2",
+      "impl-3"
+    ],
+    "state": "applied",
+    "to": "impl-2",
+    "rule": "queue-assign",
+    "action": "assign",
+    "reason": "first in the queue; free implementor with the capability",
+    "for": "room",
+    "note": {
+      "stream": "NOTE",
+      "seq": 88010,
+      "id": "coordinator-20261218T172000Z-assign-2399",
+      "time": "20261218T172000Z",
+      "class": "complex"
+    }
+  }
+}

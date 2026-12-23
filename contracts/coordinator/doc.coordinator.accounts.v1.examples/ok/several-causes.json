@@ -1,0 +1,94 @@
+{
+  "at": "20261223T130000Z",
+  "accounts": {
+    "claude-c": {
+      "host": "build-1",
+      "runtime": "claude",
+      "usage": "claude.789abcdef012",
+      "open": false,
+      "cause": "spent",
+      "until": "20261223T180000Z",
+      "detail": "account spent",
+      "scope": "claude-haiku-5-5",
+      "window": "5h",
+      "workers": 0,
+      "models": {
+        "claude-opus-5-6": {
+          "open": false,
+          "cause": "stop",
+          "until": "20261225T060000Z",
+          "detail": "all week is 66% used (rotation limit 65%)",
+          "scope": "all",
+          "window": "week",
+          "stop_at_pct": 65,
+          "workers": 0,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "week",
+              "stop_at_pct": 65
+            }
+          ]
+        },
+        "claude-haiku-5-5": {
+          "open": false,
+          "cause": "spent",
+          "until": "20261223T180000Z",
+          "detail": "account spent",
+          "scope": "claude-haiku-5-5",
+          "window": "5h",
+          "workers": 0
+        }
+      }
+    },
+    "claude-d": {
+      "host": "build-2",
+      "runtime": "claude",
+      "usage": "claude.89abcdef0123",
+      "open": false,
+      "cause": "stop",
+      "until": "20261225T060000Z",
+      "detail": "all week is 66% used (rotation limit 65%)",
+      "scope": "all",
+      "window": "week",
+      "stop_at_pct": 65,
+      "workers": 0,
+      "models": {
+        "claude-opus-5-6": {
+          "open": false,
+          "cause": "stop",
+          "until": "20261225T060000Z",
+          "detail": "all week is 66% used (rotation limit 65%)",
+          "scope": "all",
+          "window": "week",
+          "stop_at_pct": 65,
+          "workers": 0,
+          "stops": [
+            {
+              "scope": "all",
+              "window": "week",
+              "stop_at_pct": 65
+            }
+          ]
+        }
+      }
+    },
+    "codex-d": {
+      "host": "build-2",
+      "runtime": "codex",
+      "usage": "codex.9abcdef01234",
+      "open": false,
+      "cause": "hold",
+      "detail": "the owner tests this login",
+      "workers": 0,
+      "models": {
+        "gpt-6.2-sol": {
+          "open": false,
+          "cause": "hold",
+          "detail": "the owner tests this login",
+          "workers": 0
+        }
+      }
+    }
+  }
+}
