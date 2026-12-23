@@ -30,6 +30,7 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 | `usage_timeout` | `2m` | one usage or version probe, one renewal, or one question for its account |
 | `renew_before` | `30m` | how long before its end a login's sign-in is renewed, at most `4h` |
 | `usage_every` | `15m` | the bridge's `usage_every_s`: set both |
+| `keep_transcripts` | `14d` | how long the transcript of an ended task is kept |
 
 Each command reads the file afresh. `renew_before` is at least `usage_every`,
 `usage_timeout` and 5 minutes together (22m), or no reading of the bridge comes before a
@@ -41,6 +42,21 @@ A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<numb
 It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and holds a copy of the
 login's saved credentials, so a binding signs in as its login and holds no other binding's
 session.
+
+## The transcript of an ended task
+
+`forget` moves the CLI's `projects/` of the binding to
+`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the copy
+of the sign-in too (hgl-ai#3765). A person reads the `.jsonl` files there. No run continues
+them, and links that a worker left among them are gone.
+
+- `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or longer. The
+  bridge calls `usage` for each login every 15m. A new time holds for what is there already;
+  `0d` keeps nothing.
+- With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
+  `health` shows both.
+- An earlier version refuses the key and deletes none of these: before a roll back, take the
+  key out of the host file and remove `sessions/.ended/`.
 
 ## One sign-in for a login's bindings
 
