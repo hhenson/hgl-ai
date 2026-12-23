@@ -6907,7 +6907,7 @@ fn close_turn(topic: bool, kind: &str, phase: &str, run: u64, again: bool) -> Va
         "ended" => b["outcome"] = json!(if again { "clean" } else { "busy" }),
         "failed" => {
             b["outcome"] = json!("failed");
-            b["ending"] = json!({"kind":"restart"});
+            b.insert("ending".into(), json!({"kind":"restart"}));
         }
         _ => {}
     }
