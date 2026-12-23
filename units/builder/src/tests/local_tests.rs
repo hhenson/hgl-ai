@@ -1175,6 +1175,78 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
     assert_eq!(plain.as_deref(), Some("date=none\n"));
 }
 
+/// No second try.
+struct Never;
+impl crate::exec::Again for Never {
+    fn again(&mut self, _: &crate::exec::Cancel) -> bool {
+        false
+    }
+}
+
+/// hgl-ai#4038: the destination cannot be made until the first try is over.
+#[test]
+fn a_local_copy_that_the_host_fails_is_tried_again() {
+    use crate::exec::{Again, ArtifactTarget, Cancel, Workspace};
+    use std::fs;
+    struct Repair(std::path::PathBuf, bool, u32);
+    impl Again for Repair {
+        fn again(&mut self, _: &Cancel) -> bool {
+            self.2 += 1;
+            if self.1 {
+                fs::remove_file(&self.0).unwrap();
+            }
+            self.1
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let src = root.join("work/src");
+    fs::create_dir_all(&src).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(src.join(name), name).unwrap();
+    }
+    let ex = Local::new(root.join("builder"), Default::default(), Git::default());
+    let dir = |name: &str| root.join("work").join(name).display().to_string();
+    let ws = Workspace {
+        src: dir("src"),
+        build: dir("build"),
+        tmp: dir("tmp"),
+        job: Some(root.join("work").display().to_string()),
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    for repaired in [true, false] {
+        let dest = root.join(format!("collected-{repaired}"));
+        fs::write(&dest, "in the way").unwrap();
+        let mut again = Repair(dest.clone(), repaired, 0);
+        let target = ArtifactTarget {
+            dir: &dest,
+            kept: &[],
+            spent: &mut Default::default(),
+            seen: &mut Default::default(),
+            limit: u64::MAX,
+            again: &mut again,
+        };
+        let got = ex.collect(&ws, ".", &["*.txt".into()], &[], target, &Cancel::default());
+        assert_eq!(got.left_out, Vec::<String>::new());
+        if repaired {
+            assert_eq!(got.files, [dest.join("a.txt"), dest.join("b.txt")]);
+            assert_eq!(fs::read(&got.files[0]).unwrap(), b"a.txt");
+            assert!(got.fault().is_none());
+        } else {
+            assert_eq!(got.files, Vec::<std::path::PathBuf>::new());
+            assert_eq!(got.lost.len(), 2, "{got:?}");
+            let why = got.fault().unwrap().to_string();
+            assert!(
+                why.contains(": a.txt: ") && why.contains("; b.txt: "),
+                "{why}"
+            );
+        }
+        assert_eq!(again.2, if repaired { 1 } else { 2 });
+    }
+}
+
 #[test]
 fn artifacts_are_regular_files_opened_within_the_workspace() {
     use crate::exec::{Cancel, Workspace};
@@ -1225,6 +1297,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
             spent: &mut Default::default(),
             seen: &mut Default::default(),
             limit: u64::MAX,
+            again: &mut Never,
         };
         let got = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
         assert_eq!(got.left_out, ["leaf.xml is not a regular file"]);
@@ -1247,6 +1320,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
                 spent: &mut Default::default(),
                 seen: &mut Default::default(),
                 limit: u64::MAX,
+                again: &mut Never,
             };
             let got = ex.collect(&ws, ".", &patterns, &env, target, &Cancel::default());
             assert_eq!(!got.files.is_empty(), new, "{kept:?}");
@@ -1295,6 +1369,7 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
             spent: &mut spent,
             seen: &mut Default::default(),
             limit,
+            again: &mut Never,
         };
         let patterns = ["out/*.tar".to_owned()];
         let mut got = ex.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
@@ -1335,6 +1410,7 @@ fn an_artifact_that_is_not_kept_is_named_with_its_size_and_the_limit() {
             spent: &mut Default::default(),
             seen: &mut Default::default(),
             limit: u64::MAX,
+            again: &mut Never,
         };
         let got = ex.collect(&ws, ".", &patterns, &[], target, &Cancel::default());
         assert!(got.left_out.iter().any(|left| left.contains("not UTF-8")));

@@ -8,11 +8,12 @@ use kit::{Check, clock::parse_stamp};
 use serde_json::Map;
 use std::path::Path;
 use store::{Monitor, Port};
-use system::{Here, Machine, Reading};
+use system::{Device, Here, Machine, Reading};
 use tokio::sync::watch;
 
 mod store;
 mod system;
+mod volumes;
 pub(super) use system::free;
 
 /// The most rows that the contract takes.
@@ -28,12 +29,15 @@ const MEANS: [&str; 6] = [
     "disk_bytes_per_s",
 ];
 
+/// The same of a volume.
+const VOLUME_MEANS: [&str; 3] = ["used_bytes", "busy_pct", "bytes_per_s"];
+
 type Figures = Map<String, Value>;
 
 /// A figure as the contract has it: bytes are whole, and a share or a load has
 /// two decimals.
 fn figure(name: &str, value: f64) -> Value {
-    if name.contains("_bytes") {
+    if name.contains("bytes") {
         json!(value.round() as u64)
     } else {
         json!((value * 100.0).round() / 100.0)
@@ -80,49 +84,113 @@ fn figures(was: Option<&Reading>, is: &Reading) -> Figures {
         put("cpu_pct", figure("cpu_pct", cpu));
     }
     let seconds = is.taken.saturating_sub(was.taken).as_secs_f64();
-    if seconds <= 0.0 || is.devices.is_empty() || !is.devices.keys().eq(was.devices.keys()) {
+    for (name, value) in moved(seconds, &was.devices, &is.devices) {
+        let name = format!("disk_{name}");
+        all.insert(name.clone(), figure(&name, value));
+    }
+    all
+}
+
+type Devices = BTreeMap<String, Device>;
+
+/// How busy the devices of a volume were for these seconds, and the bytes each second.
+fn moved(seconds: f64, was: &Devices, is: &Devices) -> Vec<(&'static str, f64)> {
+    let mut all = Vec::new();
+    if seconds <= 0.0 || is.is_empty() || !is.keys().eq(was.keys()) {
         return all;
     }
-    let pairs = || is.devices.values().zip(was.devices.values());
+    let pairs = || is.values().zip(was.values());
     let bytes: Option<u64> = pairs()
         .map(|(is, was)| is.bytes.checked_sub(was.bytes))
         .sum();
     if let Some(bytes) = bytes {
-        let rate = bytes as f64 / seconds;
-        put("disk_bytes_per_s", figure("disk_bytes_per_s", rate));
+        all.push(("bytes_per_s", bytes as f64 / seconds));
     }
     // Of several devices, the one that had work for longest.
     let busy: Option<Vec<u64>> = pairs()
         .map(|(is, was)| is.busy_ms?.checked_sub(was.busy_ms?))
         .collect();
     if let Some(most) = busy.and_then(|all| all.into_iter().max()) {
-        let busy = share(most, seconds * 1000.0);
-        put("disk_busy_pct", figure("disk_busy_pct", busy));
+        all.push(("busy_pct", share(most, seconds * 1000.0)));
     }
     all
+}
+
+/// Of each figure, the sum and how many samples had it.
+#[derive(Default)]
+struct Sums(BTreeMap<&'static str, (f64, u32)>);
+
+impl Sums {
+    fn add(&mut self, names: &[&'static str], now: &Figures) {
+        for name in names {
+            if let Some(value) = now.get(*name).and_then(Value::as_f64) {
+                let (sum, count) = self.0.entry(name).or_default();
+                *sum += value;
+                *count += 1;
+            }
+        }
+    }
+
+    fn means(self) -> Figures {
+        let mean = |(name, (sum, count)): (&str, (f64, u32))| {
+            (name.to_owned(), figure(name, sum / f64::from(count)))
+        };
+        self.0.into_iter().map(mean).collect()
+    }
 }
 
 /// The samples since the last row.
 #[derive(Default)]
 struct Stretch {
     end: Time,
-    /// Of each figure, the sum and how many samples had it.
-    sums: BTreeMap<&'static str, (f64, u32)>,
+    sums: Sums,
+    /// By name, in the order in which they came.
+    volumes: Vec<(String, Sums)>,
 }
 
 impl Stretch {
+    fn add(&mut self, now: &Figures) {
+        self.sums.add(&MEANS, now);
+        for volume in now
+            .get("volumes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(volume), Some(name)) = (volume.as_object(), volume["name"].as_str()) else {
+                continue;
+            };
+            let at = self.volumes.iter().position(|(its, _)| its == name);
+            let at = at.unwrap_or_else(|| {
+                self.volumes.push((name.into(), Sums::default()));
+                self.volumes.len() - 1
+            });
+            self.volumes[at].1.add(&VOLUME_MEANS, volume);
+        }
+    }
+
     fn row(&mut self) -> Option<Value> {
-        let sums = std::mem::take(&mut self.sums);
-        if sums.is_empty() {
+        let mut row = std::mem::take(&mut self.sums).means();
+        let volumes = std::mem::take(&mut self.volumes);
+        if !volumes.is_empty() {
+            let volumes = volumes.into_iter().map(|(name, sums)| (name, sums.means()));
+            row.insert("volumes".into(), listed(volumes));
+        }
+        if row.is_empty() {
             return None;
         }
-        let mean = |(name, (sum, count)): (&str, (f64, u32))| {
-            (name.to_owned(), figure(name, sum / f64::from(count)))
-        };
-        let mut row: Figures = sums.into_iter().map(mean).collect();
         row.insert("at".into(), json!(utc_stamp(self.end)));
         Some(Value::Object(row))
     }
+}
+
+/// Volumes as the document has them.
+fn listed(volumes: impl IntoIterator<Item = (String, Figures)>) -> Value {
+    let one = |(name, mut figures): (String, Figures)| {
+        figures.insert("name".into(), json!(name));
+        Value::Object(figures)
+    };
+    volumes.into_iter().map(one).collect()
 }
 
 fn row_at(row: &Value) -> Option<Time> {
@@ -152,13 +220,7 @@ impl History {
             end
         };
         self.stretch.end = Time::from_timestamp(end, 0).unwrap_or(at);
-        for name in MEANS {
-            if let Some(value) = now.get(name).and_then(Value::as_f64) {
-                let (sum, count) = self.stretch.sums.entry(name).or_default();
-                *sum += value;
-                *count += 1;
-            }
-        }
+        self.stretch.add(now);
         if at == self.stretch.end {
             self.close();
         }
@@ -199,6 +261,9 @@ struct State {
     wrong: Option<String>,
     /// The figures in force for the hub's store, on the hub's host.
     store: Option<store::Set>,
+    /// The volumes that the host file names, and why some of them have no figures.
+    named: Vec<volumes::Named>,
+    missing: Vec<String>,
 }
 
 /// For health.
@@ -223,6 +288,17 @@ impl Shown {
         });
     }
 
+    /// Each volume that has no figures is said once in the log, until it has some.
+    fn volumes(&self, named: &[volumes::Named], missing: Vec<String>) {
+        self.0.send_modify(|shown| {
+            for why in missing.iter().filter(|why| !shown.missing.contains(why)) {
+                tracing::warn!("the load of this machine: {why}");
+            }
+            shown.named = named.to_vec();
+            shown.missing = missing;
+        });
+    }
+
     pub fn check(&self) -> Check {
         let shown = self.0.borrow();
         let written = shown.written.as_deref().unwrap_or("nothing yet");
@@ -230,14 +306,23 @@ impl Shown {
         if let Some(store) = &shown.store {
             detail = format!("{detail}; {store}");
         }
-        match &shown.wrong {
-            None => Check::ok("load", detail),
-            Some(why) => Check::warn(
-                "load",
-                format!("{why}; {detail}"),
-                "check the hub, and [tree] work_root and [hub_store] in the host file",
-            ),
+        if !shown.named.is_empty() {
+            detail = format!("{detail}; volumes: {}", volumes::shown(&shown.named));
         }
+        let wrong: Vec<&str> = shown
+            .wrong
+            .iter()
+            .chain(&shown.missing)
+            .map(|w| &**w)
+            .collect();
+        if wrong.is_empty() {
+            return Check::ok("load", detail);
+        }
+        Check::warn(
+            "load",
+            format!("{}; {detail}", wrong.join("; ")),
+            "check the hub, and [tree] work_root, [hub_store] and [load] in the host file",
+        )
     }
 }
 
@@ -277,6 +362,8 @@ impl Load {
             shown: shown.clone(),
             work: None,
             store: None,
+            named: Vec::new(),
+            volumes: Default::default(),
             last: None,
             history: History::default(),
             read: false,
@@ -316,6 +403,9 @@ struct Keeper {
     work: Option<PathBuf>,
     /// The last good `[hub_store]` of the host file, or that it has none.
     store: Option<store::Set>,
+    /// The last good list of volumes of the host file.
+    named: Vec<volumes::Named>,
+    volumes: volumes::Volumes,
     last: Option<Reading>,
     history: History,
     /// The document is as this task last read or wrote it, at `revision`.
@@ -355,7 +445,21 @@ impl Keeper {
             Some(Err(error)) => wrong.push(format!("not taken: {error:#}")),
             None => {}
         }
-        let (read, hub_store) = tokio::join!(self.machine(), self.hub_store(tuning));
+        match self.file.as_deref().map(volumes::read) {
+            Some(Ok(named)) => self.named = named,
+            Some(Err(error)) => wrong.push(format!("not taken: {error:#}")),
+            None => {}
+        }
+        let mut volumes = std::mem::take(&mut self.volumes);
+        let clock = self.bus.hub.clock();
+        let wait = tuning.volume_wait_s.min(tuning.load_every_s);
+        let (read, hub_store, seen) = tokio::join!(
+            self.machine(),
+            self.hub_store(tuning),
+            volumes.sample(&self.named, &self.machine, &*clock, wait)
+        );
+        self.volumes = volumes;
+        self.shown.volumes(&self.named, seen.missing);
         let hub_store = hub_store.unwrap_or_else(|error| {
             wrong.push(format!("the hub's monitor port: {error:#}"));
             None
@@ -364,7 +468,10 @@ impl Keeper {
             wrong.insert(0, "the reading failed".into());
             return self.shown.set(None, wrong, self.store.as_ref());
         };
-        let now = figures(self.last.as_ref(), &reading);
+        let mut now = figures(self.last.as_ref(), &reading);
+        if !seen.volumes.is_empty() {
+            now.insert("volumes".into(), listed(seen.volumes));
+        }
         self.last = Some(reading);
         self.history.take(at, &now, tuning);
         let written = match self.write(at, now, hub_store, tuning).await {

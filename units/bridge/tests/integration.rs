@@ -209,6 +209,7 @@ impl Rig {
              contracts = '{}'\n[bridge.hub]\nurl = '{}'\ncredential = '{at}/key'\n\
              [bridge.logins.login]\nuser = '{}'\nruntime = 'codex'\nlogin_dir = true\n\
              [tree]\nwork_root = '{at}/work'\n\
+             [load]\nvolumes = [{{ name = 'system', path = '/' }}]\n\
              [hub_store]\nmonitor = '{monitor}'\nwarn_percent = 60\nfail_percent = 85\n\
              [install]\nbase = '{at}'\n[seat-codex]\nhost = '{HOST}'\n",
             contracts.display(),
@@ -481,6 +482,15 @@ async fn the_program_answers_health_and_serves_a_bound_worker_across_a_restart()
     for figure in ["cores", "load_1", "mem_used_bytes", "disk_total_bytes"] {
         assert!(load["now"][figure].is_number(), "{figure}: {load}");
     }
+    let [volume] = load["now"]["volumes"].as_array().unwrap().as_slice() else {
+        panic!("{load}");
+    };
+    assert_eq!(volume["name"], "system", "{load}");
+    let room = |figure: &str| volume[figure].as_u64().unwrap();
+    assert!(
+        0 < room("used_bytes") && room("used_bytes") <= room("total_bytes"),
+        "{load}"
+    );
     let store = json!({"used_bytes":0,"limit_bytes":STORE_LIMIT,"level":"ok"});
     assert_eq!(load["hub_store"], store, "{load}");
 

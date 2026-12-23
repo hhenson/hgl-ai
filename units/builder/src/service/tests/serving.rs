@@ -39,6 +39,7 @@ impl Site {
             armed: sender,
         })));
         let worker = Worker::new(Lane::new(fixture.lane.cfg.clone()).await.unwrap());
+        worker.shows.send_replace(Some(1));
         Self {
             fixture,
             memory,
@@ -153,6 +154,79 @@ async fn a_handover_ends_while_a_build_waits_for_a_queued_fresh_build() {
     let follower = site.saved(SECOND).await;
     assert_eq!(follower["status"], "pass", "{follower}");
     assert_eq!(follower["reused"]["from"], THIRD);
+}
+
+/// hgl-ai#3847: the worker asked again while the host was not well, and got a copy of the
+/// failure. It waits for an answer to that ask.
+#[tokio::test(start_paused = true)]
+async fn a_fresh_build_answers_the_last_ask_that_took_over_the_old_result() {
+    let host = tempfile::tempdir().unwrap();
+    let well = host.path().join("well");
+    let recipe = format!("[[step]]\nname='lint'\nrun='test -e {}'\n", well.display());
+    let site = Site::new(&recipe).await;
+    let h = site.h.as_ref();
+    for id in [FIRST, SECOND, THIRD] {
+        site.submit(id).await;
+        let row = site.ended(id).await;
+        assert_eq!(row["status"], "fail", "{row}");
+        site.worker.drained().await;
+    }
+    let third = site.saved(THIRD).await;
+    assert_eq!(third["reused"]["from"], FIRST);
+    // The same with an asker elsewhere, and one that has asked for something else since.
+    for (id, host, issue, from) in [
+        ("20261218-170000-00000a", "host-b", 13, FIRST),
+        ("20261218-170000-00000b", "host-a", 14, FIRST),
+        (
+            "20261218-170000-00000c",
+            "host-a",
+            14,
+            "20261218-170000-00000c",
+        ),
+    ] {
+        let mut r = third.clone();
+        (r["id"], r["host"]) = (id.into(), host.into());
+        r["asked"]["request"]["body"]["issue"] = issue.into();
+        r["issue"] = issue.into();
+        r["reused"]["from"] = from.into();
+        h.doc_create(&key(id), r).await.unwrap();
+    }
+    let old = site.saved(FIRST).await;
+    let ask = message(&json!({}));
+    let refused = site.worker.again(site.h.clone(), &ask, &old, "again");
+    let refused = refused.await.unwrap_err().to_string();
+    assert!(
+        refused.contains(&format!("override fresh {FIRST}")),
+        "{refused}"
+    );
+
+    fs::write(&well, "").unwrap();
+    let body = json!({"way":"fresh","item":{"id":FIRST},"reason":"the host is well"});
+    let ov = serde_json::from_value(body.clone()).unwrap();
+    let mut told = Vec::new();
+    // The second time as a redelivery.
+    for _ in 0..2 {
+        let ask = message(&body);
+        let change = site.worker.way(site.h.clone(), &ask, &ov);
+        told.push(change.await.unwrap().after.unwrap());
+        site.worker.drained().await;
+    }
+    assert_eq!(told[0], told[1]);
+    let after = &told[0];
+    assert_eq!(after["again"], json!(["20261218-170000-00000a"]), "{after}");
+    assert_eq!(after["answers"].as_array().unwrap().len(), 1, "{after}");
+    let fresh = site.saved(field(after, "id").unwrap()).await;
+    assert_eq!(
+        (&fresh["status"], &fresh["reused"]),
+        (&json!("pass"), &Value::Null)
+    );
+    let answer = site.saved(after["answers"][0].as_str().unwrap()).await;
+    assert_eq!(answer["status"], "pass", "{answer}");
+    assert_eq!(answer["reused"]["from"], fresh["id"]);
+    assert_eq!(answer["asked"], third["asked"]);
+    let told = |s: &hgl_ai_kit::hub::memory::Stored| s.subject == BUILT;
+    let sent = site.memory.stored().into_iter().filter(told).count();
+    assert_eq!(sent, 5, "three failures, the new build and the last ask");
 }
 
 /// hgl-ai#3877: all of it from the record, as the console reads it.
@@ -340,6 +414,27 @@ printf 'caf\351\n'
         let program = packed.join("pack/bin").join(name);
         assert_eq!(fs::read_to_string(program).unwrap(), name);
     }
+}
+
+/// hgl-ai#4038: the builder's own disk is no fault of the change.
+#[tokio::test(start_paused = true)]
+async fn a_pack_that_the_host_fails_is_not_run() {
+    use crate::build::{BuildStatus, StepStatus};
+    let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
+    let lane = &site.fixture.lane;
+    let job = lane
+        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .unwrap();
+    let packs = lane.cfg.root.join("artifacts");
+    let _ = fs::remove_dir_all(&packs);
+    fs::write(&packs, "in the way").unwrap();
+    let s = lane
+        .execute_job(&job, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(s.status, BuildStatus::NotRun, "{s:?}");
+    let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
+    assert_eq!(pack.status, StepStatus::NotRun);
+    assert!(s.not_run_reason().is_some());
 }
 
 /// hgl-ai#3009
@@ -864,6 +959,77 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     shown.0.abort();
 }
 
+/// hgl-ai#3319: the rules document has a bad set when the builder starts again, and the
+/// former builder has not ended yet.
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
+    const ROW: &str = "doc.builder.resources.host-a";
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let h = site.h.as_ref();
+    let rules = site.memory.connect("rules");
+    let name = "doc.rules.rules";
+    let set = |figures: Value| json!({"builder":figures});
+    let good = set(json!({"step_backfill_seconds":{"host-a":60}}));
+    let good = rules.doc_create(name, good).await.unwrap();
+    // Takes the document as it is, and shows it if the row is its own.
+    let follow = async |worker: &Worker| {
+        worker.follow_resources(site.h.clone()).await.abort();
+        h.doc_get(ROW).await.unwrap().unwrap().value
+    };
+    let before = follow(&site.worker).await;
+    assert_eq!(before["owner"], 1);
+    let bad = set(json!({"step_backfill_seconds":{"host-a":60},
+        "step_reserve_gib":{"host-a":65536}}));
+    let bad = rules.doc_update(name, bad, good).await.unwrap();
+
+    // The host file has changed meanwhile. That counts where the rules set nothing.
+    let mut cfg = site.fixture.lane.cfg.clone();
+    cfg.resources.step_small_mib = Some(7);
+    let mut starts = Vec::new();
+    for epoch in [2, 3] {
+        let next = Worker::new(Lane::new(cfg.clone()).await.unwrap());
+        // Before it has taken over the row is its predecessor's.
+        assert_eq!(follow(&next).await["owner"], epoch - 1);
+        let (figures, _) = next.lane.pool().unwrap().figures();
+        assert_eq!(figures["step_backfill_seconds"], 60, "{figures}");
+        assert_eq!(figures["step_small_mib"], 7, "{figures}");
+        next.shows.send_replace(Some(epoch));
+        let row = follow(&next).await;
+        assert_eq!(row["owner"], epoch);
+        assert_eq!(row["in_force"]["figures"], figures);
+        assert_eq!(row["in_force"]["rules_revision"], good.0);
+        assert_eq!(row["refused"]["rules_revision"], bad.0, "{row}");
+        starts.push(next);
+    }
+
+    let last = set(json!({"step_backfill_seconds":{"host-a":90}}));
+    let last = rules.doc_update(name, last, bad).await.unwrap();
+    let row = follow(&starts[1]).await;
+    assert_eq!(row["in_force"]["rules_revision"], last.0);
+    for former in [&site.worker, &starts[0]] {
+        assert_eq!(follow(former).await, row);
+        let (figures, _) = former.lane.pool().unwrap().figures();
+        assert_eq!(figures["step_backfill_seconds"], 90, "it drains by them");
+    }
+
+    // A set that this host cannot have is not taken either.
+    let gone = json!({"step_reserve_gib":65536});
+    let mut old = row.clone();
+    old["in_force"]["set"] = gone;
+    owner::replace(h, ROW, old).await.unwrap();
+    let bad = set(json!({"step_poll_ms":{"host-a":0}}));
+    rules.doc_update(name, bad, last).await.unwrap();
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    next.shows.send_replace(Some(4));
+    let row = follow(&next).await;
+    assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 120);
+    assert_eq!(row["in_force"]["set"], json!({}));
+}
+
 /// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.
 #[tokio::test(start_paused = true)]
 async fn the_rules_document_changes_what_a_step_may_keep() {
@@ -1076,7 +1242,7 @@ async fn an_unskipped_landing_builds_once_when_its_claim_comes_after_the_handler
             .unwrap();
         site.worker.admit();
         if per_host {
-            let alive = "doc.builder.alive.host-a";
+            let alive = "doc.builder.sign.host-a";
             let mut signs = site.h.doc_watch(alive).await.unwrap();
             signs.next().await.unwrap().unwrap();
         }

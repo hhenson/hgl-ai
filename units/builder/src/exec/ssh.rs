@@ -48,10 +48,20 @@ const POSIX_OPEN_DIRS: &str = r#"hgl_open() {
 }
 "#;
 
+/// Why [`Ssh::fetch`] has no copy of a file.
+enum Unfetched {
+    Grew,
+    Unreadable,
+    /// The connection, the remote's disk or this host's own.
+    Host(String),
+}
+
 /// Longest command line sent; `cmd.exe`, Windows OpenSSH's default shell, takes 8191.
 pub const MAX_COMMAND: usize = 8000;
 /// ssh's own exit status for a connection error.
 const SSH_FAILED: i32 = 255;
+/// What [`Dialect::cat`] exits with for a file that the account may not read.
+const UNREADABLE: i32 = 66;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SHORT: Duration = Duration::from_secs(30);
 const PS_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -481,10 +491,10 @@ done"#,
                 let Some((dir, file)) = p.rsplit_once('/') else {
                     return "exit 1".into();
                 };
+                let file = self.quote(file);
                 format!(
-                    "dir={}; cd -P \"$dir\" && [ \"$(pwd -P)\" = \"$dir\" ] && dd if=./{} iflag=nofollow,nonblock status=none",
-                    self.quote(dir),
-                    self.quote(file)
+                    "dir={}; cd -P \"$dir\" && [ \"$(pwd -P)\" = \"$dir\" ] && {{ [ -r ./{file} ] || exit {UNREADABLE}; }} && dd if=./{file} iflag=nofollow,nonblock status=none",
+                    self.quote(dir)
                 )
             }
         }
@@ -2256,7 +2266,7 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
     }
 
     /// Stream remote file `from` into local `to`, at most `budget` bytes: a file that
-    /// grows past it is cut off and dropped (`None`). Returns the bytes written.
+    /// grows past it is cut off and dropped. Returns the bytes written.
     /// The reader runs on a thread of its own, so `timeout` and `cancel` end a transfer
     /// that stalls: the session is killed and reaped, and the reader sees its pipe close.
     fn fetch(
@@ -2266,37 +2276,35 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         budget: u64,
         timeout: Duration,
         cancel: &Cancel,
-    ) -> Option<u64> {
-        let cmdline = self.dialect.command(&self.dialect.cat(from)).ok()?;
+    ) -> Result<u64, Unfetched> {
+        let here = |e: std::io::Error| Unfetched::Host(e.to_string());
+        let cmdline = self.dialect.command(&self.dialect.cat(from));
+        let cmdline = cmdline.map_err(Unfetched::Host)?;
         let mut c = self.command(false);
         c.arg(&cmdline)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = c.spawn().ok()?;
-        let mut out = child.stdout.take()?;
-        let mut file = match std::fs::File::create(to) {
-            Ok(f) => f,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        };
-        let (tx, rx) = std::sync::mpsc::channel::<Option<u64>>();
+        let mut file = std::fs::File::create(to).map_err(here)?;
+        let mut child = c.spawn().map_err(here)?;
+        let mut out = child.stdout.take().expect("its output is piped");
+        let (tx, rx) = std::sync::mpsc::channel::<Result<u64, Unfetched>>();
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 64 << 10];
             let mut n = 0u64;
             let res = loop {
                 match out.read(&mut buf) {
-                    Ok(0) => break Some(n),
+                    Ok(0) => break Ok(n),
                     Ok(k) => {
                         n += k as u64;
-                        if n > budget || file.write_all(&buf[..k]).is_err() {
-                            break None;
+                        if n > budget {
+                            break Err(Unfetched::Grew);
+                        }
+                        if let Err(e) = file.write_all(&buf[..k]) {
+                            break Err(here(e));
                         }
                     }
-                    Err(_) => break None,
+                    Err(e) => break Err(here(e)),
                 }
             };
             let _ = tx.send(res);
@@ -2305,7 +2313,9 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
         let read = loop {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(r) => break r,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    break Err(Unfetched::Host("its reader ended".into()));
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
             if cancel.is_cancelled() || Instant::now() >= deadline {
@@ -2314,10 +2324,10 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 // The session's pipe is closed now and the reader ends with it; it is not
                 // waited for long, in case something else still holds the pipe.
                 let _ = rx.recv_timeout(Duration::from_secs(1));
-                return None;
+                return Err(Unfetched::Host(format!("not copied within {timeout:?}")));
             }
         };
-        if read.is_none() {
+        if read.is_err() {
             let _ = child.kill();
         }
         // The session ends after its output; a few seconds more, never unbounded.
@@ -2335,7 +2345,13 @@ chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
                 }
             }
         };
-        read.filter(|_| status.is_some_and(|s| s.success()))
+        let n = read?;
+        match status {
+            Some(status) if status.success() => Ok(n),
+            Some(status) if status.code() == Some(UNREADABLE) => Err(Unfetched::Unreadable),
+            Some(status) => Err(Unfetched::Host(format!("the remote copy ended: {status}"))),
+            None => Err(Unfetched::Host("the remote copy did not end".into())),
+        }
     }
 
     fn is_absolute(&self, p: &str) -> bool {
@@ -2912,8 +2928,26 @@ impl Executor for Ssh {
             let Some((dir, pat)) = full.rsplit_once('/') else {
                 continue;
             };
-            let Ok(o) = self.exec(&self.dialect.list(dir, pat), SHORT) else {
-                continue;
+            let listed = loop {
+                let why = match self.exec(&self.dialect.list(dir, pat), SHORT) {
+                    // Any other code is that of a directory that is not there.
+                    Ok(o) if o.code != Some(SSH_FAILED) => break Ok(o),
+                    Ok(o) => last_line(o.stderr.as_bytes()),
+                    Err(HostError::Failed(why) | HostError::Unreachable(why)) => why,
+                };
+                if !target.again.again(cancel) {
+                    break Err(why);
+                }
+            };
+            if cancel.is_cancelled() {
+                return out;
+            }
+            let o = match listed {
+                Ok(o) => o,
+                Err(why) => {
+                    out.lose(pat, format!("could not be listed: {why}"));
+                    continue;
+                }
             };
             for line in o.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if cancel.is_cancelled() {
@@ -2970,40 +3004,48 @@ impl Executor for Ssh {
                     continue;
                 }
                 let to = dest.join(&name);
-                let made = std::fs::create_dir_all(dest)
-                    .and_then(|()| tempfile::NamedTempFile::new_in(dest));
-                let tmp = match made {
-                    Ok(tmp) => tmp,
-                    Err(e) => {
-                        out.leave(&name, format!("could not be copied: {e}"));
-                        continue;
-                    }
-                };
-                if let Some(n) = self.fetch(f, tmp.path(), budget, ARTIFACT_TIMEOUT, cancel)
-                    && n == size
-                {
+                let copy = || {
                     use std::os::unix::fs::PermissionsExt;
+                    let here = |e: std::io::Error| Unfetched::Host(e.to_string());
+                    let tmp = std::fs::create_dir_all(dest)
+                        .and_then(|()| tempfile::NamedTempFile::new_in(dest))
+                        .map_err(here)?;
+                    let n = self.fetch(f, tmp.path(), budget, ARTIFACT_TIMEOUT, cancel)?;
+                    if n != size {
+                        return Ok(None);
+                    }
                     let mode = if version.starts_with("x:") {
                         0o755
                     } else {
                         0o644
                     };
-                    if tmp
-                        .as_file()
+                    tmp.as_file()
                         .set_permissions(std::fs::Permissions::from_mode(mode))
-                        .is_ok()
-                        && tmp.persist(to.as_path()).is_ok()
-                    {
+                        .map_err(here)?;
+                    tmp.persist(&to).map_err(|e| here(e.error))?;
+                    Ok(Some(n))
+                };
+                let copied = loop {
+                    match copy() {
+                        Err(Unfetched::Host(_)) if target.again.again(cancel) => {}
+                        copied => break copied,
+                    }
+                };
+                match copied {
+                    Ok(Some(n)) => {
+                        target.again.copied();
                         target.spent.files += 1;
                         target.spent.bytes += n;
                         out.files.push(to);
-                        continue;
                     }
+                    _ if cancel.is_cancelled() => return out,
+                    Ok(None) => out.leave(&name, "changed while it was copied"),
+                    Err(Unfetched::Grew) => {
+                        out.leave(&name, "grew over the limit while it was copied");
+                    }
+                    Err(Unfetched::Unreadable) => out.leave(&name, "could not be opened"),
+                    Err(Unfetched::Host(why)) => out.lose(&name, why),
                 }
-                if cancel.is_cancelled() {
-                    return out;
-                }
-                out.leave(&name, "could not be copied whole from the host");
             }
         }
         out
