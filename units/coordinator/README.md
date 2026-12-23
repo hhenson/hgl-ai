@@ -567,8 +567,12 @@ A failed turn is not run again, and is told at once, if it took in no note, if
 its binding is no longer in force, if the implementor's Ready is in hand or
 another turn has followed, if the reviewer owes no receipt, or if the worker is
 a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
-its own way and counts as no failure. A turn that the controller ended counts as
-one that failed.
+its own way and counts as no failure.
+
+A turn that a person or the controller ended (`controller-ended`) is settled, as
+one that a bind displaced is (#4254). It is told at once and not run again. The
+task then waits for an assign or a note, and `why` says that a person or the
+controller ended the turn.
 
 ### Work that was not run
 

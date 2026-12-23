@@ -170,3 +170,69 @@ async fn a_turn_with_nothing_to_repeat_is_told_at_once() {
         assert!(answering.findings().is_empty());
     }
 }
+
+fn on_purpose(m: &mut Message) {
+    m.body["ending"] = json!({"kind":"controller-ended","reason":"the build is stuck"});
+}
+
+/// What `why` prints of the task, with its timeline folded through this decision.
+async fn why(p: &Player, ctx: &Ctx, said: &Message) -> String {
+    let (at, id) = (said.place.seq, &said.env.id);
+    let doc = json!({"repo":"demo","issue":12,"folded":{"place":at,"id":id},
+        "rows":[{"place":at,"id":id,"kind":said.env.kind,"sender":said.env.sender,
+            "at":"20261219T090000Z","state":"QUEUED"}]});
+    let state = p.connect("state");
+    let key = "doc.state.timeline.demo.12";
+    state.doc_create(key, doc).await.unwrap();
+    let task = serde_json::from_value(json!({"repo":"demo","issue":12})).unwrap();
+    let (done, _) = hgl_ai_coordinator::why::why(ctx.hub.as_ref(), &task)
+        .await
+        .unwrap();
+    done.text
+}
+
+#[tokio::test]
+async fn a_turn_ended_on_purpose_is_not_run_again_until_an_assign() {
+    use crate::step::{assign, request, set_aside, take};
+    let (mut p, unit, ctx) = coding().await;
+    let end = failed(&p, "ended-1", on_purpose);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (0, 1));
+    }
+
+    let mut ask = request("ov-1", 12, assign());
+    ask.body["item"]["repo"] = json!("demo");
+    set_aside(take(&ctx, &ask).await);
+    let sent = notes(&p);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(json!(sent[0].env.recipient()), worker().unwrap());
+    assert_eq!(decisions(&p, "assign")[0].body["rule"], "override");
+    // The end that comes again takes nothing back and adds nothing.
+    play(&ctx, &end).await;
+    assert_eq!((notes(&p).len(), told(&p).len()), (1, 1));
+
+    let text = why(&p, &ctx, &told(&p)[0]).await;
+    for part in [
+        "a person or the controller ended turn",
+        "waits for an assign or a note",
+        "the build is stuck",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_review_ended_on_purpose_is_not_asked_again() {
+    let (p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut end = reviewer_failed(&p, "ended-1", &first);
+    on_purpose(&mut end);
+    for _ in 0..2 {
+        play(&ctx, &end).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (1, 1));
+    }
+    assert!(reason(&told(&p)[0]).contains("a person or the controller ended turn"));
+    assert!(answering.findings().is_empty());
+}

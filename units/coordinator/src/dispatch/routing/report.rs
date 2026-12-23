@@ -176,6 +176,13 @@ impl Halted {
                     refused,
                 )
             }
+            Halt::Failed { .. } if failed::ended_on_purpose(b) => {
+                let what = format!(
+                    "a person or the controller ended turn {turn} of {name}: it is not run \
+                     again, and the task waits for an assign or a note"
+                );
+                ("turn-failed", what, failure(b))
+            }
             Halt::Failed { tries } => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
