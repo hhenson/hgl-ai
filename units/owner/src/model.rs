@@ -260,7 +260,7 @@ pub struct Decision {
 
 impl Decision {
     /// `d-0123456789ab, 27 Nov 14:05, by owner (demo#12): <line> [struck]`
-    fn shown(&self) -> String {
+    pub fn shown(&self) -> String {
         let mut s = format!("{}, {}, by {}", self.id, short(&self.at), self.by);
         if let Some(issue) = &self.issue {
             s.push_str(&format!(" ({issue})"));
@@ -322,6 +322,27 @@ impl Message {
     /// `HPH, 27 Nov 14:05` for the owner's words; the seat and time for an agent's.
     pub fn signature(&self) -> String {
         signed(self.author(), &self.at)
+    }
+
+    /// `HPH, 27 Nov 14:05 (owner):`, the text, and what became of it.
+    pub fn shown(&self) -> String {
+        let who = if self.sender == OWNER {
+            let relayed = if self.relayed {
+                ", relayed by the operator"
+            } else {
+                ""
+            };
+            format!("{} (owner{relayed})", self.signature())
+        } else if self.outcome {
+            format!("{} (outcome)", self.signature())
+        } else {
+            self.signature()
+        };
+        let mut s = format!("{who}:\n{}\n", self.body.trim_end());
+        if let Some(fate) = self.fate.line() {
+            s.push_str(&format!("({fate})\n"));
+        }
+        s
     }
 
     pub fn author(&self) -> &str {
@@ -659,22 +680,7 @@ impl Thread {
             s.push_str(&format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
         }
         for m in &self.messages {
-            let who = if m.sender == OWNER {
-                let relayed = if m.relayed {
-                    ", relayed by the operator"
-                } else {
-                    ""
-                };
-                format!("{} (owner{relayed})", m.signature())
-            } else if m.outcome {
-                format!("{} (outcome)", m.signature())
-            } else {
-                m.signature()
-            };
-            s.push_str(&format!("\n{who}:\n{}\n", m.body.trim_end()));
-            if let Some(fate) = m.fate.line() {
-                s.push_str(&format!("({fate})\n"));
-            }
+            s.push_str(&format!("\n{}", m.shown()));
         }
         if !self.decisions.is_empty() {
             s.push_str("\nDecisions:\n");

@@ -42,12 +42,36 @@ fn copy(dir: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
 }
 
-/// A login that ends at `ends`, and the vendor that takes `taken` next.
+/// As the CLI notes the account that the vendor named.
+fn name(dir: &Path, account: &str) {
+    let ids = json!({"accountUuid": account, "organizationUuid": "org"});
+    let notes = json!({"oauthAccount": ids}).to_string();
+    std::fs::write(dir.join(".claude.json"), notes).unwrap();
+}
+
+/// The account that the vendor names from now on.
+fn vendor_names(h: &Host, account: &str) {
+    std::fs::write(h.root.join("vendor/account"), account).unwrap();
+}
+
+/// The refresh token that the vendor takes next.
+fn vendor_takes(h: &Host, refresh: &str) {
+    std::fs::write(h.root.join("vendor/refresh"), format!("{refresh}\n")).unwrap();
+}
+
+/// What the login is bound to.
+fn account(login: &Path) -> String {
+    std::fs::read_to_string(login.join(".renewal.account")).unwrap()
+}
+
+/// A login of the account `ours` that ends at `ends`, and the vendor that takes `taken`
+/// next.
 fn login(h: &Host, ends: i64, taken: &str) -> PathBuf {
     let dir = h.signed_in("claude-a");
     write(&dir, &sign_in("access-0", "refresh-0", ends));
+    name(&dir, "ours");
     std::fs::create_dir(h.root.join("vendor")).unwrap();
-    std::fs::write(h.root.join("vendor/refresh"), format!("{taken}\n")).unwrap();
+    vendor_takes(h, taken);
     dir
 }
 
@@ -165,6 +189,117 @@ fn a_sign_in_that_a_worker_made_up_never_becomes_the_logins() {
     assert_eq!(copy(&two), renewed(1));
 }
 
+fn where_out(h: &Host, number: u64) -> super::Out {
+    let request = json!({"account": "claude-a", "binding": binding(number)});
+    let out = h.request("where", request);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    out
+}
+
+/// hgl-ai#3835: a worker's good sign-in of another account is not the login's.
+#[test]
+fn a_renewal_that_names_another_account_is_refused() {
+    let h = Host::new();
+    let login = login(&h, FAR, "theirs-0");
+    let real = copy(&login);
+    let (one, two) = (h.where_("claude-a", 1), h.where_("claude-a", 2));
+    vendor_names(&h, "theirs");
+    write(&one, &sign_in("access-t", "theirs-0", FAR + 5));
+    let out = where_out(&h, 2);
+    assert_eq!(vendor(&h), ["renewed"], "the vendor took it");
+    for dir in [&login, &one, &two] {
+        assert_eq!(copy(dir), real, "{}", dir.display());
+    }
+    assert!(!login.join("renewal.offer").exists());
+    assert!(out.stderr.contains("another account"), "{}", out.stderr);
+    // The record and the warning hold no name.
+    let bound = account(&login);
+    assert_eq!(bound.len(), 12);
+    assert!(bound.chars().all(|c| c.is_ascii_hexdigit()), "{bound}");
+    for name in ["theirs", "ours", bound.as_str()] {
+        assert!(!out.stderr.contains(name), "{name}: {}", out.stderr);
+    }
+    // A real renewal still counts after it.
+    vendor_names(&h, "ours");
+    vendor_takes(&h, "refresh-0");
+    write(&two, &sign_in("access-1", "refresh-0", FAR + 1));
+    where_out(&h, 1);
+    for dir in [&login, &one, &two] {
+        assert_eq!(copy(dir), renewed(2), "{}", dir.display());
+    }
+    assert_eq!(account(&login), bound);
+}
+
+/// hgl-ai#3835: the offer is used up by then, so what came of it is neither lost nor taken.
+#[test]
+fn a_renewal_that_names_no_account_waits_for_its_name() {
+    for (named, taken) in [("ours", true), ("theirs", false)] {
+        let h = Host::new();
+        let (login, one, two) = renewed_in_a_run(&h);
+        let real = copy(&login);
+        vendor_names(&h, "none");
+        for _ in 0..2 {
+            let out = where_out(&h, 2);
+            assert!(out.stderr.contains("no account"), "{}", out.stderr);
+            assert_eq!(copy(&login), real);
+            assert_eq!(copy(&two), real);
+            assert_eq!(copy(&one), renewed(1), "the worker goes on");
+            assert_eq!(copy(&login.join("renewal.offer")), renewed(2));
+        }
+        assert_eq!(forget(&h, 1).code, 1);
+        // The first is the worker's own; the vendor renewed the offer once.
+        assert_eq!(vendor(&h), ["renewed"; 2]);
+        vendor_names(&h, named);
+        assert_eq!(forget(&h, 1).code, 0);
+        assert!(!login.join("renewal.offer").exists());
+        let want = if taken { renewed(2) } else { real };
+        assert_eq!(copy(&login), want, "{named}");
+        assert_eq!(copy(&two), want, "{named}");
+    }
+}
+
+/// A login with a renewed sign-in of a worker that waits is still renewed itself, and that
+/// one is then old.
+#[test]
+fn a_waiting_renewal_does_not_hold_up_the_logins_own() {
+    let h = Host::new();
+    let login = login(&h, ENDED, "refresh-0");
+    std::fs::create_dir(login.join("renewal.offer")).unwrap();
+    let theirs = sign_in("access-t", "theirs-1", FAR);
+    write(&login.join("renewal.offer"), &theirs);
+    vendor_names(&h, "none");
+    let one = h.where_("claude-a", 1);
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+    where_out(&h, 1);
+    assert!(!login.join("renewal.offer").exists());
+    assert_eq!(vendor(&h), ["renewed"]);
+}
+
+/// A login that was signed in before there was a record: bound to the account it has. While
+/// that has no name, an offer is not renewed, so nothing is used up.
+#[test]
+fn a_login_without_a_record_is_bound_to_the_account_it_has() {
+    let h = Host::new();
+    let login = login(&h, FAR, "refresh-0");
+    std::fs::remove_file(login.join(".claude.json")).unwrap();
+    let one = h.where_("claude-a", 1);
+    let offer = sign_in("access-1", "refresh-0", FAR + 1);
+    write(&one, &offer);
+    where_out(&h, 2);
+    assert_eq!(copy(&one), offer);
+    assert_eq!(vendor(&h), Vec::<String>::new());
+    assert!(!login.join(".renewal.account").exists());
+    // The bridge's reading asks the vendor under the login's own sign-in.
+    let usage = h.call(&["usage", "--account", "claude-a", "--json"], b"");
+    assert_eq!(usage.code, 0, "{}{}", usage.stdout, usage.stderr);
+    let out = where_out(&h, 2);
+    assert!(out.stderr.contains("is bound to the one"), "{}", out.stderr);
+    assert_eq!(account(&login).len(), 12);
+    assert_eq!(copy(&login), renewed(1));
+    assert_eq!(copy(&one), renewed(1));
+}
+
 #[test]
 fn an_offer_without_an_answer_holds_up_no_other() {
     let h = Host::new();
@@ -191,6 +326,11 @@ fn a_new_sign_in_goes_to_every_binding() {
         sign_in("x", "z", i64::MAX).to_string(),
     )
     .unwrap();
+    // The person signs in as another account, on purpose (hgl-ai#3835).
+    let before = account(&login);
+    vendor_names(&h, "another");
+    std::fs::create_dir(login.join("renewal.offer")).unwrap();
+    write(&login.join("renewal.offer"), &renewed(5));
     let file = h.root.join("login.json");
     let request = json!({"account": "claude-a", "by": "pasted"});
     std::fs::write(&file, request.to_string()).unwrap();
@@ -202,6 +342,8 @@ fn a_new_sign_in_goes_to_every_binding() {
         assert!(!dir.join(".credentials.json.hgl").exists());
     }
     assert_eq!(vendor(&h), Vec::<String>::new());
+    assert!(account(&login).len() == 12 && account(&login) != before);
+    assert!(!login.join("renewal.offer").exists());
 }
 
 /// hgl-ai#3826: a host that stopped left the login's file empty or cut off.
@@ -314,7 +456,7 @@ fn a_binding_gets_its_copy_whatever_is_in_its_place() {
     std::os::unix::fs::symlink(login.join(".credentials.json"), &file).unwrap();
     // Stopped after the exchange: the renewed sign-in has the other name.
     std::fs::write(h.root.join("vendor/log"), "renewed\n").unwrap();
-    std::fs::write(h.root.join("vendor/refresh"), "refresh-1\n").unwrap();
+    vendor_takes(&h, "refresh-1");
     std::fs::write(two.join(".credentials.json.hgl"), renewed(1).to_string()).unwrap();
     // A link to a file that a worker cannot read itself.
     let secret = h.root.join("secret");

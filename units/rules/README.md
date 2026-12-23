@@ -14,12 +14,35 @@ hgl-ai hold clear (ID ... | --host HOST | --seat SEAT ... | --all) [--by NAME] [
 hgl-ai hold list
 ```
 
+`hold clear` unsets each hold that it names under `dispatch_hold.ID`, so each
+has its own event. `--all` unsets the section in one step and changes nothing
+where there is no hold. `--by` is `HGL_AI_SEAT`, else `operator`, for a set
+and a clear.
+
+A hold with `covers` holds all that this scope names, the controller too. One
+without it goes by `host` and `seats`, and holds the controller only by name
+or for a restart.
+
 A value is JSON. Use null to remove it. A request file holds the body of
 `req.rules.set.v1`. A stale conditional write exits 3.
+
+An edit or revert whose result equals the current document returns
+`unchanged` at the current revision, with no event or history entry. A revert
+compares after its holds are renumbered, and the order of holds is no change.
+A changed account, or one that a set names, needs a live login for its whole
+group (host, user, runtime). A revert that leaves an account group as it is
+does not check its logins.
 
 The key of a `builder` figure is a host name (`build-1`, not `build_1`).
 Edits and reverts may not add or change another key. A stored one can be
 removed and blocks no other edit.
+
+A pin's key is a unit name, a freeze's a repository name. Their reasons are
+one line of 1 to 200 bytes. Their authors, and a schedule's, are one line of 1
+to 64. A key of `context.layers` is a role of a `seat` row or a worker's role
+(`impl`, `review-final`). A schedule may hold no unknown field. Edits and
+reverts may not add or change a row that breaks one of these. A stored one can
+be corrected or removed and blocks no other edit, hold expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
 without a row is open to the owner (console, slack), the operator and the

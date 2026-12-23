@@ -71,6 +71,19 @@ the command line.
    adaptor's own default limits together, since the adaptor must end its
    CLI itself. It can be staged alone and acts from the next command. A
    refused value leaves the last one in force, which doctor shows.
+   The other figures of `[limits]` work the same way:
+
+   | Figure | Default | Acts on |
+   | --- | --- | --- |
+   | `command_seconds` | 60, at least 10 | Any other command of `stage`, `login` and `doctor`. The probes of cap get three quarters of it. Before the first stage it is 60. |
+   | `health_seconds` | 20 | Doctor's question to a service for its health. On the hub's host alone. |
+   | `usage_age_seconds` | 300 | The oldest reading of a login's usage that doctor accepts. |
+   | `program_mib` | 512 | The largest program that stage takes. It counts in the stage that names it. |
+
+   What ends at one names it. Two sizes are no settings: 16 MiB for a managed
+   file, since the host file has to be read before any setting in it is known, and
+   64 MiB for a backup's manifest, on which the host that writes it and the one
+   that restores it must agree.
    `store_warn_percent` (60) and `store_fail_percent` (85) are from how full
    the hub's store is doctor warns and fails, see "Health". They go to the
    hub's host alone, are 1 to 100, and the first is below the second. A
@@ -169,7 +182,17 @@ the command line.
    file write also generates `[bridge.logins.<account>]` for discovery.
    A retry verifies the registered sign-in with usage. Use `--reauth`
    for an explicit new sign-in. Native logins are limited to one per
-   user and runtime. The host file is
+   user and runtime. AGY needs `--pasted`, and its one account selected before
+   the sign-in, by a stage of `seat-agy` with this:
+
+   ```toml
+   [program.seat-agy.settings]
+   account = "agy-a"
+   ```
+
+   No seat program takes another setting. The selection registers nothing, and
+   later stages keep it with or without the table. Another account is refused.
+   The host file is
    `bridge/host.toml` on Linux and `host.toml` on Mac. It contains paths,
    never seeds. The bridge supplies account reports and binding checks
    (#2684).
@@ -277,10 +300,11 @@ For each component, one at a time:
 4. Run `doctor` once more. The service row says `running` and the health rows
    are ok.
 
-Doctor sends no health ask to a service that is stopped, or whose state is
-unknown or changed during the check, for the ask would wait in `REQ`. The
-latter two fail. It cannot see a bridge on another host, reports it as
-unverified and does not ask it: check it there.
+Doctor sends no health ask to a service that is stopped or failed, or whose state
+is unknown or changed during the check, for the ask would wait in `REQ`. All but
+the first fail. It asks a bridge on another host if the hub shows that it waits
+for requests. If not, it warns and does not ask: check the service there. Only
+doctor on the hub's host can ask, since the operator's key is there alone.
 
 | Component | Before its first start on a live hub | `includes` |
 | --- | --- | --- |
@@ -589,11 +613,13 @@ noticed.
 - A guard's stops and age count for its `model` alone, so a login that runs two
   models has two guards.
 - After a change of account the login takes no turn until its guard has the new
-  fingerprint.
+  fingerprint. That counts from the bridge's next reading of the login. Until then
+  it can still take one, so hold the login first.
 
 ### Later: Codex and AGY
 
-Once their logins are signed in, add them the same way, from a second file.
+Before its sign-in AGY needs its account selected, see step 5. Once their logins
+are signed in, add them the same way, from a second file.
 Its keys add to the maps and replace `review` and `mix`. From then on the
 reviewer is of another family. Wait until no review is open: one that is moves
 to a reviewer of the new rules:
@@ -687,8 +713,8 @@ disposable files under the cap profiles. For a local Claude login with a
 login directory, doctor creates a disposable binding and sibling under
 `sessions`. It checks the selected credential grant and sibling isolation.
 The separate bridge usage probe runs as the login user outside the turn
-sandbox. It requires available buckets and observations no older than five
-minutes. Other confined login profiles and further-user bindings report
+sandbox. It requires available buckets and observations no older than
+`limits.usage_age_seconds`. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
 
 More rows name what would stop or harm a task later:

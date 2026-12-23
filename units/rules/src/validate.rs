@@ -60,8 +60,14 @@ fn text(v: &Value) -> &str {
 }
 
 async fn accounts(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
-    let key = text(&event["keys"][0]);
-    let all = event.get("reverted_to").is_some() || key == "accounts";
+    // Only a set names accounts to reassert. A revert's keys are what it changed,
+    // so its unchanged groups need no live login.
+    let key = if event.get("reverted_to").is_some() {
+        ""
+    } else {
+        text(&event["keys"][0])
+    };
+    let all = key == "accounts";
     let target = key.strip_prefix("accounts.");
     let mut groups = BTreeMap::new();
     for (name, row) in map(&doc["accounts"]) {
@@ -181,6 +187,76 @@ fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A unit's name, as `file.unit.v1` has it: `^[a-z][a-z0-9-]{0,31}$`.
+fn is_unit(s: &str) -> bool {
+    hub::is_host(s) && s.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+/// A role of a `seat` row, or a worker's role in `seat-parts.v1`.
+fn is_role(s: &str) -> bool {
+    let seat = &schema::sections()["seat"]["items"]["properties"]["role"]["enum"];
+    rows(seat).any(|role| role == s)
+        || hub::Seat::Worker {
+            role: s.into(),
+            repo: "any".into(),
+            issue: 1,
+        }
+        .check()
+        .is_ok()
+}
+
+/// Whether every field of `v` is one that its reader kept, at every depth.
+fn known(v: &Value, kept: &Value) -> bool {
+    match (v, kept) {
+        (Value::Object(v), Value::Object(kept)) => v
+            .iter()
+            .all(|(k, v)| kept.get(k).is_some_and(|kept| known(v, kept))),
+        (Value::Array(v), Value::Array(kept)) => v.iter().zip(kept).all(|(v, kept)| known(v, kept)),
+        _ => true,
+    }
+}
+
+/// The checks that earlier versions did not make (hgl-ai#2911). As with
+/// [`builder_hosts`], a stored row that breaks one stays until it is corrected or
+/// removed and blocks no other change.
+fn changed_rows(doc: &Value, old: &Value) -> Result<()> {
+    fn changed<'a>(
+        new: &'a Value,
+        old: &'a Value,
+    ) -> impl Iterator<Item = (&'a String, &'a Value)> {
+        map(new).filter(move |(name, row)| old.get(name.as_str()) != Some(*row))
+    }
+    for (role, _) in changed(&doc["context"]["layers"], &old["context"]["layers"]) {
+        ensure!(is_role(role), "undefined role: context.layers.{role}");
+    }
+    for (name, _) in changed(&doc["pins"], &old["pins"]) {
+        ensure!(is_unit(name), "a pin needs a unit name: pins.{name}");
+    }
+    for section in ["pins", "freezes"] {
+        for (name, row) in changed(&doc[section], &old[section]) {
+            for (field, max) in [("reason", 200), ("by", 64)] {
+                ensure!(
+                    line(text(&row[field]), max),
+                    "{field} must be one line of 1 to {max} bytes: {section}.{name}"
+                );
+            }
+        }
+    }
+    for (name, row) in changed(&doc["schedules"], &old["schedules"]) {
+        ensure!(
+            line(text(&row["by"]), 64),
+            "by must be one line of 1 to 64 bytes: schedules.{name}"
+        );
+        let entry: ScheduleDef = serde_json::from_value(row.clone())?;
+        ensure!(
+            known(row, &serde_json::to_value(entry)?),
+            "unknown field: schedules.{name}"
+        );
+    }
+    Ok(())
+}
+
+/// What every document must hold, a stored or restored one too.
 pub fn typed(doc: &Value) -> Result<()> {
     ensure!(
         schema::accepts("doc.rules.v2", doc),
@@ -211,9 +287,15 @@ pub fn typed(doc: &Value) -> Result<()> {
         rule.validate().map_err(anyhow::Error::msg)?;
     }
     for (name, v) in map(&doc["schedules"]) {
-        let entry: ScheduleDef = serde_json::from_value(v.clone()).context("invalid schedule")?;
-        ensure!(name == &entry.name, "schedule name mismatch");
-        entry.check().map_err(anyhow::Error::msg)?;
+        let entry: ScheduleDef = serde_json::from_value(v.clone())
+            .with_context(|| format!("invalid schedule: schedules.{name}"))?;
+        ensure!(
+            name == &entry.name,
+            "schedule name mismatch: schedules.{name}"
+        );
+        entry
+            .check()
+            .map_err(|e| anyhow::anyhow!("{e}: schedules.{name}"))?;
     }
     let mut seen = BTreeSet::new();
     for repo in rows(&doc["queue_priority"]).map(text) {
@@ -222,19 +304,21 @@ pub fn typed(doc: &Value) -> Result<()> {
             "invalid queue priority"
         );
     }
-    for (name, row) in map(&doc["pins"]).chain(map(&doc["freezes"])) {
-        ensure!(
-            hub::is_repo(name)
-                && line(text(&row["reason"]), usize::MAX)
-                && line(text(&row["by"]), usize::MAX),
-            "invalid pin or freeze"
-        );
-        for stamp in ["at", "until"] {
+    for section in ["pins", "freezes"] {
+        for (name, row) in map(&doc[section]) {
             ensure!(
-                row.get(stamp)
-                    .is_none_or(|s| parse_stamp(text(s)).is_some()),
-                "invalid pin or freeze stamp"
+                hub::is_repo(name)
+                    && line(text(&row["reason"]), usize::MAX)
+                    && line(text(&row["by"]), usize::MAX),
+                "invalid name, reason or author: {section}.{name}"
             );
+            for stamp in ["at", "until"] {
+                ensure!(
+                    row.get(stamp)
+                        .is_none_or(|s| parse_stamp(text(s)).is_some()),
+                    "invalid {stamp}: {section}.{name}"
+                );
+            }
         }
     }
     for (name, v) in map(&doc["stall_limits"]) {
@@ -346,6 +430,7 @@ async fn acting(
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     typed(doc)?;
     builder_hosts(doc, old)?;
+    changed_rows(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let rule: ScreenRule = serde_json::from_value(v.clone())?;
         let before: Option<ScreenRule> =

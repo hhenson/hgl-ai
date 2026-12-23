@@ -195,17 +195,24 @@ impl Task {
     }
 
     async fn clear(&self) -> Result<()> {
+        let mut doc = self.doc.lock().await;
+        doc.reload(&self.bus).await?;
         let record = format!("doc.bridge.handoff.{}", self.name);
-        while let Some(old) = self.bus.hub.doc_get(&record).await? {
+        // One that is marked cleared has lost its record. What is there now is
+        // the next life's.
+        while doc.value["cleared"] != true
+            && doc.value.get("ended").is_some()
+            && let Some(old) = self.bus.hub.doc_get(&record).await?
+        {
             match self.bus.hub.doc_delete(&record, old.revision).await {
                 Ok(()) => break,
                 Err(kit::HubError::Conflict { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut doc = self.doc.lock().await;
         doc.amend(&self.bus, &|value: &Value| {
-            if value["cleared"] == true {
+            // A bind can have opened the worker's next life since the look.
+            if value["cleared"] == true || value.get("ended").is_none() {
                 return Ok(None);
             }
             let mut next = value.clone();
@@ -214,24 +221,43 @@ impl Task {
             Ok(Some(next))
         })
         .await?;
-        if doc.value.get("cleared_by").is_some() {
-            return Ok(());
-        }
-        // Later writes only mark releases, so this revision is the clearing's
-        // unless a bridge stopped before it could say so.
-        let at = doc.revision.context("no revision")?;
-        let binding = bindings::in_force(&doc.value).context("no binding")?;
-        let mut body = bound::seat_event(&self.name, binding, &self.rules, "cleared")?;
-        body["pending"] = bindings::unreleased(&doc.value)
-            .map(|b| json!({"number":b["number"],"host":b["host"]}))
-            .collect();
-        bound::state_once(&self.bus, "cleared", &self.name, &Value::Null, body).await?;
-        doc.amend(&self.bus, &|value: &Value| {
-            let mut next = value.clone();
-            next["cleared_by"] = json!({"revision":at.0});
-            Ok(value.get("cleared_by").is_none().then_some(next))
-        })
-        .await?;
-        Ok(())
+        state_clearing(&self.bus, &self.name, &mut doc, &self.rules).await
     }
+}
+
+/// State the clearing that `doc` shows, and mark it stated. Nothing is left to
+/// do where it is marked, or where the worker has a new life since.
+pub(super) async fn state_clearing(
+    bus: &Bus,
+    name: &str,
+    doc: &mut Record,
+    rules: &Value,
+) -> Result<()> {
+    if doc.value["cleared"] != true || doc.value.get("cleared_by").is_some() {
+        return Ok(());
+    }
+    // Later writes only mark releases, so this revision is the clearing's
+    // unless a bridge stopped before it could say so.
+    let at = doc.revision.context("no revision")?;
+    let binding = bindings::in_force(&doc.value).context("no binding")?;
+    let mut body = bound::seat_event(name, binding, rules, "cleared")?;
+    body["pending"] = bindings::unreleased(&doc.value)
+        .map(|b| json!({"number":b["number"],"host":b["host"]}))
+        .collect();
+    // Each life has a clearing of its own. The first one's id names no binding.
+    let life = match bindings::life(&doc.value) {
+        0 => Value::Null,
+        life => json!(life),
+    };
+    bound::state_once(bus, "cleared", name, &life, body).await?;
+    doc.amend(bus, &|value: &Value| {
+        if value["cleared"] != true || value.get("cleared_by").is_some() {
+            return Ok(None);
+        }
+        let mut next = value.clone();
+        next["cleared_by"] = json!({"revision":at.0});
+        Ok(Some(next))
+    })
+    .await?;
+    Ok(())
 }

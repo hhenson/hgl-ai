@@ -38,6 +38,11 @@
         }
       }
     },
+    "accepted_at": {
+      "description": "When the hub took the message, RFC 3339 in UTC, with the fraction of the second where there is one. Not the envelope's `time`, which its sender wrote. Absent in one that an earlier kit wrote.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]{1,9})?Z$"
+    },
     "skip": {
       "description": "The id of the `skip` request that set it aside.",
       "type": "string",

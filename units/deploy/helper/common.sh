@@ -35,7 +35,7 @@ absolute() {
 
 read_profile() {
     protected "$profile" f
-    deploy_user= stage= binary= manager=
+    deploy_user= stage= binary= manager= hands_over=
     while read -r key value extra || [ -n "$key" ]; do
         [ -z "$extra" ] || die 'extra field'
         case $key in
@@ -43,6 +43,7 @@ read_profile() {
             stage) absolute "$value"; stage=$value ;;
             binary) absolute "$value"; binary=$value ;;
             manager) absolute "$value"; manager=$value; protected "$manager" f ;;
+            hands_over) [ "$value" = yes ] || die 'hands_over takes yes'; hands_over=yes ;;
             '') ;;
             *) die 'unknown profile key' ;;
         esac
@@ -129,8 +130,36 @@ select_slot() {
     /usr/bin/mv -Tf "$state/slot.tmp" "$state/slot"
     fsync "$state"
 }
+
+# The boot and the hundredths of a second since it, the clock that a process's
+# start in /proc has too.
+note_uptime() {
+    read -r now rest < /proc/uptime
+    printf '%s %s\n' "$(/usr/bin/cat /proc/sys/kernel/random/boot_id)" "${now%.*}${now#*.}" > "$1"
+    fsync "$1"
+}
+
+# For a unit that hands over. The version just rolled back was in place from
+# the one noted uptime to the other. A process that started between them runs
+# it, whether the switch or a crash of the old one started it, and has to go.
+# Any other process has the right version, with work under way, and is left
+# alone. So a repeated `abandon` does nothing more.
+put_back() {
+    if [ -z "$hands_over" ]; then "$manager" restore "$1"; return; fi
+    from=0 until=0
+    if [ "$action" = rollback ]; then
+        boot=$(/usr/bin/cat /proc/sys/kernel/random/boot_id)
+        read -r since from < "$live/from"
+        [ "$since" = "$boot" ] || from=0
+        read -r since until < "$live/until"
+        [ "$since" = "$boot" ] || until=0
+    fi
+    "$manager" keep "$1" "$from" "$until"
+}
 pair() {
     [ -n "$manager" ] || die 'not a service'
+    retire=retire abandon=abandon
+    [ -z "$hands_over" ] || retire=release abandon=cut
     selection=$(/usr/bin/cat "$state/slot")
     case $selection in
         a|'start a'|'switch a') incoming=a; old=b ;;
@@ -148,16 +177,16 @@ pair() {
             [ "$selection" != "$incoming" ] || return 0
             "$manager" ready "$incoming"
             select_slot "switch $incoming"
-            "$manager" retire "$old" "$incoming"
+            "$manager" "$retire" "$old" "$incoming"
             select_slot "$incoming" ;;
         abandon)
             case $selection in
-                "start "*) "$manager" abandon "$incoming"; select_slot "$old"; incoming=$old ;;
+                "start "*) "$manager" "$abandon" "$incoming"; select_slot "$old"; incoming=$old ;;
                 # A cut-off drain. The old slot can be stopped already, so
                 # finish the switch. The new one can be down. It starts below,
                 # from the binary that was put back.
-                "switch "*) "$manager" retire "$old" "$incoming"; select_slot "$incoming" ;;
+                "switch "*) "$manager" "$retire" "$old" "$incoming"; select_slot "$incoming" ;;
             esac
-            "$manager" restore "$incoming" ;;
+            put_back "$incoming" ;;
     esac
 }

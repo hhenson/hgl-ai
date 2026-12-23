@@ -2,7 +2,7 @@
 //! registry and work in task directories, without access to either home.
 use crate::{
     client::Host,
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, System},
 };
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
@@ -155,7 +155,7 @@ pub fn check(host: &Host, cmd: &Cmd) -> Result<()> {
         source.write_all(b"bridge")?;
         source.set_permissions(fs::Permissions::from_mode(0o660))?;
         dir.set_permissions(fs::Permissions::from_mode(TASK_MODE))?;
-        let out = RealSystem.run(&cmd.clone().args(["places", &name]))?;
+        let out = host.system().run(&cmd.clone().args(["places", &name]))?;
         ensure!(
             out.ok() && out.stdout == "shared\n",
             "further user cannot share task places"

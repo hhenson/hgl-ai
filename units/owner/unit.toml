@@ -3,13 +3,14 @@ job = "Holds the owner's words: questions, answers and threads."
 platforms = ["linux-x86_64", "linux-arm64"]
 provides = [
   "doc.owner.thread.v1", "evt.owner.answer.v1", "evt.owner.said.v1", "evt.owner.decided.v1",
-  "req.owner.answer.v1",
+  "req.owner.answer.v1", "req.owner.find.v1", "find-result.v1",
   "override.owner.v1", "note.answer.v1", "note.said.v1",
 ]
 # Its own events too: its durable read of each sends the note, and the bridge's says what
-# became of it. The rules' changes that name a thread stand on it.
+# became of it. The rules' changes that name a thread stand on it. The lines of the day are
+# searched with the threads.
 consumes = [
   "evt.roles.question.v1", "evt.owner.answer.v1", "evt.owner.said.v1", "evt.bridge.note.v1",
-  "evt.rules.changed.v1", "doc.rules.v2",
+  "evt.rules.changed.v1", "doc.rules.v2", "doc.state.day.v1",
 ]
 commands = ["thread"]

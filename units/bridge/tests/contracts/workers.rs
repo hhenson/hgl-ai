@@ -874,7 +874,10 @@ async fn a_workers_turns_run_under_its_binding_and_hand_over_by_record() {
     }
     let request = &runs[1];
     assert_eq!(request["binding"]["session"], "model-a-[impl-demo#12]");
-    assert!(request.get("thread").is_none() && request.get("history").is_none());
+    // Beside the saved session the author has the thread, with what was said
+    // since, and not the notes that the session has read.
+    assert_eq!(request["thread"], runs[0]["thread"]);
+    assert!(request.get("history").is_none());
     assert_eq!(request["handoff"]["record"]["role"]["head"], H1);
 
     let (started, ended) = (w.turns("started"), w.turns("ended"));
@@ -1394,6 +1397,192 @@ async fn a_worker_is_cleared_after_its_landed_turn() {
     assert_eq!(w.roles.runs().len(), 3);
     assert_eq!(w.seats("cleared").len(), 1);
     running.stop().await.unwrap();
+    w.check();
+}
+
+/// The bind that starts the worker's next life.
+fn again(mut body: Value) -> Value {
+    body["again"] = json!(true);
+    body
+}
+
+impl W {
+    /// The implementor's first life: one turn under `bind`, then the closure
+    /// `id` of its task, and its clearing.
+    async fn live_and_clear(&self, bind: Value, id: &str) -> Value {
+        assert_eq!(self.ask(bind).await["state"], "done");
+        self.h.ack(&self.assign(&format!("{id}-work")).await).await;
+        self.roles.answers(quiet());
+        let closed = json!({"text":"Closed"});
+        let place = self.note("impl", id, "note.closed", closed).await;
+        let doc = self.until(DOC, |d| d.get("cleared_by").is_some()).await;
+        self.h.ack(&place).await;
+        doc
+    }
+}
+
+/// The issue is closed and opened again (hgl-ai#3785). `restart`: the bridge
+/// stops between the bind's write and the first turn under it.
+async fn opened_again(restart: bool) {
+    let mut w = W::new().await;
+    let mut running = w.start().await;
+    w.live_and_clear(here("impl", 1), "closed").await;
+    w.beats(11).await;
+    let old = w.until(DOC, |d| d["cleared_by"]["drained"] == true).await;
+    // A bind of the old life that comes late.
+    let late = w.ask(here("impl", 2)).await;
+    assert_eq!(late["state"], "refused");
+    assert_eq!(late["reason"], "the worker's task is over");
+    let writes = |w: &W| w.h.p.hub.writes().iter().filter(|x| x.name == DOC).count();
+    let before = writes(&w);
+    for _ in 0..2 {
+        let reply = w.ask(again(here("impl", 2))).await;
+        assert_eq!(reply["state"], "done", "{reply}");
+    }
+    assert_eq!(writes(&w), before + 1);
+    let doc = w.h.doc(DOC).await;
+    for key in ["cleared", "cleared_by", "ended", "closing", "handoff"] {
+        assert!(doc.get(key).is_none(), "{key}");
+    }
+    assert_eq!(doc["turns"], old["turns"]);
+    assert_eq!(doc["bindings"][0], old["bindings"][0]);
+    if restart {
+        running.stop().await.unwrap();
+        running = w.start().await;
+    }
+
+    w.roles.answers(wrote(H2));
+    let first = w.assign("again").await;
+    w.h.ack(&first).await;
+    let runs = w.roles.runs();
+    assert_eq!(runs.len(), 3);
+    let request = &runs[2];
+    assert_eq!(request["binding"]["number"], 2);
+    assert_eq!(request["binding"]["level"], "task-only");
+    assert!(request["thread"].is_object());
+    assert!(request["binding"].get("session").is_none());
+    for key in ["handoff", "history", "owed"] {
+        assert!(request.get(key).is_none(), "{key}");
+    }
+    let doc = w.h.doc(DOC).await;
+    assert_eq!(doc["turns"].as_array().unwrap().len(), 3);
+    assert_eq!(doc["turns"][2]["body"]["binding"], 2);
+    // Each life states its binding and its clearing, once.
+    let doc = w
+        .live_and_clear(again(here("impl", 2)), "closed-again")
+        .await;
+    assert_eq!(doc["bindings"][1]["released"], true);
+    let numbers = |state: &str| -> Vec<_> {
+        let of = |s: Value| s["binding"]["number"].clone();
+        w.seats(state).into_iter().map(of).collect()
+    };
+    assert_eq!(numbers("bound"), [1, 2]);
+    assert_eq!(numbers("released"), [1, 2]);
+    assert_eq!(w.seats("cleared").len(), 2);
+    running.stop().await.unwrap();
+    w.check();
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_cleared_worker_is_bound_again_when_its_issue_is_opened_again() {
+    opened_again(false).await;
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_restart_before_the_first_turn_of_the_next_life_changes_nothing() {
+    opened_again(true).await;
+}
+
+/// The next life can be on another host, while this one's inbox of the worker
+/// is still open and its copy of a session is still to go.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn the_next_life_on_another_host_takes_its_note_and_the_old_copy_goes() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (second, theirs) = w.second().await;
+    w.bind("impl", 1).await;
+    w.h.ack(&w.assign("first").await).await;
+    // The first host is down while the second has the worker and ends it.
+    running.stop().await.unwrap();
+    assert_eq!(w.ask(there("impl", 2)).await["state"], "done");
+    theirs.answers(quiet());
+    let closed = json!({"text":"Closed"});
+    w.note("impl", "closed", "note.closed", closed).await;
+    let doc = w.until(DOC, |d| d.get("cleared_by").is_some()).await;
+    assert!(doc["bindings"][0]["released"] != true);
+    // Its next life is on the second host too, whose inbox is not drained.
+    theirs.answers(wrote(H2));
+    let reply = w.ask(again(there("impl", 3))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    // Back, the first host forgets its copy of the old life.
+    let running = w.start().await;
+    w.until(DOC, |d| d["bindings"][0]["released"] == true).await;
+    let place = w.assign("again").await;
+    w.until("doc.bridge.note.again", |d| d.get("end").is_some())
+        .await;
+    assert_eq!(
+        w.h.doc("doc.bridge.note.again").await["end"]["kind"],
+        "turn"
+    );
+    w.acked_by(&place, 1).await;
+    assert_eq!(theirs.runs().last().unwrap()["binding"]["number"], 3);
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+/// The host that cleared the worker still has its inbox open, and gets the
+/// next life's note too. It drops nothing that is another host's now.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn the_host_that_cleared_the_worker_drops_no_note_of_its_next_life() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    let (second, theirs) = w.second().await;
+    let doc = w.live_and_clear(here("impl", 1), "closed").await;
+    assert!(doc["cleared_by"].get("drained").is_none());
+    let reply = w.ask(again(there("impl", 2))).await;
+    assert_eq!(reply["state"], "done", "{reply}");
+    let place = w.assign("again").await;
+    w.acked_by(&place, 1).await;
+    let end = w.h.doc("doc.bridge.note.again").await["end"].clone();
+    assert_eq!(end["kind"], "turn", "{end}");
+    assert_eq!(theirs.runs()[0]["binding"]["number"], 2);
+    running.stop().await.unwrap();
+    second.stop().await.unwrap();
+    w.check();
+}
+
+/// A bridge that stopped before it stated its clearing states it with the
+/// bind of the next life, which would else take the mark away unsaid.
+#[cfg(feature = "integration")]
+#[tokio::test(start_paused = true)]
+async fn a_clearing_that_was_not_stated_is_stated_before_the_next_life() {
+    let mut w = W::new().await;
+    let running = w.start().await;
+    w.bind("impl", 1).await;
+    w.h.ack(&w.assign("first").await).await;
+    running.stop().await.unwrap();
+    w.amend(PLAYED_HOST, DOC, |d| {
+        d["ended"] = json!({"seq":9,"ended_at":"20261218T000000Z"});
+        d["cleared"] = json!(true);
+        d.as_object_mut().unwrap().remove("handoff");
+    })
+    .await;
+    // The other host is asked, and answers for itself.
+    let (second, theirs) = w.second().await;
+    assert!(w.seats("cleared").is_empty());
+    assert_eq!(w.ask(again(there("impl", 2))).await["state"], "done");
+    assert_eq!(w.seats("cleared").len(), 1);
+    let doc = w.h.doc(DOC).await;
+    assert!(doc.get("cleared").is_none() && doc.get("cleared_by").is_none());
+    let place = w.assign("again").await;
+    w.acked_by(&place, 1).await;
+    assert_eq!(theirs.runs().len(), 1);
+    second.stop().await.unwrap();
     w.check();
 }
 
