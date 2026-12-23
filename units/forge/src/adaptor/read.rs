@@ -455,10 +455,37 @@ impl Ingress {
         }
         let mut payload = json!({"action":action,"number":number,"repository":{"full_name":repo.full(&repo.repo)}});
         payload[if pull { "pull_request" } else { "issue" }] = item;
-        let facts = self
+        let mut facts = self
             .observations(repo, kind, &payload, None, vec![])
             .await?;
+        if pull && action == "opened" {
+            let moved = self.moved_base(repo, number, &payload["pull_request"]);
+            facts.extend(moved.map_err(|_| fail)?);
+        }
         Ok((facts, payload))
+    }
+
+    // The base can have changed while no webhook was heard, and a bare opening
+    // replaces no comparison (hgl-ai#3744). This is the edit that the webhook
+    // states, so the recorder drops it if that one was published.
+    fn moved_base(
+        &self,
+        repo: &ForgejoForge,
+        number: u64,
+        pull: &Value,
+    ) -> std::result::Result<Option<Event>, StatusCode> {
+        if pull["base"]["ref"]
+            .as_str()
+            .is_none_or(|base| base == self.main_branch)
+        {
+            return Ok(None);
+        }
+        let revision = super::normalize::pull_revision(pull)?;
+        let mut edit = ForgeFact::PullRequestEdited { revision }
+            .into_event(&repo.repo, Some(number), crate::sha_at(pull, "/head/sha"))
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        edit.base_changed = Some(true);
+        Ok(Some(edit))
     }
 
     // Forgejo can open or reopen a labelled item without a separate
