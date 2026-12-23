@@ -1211,6 +1211,40 @@ fn keep_going_skips_failed_dependencies_but_explicit_steps_can_omit_them() {
     assert_eq!(statuses(&partial), [StepStatus::Pass]);
 }
 
+// Readers know such a step by the words alone, so they are the contract's
+// (hgl-ai#3315).
+#[test]
+fn a_step_that_the_landed_recipe_leaves_out_is_written_as_the_contract_has_it() {
+    let example: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../contracts/builder/doc.builder.build.v2.examples/ok/gate-step-left-out-by-landed-recipe.json"
+    ))
+    .unwrap();
+    // What says why a step is in or out. The rest is of one run.
+    let marks = |build: &serde_json::Value| -> Vec<_> {
+        let rows = build["steps"].as_array().unwrap().iter();
+        rows.map(|row| {
+            ["name", "status", "reason", "selection", "trigger_skip"].map(|key| row[key].clone())
+        })
+        .collect()
+    };
+    let expected = marks(&example);
+    let names: Vec<_> = expected
+        .iter()
+        .map(|row| row[0].as_str().unwrap())
+        .collect();
+    let steps: Vec<(&str, &[&str])> = names.iter().map(|name| (*name, &[][..])).collect();
+    let mut build = Build::new(&steps);
+    build.opts.left_out = expected
+        .iter()
+        .filter(|row| row[1] == "skipped")
+        .map(|row| row[0].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(build.opts.left_out.len(), 1);
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+    let written = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(marks(&serde_json::to_value(&written).unwrap()), expected);
+}
+
 #[test]
 fn shutdown_and_remote_loss_drain_workers_and_preserve_the_retry_signal() {
     for remote_drop in [true, false] {

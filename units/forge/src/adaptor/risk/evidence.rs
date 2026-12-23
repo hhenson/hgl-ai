@@ -92,6 +92,35 @@ fn last_of(rows: &[Value]) -> Option<u64> {
         .try_fold(0, |last, row| Some(row["id"].as_u64()?.max(last)))
 }
 
+/// A timeline, and why it is not whole.
+///
+/// Forgejo answers `null` in the place of a reference whose comment was
+/// deleted, for good. It does so too for a record that it fails to load, and
+/// that one can be of a label. So a `null` is passed over only where a second
+/// read has it in the same places. If not, the rows of both reads come back.
+async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)> {
+    let path = format!("{api}/timeline");
+    let list = async || repo.list("issue timeline", &path).await;
+    let nulls = |rows: &[Value]| {
+        let rows = rows.iter().enumerate();
+        rows.filter(|(_, row)| row.is_null())
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>()
+    };
+    let mut rows = list().await?;
+    let gone = nulls(&rows);
+    let mut doubt = None;
+    if !gone.is_empty() {
+        let again = list().await.unwrap_or_default();
+        if nulls(&again) != gone {
+            doubt = Some("a record of the history could not be read");
+            rows.extend(again);
+        }
+        rows.retain(|row| !row.is_null());
+    }
+    Ok((rows, doubt))
+}
+
 /// The names of the labels that an issue or pull request row has.
 fn shown(row: &Value) -> impl Iterator<Item = &str> {
     let labels = row["labels"].as_array().into_iter().flatten();
@@ -490,15 +519,18 @@ async fn subject(
     for name in before.iter().flatten() {
         memory.see(who, name);
     }
-    let timeline = async || {
-        let path = format!("{api}/timeline");
-        repo.list("issue timeline", &path).await
+    // Only a whole timeline says how far it goes.
+    let reach = |read: &Result<(Vec<Value>, Doubt)>| match read {
+        Ok((rows, None)) => last_of(rows),
+        _ => None,
     };
-    let rows = timeline().await;
-    let last = rows.as_deref().ok().and_then(last_of);
-    let last = last.map(|last| memory.place(who, last));
-    let (history, wrong) = match &rows {
-        Ok(rows) => latest(rows, owner),
+    let read = timeline(repo, &api).await;
+    let last = reach(&read).map(|last| memory.place(who, last));
+    let (history, wrong) = match &read {
+        Ok((rows, doubt)) => {
+            let (history, wrong) = latest(rows, owner);
+            (history, doubt.or(wrong))
+        }
         Err(_) => (
             BTreeMap::new(),
             Some("a page of the label history could not be read"),
@@ -543,7 +575,7 @@ async fn subject(
     if !whole
         && !now.is_empty()
         && last.is_some()
-        && let Some(last) = timeline().await.ok().as_deref().and_then(last_of)
+        && let Some(last) = reach(&timeline(repo, &api).await)
     {
         memory.place(who, last);
     }
