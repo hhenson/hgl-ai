@@ -8,7 +8,7 @@ target=${CARGO_TARGET_DIR:-$PWD/../../target}
 export CARGO_TARGET_DIR="$target"
 bin=$(mktemp -d)
 trap 'rm -rf "$bin"' EXIT
-for unit in cap tree checks cli roles seat-claude seat-codex \
+for unit in cap tree checks cli roles seat-claude seat-codex seat-agy \
     rules state usage coordinator lander builder tester deploy notifier console forge; do
     cargo build --quiet --locked --manifest-path "../$unit/Cargo.toml"
     # Two units name their program hgl-ai.
@@ -19,5 +19,11 @@ for unit in cap tree checks cli roles seat-claude seat-codex \
         break
     done
 done
-HGL_V3_PROGRAMS=$bin cargo test --locked --features integration \
+# The stand-in for the vendor's CLI, and its usage.
+cp ../seat-agy/tests/stand-in/agy "$bin/agy"
+cp ../seat-agy/fixtures/agy-usage.json "$bin/usage.json"
+export HGL_V3_PROGRAMS="$bin"
+cargo test --locked --features integration \
     --bin hgl-ai-install the_real_services -- --ignored --nocapture
+cargo test --locked --features integration \
+    --test integration the_real_agy -- --ignored --nocapture
