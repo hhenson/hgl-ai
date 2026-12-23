@@ -181,9 +181,19 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         let unit = of.split('.').nth(1).unwrap();
         let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
         let before = others.len();
-        for (file, doc) in examples(contract) {
+        for (file, mut doc) in examples(contract) {
             let name = format!("{of}.{file}");
             hub.doc_create(&name, doc.clone()).await.unwrap();
+            // Of a question's thread the page is not given who answered.
+            if contract == "doc.owner.thread.v1" {
+                let said = doc["messages"].as_array_mut().into_iter().flatten();
+                for said in said.filter_map(Value::as_object_mut) {
+                    said.retain(|field, _| field != "user" && field != "handle");
+                }
+                if let Some(answer) = doc.get_mut("answer").and_then(Value::as_object_mut) {
+                    answer.retain(|field, _| field != "user" && field != "handle");
+                }
+            }
             // Of a thread only the title is shown.
             if contract == "doc.state.thread.v2" {
                 if let Some(title) = doc["issue_text"].get("title") {

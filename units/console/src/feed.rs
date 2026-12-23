@@ -31,6 +31,8 @@ pub struct Source {
     /// The only fields that the page is given, where it does not need the whole. A dot
     /// goes into an object. A document with none of them is not shown.
     fields: &'static [&'static str],
+    /// The fields that no page is given, wherever they stand in the document.
+    without: &'static [&'static str],
     /// A build or a run is held until it has ended: the hub keeps every record.
     until_ended: bool,
 }
@@ -41,6 +43,7 @@ const fn all(of: &'static str, contract: &'static str, fields: &'static [&'stati
         of,
         contract,
         fields,
+        without: &[],
         until_ended,
     }
 }
@@ -104,7 +107,11 @@ pub const SOURCES: [Source; 9] = [
         ],
     ),
     // Its questions, and the answers with what came of them.
-    all("doc.owner.thread.", "doc.owner.thread.v1", &[]),
+    // Not who gave them: reading needs no sign-in, and that is the name of a login.
+    Source {
+        without: &["user", "handle"],
+        ..all("doc.owner.thread.", "doc.owner.thread.v1", &[])
+    },
     all(
         "doc.usage.account.",
         "doc.usage.account.v1",
@@ -150,6 +157,7 @@ impl Source {
             [] => value,
             fields => pick(&value, fields),
         };
+        leave_out(&mut value, self.without);
         mask(&mut value);
         Ok((value != json!({})).then_some(value))
     }
@@ -173,6 +181,17 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
         }
     }
     out
+}
+
+fn leave_out(v: &mut Value, names: &[&str]) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|name, _| !names.contains(&name.as_str()));
+            m.values_mut().for_each(|v| leave_out(v, names));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| leave_out(v, names)),
+        _ => {}
+    }
 }
 
 fn mask(v: &mut Value) {
