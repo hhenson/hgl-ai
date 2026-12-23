@@ -181,9 +181,9 @@ of the dependency fetch.
   `sccache`. Unlike v2, a step cannot write its checkout.
 - On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
   builder makes it before the first step. The first build of a checkout downloads
-  its crates, and later ones reuse them. No two branches share it, and nothing
-  of the account's `~/.cargo` but `bin` is read, so an account's Cargo settings
-  and registry credentials do not apply.
+  its crates, and later ones reuse them. No two branches share it. A step cannot
+  read the account's Cargo home, except its `bin`, so the account's Cargo
+  settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
