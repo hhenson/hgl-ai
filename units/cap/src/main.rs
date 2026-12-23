@@ -26,6 +26,9 @@ enum Cli {
         /// The line to the supervisor that serves the run's named Unix sockets.
         #[arg(long)]
         sockets: Option<i32>,
+        /// Refuse every socket.
+        #[arg(long)]
+        no_network: bool,
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
@@ -153,9 +156,10 @@ fn main() -> ExitCode {
             ruleset,
             refused,
             sockets,
+            no_network,
             command,
         } => {
-            let status = sandbox::confine_and_exec(ruleset, refused, sockets, &command);
+            let status = sandbox::confine_and_exec(ruleset, refused, sockets, no_network, &command);
             return ExitCode::from(status as u8);
         }
     };

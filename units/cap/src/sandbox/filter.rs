@@ -2,12 +2,24 @@
 //! connecting to one, so a run could ask the user's systemd, or any other daemon of the
 //! login, to start a process outside the sandbox and the cap. A filter cannot see a
 //! socket's path, so every one is refused until hgl-ai#3096, unless the run asks for
-//! sockets below one directory: `broker` then makes each call that names one.
+//! sockets below one directory: `broker` then makes each call that names one. The
+//! `source` profile has no socket of any family, and so no network (hgl-ai#3097).
 //!
 //! Each refusal is an error to the caller, never a signal. Connected stream pairs stay.
 //! A datagram pair does not: either end can still send to any named datagram socket.
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
+
+/// What sockets a run may make.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sockets {
+    /// The network's, and connected pairs.
+    Network,
+    /// Those, and named ones below the directory that `broker` serves.
+    Asked,
+    /// None, of any family.
+    None,
+}
 
 const AF_UNIX: u32 = libc::AF_UNIX as u32;
 const ALLOW: u32 = libc::SECCOMP_RET_ALLOW;
@@ -99,7 +111,7 @@ const fn arg(n: usize) -> libc::sock_filter {
     load(std::mem::offset_of!(libc::seccomp_data, args) + 8 * n)
 }
 
-fn calls(form: &Calls, asks: bool) -> Vec<libc::sock_filter> {
+fn calls(form: &Calls, allow: Sockets) -> Vec<libc::sock_filter> {
     let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, nr))];
     if cfg!(target_arch = "x86_64") {
         // The x32 form: native calls with this bit in the number.
@@ -115,7 +127,14 @@ fn calls(form: &Calls, asks: bool) -> Vec<libc::sock_filter> {
     if let Some(nr) = form.socketcall {
         f.extend([equal(nr, 1), ret(DENIED)]);
     }
-    if asks {
+    if allow == Sockets::None {
+        for nr in [form.socket, form.socketpair] {
+            f.extend([equal(nr, 1), ret(DENIED)]);
+        }
+        f.push(ret(ALLOW));
+        return f;
+    }
+    if allow == Sockets::Asked {
         // The address is in memory, behind another pointer. These would have to be made
         // by the supervisor whole, for every socket, to check it.
         for nr in [form.sendmsg, form.sendmmsg] {
@@ -167,13 +186,13 @@ fn arch() -> io::Result<u32> {
     ARCH.ok_or_else(|| io::Error::other("no socket filter for this architecture"))
 }
 
-/// The filter, or an error on an architecture it is not written for. For a run that
-/// `asks` for named sockets, [`addresses`] must be in force too.
-pub(super) fn sockets(asks: bool) -> io::Result<Vec<libc::sock_filter>> {
+/// The filter, or an error on an architecture it is not written for. With
+/// [`Sockets::Asked`], [`addresses`] must be in force too.
+pub(super) fn sockets(allow: Sockets) -> io::Result<Vec<libc::sock_filter>> {
     let arch = arch()?;
     let mut f = vec![load(std::mem::offset_of!(libc::seccomp_data, arch))];
     for (arch, form) in std::iter::once((arch, NATIVE)).chain(COMPAT) {
-        let body = calls(&form, asks);
+        let body = calls(&form, allow);
         f.push(equal(arch, body.len() as u8));
         f.extend(body);
     }

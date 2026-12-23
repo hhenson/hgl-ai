@@ -483,6 +483,146 @@ fn every_writable_grant_of_a_fetch_is_writable() {
     }
 }
 
+/// The listing and the extraction of a recipe source, as the builder runs them.
+#[test]
+fn a_source_run_extracts_into_its_run_directory_and_writes_nowhere_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for name in ["made/tree", "run/tree", "other"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    std::fs::write(root.join("made/tree/file"), "fixture").unwrap();
+    std::fs::write(root.join("other/private"), "private").unwrap();
+    let made = Command::new("tar")
+        .args(["-czf", "run/archive", "-C", "made/tree", "file"])
+        // On macOS, no second entry for the file's attributes.
+        .env("COPYFILE_DISABLE", "1")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let run = |command: &[&str]| {
+        let mut args = vec!["1G", "--time", "5m", "--profile", "source"];
+        args.extend(["--writable", "run", "--"]);
+        args.extend(command);
+        let out = cap(&args).current_dir(root).output().unwrap();
+        (checked_sandbox_run(&args, &out), out)
+    };
+    let (ran, out) = run(&["tar", "-tf", "run/archive"]);
+    if ran {
+        assert_eq!(out.stdout, b"file\n");
+    }
+    let (ran, _) = run(&["tar", "-xf", "run/archive", "-C", "run/tree"]);
+    if ran {
+        assert_eq!(
+            std::fs::read(root.join("run/tree/file")).unwrap(),
+            b"fixture"
+        );
+    }
+    run(&[
+        "sh",
+        "-ec",
+        r#"if tar -xf run/archive -C other 2>/dev/null; then exit 11; fi
+        if (echo no > other/new) 2>/dev/null; then exit 12; fi
+        if (echo no > new) 2>/dev/null; then exit 13; fi
+        if cat other/private 2>/dev/null; then exit 14; fi"#,
+    ]);
+    assert!(!root.join("new").exists());
+    let left: Vec<_> = std::fs::read_dir(root.join("other"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["private"]);
+}
+
+/// Runs only as the command of the test below, which gives the address it listens on.
+#[test]
+fn source_network_helper() {
+    use std::io::ErrorKind::PermissionDenied;
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    let Some(address) = std::env::var_os("CAP_SOURCE_NETWORK") else {
+        return;
+    };
+    let near = TcpStream::connect(address.to_str().unwrap()).map(drop);
+    if std::env::var_os("CAP_SOURCE_OPEN").is_some() {
+        near.unwrap();
+        return;
+    }
+    let refused =
+        |made: std::io::Result<()>| assert_eq!(made.unwrap_err().kind(), PermissionDenied);
+    refused(near);
+    // An address of no host (RFC 5737): the sandbox answers, not the network.
+    refused(TcpStream::connect("192.0.2.1:443").map(drop));
+    refused(TcpListener::bind("127.0.0.1:0").map(drop));
+    refused(
+        UdpSocket::bind("127.0.0.1:0")
+            .and_then(|udp| udp.send_to(b"x", "192.0.2.1:53"))
+            .map(drop),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        for family in [
+            libc::AF_UNIX,
+            libc::AF_INET,
+            libc::AF_INET6,
+            libc::AF_NETLINK,
+            libc::AF_PACKET,
+            libc::AF_VSOCK,
+        ] {
+            // SAFETY: socket takes no pointers.
+            let made = unsafe { libc::socket(family, libc::SOCK_DGRAM, 0) };
+            assert_eq!(errno(made.into()), libc::EACCES, "{family}");
+        }
+        let mut ends = [0; 2];
+        // SAFETY: ends has room for the two descriptors.
+        let made =
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, ends.as_mut_ptr()) };
+        assert_eq!(errno(made.into()), libc::EACCES);
+        // SAFETY: the filter refuses it before the kernel looks at the null pointer.
+        let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, 0) };
+        assert_eq!(errno(ring), libc::EPERM);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    for (nr, family) in [(102, 1), (359, libc::AF_INET), (360, libc::AF_UNIX)] {
+        let made = call32(nr, [family, libc::SOCK_STREAM, 0]);
+        assert_eq!(made, -libc::EACCES, "{nr}");
+    }
+}
+
+/// Neither loopback nor another host. The first run shows that the listener is there.
+#[test]
+fn a_source_run_has_no_network() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let exe = std::env::current_exe().unwrap();
+    let command = [
+        "--",
+        exe.to_str().unwrap(),
+        "--exact",
+        "source_network_helper",
+    ];
+    for open in [true, false] {
+        let mut args = vec!["1G"];
+        if !open {
+            args.extend(["--profile", "source"]);
+        }
+        args.extend(command);
+        let mut cmd = cap(&args);
+        cmd.env("CAP_SOURCE_NETWORK", &address);
+        if open {
+            cmd.env("CAP_SOURCE_OPEN", "1");
+        }
+        let out = cmd.output().unwrap();
+        if open {
+            assert_eq!(check(&args, &out)["exit"], 0, "{out:?}");
+        } else if !checked_sandbox_run(&args, &out) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("1 passed"), "{out:?}");
+    }
+}
+
 // A step reads its source and the shared clone, and writes only its build directory.
 #[test]
 fn a_readable_directory_is_never_writable_and_can_hold_a_writable_one() {
@@ -627,7 +767,7 @@ fn linux_profiles_get_private_scratch_and_can_read_the_resolver() {
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().canonicalize().unwrap();
     std::fs::write(root.join("private"), "fixture").unwrap();
-    for profile in ["seat", "fetch"] {
+    for profile in ["seat", "fetch", "source"] {
         let args = [
             "1G",
             "--profile",
@@ -1295,7 +1435,7 @@ fn a_sandboxed_run_cannot_start_a_process_through_the_users_systemd() {
         assert_eq!(open.stdout, b"secret", "{open:?}");
         std::fs::remove_file(&file).unwrap();
     }
-    for profile in ["build", "test", "seat", "fetch"] {
+    for profile in ["build", "test", "seat", "fetch", "source"] {
         for env in ["as-is", "by-hand"] {
             let out = run(&["--profile", profile, "--writable", work], env);
             assert!(!file.exists(), "{profile} {env}: {out:?}");
@@ -1639,6 +1779,33 @@ fn a_run_that_asks_has_named_sockets_below_one_directory_only() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_source_run_cannot_ask_for_sockets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().to_str().unwrap();
+    let args = [
+        "512M",
+        "--profile",
+        "source",
+        "--writable",
+        work,
+        "--sockets",
+        work,
+        "--",
+        "echo",
+        "ran",
+    ];
+    let out = cap(&args).output().unwrap();
+    let record = check(&args, &out);
+    assert_eq!(record["exit"], 1, "{record}");
+    assert_eq!(
+        record["error"],
+        "hgl-ai cap: the source profile has no sockets"
+    );
+    assert!(out.stdout.is_empty(), "{record}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn the_sockets_directory_must_be_in_a_writable_one() {
     let tmp = tempfile::tempdir().unwrap();
     let (work, other) = (tmp.path().join("work"), tmp.path().join("other"));
@@ -1697,7 +1864,7 @@ fn a_sandboxed_command_inherits_no_descriptor_its_caller_left_open() {
     for scope in [true, false] {
         // Without a sandbox the command does get it, so the test can see one.
         assert!(run(&[], scope).lines().any(|fd| fd == "40"));
-        for profile in ["build", "test", "seat", "fetch"] {
+        for profile in ["build", "test", "seat", "fetch", "source"] {
             let open = run(&["--profile", profile], scope);
             assert_eq!(open, "0\n1\n2\n", "{profile}");
         }
