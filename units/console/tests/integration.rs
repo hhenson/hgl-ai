@@ -142,20 +142,23 @@ impl Page {
     }
 }
 
+/// The identity of `unit`, that of `host` where its row gives each host one.
+fn identity(layout: &Layout, unit: &str, host: &str) -> String {
+    match layout.units.iter().any(|u| u.unit == unit && u.per_host) {
+        true => format!("{unit}.{host}"),
+        false => unit.to_owned(),
+    }
+}
+
 #[tokio::test]
 async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
+    let layout = layout();
+    let own = |unit: &str| identity(&layout, unit, "host-a");
+    let (builder, tester, bridge) = (own("builder"), own("tester"), own("bridge"));
     let units = [
-        "console",
-        "state",
-        "rules",
-        "builder",
-        "tester",
-        "deploy",
-        "usage",
-        "owner",
-        "bridge.host-a",
+        "console", "state", "rules", &builder, &tester, "deploy", "usage", "owner", &bridge,
     ];
-    let live = LaidOut::start(&layout(), &units).await;
+    let live = LaidOut::start(&layout, &units).await;
     let connect = |who: &'static str| live.connect(who, Arc::new(UtcClock));
     let state = connect("state").await.unwrap();
     let rules = connect("rules").await.unwrap();
@@ -191,12 +194,8 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         ("doc.bridge.load", "doc.bridge.load.v1"),
         ("doc.owner.thread", "doc.owner.thread.v1"),
     ] {
-        // The bridge has an identity for each host.
-        let unit = match of.split('.').nth(1).unwrap() {
-            "bridge" => "bridge.host-a",
-            unit => unit,
-        };
-        let hub = live.connect(unit, Arc::new(UtcClock)).await.unwrap();
+        let unit = own(of.split('.').nth(1).unwrap());
+        let hub = live.connect(&unit, Arc::new(UtcClock)).await.unwrap();
         let before = others.len();
         for (file, mut doc) in examples(contract) {
             let name = format!("{of}.{file}");
