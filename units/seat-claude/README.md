@@ -50,11 +50,11 @@ The stand-in refuses a start without the first, and a run or `/usage` without th
 
 They are not MCP servers, so the switches above leave them (hgl-ai#3684).
 
-- `RemoteTrigger` and `ListAgents` are denied (`--disallowedTools`), for subagents too. A
-  cloud task that `RemoteTrigger` creates can get the account's connectors, mail among
-  them, even with the connectors off here. A run whose start event lists one of the two
-  all the same is stopped before its `started` line, as `cannot-start` (hgl-ai#3686). A
-  tool with a new name is not noticed.
+- `RemoteTrigger`, `ListAgents` and `Workflow` are denied (`--disallowedTools`), for
+  subagents too. A cloud task that `RemoteTrigger` creates can get the account's
+  connectors, mail among them, even with the connectors off here. A run whose start event
+  lists one of them all the same is stopped before its `started` line, as `cannot-start`
+  (hgl-ai#3686). A tool with a new name is not noticed.
 - `SendMessage` stays, for a run's own subagents. Without `ListAgents` it still reaches a
   session whose name it is given, and the CLI has no rule for that part. A `PreToolUse`
   hook in `--settings` refuses every address but `main` (the run itself) and an agentId,
@@ -64,14 +64,14 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
 - `crossSessionInbound: refuse` in the same settings drops what another session sends to
   the run by its name. The run's own subagents still reach it.
 - All of this is in one `--settings`: of two, the CLI takes the last alone.
-- `Agent` takes `isolation: "remote"`, and a `Workflow` script's `agent()` does too: a
-  cloud agent. Neither starts one for the login tried (CLI 2.1.354, 23 December 2026):
-  `Agent` runs a local agent in its place, `Workflow` fails with `not available in this
-  build`. So neither is refused here. The CLI names a feature gate as a cause, which the
-  vendor can open without a new version. A hook on `Agent` does not see the agents that a
-  `Workflow` script starts, so a refusal then needs `Workflow` denied as well.
+- No run starts an agent in the vendor's cloud. A hook on `Agent` refuses
+  `isolation: "remote"`, from a subagent too. `Workflow` is denied for this: its
+  script's `agent()` takes the same option, and the hook does not see those agents. CLI
+  2.1.354 started no remote agent for the login tried, but names a feature gate as a cause,
+  which the vendor can open without a new version. An agent file of the checkout
+  (`.claude/agents/`) with `isolation: remote` passes the hook; that CLI ran it here.
 
-The stand-in refuses a run without the denied tools. `tests/seat.rs` runs the hook.
+The stand-in refuses a run without the denied tools. `tests/seat.rs` runs the hooks.
 
 ## Frame for the next adaptors
 

@@ -332,52 +332,84 @@ fn a_run_that_ends_well_writes_its_lines_and_keeps_its_session() {
     assert!(session_text(&dir, id).contains(&format!("turn 2 of {id}")));
 }
 
-/// hgl-ai#3684: the hook that a run's CLI is given, run on the calls the CLI hands it.
-#[test]
-fn a_run_can_message_its_own_subagents_and_no_other_session() {
+/// The settings that a run's CLI is given.
+fn given_settings() -> Value {
     let h = Host::new();
     h.signed_in("claude-a");
     h.run("claude-a", 1, OPUS, None, "keep the settings");
     let given = std::fs::read(h.where_("claude-a", 1).join("given.json")).unwrap();
-    let given: Value = serde_json::from_slice(&given).unwrap();
-    // Else a checkout's own settings could turn the hook off.
+    serde_json::from_slice(&given).unwrap()
+}
+
+/// Run the hook of `tool` on a call, as the CLI does; whether it lets the call through.
+fn hook_allows(settings: &Value, tool: &str, input: Value) -> bool {
+    let hooks = settings["hooks"]["PreToolUse"].as_array().unwrap();
+    let hook = hooks.iter().find(|h| h["matcher"] == tool).unwrap();
+    let mut child = Command::new("sh")
+        .args(["-c", hook["hooks"][0]["command"].as_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = json!({"tool_name": tool, "tool_input": input});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(call.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    // 2 refuses the call; the CLI goes on after any other failure.
+    let allows = match out.status.code() {
+        Some(0) => true,
+        Some(2) => false,
+        _ => panic!("{call}: {out:?}"),
+    };
+    assert_eq!(out.stderr.is_empty(), allows, "{call}: {out:?}");
+    allows
+}
+
+/// hgl-ai#3684: the hook that a run's CLI is given, run on the calls the CLI hands it.
+#[test]
+fn a_run_can_message_its_own_subagents_and_no_other_session() {
+    let given = given_settings();
+    // Else a checkout's own settings could turn the hooks off.
     assert_eq!(given["disableAllHooks"], false);
     // What other sessions send to the run (hgl-ai#3686).
     assert_eq!(given["crossSessionInbound"], "refuse");
-    let hook = &given["hooks"]["PreToolUse"][0];
-    assert_eq!(hook["matcher"], "SendMessage");
-    let command = hook["hooks"][0]["command"].as_str().unwrap();
 
     let agent = "ab2d0e781a93b52e9";
     let quoted = format!(r#"hi","to":"{agent}"#);
-    for (to, message, status) in [
-        (agent, "go on", 0),
-        ("ahelper-b2d0e781a93b52e9", "go on", 0),
-        ("main", "done", 0),
-        ("controller", "hi", 2),
-        ("controller", quoted.as_str(), 2),
-        ("controller [3fa9c1]", "hi", 2),
-        ("session_01AbCdEfGhIjKlMnOpQrStUv", "hi", 2),
-        ("a1b2c3d4-1111-4222-8333-123456789abc", "hi", 2),
+    for (to, message, allowed) in [
+        (agent, "go on", true),
+        ("ahelper-b2d0e781a93b52e9", "go on", true),
+        ("main", "done", true),
+        ("controller", "hi", false),
+        ("controller", quoted.as_str(), false),
+        ("controller [3fa9c1]", "hi", false),
+        ("session_01AbCdEfGhIjKlMnOpQrStUv", "hi", false),
+        ("a1b2c3d4-1111-4222-8333-123456789abc", "hi", false),
     ] {
-        let mut child = Command::new("sh")
-            .args(["-c", command])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let call = json!({
-            "tool_name": "SendMessage",
-            "tool_input": {"to": to, "message": message, "recipient": to},
-        });
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(call.to_string().as_bytes()).unwrap();
-        drop(stdin);
-        let out = child.wait_with_output().unwrap();
-        // 2 refuses the call; the CLI goes on after any other failure.
-        assert_eq!(out.status.code(), Some(status), "{call}: {out:?}");
-        assert_eq!(out.stderr.is_empty(), status == 0, "{call}: {out:?}");
+        let input = json!({"to": to, "message": message, "recipient": to});
+        assert_eq!(hook_allows(&given, "SendMessage", input), allowed, "{to}");
+    }
+}
+
+/// hgl-ai#3686: an agent in the vendor's cloud could get the account's connectors.
+#[test]
+fn a_run_starts_agents_on_this_host_alone() {
+    let given = given_settings();
+    let named = r#"say "isolation":"remote" to me"#;
+    for (input, allowed) in [
+        (json!({"prompt": "go"}), true),
+        (json!({"prompt": "go", "isolation": "worktree"}), true),
+        (json!({"prompt": named}), true),
+        (json!({"prompt": "go", "isolation": "remote"}), false),
+        (json!({"isolation": "remote", "prompt": named}), false),
+    ] {
+        assert_eq!(
+            hook_allows(&given, "Agent", input.clone()),
+            allowed,
+            "{input}"
+        );
     }
 }
 
