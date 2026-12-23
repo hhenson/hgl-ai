@@ -1,0 +1,10 @@
+{
+  "name": "debugger",
+  "run": "tests/debugger",
+  "platforms": [
+    "linux",
+    "macos"
+  ],
+  "time": "10m",
+  "terminal": true
+}
