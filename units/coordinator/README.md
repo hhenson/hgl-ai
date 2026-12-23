@@ -504,13 +504,17 @@ A gate is also asked for at once when `main` moves, which counts as a try. A
 newer Ready at the same head and the operator's `land` step do so too, and
 the count starts anew. The lander's refusal alone starts a wait.
 
-A worker's work is asked for again only while `doc.state.seat` still says that
-the seat waits for that build or run as not run, and nobody else has started
-it again. The request's ID comes from the build or run, so a restart or the
-same event again starts nothing twice. Tries count by the worker's first ask.
+A worker's work is asked for again only while `doc.state.seat` still shows a
+wait that was not run, and no newer build or run of the same ask is on record.
+The document shows the newest such wait alone, so an older one is judged by
+the records. The request's ID comes from the build or run, so a restart or the
+same event again starts nothing twice. Tries count by the worker's first ask,
+also one that starts after the wait for its reply is over.
 An invalid request, or one that the builder or the tester refuses, goes to the
 controller at once. Work of a control seat, a gate or a release is not the
-coordinator's to repeat.
+coordinator's to repeat. Nor is a build or run whose event came before the
+coordinator consumed these events: it needs `build again` or `test again` by
+hand.
 
 ### Not ported
 
