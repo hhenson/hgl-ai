@@ -113,6 +113,9 @@ the built program on a live hub, with contract examples for its peers.
 contracts in one tar in the checkout's layout. `tests.toml` runs from that
 tar alone. Tests find their files from the working directory and the
 service one level above the test program, never from a build-time path.
+The service in it is the release build. The tests are built in Cargo's test
+profile, as the gate builds them, so that v3's tester and the gate see the same
+failures (hgl-ai#3833).
 
 ## Live figures
 

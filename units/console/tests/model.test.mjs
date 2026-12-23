@@ -74,6 +74,15 @@ test("a row says the step, the wait, the workers and the links in words", () => 
   assert.equal(model.link(null, "demo", 7), null);
 });
 
+test("a row has the title that the task's thread states", () => {
+  const all = {
+    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+  };
+  assert.deepEqual(model.tasks(all, STATUS, NOW).groups[0].rows.map((r) => r.title), ["v3 kit: a clock", ""]);
+  assert.equal(model.task(all, "demo.7", STATUS, NOW).title, "v3 kit: a clock");
+});
+
 test("a length of time", () => {
   const minute = 60_000;
   assert.equal(model.length(59_999), "less than a minute");
@@ -167,4 +176,22 @@ test("an account has its windows, each with its reset and its forecast", () => {
   assert.equal(model.when("20261223T140000Z", NOW), "in 2 h");
   assert.equal(model.when(at, NOW), "1 h ago");
   assert.equal(model.when(null, NOW), "");
+});
+
+test("a time of today is the time alone, 24 hours, in the reader's zone", () => {
+  const zone = process.env.TZ;
+  process.env.TZ = "Asia/Dubai";
+  try {
+    const now = model.time("20261223T140000Z"); // 18:00 there
+    const at = (stamp) => model.clock(model.time(stamp), now, "en-US");
+    assert.equal(at("20261223T133000Z"), "17:30");
+    // Midnight is the zone's own, and it is 00, not 24.
+    assert.equal(at("20261222T201500Z"), "00:15");
+    assert.equal(at("20261222T195900Z"), "Dec 22, 2026, 23:59");
+    assert.equal(at("20261223T201500Z"), "Dec 24, 2026, 00:15");
+    assert.equal(at(null), "");
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
 });

@@ -1,6 +1,9 @@
 //! The private send endpoint from v2's bridge. The role checks and queues a
 //! draft before answering. Publication belongs to the bridge after the turn.
-use crate::note_send::{Draft, TurnHandler};
+use crate::{
+    ask::Words,
+    note_send::{Draft, TurnHandler},
+};
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,10 +19,20 @@ const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Request {
     token: String,
-    draft: Draft,
+    #[serde(flatten)]
+    asked: Asked,
+}
+/// What a command of the turn gives, under its name.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Asked {
+    /// `note send`
+    Draft(Draft),
+    /// `ask`
+    Ask(Words),
 }
 #[derive(Serialize, Deserialize)]
 struct Reply {
@@ -86,7 +99,10 @@ impl Endpoint {
             Err("the turn request is over the size limit".into())
         } else {
             match serde_json::from_slice::<Request>(&line) {
-                Ok(req) if tokens_equal(&req.token, &self.token) => handler.send(req.draft),
+                Ok(req) if tokens_equal(&req.token, &self.token) => match req.asked {
+                    Asked::Draft(draft) => handler.send(draft),
+                    Asked::Ask(words) => handler.ask(words),
+                },
                 Ok(_) => Err("the send endpoint refused the turn token".into()),
                 Err(_) => Err("not a turn request".into()),
             }
@@ -108,7 +124,12 @@ impl Endpoint {
     }
 }
 
-pub async fn submit(endpoint: &str, token: &str, draft: Draft) -> anyhow::Result<Value> {
+pub async fn submit(
+    endpoint: &str,
+    token: &str,
+    name: &str,
+    asked: &impl Serialize,
+) -> anyhow::Result<Value> {
     let addr: SocketAddr = endpoint.parse()?;
     anyhow::ensure!(
         addr.ip().is_loopback(),
@@ -116,10 +137,7 @@ pub async fn submit(endpoint: &str, token: &str, draft: Draft) -> anyhow::Result
     );
     let exchange = async {
         let mut stream = TcpStream::connect(addr).await?;
-        let request = Request {
-            token: token.to_string(),
-            draft,
-        };
+        let request = serde_json::json!({"token":token,name:asked});
         let mut encoded = serde_json::to_vec(&request)?;
         encoded.push(b'\n');
         stream.write_all(&encoded).await?;

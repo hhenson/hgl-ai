@@ -22,6 +22,8 @@ use crate::{
 };
 
 const QUESTION: &str = "evt.roles.question";
+/// What became of a note, the unit's own among them.
+const NOTE: &str = "evt.bridge.note";
 const INPUT: &str = "req.owner.answer";
 
 struct Owner {
@@ -42,7 +44,7 @@ pub async fn start(hub: Arc<dyn Hub>, live: Arc<Live>) -> hub::Result<Running> {
     };
     // Its own events too: each is sent to its seat as a note, and tried again until it is.
     Service::new("owner", env!("CARGO_PKG_VERSION"), hub)
-        .consume(&[QUESTION, ANSWER, SAID])
+        .consume(&[QUESTION, ANSWER, SAID, NOTE])
         .ways(&[CLOSE])
         .start(unit)
         .await
@@ -92,7 +94,7 @@ impl Unit for Owner {
 
     async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
         let kind = msg.env.kind.as_str();
-        if ![QUESTION, ANSWER, SAID].contains(&kind) {
+        if ![QUESTION, ANSWER, SAID, NOTE].contains(&kind) {
             return Handled::Refused(format!("{kind} is not read here"));
         }
         if msg.env.v != 1 || !schema::accepts(&format!("{kind}.v1"), &msg.body) {
@@ -105,6 +107,7 @@ impl Unit for Owner {
         let limits = self.live.refresh().limits();
         let done = match kind {
             QUESTION => store::question(hub, msg, &limits).await,
+            NOTE => store::ended(hub, msg).await,
             _ => store::deliver(hub, msg, &limits).await,
         };
         match done {

@@ -1,0 +1,439 @@
+//! `hgl-ai ask`, `ask reply` and `ask withdraw`: an implementor's words to the owner
+//! (hgl-ai#3860). They go the way of `note send`, to the turn's endpoint, and the bridge
+//! publishes them after the turn. One that it refuses there fails the whole turn, so all
+//! that can be known is checked here, where the asker still sees the reason.
+use crate::{
+    job::Job,
+    note_send::{Outbox, TurnHandler, TurnSend},
+    redact::redact,
+};
+use anyhow::{Context, Result, bail, ensure};
+use hgl_ai_kit::command::{self, Done, MAX_REQUEST_BYTES};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, io::BufRead};
+
+const KIND: &str = "evt.roles.question";
+/// Characters of a title at most (`evt.roles.question.v1`).
+const TITLE_MAX: usize = 200;
+
+/// The body of one `evt.roles.question`, and its thread where the words name one.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Words {
+    thread: Option<String>,
+    body: Value,
+}
+
+pub async fn send_in_turn(
+    env: &crate::Env,
+    args: &[String],
+    input: &mut dyn BufRead,
+) -> Result<Done> {
+    let turn = TurnSend::detect(env, "ask")?;
+    let sent = turn.submit("ask", &parse(args, input)?).await?;
+    let id = sent["id"].as_str().context("no thread in the answer")?;
+    let text = format!("{id}\nIt goes out when this turn ends.");
+    Ok(Done::new(json!({"id":id}), text))
+}
+
+/// The value of each flag, and the text of the one that may come from a file.
+struct Flags<'a, 'i> {
+    pairs: Vec<(&'a str, String)>,
+    input: &'i mut dyn BufRead,
+}
+
+impl<'a, 'i> Flags<'a, 'i> {
+    fn read(
+        args: &'a [String],
+        known: &[&str],
+        many: &[&str],
+        input: &'i mut dyn BufRead,
+    ) -> Result<Self> {
+        let mut pairs: Vec<(&str, String)> = Vec::new();
+        let mut it = args.iter();
+        while let Some(arg) = it.next() {
+            let (name, value) = match arg.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
+                _ => (arg.as_str(), None),
+            };
+            ensure!(known.contains(&name), "unexpected argument {name:?}");
+            ensure!(
+                many.contains(&name) || pairs.iter().all(|(n, _)| *n != name),
+                "{name} is given twice"
+            );
+            let value = match (name, value) {
+                ("--outcome", None) => String::new(),
+                ("--outcome", Some(_)) => bail!("--outcome takes no value"),
+                (_, Some(value)) => value,
+                _ => it
+                    .next()
+                    .with_context(|| format!("{name} needs a value"))?
+                    .clone(),
+            };
+            pairs.push((name, value));
+        }
+        Ok(Self { pairs, input })
+    }
+
+    fn all(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.pairs
+            .iter()
+            .filter(move |(n, _)| *n == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn get(&self, name: &str) -> Option<String> {
+        self.all(name).next().map(str::to_owned)
+    }
+
+    /// `name`, or the file that `file` names; `-` is the standard input.
+    fn text(&mut self, name: &str, file: &str) -> Result<Option<String>> {
+        match (self.get(name), self.get(file)) {
+            (Some(_), Some(_)) => bail!("give one of {name} and {file}"),
+            (None, Some(path)) if path == "-" => {
+                command::read_bounded(&mut *self.input, "standard input", MAX_REQUEST_BYTES)
+                    .map(Some)
+            }
+            (None, Some(path)) => {
+                let read = std::fs::File::open(&path).with_context(|| format!("opening {path}"))?;
+                command::read_bounded(read, &path, MAX_REQUEST_BYTES).map(Some)
+            }
+            (text, None) => Ok(text),
+        }
+    }
+}
+
+fn thread(args: &[String]) -> Result<(String, &[String])> {
+    let (id, rest) = args.split_first().context("name the thread: q-XXXXXXXX")?;
+    Ok((id.clone(), rest))
+}
+
+fn parse(args: &[String], input: &mut dyn BufRead) -> Result<Words> {
+    match args.first().map(String::as_str) {
+        Some("reply") => {
+            let (id, rest) = thread(&args[1..])?;
+            let known = ["--body", "--body-file", "--outcome"];
+            let mut flags = Flags::read(rest, &known, &[], input)?;
+            let text = flags.text("--body", "--body-file")?;
+            let text = text.context("give one of --body and --body-file")?;
+            let mut body = json!({"type":"message","text":text});
+            if flags.get("--outcome").is_some() {
+                body["outcome"] = json!(true);
+            }
+            Ok(Words {
+                thread: Some(id),
+                body,
+            })
+        }
+        Some("withdraw") => {
+            let (id, rest) = thread(&args[1..])?;
+            let flags = Flags::read(rest, &["--reason"], &[], input)?;
+            let reason = flags.get("--reason").unwrap_or_default();
+            Ok(Words {
+                thread: Some(id),
+                body: json!({"type":"withdraw","reason":reason}),
+            })
+        }
+        _ => ask(args, input),
+    }
+}
+
+fn ask(args: &[String], input: &mut dyn BufRead) -> Result<Words> {
+    let known = [
+        "--title",
+        "--priority",
+        "--question",
+        "--issue",
+        "--context",
+        "--context-file",
+        "--option",
+        "--consequence",
+        "--suggest",
+        "--reason",
+        "--example",
+        "--example-file",
+    ];
+    let many = ["--option", "--consequence"];
+    let mut flags = Flags::read(args, &known, &many, input)?;
+    ensure!(
+        flags.get("--context-file").as_deref() != Some("-")
+            || flags.get("--example-file").as_deref() != Some("-"),
+        "only one text can come from the standard input"
+    );
+    let mut body = json!({"type":"ask"});
+    for (field, flag) in [
+        ("title", "--title"),
+        ("priority", "--priority"),
+        ("question", "--question"),
+    ] {
+        body[field] = json!(flags.get(flag).with_context(|| format!("missing {flag}"))?);
+    }
+    let context = flags.text("--context", "--context-file")?;
+    let example = flags.text("--example", "--example-file")?;
+    for (field, value) in [
+        ("issue", flags.get("--issue")),
+        ("context", context),
+        ("suggested", flags.get("--suggest")),
+        ("reason", flags.get("--reason")),
+        ("example", example),
+    ] {
+        if let Some(value) = value {
+            body[field] = json!(value);
+        }
+    }
+    let labelled = |flag: &str| -> Result<Vec<(String, String)>> {
+        let split = |text: &str| {
+            let (label, line) = text
+                .split_once(':')
+                .with_context(|| format!("{flag} {text:?}: expected LABEL:TEXT"))?;
+            Ok((label.trim().to_owned(), line.trim().to_owned()))
+        };
+        flags.all(flag).map(split).collect()
+    };
+    let mut options: Vec<Value> = labelled("--option")?
+        .into_iter()
+        .map(|(label, line)| json!({"label":label,"line":line}))
+        .collect();
+    for (label, text) in labelled("--consequence")? {
+        let of = options.iter_mut().find(|o| o["label"] == label);
+        let of = of.with_context(|| format!("--consequence {label}: no such option"))?;
+        ensure!(
+            of.get("consequence").is_none(),
+            "--consequence {label} is given twice"
+        );
+        of["consequence"] = json!(text);
+    }
+    if !options.is_empty() {
+        body["options"] = json!(options);
+    }
+    Ok(Words { thread: None, body })
+}
+
+fn label(s: &str) -> bool {
+    (1..=16).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_thread(id: &str, first: &str) -> bool {
+    id.strip_prefix(first).is_some_and(|hex| {
+        hex.len() == 8
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+/// What the contract, the bridge and the owner unit ask of a question.
+fn check_ask(body: &Value) -> Result<()> {
+    let text = |field: &str| body[field].as_str().unwrap_or_default();
+    let title = text("title");
+    ensure!(
+        !title.trim().is_empty() && title.chars().count() <= TITLE_MAX && !title.contains('\n'),
+        "a title is one line of at most {TITLE_MAX} characters"
+    );
+    ensure!(
+        matches!(text("priority"), "p1" | "p2" | "p3"),
+        "--priority is p1, p2 or p3"
+    );
+    ensure!(!text("question").trim().is_empty(), "an empty question");
+    let options = body["options"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut seen = BTreeSet::new();
+    for o in options {
+        let name = o["label"].as_str().unwrap_or_default();
+        ensure!(
+            label(name),
+            "option label {name:?}: use [A-Za-z0-9_-], at most 16"
+        );
+        ensure!(seen.insert(name), "option {name} is given twice");
+        ensure!(o["line"] != "", "option {name}: empty line");
+        ensure!(o["consequence"] != "", "--consequence {name} is empty");
+    }
+    if let Some(suggested) = body["suggested"].as_str() {
+        ensure!(
+            seen.contains(suggested),
+            "--suggest {suggested}: no such option"
+        );
+    }
+    ensure!(
+        body["reason"].is_null() || body["suggested"].is_string(),
+        "--reason says why an option is suggested: give --suggest"
+    );
+    ensure!(body["example"] != "", "an empty example");
+    Ok(())
+}
+
+/// Every text of `body`, masked.
+fn masked(body: &mut Value) {
+    match body {
+        Value::String(s) => *s = redact(s),
+        Value::Array(a) => a.iter_mut().for_each(masked),
+        Value::Object(m) => m.values_mut().for_each(masked),
+        _ => {}
+    }
+}
+
+/// The thread's words of this turn, by their type.
+fn said(out: &Outbox, thread: &str, kind: &str) -> bool {
+    out.messages
+        .iter()
+        .any(|m| m["kind"] == KIND && m["about"]["ask"] == *thread && m["body"]["type"] == kind)
+}
+
+/// Whether `thread` is a question of this worker that still waits for the owner.
+fn is_open(job: &Job, out: &Outbox, thread: &str) -> bool {
+    let answered = job.items().iter().any(|i| {
+        let env = &i.note["env"];
+        env["kind"] == "note.answer" && env["about"]["ask"] == *thread
+    });
+    let waits = job.asked().iter().any(|id| id == thread) && !answered;
+    (waits || said(out, thread, "ask")) && !said(out, thread, "withdraw")
+}
+
+impl TurnHandler<'_> {
+    pub fn ask(&self, words: Words) -> Result<Value, String> {
+        self.to_owner(words).map_err(|e| e.to_string())
+    }
+
+    fn to_owner(&self, words: Words) -> Result<Value> {
+        let j = self.job;
+        ensure!(
+            j.review.is_none(),
+            "a review or a sign-off cannot ask the owner: its turn never gets the answer. Say it \
+             in your verdict"
+        );
+        let Words { thread, mut body } = words;
+        ensure!(
+            body.to_string().len() <= MAX_REQUEST_BYTES,
+            "over the {MAX_REQUEST_BYTES} byte limit"
+        );
+        let mut out = self.out.borrow_mut();
+        let kind = body["type"].as_str().unwrap_or_default().to_owned();
+        let id = match (kind.as_str(), thread) {
+            ("ask", None) => {
+                check_ask(&body)?;
+                if body["issue"].is_null() {
+                    body["issue"] = json!(format!("{}#{}", j.repo(), j.issue()));
+                }
+                format!("q-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+            }
+            ("message" | "withdraw", Some(id)) => {
+                ensure!(
+                    is_thread(&id, "q-"),
+                    "thread {id}: a question has an id like q-0123abcd"
+                );
+                if kind == "withdraw" {
+                    ensure!(
+                        is_open(j, &out, &id),
+                        "{id} is no open question of this seat"
+                    );
+                } else {
+                    let text = body["text"].as_str().unwrap_or_default();
+                    ensure!(!text.trim().is_empty(), "an empty message");
+                }
+                id
+            }
+            _ => bail!("no words for the owner"),
+        };
+        masked(&mut body);
+        let mut about = j.task();
+        about["ask"] = json!(id);
+        out.messages
+            .push(json!({"kind":KIND,"body":body,"about":about}));
+        Ok(json!({"id":id}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(args: &[&str]) -> Result<Words> {
+        let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
+        parse(&args, &mut "from the input".as_bytes())
+    }
+
+    const ASK: [&str; 6] = [
+        "--title",
+        "Drain wording",
+        "--priority",
+        "p2",
+        "--question",
+        "Keep it?",
+    ];
+
+    fn asked(more: &[&str]) -> Result<Value> {
+        let body = words(&[&ASK, more].concat())?.body;
+        check_ask(&body)?;
+        Ok(body)
+    }
+
+    #[test]
+    fn a_question_has_what_its_flags_say() {
+        let body = asked(&[
+            "--option",
+            "a: Keep it",
+            "--option=b:Change it: all",
+            "--consequence",
+            "b:One wording.",
+            "--suggest",
+            "b",
+            "--reason",
+            "It is shorter.",
+            "--example-file",
+            "-",
+        ]);
+        assert_eq!(
+            body.unwrap(),
+            json!({"type":"ask","title":"Drain wording","priority":"p2","question":"Keep it?",
+                "options":[{"label":"a","line":"Keep it"},
+                    {"label":"b","line":"Change it: all","consequence":"One wording."}],
+                "suggested":"b","reason":"It is shorter.","example":"from the input"})
+        );
+        assert!(asked(&[]).is_ok());
+        let reply = words(&["reply", "q-0123abcd", "--outcome", "--body-file", "-"]).unwrap();
+        assert_eq!(reply.thread.as_deref(), Some("q-0123abcd"));
+        assert_eq!(
+            reply.body,
+            json!({"type":"message","text":"from the input","outcome":true})
+        );
+    }
+
+    #[test]
+    fn a_question_that_the_owner_unit_would_refuse_is_refused_here() {
+        let two = ["--option", "a:x", "--option", "b:y"];
+        for (more, why) in [
+            (&["--suggest", "z"][..], "no such option"),
+            (&["--consequence", "z:then"], "no such option"),
+            (&["--consequence", "a:1", "--consequence", "a:2"], "twice"),
+            (&["--consequence", "a:"], "is empty"),
+            (&["--option", "a:again"], "a is given twice"),
+            (&["--option", "a b:line"], "option label"),
+            (&["--option", "c:"], "empty line"),
+            (&["--option", "c"], "expected LABEL:TEXT"),
+            (&["--reason", "why"], "give --suggest"),
+            (&["--example", ""], "empty example"),
+            (&["--title", "again"], "--title is given twice"),
+            (&["--context", "x", "--context-file", "y"], "give one of"),
+            (&["--context-file", "-", "--example-file", "-"], "only one"),
+            (&["--from", "seat-b"], "unexpected argument"),
+            (&["--suggest"], "needs a value"),
+        ] {
+            let e = asked(&[&two, more].concat()).unwrap_err().to_string();
+            assert!(e.contains(why), "{more:?}: {e}");
+        }
+        for (field, value) in [
+            ("title", "two\nlines"),
+            ("title", " "),
+            ("priority", "p0"),
+            ("question", " "),
+        ] {
+            let mut body = asked(&[]).unwrap();
+            body[field] = json!(value);
+            assert!(check_ask(&body).is_err(), "{field} {value:?}");
+        }
+        assert!(words(&["reply", "q-0123abcd"]).is_err());
+        assert!(words(&["reply"]).is_err() && words(&["withdraw"]).is_err());
+    }
+}

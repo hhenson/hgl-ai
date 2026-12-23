@@ -343,6 +343,49 @@ async fn a_base_changed_in_the_second_of_a_text_edit_is_stated_too() {
     assert_eq!(edits[0].body["revision"], edits[1].body["revision"]);
 }
 
+/// The comparison of the binding is against main, and the opening that a start
+/// states replaces none (hgl-ai#3744).
+#[tokio::test(start_paused = true)]
+async fn a_base_changed_while_the_adaptor_was_down_is_stated_once_at_the_start() {
+    for (base, heard, expected) in [
+        ("next", false, vec!["opened", "edited", "read"]),
+        // Its webhook came before the stop.
+        ("next", true, vec!["opened", "read"]),
+        ("main", false, vec!["opened", "read"]),
+    ] {
+        let mut rig = Rig::bound().await;
+        rig.pull(|p| {
+            p["title"] = json!("Task");
+            p["body"] = json!("Refs #12");
+            p["base"]["ref"] = json!(base);
+            p["updated_at"] = json!(LATER);
+        });
+        if heard {
+            rig.edited(json!({"ref": {"from": base}})).await;
+        }
+        let before = rig.events().len();
+        rig.restart().await;
+        let events = rig.events().split_off(before);
+        assert_eq!(kinds(&events), expected, "{base} {heard}");
+        assert!(events[0].body.get("files").is_none());
+        if let Some(edit) = events
+            .iter()
+            .find(|m| m.body["kind"] == "pull-request-edited")
+        {
+            assert_eq!(edit.body["base_changed"], true);
+            let about = edit.env.about.as_ref().unwrap();
+            assert_eq!((about.pr, about.head.as_deref()), (Some(40), Some(HEAD)));
+            let dir = contracts();
+            let errors =
+                contract::check(&[dir.path().to_owned()], "evt.forge.pr.v1", &edit.to_json());
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        // The next start finds nothing new.
+        rig.restart().await;
+        assert_eq!(rig.events().len(), before + expected.len());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn what_moved_or_closed_during_the_read_is_not_published() {
     fn edit(f: &mut Forge, change: impl FnOnce(&mut Value)) {

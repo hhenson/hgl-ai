@@ -112,6 +112,20 @@ impl Fleet {
         bridge.publish(draft).await.unwrap();
     }
 
+    /// What the bridge says became of the note `note`, once the unit has read it.
+    async fn note_ended(&self, up: &mut Running, id: &str, note: &str, end: Value) {
+        let mut body = json!({ "note": note, "kind": "note.answer", "sender": "owner",
+            "seat": { "kind": "worker", "role": "impl", "repo": "demo", "issue": 12 },
+            "state": "ended" });
+        body.as_object_mut()
+            .unwrap()
+            .extend(end.as_object().unwrap().clone());
+        let bridge = self.bus.connect("bridge.host-a");
+        let draft = Draft::new("evt.bridge.note", body).id(id);
+        bridge.publish(draft).await.unwrap();
+        assert_eq!(handled(up, id).await, Handled::Done);
+    }
+
     /// The question [`Q`], once the unit has its thread.
     async fn question(&self, up: &mut Running) {
         self.seat_says(worker(), Q, "ask-1", ask()).await;
@@ -510,6 +524,17 @@ async fn questions_are_checked() {
     ));
     assert_eq!(fleet.thread(Q).await, before);
 
+    let other = Seat::Control {
+        name: "seat-ctl".into(),
+    };
+    fleet
+        .seat_says(other, Q, "w-0", json!({ "type": "withdraw" }))
+        .await;
+    let Handled::Refused(why) = handled(&mut up, "w-0").await else {
+        panic!("another seat's withdrawal is taken")
+    };
+    assert!(why.contains("impl-demo#12's to withdraw"), "{why}");
+    assert_eq!(fleet.thread(Q).await, before);
     fleet
         .seat_says(worker(), Q, "w-1", json!({ "type": "withdraw" }))
         .await;
@@ -594,6 +619,108 @@ async fn every_word_is_kept() {
     let refused = fleet.owner_says("console", "r-huge", say(Q, &huge)).await;
     assert!(refusal(&refused).contains("too long to deliver"));
     assert_eq!(fleet.thread(Q).await["older"], 11);
+}
+
+/// The words of a card: what each option leads to, why one is suggested and an example, as
+/// the seat gave them; then who took the owner's answer, and what came of it.
+#[tokio::test]
+async fn a_card_has_its_words_and_what_became_of_the_answer() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let mut asked = ask();
+    asked["options"][0]["consequence"] = json!("Two wordings stay.");
+    asked["reason"] = json!("The page has it already.");
+    asked["example"] = json!("`2 turns left`");
+    fleet.seat_says(worker(), Q, "ask-1", asked.clone()).await;
+    assert_eq!(handled(&mut up, "ask-1").await, Handled::Done);
+    let t = fleet.thread(Q).await;
+    for field in ["options", "reason", "example"] {
+        assert_eq!(t[field], asked[field], "{field}");
+    }
+
+    fleet.said("r-1", accept(Q)).await;
+    let note = fleet.notes(1).await.remove(0).1["id"].clone();
+    let note = note.as_str().unwrap();
+    let before = fleet.thread(Q).await;
+    let turn = "20261218T000000Z-host-a-1";
+    // Another unit's note, one that is not known, and a move: none is an end of this one.
+    let moved = json!({ "end": "move", "moved_to": { "kind": "control", "name": "seat-ctl" } });
+    fleet.note_ended(&mut up, "b-1", note, moved).await;
+    let others = json!({ "end": "turn", "turn": turn, "sender": "coordinator" });
+    fleet.note_ended(&mut up, "b-2", note, others).await;
+    let taken = json!({ "end": "turn", "turn": turn });
+    fleet
+        .note_ended(&mut up, "b-3", "note-9", taken.clone())
+        .await;
+    assert_eq!(fleet.thread(Q).await, before);
+
+    fleet.note_ended(&mut up, "b-4", note, taken).await;
+    let t = fleet.thread(Q).await;
+    for at in [&t["answer"], &t["messages"][0]] {
+        assert_eq!(at["taken_by"], worker().written());
+        assert!(at["taken_at"].is_string() && at["dropped"].is_null());
+    }
+    assert_eq!(t["updated_at"], before["updated_at"]);
+    // The first end stays.
+    let late = json!({ "end": "drop", "reason": "cleared" });
+    fleet.note_ended(&mut up, "b-5", note, late).await;
+    assert_eq!(fleet.thread(Q).await, t);
+
+    let done = json!({ "type": "message", "text": "The wording is changed.", "outcome": true });
+    let early = "q-00000002";
+    fleet.seat_says(worker(), early, "ask-2", ask()).await;
+    fleet.seat_says(worker(), early, "m-0", done.clone()).await;
+    assert_eq!(handled(&mut up, "m-0").await, Handled::Done);
+    let said = &fleet.thread(early).await["messages"][0];
+    assert!(said["outcome"].is_null() && said["body"] == "The wording is changed.");
+    fleet.seat_says(worker(), Q, "m-1", done).await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    let t = fleet.thread(Q).await;
+    assert_eq!(t["messages"][1]["outcome"], true);
+    assert!(t["messages"][0]["outcome"].is_null());
+    let text = fleet.show(&["show", Q]).await.unwrap().text;
+    for part in [
+        "Then: Two wordings stay.",
+        "Why: The page has it already.",
+        "Example: `2 turns left`",
+        "(taken by impl-demo#12, 18 Dec",
+        "(outcome):\nThe wording is changed.",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
+/// The owner's words whose note no seat takes, and words that the record has dropped by
+/// the time their note's end comes.
+#[tokio::test]
+async fn the_end_of_a_note_is_found_where_its_words_are() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let long = "w".repeat(20 << 10);
+    fleet.said("r-old", say(Q, &long)).await;
+    fleet.said("r-gone", say(Q, "Anyone?")).await;
+    let notes = fleet.notes(2).await;
+    let id = |n: usize| notes[n].1["id"].as_str().unwrap().to_owned();
+    // Marked in the record, which drops the message later; and the other way round.
+    let gone = json!({ "end": "drop", "reason": "cleared", "kind": "note.said" });
+    fleet.note_ended(&mut up, "b-1", &id(1), gone).await;
+    let t = fleet.thread(Q).await;
+    assert_eq!(t["messages"][1]["dropped"], "the seat was cleared");
+    assert!(t["messages"][1]["taken_by"].is_null());
+    for i in 0..52 {
+        fleet.said(&format!("r-{i}"), say(Q, "More.")).await;
+    }
+    assert_eq!(fleet.thread(Q).await["older"], 4);
+    let taken = json!({ "end": "turn", "turn": "20261218T000000Z-host-a-1" });
+    fleet.note_ended(&mut up, "b-2", &id(0), taken).await;
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    let first = &full["messages"][0];
+    assert_eq!(
+        (&first["body"], &first["taken_by"]),
+        (&json!(long), &json!(worker().written()))
+    );
+    assert_eq!(full["messages"][1]["dropped"], "the seat was cleared");
 }
 
 #[tokio::test]
