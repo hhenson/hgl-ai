@@ -459,7 +459,7 @@ async fn the_real_services_start_from_a_stage() -> Result<()> {
         .split_once("[program.notifier.settings]\n")
         .context("notices")?;
     let notices = notices.replace(
-        "~/slack.url",
+        "/path/to/slack.url",
         &private("slack.url", "http://127.0.0.1:1/x")?,
     );
     let settings = |unit: &str| -> Result<String> {

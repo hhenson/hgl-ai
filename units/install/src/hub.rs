@@ -191,14 +191,16 @@ jetstream {{
     }
 
     /// Waits until the running hub knows each key. A reload has no answer.
-    pub async fn known(&self, url: &str) -> Result<()> {
-        let end = tokio::time::Instant::now() + RELOAD;
+    pub async fn known(&self, url: &str, seconds: u32) -> Result<()> {
+        let limit = std::time::Duration::from_secs(seconds.into());
+        let end = tokio::time::Instant::now() + limit;
         for c in &self.users {
             while let Err(e) = NatsHub::connect_with(url, c, Arc::new(UtcClock)).await {
                 ensure!(
                     tokio::time::Instant::now() < end,
-                    "the hub did not take the key of {} by a reload ({e}). It runs on as \
-                     before. Its log says why, .local/state/hgl-v3/logs/nats.log",
+                    "the hub did not take the key of {} by a reload in {seconds} s \
+                     (reload_seconds): {e}. It runs on as before. Its log says why, \
+                     .local/state/hgl-v3/logs/nats.log",
                     c.identity
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -207,9 +209,6 @@ jetstream {{
         Ok(())
     }
 }
-
-/// How long the hub may take to reload its configuration.
-const RELOAD: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) async fn check_access(hub: &dyn Hub, layout: &Layout) -> Result<()> {
     let identity = hub.identity();

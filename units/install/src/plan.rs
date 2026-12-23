@@ -423,6 +423,7 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         monitor: monitor.port(),
         memory_mib: mib("max_memory_store")?,
         file_mib: mib("max_file_store")?,
+        reload_seconds: crate::reload_seconds(),
         other_hosts: text
             .lines()
             .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
@@ -979,7 +980,10 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
         report!("applications left as they are: {}", busy.join(", "));
     }
     if reload {
-        report!("the hub takes new keys by a reload, without a restart");
+        report!(
+            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds)",
+            p.reload_seconds
+        );
     }
     report!("#2479 pending: all units can read all events, notes and identified buckets");
     match mode {
@@ -1012,7 +1016,7 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                 );
                 if reload {
                     host.control(&["kill", "--signal=HUP", SERVICE])?;
-                    plan.keys.known(&host.url()).await?;
+                    plan.keys.known(&host.url(), p.reload_seconds).await?;
                 } else {
                     host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
                 }

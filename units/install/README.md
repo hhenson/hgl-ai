@@ -343,7 +343,7 @@ at least one channel, tried in their order:
 issue_url = "https://forge.example/owner/{repo}/issues/{n}" # the link of a notice
 [[program.notifier.settings.notify]]
 kind = "slack"                      # or ntfy or email, as units/notifier has them
-webhook_file = "~/slack.url"        # 0600, the service login's own
+webhook_file = "/path/to/slack.url" # 0600, the service login's own
 ```
 
 Put the secret in its file first. Stage and doctor neither read nor print it.
@@ -778,6 +778,7 @@ Apply writes the key, the definition of the service and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
 waits on them stay. No reload changes the server's name, so the file keeps it, with
 the generation of the new text beside it. Apply ends once the hub knows every key.
+It waits `reload_seconds` of the profile for that, 30 if not set, and prints the value.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
 This holds only where keys are all that is new. For any other change of the

@@ -46,6 +46,7 @@ fn setup() -> Result<(OwnedDir, Profile, Paths, PathBuf)> {
         monitor: 0,
         memory_mib: 128,
         file_mib: 256,
+        reload_seconds: 30,
         other_hosts: vec![],
         remove_hosts: vec![],
     };
