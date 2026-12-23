@@ -99,6 +99,8 @@ struct Lane {
     visits: Option<Visits>,
     /// Why the last attempt of an ask had no proof of the risk.
     unproven: BTreeMap<String, String>,
+    /// Who brought the owner's word for an ask, and its thread.
+    words: BTreeMap<String, String>,
 }
 
 /// Line 1 until the forge has read the risk again for the attempt.
@@ -624,6 +626,7 @@ impl Lander {
             told: BTreeMap::new(),
             visits: None,
             unproven: BTreeMap::new(),
+            words: BTreeMap::new(),
         };
         loop {
             news.borrow_and_update();
@@ -681,6 +684,9 @@ impl Lander {
             };
             self.show_count(&lane.repo, journal);
             let mut asks = journal.queue().asks().to_vec();
+            let queue = journal.queue();
+            let word = |a: &LandAsk| Some((a.request.clone(), queue.word(&a.request)?));
+            lane.words = asks.iter().filter_map(word).collect();
             let refusing = journal.refusing().cloned();
             match settled {
                 Ok(()) => {}
@@ -862,6 +868,7 @@ impl Lander {
             (view, history.task_of(&ask.repo, ask.pr).await?)
         };
         let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
+        judged.standing.word = lane.words.get(&ask.request).cloned();
         let body = judged.status(ask, place)?;
         let end = judged.standing.end();
         let waits = end.is_none() && !judged.standing.holds();

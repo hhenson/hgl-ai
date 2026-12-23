@@ -16,6 +16,10 @@ One loop for each repository of the landing settings, beside the kit's service:
    lease, a hub fault, unusable landing settings, or an earlier push or refusal
    that is not settled. It says nothing of the change. Ask again later under a new
    ID, as the hub keeps the answer to the old one (#3407).
+   Only `coordinator`, `owner` and `operator` may ask. An ask from `owner` or
+   `operator` is at the owner's word: line 8 of the status names the sender and the
+   thread. It goes through the same gate. An ask that `console` or `slack` made
+   before #3972 and that is already in the queue is finished as it was taken.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
    on `main` ends the ask.
