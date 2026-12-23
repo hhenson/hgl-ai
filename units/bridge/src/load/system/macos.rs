@@ -135,6 +135,26 @@ pub fn block(fs: &libc::statfs) -> u64 {
     fs.f_bsize.into()
 }
 
+/// The device that the volume of `path` is mounted from. The volumes of an APFS
+/// container share its room, so theirs is the container's.
+pub fn id(path: &Path) -> Option<String> {
+    let fs = statfs(path)?;
+    // SAFETY: the kernel ends each name with a 0 within its field.
+    let [from, kind] = [fs.f_mntfromname.as_ptr(), fs.f_fstypename.as_ptr()]
+        .map(|name| unsafe { CStr::from_ptr(name) }.to_string_lossy());
+    let container = |from: &str| {
+        let number = from.strip_prefix("/dev/disk")?.split('s').next()?;
+        Some(format!("apfs {number}"))
+    };
+    let apfs = (kind == "apfs").then(|| container(&from)).flatten();
+    Some(apfs.unwrap_or_else(|| from.into_owned()))
+}
+
+/// statfs(2) of an APFS volume counts its container's blocks.
+pub fn whole(path: &Path) -> Option<Room> {
+    super::volume(path)
+}
+
 /// The disks under the volume: an APFS volume is a device of its own, whose
 /// parents in the registry lead to the driver of each disk that holds it.
 pub fn devices(work: &Path) -> Option<BTreeMap<String, Device>> {

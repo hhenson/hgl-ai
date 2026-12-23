@@ -162,11 +162,11 @@ async fn v3_installs_restarts_and_stops_beside_v2() -> Result<()> {
         hub.doc_get("doc.state.keep").await?.context("document")?
     };
 
-    // A repeated apply starts no second server. A change restarts the one.
+    // A repeated apply starts no second server. A smaller store restarts the one.
     let first = manager.hub.borrow().as_ref().unwrap().pid();
     run(&p, &manager, Mode::Apply).await?;
     assert_eq!(manager.hub.borrow().as_ref().unwrap().pid(), first);
-    p.file_mib += 1;
+    p.file_mib -= 1;
     manager.profile.file_mib = p.file_mib;
     run(&p, &manager, Mode::Apply).await?;
     assert_eq!(manager.starts.get(), 2);

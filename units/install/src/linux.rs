@@ -219,6 +219,7 @@ impl crate::plan::Manager for Host<'_> {
         }
         if let Some(id) = pid {
             let process = PathBuf::from(format!("/proc/{id}"));
+            same_server(&fs::read_link(process.join("exe"))?, &self.server)?;
             ensure!(
                 process.metadata()?.uid() == self.profile.uid
                     && fs::read_link(process.join("exe"))? == self.server
@@ -241,6 +242,17 @@ impl crate::plan::Manager for Host<'_> {
             .context("reserved console port in use")?;
         Ok(pid)
     }
+}
+
+/// Linux marks the program of a process so once its file is gone or replaced.
+fn same_server(runs: &Path, installed: &Path) -> Result<()> {
+    ensure!(
+        runs.as_os_str() != format!("{} (deleted)", installed.display()).as_str(),
+        "another nats-server was installed at {} since the hub started. A new version of the \
+         server needs a full stop: stop the v3 services and then the hub, and run install apply",
+        installed.display()
+    );
+    Ok(())
 }
 
 pub(crate) fn vacant(p: &Profile) -> Result<()> {
@@ -324,7 +336,7 @@ pub(crate) fn manager(
     );
     let state = get("ActiveState")?;
     if !hub {
-        // An unchanged hub leaves these alone. Any change needs them stopped.
+        // The plan of the hub says whether they may stay as they are.
         let busy = get("UnitFileState")? != "disabled" || !matches!(state, "inactive" | "failed");
         return Ok((None, busy));
     }
@@ -410,6 +422,15 @@ mod tests {
             .is_err()
         );
         assert!(manager(&state.replace("MainPID=0", "MainPID=42"), path, true, false).is_err());
+    }
+
+    #[test]
+    fn a_replaced_server_is_named() {
+        let installed = Path::new("/usr/bin/nats-server");
+        same_server(installed, installed).unwrap();
+        let runs = Path::new("/usr/bin/nats-server (deleted)");
+        let why = same_server(runs, installed).unwrap_err().to_string();
+        assert!(why.contains("another nats-server was installed"), "{why}");
     }
 
     #[test]

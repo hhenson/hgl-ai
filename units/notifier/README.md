@@ -14,16 +14,17 @@ and is tried again until a channel takes it. The digest, the report and stalls f
 ## What is sent
 
 A row of `urgent` in the rules decides, and nothing in this unit. An event that matches no
-row sends nothing. The rows are read again for each event. For v3's escalations the rules
-need this row, which the first rules document does not have yet:
+row sends nothing. The rows are read again for each event. The first rules document has
+these rows for v3, among v2's ([rules](../rules/README.md), "Urgent events"):
 
 ```json
 { "event": "evt.coordinator.decision", "when": { "action": ["escalate"], "state": ["applied"] } }
+{ "event": "evt.deploy.rolled_back" }
+{ "event": "evt.receiver.report" }
 ```
 
-`{ "event": "evt.deploy.rolled_back" }` and `{ "event": "evt.receiver.report" }` do the same
-for a roll-back and for a landing that a person must look at. `rules set` replaces the whole
-list, so send every row.
+A hub that already has a rules document keeps its own rows. `hgl-ai rules set urgent JSON
+--reason TEXT` replaces the whole list, so send every row.
 
 The health check `urgent` lists the events of the rows, and those that this version does not
 read.
@@ -84,6 +85,10 @@ to = ["owner@example.com"]
 user = "fleet"                          # optional, with password_file
 password_file = "/path/to/smtp.password"    # mode 0600
 ```
+
+Whoever knows the topic of an unprotected ntfy server can read and send its messages.
+Health, item failures and logs name the server only, and keep the status of its reply
+without the text. A record written by an earlier version can still name the topic.
 
 One channel takes each item. For two readers, such as the owner and the operator, let both
 follow one ntfy topic or Slack channel, or name both in `to`.

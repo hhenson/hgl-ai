@@ -86,6 +86,13 @@ pub struct Plan {
     // Sequence of the newest order this service signed.
     pub orders: u64,
     pub flight: Option<Flight>,
+    // Requests to end a flight, by ID.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub ends: Map<String, end::End>,
+    // Host to the flight that was ended while it was gone. Its agent has yet to
+    // give that order up.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub ended: Map<String, Flight>,
     pub blocked: Option<String>,
     // Units whose last order ended before the install. See `Cancelled`.
     #[serde(skip_serializing_if = "Map::is_empty")]
@@ -118,6 +125,9 @@ pub struct Places {
     tick: u64,
     // Unit to its version to where that landed.
     pub(crate) landings: Map<String, Map<String, u64>>,
+    // Place to the time of the landing event there, in seconds.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub(crate) times: Map<u64, i64>,
     // Unit to the versions whose landing only a package's record gave so far.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub(crate) found: Map<String, Set<String>>,
@@ -245,6 +255,10 @@ pub struct Closed {
     pub version: String,
     pub reason: String,
     pub at: String,
+    // The place of its roll, where a later landing replaced it. That one can
+    // turn out to be an earlier one, and the request is then carried out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roll: Option<u64>,
 }
 /// Nothing was installed and the build has not failed, so the unit can get
 /// another order. It waits until each other unit has had its turn: one that
@@ -319,6 +333,7 @@ impl Plan {
             main: at,
             tick: at,
             landings: Map::new(),
+            times: Map::new(),
             found: Map::new(),
             rolls: self
                 .wanted
@@ -790,6 +805,36 @@ impl Plan {
             .collect()
     }
 
+    // The commit that health names: the last landing by its first place. One of
+    // the kit or the contracts alone has no other place here.
+    fn settle_main(&mut self, head: &str, new: Option<u64>) {
+        let places = self.places.get_or_insert_default();
+        if let Some(at) = new.filter(|at| places.main <= *at) {
+            self.main = head.into();
+            places.main = at;
+        }
+        let none = Set::new();
+        let units = places.landings.iter();
+        let landed = units.flat_map(|(unit, all)| {
+            let found = places.found.get(unit).unwrap_or(&none);
+            let own = all.iter().filter(|(version, _)| !found.contains(*version));
+            own.map(move |(version, at)| (*at, unit, version))
+        });
+        let landed: Vec<_> = landed
+            .map(|(at, unit, version)| {
+                let heads = self.heads.get(unit);
+                let head = heads.and_then(|heads| heads.get(version));
+                (at, head.unwrap_or(version).clone())
+            })
+            .collect();
+        // A copy of it can have come before its first event.
+        let first = landed.iter().filter(|(_, of)| *of == self.main).min();
+        places.main = first.map_or(places.main, |(at, _)| places.main.min(*at));
+        if let Some((at, head)) = landed.into_iter().max().filter(|(at, _)| *at > places.main) {
+            (places.main, self.main) = (at, head);
+        }
+    }
+
     // An older service left these, with no landing to derive them from.
     fn unplaced(&self, at: u64) -> Map<String, String> {
         let places = self.places.as_ref().map(|p| &p.main_versions);
@@ -814,19 +859,28 @@ impl Plan {
                 if m.env.about.as_ref().and_then(|a| a.repo.as_deref()) == Some(repo) =>
             {
                 let head = string(&b["merge"]["resulting_main"]);
-                if places.main <= at {
-                    self.main = head.into();
-                    places.main = at;
-                }
+                let time = m.env.time.timestamp();
+                places.times.insert(at, time);
+                let rows = b["units"].as_array().into_iter().flatten();
+                let rows: Vec<_> = rows
+                    .map(|row| (string(&row["unit"]), row))
+                    .filter(|(unit, _)| !matches!(*unit, "kit" | "contracts"))
+                    .collect();
+                let dropped = |p: &Self, unit| p.dropped_landing(unit, head, at, time);
+                let again = rows.iter().any(|(unit, _)| {
+                    let first = self.landing(unit, self.version_at(unit, head));
+                    first.is_some_and(|first| first < at) || dropped(self, unit)
+                });
                 let mut release = false;
-                for row in b["units"].as_array().into_iter().flatten() {
-                    let unit = string(&row["unit"]);
-                    if matches!(unit, "kit" | "contracts") {
+                for (unit, row) in rows {
+                    if dropped(self, unit) {
+                        tracing::warn!(%unit, %head, "ignored a copy of a landing that is no longer kept");
                         continue;
                     }
                     self.place_landing(unit, head, at, Some(&row["platforms"]));
                     release |= unit == "release";
                 }
+                self.settle_main(head, (!again).then_some(at));
                 let version = self.version_at("release", head).to_owned();
                 if release && !self.release_inputs.contains_key(&version) {
                     let at = self.landing("release", &version).unwrap_or(at);
@@ -1478,6 +1532,11 @@ impl Proof<'_> {
                                 && d["base_sha"] == initial["base_sha"])),
                     "different work at {current}"
                 );
+                // Whole on both sides does not make them the same steps.
+                ensure!(
+                    outcomes(&d) == outcomes(initial),
+                    "{id} states other steps than {current} ran"
+                );
                 // Each reused test run names its own build. For a build
                 // only the terminal producer is needed after this walk.
                 if kind == "tester" || from.is_none() {
@@ -1758,6 +1817,7 @@ impl Proof<'_> {
         let mut ids = Set::from([op.build.as_str()]);
         let mut repack = None;
         let mut works = Vec::new();
+        let inputs = plan.inputs(&op.version);
         for row in build["packed"]
             .as_array()
             .context("missing packed inputs")?
@@ -1765,7 +1825,6 @@ impl Proof<'_> {
             let unit = string(&row["unit"]);
             let id = string(&row["build"]);
             let version = string(&row["version"]);
-            let inputs = plan.inputs(&op.version);
             ensure!(
                 ids.insert(id)
                     && expected.remove(unit)
@@ -2078,6 +2137,16 @@ fn complete(kind: &str, artifact: bool, d: &Value) -> bool {
                 .iter()
                 .all(|row| row["changed_paths"].is_null() && (ran(row) || left_out(row)))
     })
+}
+
+// Each step and how it ended. A summary can leave out the rest of a row.
+fn outcomes(d: &Value) -> Vec<(&str, &str)> {
+    let rows = d["steps"].as_array().into_iter().flatten();
+    let mut all: Vec<_> = rows
+        .map(|row| (string(&row["name"]), string(&row["status"])))
+        .collect();
+    all.sort_unstable();
+    all
 }
 
 // The seat that asked, by name or by parts.

@@ -13,7 +13,11 @@ use std::{
 use hgl_ai_kit::{Check, hub::About, settings};
 use toml::{Table, Value};
 
-use crate::{channel::Notify, notify::shown_url, redact};
+use crate::{
+    channel::Notify,
+    notify::{shown_server, shown_url},
+    redact,
+};
 
 const FIX: &str = "correct [notifier] in the host file, no restart is needed";
 
@@ -241,7 +245,7 @@ impl Settings {
             .notify
             .iter()
             .map(|c| match c {
-                Notify::Ntfy { url, .. } => format!("ntfy {}", shown_url(url)),
+                Notify::Ntfy { url, .. } => format!("ntfy {}", shown_server(url)),
                 Notify::Slack { .. } => "slack".into(),
                 Notify::Email { smtp, .. } => format!("email {smtp}"),
             })
@@ -369,6 +373,12 @@ mod tests {
             to = ["owner@example.com"]
         "#;
         assert!(s.apply(&table(text)).is_empty());
+        // Health names the server of an ntfy channel, not its topic.
+        let shown = s.shown();
+        assert!(
+            shown.contains("ntfy https://ntfy.example.com/[topic], slack"),
+            "{shown}"
+        );
         let kinds: Vec<_> = s.notify.iter().map(Notify::kind).collect();
         assert_eq!(kinds, ["ntfy", "slack", "email"]);
         assert!(matches!(

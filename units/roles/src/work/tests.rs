@@ -950,6 +950,51 @@ fn a_commit_killed_before_the_branch_moved_is_made_again() {
     assert_eq!(e.pushes(), 1);
 }
 
+/// A pin's commit is made from its parent alone, so a retry applies it whatever the
+/// submodule's directory holds (hgl-ai#3100).
+#[cfg(feature = "integration")]
+#[test]
+fn a_pin_s_commit_killed_before_the_branch_moved_is_applied() {
+    let e = env();
+    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    let link = format!("160000,{old},dep");
+    let src = e.src();
+    e.git
+        .run(&src, ["update-index", "--add", "--cacheinfo", &link])
+        .unwrap();
+    e.git.run(&src, ["commit", "-qm", "dep"]).unwrap();
+    let start = e.head();
+    let model = String::new();
+    e.trees
+        .work_begin(&e.dir, Stamp { model, ..stamp() })
+        .unwrap();
+    let pin = serde_json::json!({"want":[{"path":"dep","sha":new,"source":"dep main"}]});
+    let pin = crate::pin::Pin::parse(&pin).unwrap();
+    // The directory is missing.
+    let pins = e.trees.pins_to_set(&[pin]).unwrap();
+    let killed = e
+        .trees
+        .tracked_step(
+            &e.dir,
+            &e.file,
+            (None, &pins),
+            &rules(),
+            Until::Journal,
+            &mut None,
+        )
+        .now();
+    assert!(killed.is_err());
+    assert_eq!(e.head(), start);
+    let journaled = e.record().committing.unwrap().commit;
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, journaled.as_str(), true)
+    );
+    assert_eq!(e.rev(&src, "HEAD:dep"), new);
+    assert_eq!(e.record().committing, None);
+}
+
 /// Review 15638 P1: rewound to the parent with the commit's changes still in the tree (and
 /// no reflog): the exact commit is applied again and reaches origin, the new work on it.
 #[cfg(feature = "integration")]

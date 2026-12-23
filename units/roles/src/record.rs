@@ -36,6 +36,11 @@ impl Draft {
             r["owed_host"] = r["host"].clone();
         }
     }
+    /// The turn wrote the branch from `start` on, with no model (hgl-ai#3100).
+    pub fn wrote(&mut self, start: &str) {
+        self.record["start_head"] = json!(start);
+        self.record["can_write"] = json!(true);
+    }
     pub fn finish(
         mut self,
         j: &Job,

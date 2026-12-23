@@ -18,6 +18,12 @@ A task is in the queue only with the label `ready`. `priority` only orders it
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
 
+A task's wait on a question ends at its answer, or when the operator closes
+the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
+on a closed question starts no wait. The close sends the asking seat no note,
+since the owner said nothing: whoever closes it gives the seat its next work.
+Whether to add an operator's note is an open decision of hgl-ai#3853.
+
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
 The rules contract lacks that order, so ties use repository name and issue
@@ -66,6 +72,13 @@ the same task, ask and build, and a delivery sent by `tester` or
 A helper's done does not deliver the report to its requester. A topic
 can answer a legacy control ask when the report's bridge delivery proves
 the original inbox and the admission identifies that exact ask.
+
+A close that the bridge runs again starts with no notes. State takes that
+start only from a worker or topic whose last admission was its task's
+closure, and admits nothing again. Any other start with no notes is refused.
+Follow-up to hgl-ai#3775, which changes `units/state/` only: the bridge's
+README and the comment on `state_reads` in its `tests/contracts/workers.rs`
+still say that State sets this start aside. Correct both, then remove this note.
 
 ## Recovery and limits
 
@@ -120,7 +133,12 @@ the task ends. `status REPO#N` then gives the task's state and landing and
 says why its timeline is not shown (hgl-ai#3665). With `--json` that is an
 object with `task`, `timeline` (null) and `why`, in place of the rows.
 
-Host `tree_inventory` keeps all heartbeat rows without paths. The v1
+Host `tree_inventory` keeps all heartbeat rows without paths. A test or
+debug tree's row gets a `seat`, as seat parts, from a turn of that worker
+in either order, never from the inventory. The turn must admit a note other
+than the task's closure, whose turn removes the tree. The seat stays until a
+heartbeat no longer lists the tree. The v1 rows cannot hold a worker's parts, so
+`trees` here and in the task document leave it out. The v1
 `trees` field keeps main trees even when idle. Tasks and copies need
 a seat or builder. Missing task `review` flags default to `false`.
 Legacy note fields require a string seat. Worker bindings remain structured.

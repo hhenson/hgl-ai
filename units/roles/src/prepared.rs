@@ -45,10 +45,11 @@ impl Answer {
 }
 
 /// The turn's private endpoint of the bridge.
+#[derive(Clone)]
 pub struct Bridge {
-    address: SocketAddr,
-    token: String,
-    env: Env,
+    pub address: SocketAddr,
+    pub token: String,
+    pub env: Env,
 }
 
 impl Bridge {
@@ -75,7 +76,8 @@ impl Bridge {
         let limits = Limits::read(&self.env);
         let exchange = async {
             let stream = TcpStream::connect(self.address).await?;
-            exchange(stream, &self.token, prepared).await
+            let asked = ("prepared", prepared);
+            exchange(stream, &self.token, asked, MAX_REPLY, &mut false).await
         };
         match timeout(limits.get(&BRIDGE_ANSWER), exchange).await {
             Ok(Ok(line)) => answer(prepared, &line),
@@ -85,17 +87,22 @@ impl Bridge {
     }
 }
 
-async fn exchange(
+/// Write one operation's line and read the answer's, of at most `most` bytes. `written`
+/// says whether the bridge can have the request.
+pub async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     token: &str,
-    prepared: &Value,
+    (operation, value): (&str, &Value),
+    most: u64,
+    written: &mut bool,
 ) -> io::Result<Vec<u8>> {
     let mut stream = tokio::io::BufReader::new(stream);
-    let request = json!({"token":token,"prepared":prepared});
+    let request = json!({"token":token,operation:value});
     stream.write_all(format!("{request}\n").as_bytes()).await?;
     stream.flush().await?;
+    *written = true;
     let mut line = Vec::new();
-    stream.take(MAX_REPLY).read_until(b'\n', &mut line).await?;
+    stream.take(most).read_until(b'\n', &mut line).await?;
     Ok(line)
 }
 
@@ -237,8 +244,10 @@ mod tests {
         let (mut bridge, ours) = tokio::io::duplex(4096);
         let asked = json!({"turn_id":"t"});
         let wait = std::time::Duration::from_secs(60);
-        let sent = timeout(wait, exchange(ours, "secret", &asked)).await;
-        assert!(sent.is_err());
+        let mut written = false;
+        let sent = exchange(ours, "secret", ("prepared", &asked), 64, &mut written);
+        assert!(timeout(wait, sent).await.is_err());
+        assert!(written);
         let mut line = String::new();
         bridge.read_to_string(&mut line).await.unwrap();
         assert_eq!(

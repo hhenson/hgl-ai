@@ -568,6 +568,107 @@ async fn controller_topics_are_distinct_request_senders() {
     refuse(&ctx, &m).await;
 }
 
+/// The last change's actor, and each hold's id and author.
+async fn actors(ctx: &Ctx) -> (Value, Value) {
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    let doc = current(ctx).await;
+    let holds = doc["dispatch_hold"]["holds"].as_array();
+    let by = holds
+        .into_iter()
+        .flatten()
+        .map(|h| json!([h["id"], h["by"]]))
+        .collect();
+    (event["by"].clone(), by)
+}
+
+#[tokio::test]
+async fn a_controllers_change_and_its_holds_carry_its_seats_name() {
+    let (_, ctx) = fixture();
+    let by = |name: &str, mut m: Message| {
+        m.body["by"] = json!(name);
+        m
+    };
+    let hold = |id: u64, by: &str| json!({"id":id,"host":"build-1","reason":"disk","by":by,"at":"20261218T160000Z"});
+
+    let cap = controller(set("cap", "tasks_in_hand", json!(2)));
+    ok(&ctx, &by("owner", cap)).await;
+    assert_eq!(actors(&ctx).await, (json!("control"), json!([])));
+    let event = store::log(ctx.hub.as_ref()).await.unwrap().pop().unwrap();
+    assert!(
+        !event["line"].as_str().unwrap().contains("owner"),
+        "{event}"
+    );
+
+    // The operator's request keeps its own names.
+    ok(&ctx, &set("h1", "dispatch_hold.1", hold(1, "lead"))).await;
+    assert_eq!(actors(&ctx).await, (json!("op"), json!([[1, "lead"]])));
+
+    let one = controller(set("h2", "dispatch_hold.2", hold(2, "deploy")));
+    let added = ok(&ctx, &by("deploy", one)).await;
+    let both = json!([[1, "lead"], [2, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), both.clone()));
+
+    // In a whole section no `by` of the body counts, for a hold in force or an added one.
+    let mut section = json!({"next":3,"holds":[hold(1, "owner"), hold(2, "deploy")]});
+    let same = controller(set("same", "dispatch_hold", section.clone()));
+    assert_eq!(ok(&ctx, &same).await["state"], "unchanged");
+    assert_eq!(actors(&ctx).await.1, both);
+    section["holds"]
+        .as_array_mut()
+        .unwrap()
+        .push(hold(3, "deploy"));
+    ok(&ctx, &controller(set("more", "dispatch_hold", section))).await;
+    let three = json!([[1, "lead"], [2, "control"], [3, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), three));
+
+    // A clear leaves the other holds as they were.
+    let before = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    let clear = controller(set("clear", "dispatch_hold.2", Value::Null));
+    ok(&ctx, &by("owner", clear)).await;
+    assert_eq!(actors(&ctx).await.0, json!("control"));
+    let left = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(left, json!([before[0], before[2]]));
+
+    // A revert adds the holds that it restores. The one in force keeps its author.
+    ok(&ctx, &set("lift", "dispatch_hold.3", Value::Null)).await;
+    let undo = controller(revert("undo", &added["revision"]));
+    ok(&ctx, &by("owner", undo)).await;
+    let restored = json!([[1, "lead"], [4, "control"]]);
+    assert_eq!(actors(&ctx).await, (json!("control"), restored));
+    ok(&ctx, &set("gone", "dispatch_hold.1", Value::Null)).await;
+    let undo = controller(revert("again", &added["revision"]));
+    ok(&ctx, &undo).await;
+    let holds = actors(&ctx).await.1;
+    let holds = holds.as_array().unwrap();
+    assert_eq!(holds.len(), 2);
+    assert!(holds.iter().all(|h| h[1] == "control"), "{holds:?}");
+
+    // A topic's name has its task, in at most 64 bytes.
+    for (n, repo, name) in [
+        (5, "demo".to_string(), "control-demo#7".to_string()),
+        (6, "r".repeat(100), format!("control-{}…", "r".repeat(53))),
+    ] {
+        let mut m = controller(set(&format!("topic{n}"), "tasks_in_hand", json!(n)));
+        m.env.seat = None;
+        m.env.seat_parts = Some(
+            hub::Seat::Topic {
+                name: "control".into(),
+                repo,
+                issue: 7,
+            }
+            .into(),
+        );
+        ok(&ctx, &m).await;
+        assert_eq!(actors(&ctx).await.0, json!(name));
+    }
+
+    let review = controller(set("review", "review", json!({})));
+    let refused = Rules.request(&ctx, &by("owner", review)).await;
+    assert_eq!(refused.state, State::Refused);
+    let why = "only the owner and the operator may set review";
+    assert!(format!("{refused:?}").contains(why), "{refused:?}");
+}
+
 #[tokio::test]
 async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     let (_, ctx) = fixture();
@@ -581,6 +682,8 @@ async fn deploy_can_only_manage_its_restart_hold_and_set_a_pin() {
     let mut hold = fleet()["dispatch_hold"]["holds"][1].clone();
     hold["id"] = json!(1);
     ok(&ctx, &deploy("restart", "dispatch_hold.1", hold.clone())).await;
+    let own = (json!("deploy"), json!([[1, "deploy"]]));
+    assert_eq!(actors(&ctx).await, own);
     let pin = fleet()["pins"]["bridge"].clone();
     ok(&ctx, &deploy("pin", "pins.bridge", pin.clone())).await;
     refuse(&ctx, &deploy("lift", "pins.bridge", Value::Null)).await;
@@ -685,6 +788,38 @@ async fn hold_clears_are_recorded_as_an_unset_of_what_they_clear() {
     let before = ctx.hub.doc_get(RULES).await.unwrap();
     assert_eq!(hold_command(&operator, &all).await.unwrap(), json!([]));
     assert_eq!(ctx.hub.doc_get(RULES).await.unwrap(), before);
+    service.stop().await.unwrap();
+}
+
+/// Rules, where each request comes from the controller's seat.
+struct FromController;
+#[async_trait::async_trait]
+impl Unit for FromController {
+    async fn request(&self, ctx: &Ctx, m: &Message) -> Reply {
+        Rules.request(ctx, &controller(m.clone())).await
+    }
+}
+
+#[tokio::test]
+async fn hold_set_answers_with_the_hold_as_recorded() {
+    let (bus, ctx) = fixture();
+    bus.only("req.rules.set", &["operator"]);
+    let hub = Arc::new(bus.connect("rules"));
+    store::apply(hub.as_ref(), store::Input::Initialize)
+        .await
+        .unwrap();
+    let service = Service::new("rules", "0", hub)
+        .start(FromController)
+        .await
+        .unwrap();
+    let args = ["hold", "set", "--all", "--reason", "disk", "--by", "deploy"].map(String::from);
+    let done = command::run(&bus.connect("operator"), &args, None)
+        .await
+        .unwrap();
+    assert_eq!(done.value["by"], "control");
+    assert!(done.text.contains("(by control at "), "{}", done.text);
+    let holds = current(&ctx).await["dispatch_hold"]["holds"].clone();
+    assert_eq!(holds, json!([done.value]));
     service.stop().await.unwrap();
 }
 
@@ -1345,6 +1480,212 @@ async fn rejects_invalid_scheduler_entries() {
     let mut row = fleet()["schedules"]["watch"].clone();
     row["spec"]["not_after"] = json!(0);
     refuse(&ctx, &set("bad", "schedules.watch", row)).await;
+}
+#[tokio::test]
+async fn a_schedule_refuses_unknown_fields_at_every_level() {
+    let (_, ctx) = fixture();
+    let forms = [
+        json!({"every":{"period":300,"offset":0}}),
+        json!({"cron":{"expr":"0 2 * * *","tz":"UTC"}}),
+        json!({"at":{"at":24}}),
+        json!({"window":{"tz":"UTC","spans":[{"days":127,"start":50,"end":100}],"except":["2026-12-25"]}}),
+    ];
+    for (i, form) in forms.into_iter().enumerate() {
+        let mut row = fleet()["schedules"]["watch"].clone();
+        row["spec"]["schedule"] = form.clone();
+        ok(&ctx, &set(&format!("s{i}"), "schedules.watch", row.clone())).await;
+        let kind = form.as_object().unwrap().keys().next().unwrap();
+        let mut places = vec![
+            String::new(),
+            "/spec".into(),
+            "/spec/schedule".into(),
+            format!("/spec/schedule/{kind}"),
+        ];
+        if kind == "window" {
+            places.push("/spec/schedule/window/spans/0".into());
+        }
+        for place in places {
+            let mut extra = row.clone();
+            extra.pointer_mut(&place).unwrap()["extra"] = json!(1);
+            refuse(&ctx, &set("extra", "schedules.watch", extra)).await;
+        }
+    }
+}
+#[tokio::test]
+async fn schedule_authors_are_one_bounded_line() {
+    let (_, ctx) = fixture();
+    let mut row = fleet()["schedules"]["watch"].clone();
+    for (i, by) in ["a".repeat(64), "é".repeat(32)].into_iter().enumerate() {
+        row["by"] = json!(by);
+        ok(
+            &ctx,
+            &set(&format!("by{i}"), "schedules.watch", row.clone()),
+        )
+        .await;
+    }
+    for by in bad_lines(64) {
+        row["by"] = json!(by);
+        refuse(&ctx, &set("bad", "schedules.watch", row.clone())).await;
+    }
+}
+/// Texts that are not one line of 1 to `max` bytes; `max` is even.
+fn bad_lines(max: usize) -> Vec<String> {
+    let mut bad = ["", " ", "\t", "a\nb", "a\u{7f}", "a\u{85}b"]
+        .map(String::from)
+        .to_vec();
+    // The bound counts bytes, not characters.
+    bad.extend(["a".repeat(max + 1), "é".repeat(max / 2 + 1)]);
+    bad
+}
+#[tokio::test]
+async fn pins_name_units_and_freezes_name_repositories() {
+    let (_, ctx) = fixture();
+    let pin = fleet()["pins"]["bridge"].clone();
+    let freeze = fleet()["freezes"]["other-repo"].clone();
+    let long = "a".repeat(32);
+    for (section, row, good, bad) in [
+        (
+            "pins",
+            pin,
+            ["bridge", "seat-claude", long.as_str()],
+            vec!["Bridge", "seat_claude", "a.b", "1a", "-a", "", "a/b"],
+        ),
+        (
+            "freezes",
+            freeze,
+            ["other-repo", "Demo_1", "demo.one"],
+            vec![".demo", "o/demo", "", "a b", "é"],
+        ),
+    ] {
+        for (i, name) in good.into_iter().enumerate() {
+            let id = format!("{section}-{i}");
+            ok(&ctx, &set(&id, section, json!({name:row}))).await;
+        }
+        let over = "a".repeat(if section == "pins" { 33 } else { 101 });
+        for name in bad.into_iter().chain([over.as_str()]) {
+            refuse(&ctx, &set("bad", section, json!({name:row}))).await;
+        }
+    }
+}
+#[tokio::test]
+async fn pin_and_freeze_reasons_and_authors_are_bounded_lines() {
+    let (_, ctx) = fixture();
+    for (key, row) in [
+        ("pins.bridge", fleet()["pins"]["bridge"].clone()),
+        ("freezes.demo", fleet()["freezes"]["other-repo"].clone()),
+    ] {
+        for (field, max) in [("reason", 200), ("by", 64)] {
+            let mut edge = row.clone();
+            edge[field] = json!("a".repeat(max));
+            let id = format!("{}-{field}", key.replace('.', "-"));
+            ok(&ctx, &set(&id, key, edge.clone())).await;
+            for text in bad_lines(max) {
+                edge[field] = json!(text);
+                refuse(&ctx, &set("bad", key, edge.clone())).await;
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn context_layers_are_for_defined_roles() {
+    let (_, ctx) = fixture();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    for role in [
+        "controller",
+        "designer",
+        "implementor",
+        "impl",
+        "review",
+        "pin",
+        "review-final",
+    ] {
+        let key = format!("context.layers.{role}");
+        ok(&ctx, &set(role, &key, place.clone())).await;
+    }
+    for role in [
+        "deputy",
+        "Impl",
+        "review-",
+        "review-Final",
+        "impl-1",
+        "core",
+        "",
+    ] {
+        refuse(&ctx, &set("bad", "context", json!({"layers":{role:place}}))).await;
+    }
+}
+/// Earlier versions stored such rows.
+#[tokio::test]
+async fn stored_rows_that_break_a_later_check_block_nothing_else() {
+    let (_, ctx) = fixture();
+    let h = ctx.hub.as_ref();
+    let pin = fleet()["pins"]["bridge"].clone();
+    let freeze = fleet()["freezes"]["other-repo"].clone();
+    let watch = fleet()["schedules"]["watch"].clone();
+    let place = json!({"repo":"hgl-ai","path":"context/role"});
+    let with = |row: &Value, field: &str, v: Value| {
+        let mut row = row.clone();
+        row[field] = v;
+        row
+    };
+    let stored = json!({
+        "pins":{"Bridge":pin, "deploy":with(&pin, "reason", json!("a".repeat(300)))},
+        "freezes":{"demo":with(&freeze, "by", json!("a".repeat(65)))},
+        "context":{"layers":{"deputy":place}},
+        "schedules":{"watch":with(&watch, "extra", json!(1))},
+        "dispatch_hold":fleet()["dispatch_hold"],
+    });
+    h.doc_create(RULES, stored.clone()).await.unwrap();
+    validate::typed(&stored).unwrap();
+
+    let kept = ok(&ctx, &set("other", "tasks_in_hand", json!(2))).await;
+    let end = hgl_ai_kit::clock::parse_stamp("20261218T180000Z").unwrap();
+    store::expire(h, end).await.unwrap();
+    let now = current(&ctx).await;
+    assert_eq!(now["dispatch_hold"]["holds"].as_array().unwrap().len(), 1);
+    for section in ["pins", "freezes", "context", "schedules"] {
+        assert_eq!(now[section], stored[section], "{section}");
+    }
+    recover_latest(&ctx).await;
+
+    // Another bad value is refused by the row's key. Each row is then settled
+    // while the rows after it are still bad.
+    let moved = json!({"repo":"hgl-ai","path":"context/other"});
+    for (i, (key, bad, good)) in [
+        (
+            "pins.Bridge",
+            with(&pin, "reason", json!("again")),
+            Value::Null,
+        ),
+        (
+            "pins.deploy",
+            with(&pin, "reason", json!("b".repeat(300))),
+            pin.clone(),
+        ),
+        (
+            "freezes.demo",
+            with(&freeze, "by", json!("b".repeat(65))),
+            freeze.clone(),
+        ),
+        ("context.layers.deputy", moved, Value::Null),
+        (
+            "schedules.watch",
+            with(&watch, "extra", json!(2)),
+            watch.clone(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = Rules.request(&ctx, &set("bad", key, bad)).await;
+        assert_eq!(reply.state, State::Refused, "{key}");
+        let reason = reply.reason.unwrap();
+        assert!(reason.contains(key), "{reason}");
+        let done = ok(&ctx, &set(&format!("settle{i}"), key, good)).await;
+        assert_eq!(done["state"], "changed", "{key}");
+    }
+    // A revert may not bring the settled rows back.
+    refuse(&ctx, &revert("back", &kept["revision"])).await;
 }
 #[test]
 fn reasons_are_one_bounded_line() {

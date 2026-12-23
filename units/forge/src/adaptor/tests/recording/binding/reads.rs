@@ -571,6 +571,41 @@ async fn an_explicit_read_publishes_once_for_each_request() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_reads_that_come_before_the_worker_takes_one_have_a_read_each() {
+    for fails in [false, true] {
+        let mut rig = Rig::bound().await;
+        rig.work.abort();
+        let hub = rig.ingress.hub.clone();
+        // The last one repeats a request that still waits.
+        for id in ["first", "second", "first"] {
+            let repo = rig.ingress.repos.values().next().unwrap();
+            let read = rig.ingress.read(hub.as_ref(), repo, 40, Some(id));
+            read.await.unwrap();
+        }
+        let before = ["opened", "read", "opened", "opened"];
+        assert_eq!(kinds(&rig.events()), before);
+        if fails {
+            rig.pull(|p| p["draft"] = Value::Null);
+        }
+        rig.work = working(&rig.ingress);
+        rig.idle().await;
+        if fails {
+            // A read that found no answer loses none of them.
+            assert_eq!(kinds(&rig.events()), before);
+            rig.pull(|p| p["draft"] = json!(false));
+            rig.later(30).await;
+        }
+        let events = rig.events();
+        assert_eq!(kinds(&events[..4]), before, "{fails}");
+        assert_eq!(kinds(&events[4..]), ["read", "read"], "{fails}");
+        assert_ne!(events[4].env.id, events[5].env.id);
+        // Both are answered: the next read is one of the period.
+        rig.later(300).await;
+        assert_eq!(rig.events().len(), 6, "{fails}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_binding_that_is_not_saved_gives_no_task() {
     let rig = Rig::new();
     rig.forge(|f| f.lose_reply = true);

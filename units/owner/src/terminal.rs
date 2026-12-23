@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use hgl_ai_kit::{
     Check, Hub, HubError, State,
-    command::{Done, Usage},
+    command::{Done, Usage, WithValue},
     hub::{new_id, relay::RELAY_ENV},
 };
 use serde::{Deserialize, Serialize};
@@ -208,16 +208,20 @@ impl Outbox {
         }
         match outcome {
             Some(outcome) => outcome,
-            None => bail!("another call has sent {own}: `hgl-ai thread list` has its thread"),
+            None => Ok(Done::new(
+                json!({ "message": own }),
+                format!("another call has sent {own}\n"),
+            )),
         }
     }
 
-    /// `e`, with what becomes of the words.
+    /// `e`, with what becomes of the words: for a caller, the result's `kept`.
     pub fn waits(&self, e: anyhow::Error) -> anyhow::Error {
-        e.context(format!(
+        let e = e.context(format!(
             "not recorded yet, kept in {} for the next `hgl-ai thread record`",
             self.dir.display()
-        ))
+        ));
+        WithValue::new(e, json!({ "kept": true })).into()
     }
 
     fn forget(&self, id: &str) -> Result<()> {

@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    About, Answer, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock, Seat,
-    State,
+    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock,
+    Seat, State,
     hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES, relay::RelayHub},
     testing::relay::PlayedRelay,
 };
 use hgl_ai_owner::{
     command, service,
-    settings::Live,
+    settings::{Live, Tuning},
     store::{self, RULES},
     terminal::{Outbox, Words, check_caller},
 };
@@ -20,6 +20,10 @@ use serde_json::{Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "support/import.rs"]
+mod import;
+#[path = "support/search.rs"]
+mod search;
 
 const Q: &str = "q-0123abcd";
 
@@ -91,7 +95,7 @@ impl Fleet {
     /// The owner may not write a note yet.
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
-        for unit in ["common", "owner", "bridge", "rules"] {
+        for unit in ["common", "owner", "bridge", "rules", "state"] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
             if unit == "owner" {
@@ -1460,6 +1464,39 @@ async fn the_terminals_words_are_a_record_of_their_day() {
     assert!(fleet.pending().await.is_empty());
 }
 
+/// Nobody would be told of what the owner writes there; the decisions in it are the owner's.
+#[tokio::test]
+async fn the_owner_writes_into_no_days_thread() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let c = fleet
+        .recorded("w-1", record("2026-12-23", "owner", "Land it."))
+        .await;
+    let d = fleet.decides("d-1", decide(&c, "It lands today.")).await;
+    let before = fleet.thread(&c).await;
+    let well = say(&c, "Well?");
+    for (who, id, body) in [
+        ("console", "r-1", well.clone()),
+        ("slack", "r-2", well.clone()),
+        ("operator", "r-3", relayed(well)),
+    ] {
+        let refused = fleet.owner_says(who, id, body).await;
+        assert!(
+            refusal(&refused).contains("start a new conversation"),
+            "{who}"
+        );
+    }
+    assert_eq!(fleet.thread(&c).await, before);
+    assert!(fleet.sent("note.").is_empty());
+
+    let line = json!({ "line": "It lands tomorrow." });
+    fleet.decides("d-2", correct(&c, &d, line)).await;
+    fleet.decides("d-3", strike(&c, &d)).await;
+    fleet
+        .recorded("w-2", record("2026-12-23", "operator", "Not today, then."))
+        .await;
+}
+
 #[tokio::test]
 async fn only_the_operator_records() {
     let fleet = Fleet::new().await;
@@ -1640,7 +1677,11 @@ async fn words_wait_until_the_hub_is_back() {
         fleet.bus.until(|h| !h.stored().is_empty()).await;
         fleet.clock.advance(Duration::seconds(31));
     });
-    let why = format!("{:#}", sent.unwrap_err());
+    let sent = sent.unwrap_err();
+    // A caller that has the words too need not send them again.
+    let result = sent.downcast_ref::<hgl_ai_kit::command::WithValue>();
+    assert_eq!(result.unwrap().value["kept"], true);
+    let why = format!("{sent:#}");
     assert!(why.contains("not recorded yet, kept in") && why.contains("no answer to"));
     assert!(!why.contains('\n'), "{why}");
     let (level, detail) = (outbox.check().level, outbox.check().detail);
@@ -1692,6 +1733,10 @@ async fn words_that_do_not_go_are_named() {
     let id = keep(2, "Done.").unwrap();
     fleet.sends(&outbox, &id).await.unwrap();
     assert_eq!(waiting(&dir.path().join("terminal")), 1);
+
+    // Words that another call has sent meanwhile are no failure.
+    let shown = fleet.sends(&outbox, &id).await.unwrap();
+    assert!(shown.contains("another call has sent"), "{shown}");
 
     // At the bound the new words are refused, and the ones that wait stay.
     let full = outbox.keep(words(&["--of", "owner"], "More."), at(3), 20);

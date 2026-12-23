@@ -88,6 +88,7 @@ fn an_architect_signs_once_at_the_exact_head_and_its_topic_goes_on() {
     assert_eq!(signoff["about"], first["notes"][0]["note"]["env"]["about"]);
     let mut body = read(f.root.join("receipt"));
     body["limitations"] = json!("");
+    body["request"] = first["notes"][0]["seq"].clone();
     assert_eq!(signoff["body"], body);
     assert_eq!(body["reviewer"], first["seat"]);
     assert_eq!(body["head"], f.head());
@@ -126,15 +127,20 @@ fn an_architect_signs_once_at_the_exact_head_and_its_topic_goes_on() {
     // A new head is asked anew. The bridge gives the session, not the thread.
     f.change("corrected");
     let mut second = f.signoff();
+    second["notes"][0]["seq"] = json!(116999);
+    let mut answer = read(f.root.join("receipt"));
+    answer["request"] = first["notes"][0]["seq"].clone();
+    fs::write(f.root.join("receipt"), answer.to_string()).unwrap();
     second["turn_id"] = json!("20261219T110000Z-host-a-architect-demo-12-1-2");
     second.as_object_mut().unwrap().remove("thread");
     let session = r["run"]["session"].clone();
     second["binding"]["session"] = session.clone();
     second["topic"]["session"] = session.clone();
     let r = f.signed(&second, "clean", &["evt.roles.signoff"]);
+    let body = &find(&r, "evt.roles.signoff").unwrap()["body"];
     assert_eq!(
-        find(&r, "evt.roles.signoff").unwrap()["body"]["head"],
-        f.head()
+        (&body["head"], &body["request"]),
+        (&json!(f.head()), &json!(116999))
     );
     assert!(
         args(1)

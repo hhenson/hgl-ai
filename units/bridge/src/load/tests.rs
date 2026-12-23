@@ -1,6 +1,6 @@
 //! A scripted machine, the memory hub and scripted time: nothing is measured.
 use super::{
-    system::{Device, Room, Ticks},
+    system::{Device, Room, Ticks, Volume},
     *,
 };
 use kit::testing::player::{PLAYED_HOST, Player};
@@ -152,7 +152,38 @@ fn a_new_step_keeps_the_samples_and_never_more_rows_than_the_contract_takes() {
 
 /// Gives the next reading at each look.
 #[derive(Default)]
-struct Play(Mutex<(u64, Vec<Option<PathBuf>>)>);
+struct Play(Mutex<(u64, Vec<Option<PathBuf>>)>, Mutex<Vec<Disk>>);
+
+/// A volume as a test has it: `/<path>`, on the volume `id`.
+struct Disk {
+    path: &'static str,
+    id: &'static str,
+    used: u64,
+    looks: u64,
+    /// A look at it ends once the test drops the other end.
+    hangs: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+    asked: Arc<tokio::sync::Notify>,
+}
+
+impl Play {
+    fn has(&self, path: &'static str, id: &'static str, used: u64) {
+        let mut disks = self.1.lock().unwrap();
+        disks.retain(|d| d.path != path);
+        disks.push(Disk {
+            path,
+            id,
+            used,
+            looks: 0,
+            hangs: None,
+            asked: Default::default(),
+        });
+    }
+
+    fn with<T>(&self, path: &str, then: impl FnOnce(&mut Disk) -> T) -> T {
+        let mut disks = self.1.lock().unwrap();
+        then(disks.iter_mut().find(|d| d.path == path).unwrap())
+    }
+}
 
 impl Machine for Play {
     fn read(&self, work: Option<&Path>) -> Reading {
@@ -160,6 +191,36 @@ impl Machine for Play {
         play.0 += 1;
         play.1.push(work.map(Into::into));
         reading(play.0)
+    }
+
+    /// At its look `n` a disk has moved `n` times its use, and had work for 3 s of
+    /// each 30 s.
+    fn volume(&self, path: &Path) -> Option<Volume> {
+        let (is, hangs) = {
+            let mut disks = self.1.lock().unwrap();
+            let disk = disks.iter_mut().find(|d| Path::new(d.path) == path)?;
+            disk.looks += 1;
+            disk.asked.notify_one();
+            let n = disk.looks;
+            let device = Device {
+                busy_ms: Some(3000 * n),
+                bytes: 30 * disk.used * n,
+            };
+            let is = Volume {
+                id: disk.id.into(),
+                taken: Duration::from_secs(30 * n),
+                room: Room {
+                    used: disk.used,
+                    total: 1000,
+                },
+                devices: [(disk.id.to_owned(), device)].into(),
+            };
+            (is, disk.hangs.clone())
+        };
+        if let Some(hangs) = hangs {
+            let _ = hangs.lock().unwrap().recv();
+        }
+        Some(is)
     }
 }
 
@@ -441,4 +502,154 @@ async fn a_monitor_port_that_does_not_answer_holds_up_no_document() {
     let (store, health) = t.store(&load, "20261218T121010Z").await;
     assert_eq!(store["level"], "ok");
     assert!(health.starts_with("ok"), "{health}");
+}
+
+fn two_volumes(first: &str, second: &str) -> String {
+    format!(
+        "[tree]\nwork_root = '/work'\n[load]\nvolumes = [\n\
+         {{ name = 'system', path = '{first}' }},\n{{ name = 'builds', path = '{second}' }}]\n"
+    )
+}
+
+impl T {
+    /// `now.volumes` and the health row, both of the sample of `stamp`.
+    async fn volumes(&self, load: &Load, stamp: &str) -> (Value, String) {
+        let doc = self.written(stamp).await;
+        let mut shown = load.shown.0.subscribe();
+        let of = |state: &State| state.written.as_deref() == Some(stamp);
+        shown.wait_for(of).await.unwrap();
+        (doc["now"]["volumes"].clone(), load.check().line())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_volume_has_its_own_figures_and_its_own_past() {
+    let t = T::new(&two_volumes("/", "/builds"));
+    t.machine.has("/", "a", 100);
+    t.machine.has("/builds", "b", 400);
+    let load = t.start();
+    let (volumes, health) = t.volumes(&load, "20261218T120910Z").await;
+    let room = |name: &str, used: u64| json!({"name":name,"used_bytes":used,"total_bytes":1000});
+    assert_eq!(volumes, json!([room("system", 100), room("builds", 400)]));
+    assert!(
+        health.starts_with("ok") && health.contains("volumes: system (/), builds (/builds)"),
+        "{health}"
+    );
+
+    // Filling one moves only that one.
+    t.advance(30);
+    let (volumes, _) = t.volumes(&load, "20261218T120940Z").await;
+    let moved = |name: &str, used: u64| {
+        json!({"name":name,"used_bytes":used,"total_bytes":1000,"busy_pct":10.0,
+            "bytes_per_s":used})
+    };
+    assert_eq!(volumes, json!([moved("system", 100), moved("builds", 400)]));
+    t.machine.with("/builds", |disk| disk.used = 700);
+    t.advance(30);
+    let doc = t.written("20261218T121010Z").await;
+    assert_eq!(doc["now"]["volumes"][0], moved("system", 100));
+    assert_eq!(doc["now"]["volumes"][1]["used_bytes"], 700);
+    // The work root's figures are as they were.
+    assert_eq!(doc["now"]["disk_used_bytes"], 70);
+    let row = &doc["history"][0];
+    assert_eq!(row["disk_used_bytes"], 70);
+    let past = |name: &str, used: u64| json!({"name":name,"used_bytes":used,"busy_pct":10.0,"bytes_per_s":used});
+    assert_eq!(
+        row["volumes"],
+        json!([past("system", 100), past("builds", 400)])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_volume_that_does_not_answer_or_is_not_there_is_left_out_alone() {
+    let t = T::new(&two_volumes("/", "/builds"));
+    t.machine.has("/", "a", 100);
+    t.machine.has("/builds", "b", 400);
+    let (release, hangs) = std::sync::mpsc::channel();
+    let asked = t.machine.with("/builds", |disk| {
+        disk.hangs = Some(Arc::new(Mutex::new(hangs)));
+        disk.asked.clone()
+    });
+    let load = t.start();
+    asked.notified().await;
+    t.advance(5);
+    let mut shown = load.shown.0.subscribe();
+    let written = shown.wait_for(|s| s.written.is_some()).await.unwrap();
+    let first = written.written.clone().unwrap();
+    drop(written);
+    let (volumes, health) = t.volumes(&load, &first).await;
+    let names = |volumes: &Value| {
+        let all = volumes.as_array().unwrap().iter();
+        all.map(|v| v["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&volumes), ["system"]);
+    let why = "the volume builds: /builds gave no answer in 5 s";
+    assert!(
+        health.starts_with("warn") && health.contains(why),
+        "{health}"
+    );
+    assert_eq!(shown.borrow().missing, [why]);
+
+    // Not asked again while it hangs, and the next sample waits for nothing.
+    t.advance(25);
+    let (volumes, health) = t.volumes(&load, "20261218T120940Z").await;
+    assert_eq!(names(&volumes), ["system"]);
+    assert!(health.contains(why), "{health}");
+    assert_eq!(t.machine.with("/builds", |disk| disk.looks), 1);
+
+    // Once it answers it is asked anew.
+    t.machine.with("/builds", |disk| disk.hangs = None);
+    drop(release);
+    let next = async || {
+        t.advance(30);
+        t.volumes(&load, &utc_stamp(t.bus.hub.clock().now())).await
+    };
+    let (mut volumes, mut health) = next().await;
+    // The thread of the first look may not have ended yet.
+    while health.contains(why) {
+        (volumes, health) = next().await;
+    }
+    assert_eq!(names(&volumes), ["system", "builds"]);
+    assert!(health.starts_with("ok"), "{health}");
+
+    t.machine.1.lock().unwrap().retain(|d| d.path != "/builds");
+    let (volumes, health) = next().await;
+    assert_eq!(names(&volumes), ["system"]);
+    assert!(
+        health.contains("the volume builds: /builds is not there or cannot be read"),
+        "{health}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_list_is_read_at_each_sample_and_a_bad_one_keeps_the_last() {
+    let t = T::new(&two_volumes("/", "/home"));
+    // Two paths on one volume are one, under the first name.
+    t.machine.has("/", "a", 100);
+    t.machine.has("/home", "a", 100);
+    let load = t.start();
+    let (volumes, _) = t.volumes(&load, "20261218T120910Z").await;
+    assert_eq!(volumes.as_array().unwrap().len(), 1);
+    assert_eq!(volumes[0]["name"], "system");
+
+    t.host_file(&two_volumes("/", "builds"));
+    t.advance(30);
+    let (volumes, health) = t.volumes(&load, "20261218T120940Z").await;
+    assert_eq!(volumes.as_array().unwrap().len(), 1);
+    assert!(
+        health.starts_with("warn")
+            && health.contains("the path of volume builds is not absolute")
+            && health.contains("volumes: system (/), builds (/home)"),
+        "{health}"
+    );
+
+    t.host_file("[tree]\nwork_root = '/work'\n");
+    t.advance(30);
+    let (volumes, health) = t.volumes(&load, "20261218T121010Z").await;
+    assert_eq!(volumes, Value::Null);
+    assert!(
+        health.starts_with("ok") && !health.contains("volumes"),
+        "{health}"
+    );
 }

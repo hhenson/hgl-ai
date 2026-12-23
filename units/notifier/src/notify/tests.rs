@@ -462,6 +462,32 @@ async fn starttls_required() {
 // ---- order, fallback, refusals ----
 
 #[tokio::test]
+async fn the_ntfy_topic_is_never_shown() {
+    let echoes = FakeHttp::start(403, "no access to /topic-SECRET-1a2b").await;
+    let closed = closed_port().await;
+    let channels = vec![
+        ntfy(echoes.url("/base/topic-SECRET-1a2b?auth=q-SECRET"), None),
+        ntfy(
+            format!("http://u:p-SECRET@{closed}/topic-SECRET-1a2b"),
+            None,
+        ),
+    ];
+    let notifier = notifier_of(channels).unwrap();
+    let debug = format!("{notifier:?}");
+    let err = notifier
+        .send(&note("t", Priority::Urgent))
+        .await
+        .unwrap_err();
+    let text = format!("{debug} {err}");
+    assert!(!text.contains("SECRET"), "{text}");
+    let f = failures(err);
+    let server = format!("http://{}/[topic]", echoes.addr);
+    assert_eq!(f[0].reason, format!("{server}: HTTP 403 Forbidden"));
+    let server = format!("http://{closed}/[topic]: ");
+    assert!(f[1].reason.starts_with(&server), "{}", f[1].reason);
+}
+
+#[tokio::test]
 async fn first_that_accepts_is_used() {
     let dir = tempfile::tempdir().unwrap();
     let down = FakeHttp::start(500, "boom").await;
@@ -505,7 +531,6 @@ async fn every_channel_failed() {
     let kinds: Vec<_> = f.iter().map(|f| f.kind).collect();
     assert_eq!(kinds, ["ntfy", "slack", "email"]);
     assert!(f[0].reason.contains("HTTP 500"), "{}", f[0].reason);
-    assert!(f[0].reason.contains("boom"), "{}", f[0].reason);
     assert!(f[1].reason.contains("mode 0644"), "{}", f[1].reason);
     assert!(f[2].reason.contains("loopback"), "{}", f[2].reason);
     assert!(f[2].reason.contains("smtp.example.com"), "{}", f[2].reason);
@@ -717,7 +742,8 @@ async fn secrets_stay_out_of_debug_errors_and_logs() {
         3,
         "{logs}"
     );
-    assert!(logs.contains(&down.url("/topic")), "{logs}");
+    assert!(!logs.contains(&down.url("/topic")), "{logs}");
+    assert!(logs.contains(&down.url("/[topic]")), "{logs}");
     assert!(logs.contains("HTTP 401"), "{logs}");
     assert!(logs.contains("535"), "{logs}");
 }

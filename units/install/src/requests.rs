@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use async_nats::jetstream::{
     Context,
     consumer::{AckPolicy, Info},
+    context::ConsumerInfoErrorKind,
     stream::Stream,
 };
 use futures::TryStreamExt;
@@ -59,6 +60,17 @@ fn overlaps(c: &Info, unit: &str) -> bool {
         may_match(&cfg.filter_subject)
     } else {
         cfg.filter_subjects.iter().any(|f| may_match(f))
+    }
+}
+
+/// Whether the `unit` of `host` waits for requests, as the hub sees it. Before its first
+/// start it has no reader.
+pub async fn waits(req: &Stream, unit: &str, host: &str) -> Result<bool> {
+    let name = format!("{}~{host}", request_consumer(unit));
+    match req.consumer_info(&name).await {
+        Ok(reader) => Ok(reader.num_waiting > 0),
+        Err(e) if e.kind() == ConsumerInfoErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -458,6 +470,72 @@ mod tests {
             max_deliver: -1,
             ..Default::default()
         }
+    }
+
+    // The hub sees which bridge of another host waits. An ask to the other would stay.
+    #[tokio::test]
+    async fn the_running_bridge_of_another_host_is_asked_and_a_stopped_one_is_not() -> Result<()> {
+        let layout = crate::hub::contracts()?;
+        let all = ["operator", "bridge.one", "bridge.two", "bridge.three"];
+        let hub = LaidOut::start(&layout, &all).await;
+        let operator = hub.connect("operator", Arc::new(UtcClock)).await?;
+        let two = hub.connect("bridge.two", Arc::new(UtcClock)).await?;
+        // That of `two` ran before. That of `three` never did.
+        drop(two.requests("bridge").await?);
+        let req = hub.admin().get_stream(REQUESTS).await?;
+        let hosts = ["one", "two", "three"].map(str::to_owned);
+        let mut settings = crate::client::Settings::default();
+        settings.host = "one".into();
+        settings.program.insert("bridge".into(), String::new());
+        let ask = || {
+            let stopped = |_: &str| Local::Stopped;
+            crate::doctor::service_checks(&req, &operator, &layout, &hosts, &settings, stopped)
+        };
+        let waits = async || -> Result<u64> {
+            Ok(hub
+                .admin()
+                .get_stream(REQUESTS)
+                .await?
+                .cached_info()
+                .state
+                .messages)
+        };
+        let skipped = |checks: &[Check]| -> Vec<String> {
+            let warned = checks
+                .iter()
+                .filter(|c| c.detail.contains("not seen waiting"));
+            warned.map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(skipped(&ask().await?), ["two bridge", "three bridge"]);
+        assert_eq!(waits().await?, 0);
+
+        let subject = "_req.bridge.two.health".to_owned();
+        let mut stream = waiting_pull(hub.admin(), &req, "req_bridge~two", subject).await?;
+        let doctor = ask();
+        tokio::pin!(doctor);
+        let d = tokio::select! {
+            out = &mut doctor => anyhow::bail!("the bridge was not asked: {:?}", out?),
+            d = stream.try_next() => d.unwrap().context("missing delivery")?,
+        };
+        let place = hgl_ai_kit::Place::new(REQUESTS, d.info().unwrap().stream_sequence);
+        let m = hgl_ai_kit::hub::Message::decode(&d.payload, place).map_err(anyhow::Error::msg)?;
+        let value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/common/health.v1.examples/ok/a-failed-check.json"
+        ))?;
+        let answer = serde_json::json!({"id": m.env.id, "state": "done", "value": value});
+        two.answer(&m, answer).await?;
+        d.double_ack().await.unwrap();
+        let checks = doctor.await?;
+        // Its own report, with the check that fails there.
+        let failed = checks.iter().find(|c| c.name == "two bridge forge");
+        assert_eq!(
+            failed.map(|c| c.level),
+            Some(hgl_ai_kit::Level::Fail),
+            "{checks:?}"
+        );
+        assert_eq!(skipped(&checks), ["three bridge"]);
+        assert_eq!(waits().await?, 0);
+        Ok(())
     }
 
     #[tokio::test]
