@@ -11,8 +11,8 @@
   "body": {
     "way": "recipe",
     "item": {
-      "id": "repository",
-      "repo": "hgl_std"
+      "id": "builder",
+      "repo": "hgl-ai"
     },
     "reason": "the landed recipe was not taken"
   }
