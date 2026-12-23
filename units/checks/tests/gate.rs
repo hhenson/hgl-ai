@@ -368,6 +368,19 @@ fn a_deployment_literal_in_the_contracts_is_rejected_by_its_rule() {
 }
 
 #[test]
+fn a_new_sleep_in_test_code_is_rejected_by_its_rule() {
+    // Spelt apart, so that this file does not count its own fixture.
+    let waits = "#[test]\nfn t() {\n    SLEEP(TICK);\n}\n".replace("SLEEP", "sleep");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &waits)]);
+    gate.rejects("test-sleeps", LIB);
+    let marked = waits.replace("TICK);", "TICK); // test-sleeps: exception: a fixture");
+    let gate = Gate::new();
+    gate.change(&[(LIB, &marked)]);
+    gate.accepts();
+}
+
+#[test]
 fn a_lock_entry_outside_the_root_lock_fails() {
     let gate = Gate::new();
     gate.change(&[("units/tree/Cargo.lock", &lock(&[("serde", "1.0.1")]))]);
