@@ -340,6 +340,13 @@ PR in `doc.forge.tier.*`, and one worker adds `tier-N` to the PR on the forge if
 no tier label as high is there. It removes none: the highest governs. A decision
 that comes again writes nothing.
 
+At the start it reads the decisions that EVT got since the last one that it saved or
+the last start, whichever is later (`doc.forge.tiers` has the place): the consumer does
+not give one that it passed before it had this filter (#3469). The first start reads
+all of EVT, one call for each event. If EVT no longer holds some of those events, the
+log and the health check `tier` name the places until the next start, as for a landing
+below: set by hand a tier label that the lander waits for.
+
 Nothing is written where the repository has no `[[forge.ready]]` row or the task's verified
 binding is with another PR, so nothing in a repository that v3 only follows, or
 where the PR is closed or its live head is no longer the decision's.

@@ -217,6 +217,9 @@ async fn signed_deliveries_after_catch_up_and_restart() {
     let comment =
         json!({"repository":repo,"action":"created","issue":issue,"comment":{"id":4,"body":"one"}});
     for first in [true, false] {
+        if !first {
+            ready::old_forge(&forge, &coordinator, &bridge, 3).await;
+        }
         let mut child = Command::new(program())
             .env("HGL_AI_HOST_FILE", &config)
             .kill_on_drop(true)
@@ -284,9 +287,13 @@ async fn signed_deliveries_after_catch_up_and_restart() {
                 ready::approval(&client, &url, &mut events).await;
             }
             ready::risk(&lander, first).await;
-            // After the restart the first label is not written again.
+            // The consumer gives the first decision. It has passed the second one, which
+            // the start finds, and the first label is not written again.
+            if first {
+                coordinator.publish(ready::candidate(2)).await.unwrap();
+            }
             let tier = if first { 2 } else { 3 };
-            ready::tier(&coordinator, &forge, &mut written, tier).await;
+            ready::labelled(&forge, &mut written, tier).await;
             // The publication precedes the kit's ack of Ready. Wait for
             // the same service loop to accept another request before kill.
             let reply = operator

@@ -1,0 +1,160 @@
+//! The events of one kind that the consumer does not give: it passed them before that
+//! kind was among its filters (#3469). A start reads them in EVT, from the last one
+//! that was saved.
+use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, hub::EVENTS};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::Mutex;
+
+pub(super) struct Missed {
+    kind: &'static str,
+    /// The document that says how far the events are saved.
+    through: &'static str,
+    /// What it means that events were gone, for the log and the health check.
+    risk: &'static str,
+    gone: Mutex<Option<Gone>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Through {
+    /// When the stream was made: another one counts anew.
+    stream: String,
+    seq: u64,
+}
+
+/// Places that the start could not read, since EVT no longer holds them.
+#[derive(Clone, Copy)]
+struct Gone {
+    first: u64,
+    last: u64,
+    events: u64,
+}
+
+impl Missed {
+    pub fn new(kind: &'static str, through: &'static str, risk: &'static str) -> Self {
+        Self {
+            kind,
+            through,
+            risk,
+            gone: Mutex::default(),
+        }
+    }
+
+    fn lost(&self, first: u64, last: u64) {
+        let mut gone = self.gone.lock().unwrap();
+        let old = gone.unwrap_or(Gone {
+            first,
+            last,
+            events: 0,
+        });
+        *gone = Some(Gone {
+            first: old.first,
+            last,
+            events: old.events + last - first + 1,
+        });
+    }
+
+    /// What the start could not read.
+    pub fn gone(&self) -> Option<String> {
+        let gone = *self.gone.lock().unwrap();
+        let Gone {
+            first,
+            last,
+            events,
+        } = gone?;
+        Some(format!(
+            "{events} events from EVT/{first} to EVT/{last} were gone before the start read \
+             them: {}",
+            self.risk
+        ))
+    }
+
+    /// The consumer gives the events in order, so all up to this one are saved. If this
+    /// is not written, the next start only reads more.
+    pub async fn passed(&self, hub: &dyn Hub, place: &Place) {
+        let Ok(Some(doc)) = hub.doc_get(self.through).await else {
+            return;
+        };
+        // In a stream that was made again since the start, the old name makes the next
+        // start read all of it.
+        let Ok(mut through) = serde_json::from_value::<Through>(doc.value) else {
+            return;
+        };
+        // One that is given again, as by an unskip, is an older one.
+        if place.stream == EVENTS && place.seq > through.seq {
+            through.seq = place.seq;
+            let _ = hub
+                .doc_update(self.through, json!(through), doc.revision)
+                .await;
+        }
+    }
+
+    /// Read on from the last one that was saved, up to the last event that there is now.
+    pub async fn scan<'a>(&'a self, hub: &'a dyn Hub) -> Result<Scan<'a>, HubError> {
+        let state = hub.stream_state(self.kind).await?;
+        let stream = state.created.to_rfc3339();
+        let saved = hub.doc_get(self.through).await?;
+        let revision = saved.as_ref().map(|doc| doc.revision);
+        let from = saved
+            .and_then(|doc| serde_json::from_value::<Through>(doc.value).ok())
+            .filter(|through| through.stream == stream)
+            .map_or(0, |through| through.seq);
+        Ok(Scan {
+            missed: self,
+            hub,
+            kinds: [self.kind.to_owned()],
+            stream,
+            revision,
+            at: Place::new(EVENTS, from),
+            tail: Place::new(EVENTS, state.last),
+        })
+    }
+}
+
+pub(super) struct Scan<'a> {
+    missed: &'a Missed,
+    hub: &'a dyn Hub,
+    kinds: [String; 1],
+    stream: String,
+    revision: Option<Revision>,
+    at: Place,
+    tail: Place,
+}
+
+impl Scan<'_> {
+    /// The next event of the kind. None: the end is reached.
+    pub async fn next(&mut self) -> Result<Option<Message>, HubError> {
+        loop {
+            let step = self
+                .hub
+                .event_next(&self.kinds, &self.at, &self.tail)
+                .await?;
+            let Some(place) = step.place() else {
+                return Ok(None);
+            };
+            self.at = place.clone();
+            match step {
+                EventStep::Event(msg) => return Ok(Some(*msg)),
+                EventStep::Gap { first, last } => self.missed.lost(first.seq, last.seq),
+                _ => (),
+            }
+        }
+    }
+
+    /// Once all that it gave is saved: the next start reads on from here.
+    pub async fn finish(self) -> Result<(), HubError> {
+        if let Some(gone) = self.missed.gone() {
+            tracing::warn!("{gone}");
+        }
+        let name = self.missed.through;
+        let through = json!(Through {
+            stream: self.stream,
+            seq: self.at.seq
+        });
+        match self.revision {
+            Some(revision) => self.hub.doc_update(name, through, revision).await?,
+            None => self.hub.doc_create(name, through).await?,
+        };
+        Ok(())
+    }
+}
