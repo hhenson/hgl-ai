@@ -457,6 +457,43 @@ mod tests {
         }
     }
 
+    /// The row that hgl-ai#3546 proposes to the owner for hgl-ai. `.cargo/` and
+    /// `clippy.toml` reach the build of every unit, and the gate `repository` builds none.
+    #[test]
+    fn the_row_proposed_for_hgl_ai_refuses_what_reaches_every_unit() {
+        let rows = json!({"lander":{"verdicts":["linux-x86_64"]},
+            "repository":{"verdicts":["linux-x86_64"],"paths":["integration/","ci/v3-",
+                "design/","docs/","units/README.md","README.md","AGENTS.md"]}});
+        let unit = |names: &[&str]| unit_of("hgl-ai", &rows, &paths(names));
+        let covered = [
+            "integration/landing/run.sh",
+            "ci/v3-gate.sh",
+            "design/v3/README.md",
+            "docs/build.md",
+            "units/README.md",
+            "README.md",
+            "AGENTS.md",
+        ];
+        assert_eq!(unit(&covered).unwrap(), REPOSITORY);
+        for path in [
+            ".cargo/config.toml",
+            "clippy.toml",
+            "crates/gh/src/lib.rs",
+            "recipes/hgl-ai.toml",
+            "packaging/memcap",
+            "Cargo.toml",
+            "Cargo.lock",
+            "ci/release-plan.sh",
+        ] {
+            // Alone, and beside a path that the row covers.
+            for names in [&[path][..], &["docs/build.md", path]] {
+                let e = unit(names).unwrap_err();
+                assert_eq!(e.to_string(), format!("no gate covers {path}"));
+                assert!(ends_ask(&e), "{names:?}");
+            }
+        }
+    }
+
     #[test]
     fn an_empty_prefix_covers_nothing() {
         let rows = json!({"tree":{"verdicts":["linux-x86_64"]},
