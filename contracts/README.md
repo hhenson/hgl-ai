@@ -125,12 +125,14 @@ common shapes:
   addressed to the instance, including those passed on to it. Each request stays
   until acknowledged, and one taken but not acknowledged comes again.
   The original ask's `Nats-Msg-Id` is `<kind>:<id>`, so asking again under the
-  same kind and id within a day stores nothing new, even if the host changes.
+  same kind and id stores nothing new for as long as the hub keeps a reply (a day by
+  the kit's layout, `reply_age_seconds` on an installed hub), even if the host changes.
   A pass has its own `Nats-Msg-Id`, `pass:<kind>:<id>`. The reply goes
   to the stream `REPLY` on `_reply.<unit>.<asker's public key>.<digest of kind and
   id>`: one subject for every ask under the id by that key. Only the unit publishes on
   it, and only an identity of that key may make a reader of it. The last reply on it is
-  kept a day, so an ask again under the id by the same key finds it. The kit's layout
+  kept that long, so an ask again under the id by the same key finds it. The builder
+  removes the bytes of an artifact sooner (`req.builder.artifact`). The kit's layout
   makes both streams; `common/hub.toml` names neither.
 - `doc.<unit>.<key>` is key `<key>` of the bucket `doc_<unit>`, and its revision is the
   bucket's.

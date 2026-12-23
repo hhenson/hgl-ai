@@ -416,7 +416,16 @@ hgl-ai-install install console FILE
 ```
 
 The proxy goes first: the command stops an earlier console of the hub's login for good, and
-its port, which any program can then take, must no longer be served.
+its port, which any program can then take, must no longer be served. Two conditions of the
+proxy are yours to check before the command, which cannot see them (#4030):
+
+- **The console's HTTPS port serves the console alone**, at `/` and with no second path:
+  `tailscale serve status`. Paths of one port share what the page keeps in the browser. So
+  never put the console on v2's port while another path, such as `/forge`, is on it.
+- **No login with agents may change the proxy**, or it could point this port elsewhere:
+  `tailscale debug prefs | grep OperatorUser`. No line, or an empty name, is right: then root
+  alone may. Else take it away with `tailscale set --operator=`. A sudo rule for `tailscale`
+  is among the commands as root that the command prints.
 
 - **It checks first.** The login has no further group and its home is its own. sudo lets none
   of the logins with agents run commands as it: the hub's, those in `agents`, and each user
@@ -434,8 +443,8 @@ its port, which any program can then take, must no longer be served.
   `sign_in`. One that the hub's login holds only reads.
 - **The port is below 1024**, so no agent can take this one and stand in for the page while
   the console is stopped. That is all it holds. The session's cookie also goes to every other
-  HTTPS port of the same name, and an agent behind one of those gets it (#4030). So does one
-  whose login may change the proxy.
+  HTTPS port of the same name, and an agent behind one of those gets it. #4030 makes the
+  cookie alone worth nothing.
 - **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
   log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
   second fails if the hub's login can open the console's files.

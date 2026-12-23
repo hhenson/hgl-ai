@@ -59,6 +59,9 @@ impl std::fmt::Display for Peer {
 pub struct Figures {
     /// How long the builder may take to answer one read of an artifact.
     pub artifact_wait_seconds: u32,
+    /// How often one read of an artifact is asked for, each time for that long. A builder
+    /// whose answer the hub had no room for is there again after it.
+    pub artifact_tries: u32,
     /// How long a run that has ended waits for its last progress events.
     pub progress_wait_seconds: u32,
     /// What the files that one test step leaves may take together. 0: no limit. The
@@ -74,6 +77,7 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             artifact_wait_seconds: 300,
+            artifact_tries: 3,
             progress_wait_seconds: 5,
             step_artifacts_mib: 256,
             build_artifacts_gib: 16,
@@ -85,6 +89,9 @@ impl Figures {
     pub fn check(&self) -> Result<(), String> {
         if !(1..=3600).contains(&self.artifact_wait_seconds) {
             return Err("artifact_wait_seconds is not 1 to 3600".into());
+        }
+        if !(1..=100).contains(&self.artifact_tries) {
+            return Err("artifact_tries is not 1 to 100".into());
         }
         if self.progress_wait_seconds > 600 {
             return Err("progress_wait_seconds is not 0 to 600".into());
@@ -121,6 +128,7 @@ impl std::fmt::Display for Figures {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             artifact_wait_seconds: artifact,
+            artifact_tries: tries,
             progress_wait_seconds: progress,
             step_artifacts_mib: step,
             build_artifacts_gib: build,
@@ -128,7 +136,8 @@ impl std::fmt::Display for Figures {
         } = self;
         write!(
             f,
-            "artifact_wait_seconds={artifact} progress_wait_seconds={progress} \
+            "artifact_wait_seconds={artifact} artifact_tries={tries} \
+             progress_wait_seconds={progress} \
              step_artifacts_mib={step} build_artifacts_gib={build}"
         )?;
         for (host, peer) in peers {
