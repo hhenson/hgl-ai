@@ -8,6 +8,8 @@
 }
 .signin button:disabled { opacity: .6; cursor: default; }
 .providers { display: grid; gap: .5rem; max-width: 20rem; padding: 0; list-style: none; }
+.passkeys { display: grid; gap: .75rem; max-width: 40rem; padding: 0; list-style: none; }
+.passkeys li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; justify-content: space-between; }
 #who { margin: 0; font-size: .875rem; }
 #who button {
   padding: 0; border: 0; background: none; color: var(--accent);

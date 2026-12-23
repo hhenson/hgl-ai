@@ -185,6 +185,57 @@ async fn a_known_passkey_lets_a_new_device_in() {
     assert_eq!(r.status(), 401);
 }
 
+#[tokio::test]
+async fn a_lost_device_is_taken_off_on_the_page() {
+    let (_p, _h, base) = setup().await;
+    let (mut lost, mut lost_key) = signed_in(&base).await;
+    let (mut b, _) = signed_in(&base).await;
+    let mut other = Browser::new(&base);
+    assert_eq!(github(&mut other, "good-second").await.status(), 200);
+    let r = register(&mut other, &mut SoftPasskey::new(true)).await;
+    assert_eq!(r.status(), 200);
+
+    // The own two, of which the one in use has no button.
+    let page = b.get("/auth/passkeys").await.text().await.unwrap();
+    assert_eq!(page.matches("<li>").count(), 2, "{page}");
+    assert_eq!(page.matches("data-remove").count(), 1);
+    let (_, id) = page.split_once("data-remove=\"").unwrap();
+    let id = id.split('"').next().unwrap().to_owned();
+    let page = lost.get("/auth/passkeys").await.text().await.unwrap();
+    let (_, in_use) = page.split_once("data-remove=\"").unwrap();
+    let in_use = in_use.split('"').next().unwrap().to_owned();
+
+    let remove = "/auth/passkey/remove";
+    let said = |csrf: &str, id: &str| serde_json::json!({ "csrf": csrf, "id": id });
+    let csrf = b.csrf().await;
+    // Neither without the token, nor from another site, nor another user's.
+    assert_eq!(b.post_json(remove, &said("", &id)).await.status(), 403);
+    let good = said(&csrf, &id);
+    let r = b.post_json_from(remove, &good, "https://evil.example.com");
+    assert_eq!(r.await.status(), 403);
+    let theirs = other.csrf().await;
+    let r = other.post_json(remove, &said(&theirs, &id)).await;
+    assert_eq!(r.status(), 400);
+    // Nor the one in use: one that works is left.
+    let r = b.post_json(remove, &said(&csrf, &in_use)).await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(lost.get("/api/session").await.status(), 200);
+
+    assert_eq!(b.post_json(remove, &good).await.status(), 200);
+    assert_eq!(lost.get("/api/session").await.status(), 401);
+    assert_eq!(
+        lost.get("/auth/passkeys").await.headers()["location"],
+        "/signin"
+    );
+    let mut again = Browser::new(&base);
+    let start = serde_json::json!({});
+    let r = again.post_json("/auth/passkey/login/start", &start).await;
+    let ask: webauthn_rs::prelude::RequestChallengeResponse = r.json().await.unwrap();
+    use webauthn_authenticator_rs::WebauthnAuthenticator as _;
+    assert!(lost_key.do_authentication(origin_url(), ask).is_err());
+    assert_eq!(b.get("/api/session").await.status(), 200);
+}
+
 /// v2 serves the same host name on another port. A passkey is bound to the name alone, so
 /// one from there signs in here once v2's `passkeys.json` is in place.
 #[tokio::test]

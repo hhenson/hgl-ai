@@ -28,7 +28,7 @@ use webauthn_rs::prelude::{
 use super::{
     jwt,
     settings::{AppleOAuth, GithubOAuth, Identity, Person, SignIn, Unresolved},
-    store::{Files, StoredPasskey, StoredUser, guarded, passkey_id, read_secret},
+    store::{Files, Known, StoredPasskey, StoredUser, guarded, passkey_id, read_secret},
 };
 use crate::settings::{Live, Settings};
 
@@ -219,7 +219,7 @@ impl Auth {
             _ => files.insert(Arc::new(Files::open(&dir)?)).clone(),
         };
         if let Some(host_file) = self.live.path() {
-            guarded(host_file, &dir)?;
+            guarded(host_file)?;
         }
         Ok(open)
     }
@@ -933,6 +933,26 @@ impl Auth {
         Ok(self.new_session(user, via, id))
     }
 
+    /// The passkeys of the user of `s`.
+    pub fn own_passkeys(&self, s: &Session) -> Result<Vec<Known>, AuthError> {
+        let mut own = self.files()?.known()?;
+        own.retain(|p| p.user == s.user);
+        Ok(own)
+    }
+
+    /// Take a passkey off the user of `s`: a lost device. Not the one that `s` began with,
+    /// so that one that works is left.
+    pub fn remove_own(&self, s: &Session, id: &str) -> Result<(), AuthError> {
+        if id == s.passkey {
+            return Err(bad(
+                "you are signed in with this passkey: remove it from another device",
+            ));
+        }
+        self.files()?.remove(id, |user| user == s.user)?;
+        tracing::info!(user = %s.user, passkey = %id, "removed a passkey");
+        Ok(())
+    }
+
     /// A passkey challenge over every allowed user's passkeys, and the login cookie value.
     pub fn login_start(&self) -> Result<(RequestChallengeResponse, String), AuthError> {
         self.sweep();
@@ -1468,7 +1488,7 @@ mod tests {
              dir = '{}'\nusers = [{{ email = '{OWNER}' }}]\n",
             d.path().join("own").display()
         );
-        std::fs::write(&file, text).unwrap();
+        std::fs::write(&file, &text).unwrap();
         let set = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         };
@@ -1484,7 +1504,14 @@ mod tests {
         assert_eq!(a.session(Some(&cookie)), None);
         assert!(a.oauth_start(Provider::Github).is_err());
         assert!(a.check().detail.contains("host.toml"), "{:?}", a.check());
+        // What others wrote while they could is not taken, and is named.
+        std::fs::write(&file, text.replace(OWNER, "eve@example.com")).unwrap();
+        a.live.refresh();
+        assert!(a.member("eve@example.com").is_none());
+        assert!(a.live.check().detail.contains("sign_in is not read"));
+        std::fs::write(&file, &text).unwrap();
         chmod(0o644);
+        a.live.refresh();
         assert!(a.session(Some(&cookie)).is_some());
     }
 

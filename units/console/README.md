@@ -99,14 +99,16 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   for the whole session. **No header of the network lets anyone in.**
 - **Only `users`** get in. One who is taken off the list is out at once. But a `users` with a
   mistake in it is not taken, and the list before stays: look at the health check `settings`.
-- **A lost device**, as the console's login or root, with its host file in
-  `HGL_AI_HOST_FILE`:
-  1. `hgl-ai console passkeys` lists each passkey, when it was added and last used. Look for
-     one that was added since the loss, too.
-  2. `hgl-ai console passkeys remove ID`. The passkey and every sign-in that began with it are
-     over at once, without a restart. So they are when it is taken out of `passkeys.json` by
-     hand.
+- **A lost device:**
+  1. "Passkeys" in the page's header lists the user's own, each with when it was added and
+     last used. Remove the lost one, and any that was added since the loss. The one in use can
+     be removed only from another device.
+  2. The passkey and every sign-in that began with it are over at once, without a restart. So
+     they are when it is taken out of `passkeys.json` by hand.
   3. Sign the device out at GitHub, Apple and Google, or it can enrol a new passkey by them.
+
+  Without a device that can sign in: `hgl-ai console passkeys`, then `passkeys remove ID`, as
+  the console's login or root, with its host file in `HGL_AI_HOST_FILE`.
 - **v2's passkeys work as they are** under v2's host name, also on another port. Copy v2's
   `passkeys.json` into `dir`, mode 0600, before the first sign-in. Tried with a file that
   v2's own code wrote and a passkey in software; not with the owner's.
@@ -121,9 +123,9 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
 - **The login:** who can read or write `dir` as the service, or change the host file, can sign
   in as anyone. So the service belongs to a login **under which no agent runs**, which
   `hgl-ai install console` sets up (`units/install`). The console cannot check that. It
-  refuses a `dir` or a file in it that group or others may open. It lets nobody in while the
-  host file or its directory can be written by group or others, or belongs to another login
-  than root or the owner of `dir`.
+  refuses a `dir` or a file in it that group or others may open. While
+  the host file or its directory can be written by group or others, or belongs to a login other
+  than root and the console's, it lets nobody in and reads no `[console.sign_in]` from it.
 - The cookies have names of their own, since v2's console on the same host name gets them too.
 - Without `users` there is no sign-in, and no file is made. The health check `sign-in` says
   what is missing.

@@ -13,7 +13,10 @@ use std::{
 use hgl_ai_kit::{Check, settings};
 use toml::{Table, Value};
 
-use crate::{redact::single_line, signin::settings::SignIn};
+use crate::{
+    redact::single_line,
+    signin::{guarded, settings::SignIn},
+};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
 
@@ -164,7 +167,9 @@ fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
 }
 
 impl Settings {
-    fn apply(&mut self, table: &Table) -> Vec<String> {
+    /// `open`: why who may sign in is not taken from this file. The last good list stays,
+    /// and nobody is let in meanwhile (`Auth::files`).
+    fn apply(&mut self, table: &Table, open: Option<String>) -> Vec<String> {
         let mut bad = Vec::new();
         match table.get("port") {
             None => {
@@ -188,7 +193,10 @@ impl Settings {
             }
         }
         self.tuning.apply(table.get("tuning"), &mut bad);
-        self.sign_in.apply(table.get("sign_in"), &mut bad);
+        match open {
+            None => self.sign_in.apply(table.get("sign_in"), &mut bad),
+            Some(why) => bad.push(format!("sign_in is not read: {}", single_line(&why, 300))),
+        }
         let known = [
             "hub",
             "port",
@@ -268,14 +276,15 @@ impl Live {
     /// Read the file again. One that cannot be read whole, such as one half written,
     /// changes nothing.
     pub fn refresh(&self) -> Settings {
-        let read = self
-            .path
-            .as_ref()
-            .map(|path| settings::load_from::<Table>(path, "console"));
+        // Looked at first: what others wrote is then not taken, also once it is closed.
+        let read = self.path.as_ref().map(|path| {
+            let open = guarded(path).err().map(|e| e.to_string());
+            settings::load_from::<Table>(path, "console").map(|table| (table, open))
+        });
         let mut state = self.state();
         match read {
             None => {}
-            Some(Ok(table)) => state.bad = state.settings.apply(&table),
+            Some(Ok((table, open))) => state.bad = state.settings.apply(&table, open),
             // The parser's error can quote the file, so it is not shown.
             Some(Err(_)) => {
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
@@ -309,10 +318,13 @@ mod tests {
     #[test]
     fn a_bad_value_keeps_the_last_good_one_of_its_key() {
         let mut s = Settings::default();
-        let bad = s.apply(&table(
-            "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
+        let bad = s.apply(
+            &table(
+                "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
              [tuning]\nlanded_hours = 48\nbeat_seconds = 3",
-        ));
+            ),
+            None,
+        );
         assert_eq!(bad, Vec::<String>::new());
         let good = s.clone();
         assert_eq!(
@@ -320,16 +332,19 @@ mod tests {
             (48, 3)
         );
 
-        let bad = s.apply(&table(
-            "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
+        let bad = s.apply(
+            &table(
+                "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
              [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'",
-        ));
+            ),
+            None,
+        );
         assert_eq!(s, good);
         assert_eq!(bad.len(), 5, "{bad:?}");
         assert_eq!(bad[2], "landed_hours is 0, not an integer from 1 to 720");
 
         // A key that is gone has its default again.
-        assert_eq!(s.apply(&Table::new()), ["port is not set"]);
+        assert_eq!(s.apply(&Table::new(), None), ["port is not set"]);
         assert_eq!(s, Settings::default());
     }
 

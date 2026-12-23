@@ -121,12 +121,14 @@ pub fn read_secret(path: &Path) -> Result<String, AuthError> {
 }
 
 /// Who can change the host file can name himself in `users`, or give a provider's address
-/// of his own. So it, its directory and what a link leads to belong to root or to the
-/// owner of `dir`, and nobody else may write there.
+/// of his own. So it, its directory and what a link leads to belong to root or to this
+/// login, and nobody else may write there. Root, who removes a passkey, may read any.
 #[cfg(unix)]
-pub(super) fn guarded(host_file: &Path, dir: &Path) -> Result<(), AuthError> {
+pub(crate) fn guarded(host_file: &Path) -> Result<(), AuthError> {
     use std::os::unix::fs::MetadataExt as _;
-    let own = std::fs::metadata(dir).map_err(|e| setup(dir, e))?.uid();
+    // Owned by the login that this process acts as.
+    let this = Path::new("/proc/self");
+    let own = std::fs::metadata(this).map_err(|e| setup(this, e))?.uid();
     let named = std::path::absolute(host_file).map_err(|e| setup(host_file, e))?;
     let real = named.canonicalize().map_err(|e| setup(&named, e))?;
     for path in [named.parent(), Some(&real), real.parent()]
@@ -141,7 +143,7 @@ pub(super) fn guarded(host_file: &Path, dir: &Path) -> Result<(), AuthError> {
             );
             return Err(setup(path, why));
         }
-        if m.uid() != 0 && m.uid() != own {
+        if ![0, own].contains(&m.uid()) && own != 0 {
             return Err(setup(
                 path,
                 "its owner, neither root nor the console's login, can change who may sign in",
@@ -152,7 +154,7 @@ pub(super) fn guarded(host_file: &Path, dir: &Path) -> Result<(), AuthError> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn guarded(_: &Path, _: &Path) -> Result<(), AuthError> {
+pub(crate) fn guarded(_: &Path) -> Result<(), AuthError> {
     Ok(())
 }
 
@@ -249,6 +251,28 @@ impl Files {
         Ok(done)
     }
 
+    pub fn known(&self) -> Result<Vec<Known>, AuthError> {
+        let store = self.store()?;
+        let of = |u: &StoredUser| -> Vec<Known> {
+            let own = u.passkeys.iter();
+            own.map(|p| known(&u.user, p)).collect()
+        };
+        Ok(store.users.iter().flat_map(of).collect())
+    }
+
+    /// Remove the passkey `id` of a user whom `whose` takes.
+    pub fn remove(&self, id: &str, whose: impl Fn(&str) -> bool) -> Result<Known, AuthError> {
+        self.change(|store| {
+            for u in store.users.iter_mut().filter(|u| whose(&u.user)) {
+                let at = |p: &StoredPasskey| passkey_id(p.passkey.cred_id()) == id;
+                if let Some(i) = u.passkeys.iter().position(at) {
+                    return Ok(known(&u.user, &u.passkeys.remove(i)));
+                }
+            }
+            Err(AuthError::Bad(format!("no passkey {id}")))
+        })
+    }
+
     pub fn is_signed_out(&self, session: &str) -> bool {
         let out = self.signed_out.lock().expect("sign-outs");
         out.contains_key(session)
@@ -294,25 +318,12 @@ fn made(dir: &Path) -> Result<Files, AuthError> {
 
 /// The passkeys in `dir`, each user's in the order in which they were added.
 pub fn passkeys(dir: &Path) -> Result<Vec<Known>, AuthError> {
-    let store = made(dir)?.store()?;
-    let of = |u: &StoredUser| -> Vec<Known> {
-        let own = u.passkeys.iter();
-        own.map(|p| known(&u.user, p)).collect()
-    };
-    Ok(store.users.iter().flat_map(of).collect())
+    made(dir)?.known()
 }
 
 /// Remove a passkey. The service needs no restart, and the sessions of it are over.
 pub fn remove_passkey(dir: &Path, id: &str) -> Result<Known, AuthError> {
-    made(dir)?.change(|store| {
-        for u in &mut store.users {
-            let at = |p: &StoredPasskey| passkey_id(p.passkey.cred_id()) == id;
-            if let Some(i) = u.passkeys.iter().position(at) {
-                return Ok(known(&u.user, &u.passkeys.remove(i)));
-            }
-        }
-        Err(AuthError::Bad(format!("no passkey {id}")))
-    })
+    made(dir)?.remove(id, |_| true)
 }
 
 #[cfg(all(test, unix))]
@@ -349,14 +360,14 @@ mod tests {
         std::os::unix::fs::symlink(&file, &link).unwrap();
         // Others may read it.
         chmod(&file, 0o644);
-        guarded(&link, d.path()).unwrap();
+        guarded(&link).unwrap();
         for (path, mode) in [(&file, 0o664), (&file, 0o646), (&far, 0o775), (&etc, 0o757)] {
             let before = fs::metadata(path).unwrap().permissions();
             chmod(path, mode);
-            let e = guarded(&link, d.path()).unwrap_err().to_string();
+            let e = guarded(&link).unwrap_err().to_string();
             assert!(e.contains("change who may sign in"), "{e}");
             fs::set_permissions(path, before).unwrap();
         }
-        guarded(&link, d.path()).unwrap();
+        guarded(&link).unwrap();
     }
 }

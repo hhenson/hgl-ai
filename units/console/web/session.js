@@ -53,6 +53,13 @@ function button(label, act) {
   return b;
 }
 
+function link(label, href) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.textContent = label;
+  return a;
+}
+
 function show() {
   const who = document.getElementById("who");
   if (signedIn()) {
@@ -63,12 +70,10 @@ function show() {
         location.assign(redirect);
       }), " ");
     }
+    who.append(link("Passkeys", "auth/passkeys"), " ");
     who.append(button("Sign out", async () => { await form("auth/signout"); await ask(); }));
   } else if (info?.sign_in) {
-    const link = document.createElement("a");
-    link.href = "signin";
-    link.textContent = "Sign in";
-    who.replaceChildren(link);
+    who.replaceChildren(link("Sign in", "signin"));
   } else {
     who.replaceChildren();
   }
