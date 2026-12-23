@@ -27,21 +27,12 @@ use inputs::CONTRACTS;
 const UNITS: [&str; 5] = ["common", "owner", "roles", "rules", "bridge"];
 const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
 
-/// A good example of the form that the unit does not take yet: hgl-ai#3977 builds it. The
-/// bad ones are played.
-fn is_later(name: &str, text: &str) -> bool {
-    name.starts_with("owner/req.owner.answer.v1.examples/ok/") && {
-        let value: Value = serde_json::from_str(text).unwrap();
-        value["body"]["type"] == "record"
-    }
-}
-
 /// The kit's player reads a directory: the contracts and the unit's manifest in one.
 fn staged(without: Option<&str>, unit: &str) -> OwnedDir {
     let dir = OwnedDir::new("owner-contracts").unwrap();
     for (name, text) in CONTRACTS.iter() {
         let owner = name.split('/').next().unwrap();
-        if !UNITS.contains(&owner) || without == Some(name) || is_later(name, text) {
+        if !UNITS.contains(&owner) || without == Some(name) {
             continue;
         }
         let path = dir.path().join("contracts").join(name);
@@ -295,6 +286,53 @@ fn the_commands_match_their_contract() {
         &["correct", q, "--line", "a"],
         &["strike", q],
         &["strike", q, "d-1", "--line", "a"],
+        &["record", "--of", "owner"],
+        &["record", "--body-file", "/dev/null", "--left-out"],
+        &["record", "--of", "owner", "--body-file", "/dev/null"],
+        &[
+            "record",
+            "--of",
+            "owner",
+            "--body",
+            "Words that others can read.",
+        ],
+        &[
+            "record",
+            "--of",
+            "seat-a",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+        ],
+        &[
+            "record",
+            "--of",
+            "owner",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+            "--day",
+            "2026-02-30",
+        ],
+        &[
+            "record",
+            "--of",
+            "owner",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+            "--day",
+            "2026-2-3",
+        ],
+        &[
+            "record",
+            q,
+            "--of",
+            "owner",
+            "--body-file",
+            "/dev/null",
+            "--left-out",
+        ],
     ] {
         let why = command::parse(bad).unwrap_err();
         assert!(
@@ -302,5 +340,15 @@ fn the_commands_match_their_contract() {
             "{bad:?}: {why}"
         );
     }
+    let record = [
+        "thread",
+        "record",
+        "--of",
+        "owner",
+        "--left-out",
+        "--body-file",
+        "/dev/null",
+    ];
+    assert!(matches!(command::parse(&record).unwrap(), Cmd::Record(w) if w.left_out));
     assert_eq!(command::parse(&[]).unwrap(), Cmd::Serve);
 }

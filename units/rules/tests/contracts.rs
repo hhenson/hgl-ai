@@ -49,6 +49,7 @@ fn compiled_schemas_match_every_example() {
         ("rules", "evt.rules.changed.v1"),
         ("bridge", "evt.bridge.account.v1"),
         ("scheduler", "evt.scheduler.tick.v1"),
+        ("owner", "doc.owner.thread.v1"),
     ] {
         for (dir, ok) in [("ok", true), ("bad", false)] {
             let dir = format!("{unit}/{id}.examples/{dir}/");

@@ -6,6 +6,7 @@ mod common;
 
 use base64::Engine as _;
 use common::*;
+use hgl_ai_console::signin::PAGE_KEY_HEADER;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
 async fn setup() -> (Providers, Harness, String) {
@@ -325,6 +326,74 @@ async fn the_cookies_alone_open_nothing() {
     assert_eq!(again.get("/api/session").await.status(), 200);
 }
 
+/// A service on another port of the name can set an earlier session cookie again, with a
+/// longer path, so that the browser sends it first (hgl-ai#4067).
+#[tokio::test]
+async fn an_earlier_cookie_set_again_hides_no_sign_in() {
+    let (_p, _h, base) = setup().await;
+    let (mut b, mut device) = signed_in(&base).await;
+    let earlier = b.jar["hgl_v3_session"].clone();
+    let r = b.post_form("/auth/signout", &[], Some(ORIGIN)).await;
+    assert_eq!(r.status(), 303);
+    assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+
+    let own = b.jar.remove("hgl_v3_session").unwrap();
+    for (first, second) in [(&earlier, &own), (&own, &earlier)] {
+        let both = format!("hgl_v3_session={first}; hgl_v3_session={second}");
+        for (key, status) in [(b.key.as_deref(), 200), (None, 401), (Some("no"), 401)] {
+            let mut ask = b.http.get(format!("{base}/api/session"));
+            if let Some(key) = key {
+                ask = ask.header(PAGE_KEY_HEADER, key);
+            }
+            let r = ask.header("cookie", &both).send().await.unwrap();
+            assert_eq!(r.status(), status, "{key:?}");
+        }
+    }
+}
+
+/// The new cookie takes the place of the old one, so no sign-out would reach that session
+/// (hgl-ai#4067).
+#[tokio::test]
+async fn a_new_sign_in_ends_the_one_that_the_browser_had() {
+    let (_p, _h, base) = setup().await;
+    let (mut elsewhere, mut device) = signed_in(&base).await;
+    let mut b = Browser::new(&base);
+    assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+
+    // By a passkey, with the page key and after its loss; then by a provider.
+    for lost_key in [false, true] {
+        let mut old = b.clone();
+        assert_eq!(old.get("/api/session").await.status(), 200);
+        if lost_key {
+            b.key = None;
+        }
+        assert_eq!(sign_in(&mut b, &mut device).await.status(), 200);
+        assert_eq!(old.get("/api/session").await.status(), 401);
+    }
+    let mut old = b.clone();
+    b.key = None;
+    assert_eq!(github(&mut b, "good-hhenson").await.status(), 200);
+    let r = register(&mut b, &mut SoftPasskey::new(true)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(old.get("/api/session").await.status(), 401);
+
+    // Another user's ends only by its page key: the cookie alone is no session.
+    for (with_key, status) in [(false, 200), (true, 401)] {
+        let mut old = b.clone();
+        let mut other = if with_key {
+            b.clone()
+        } else {
+            b.cookies_alone()
+        };
+        assert_eq!(github(&mut other, "good-second").await.status(), 200);
+        let r = register(&mut other, &mut SoftPasskey::new(true)).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(old.get("/api/session").await.status(), status);
+    }
+    // The same user's on another device stays.
+    assert_eq!(elsewhere.get("/api/session").await.status(), 200);
+}
+
 /// Whoever has the ticket registers a passkey, so no cookie holds it or stands for it.
 #[tokio::test]
 async fn an_enrolments_cookies_alone_register_nothing() {
@@ -453,7 +522,7 @@ async fn the_networks_headers_let_nobody_in() {
     assert_eq!(r.unwrap().status(), 401);
     for path in ["/auth/passkey/enrol", "/auth/signout"] {
         let r = claims(http.post(format!("{base}{path}")))
-            .header("x-hgl-page-key", known.key.as_ref().unwrap())
+            .header(PAGE_KEY_HEADER, known.key.as_ref().unwrap())
             .send()
             .await;
         assert_eq!(r.unwrap().status(), 401, "{path}");

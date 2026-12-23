@@ -18,7 +18,7 @@ use crate::web::App;
 type AppState = State<Arc<App>>;
 
 /// The header in which the page sends its key ([`super::Auth::page_key`]).
-pub const PAGE_KEY: &str = "x-hgl-page-key";
+pub const PAGE_KEY_HEADER: &str = "x-hgl-page-key";
 
 fn cookies(h: &HeaderMap) -> Option<&str> {
     h.get(header::COOKIE).and_then(|v| v.to_str().ok())
@@ -58,10 +58,13 @@ fn same_origin(app: &App, h: &HeaderMap) -> bool {
     }
 }
 
+fn page_key(h: &HeaderMap) -> Option<&str> {
+    h.get(PAGE_KEY_HEADER).and_then(|v| v.to_str().ok())
+}
+
 /// The signed-in user of a request: it has the session's cookie and its page key.
 pub fn session(app: &App, h: &HeaderMap) -> Option<Session> {
-    let key = h.get(PAGE_KEY).and_then(|v| v.to_str().ok());
-    app.auth.session(cookies(h), key)
+    app.auth.session(cookies(h), page_key(h))
 }
 
 /// Why [`poster`] takes a request for nobody's.
@@ -321,8 +324,11 @@ fn json_auth_error(e: AuthError) -> Response {
     json_error(status, &told(&e))
 }
 
-/// The one answer that gives the page key.
-fn signed_in(app: &App, s: &Session) -> Response {
+/// The one answer that gives the page key. What the browser was signed in with before ends.
+fn signed_in(app: &App, h: &HeaderMap, s: &Session) -> Response {
+    if let Err(e) = app.auth.end_earlier(s, cookies(h), page_key(h)) {
+        return json_auth_error(e);
+    }
     let key = match app.auth.page_key(s) {
         Ok(key) => key,
         Err(e) => return json_auth_error(e),
@@ -367,13 +373,7 @@ pub async fn register_finish(
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
     match app.auth.register_finish(&r.ticket, &r.credential) {
-        Ok(s) => {
-            // The session that asked for one more passkey ends with it.
-            if let Some(Err(e)) = session(&app, &h).map(|old| app.auth.sign_out(&old)) {
-                return json_auth_error(e);
-            }
-            signed_in(&app, &s)
-        }
+        Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
 }
@@ -403,7 +403,7 @@ pub async fn login_finish(
         return json_error(StatusCode::BAD_REQUEST, "the sign-in expired; try again");
     };
     match app.auth.login_finish(&l, &cred) {
-        Ok(s) => signed_in(&app, &s),
+        Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
 }

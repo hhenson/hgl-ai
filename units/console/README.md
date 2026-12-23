@@ -25,7 +25,9 @@ who signed in with a passkey.
   - Each account in short: its longest window, with a mark at the use that lasts until the
     reset at an even pace, the other windows, how many workers of open tasks are bound to
     it, and whether it is spent or is forecast to be.
-  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use.
+  - Each machine in short, from `doc.bridge.load`: CPU, memory and disk in use. The hub's
+    machine has the hub's store too (`hub_store`): used, limit, and the level as the bridge
+    states it, which is `doctor`'s.
 - **Questions**, from `doc.owner.thread`: a card for each, with the options, what follows
   from each, which is recommended and why. Those that hold up a task come first, then the
   oldest; the first one stands beside the status. An answered one says who took the answer
@@ -46,7 +48,9 @@ who signed in with a passkey.
   each machine: all figures of its last sample, and CPU, memory and disk use over the time
   that its document holds. A gap in a line is a time without a row. A machine whose last
   sample is older than three times its `every_s` is silent: the page says since when, and
-  shows none of its figures of then as those of now.
+  shows none of its figures of then as those of now. Of the hub's machine the last state of
+  the hub's store stays, with its time and marked as old: a hub that is full refuses the
+  record that would say so. A machine that states no `hub_store` has none shown.
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -84,6 +88,12 @@ change. A slow page is given the last of several changes. A beat comes where not
 
 - **The hub is lost:** the service asks it at each `hub_check_seconds`. The page says since
   when, and keeps what it had.
+- **A change moves the page smoothly** (`web/smooth.js`, hgl-ai#4072). A row is known by its
+  `data-row` and keeps its element; only what differs is written. Changes that come within
+  `draw_ms` are drawn as one, the first after a quiet time at once. What moved glides for
+  `glide_ms`; with `prefers-reduced-motion` nothing does. A reader further down stays where he
+  is. The list under the pointer, or with what he writes or has selected, keeps its rows and
+  their places until he leaves it; the header says that something waits.
 - **The console is lost:** no beat for three times `beat_seconds`, or the connection ended.
   The page says so and connects again by itself.
 
@@ -137,9 +147,15 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   host name, so to v2's console and to whatever else is served there. A request also carries
   the **page key** in the header `X-HGL-Page-Key`. Only the answer to a passkey gives it, once.
   The page keeps it in `localStorage`, which a browser keeps for each port by itself, and
-  deletes it at the sign-out. A browser that lost it signs in again. The ticket that lets a new
+  deletes it at the sign-out. A browser that lost it signs in again; one that keeps no site
+  data for the page cannot sign in, and is told so. Of several session cookies the one that
+  belongs to the page key counts, since another port can set an old one again. The ticket that lets a new
   device register a passkey is in no cookie either: it is in the page after a provider, and
   after "Add a passkey for this device" in the tab's `sessionStorage`.
+- **A new sign-in ends the browser's earlier one** (hgl-ai#4067): each session of the same user
+  that its cookies name, and another user's if the page key came too. A session whose cookie
+  the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
+  `session_days`, or until its passkey is removed.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
   refuses: without the cookie and its page key, or another page's request. One that only reads
   for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,
@@ -247,6 +263,8 @@ defaults in v2's `crates/config/src/console.rs`; Apple's issuer is the origin of
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |
 | `answer_seconds` | 15 | 1 to 120 | For unit owner's reply to an answer |
+| `draw_ms` | 1000 | 0 to 60000 | How long the page gathers changes before it draws again; "Live" in its header names it |
+| `glide_ms` | 300 | 0 to 2000 | How long a movement on the page takes; 0: nothing moves |
 
 | `[console.sign_in]` | Default | Range | |
 | --- | --- | --- | --- |
@@ -293,3 +311,7 @@ From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the
 
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
 on a live hub and the page's own tests, which need `node`.
+
+How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
+tests out and says so.

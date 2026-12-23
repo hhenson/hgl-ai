@@ -4,8 +4,8 @@ First slice of hgl-ai#2397: an agent's question becomes one thread, the owner's 
 recorded on it once, and its seat gets the answer as a note. Conversations too.
 
 - Provides `doc.owner.thread.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
-  `evt.owner.decided.v1`, `req.owner.answer.v1` (all but its type `record`, hgl-ai#3977), the notes `note.answer.v1` and `note.said.v1`, the kit's `health`,
-  and `override.owner.v1` with the way `close`.
+  `evt.owner.decided.v1`, `req.owner.answer.v1`, the notes `note.answer.v1` and
+  `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
   `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the controller's and the
   architect's seat) and its own first two events.
@@ -54,6 +54,30 @@ message, request, health check or start. The health check `inputs` names what is
 note. What the event says is fixed in the pending document before the record is written. An
 answer has its own event and none of these.
 
+## The words of the terminal
+
+`hgl-ai thread record`, for the operator's session, keeps what is said in the terminal: the
+owner's words (`--of owner`) and the operator's (`--of operator`). They go into the conversation
+of their day, which is made with the first of them, with `via: terminal`. It is a record only:
+no event, no note, so no turn.
+
+- **The day** is that of the operator's machine, unless `--day` names it.
+- **`--left-out`** says that pasted text is missing. The words have "pasted text, left out" in
+  its place; where they have it nowhere, it is put at their end. With no words at all it stands
+  alone.
+- **Secrets** are masked as the roles unit masks them (`src/redact.rs`), by the command before it
+  writes or sends anything, and by the unit again.
+- **Only the operator:** the unit refuses `record` from a face, and the command refuses a seat's
+  turn.
+- **A decision** in the terminal is entered by `thread decide`, with the thread and the message id
+  that `record` prints.
+
+Each message is a file of the caller's own (mode 0600) in `hgl-ai/owner/terminal` of
+`$XDG_STATE_HOME`, else of `.local/state` at home, from before it is sent until the unit has it. So with
+no hub the words wait, the command says so in one line and fails (10 where the hub is not
+reached), and the next `record` sends them first, under their id and day. The time on a message is
+when the hub got it, and after such a gap the order can differ. `thread health` says how many wait.
+
 ## Documents of its own
 
 A record is bounded. What it shortens or drops is kept whole beside it, since the hub holds
@@ -85,6 +109,7 @@ hgl-ai thread close ID
 hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE]
 hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
 hgl-ai thread strike ID DECISION
+hgl-ai thread record --of owner|operator --body-file FILE [--day YYYY-MM-DD] [--left-out]
 hgl-ai thread override close THREAD --reason REASON
 hgl-ai thread override skip|unskip MESSAGE --reason REASON
 hgl-ai thread serve | health
@@ -116,6 +141,7 @@ shows the values in force.
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |
+| `waiting_kib` | 4096 | 1024 to 65536 | All words of the terminal that wait on a machine; more are refused |
 
 ## Source in v2
 
@@ -129,8 +155,8 @@ Copied at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
 | `fold_batch` of `crates/console/src/service.rs` | `src/service.rs` | The kit's service loop |
 | `thread list` and `show` of `crates/hgl-ai/src/cmd/owner.rs` | `src/command.rs` | Times are UTC |
 
-From units: `schema.rs`, `build.rs` and the shape of `settings.rs` from the notifier, `way.rs`
-from usage.
+From units: `redact.rs` and its cases from roles, `schema.rs`, `build.rs` and the shape of
+`settings.rs` from the notifier, `way.rs` from usage.
 
 ## Left of hgl-ai#2397
 

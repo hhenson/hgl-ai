@@ -77,17 +77,17 @@ export function time(stamp) {
 }
 
 /** A length of time in words, its two largest parts. */
-export function length(ms) {
+export function length(ms, least = "less than a minute") {
   const minutes = Math.floor(ms / 60_000);
-  if (minutes < 1) return "less than a minute";
+  if (minutes < 1) return least;
   const [days, hours, rest] = [Math.floor(minutes / 1440), Math.floor((minutes % 1440) / 60), minutes % 60];
   const parts = [[days, "d"], [hours, "h"], [rest, "min"]].filter(([n]) => n > 0);
   return parts.slice(0, 2).map(([n, unit]) => `${n} ${unit}`).join(" ");
 }
 
-export const ago = (stamp, now) => {
+export const ago = (stamp, now, least = undefined) => {
   const at = time(stamp);
-  return at === null ? "" : length(Math.max(0, now - at));
+  return at === null ? "" : length(Math.max(0, now - at), least);
 };
 
 /** A state, or a change of a timeline, in words. `reason` is `state.for`. */
@@ -769,9 +769,29 @@ function pieces(load, { of, top }) {
   return out;
 }
 
+/** `hub_store.level` in words, with the mark of its line. */
+const LEVELS = {
+  ok: ["", "ok"],
+  warn: ["warn", "▲ Getting full"],
+  fail: ["bad", "✕ Too full: a full hub refuses every write"],
+};
+
+/**
+ * How full the hub's store is, for the machine that states it. The level is the bridge's: none
+ * is worked out here. The percent is rounded down, as `doctor` does. `old` is the time of a
+ * figure that a silent machine left.
+ */
+function store(load, silent) {
+  const s = load.hub_store;
+  if (!s) return null;
+  const [mark, level] = LEVELS[s.level] ?? ["", s.level];
+  return { share: Math.floor((100 * s.used_bytes) / s.limit_bytes), says: bytes(s.used_bytes, s.limit_bytes), mark, level, old: silent ? load.at : null };
+}
+
 /**
  * Each machine with its load as its bridge last wrote it. One that is silent has no figures
- * of now: `silent` says since when.
+ * of now: `silent` says since when. Only the hub's store stays, marked as old: a full hub
+ * refuses the record that would tell of it.
  */
 export function machines(docs, now) {
   return under(docs, LOAD).map(([, load]) => {
@@ -788,6 +808,7 @@ export function machines(docs, now) {
       disk: silent ? null : part(n.disk_used_bytes, n.disk_total_bytes),
       busy: silent || n.disk_busy_pct === undefined ? null : { share: n.disk_busy_pct, says: "" },
       rate: silent || n.disk_bytes_per_s === undefined ? "" : `${bytes(n.disk_bytes_per_s)}/s`,
+      store: store(load, silent),
       loads: silent || loads.includes(undefined) ? "" : loads.map((x) => x.toFixed(1)).join(", "),
       past: Object.entries(PAST).map(([id, line]) => {
         const all = pieces(load, line);
