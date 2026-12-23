@@ -29,20 +29,32 @@ fn open(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Whether `f` has its lock now.
+fn try_flock(f: &std::fs::File) -> std::io::Result<bool> {
+    // SAFETY: a valid descriptor.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+
 impl FileLock {
+    /// [`FileLock::try_lock`] on `file`, which the caller opened. Without the lock it is
+    /// there for the next try.
+    pub(crate) fn try_file(file: &mut Option<std::fs::File>) -> std::io::Result<Option<FileLock>> {
+        let held = file.as_ref().map(try_flock).transpose()? == Some(true);
+        Ok(file.take_if(|_| held).map(FileLock))
+    }
+
     /// Take it, or `None` when another process (or handle) holds it.
     pub fn try_lock(path: &Path) -> std::io::Result<Option<FileLock>> {
         let f = open(path)?;
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(f)));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(None)
-        } else {
-            Err(e)
-        }
+        Ok(try_flock(&f)?.then(|| FileLock(f)))
     }
 
     /// [`FileLock::try_lock`] on a file that exists: `None` also when there is none. A
@@ -57,16 +69,13 @@ impl FileLock {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        // SAFETY: a valid descriptor.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FileLock(f)));
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Ok(None)
-        } else {
-            Err(e)
-        }
+        Ok(try_flock(&f)?.then(|| FileLock(f)))
+    }
+
+    /// Another descriptor of the same open file, as a forked child has.
+    #[cfg(test)]
+    pub(crate) fn copy(&self) -> std::fs::File {
+        self.0.try_clone().unwrap()
     }
 
     /// Replace the locked file's contents (what other processes read beside the lock).

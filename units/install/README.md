@@ -31,7 +31,8 @@ the command line.
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
    apply retains the running process, store, keys and application settings.
-   Use this sequence with application units stopped and disabled. The
+   The first installation needs the application units stopped and disabled. What
+   may change while they run is in "A change of a running hub". The
    operator key stays in the private hub credential directory. Shared reads
    remain broad pending #2479. Only a new installation with its private
    initialization record can create streams. Missing established
@@ -43,9 +44,7 @@ the command line.
    checks every older stream and bucket, makes the new empty bucket, and
    then records it. An interrupted apply goes on at the next run. A
    recorded bucket that is missing still refuses, and nothing is made.
-   `receiver` has a key and a bucket but is no service. While v3 services run
-   or are enabled, prepare, apply and verify pass only if the hub need not
-   change.
+   `receiver` has a key and a bucket but is no service.
 2. On macOS use the verified homes and dormant launch jobs from #2663. In
    the seat home supply only that host's private 0600 bridge credential. The
    Mac has no operator key. Remote deploy agents are deferred until each
@@ -172,7 +171,7 @@ the command line.
    Stage and doctor check the host generation, file digests and Linux
    application definitions after setup. Keep the original bootstrap stub
    unchanged before staging. A changed managed file stops adoption.
-   Quiesce and disable applications before reconciling hub grants.
+   Hub grants change as "A change of a running hub" says.
 5. Stage selected seat adaptors and cap. Keep vendor programs private on
    the staged path. Run
    `install login ACCOUNT --runtime RUNTIME --user USER` before adding a
@@ -747,7 +746,8 @@ first, and a refusal there has changed nothing.
 
 The hub stops for a snapshot, so the v3 services must be stopped and disabled
 before the first run, and before a run that changes the hub. It is one of the
-checks. The command starts those that its file names. Start the others again
+checks. A snapshot is named for what the hub has then, `# now` of `install profile`.
+A run that does not change the hub also takes the one of the hub's last start. The command starts those that its file names. Start the others again
 yourself.
 
 **First condition: v2's landings are stopped until the command has ended.** It
@@ -959,31 +959,42 @@ the names of the readers: correct the cause and run the same command again. Unti
 then `install landing FILE` refuses. To go back later, give the earlier
 reviewed file the same way.
 
-## A new service on a running hub
+## A change of a running hub
 
-A service that is new in this installer, such as the notifier (#3787) or the console
-(#3825), needs a key
-on a hub from before it. Until the hub has it, `doctor` and `stage` of the new
-installer refuse. No v3 service has to stop for it:
+A newer installer can bring other rights, a new unit or a new service (#4080). Until the
+hub has them, its `doctor` and `stage` refuse. No v3 service has to stop for what is only
+added:
 
 1. `install profile` prints the profile of the hub that runs here. Feed it to
-   `install prepare`. It must say `the hub takes new keys by a reload`.
+   `install prepare`. It must say `the hub takes this change by a reload`.
 2. Feed it to `install apply`, then to `install verify`.
-3. Stage and start the service as in "First start beside v2". For the console run
+3. Stage and start a new service as in "First start beside v2". For the console run
    `install console FILE` in place of all three, see "The owner's page".
 
-Apply writes the key, the definition of the service and the hub's configuration,
+| Change | While v3 services run |
+| --- | --- |
+| A new right, key, unit with its bucket, or host in `other_hosts` | By a reload |
+| `memory_mib` or `file_mib` larger | By a reload |
+| `reply_age_seconds` | At once |
+| A right, a key, a unit or a host goes | Refused, and named. Which versions still use it is not known here |
+| `memory_mib` or `file_mib` smaller, or another setting of the server | Refused, and named |
+| Another version of the NATS server | Refused. Stop the services, then the hub, then run apply |
+| Another address, port, home, user, machine or host | Refused, also with the services stopped: that is another hub |
+
+A refusal has written nothing. With the services stopped and disabled, apply takes rights
+away and makes the store smaller by a restart of the hub.
+
+Apply writes the keys, the definitions of services and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
-waits on them stay. No reload changes the server's name, so the file keeps it, with
-the generation of the new text beside it. Apply ends once the hub knows every key.
+waits on them stay. It does so twice: NATS 2.15.3 serves the account of a new unit only
+from the next reload on. No reload changes the server's name, so the
+file keeps it, with the generation of the new text beside it. A change by a restart gives
+a new name. Apply ends once the hub knows every key.
 It waits `reload_seconds` of the profile for that, 30 if not set, asks every
 `reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
 The console's key may also change, or go to a login of its own, this way.
-This holds only where keys are all that is new. For any other change of the
-configuration, such as a new unit in the contracts or another limit, `prepare`
-names the services that must stop first, and apply restarts the hub.
 
 ## Host changes
 

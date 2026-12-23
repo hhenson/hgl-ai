@@ -59,6 +59,9 @@ the key and never its value.
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
+| `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
+| `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
+| `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 
 Each piece of an artifact is a reply that the hub would keep for the age of
 its stream. A short answer takes its place once the asker names it as
@@ -127,7 +130,7 @@ the three times in milliseconds, which are never off.
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
-| `step_cpu_burst_ms` | 250 | The same for the recent reading. |
+| `step_cpu_burst_ms` | 250 | The same for the recent reading. One longer than `step_poll_ms` makes a reading count for longer, until the next one. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
@@ -137,6 +140,12 @@ step pool, and for each step that ends after a change. A step passes only with
 every file that its `artifacts` match (#3897). One that does not fit, one past
 the 100 files of a step, and a link or a directory fail it. The reason names the
 file, its size and the limit. There is no retry, which would leave out the same.
+
+A copy that fails for a reason of the host, such as its disk or the ssh
+connection, is tried again for `waits.artifact_copy` (#4038). If it still fails, a
+step that passed ends as not run, and so does its build: that is no verdict on
+the change. The reason names the file and the fault. The same holds for the
+packing.
 
 The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a
@@ -158,9 +167,15 @@ never that large since the builder started. Where a figure made the pool
 smaller, the step waits for a larger one and holds no other step back. Its
 build keeps its place among the builds at a time.
 
+After a restart with a bad set in the rules, the last good set is in force
+again: what it `set` goes over the host file's figures as they are now, if this
+host can have it (#3319).
+
 `builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
-in force, since when and from which revision of the rules, the pool's bytes,
-what was refused and why, and the `rules_retry` in force. The builder logs
+in force, since when and from which revision of the rules, what those `set`, the
+pool's bytes, what was refused and why, the `rules_retry` in force, and the
+`owner` epoch of the start that wrote it. A start writes the row once it has taken
+over, and a former builder writes it no more. The builder logs
 each change with the old and the new value. A row that the hub does not take
 is written again later, and the figures change all the same.
 
@@ -251,7 +266,7 @@ default empty). Match the peer's actual settings. The local row comes
 from the executor. Drain is a queue fallback. Retired and handing-over
 builders take no new work.
 
-While it takes requests, a builder writes `doc.builder.alive.<host>` every
+While it takes requests, a builder writes `doc.builder.sign.<host>` every
 `waits.alive_every`, and at once when its waits or its remote executor
 change. Before it stops taking requests it withdraws the sign, so its peers take it
 as away at once. The sign says how long it holds (`waits.alive_for`) and whether the
@@ -273,6 +288,11 @@ executor still gives its logs and artifacts. The kit keeps the first
 destination of a request, so one passed on just before its builder goes down
 gets no answer: ask again under a new envelope id. Update all builders
 together, as one from before this rule gives no sign of life.
+
+The sign was at `doc.builder.alive.<host>` before, which is now the kit's
+`alive.v1` (#4020). A builder deletes its own old sign there at its start. Update
+all builders together: an older one and a new one each find no sign of the other
+that holds, take it as away and give it no work.
 
 Keep each service root outside checkouts, and checkouts outside it. On every per-host instance
 install each unit's landed recipe as `<root>/placement/<unit>` for `hgl-ai`
@@ -447,6 +467,12 @@ The build group accepts `run --request FILE`, `again ID`, `status ID`,
 `list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
+`override fresh ID` builds again and replaces the result of `ID`. Other requests
+may have had that result as their answer. Of each asker the last such request, if
+it has asked for nothing since, is answered with the new result too (#3847). The
+override's record (`evt.builder.override`) names those builds in `after.answers`,
+and in `after.again` the old ones that this builder could not answer: run `build
+again` for each.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 

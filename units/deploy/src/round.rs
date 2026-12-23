@@ -27,9 +27,6 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// From the hand-over to a healthy answer, and from the start of a roll-back
-/// to a restored service.
-pub(crate) const VERIFY: Duration = Duration::from_secs(300);
 /// For an inspection, with its retries.
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
@@ -161,14 +158,16 @@ impl<'h> Store<'h> {
     }
 }
 
-fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &str) {
+fn report_body(host: &mut Host, commit: Option<&str>, started: &str, boot: &restart::Boot) {
     host.running_version = env!("CARGO_PKG_VERSION").into();
     host.running_commit = commit
         .filter(|s| hgl_ai_kit::hub::is_head(&s.to_ascii_lowercase()))
         .map(str::to_ascii_lowercase);
     host.started_at = started.into();
     host.pid = std::process::id();
-    host.boot = boot.into();
+    // Together: the ID of an earlier boot must not stay.
+    host.boot.clone_from(&boot.at);
+    host.boot_id.clone_from(&boot.id);
 }
 
 // A v2 report may already contain history but no artifact identity. Recover
@@ -195,7 +194,7 @@ fn bootstrap(record: &mut Record, inspection: Inspection) -> Result<()> {
     Ok(())
 }
 
-pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &str) -> Result<()> {
+pub async fn serve(h: Arc<dyn Hub>, options: &Options, boot: &restart::Boot) -> Result<()> {
     ensure!(h.identity() == "deploy", "requires deploy identity");
     let cfg = options
         .agent
@@ -299,6 +298,13 @@ impl Report for Deployer<'_, '_> {
 impl Deployer<'_, '_> {
     fn now(&self) -> i64 {
         self.proof.hub.clock().now().timestamp_micros()
+    }
+    fn in_stage(&self) -> Duration {
+        let spent = self.now().saturating_sub(self.record.since_us).max(0);
+        Duration::from_micros(spent as u64)
+    }
+    fn health_budget(&self) -> Duration {
+        Duration::from_secs(self.store.host.limits.health_seconds)
     }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
@@ -818,8 +824,7 @@ impl Deployer<'_, '_> {
             // The helper can repeat this, so ask again in the next rounds.
             if let Err(e) = self.local.settle(false).await {
                 tracing::warn!(error = %e, "cannot restore the service");
-                let since = self.now().saturating_sub(self.record.since_us);
-                if since < VERIFY.as_micros() as i64 {
+                if self.in_stage() < self.health_budget() {
                     return self.save().await;
                 }
                 return self
@@ -845,7 +850,7 @@ impl Deployer<'_, '_> {
     fn started<'p>(&self, p: &'p Plan, image: &Image) -> Option<&'p Value> {
         let op = self.flight.op();
         p.up.get(&op.host)?.get(&op.unit).filter(|u| {
-            u["boot"] == self.store.host.boot
+            self.store.host.boot().has(u)
                 && (u["running_commit"] == image.version
                     // A stamp names the commit that was built, or the version.
                     || u["running_commit"] == p.head(&op.unit, &image.version)
@@ -865,8 +870,7 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
-        let spent = self.now().saturating_sub(self.record.since_us).max(0) as u64;
-        let mut budget = VERIFY.saturating_sub(Duration::from_micros(spent));
+        let mut budget = self.health_budget().saturating_sub(self.in_stage());
         // A roll never passes after its deadline. A version already put back
         // has no other to give way to, so an agent that was away still asks.
         // Nor has a repaired one.
@@ -914,7 +918,7 @@ impl Deployer<'_, '_> {
             daemon: None,
         };
         if service && up.is_none() {
-            let now = self.now();
+            let (now, late) = (self.now(), self.in_stage() >= self.health_budget());
             self.record.status = Some(status.clone());
             if self.record.state == State::Verifying
                 && self
@@ -925,7 +929,7 @@ impl Deployer<'_, '_> {
             {
                 return Some(false);
             }
-            if now.saturating_sub(self.record.since_us) >= VERIFY.as_micros() as i64 {
+            if late {
                 return Some(false);
             }
             return None;
@@ -1097,9 +1101,17 @@ mod tests {
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let started_at = "19700101T000000Z";
         for commit in [None, Some(sha)] {
-            let mut host = Host::default();
-            report_body(&mut host, commit, started_at, started_at);
+            let mut host = Host {
+                boot_id: Some("earlier".into()),
+                ..Host::default()
+            };
+            let boot = restart::Boot::from(started_at.to_owned());
+            report_body(&mut host, commit, started_at, &boot);
             let body = json!(host);
+            assert_eq!(
+                (&body["boot"], &body["boot_id"]),
+                (&json!(started_at), &Value::Null)
+            );
             assert_eq!(body["started_at"], started_at);
             assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
             assert_eq!(body.get("running_commit"), commit.map(Value::from).as_ref());

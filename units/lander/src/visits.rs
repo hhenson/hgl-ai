@@ -83,6 +83,11 @@ impl Visits {
         Ok(after)
     }
 
+    /// The pull requests with a visit.
+    pub fn pulls(&self) -> Vec<u64> {
+        self.seen.keys().copied().collect()
+    }
+
     /// Forget the pull requests that are over.
     pub async fn forget(&mut self, over: impl Fn(u64) -> bool) -> Result<()> {
         if !self.seen.keys().any(|pr| over(*pr)) {
@@ -106,36 +111,61 @@ impl Visits {
     }
 }
 
-/// The pull requests of a repository that Forge has told of, each with the
-/// newest place that told of its head. `None`: it is over.
-pub fn pulls<'a>(
-    facts: impl Iterator<Item = &'a Message>,
-    repo: &str,
-) -> BTreeMap<u64, Option<u64>> {
-    let mut pulls = BTreeMap::new();
-    for m in facts {
-        let Some(a) = &m.env.about else { continue };
-        let (Some(pr), "forge", PULLS) = (a.pr, &*m.env.sender, &*m.env.kind) else {
-            continue;
-        };
-        if a.repo.as_deref() != Some(repo) {
-            continue;
+/// A pull request's repository and number.
+pub type Name = (String, u64);
+
+/// What Forge's events tell of one pull request. It can be added up from parts
+/// of the events in any order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pull {
+    /// The newest place that told of its head or its end, and whether it is
+    /// open there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<(u64, bool)>,
+    /// The first read, for one that was open before the hub was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<u64>,
+    /// The newest place that named its task, and the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<(u64, u64)>,
+}
+
+impl Pull {
+    pub fn of(m: &Message) -> Option<(Name, Self)> {
+        let a = m.env.about.as_ref()?;
+        if m.env.sender != "forge" || m.env.kind != PULLS {
+            return None;
         }
-        match m.body["kind"].as_str() {
-            Some("pull-request-closed" | "pull-request-merged") => {
-                pulls.insert(pr, None);
-            }
-            Some("pull-request-opened" | "pull-request-synchronized") => {
-                pulls.insert(pr, Some(m.place.seq));
-            }
-            // Of a pull request that was open before the hub was.
-            Some("pull-request-read") => {
-                pulls.entry(pr).or_insert(Some(m.place.seq));
-            }
-            _ => {}
+        let name = (a.repo.clone()?, a.pr?);
+        let seq = m.place.seq;
+        let (head, read) = match m.body["kind"].as_str() {
+            Some("pull-request-closed" | "pull-request-merged") => (Some((seq, false)), None),
+            Some("pull-request-opened" | "pull-request-synchronized") => (Some((seq, true)), None),
+            Some("pull-request-read") => (None, Some(seq)),
+            _ => (None, None),
+        };
+        let task = a.issue.map(|task| (seq, task));
+        Some((name, Self { head, read, task }))
+    }
+
+    pub fn add(&mut self, other: &Self) {
+        self.head = self.head.max(other.head);
+        self.read = self.read.into_iter().chain(other.read).min();
+        self.task = self.task.max(other.task);
+    }
+
+    /// The task that was named last.
+    pub fn task(&self) -> Option<u64> {
+        self.task.map(|(_, task)| task)
+    }
+
+    /// The newest place that told of its head, `Some(None)` if it is over.
+    pub fn told(&self) -> Option<Option<u64>> {
+        match self.head {
+            Some((at, open)) => Some(open.then_some(at)),
+            None => self.read.map(Some),
         }
     }
-    pulls
 }
 
 /// Whether the source branch left this head after an EVT place and was pushed

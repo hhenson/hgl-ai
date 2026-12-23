@@ -3,6 +3,7 @@
 use crate::{
     build::{check_build_id, new_build_id},
     lane::{Lane, Settings},
+    lock::FileLock,
     service::{Tester, Worker, records},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -104,7 +105,8 @@ fn stops() -> Result<impl Stream<Item = ()> + Unpin> {
     }))
 }
 /// Serve until the first of `stops`. Then no test starts, and those that run
-/// finish. The second one ends them.
+/// finish. The second one ends them. While another tester has `tester.lock`,
+/// this one is a standby.
 pub(crate) async fn serve(
     h: Arc<dyn Hub>,
     cfg: Settings,
@@ -113,18 +115,25 @@ pub(crate) async fn serve(
     let contracts =
         Contracts::open(std::slice::from_ref(&cfg.contracts)).map_err(anyhow::Error::msg)?;
     std::fs::create_dir_all(&cfg.root)?;
-    let _lock = crate::lock::FileLock::try_lock(&cfg.root.join("tester.lock"))?
-        .context("already serving")?;
+    let path = cfg.root.join("tester.lock");
+    let mut lock = FileLock::try_lock(&path)?;
     let host = cfg.host.clone();
     let worker = Worker::new(Lane::new(cfg)?);
     let served: Result<()> = async {
-        // A start waits for a cap that an earlier process left.
-        tokio::select! {
-            started = worker.start(h.clone()) => started?,
-            Some(()) = stops.next() => return Ok(()),
-        }
+        let (hub, open) = if lock.is_some() {
+            // A start waits for a cap that an earlier process left.
+            tokio::select! {
+                started = worker.start(h.clone()) => started?,
+                Some(()) = stops.next() => return Ok(()),
+            }
+            (h.clone(), None)
+        } else {
+            tracing::info!("standby: another tester has tester.lock");
+            let (hub, open) = worker.standby(h.clone())?;
+            (hub, Some(open))
+        };
         let mut service =
-            Tester::service(h.clone()).boot(way::boot().context("cannot read boot")?, Some(&host));
+            Tester::service(hub).boot(way::boot().context("cannot read boot")?, Some(&host));
         // The kit reads the id itself only where the unit gives no boot.
         if let Some(id) = way::boot_id() {
             service = service.boot_id(&id);
@@ -132,6 +141,23 @@ pub(crate) async fn serve(
         let mut running = service
             .start(Tester::new(contracts, worker.clone()))
             .await?;
+        if let Some(open) = open {
+            let begin = async {
+                lock = Some(FileLock::wait(path).await?);
+                tracing::info!("the other tester has ended: taking work");
+                worker.start(h.clone()).await
+            };
+            let begun = tokio::select! {
+                begun = begin => begun,
+                _ = running.wait(|_| false) => return Ok(running.join().await?),
+                Some(()) = stops.next() => return Ok(running.stop().await?),
+            };
+            if begun.is_err() {
+                let _ = running.stop().await;
+                return begun;
+            }
+            open.send_replace(true);
+        }
         tokio::select! {
             // Closing the runner's status channel wakes this wait.
             _ = running.wait(|_| false) => running.join().await?,
@@ -142,6 +168,7 @@ pub(crate) async fn serve(
     .await;
     // Keep tester.lock until any work dispatched before the error has ended.
     worker.shutdown().await;
+    drop(lock);
     served?;
     display(json!({"stopped":true}))
 }

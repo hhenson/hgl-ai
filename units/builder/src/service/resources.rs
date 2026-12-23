@@ -15,11 +15,14 @@ type Applied = std::result::Result<Vec<String>, String>;
 struct Following {
     worker: Worker,
     /// The set in force: its figures and its pool, with when and by which revision of the
-    /// rules document it came. A lane without a step pool has the artifact limit alone.
+    /// rules document it came, and what that document `set` for this host. A lane without a
+    /// step pool has the artifact limit alone.
     good: Value,
     refused: Value,
     unknown: Vec<String>,
     written: Option<Value>,
+    /// A successor has shown its own figures.
+    displaced: bool,
 }
 
 /// A watch of the rules document and the revision that is applied already. The hub's
@@ -36,6 +39,7 @@ impl Worker {
             refused: Value::Null,
             unknown: Vec::new(),
             written: None,
+            displaced: false,
         };
         let mut watch = following.open(h.as_ref()).await;
         tokio::spawn(async move {
@@ -66,6 +70,9 @@ impl Following {
     /// that failed is tried again meanwhile, and stops no change.
     async fn follow(&mut self, h: &dyn Hub, (mut changes, applied): Watch) -> anyhow::Error {
         let mut waits = self.worker.lane.cfg.waits.changes();
+        let mut shows = self.worker.shows.subscribe();
+        // It may have taken over since the document was read.
+        self.show(h).await;
         loop {
             tokio::select! {
                 doc = changes.next() => {
@@ -82,7 +89,8 @@ impl Following {
                     }
                 }
                 Ok(()) = waits.changed() => self.show(h).await,
-                () = self.pause(h), if self.written.as_ref() != Some(&self.row()) => {
+                Ok(()) = shows.changed() => self.show(h).await,
+                () = self.pause(h), if self.owes() => {
                     self.show(h).await;
                 }
             }
@@ -102,8 +110,30 @@ impl Following {
             Some(Value::Object(rules)) => rules.get("builder").cloned().unwrap_or_default(),
             other => other.cloned().unwrap_or_default(),
         };
-        let (applied, now) = self.apply(section).await?;
+        let host = self.worker.lane.cfg.host.clone();
+        let mut set = figures::of_host(&section, &host);
+        let (applied, mut now) = self.apply(section).await?;
         let error = applied.as_ref().err();
+        let mut restored = None;
+        if error.is_some() {
+            set = self.good["set"].clone();
+            if self.good.is_null()
+                && let Some(last) = self.last_good(h).await?
+            {
+                let (applied, then) = self.apply(figures::section_of(&last["set"], &host)).await?;
+                match applied {
+                    Ok(_) => {
+                        now = then;
+                        set = last["set"].clone();
+                        restored = Some(last);
+                    }
+                    Err(error) => tracing::warn!("the last good step figures: {error}"),
+                }
+            }
+            if set.is_null() {
+                set = json!({});
+            }
+        }
         match error {
             None => self.refused = Value::Null,
             Some(error) if self.refused["error"] != *error => {
@@ -126,28 +156,58 @@ impl Following {
             self.good = json!({"figures":figures,"pool_bytes":pool_bytes,
                 "since":utc_stamp(h.clock().now()),
                 "rules_revision":revision.filter(|_| error.is_none())});
+            if let Some(last) = restored {
+                self.good["rules_revision"] = last["rules_revision"].clone();
+                if last["figures"] == self.good["figures"] {
+                    self.good["since"] = last["since"].clone();
+                }
+            }
         }
+        self.good["set"] = set;
         self.unknown = applied.unwrap_or_default();
         self.show(h).await;
         Ok(())
     }
 
+    /// After a restart: what a former start of this builder had in force, if the rules had
+    /// set any of it (hgl-ai#3319).
+    async fn last_good(&self, h: &dyn Hub) -> Result<Option<Value>> {
+        let name = format!("{IN_FORCE}{}", self.worker.lane.cfg.host);
+        let last = h.doc_get(&name).await?;
+        let last = last.map(|mut d| d.value["in_force"].take());
+        Ok(last.filter(|good| good["set"].is_object()))
+    }
+
+    /// Whether the row still has to be written. Before this start has taken over, the
+    /// row is its predecessor's.
+    fn owes(&self) -> bool {
+        !self.displaced
+            && self.worker.shows.borrow().is_some()
+            && self.written.as_ref() != Some(&self.row())
+    }
+
     fn row(&self) -> Value {
         let cfg = &self.worker.lane.cfg;
         let retry = cfg.waits.get().rules_retry.as_secs();
-        json!({"host":cfg.host,"in_force":self.good,"refused":self.refused,
+        let owner = *self.worker.shows.borrow();
+        json!({"host":cfg.host,"owner":owner,"in_force":self.good,"refused":self.refused,
             "unknown":self.unknown,"retry":format!("{retry}s")})
     }
 
     /// Write the row when it changed, so other changes to the rules write nothing.
     async fn show(&mut self, h: &dyn Hub) {
-        let row = self.row();
-        if self.written.as_ref() == Some(&row) {
+        if !self.owes() {
             return;
         }
+        let row = self.row();
+        let owner = row["owner"].as_i64().unwrap_or_default();
         let name = format!("{IN_FORCE}{}", self.worker.lane.cfg.host);
-        match owner::replace(h, &name, row.clone()).await {
-            Ok(_) => self.written = Some(row),
+        match owner::post_own(h, &name, owner, row.clone()).await {
+            Ok(()) => self.written = Some(row),
+            Err(error) if !error.is::<HubError>() => {
+                tracing::warn!(%error, "the step figures are shown no more");
+                self.displaced = true;
+            }
             Err(error) => tracing::warn!(%error, "showing the step figures needs retry"),
         }
     }
