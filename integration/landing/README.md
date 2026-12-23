@@ -1,9 +1,9 @@
 # Landing integration test
 
 `sh integration/landing/run.sh` builds the lander, the forge and the tester
-programs and runs one test (hgl-ai#3358): the first two land a change on a live
-Forgejo and hub. It needs cargo, git, tar, sqlite3, forgejo and nats-server on
-`PATH`, and Linux. It starts its own servers and needs no credential.
+programs and runs one test (hgl-ai#3358, hgl-ai#3614): the first two land two tasks
+of two units on a live Forgejo and hub. It needs cargo, git, tar, sqlite3, forgejo and
+nats-server on `PATH`, and Linux. It starts its own servers and needs no credential.
 
 It is an integration test of two units, so it is in neither unit's suite and
 not in the `v3` step of every build. The periodic tier runs it (hgl-ai#3362).
@@ -18,8 +18,9 @@ launcher starts it (hgl-ai#3591). The hub's side of the tester and the confineme
 Forgejo's repository, installed as `units/forge/README.md` says, Forgejo with
 its webhook and a protected `main`, the hub with the rights of `contracts/`.
 
-**Played:** the coordinator's ask, the bridge's Ready, turn and review, the
-builder, the tester and the rules. The second host is a bare repository.
+**Played:** the coordinator's tier label and ask, the bridge's record of each worker
+(`doc.bridge.seat`, which a bind by the coordinator causes), its Ready, turn and
+review, the builder, the tester and the rules. The second host is a bare repository.
 Nothing between the lander and the receiver is played.
 
 The test covers, in order:
@@ -28,6 +29,12 @@ The test covers, in order:
 2. An event is stored between the lander's last read and the receiver's check.
    The receiver refuses both refs, and the lander counts the refusal by the place.
 3. The next attempt moves `main` and the mark, and `evt.lander.landed` follows.
+4. A second task, of the other unit, gets its issue, branch and worker only now. It
+   gets its pull request, its own unit's gate and its landing too.
+
+The settings have one `[[forge.ready]]` row for the repository and a gate row for each
+unit. They are written before the programs start. No program starts again: one that
+ends fails the test.
 
 It waits on events. `LANDING_GUARD` (default 600) is the number of seconds
 after which a hung run is stopped. A failed run prints the programs' logs, and a

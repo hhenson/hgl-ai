@@ -1,9 +1,9 @@
-//! The real lander and the real receiver land one change on a live Forgejo and
-//! hub (hgl-ai#3358). README.md says what is real, what is played and why this
-//! is in neither unit's suite. `run.sh` starts it.
+//! The real lander and the real receiver land two tasks of two units on a live
+//! Forgejo and hub (hgl-ai#3358, hgl-ai#3614). README.md says what is real, what
+//! is played and why this is in neither unit's suite. `run.sh` starts it.
 use futures::StreamExt;
 use hgl_ai_kit::{
-    About, Answer, Deliveries, Draft, Hub, Message, Reply, State, UtcClock,
+    About, Answer, Deliveries, Draft, Hub, Message, UtcClock,
     hub::{Doc, nats::NatsHub},
     testing::{
         contract::pack,
@@ -11,7 +11,6 @@ use hgl_ai_kit::{
     },
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -27,14 +26,21 @@ mod forge;
 mod peers;
 #[path = "landing/release.rs"]
 mod release;
+#[path = "landing/tasks.rs"]
+mod tasks;
 use forge::{Forge, MAIN, MARK};
+use tasks::{Farm, REPO};
 
-const BRANCH: &str = "tasks/demo-1";
 const BRIDGE: &str = "bridge.host-a";
-const RECIPE: &str = "repo = \"demo\"\n";
+const UNITS: [&str; 2] = ["demo", "extra"];
 const HOOKS: &str = include_str!("../../../units/forge/README.md");
+/// A gate row for each unit, as the owner's file has them.
 const LANDING: &str = "[landing]\noverriders=['operator']\n[github.gate.demo]\ntier3_paths=[]\n\
-    [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n";
+    [github.gate.demo.units.demo]\nverdicts=['linux-x86_64']\n\
+    [github.gate.demo.units.extra]\nverdicts=['linux-x86_64']\n";
+/// One row for the repository: it names no task and no unit.
+const READY: &str = "[[forge.ready]]\nrepo = \"demo\"\nwriter_id = 3\n\
+    [[forge.ready.scope]]\nlabel = \"unit:{unit}\"\npaths = [\"units/{unit}/\"]\n";
 
 fn ok(cmd: &mut Command) -> String {
     let out = cmd.output().unwrap();
@@ -103,8 +109,8 @@ fn start(root: &Path, name: &str, path: &Path, args: &[&str]) -> Child {
         .unwrap()
 }
 
-/// Every event of the hub, in order.
-struct Events(Deliveries);
+/// Every event of the hub, in order, and the gates' verdicts among them.
+struct Events(Deliveries, Vec<Value>);
 
 impl Events {
     /// The next event that `wanted` takes. A refusal of the ask ends the test.
@@ -123,11 +129,22 @@ impl Events {
                 }
             }
             assert_ne!(m.env.kind, "evt.lander.refused", "{}", m.body);
+            if m.env.kind == "evt.tester.verdict" {
+                self.1.push(m.body.clone());
+            }
             if wanted(&m) {
                 eprintln!("{what}: {} at {}", m.env.kind, m.place.seq);
                 return m;
             }
         }
+    }
+
+    /// The units whose gate has run on this head.
+    fn gated(&self, head: &str) -> Vec<&str> {
+        let of_head = self.1.iter().filter(|verdict| verdict["head"] == head);
+        of_head
+            .map(|verdict| verdict["unit"].as_str().unwrap())
+            .collect()
     }
 }
 
@@ -201,7 +218,7 @@ async fn health(operator: &NatsHub, unit: &str) {
 
 /// From a checkout this test packs itself and has the tester run the pack.
 #[tokio::test]
-async fn the_lander_and_the_receiver_land_a_change_together() {
+async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
     if pack().is_none() {
         return release::run();
     }
@@ -242,46 +259,43 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
         .doc_create("doc.rules.rules", peers::rules())
         .await
         .unwrap();
-    let mut events = Events(state.consume("observe", &["evt.>".into()]).await.unwrap());
+    let events = Events(
+        state.consume("observe", &["evt.>".into()]).await.unwrap(),
+        Vec::new(),
+    );
 
-    // The repository: a protected main, a task and its branch.
+    // The repository: a protected main with two units, and the labels.
     let (forge, mut server) = Forge::start(root).await;
-    let repo = "repos/owner/demo";
     forge
         .api("owner", "POST", "user/repos", json!({"name": "demo"}))
         .await;
     for who in ["lander", "writer"] {
-        let path = format!("{repo}/collaborators/{who}");
+        let path = format!("{REPO}/collaborators/{who}");
         forge
             .api("owner", "PUT", &path, json!({"permission": "write"}))
             .await;
     }
-    let main = forge.commit("owner", &[], &[("a", "1\n"), ("tests.toml", RECIPE)]);
+    let recipes = UNITS.map(|unit| {
+        let recipe = format!("repo = \"demo\"\nunit = \"{unit}\"\n");
+        (format!("units/{unit}/tests.toml"), recipe)
+    });
+    let files = recipes.each_ref().map(|(path, text)| (&**path, &**text));
+    let main = forge.commit("owner", None, &files);
     forge.push("owner", &main, MAIN);
-    let files = [("a", "1\n"), ("b", "2\n"), ("tests.toml", RECIPE)];
-    let head = forge.commit("writer", &[&main], &files);
-    let tree = forge.git("writer", &["rev-parse", &format!("{head}^{{tree}}")]);
-    forge.push("writer", &head, &format!("refs/heads/{BRANCH}"));
     forge.recorded();
     let rule = json!({"rule_name": "main", "enable_push": true,
         "enable_push_whitelist": true, "push_whitelist_usernames": ["lander"]});
     forge
-        .api("owner", "POST", &format!("{repo}/branch_protections"), rule)
+        .api("owner", "POST", &format!("{REPO}/branch_protections"), rule)
         .await;
-    let mut labels = Vec::new();
-    for name in ["unit:demo", "complexity:complex", "risk:ordinary", "tier-2"] {
+    let units = UNITS.map(|unit| format!("unit:{unit}"));
+    let others = ["complexity:complex", "risk:ordinary", "tier-2"];
+    for name in units.iter().map(String::as_str).chain(others) {
         let label = json!({"name": name, "color": "#00aabb"});
-        let made = forge
-            .api("owner", "POST", &format!("{repo}/labels"), label)
+        forge
+            .api("owner", "POST", &format!("{REPO}/labels"), label)
             .await;
-        labels.push(made["id"].clone());
     }
-    let tier = labels.pop();
-    let task = json!({"title": "Add b", "body": "The task.", "labels": labels});
-    let task = forge
-        .api("owner", "POST", &format!("{repo}/issues"), task)
-        .await;
-    assert_eq!(task["number"], 1);
 
     // Both programs read the same landing settings, as on one host.
     private(&root.join("landing.toml"), LANDING);
@@ -308,8 +322,7 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
              token_file = \"{dir}/writer.token\"\napi_base = \"http://{}/api/v1\"\nowner = \"owner\"\n\
              repositories = [\"demo\"]\nmain_branch = \"main\"\nreview_bot = \"advisory\"\n\
              [forge.hub]\nurl = \"{url}\"\ncredential = \"{dir}/forge.key\"\n\
-             [[forge.ready]]\nrepo = \"demo\"\nissue = 1\nbranch = \"{BRANCH}\"\nbridge = \"{BRIDGE}\"\n\
-             label = \"unit:demo\"\npaths = [\"units/demo/\"]\nwriter_id = 3\n",
+             {READY}",
             forge.at,
             url = hub.url(),
         ),
@@ -317,14 +330,14 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
     let made = json!({"type": "forgejo", "active": true, "events": subscribed,
         "config": {"url": hook, "content_type": "json", "secret": secret}});
     forge
-        .api("owner", "POST", &format!("{repo}/hooks"), made)
+        .api("owner", "POST", &format!("{REPO}/hooks"), made)
         .await;
     let mut adaptor = start(root, "adaptor", &program("hgl-ai-forge"), &[]);
 
     // The lander. Its second host is a bare repository.
     ok(Command::new("git")
         .args(["init", "-q", "--bare"])
-        .arg(root.join("second/demo.git")));
+        .arg(forge.second()));
     private(
         &root.join("lander.toml"),
         &format!(
@@ -338,58 +351,22 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
         ),
     );
     let mut lander = start(root, "lander", &program("hgl-ai-lander"), &["serve"]);
-    let recipe = Sha256::digest(RECIPE);
-    let recipe = u64::from_be_bytes(recipe[..8].try_into().unwrap()) >> 1;
-    let gate = peers::gate(
-        connect("builder").await,
-        connect("tester").await,
-        tree.clone(),
-        recipe,
-    );
+    let gate = peers::gate(connect("builder").await, connect("tester").await, &forge);
+    let mut farm = Farm {
+        forge: &forge,
+        events,
+        state,
+        bridge,
+        coordinator: connect("coordinator").await,
+    };
 
     let landing = async {
-        events
-            .until("the adaptor serves", |m| m.env.kind == "evt.forge.issue")
+        // From here on it takes a webhook.
+        farm.events
+            .until("the adaptor serves", |m| m.env.kind == "evt.forge.up")
             .await;
-        let mut about = About {
-            repo: Some("demo".into()),
-            issue: Some(1),
-            head: Some(head.clone()),
-            ..Default::default()
-        };
-        bridge.publish(peers::ready(&about, BRANCH)).await.unwrap();
-        let opened = events
-            .until("the pull request is open", |m| {
-                m.body["kind"] == "pull-request-opened"
-            })
-            .await;
-        about.pr = opened.env.about.unwrap().pr;
-        assert_eq!(about.pr, Some(2));
-        // The tier, as the coordinator labels it. The webhook tells the adaptor.
-        let tier = json!({"labels": [tier]});
-        let path = format!("{repo}/issues/2/labels");
-        forge.api("owner", "POST", &path, tier).await;
-        let has_tier = |m: &Message| {
-            let names = m.body["names"].as_array();
-            m.env.kind == "evt.forge.pr" && names.is_some_and(|n| n.contains(&json!("tier-2")))
-        };
-        events.until("the tier is known", has_tier).await;
-
-        // Evidence counts only once the receiver has named the visit.
-        document(&state, "doc.lander.visits.demo", |v| {
-            v["seen"]["2"].is_object()
-        })
-        .await;
-        bridge.publish(peers::turn(&about, &main)).await.unwrap();
-        bridge.publish(peers::review(&about, &main)).await.unwrap();
-        let ask = Draft::new("req.lander.land", json!({})).about(about.clone());
-        let coordinator = connect("coordinator").await;
-        let until = coordinator.clock().now() + Duration::from_secs(300);
-        let Answer::Reply(reply) = coordinator.request(ask, until).await.unwrap() else {
-            panic!("the lander gave no answer");
-        };
-        let (_, reply) = Reply::of(&reply.body).unwrap();
-        assert_eq!(reply.state, State::Accepted, "{reply:?}");
+        let first = farm.start("demo", "a").await;
+        farm.ask(&first).await;
 
         // The lander has read everything and pushes. An event comes first.
         let mut held = pipe::OpenOptions::new()
@@ -398,47 +375,29 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
         let mut said = [0; 5];
         tokio::select! {
             read = held.read_exact(&mut said) => assert_eq!(read.unwrap(), 5),
-            m = events.until("never", |_| false) => panic!("{}", m.body),
+            m = farm.events.until("never", |_| false) => panic!("{}", m.body),
         }
         let fence = forge_ref(&forge, MARK).expect("the lander's fence passed the receiver");
         let other = About {
             repo: Some("other".into()),
             issue: Some(9),
-            head: Some(head.clone()),
+            head: Some(first.head.clone()),
             ..Default::default()
         };
-        let late = bridge
-            .publish(peers::turn(&other, &main))
+        let late = farm
+            .bridge
+            .publish(peers::turn(&other, &first.main))
             .await
             .unwrap()
             .place;
-        assert_eq!(forge_ref(&forge, MAIN).as_ref(), Some(&main));
+        assert_eq!(forge_ref(&forge, MAIN).as_ref(), Some(&first.main));
         std::fs::write(root.join("open"), "go\n").unwrap();
 
-        let landed = events
-            .until("landed", |m| m.env.kind == "evt.lander.landed")
-            .await;
-        let merge = landed.body["merge"]["merge_commit"].as_str().unwrap();
-        assert_eq!(landed.body["merge"]["previous_main"], *main);
-        assert_eq!(landed.env.about.unwrap().pr, about.pr);
-
-        // On the forge: one merge of the judged head onto the judged main.
-        assert_eq!(forge_ref(&forge, MAIN).as_deref(), Some(merge));
-        let bare = forge.bare();
-        let show = |format: &str, name: &str| {
-            let git = ["show", "--no-patch", &format!("--format={format}"), name].map(String::from);
-            ok(Command::new("git").arg("--git-dir").arg(&bare).args(git))
-        };
-        assert_eq!(show("%P %T", merge), format!("{main} {head} {tree}"));
-        let second = ["--git-dir", "second/demo.git", "rev-parse", MAIN];
-        assert_eq!(
-            ok(Command::new("git").current_dir(root).args(second)),
-            merge
-        );
+        farm.landed(&first).await;
 
         // Both attempts are counted, the refusal by the place that was late.
         let counted = |v: &Value| v["counted"].as_array().is_some_and(|c| c.len() == 2);
-        let dispatch = document(&state, "doc.lander.dispatch.demo", counted).await;
+        let dispatch = document(&farm.state, "doc.lander.dispatch.demo", counted).await;
         let [refused, taken] = [0, 1].map(|n| dispatch.value["counted"][n].clone());
         let passed = &refused["outcome"]["hub"];
         assert_eq!(passed["subject"], "evt.bridge.turn", "{refused}");
@@ -451,11 +410,10 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
 
         // The attempt that landed is a mark of the forge, after the fence. The
         // refused one is not.
-        let marks = ok(Command::new("git").arg("--git-dir").arg(&bare).args([
-            "log",
-            "--format=%B",
-            &format!("{fence}..{MARK}"),
-        ]));
+        let marks = ok(Command::new("git")
+            .arg("--git-dir")
+            .arg(forge.bare())
+            .args(["log", "--format=%B", &format!("{fence}..{MARK}")]));
         let nonce = |n: &Value| n["nonce"].as_str().unwrap().to_owned();
         let stated: Vec<Value> = marks
             .lines()
@@ -467,8 +425,14 @@ async fn the_lander_and_the_receiver_land_a_change_together() {
             (&attempt["v"], &attempt["land"]["by"]),
             (&json!(1), &json!("rules"))
         );
-        assert_eq!(attempt["land"]["head"], *head);
+        assert_eq!(attempt["land"]["head"], *first.head);
         assert!(of(&refused).is_none(), "{marks}");
+
+        // Another task, of another unit: the same programs and the same settings.
+        let second = farm.start("extra", "b").await;
+        assert_ne!(second.main, first.main);
+        farm.ask(&second).await;
+        farm.landed(&second).await;
     };
     // Only a hang guard: nothing above depends on a time.
     let guard = std::env::var("LANDING_GUARD").map_or(600, |s| s.parse().unwrap());
