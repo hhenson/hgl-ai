@@ -72,6 +72,9 @@ pub struct Limits {
     /// Between two questions to a process that has started, until the one to
     /// verify answers.
     pub health_every_seconds: u64,
+    /// From the hand-over to a healthy answer, and from the start of a roll-back
+    /// to a restored service.
+    pub health_seconds: u64,
     /// The least time to ask a version already put back, for an agent that
     /// was away. A roll never gets more than its deadline.
     pub health_restored_seconds: u64,
@@ -99,6 +102,7 @@ impl Default for Limits {
             restarts: 16,
             interruptions: 10,
             health_every_seconds: 2,
+            health_seconds: 300,
             health_restored_seconds: 30,
             missing_round_seconds: 900,
             fetch_save_seconds: 60,
@@ -146,15 +150,16 @@ impl Limits {
             ensure!(n > 0, "{key} must be at least 1");
         }
         let (every, restored) = (self.health_every_seconds, self.health_restored_seconds);
-        let most = round::VERIFY.as_secs();
+        let most = self.health_seconds;
         ensure!(
             0 < every && every <= restored && restored <= most,
-            "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= {most}"
+            "expected 0 < health_every_seconds {every} <= health_restored_seconds {restored} <= health_seconds {most}"
         );
         // An agent at work must report well within the limit, or its healthy
         // flight could be ended.
         let (missing, fetch) = (self.missing_round_seconds, self.fetch_save_seconds);
-        let least = (local::HELPER_WAIT + MISSING_MARGIN).as_secs();
+        let least = local::HELPER_WAIT.as_secs().max(most);
+        let least = least.saturating_add(MISSING_MARGIN.as_secs());
         ensure!(
             0 < fetch
                 && least.saturating_add(fetch) <= missing
@@ -293,7 +298,13 @@ mod tests {
             ),
             (
                 "health_restored_seconds = 301",
-                "health_restored_seconds 301 <= 300",
+                "health_restored_seconds 301 <= health_seconds 300",
+            ),
+            ("health_seconds = 29", "30 <= health_seconds 29"),
+            // Then it is the longest wait of the agent.
+            (
+                "health_seconds = 721",
+                "841 + 60 <= missing_round_seconds 900",
             ),
             (
                 "missing_round_seconds = 779",
@@ -320,7 +331,8 @@ mod tests {
         let limits = Limits::default();
         let missing = Duration::from_secs(limits.missing_round_seconds);
         let fetch = Duration::from_secs(limits.fetch_save_seconds);
-        for wait in [round::INSPECT_WAIT, round::VERIFY, fetch + ASK_WAIT] {
+        let health = Duration::from_secs(limits.health_seconds);
+        for wait in [round::INSPECT_WAIT, health, fetch + ASK_WAIT] {
             assert!(wait <= local::HELPER_WAIT, "{wait:?}");
         }
         assert!(local::HELPER_WAIT + fetch + MISSING_MARGIN <= missing);

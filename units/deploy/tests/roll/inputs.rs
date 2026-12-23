@@ -549,3 +549,21 @@ async fn an_override_takes_its_packages_from_one_tree() {
     assert_eq!(f.report().await["units"]["release"]["build"], BASE);
     running.stop().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_package_for_no_host_does_not_stop_an_override() {
+    for builds in [&[][..], &[PACKAGE]] {
+        let (f, running) = two_platforms(OLD).await;
+        // No record is left of the work that the Mac package holds.
+        let h = f.hub("builder");
+        let key = format!("doc.builder.build.{MAC_PACKAGE}");
+        let mut d = h.doc_get(&key).await.unwrap().unwrap();
+        d.value["packed"][0]["build"] = json!("20261218-140000-123456");
+        h.doc_update(&key, d.value, d.revision).await.unwrap();
+        override_release(&f, builds).await.unwrap();
+        let p = f.tick().await;
+        let op = p.flight.as_ref().map(|f| f.op().build.as_str());
+        assert_eq!(op, Some(PACKAGE), "{:?}", p.blocked);
+        running.stop().await.unwrap();
+    }
+}

@@ -227,6 +227,20 @@ async fn a_restored_process_is_still_asked_after_the_agent_was_away() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn the_time_for_a_healthy_answer_is_a_setting_of_a_running_agent() {
+    let seconds = std::time::Duration::from_secs;
+    let (f, running) = memory().await;
+    let (p, local) = verifying(&f).await;
+    limits::write_limits(&f, "health_seconds = 90");
+    let start = tokio::time::Instant::now();
+    apply(&f, &p, &local, &[says("old", true)]).await;
+    assert!((seconds(90)..seconds(91)).contains(&start.elapsed()));
+    assert_eq!(state(&f).await, "restoring");
+    assert_eq!(f.report().await["limits"]["health_seconds"], 90);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
     let seconds = std::time::Duration::from_secs;
     let (f, running) = memory().await;
@@ -256,7 +270,7 @@ async fn the_pace_and_the_restored_minimum_are_settings_of_a_running_agent() {
     assert_eq!(limits["health_every_seconds"], 50);
     assert_eq!(limits["health_restored_seconds"], 100);
     let refused = limits["refused"].as_str().unwrap();
-    assert!(refused.contains("1000 <= 300"), "{refused}");
+    assert!(refused.contains("1000 <= health_seconds 300"), "{refused}");
     running.stop().await.unwrap();
 }
 

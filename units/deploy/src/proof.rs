@@ -1532,6 +1532,11 @@ impl Proof<'_> {
                                 && d["base_sha"] == initial["base_sha"])),
                     "different work at {current}"
                 );
+                // Whole on both sides does not make them the same steps.
+                ensure!(
+                    outcomes(&d) == outcomes(initial),
+                    "{id} states other steps than {current} ran"
+                );
                 // Each reused test run names its own build. For a build
                 // only the terminal producer is needed after this walk.
                 if kind == "tester" || from.is_none() {
@@ -2132,6 +2137,16 @@ fn complete(kind: &str, artifact: bool, d: &Value) -> bool {
                 .iter()
                 .all(|row| row["changed_paths"].is_null() && (ran(row) || left_out(row)))
     })
+}
+
+// Each step and how it ended. A summary can leave out the rest of a row.
+fn outcomes(d: &Value) -> Vec<(&str, &str)> {
+    let rows = d["steps"].as_array().into_iter().flatten();
+    let mut all: Vec<_> = rows
+        .map(|row| (string(&row["name"]), string(&row["status"])))
+        .collect();
+    all.sort_unstable();
+    all
 }
 
 // The seat that asked, by name or by parts.

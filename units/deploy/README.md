@@ -56,7 +56,7 @@ The agent rechecks the reserved unit's entire gate before and after staging.
 The reservation records a digest of the builds, runs and reuse chains in that
 proof. Unrelated landings do not invalidate it.
 A pass counts only with the full recipe behind it, in each record of a reuse
-chain. At least one step ran, and each ran whole. Only a build can skip a step,
+chain, and each of those names the same steps with the same outcomes. At least one step ran, and each ran whole. Only a build can skip a step,
 by its trigger, the landed recipe or the signed `without`. An artifact runs the
 steps for `main`, so it cannot use work that skipped one. Release tests with a
 skipped step prove nothing, nor does a build whose files the builder removed.
@@ -151,7 +151,7 @@ in `closed`, unless the rules pin the unit at the order's version.
 
 ## Limits
 
-The hub refuses a document above 1 MiB + 64 KiB. All but the last five of these
+The hub refuses a document above 1 MiB + 64 KiB. All but the last six of these
 figures keep both documents below that. Each is a setting in `[deploy.limits]`
 of the host file:
 
@@ -169,6 +169,7 @@ of the host file:
 | `restarts` | 16 | Finished restarts kept per host. |
 | `interruptions` | 10 | Orders in a row that end before the install, with nothing refused, and then end their request. |
 | `health_every_seconds` | 2 | Between two health questions of the agent after a hand-over. |
+| `health_seconds` | 300 | From a hand-over to a healthy answer, and from the start of a roll-back to a restored service. |
 | `health_restored_seconds` | 30 | The least time to ask a version already put back. |
 | `missing_round_seconds` | 900 | A host whose report did not change for so long after a round is gone: health has `missing-round`, it gets no order and its flight can be ended. |
 | `fetch_save_seconds` | 60 | While it fetches an artifact, the agent saves its report each time that this has passed. |
@@ -177,8 +178,9 @@ The service and each agent read their own host's file again at each use, so a
 change needs no restart. It counts from the next event or tick. A health check
 under way ends with the figures that it began with. All the figures are
 checked together: `0 < rest < retire < warn < pressure <= 0.926`,
-`0 < health_every_seconds <= health_restored_seconds <= 300`,
-`720 + fetch_save_seconds <= missing_round_seconds <= 86400`, each count is at
+`0 < health_every_seconds <= health_restored_seconds <= health_seconds`,
+`max(600, health_seconds) + 120 + fetch_save_seconds <= missing_round_seconds <= 86400`,
+each count is at
 least 1, and full request histories and queues must fit below
 `warn`. If the file is refused, the last good figures stay, also over a
 restart. The set and each host report hold the figures in force under
@@ -274,12 +276,12 @@ per line. A service names its pair program as `manager`, see Service pairs.
 The service manager must drain on stop. A drain can be
 cut off after it chose the new slot. A later roll-back then finishes that
 switch and starts the new slot on the version put back. If the helper cannot
-do so within 300 seconds, the unit is broken, with the reason. A macOS
+do so within `health_seconds`, the unit is broken, with the reason. A macOS
 installation needs a native helper implementing the same verbs and receipts.
 The agent checks a fresh up event for the host and boot, then requests health
 from that host. During a hand-over the old process can answer too, so only an
 answer with the `id` of that up event counts. The agent asks again every
-`health_every_seconds` until 300 seconds after the hand-over, then the roll
+`health_every_seconds` until `health_seconds` after the hand-over, then the roll
 has failed, also when the agent was away meanwhile. A version put back whose
 start is recorded still gets `health_restored_seconds` then. A version whose
 kit does not give the `id` cannot be verified as a service: it is rolled back.
