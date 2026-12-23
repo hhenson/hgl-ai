@@ -53,6 +53,8 @@ pub(crate) enum Fact {
     // A bridge wrote a binding for a worker or a topic.
     Bound(Task, Seat),
     Turn(Task),
+    // A worker says that it cannot go on.
+    Blocked(Worker),
     WriterConflict(Task),
     // Whether either copy is an architect signoff, and each copy's PR and head.
     ReceiptConflict(Task, bool, Vec<(u64, String)>),
@@ -82,7 +84,7 @@ impl Fact {
             | Self::Again(t)
             | Self::StepAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
-            Self::Seat(w) | Self::Done(w, _) => Some(&w.task),
+            Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules
             | Self::Other
             | Self::Pull(_)
@@ -138,6 +140,16 @@ fn turn(b: &Value) -> Result<()> {
                 .is_some_and(|f| f.is_null() || f.is_string()),
         "turn identity"
     );
+    if let Some(idle) = b.get("idle") {
+        ensure!(
+            b["phase"] == "ended"
+                && b["outcome"] == "clean"
+                && b["seat"]["kind"] == "worker"
+                && b["notes"].as_array().is_some_and(|n| !n.is_empty())
+                && crate::schema::accepts_at("evt.bridge.turn.v2", "#/properties/idle", idle),
+            "invalid idle"
+        );
+    }
     if b["phase"] == "round-end-done" {
         ensure!(
             b["forge_has"] == true
@@ -437,6 +449,20 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Err(_) if b["can_write"] != true => Ok(Fact::Other),
                 Err(e) => Err(e.into()),
             }
+        }
+        ("evt.roles.blocked", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.roles.blocked.v1", b),
+                "invalid blocked event"
+            );
+            // A control seat's own words must never be escalated back to it.
+            let Some(seat @ Seat::Worker { .. }) = m.env.seat_parts.as_ref().map(|p| &p.seat)
+            else {
+                return Ok(Fact::Other);
+            };
+            let w: Worker = serde_json::from_value(json!(seat))?;
+            ensure!(task(about()?.issue)? == w.task, "blocked for another task");
+            Ok(Fact::Blocked(w))
         }
         ("evt.roles.done", 2) => {
             ensure!(

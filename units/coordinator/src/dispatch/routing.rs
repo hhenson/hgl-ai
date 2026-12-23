@@ -17,9 +17,11 @@ use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod report;
 mod sendback;
 mod unserved;
-pub(super) use unserved::HandBack;
+pub(super) use report::Report;
+pub(super) use unserved::{HandBack, RefusedReady};
 
 enum Delivery {
     Sent,
@@ -544,6 +546,7 @@ impl Dispatch {
         }
         self.settle(hub, &mut j, &mut rev).await?;
         self.hand_back(hub, &mut j, &mut rev).await?;
+        self.tell_controller(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
         // later Ready, so that none vanishes.
         if !j.row.routing.repeated.is_empty() {

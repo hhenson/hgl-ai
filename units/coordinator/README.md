@@ -105,7 +105,7 @@ service one level above the test program, never from a build-time path.
 | `policy_error_bytes` | 512 | 16 to 16384 | The decoder's error for review rows it cannot read |
 | `sendback_evidence_bytes` | 16384 | 64 to 65536 | One review's evidence, or its limitations, in a send-back's note |
 | `sendback_note_bytes` | 262144 | 4096 to 1000000 | The whole text of a send-back, as its note encodes it. What is cut stays named by its EVT place |
-| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, and a line or a path of the forge's refusal of a Ready |
+| `lander_text_bytes` | 1024 | 64 to 16384 | The text kept from a lander's answer, such as a failed gate's line, a line or a path of the forge's refusal of a Ready, and each text of a worker's report to the controller |
 | `land_ask_seconds` | 30 | 1 to 3600 | Seconds to wait for the lander's reply to one land request |
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
@@ -319,6 +319,34 @@ out. Until it is out, a newer Ready or the task's end takes it back. A note
 that is out still gets its decision. If EVT no longer holds the Ready, the
 refusal counts if its head is that of the newest Ready in the row. A refusal
 does not stop the review of a pull request that is open at the same head.
+
+### A worker that stands still
+
+Nothing starts a bound worker again after these events, so each gives one
+`escalate` for the controller while the task is not over (#3643):
+
+| Event | Rule | When |
+| --- | --- | --- |
+| `evt.bridge.turn` ended, with `idle` | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
+| `evt.bridge.turn` failed, outcome not `quota` | `turn-failed` | always |
+| `evt.roles.blocked` of a worker | `worker-blocked` | always |
+
+A Ready is in hand while it waits for review, signoff or landing. One that was
+sent back, or that the forge refused, is not. One whose push the forge has yet
+to state is. An idle end is passed over if a note of this unit to the
+implementor is not over and the turn did not take it in: it went out as the
+turn ended and starts the next one.
+
+The reason gives the turn and each refusal, the turn's error or the worker's
+words, masked and cut. `evt.roles.blocked` names no turn, so the bridge's
+record of the worker gives it by the time. A control seat's `blocked` is
+ignored, by the seat's parts. A turn whose `idle` breaks its contract is
+refused.
+
+IDs come from the event's place. What to say is saved in the task's row with
+the event, and the task's end takes back what is not out. The note is kept
+back, as every escalation's is, until a live service sends `note.escalate`. It
+then goes out, unless the worker's next turn has started.
 
 ### Not ported
 

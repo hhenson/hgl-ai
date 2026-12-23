@@ -93,7 +93,7 @@ impl Row {
     /// The coordinator's last note to its implementor, if it is not over. The
     /// bridge's record of the note says so, and one that the hub never took
     /// starts nothing.
-    async fn open_note(&self, hub: &dyn Hub, doc: &Value) -> Result<Option<String>> {
+    pub(super) async fn open_note(&self, hub: &dyn Hub, doc: &Value) -> Result<Option<String>> {
         let bound = || {
             let step = bound_by(doc)?;
             Some(match step.strip_prefix("route-") {
