@@ -603,6 +603,37 @@ impl Dispatch {
         }
     }
 
+    /// The settings serve the repository again, or for the first time. Judge
+    /// the change that came or moved meanwhile, which can have no event of its
+    /// own any more.
+    async fn resume_served(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        rev: &mut Revision,
+        trigger: u64,
+    ) -> Result<()> {
+        if !j.row.followed {
+            return Ok(());
+        }
+        let row = &mut j.row;
+        if !row.work.ended && row.closing.replay.is_none() && row.review.active() {
+            let scope = Some(format!("served-{}", crate::review::scope(&row.task)));
+            // A cut one can be out already, under the same ID.
+            let step = row.review.step.as_ref();
+            if !step.is_some_and(|s| s.trigger == trigger && s.scope == scope) {
+                let rules = rules(hub).await?;
+                row.review
+                    .refresh(&row.task, trigger, scope, &rules, &self.landing);
+                *rev = j.save(hub, Some(*rev)).await?;
+            }
+            Self::publish_review(hub, &j.row).await?;
+        }
+        j.row.followed = false;
+        *rev = j.save(hub, Some(*rev)).await?;
+        Ok(())
+    }
+
     pub(super) async fn route(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let later = match Box::pin(self.routed(hub, task, trigger)).await {
             Ok(later) => later,
@@ -661,6 +692,19 @@ impl Dispatch {
         Box::pin(self.run_again(hub, &mut j, &mut rev, trigger)).await?;
         Box::pin(self.fail_over(hub, &mut j, &mut rev, trigger)).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
+        if self.landing.followed(&task.repo) {
+            // What went out is settled above. Nothing new does, and nothing
+            // wakes the task for it.
+            if !j.row.followed && !j.row.work.ended {
+                j.row.followed = true;
+                j.save(hub, Some(rev)).await?;
+            }
+            crate::wake::set(hub, task, On::Timeline, None).await?;
+            crate::wake::set(hub, task, On::Task, j.row.awaits).await?;
+            allowance::set(hub, task, None).await?;
+            return Ok(None);
+        }
+        self.resume_served(hub, &mut j, &mut rev, trigger).await?;
         // A Ready that can dispute the send-back is kept until its change is
         // judged below. Any other waits for a new head. Say so once for each,
         // so that none vanishes.

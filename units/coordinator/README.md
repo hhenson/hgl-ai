@@ -142,6 +142,26 @@ rules do. A task in hand keeps its worker, and a pin update whose failure
 starts an implementor is in hand already. The health check `start-labels` shows
 the lists in force. An operator's step is not held to them (see below).
 
+A repository whose row in the landing settings says `followed = true` is not
+served (#3110): another lander lands there. Its events are folded, and a landing
+ends its task, but no task starts, no review, signoff or landing is asked for,
+no review input is published and an operator's step is refused. Without the line
+it is served. The health check `followed` names each repository of the settings
+as `followed` or `served`, so a mistyped line shows as `served`. The settings are
+read at the start of the service.
+
+If they stop serving a repository, a bind, a note or an operator's step that is
+already under way is still finished, and a worker in hand keeps its binding until
+its task ends. What else is due is held in the task's row: a request that a spent
+or failed turn left, a Ready that the forge refused, and a build or test run that
+was not run. The controller is still told of a worker in hand that stalls or is
+blocked, and the seats of a task are still told of its end.
+
+Once the settings serve the repository, the next offer of room or change of the
+rules takes up all of it: the waiting tasks, what was held, and each open change,
+also one that was first seen while followed. An event of the task does so for that
+task.
+
 Bridge bindings and live reservations supply the pool counts.
 
 The revision of `doc.coordinator.pool` serializes admission. It holds live
@@ -352,8 +372,7 @@ A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place. It has at least one stage,
 and no two stages share a name or a receipt.
-The mark `followed` is read in the shape of `owner`. The line `followed` of
-a repository in the landing settings is read, and changes nothing until #3110.
+The mark `followed` is read in the shape of `owner`.
 
 Lander status and landing events supply the observed main. The lander names
 `main` only for an ask, so the first ask cannot wait for one (#3386). While

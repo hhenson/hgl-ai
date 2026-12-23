@@ -1,6 +1,7 @@
 //! A turn that ends on a spent allowance: its request goes to the next
 //! account, or waits for the reset (#4135).
 use super::*;
+use crate::review::routing::followed::{follows, offer};
 use crate::review::routing::landing::{asked, give, keeps_contracts};
 
 const WAITS: &str = "doc.coordinator.allowances";
@@ -557,4 +558,33 @@ async fn an_offer_asks_a_silent_bridge_once_for_the_pick_it_makes() {
     let outcome = with_silence(service(), &p, &ctx, &offer, "host-a").await;
     assert_eq!(outcome, Handled::Done);
     assert_eq!(binds(&p).len(), 1);
+}
+
+/// The settings only follow the repository (#3110). The request of a turn that
+/// ran out or crashed is kept, and goes out once they serve it.
+#[tokio::test]
+async fn a_followed_repository_holds_back_the_request_of_a_failed_turn() {
+    for quota in [true, false] {
+        let (p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+        let answering = p.answer_requests(&unit).await;
+        let end = if quota {
+            author_ran_out(&p)
+        } else {
+            failed(&p, "crash-1", |_| ())
+        };
+        for m in [&end, &end, &offer(&p, "rules-1")] {
+            assert_eq!(follows().handle(&ctx, m).await, Handled::Done);
+            assert!(all(&p, "note.assign").is_empty(), "{quota}");
+            assert!(binds(&p).is_empty(), "{quota}");
+            assert_eq!(waiting(&ctx).await, 0, "{quota}");
+        }
+        let served = offer(&p, "rules-2");
+        for _ in 0..2 {
+            give(&ctx, &served).await;
+            assert_eq!(all(&p, "note.assign").len(), 1, "{quota}");
+            // Only the spent account makes way for another.
+            assert_eq!(binds(&p).len(), usize::from(quota), "{quota}");
+        }
+        assert!(answering.findings().is_empty());
+    }
 }

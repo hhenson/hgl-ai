@@ -115,7 +115,7 @@ pub struct ReviewDecision {
     // Each task then needs its own decision ID, and so does a new lifetime
     // whose trigger the one before can have used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    scope: Option<String>,
+    pub(crate) scope: Option<String>,
 }
 
 /// A stable ID fragment for one task, for IDs shared by a trigger.
@@ -220,6 +220,9 @@ impl History {
         rules: &Rules,
         settings: &LandingSettings,
     ) -> Option<ReviewDecision> {
+        if settings.followed(&task.repo) {
+            return None;
+        }
         let mut step = self.step.clone()?;
         step.choice = self.plan_item(task, rules, settings).map_err(str::to_owned);
         Some(step)
@@ -536,6 +539,10 @@ impl History {
         rules: &Rules,
         settings: &LandingSettings,
     ) {
+        // Its reviews and its landing are another's (#3110).
+        if settings.followed(&task.repo) {
+            return;
+        }
         let Some(head) = self
             .pull
             .as_ref()
