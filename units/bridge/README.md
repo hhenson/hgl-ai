@@ -203,8 +203,8 @@ of that program, or `tree`, a test's contracts directory in place of the built-i
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
 most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
 most 288 times `load_history_every_s`), `host_every_s` (600), `hub_store_wait_s` (5, in
-force at most `load_every_s`), `hub_store_answer_bytes` (1048576) and `volume_wait_s`
-(5, in force at most `load_every_s`). The file is
+force at most `load_every_s`), `hub_store_answer_bytes` (1048576), `volume_wait_s`
+(5, in force at most `load_every_s`) and `helper_report_s` (3600). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,
@@ -551,6 +551,13 @@ check reads every build or run record, and is made only for an attempt after the
 first. The bridge looks at the records again just before it claims the note. The
 hub has no write across documents, so a replacement that lands between that read
 and the claim is not seen.
+
+A wait for a helper's report has a limit (hgl-ai#4217): `helper_report_s`, read
+again at each beat. Once a debug or tests ask is that old, `src/unreported.rs` sends
+its asker `note.report.v2`, once for each ask, which says that no report came and
+whether a helper is bound to the task. It ends the wait and starts the asker's turn.
+An ask that is still a draft, or whose report is already queued here, is left alone.
+A report that comes later starts a turn as any other note does.
 
 Where a turn's events need a sender's seat name, a note from no seat under an
 identity with a dot (per host) is named by its unit (`seat-ref.v1`).

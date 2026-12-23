@@ -162,12 +162,26 @@ fn tested(ask: &Value, body: &Value) -> bool {
     ends && scope(ask, body)
 }
 
+/// The bridge's own word that no report came in time (note.report.v2): no
+/// helper speaks in it.
+fn unreported(ask: &Value, msg: &Message) -> bool {
+    let env = &msg.env;
+    from_bridge(&env.sender)
+        && env.role.is_none()
+        && env.from_seat().is_none()
+        && msg.body["of"] == ask["kind"]
+        && msg.body["ask"] == ask["id"]
+}
+
+fn from_bridge(sender: &str) -> bool {
+    sender
+        .strip_prefix("bridge.")
+        .is_some_and(|host| kit::hub::is_seat(host) && !host.contains('_'))
+}
+
 fn helper(ask: &Value, msg: &Message) -> bool {
     let env = &msg.env;
-    let host = env
-        .sender
-        .strip_prefix("bridge.")
-        .is_some_and(|host| kit::hub::is_seat(host) && !host.contains('_'));
+    let host = from_bridge(&env.sender);
     let role = match ask["kind"].as_str() {
         Some("debug") => "debugger",
         _ => "test-writer",
@@ -211,6 +225,7 @@ pub(super) fn candidate(by: &Senders, value: &Value, ask: &Value, msg: &Message)
         return false;
     }
     match (kind, env.kind.as_str()) {
+        ("debug" | "tests", "note.report") if env.v == 2 => unreported(ask, msg),
         ("debug" | "tests", "note.report") => helper(ask, msg),
         ("build", "note.build") => {
             by.host("builder", &env.sender).is_some() && built(ask, &msg.body)
@@ -271,6 +286,11 @@ fn same_task(env: &kit::hub::Envelope, ask: &Value) -> bool {
 /// The helper's report against the event that asked for it. An older row has
 /// its reference there only.
 async fn helped(bus: &Bus, value: &Value, ask: &Value, msg: &Message) -> Result<Option<Value>> {
+    if msg.env.v == 2 {
+        // It says nothing of the work, so the row that it ends needs no proof.
+        let taken = bus.check("note.report.v2", &msg.body).is_ok();
+        return Ok(taken.then(|| ask.clone()));
+    }
     if msg.env.v != 1 || bus.check("note.report.v1", &msg.body).is_err() {
         return Ok(None);
     }

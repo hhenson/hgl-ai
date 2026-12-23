@@ -61,6 +61,9 @@ pub struct Tuning {
     /// How long the volumes that the host file names may take to state their room,
     /// and at most `load_every_s`.
     pub volume_wait_s: u32,
+    /// How long a seat waits for the report of a debugger or a test writer that
+    /// it asked for. Then it is told that none came, and goes on.
+    pub helper_report_s: u32,
 }
 
 impl Default for Tuning {
@@ -84,12 +87,13 @@ impl Default for Tuning {
             hub_store_wait_s: 5,
             hub_store_answer_bytes: 1 << 20,
             volume_wait_s: 5,
+            helper_report_s: 3600,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 18] {
+    fn rows(&self) -> [(&'static str, u32); 19] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -109,6 +113,7 @@ impl Tuning {
             ("hub_store_wait_s", self.hub_store_wait_s),
             ("hub_store_answer_bytes", self.hub_store_answer_bytes),
             ("volume_wait_s", self.volume_wait_s),
+            ("helper_report_s", self.helper_report_s),
         ]
     }
 
@@ -282,6 +287,7 @@ mod tests {
             "hub_store_wait_s=0",
             "hub_store_answer_bytes=0",
             "volume_wait_s=0",
+            "helper_report_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }
