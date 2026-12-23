@@ -309,7 +309,11 @@ pub(super) async fn correct(
 }
 
 impl Row {
-    fn faults(&self, (main, newer): (Option<(u64, &str)>, Option<&str>)) -> Vec<(&Refusal, Fault)> {
+    /// This visit's faults that still stand. `entry` is as in [`starts`].
+    pub(super) fn faults(
+        &self,
+        (main, newer): (Option<(u64, &str)>, Option<&str>),
+    ) -> Vec<(&Refusal, Fault)> {
         let visit = self.review.visit();
         visit.map_or_else(Vec::new, |now| {
             let mut found = self.refusals.faults(&now, main);
