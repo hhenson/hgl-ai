@@ -279,6 +279,10 @@ impl Job {
         self.seat = json!({"kind":"topic","name":name,"repo":seat["repo"],"issue":seat["issue"]});
         Ok(())
     }
+    /// Whether a control seat runs the turn, in a topic of its own.
+    pub fn control(&self) -> bool {
+        self.seat["kind"] == "topic"
+    }
     /// Who answers for a verdict: a worker, or the control seat of a topic.
     pub fn reviewer(&self) -> Value {
         match self.seat.get("name") {

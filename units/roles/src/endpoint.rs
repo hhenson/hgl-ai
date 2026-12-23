@@ -1,12 +1,15 @@
 //! The private send endpoint from v2's bridge. The role checks and queues a
 //! draft before answering. Publication belongs to the bridge after the turn.
+//! A control seat's reads and requests go to the bridge at once ([`relay`]).
 use crate::{
     ask::Words,
     note_send::{Draft, TurnHandler},
+    prepared::Bridge,
+    relay,
 };
 use hgl_ai_kit::command::MAX_REQUEST_BYTES as MAX_NOTE_BYTES;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -23,17 +26,35 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
 struct Request {
     token: String,
     #[serde(flatten)]
-    asked: Asked,
+    asked: Map<String, Value>,
 }
-/// What a command of the turn gives, under its name.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Asked {
-    /// `note send`
-    Draft(Draft),
-    /// `ask`
-    Ask(Words),
+/// `draft` is `note send`'s, `ask` is `ask`'s. The others are the bridge's.
+const OPERATIONS: [&str; 9] = [
+    "draft",
+    "ask",
+    "read",
+    "list",
+    "send",
+    "prepared",
+    "resolve_thread",
+    "review_recipe",
+    "pr_review",
+];
+
+/// The one operation of a request line. A line with two has no effect.
+fn operation(asked: Map<String, Value>) -> Option<(String, Value)> {
+    let mut asked = asked
+        .into_iter()
+        .filter(|(name, _)| OPERATIONS.contains(&name.as_str()));
+    let one = asked.next()?;
+    asked.next().is_none().then_some(one)
 }
+
+fn given<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|_| NO_REQUEST.into())
+}
+
+const NO_REQUEST: &str = "not a turn request";
 #[derive(Serialize, Deserialize)]
 struct Reply {
     ok: Option<Value>,
@@ -71,7 +92,12 @@ impl Endpoint {
         &self.token
     }
 
-    pub async fn serve(&self, handler: &TurnHandler<'_>) -> std::io::Result<()> {
+    /// `bridge` is the turn's, where it has one.
+    pub async fn serve(
+        &self,
+        handler: &TurnHandler<'_>,
+        bridge: Option<&Bridge>,
+    ) -> std::io::Result<()> {
         let mut exchanges = futures::stream::FuturesUnordered::new();
         use futures::StreamExt;
         loop {
@@ -79,7 +105,7 @@ impl Endpoint {
                 accepted=self.listener.accept()=> {
                     let (stream,_)=accepted?;
                     if exchanges.len()<8 {
-                        exchanges.push(timeout(EXCHANGE_TIMEOUT,self.serve_exchange(stream,handler)));
+                        exchanges.push(self.serve_exchange(stream,handler,bridge));
                     }
                 }
                 Some(_)=exchanges.next(),if !exchanges.is_empty()=>{}
@@ -91,37 +117,60 @@ impl Endpoint {
         &self,
         stream: TcpStream,
         handler: &TurnHandler<'_>,
+        bridge: Option<&Bridge>,
     ) -> anyhow::Result<()> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read.take(MAX_REQUEST as u64 + 1));
         let mut line = Vec::new();
-        let result = if reader.read_until(b'\n', &mut line).await? > MAX_REQUEST {
-            Err("the turn request is over the size limit".into())
-        } else {
-            match serde_json::from_slice::<Request>(&line) {
-                Ok(req) if tokens_equal(&req.token, &self.token) => match req.asked {
-                    Asked::Draft(draft) => handler.send(draft),
-                    Asked::Ask(words) => handler.ask(words),
-                },
-                Ok(_) => Err("the send endpoint refused the turn token".into()),
-                Err(_) => Err("not a turn request".into()),
-            }
-        };
-        let reply = match result {
-            Ok(sent) => Reply {
-                ok: Some(sent),
-                error: None,
-            },
-            Err(msg) => Reply {
+        // The wait for the bridge is not in these: it has a setting of its own.
+        timeout(EXCHANGE_TIMEOUT, reader.read_until(b'\n', &mut line)).await??;
+        let reply = match self.answer(&line, handler, bridge).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Ok(()),
+            Err(msg) => line_of(&Reply {
                 ok: None,
                 error: Some(crate::redact::single_line(&msg, 1024)),
-            },
+            })?,
         };
-        let mut encoded = serde_json::to_vec(&reply)?;
-        encoded.push(b'\n');
-        write.write_all(&encoded).await?;
+        timeout(EXCHANGE_TIMEOUT, write.write_all(&reply)).await??;
         Ok(())
     }
+
+    /// The line to give back, or none where the connection just closes.
+    async fn answer(
+        &self,
+        line: &[u8],
+        handler: &TurnHandler<'_>,
+        bridge: Option<&Bridge>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if line.len() > MAX_REQUEST {
+            return Err("the turn request is over the size limit".into());
+        }
+        let request: Request = serde_json::from_slice(line).map_err(|_| NO_REQUEST)?;
+        if !tokens_equal(&request.token, &self.token) {
+            return Err("the send endpoint refused the turn token".into());
+        }
+        let (name, value) = operation(request.asked).ok_or(NO_REQUEST)?;
+        let sent = match name.as_str() {
+            "draft" => handler.send(given::<Draft>(value)?)?,
+            "ask" => handler.ask(given::<Words>(value)?)?,
+            "read" | "list" | "send" => {
+                return relay::pass(bridge, handler.job, &name, &value).await;
+            }
+            _ => return Err(NO_REQUEST.into()),
+        };
+        let reply = Reply {
+            ok: Some(sent),
+            error: None,
+        };
+        line_of(&reply).map(Some).map_err(|e| e.to_string())
+    }
+}
+
+fn line_of(reply: &Reply) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(reply)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 pub async fn submit(
@@ -192,6 +241,21 @@ fn token_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_line_has_exactly_one_operation() {
+        let one = |line: &str| operation(serde_json::from_str(line).unwrap()).map(|(name, _)| name);
+        assert_eq!(one(r#"{"read":{},"new":1}"#).as_deref(), Some("read"));
+        assert_eq!(one(r#"{"list":null}"#).as_deref(), Some("list"));
+        for bad in [
+            "{}",
+            r#"{"new":1}"#,
+            r#"{"read":{},"send":{}}"#,
+            r#"{"draft":{},"list":null}"#,
+            r#"{"prepared":null,"read":{}}"#,
+        ] {
+            assert_eq!(one(bad), None, "{bad}");
+        }
+    }
     #[test]
     fn a_token_is_never_made_without_os_randomness() {
         let err = token_from(|_| Err(std::io::Error::other("entropy unavailable"))).unwrap_err();

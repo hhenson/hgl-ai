@@ -944,7 +944,7 @@ async fn review_turn(
         out: Default::default(),
     };
     let mut prompt = if review.signoff {
-        prompt::signoff(j, review, &scope)
+        prompt::signoff(j, review, &scope, control.bridge.is_some())
     } else {
         prompt::review(j, review, &scope)
     };
