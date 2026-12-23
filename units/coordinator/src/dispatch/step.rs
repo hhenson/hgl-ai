@@ -430,9 +430,13 @@ impl Dispatch {
             return refused("a bind of its worker is still open".into());
         }
         let history = s.workers.get(&worker);
-        if history.is_some_and(|h| h.cleared) {
-            return refused("the bridge cleared its worker, or has yet to".into());
+        if history.is_some_and(|h| h.set_aside) {
+            return refused(crate::worker::NOT_CLEARED.into());
         }
+        if history.is_some_and(|h| h.cleared && !h.again) {
+            return refused("the bridge cleared its worker".into());
+        }
+        let history = history.filter(|h| !h.cleared);
         let bound = history.is_some_and(|h| h.current.is_some());
         if bound {
             // Read the note before the turn: one that starts in between is
