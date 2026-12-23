@@ -265,6 +265,9 @@ pub fn typed(doc: &Value) -> Result<()> {
     bindings(doc)
 }
 
+/// How long a rule has its definition before it may act: v2's `SHADOW_DAYS`.
+const SHADOW_DAYS: i64 = 7;
+
 // When the live rule got the definition it has now, by the archive. A journal entry is
 // finished before the next change is checked, so the newest archive is the current rule.
 async fn defined_at(h: &dyn Hub, rule: &ScreenRule) -> Result<String> {
@@ -294,6 +297,10 @@ async fn acting(
     before: Option<&ScreenRule>,
     event: &Value,
 ) -> Result<()> {
+    // A revert may bring back a row that was retired: it cannot act.
+    if rule.retired_at.is_some() && event.get("reverted_to").is_some() {
+        return Ok(());
+    }
     let before = before.context("a screen rule must start in shadow")?;
     ensure!(before.retired_at.is_none(), "screen rule is retired");
     ensure!(
@@ -312,6 +319,11 @@ async fn acting(
     let id = rule.act_thread.as_deref().unwrap_or_default();
     ensure!(event["thread"] == id, "activation needs its owner thread");
     let since = defined_at(h, rule).await?;
+    let start = parse_stamp(&since).context("invalid archive stamp")?;
+    ensure!(
+        h.clock().now() - start >= chrono::Duration::days(SHADOW_DAYS),
+        "a screen rule needs {SHADOW_DAYS} days with its definition before it acts"
+    );
     let thread = h.doc_get(&format!("{}{id}", ruling::THREAD)).await?;
     ruling::check(rule, id, thread.as_ref().map(|d| &d.value), &since)
 }

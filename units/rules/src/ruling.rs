@@ -7,7 +7,8 @@ use serde_json::Value;
 pub const THREAD: &str = "doc.owner.thread.";
 
 /// Whether the thread `id` lets `rule` act. `since` is when the rule got the definition
-/// that it has now: an earlier answer was about another one.
+/// that it has now: a question asked before then was about another one, whenever it was
+/// answered.
 pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -> Result<()> {
     let thread = thread.with_context(|| format!("no owner thread {id}"))?;
     ensure!(
@@ -49,8 +50,8 @@ pub fn check(rule: &ScreenRule, id: &str, thread: Option<&Value>, since: &str) -
     );
     // Both are UTC stamps of one fixed form, so their text is in the order of time.
     ensure!(
-        text("at") >= since,
-        "the owner's answer in thread {id} is older than the rule's definition"
+        thread["created_at"].as_str().unwrap_or_default() >= since,
+        "the question in thread {id} is older than the rule's definition"
     );
     Ok(())
 }
@@ -148,12 +149,13 @@ mod tests {
                 json!({"choice":"option","option":"a","user":""}),
                 "no owner answer",
             ),
-            (
-                json!({"choice":"option","option":"a","at":"20261218T095959Z"}),
-                "older than",
-            ),
         ] {
             assert!(refused(Some(&thread(answer))).contains(why), "{why}");
         }
+        // Asked before the definition changed, and answered after.
+        let mut early = good.clone();
+        early["created_at"] = json!("20261218T095959Z");
+        early["answer"]["at"] = json!("20261218T110000Z");
+        assert!(refused(Some(&early)).contains("older than"));
     }
 }

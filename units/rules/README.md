@@ -45,15 +45,17 @@ requested revert to these steps:
 - To act, the row in force must be in shadow, not retired or expired, and have
   the same definition: every field but `mode`, `act_thread`, `shadow_reason` and
   `retired_at`. The request's `--thread` and the row's `act_thread` name one
-  answered question. The answer must name the rule's id and be no older than
-  the definition, by the stamps in the archive. A revert needs `--thread` too.
+  answered question. The answer must name the rule's id. The question must have
+  been asked no earlier than the row got its definition, and the row must have
+  had it for 7 days, by the stamps in the archive. A revert needs `--thread` too.
 - An acting rule keeps its definition and thread. It can be retired, moved to
   shadow or removed. Change its definition in shadow, then ask the owner again.
-- A retired row never acts. A rule set in shadow again needs a new answer.
+- A retired row never acts. Set in shadow again, it needs a new question and
+  its own 7 days. A revert may restore a retired row as it was.
 
-Recovery at start restores the newest archive without these checks. v2 also
-asked for 200 shadow decisions or 7 days. No v3 document counts decisions, so
-that is not checked.
+Recovery at start restores the newest archive without these checks. The 7 days
+are v2's. v2 also let 200 shadow decisions stand in for them, and asked for at least
+one decision. No v3 document counts decisions, so neither is checked.
 
 ## Urgent events
 
