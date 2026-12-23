@@ -446,6 +446,13 @@ impl Proofs {
             .is_some_and(|old| old != r);
     }
 
+    /// Whether this reviewer's receipt answers the request NOTE at this place,
+    /// even one that earns no credit.
+    pub fn answers(&self, request: u64, reviewer: &Seat) -> bool {
+        let mut seen = self.seen.values();
+        seen.any(|s| s.request == Some(request) && s.reviewer.as_ref() == Some(reviewer))
+    }
+
     // The decision proved this reservation was accepted. Keep treating it
     // as a binding while the bridge document catches up, even if the
     // current stage has already been replaced by a wait or another stage.
