@@ -156,6 +156,24 @@ the reason names it. A file that a step leaves and the tester does not keep is
 in the tester's log with its size and the limit, and in the step's reason where
 it was a report that the verdict needs.
 
+The first SIGTERM or SIGINT stops the tester gently (hgl-ai#4091). It takes no
+more messages and starts no more tests. A run that has begun finishes and sends
+its result, and then the tester ends with exit 0. A run that waits for its task,
+its place or another run's result stays `queued`, and the next start takes it up,
+as it does a night's plan. The log names the runs that the exit waits for. No
+limit of the tester ends that wait: each step has its own time limit. A second
+signal ends the running tests as not run (`ended`). So does a failure of the
+service itself, also for the runs that wait.
+A service manager must send the signal to the tester alone and give it that
+time. With systemd that is `KillMode=mixed` and a long `TimeoutStopSec`. By
+default systemd also signals each cap, which ends its step, and kills after 90
+seconds.
+
+A step that fails is tried once more. If a stop cuts off that retry, the step
+keeps the exit, errors, tests and log of its first attempt, and its reason ends
+in `the retry was stopped`. It counts as failed if another step's failure
+stopped it, and as `stopped` if the whole run was stopped (hgl-ai#3856).
+
 The first permit starts cap. Its inner launcher reports readiness and
 waits for a second permit before starting a test. Cancellation before
 readiness closes the permit pipe. Later cancellation signals cap.
@@ -297,4 +315,5 @@ profile and the grants of a step. It needs a checkout, so `tests.toml` does not 
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
-program, and two of it as two hosts, on a `nats-server` from `PATH` (hgl-ai#3740).
+program, stops it with a signal, and runs two of it as two hosts, on a
+`nats-server` from `PATH` (hgl-ai#3740).
