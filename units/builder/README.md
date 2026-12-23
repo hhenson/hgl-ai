@@ -358,6 +358,7 @@ release test recipe are packed without running either.
 Another builds and packs the `usage` service of this tree for two
 landings whose version is not the head, with a gate and a repeated
 request for each. It starts the packed programs on a live hub, puts the
-first back after the second, and reads each `up` and health. It needs
+first back after the second, and reads each `up` and health. It runs on
+Linux only, as `usage` has no macOS build. It needs
 `nats-server` and the checkout, so it is a target of its own (`stamp`)
 that `tests.toml` does not name.
