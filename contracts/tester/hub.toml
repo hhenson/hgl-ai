@@ -1,7 +1,10 @@
 # The tester's rights on the hub, read as file.hub.v1 (contracts/README.md, "Rights
 # follow the names"). It publishes evt.tester.> and writes doc.tester.>.
+# Each host's instance has an identity of its own, tester.<host> (contracts/README.md,
+# "Identities"), so the hub proves which host's tester published a run's result.
 unit = "tester"
 identity = "tester"
+per_host = true
 
 # The exception: the `test` note to the seat that asked.
 [[access]]
