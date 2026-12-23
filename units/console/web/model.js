@@ -571,6 +571,7 @@ export function runs(docs, status) {
     const steps = r.steps ?? [];
     const issue = p?.task.issue ?? r.issue;
     const running = steps.filter((s) => s.status === "running").map((s) => s.name);
+    const ended = steps.filter((s) => s.status !== "running" && !leftOut(s)).length;
     const key = `${p?.task.repo ?? r.repo}.${issue}`;
     const { says, area } = sentence(titled(docs, key));
     return {
@@ -586,7 +587,9 @@ export function runs(docs, status) {
       status: STATUS[r.status] ?? r.status,
       live: r.status === "running",
       reason: r.reason ?? "",
-      // No count of the steps: those that the change does not need are in it.
+      // Of those that it runs. The count in the task's progress has the others too.
+      done: r.status === "running" && r.total_steps ? `${Math.min(ended, r.total_steps)} of ${r.total_steps} steps done` : "",
+      place: r.status === "queued" ? r.queue_position ?? null : null,
       now: running.length ? running : p?.step ? [p.step] : [],
       usual: p?.usual ? length(p.usual * 1000) : "",
       usualMs: p?.usual ? p.usual * 1000 : null,
@@ -598,7 +601,7 @@ export function runs(docs, status) {
     };
   };
   return [...under(docs, BUILD).map(row("Build")), ...under(docs, RUN).map(row("Tests"))]
-    .sort((a, b) => b.live - a.live || text(a.since, b.since) || text(a.id, b.id));
+    .sort((a, b) => b.live - a.live || (a.place ?? Infinity) - (b.place ?? Infinity) || text(a.since, b.since) || text(a.id, b.id));
 }
 
 const ROUNDS = {
