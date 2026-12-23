@@ -13,6 +13,7 @@ struct Inbox {
     shown: tuning::Shown,
     programs: program::Programs,
     accounts: accounts::Shown,
+    load: load::Load,
 }
 
 impl Drop for Inbox {
@@ -29,7 +30,12 @@ impl Unit for Inbox {
         } else {
             Check::ok("seats", "watching rules")
         };
-        let mut checks = vec![seats, self.shown.check(), self.programs.check()];
+        let mut checks = vec![
+            seats,
+            self.shown.check(),
+            self.programs.check(),
+            self.load.check(),
+        ];
         checks.extend(self.accounts.checks());
         checks
     }
@@ -177,6 +183,7 @@ pub(super) async fn start(
         ..Default::default()
     };
     let programs = program::Programs::of(&opts);
+    let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::default();
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
@@ -221,6 +228,7 @@ pub(super) async fn start(
             shown,
             programs,
             accounts,
+            load,
         })
         .await?;
     Ok((running, link, stops))

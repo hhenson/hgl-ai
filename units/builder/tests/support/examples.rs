@@ -15,7 +15,15 @@ impl Examples {
             include_str!("../../unit.toml"),
         )
         .unwrap();
+        Self::one_identity(dir.path());
         Self(dir)
+    }
+    /// The builder of these tests has one identity, whichever the tree's rows give it
+    /// (hgl-ai#2680). `service/tests/hosts.rs` has the tests of one for each host.
+    fn one_identity(dir: &std::path::Path) {
+        let file = dir.join("builder/hub.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace("per_host = true\n", "")).unwrap();
     }
     pub fn roots(&self) -> [PathBuf; 1] {
         [self.0.path().to_owned()]

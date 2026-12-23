@@ -92,6 +92,9 @@ pub fn ready(about: &About, branch: &str) -> Draft {
     ready
 }
 
+/// The host of the builder and of the tester.
+pub const HOST: &str = "host-a";
+
 /// Answer each gate request with a build and a test run that pass. The merge has
 /// the tree of its head: each task here starts from the main that it lands on.
 pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
@@ -116,6 +119,7 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
             built[k] = m.body[k].clone();
         }
         built["base_sha"] = m.body["base"].clone();
+        built["host"] = json!(HOST);
         let [head, unit] = ["head", "unit"].map(|k| m.body[k].as_str().unwrap());
         built["tree"] = json!(forge.tree(head));
         let mut build = built.clone();
@@ -135,6 +139,9 @@ pub async fn gate(builder: NatsHub, tester: NatsHub, forge: &Forge) {
         run["asked"]["event"]["unit"] = built["unit"].clone();
         for k in ["repo", "head", "unit", "base_sha", "tree"] {
             run[k] = built[k].clone();
+        }
+        for k in ["host", "builder"] {
+            run[k] = json!(HOST);
         }
         run["recipe_rev"] = json!(forge.recipe(head, unit));
         let mut verdict = run.clone();

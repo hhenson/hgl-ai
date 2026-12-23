@@ -25,6 +25,9 @@ mod review;
 mod run_lock;
 #[cfg(test)]
 mod scripted;
+#[cfg(test)]
+#[path = "../tests/support/service.rs"]
+mod service;
 mod soft_limit;
 mod target;
 mod turn;

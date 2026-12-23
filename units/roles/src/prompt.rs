@@ -187,6 +187,7 @@ pub fn review(j: &Job, r: &Review, scope: &Scope) -> String {
         r.head,
         scope.main
     );
+    s.push_str("The author's Ready starts with one plain sentence for the owner: what the change lets the user do, or what no longer goes wrong. If you have it and it says what the change does not do, that is a finding.\n");
     review_rounds(&mut s, r, scope);
     let mut receipt = json!({"repo":j.repo(),"pr":r.pr,"head":r.head,"main":scope.main,
         "reviewer":j.seat,"family":b.family,"model":b.model,"verdict":"clean","evidence":"","limitations":""});

@@ -1,0 +1,23 @@
+{
+  "env": {
+    "id": "coord-park-owner-3885",
+    "kind": "evt.coordinator.decision",
+    "v": 2,
+    "time": "20261223T120000Z",
+    "sender": "coordinator",
+    "about": {
+      "repo": "demo",
+      "issue": 3886
+    }
+  },
+  "body": {
+    "trigger": 0,
+    "candidates": [],
+    "state": "applied",
+    "to": null,
+    "rule": "queue-assign",
+    "action": "park",
+    "reason": "unknown account claude-z",
+    "for": "owner"
+  }
+}

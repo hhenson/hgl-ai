@@ -9,7 +9,7 @@ use crate::{
     proof::Checked,
     redact::single_line,
     review_facts::{Carry, Fact as KnownFact, MainFact, Proof, ProofFact, Receipt},
-    review_judge::{Outcome, alternatives_for, judge},
+    review_judge::{Outcome, alternatives_for, judge_held, misses_last},
     review_policy::PolicyDoc,
     tuning::Tuning,
 };
@@ -17,6 +17,7 @@ use hgl_ai_kit::{About, Draft, Seat};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+mod contract_read;
 mod report;
 mod sendback;
 mod unserved;
@@ -54,6 +55,9 @@ pub(super) struct Routing {
     unbound: Option<sendback::Unbound>,
     #[serde(default)]
     pub(super) land: Option<landing::Land>,
+    // The designer's read of a contract change, with what came of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<contract_read::Read>,
 }
 
 /// Routed in this order. A send-back goes before the reviews it retires.
@@ -264,6 +268,10 @@ impl Order {
     }
     fn note(&self, t: &Task, notes: &dyn Notes) -> Option<Draft> {
         let i = &self.intent;
+        if i.action == "forward" {
+            let note = Draft::new("note.assign", json!({"text":i.text}));
+            return Some(self.addressed(t, note));
+        }
         if i.action == "sendback" {
             let note = Draft::new("note.sendback", json!({"text":i.text}));
             return Some(self.addressed(t, note));
@@ -297,6 +305,7 @@ impl Order {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_item(
     row: &Row,
     c: &Candidate,
@@ -305,6 +314,9 @@ fn plan_item(
     pool: &Pool<'_>,
     main: Option<&str>,
     tuning: Tuning,
+    read: Option<&contract_read::Gate>,
+    // Set to whether the review asked for is the last of its path.
+    last: &mut bool,
 ) -> Result<Option<Intent>, Why> {
     if checked.conflict {
         return Err("conflicting evidence for review request".into());
@@ -312,7 +324,8 @@ fn plan_item(
     if !c.assessment.review_receipt {
         return Ok(None);
     }
-    let judged = |t: &Tuning| judge(Ok(doc), &checked.change, &checked.receipts, t);
+    let held = contract_read::held(read, checked);
+    let judged = |t: &Tuning| judge_held(Ok(doc), &checked.change, &checked.receipts, t, &held);
     let judgement = judged(&tuning);
     let Outcome::Stage {
         rule, path, stage, ..
@@ -329,13 +342,26 @@ fn plan_item(
             whole,
         });
     };
+    // The designer reads a contract before the last review is asked for.
+    let unread = read.filter(|r| !r.open());
+    if let Some(read) = unread
+        && misses_last(doc, &judgement.outcome)
+    {
+        return Ok(read.reason(c, pool.rules, &tuning));
+    }
+    let mut waits = false;
     alternatives_for(
         doc,
         &checked.change,
         &checked.receipts,
         &judgement,
+        &held,
         |path, index, refuses| {
             let row_stage = &path.stage[index];
+            if unread.is_some() && index + 1 == path.stage.len() {
+                waits = true;
+                return Err("waits for the designer's read".into());
+            }
             let stage = &row_stage.id;
             // MainNeed::Any is independent of a baseline. For the other two
             // relations the lander has refused what the checkouts showed.
@@ -378,12 +404,21 @@ fn plan_item(
             }
             let mut ask = Intent::new(c, "review", Some(seat.clone()), reason);
             ask.answered = checked.latest(&seat, &c.head, &b);
+            // An answer to a last review from before the designer's read can
+            // come after the new request. It asks for no third one.
+            *last = index + 1 == path.stage.len();
+            if *last && let Some(through) = read.and_then(|r| r.through()) {
+                ask.answered = ask.answered.filter(|request| *request > through);
+            }
             ask.reviewer = Some((w, b));
             ask.stamp = Some(checked.stamp(&seat, c, &row.task));
             Ok(Some(ask))
         },
     )
     .or_else(|why| {
+        if waits && let Some(read) = unread {
+            return Ok(read.reason(c, pool.rules, &tuning));
+        }
         let mut pass = Intent::escalate(c, pool.rules, why.into(), tuning.escalation_bytes);
         pass.missing = Some(Missing {
             rule: rule.clone(),
@@ -545,6 +580,7 @@ impl Dispatch {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
+        Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
         self.hand_back(hub, &mut j, &mut rev).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
@@ -583,6 +619,9 @@ impl Dispatch {
         let mut sendback = self.standing(hub, &j.row).await?;
         let mut snapshot = Snapshot::default();
         let mut evidence = None;
+        // The review that was asked for went out before the designer's read,
+        // and cannot stand for the last one that is due now.
+        let mut early = false;
         let main = hub.doc_get(&main_key(&task.repo)?).await?;
         let known = main.as_ref().and_then(|d| known_main(&d.value));
         let main = main.as_ref().and_then(|d| d.value["main"].as_str());
@@ -600,6 +639,11 @@ impl Dispatch {
             c.writers.extend(j.row.routing.wrote(visit.as_ref()));
         }
         if let Some(c) = candidate.as_ref() {
+            // Failed work goes back, so nobody is asked to read it.
+            let at = sendback.is_none().then_some(trigger);
+            let by = (&rules, rules_doc.revision);
+            let read = Box::pin(self.contract_read(hub, &mut j, &mut rev, c, by, at)).await?;
+            let read = read.as_ref();
             snapshot = j.snapshot(hub).await?;
             let contributors = j.row.review.writers.contributors();
             let signer = control(&rules, "architect");
@@ -717,10 +761,14 @@ impl Dispatch {
                 .into_iter()
                 .filter(|_| sendback.is_none())
                 .filter_map(|carry| check(base, carry).ok())
-                .find(|facts| landing::reviewed(doc.as_ref(), facts, &tuning));
+                .find(|facts| {
+                    let held = contract_read::held(read, facts);
+                    landing::reviewed(doc.as_ref(), facts, &tuning, &held)
+                });
             let holds = reviewed.is_some();
+            let mut last = false;
             evidence = reviewed
-                .filter(|_| signed)
+                .filter(|_| signed && read.is_none_or(|r| r.open()))
                 .map(|facts| facts.evidence.max(c.ready_at));
             if sendback.is_none()
                 && let Some(why) = j.row.routing.broken(visit.as_ref())
@@ -736,7 +784,9 @@ impl Dispatch {
                     }
                     let open = facts.open_finding.then(|| facts.last_finding()).flatten();
                     let next = match &doc {
-                        Some(doc) => plan_item(&j.row, c, doc, &facts, &pool, base, tuning)?,
+                        Some(doc) => {
+                            plan_item(&j.row, c, doc, &facts, &pool, base, tuning, read, &mut last)?
+                        }
                         // No review is due, but contradictions stop the ask.
                         None if facts.conflict => {
                             return Err("conflicting evidence for landing".into());
@@ -755,6 +805,23 @@ impl Dispatch {
                     Ok(want) => want,
                     Err(e) => Some(Intent::escalate(c, &rules, e, tuning.escalation_bytes)),
                 };
+                early = last
+                    && read
+                        .and_then(|r| r.through())
+                        .is_some_and(|through| j.row.asked_by(through));
+            } else if let Some(read) = read.filter(|r| !r.open()) {
+                // No review is due, and the landing waits for the read.
+                review = read.reason(c, &rules, &tuning);
+            }
+            // No single gate of the lander serves it, so do not ask.
+            if evidence.is_some()
+                && let Some(why) = &c.area.unserved
+            {
+                evidence = None;
+                let why = format!("no landing is asked for: {why}").into();
+                let mut stop = Intent::escalate(c, &rules, why, tuning.escalation_bytes);
+                stop.rule = Some("area-unserved".into());
+                review = Some(stop);
             }
         }
         let ask = candidate.as_ref().zip(evidence).map(|(c, evidence)| Ask {
@@ -796,7 +863,8 @@ impl Dispatch {
             }
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
-                    visit.as_ref().is_some_and(|v| v.holds(o.visit))
+                    !(reviewing && early)
+                        && visit.as_ref().is_some_and(|v| v.holds(o.visit))
                         && o.matches(i, rules_doc.revision)
                 }
                 (None, None) => true,
@@ -914,9 +982,9 @@ impl Dispatch {
                 j.row.routing.blocked = None;
             }
             rev = j.save(hub, Some(rev)).await?;
-            let done = self
-                .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
-                .await?;
+            let revision = rules_doc.revision;
+            let done =
+                Box::pin(self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).as_mut().unwrap().sent = true;

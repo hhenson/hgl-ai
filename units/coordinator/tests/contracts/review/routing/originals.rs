@@ -105,7 +105,8 @@ async fn foreign_revoked_and_other_target_findings_leave_the_first_review_intact
         }
         let mut d = service();
         d.landing = serde_json::from_value(json!({
-            "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[]}}},
+            "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[],
+                "units":{"repository":{"verdicts":["linux-x86_64"]}}}}},
             "landing":{"overriders":[],"revoked":[{"identity":"bridge.host-a","through_seq":53}]}
         }))
         .unwrap();
@@ -196,7 +197,8 @@ pub(super) fn revoke(sender: &str, through: u64) -> Dispatch {
     let mut d = service();
     d.landing = serde_json::from_value(json!({
         "github":{"gate":{"demo":{"review_receipt":true,"tier3_paths":[],
-            "owner_bar":true,"signoff_paths":["design/"]}}},
+            "owner_bar":true,"signoff_paths":["design/"],
+            "units":{"repository":{"verdicts":["linux-x86_64"]}}}}},
         "landing":{"overriders":[],"revoked":[{"identity":sender,"through_seq":through}]}
     }))
     .unwrap();
