@@ -15,6 +15,8 @@ pub(crate) struct Event {
     pub commit: Option<String>,
     pub forge: ForgeFact,
     pub review: Option<serde_json::Value>,
+    /// The forge's row of a comment that a read found. A webhook has it in its payload.
+    pub comment: Option<serde_json::Value>,
     /// Count to publish only if a delayed sync introduces an intermediate head.
     pub push_blocking: Option<u64>,
     /// Provider evidence for a closed PR, kept out of the v1 body.
@@ -210,6 +212,7 @@ impl ForgeFact {
             commit: commit.map(str::to_owned),
             forge: self,
             review: None,
+            comment: None,
             push_blocking: None,
             close_id: None,
             binding: None,

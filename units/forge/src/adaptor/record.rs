@@ -207,7 +207,7 @@ async fn draft(
         PullRequestLabelled { .. } => labels(&mut body, &payload["pull_request"], false)?,
         CommentCreated { .. } | CommentEdited { .. } => details(
             &mut body,
-            &payload["comment"],
+            event.comment.as_ref().unwrap_or(&payload["comment"]),
             matches!(event.forge, CommentEdited { .. }),
         ),
         Review { .. } => {
@@ -962,6 +962,9 @@ pub(super) async fn publish(
             ForgeFact::PullRequestClosed { .. } | ForgeFact::PullRequestMerged { .. }
         );
         let blocking = event.push_blocking;
+        // An explicit read states the item again, but no comment that is
+        // published already: it keeps the identity that its webhook gives it.
+        let read = read.filter(|_| event.comment.is_none());
         let mut record = draft(hub, repo, event, payload, read).await?;
         if !record
             .prepare(
