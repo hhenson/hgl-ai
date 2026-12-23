@@ -95,7 +95,7 @@ fn last_of(rows: &[Value]) -> Option<u64> {
 /// A timeline, and why it is not whole.
 ///
 /// Forgejo answers `null` in the place of a reference whose comment was
-/// deleted, for good. It may do so too for a record that it fails to load, and
+/// deleted, for good. It does so too for a record that it fails to load, and
 /// that one can be of a label. So a `null` is passed over only where a second
 /// read has it in the same places. If not, the rows of both reads come back.
 async fn timeline(repo: &ForgejoForge, api: &str) -> Result<(Vec<Value>, Doubt)> {
