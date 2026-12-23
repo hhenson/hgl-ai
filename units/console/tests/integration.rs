@@ -171,6 +171,7 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let mut others = Map::new();
     for (of, contract) in [
         ("doc.state.host", "doc.state.host.v1"),
+        ("doc.state.thread", "doc.state.thread.v2"),
         ("doc.deploy.host", "doc.deploy.host.v1"),
         ("doc.builder.build", "doc.builder.build.v2"),
         ("doc.tester.run", "doc.tester.run.v2"),
@@ -182,6 +183,13 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
         for (file, doc) in examples(contract) {
             let name = format!("{of}.{file}");
             hub.doc_create(&name, doc.clone()).await.unwrap();
+            // Of a thread only the title is shown.
+            if contract == "doc.state.thread.v2" {
+                if let Some(title) = doc["issue_text"].get("title") {
+                    others.insert(name, json!({ "issue_text": { "title": title } }));
+                }
+                continue;
+            }
             let status = doc["status"].as_str();
             if status.is_none_or(|s| ["queued", "paused", "running"].contains(&s)) {
                 others.insert(name, doc);

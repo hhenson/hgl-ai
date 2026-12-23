@@ -11,7 +11,7 @@ It only reads: no button, no route that writes, and no message sent for the page
 ## The page
 
 - **Tasks**, by `state`: in work, waits for a person, waits for something else, the queue,
-  landed. A row has the step in words, since when, each worker as `model @ account`, the
+  landed. A row has the issue's title, from `doc.state.thread`, the step in words, since when, each worker as `model @ account`, the
   rounds of review and the pull request.
 - **A task's timeline**, by its link: `doc.state.timeline.<repo>.<n>`, newest first. It is
   read again when the task's document changes.
@@ -31,8 +31,8 @@ masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
-- `doc.state.task`: the issue's `title`, which the page shows once it is there, and
-  `for: room` where the coordinator parked a task for want of a free place.
+- `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
+  place.
 - `doc.builder.build` and `doc.tester.run`: the rows of `steps` while it runs. Until then
   the step comes from the task's `progress`, and work without a task has none.
 - `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has

@@ -132,9 +132,10 @@ async fn a_withdrawn_task_goes_and_a_bad_one_is_named() {
 
         let bad = json!({ "repo": "hgl-ai" });
         let at = state.doc_update(TASK, bad, at).await.unwrap();
-        let update = reader.until(|u| u["docs"].get(TASK).is_some()).await;
-        assert_eq!(update["docs"][TASK], Value::Null);
+        let update = reader.until(|u| u["status"].is_object()).await;
         assert_eq!(update["status"]["refused"], json!([TASK]));
+        // The page knows already that it is gone.
+        assert!(update["docs"].is_null());
         assert!(page.feed.check().detail.contains(TASK));
 
         state.doc_update(TASK, building(), at).await.unwrap();
@@ -287,6 +288,39 @@ async fn a_build_is_held_until_it_has_ended() {
         builder.doc_update(live, ended, at).await.unwrap();
         let update = new.until(|u| u["docs"].is_object()).await;
         assert_eq!(update["docs"], json!({ live: null }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_a_title_and_no_more_of_the_text() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.thread.demo.7";
+    let mut thread = example("state/doc.state.thread.v2.examples/ok/edited-issue-and-reply.json");
+    let title = thread["issue_text"]["title"].clone();
+    assert!(title.is_string());
+    let at = state.doc_create(name, thread.clone()).await.unwrap();
+    // A later part has no title.
+    let part = example("state/doc.state.thread.v2.examples/ok/second-part.json");
+    let second = "doc.state.thread.demo.7.2";
+    state.doc_create(second, part).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let all = reader.reader().until(followed).await;
+        let shown = json!({ "issue_text": { "title": title } });
+        assert_eq!(all["docs"], json!({ name: shown }));
+
+        // A comment changes nothing that the page has. A new title does.
+        thread["comments"] = json!([]);
+        let at = state.doc_update(name, thread.clone(), at).await.unwrap();
+        thread["issue_text"]["title"] = json!("another title");
+        state.doc_update(name, thread, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].is_object()).await;
+        let shown = json!({ "issue_text": { "title": "another title" } });
+        assert_eq!(update["docs"], json!({ name: shown }));
     })
     .await;
 }
