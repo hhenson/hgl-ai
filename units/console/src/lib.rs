@@ -5,5 +5,6 @@ pub mod redact;
 pub mod schema;
 pub mod service;
 pub mod settings;
+pub mod signin;
 pub mod way;
 pub mod web;
