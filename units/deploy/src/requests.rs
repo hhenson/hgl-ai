@@ -1,7 +1,8 @@
 //! `[deploy.requests]` of the host file: how long a request waits, and how many
 //! ended ones are listed. The service reads them again on each tick.
 use super::*;
-use hgl_ai_kit::settings::{ConfigError, load_from, parse_duration};
+use hgl_ai_kit::settings::parse_duration;
+use serde::de::IgnoredAny;
 use std::path::Path;
 
 /// The values in force. The set keeps them, so deploy status shows them and a
@@ -26,35 +27,27 @@ impl Default for Requests {
 }
 
 impl Requests {
-    /// `None` for a wait that `check` refuses.
+    /// `None` for a wait that `read` refuses.
     pub(crate) fn wait(&self) -> Option<chrono::Duration> {
         let wait = chrono::Duration::from_std(parse_duration(&self.wait)?).ok()?;
         (wait > chrono::Duration::zero()).then_some(wait)
     }
 
-    fn check(self) -> std::result::Result<Self, String> {
-        if self.wait().is_none() {
-            return Err("requests.wait must be a time above 0, such as 90m or 24h".into());
-        }
-        Ok(self)
-    }
-
-    /// A figure that is left out has its default. The error quotes no line of
-    /// the file, as deploy status shows it.
-    fn read(host_file: &Path) -> std::result::Result<Self, String> {
+    /// A figure that is left out has its default.
+    fn read(host_file: &Path) -> Result<Self> {
         #[derive(Deserialize)]
         struct Table {
+            #[serde(rename = "host")]
+            _host: IgnoredAny,
             #[serde(default)]
             requests: Requests,
         }
-        let table: Table = load_from(host_file, "deploy").map_err(|e| match e {
-            ConfigError::Parse { source, .. } | ConfigError::Table { source, .. } => {
-                source.message().replace('\n', ", ")
-            }
-            ConfigError::Read { source, .. } => format!("cannot read the host file: {source}"),
-            other => other.to_string(),
-        })?;
-        table.requests.check()
+        let Table { requests, .. } = limits::load_table(host_file)?;
+        ensure!(
+            requests.wait().is_some(),
+            "requests.wait must be a time above 0, such as 90m or 24h"
+        );
+        Ok(requests)
     }
 }
 
@@ -68,6 +61,7 @@ impl Plan {
                 self.settings_error = None;
             }
             Err(e) => {
+                let e = e.to_string();
                 if self.settings_error.as_ref() != Some(&e) {
                     tracing::warn!(error = %e, "bad deploy settings, the last good ones stay");
                 }
