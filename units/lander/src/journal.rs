@@ -124,6 +124,9 @@ struct Fence {
     task: u64,
     head: String,
     after: u64,
+    /// When the hub made the EVT of that place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<Time>,
 }
 
 /// A refusal decided and not yet known to be stated. It is saved before its
@@ -408,12 +411,12 @@ impl Journal {
     /// [Self::withdraw] for the override `by`, whose answer is saved with it.
     /// `None`: there is no such entry. After an error the drop may be saved.
     /// Ask again under a new lease: that fences a write still on its way.
-    /// `tail`: the last EVT place that was given before this drop.
+    /// `tail`: EVT as it was before this drop.
     pub async fn drop_ask(
         &mut self,
         by: &str,
         item: &Value,
-        tail: u64,
+        tail: &hub::StreamState,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
         if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
             let action = match self.queue().asks().contains(&done.ask) {
@@ -438,7 +441,8 @@ impl Journal {
             pr: ask.pr,
             task: ask.task(),
             head: ask.head.clone(),
-            after: tail,
+            after: tail.last,
+            made: Some(tail.created),
         };
         let same = |f: &Fence| (f.pr, f.task, &f.head) == (fence.pr, fence.task, &fence.head);
         kept.fences.retain(|f| !same(f));
@@ -447,11 +451,15 @@ impl Journal {
         Ok(Some((ask, action)))
     }
 
-    /// The EVT place of the newest drop for this task at this head.
-    pub fn dropped_at(&self, pr: u64, task: u64, head: &str) -> Option<u64> {
+    /// The place of the newest drop for this task at this head, in the EVT made
+    /// at `made`. All of that one is later than a drop from before it.
+    pub fn dropped_at(&self, pr: u64, task: u64, head: &str, made: Time) -> Option<u64> {
         let mut fences = self.kept.fences.iter();
         let fence = fences.find(|f| (f.pr, f.task, &*f.head) == (pr, task, head));
-        fence.map(|f| f.after)
+        fence.map(|f| match f.made {
+            Some(of) if of != made => 0,
+            _ => f.after,
+        })
     }
 
     /// End an ask. The decision is saved first, so after an interruption the

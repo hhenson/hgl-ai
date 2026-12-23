@@ -66,16 +66,40 @@ request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
-delivered stops every landing and fails the health check until `unskip`
-delivers it. The copy also keeps the time when the hub made `EVT`, saved before
-the first event is taken. It is compared at each start, before each judgement
-and at each reading of the tail. If `EVT` was made again, nothing lands and
-`evidence` fails until the way out of #3257 exists: do not reset the copy by
-hand. A page or fact lost after it was saved stops the lander's start.
+delivered stays missing until `unskip` delivers it ([below](#a-loss)). The copy
+also keeps the time when the hub made `EVT`, saved before the first event is
+taken. It is compared at each start, before each event is taken, before each
+judgement and at each reading of the tail. A page or fact lost after it was saved
+stops the lander's start.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
+
+### A loss
+
+A part of EVT can be gone for good (#3257, `src/loss.rs`): places that were never
+delivered, or all from before EVT was made again. It stays recorded as missing at its
+places. No setting and no command declares it empty. A change lands past it only if:
+
+1. Each turn that could write, ended or running, in the `doc.bridge.seat.*` documents of
+   the task's workers and topics has its `started` event in the copy, after the last lost
+   place. A turn that does not say that it could not write counts.
+2. The writer chain is unbroken from `main` to the head, as always.
+3. The bridge's stream is the one from before the loss. The copy keeps the time when the
+   hub made it, and how far EVT had come then. A loss that begins earlier is never got
+   past, nor is any if the time differs or was not saved.
+
+Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
+is not proved. The way out is a new task and pull request. `evidence` is a warning that
+names the loss, and fails where point 3 does not hold: then nothing lands.
+
+**EVT made again.** The running lander takes none of the new events and ends with an
+error, for the host to start it again. The start keeps the old head whole as
+`doc.lander.evidence.before.<time>`, with its pages, and begins a new copy that names it.
+No old fact is judged and no old place is compared with a new one. A saved push is settled
+from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
+out too much: remove or renew the row. Do not reset the copy by hand.
 
 ### Which gate
 
@@ -402,7 +426,8 @@ of each attempt. It does not read the hub, so the tests check the bound places
 against the hub themselves. The lander is stopped at each write of a landing in
 turn: the dispatch journal, the public queue, the status, the landed event
 and the gate request. Each write of a refusal fails in turn. Interrupted
-evidence writes are unit tests of `history.rs`.
+evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
+past a loss and those that wait.
 
 The integration tier runs isolated NATS servers and bare Git repositories.
 Played peers publish the request, gate events, work documents and rules.
@@ -480,6 +505,8 @@ both refs before the next holder reconciles the missed push.
   3. If place 1 is gone by then, nothing lands. Ask the architect. Do not
      set a place by hand.
 
-  A range lost later stops every landing (#3257). Evidence pages accumulate.
+  A range lost later stops only the changes that it can be about ([above](#a-loss)).
+  Lost evidence documents stop every landing, as the saved time of the bridge's stream is
+  lost with them. Evidence pages accumulate.
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

@@ -1,9 +1,11 @@
 //! The lander's own copy of the EVT facts it judges by, at their original
 //! places. EVT ages out (14 days in the kit's layout) and a landing needs
 //! every place from the first, so each delivery is saved here before it is
-//! acknowledged. A place never delivered stays missing and blocks a landing.
+//! acknowledged. A place never delivered stays missing. Only a change that is
+//! proved to have begun after it can land (`loss.rs`).
 use crate::{
     evidence::Target,
+    loss::{self, Lost, Turns},
     risk::{Issues, short},
 };
 use anyhow::{Context, Result, ensure};
@@ -16,6 +18,8 @@ use std::sync::Arc;
 
 const HEAD: &str = "doc.lander.evidence";
 const PAGES: &str = "doc.lander.evidence.page.";
+/// The head of a copy whose EVT is gone, by the time when that was made.
+const KEPT: &str = "doc.lander.evidence.before.";
 
 /// The events a landing can rest on (`consumes` of unit.toml). Every other
 /// kind is only counted.
@@ -81,6 +85,22 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
         .any(|(r, n)| r.as_deref().is_none_or(|r| r == repo) && (*n == issue || *n == pr))
 }
 
+/// When the hub made the stream of the bridge's documents.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Seats {
+    made: Time,
+    /// The EVT tail, read after that time. It says nothing of a loss that
+    /// begins earlier: the bridge's stream can have been another one then.
+    after: u64,
+}
+
+/// The copy that this one follows, of an EVT that is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Before {
+    made: Time,
+    through: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Head {
     /// When the hub made the EVT that every place here is of. It is asked
@@ -95,6 +115,12 @@ struct Head {
     pages: Vec<String>,
     /// How many facts the pages hold together. Fewer read back is a loss.
     facts: u64,
+    /// Once saved it is never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seats: Option<Seats>,
+    /// All that this one's EVT held is lost to this copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before: Option<Before>,
 }
 
 impl Head {
@@ -105,6 +131,35 @@ impl Head {
             missing: Vec::new(),
             pages: Vec::new(),
             facts: 0,
+            seats: None,
+            before: None,
+        }
+    }
+
+    fn read(value: Value) -> Result<Self> {
+        serde_json::from_value(value).context("invalid evidence head")
+    }
+
+    /// When the bridge's stream was made, if that was saved before every loss.
+    fn seats(&self) -> Option<Time> {
+        let seats = self.seats?;
+        let later = self.missing.iter().all(|(a, _)| *a > seats.after);
+        later.then_some(seats.made)
+    }
+
+    /// The first head of a copy of the EVT made at `made`, which follows this
+    /// one. No place of this one is in it.
+    fn follow(&self, made: Time) -> Self {
+        // What came after `through` is lost too.
+        let read = self.seats.is_some_and(|s| self.through >= s.after);
+        let seats = self.seats().filter(|_| read);
+        Self {
+            seats: seats.map(|made| Seats { made, after: 0 }),
+            before: Some(Before {
+                made: self.made,
+                through: self.through,
+            }),
+            ..Self::new(made)
         }
     }
 
@@ -141,7 +196,7 @@ impl std::fmt::Display for Remade {
         write!(
             f,
             "EVT was made again at {now:?}, the evidence is of the one made at {saved:?}: \
-             nothing lands"
+             nothing lands before the lander has started again"
         )
     }
 }
@@ -159,6 +214,40 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
     Ok(())
 }
 
+/// `None`: it cannot be read now. Until it is saved, no loss is got past.
+async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
+    let read = async {
+        let seats = hub.stream_state(loss::SEATS).await?;
+        // Read second: what comes after it was published beside that stream.
+        let evt = hub.stream_state("evt.>").await?;
+        Ok::<_, HubError>((evt.created == made).then_some(Seats {
+            made: seats.created,
+            after: evt.last,
+        }))
+    };
+    read.await.unwrap_or_else(|e| {
+        let why = crate::redact::redact(&e.to_string());
+        tracing::warn!(%why, "the time of the seat documents is not saved");
+        None
+    })
+}
+
+/// Keep the head of a copy that ends, whole. An earlier start can have stopped
+/// after this write.
+async fn keep(hub: &dyn Hub, made: Time, head: Value) -> Result<()> {
+    let name = format!("{KEPT}{}", made.format("%Y%m%dT%H%M%S%9fZ"));
+    match hub.doc_create(&name, head.clone()).await {
+        Err(HubError::Conflict { .. }) => {
+            let kept = hub.doc_get(&name).await?.context("lost kept head")?;
+            if kept.value != head {
+                hub.doc_update(&name, head, kept.revision).await?;
+            }
+        }
+        created => _ = created?,
+    }
+    Ok(())
+}
+
 pub struct History {
     hub: Arc<dyn Hub>,
     head: Head,
@@ -173,24 +262,54 @@ fn row(m: &Message) -> Value {
 }
 
 impl History {
+    /// [Self::load] at the start of the lander. It begins the copy, also where
+    /// EVT was made again: the old one is kept beside it, and none of its
+    /// facts and places is in the new one.
+    pub async fn open(hub: Arc<dyn Hub>) -> Result<Self> {
+        let written = match hub.doc_get(HEAD).await? {
+            None => {
+                let made = evt_made(hub.as_ref()).await?;
+                let mut head = Head::new(made);
+                head.seats = seats(hub.as_ref(), made).await;
+                hub.doc_create(HEAD, json!(head)).await
+            }
+            Some(saved) => {
+                let old = Head::read(saved.value.clone())?;
+                let next = match evt_made(hub.as_ref()).await {
+                    Ok(made) if made != old.made => {
+                        keep(hub.as_ref(), old.made, saved.value).await?;
+                        Some(old.follow(made))
+                    }
+                    // One that follows another has what was saved before the loss.
+                    Ok(made) if old.seats.is_none() && old.before.is_none() => {
+                        let seats = seats(hub.as_ref(), made).await;
+                        seats.map(|s| Head {
+                            seats: Some(s),
+                            ..old
+                        })
+                    }
+                    // A push made before can still be settled without it.
+                    Ok(_) | Err(_) => None,
+                };
+                match next {
+                    Some(head) => hub.doc_update(HEAD, json!(head), saved.revision).await,
+                    None => Ok(saved.revision),
+                }
+            }
+        };
+        match written {
+            // Another instance was first.
+            Ok(_) | Err(HubError::Conflict { .. }) => Self::load(hub).await,
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// A page is written before the head that counts it. A row the head does
     /// not count yet is delivered again. A counted one that is gone is an
     /// error: its place would read as passed.
     pub async fn load(hub: Arc<dyn Hub>) -> Result<Self> {
-        let saved = match hub.doc_get(HEAD).await? {
-            None => {
-                let head = json!(Head::new(evt_made(hub.as_ref()).await?));
-                match hub.doc_create(HEAD, head).await {
-                    // Another instance was first.
-                    Ok(_) | Err(HubError::Conflict { .. }) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                hub.doc_get(HEAD).await?
-            }
-            saved => saved,
-        };
-        let saved = saved.context("lost evidence head")?;
-        let head: Head = serde_json::from_value(saved.value).context("invalid evidence head")?;
+        let saved = hub.doc_get(HEAD).await?.context("lost evidence head")?;
+        let head = Head::read(saved.value)?;
         let head_revision = saved.revision;
         let mut history = Self {
             hub: hub.clone(),
@@ -243,6 +362,16 @@ impl History {
 
     pub fn missing(&self) -> &[(u64, u64)] {
         &self.head.missing
+    }
+
+    /// What of EVT this copy will never have, unless it is delivered yet.
+    pub(crate) fn lost(&self) -> Option<Lost> {
+        let head = &self.head;
+        (head.before.is_some() || !head.missing.is_empty()).then(|| Lost {
+            ranges: head.missing.iter().map(|&(a, b)| a..=b).collect(),
+            remade: head.before.map(|_| head.made),
+            seats: head.seats(),
+        })
     }
 
     /// Save one delivery at its place. `true`: a new fact. A copy delivered
@@ -353,7 +482,30 @@ impl History {
             events,
             passed,
             through: self.head.through,
+            unproved: self.lost().map(|lost| format!("{lost} is lost")),
         }
+    }
+
+    /// [Self::view] past what is lost, where nothing lost can be about the
+    /// change. `read`: the turns of its task, read before this, and for what loss.
+    pub(crate) fn view_past(
+        &self,
+        t: Target<'_>,
+        issues: Issues,
+        read: Option<&(Lost, Turns)>,
+    ) -> View {
+        let mut view = self.view(t, issues);
+        let Some(lost) = self.lost() else {
+            return view;
+        };
+        view.unproved = match read {
+            Some((of, turns)) if *of == lost => loss::unproved(&lost, turns, &view.events),
+            _ => Some(format!("{lost} was lost just now: the next look judges it")),
+        };
+        if view.unproved.is_none() {
+            view.passed.extend(lost.ranges);
+        }
+        view
     }
 }
 
@@ -370,7 +522,8 @@ async fn write(
 }
 
 /// One change's facts and every other place read and passed. A missing place
-/// is in neither, so the judge refuses the history as incomplete.
+/// is in neither, so the judge refuses the history as incomplete, except where
+/// [History::view_past] proves that it holds nothing about the change.
 pub struct View {
     repo: String,
     issue: u64,
@@ -379,6 +532,8 @@ pub struct View {
     pub events: Vec<Message>,
     pub passed: Vec<RangeInclusive<u64>>,
     pub through: u64,
+    /// Why something that is lost can be about the change: nothing lands then.
+    pub unproved: Option<String>,
 }
 
 fn names_one(m: &Message, issues: &Issues) -> bool {
