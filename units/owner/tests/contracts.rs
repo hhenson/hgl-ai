@@ -27,19 +27,12 @@ use inputs::CONTRACTS;
 const UNITS: [&str; 5] = ["common", "owner", "roles", "rules", "bridge"];
 const WITHDRAW: &str = "roles/evt.roles.question.v1.examples/ok/withdraw.json";
 
-/// What hgl-ai#3947 adds to the owner's contracts and the unit does not have yet: the
-/// forms of `req.owner.answer.v1`, and the fields of a thread and of a message in it.
-/// hgl-ai#3949 builds them and removes these lists.
-const LATER_FORMS: [&str; 4] = ["decide", "correct", "strike", "record"];
-const LATER_FIELDS: [&str; 5] = ["projects", "model", "day", "decisions", "changes"];
-const LATER_MESSAGE_FIELDS: [&str; 6] =
-    ["via", "links", "unknown", "asks_back", "model", "left_out"];
-
-/// A good example of a form that the unit does not take yet. The bad ones are played.
+/// A good example of the form that the unit does not take yet: hgl-ai#3977 builds it. The
+/// bad ones are played.
 fn is_later(name: &str, text: &str) -> bool {
     name.starts_with("owner/req.owner.answer.v1.examples/ok/") && {
         let value: Value = serde_json::from_str(text).unwrap();
-        LATER_FORMS.contains(&value["body"]["type"].as_str().unwrap())
+        value["body"]["type"] == "record"
     }
 }
 
@@ -69,12 +62,29 @@ async fn seed(hub: &dyn Hub) {
         ("q-0badc0de", "question"),
         ("q-feedf00d", "question"),
         ("c-89ab4567", "conversation"),
+        // An example of `evt.rules.changed` names it.
+        ("q-48e3329e", "question"),
+        ("c-39470001", "conversation"),
     ];
     for (id, kind) in threads {
-        let record = json!({
+        let mut record = json!({
             "id": id, "kind": kind, "title": "Of an example", "state": "open", "seat": "seat-a",
             "created_at": "20261127T100000Z", "updated_at": "20261127T100000Z", "seq": 0,
         });
+        let decision = |id: &str| {
+            json!({ "id": id, "at": "20261127T100000Z", "by": "operator",
+            "line": "Of an example" })
+        };
+        match id {
+            // The examples of a decision are of this one's, and replace that one's.
+            "c-39470001" => {
+                record["decisions"] = json!([decision("dec-3947-0002"), decision("dec-3947-0003")]);
+                record["messages"] = json!([{ "id": "req-3947-0003", "sender": "owner",
+                    "at": "20261127T100000Z", "body": "Every two weeks, please." }]);
+            }
+            "q-0badc0de" => record["decisions"] = json!([decision("dec-3947-0001")]),
+            _ => {}
+        }
         let opened = Opened {
             by: format!("opened-{id}"),
             seat: Seat::Control {
@@ -137,15 +147,6 @@ fn the_thread_examples_are_read_and_written_as_the_contract_has_them() {
             // A field that it does not know is not written again.
             let fields = value.as_object_mut().unwrap();
             fields.remove("a_field_a_later_version_adds");
-            for field in LATER_FIELDS {
-                fields.remove(field);
-            }
-            let messages = fields.get_mut("messages").and_then(Value::as_array_mut);
-            for message in messages.into_iter().flatten() {
-                for field in LATER_MESSAGE_FIELDS {
-                    message.as_object_mut().unwrap().remove(field);
-                }
-            }
             assert_eq!(
                 serde_json::to_value(read.unwrap()).unwrap(),
                 value,
@@ -236,6 +237,33 @@ fn the_commands_match_their_contract() {
             &["close", "c-89ab4567"],
             json!({ "id": "c-89ab4567", "type": "close", "user": "owner", "relayed": true }),
         ),
+        (
+            &[
+                "decide",
+                q,
+                "--line",
+                "Weekly.",
+                "--issue",
+                "demo#1",
+                "--replaces",
+                "c-89ab4567/d-1",
+                "--message",
+                "r-1",
+            ],
+            json!({ "id": q, "type": "decide", "line": "Weekly.", "issue": "demo#1",
+                "replaces": { "thread": "c-89ab4567", "id": "d-1" }, "message": "r-1",
+                "user": "owner", "relayed": true }),
+        ),
+        (
+            &["thread", "correct", q, "d-1", "--issue", "demo#2"],
+            json!({ "id": q, "type": "correct", "decision": "d-1", "issue": "demo#2",
+                "user": "owner", "relayed": true }),
+        ),
+        (
+            &["strike", q, "d-1"],
+            json!({ "id": q, "type": "strike", "decision": "d-1", "user": "owner",
+                "relayed": true }),
+        ),
     ] {
         let body = body(args);
         assert_eq!(body, expected);
@@ -259,6 +287,14 @@ fn the_commands_match_their_contract() {
         &["list", "--kind", "note"],
         &["reply", q, "--body", "b"],
         &["withdraw", q],
+        &["decide", q],
+        &["decide", q, "--line", "a\nb"],
+        &["decide", q, "--line", "a", "--replaces", "d-1"],
+        &["decide", q, "--line", "a", "--issue", "demo"],
+        &["correct", q, "d-1"],
+        &["correct", q, "--line", "a"],
+        &["strike", q],
+        &["strike", q, "d-1", "--line", "a"],
     ] {
         let why = command::parse(bad).unwrap_err();
         assert!(
