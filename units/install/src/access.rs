@@ -9,7 +9,10 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Marks the users that this command made. It never takes over another one.
 const MAIL: &str = "v3.invalid";
@@ -28,6 +31,8 @@ pub enum Step {
     Pushes,
     /// The users and what they may do in each repository, not yet with main.
     Users,
+    /// Whose pushes the adaptor's user cannot see. It changes nothing.
+    Feed,
     /// The webhook that feeds the adaptor.
     Hook,
     /// Let the lander push main. Only once the receiver guards it.
@@ -57,6 +62,8 @@ pub struct Request {
     pub main: String,
     pub lander: User,
     pub adaptor: User,
+    /// So many of the newest rows of an activity feed are compared.
+    pub feed_rows: u32,
     pub hook: Hook,
 }
 
@@ -104,6 +111,9 @@ pub fn token(text: &str) -> Result<&str> {
 /// repository's collaborators, protection and webhooks.
 const ADMIN_SCOPES: &str = "read:user,write:repository";
 
+/// Before each account whose pushes the adaptor's user cannot see.
+pub const WARNING: &str = "WARNING: ";
+
 /// Marks the temporary administrators, the only users that this command deletes.
 pub const TEMPORARY: &str = "hgl-v3-tmp-";
 
@@ -121,6 +131,18 @@ struct Api<'a> {
 
 impl Api<'_> {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
+        self.call_as(None, method, path, body)
+    }
+
+    /// With `user`, the administrator asks as this user: the forge answers what
+    /// that user may see.
+    fn call_as(
+        &self,
+        user: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value)> {
         let mut text = line("url", &format!("{}{path}", self.base.trim_end_matches('/')))?;
         text += &line("request", method)?;
         text += &line(
@@ -128,6 +150,9 @@ impl Api<'_> {
             &format!("Authorization: token {}", self.admin.token),
         )?;
         text += &line("header", "Accept: application/json")?;
+        if let Some(user) = user {
+            text += &line("header", &format!("Sudo: {user}"))?;
+        }
         if let Some(body) = body {
             text += &line("header", "Content-Type: application/json")?;
             text += &line("data-raw", &body.to_string())?;
@@ -146,7 +171,11 @@ impl Api<'_> {
 
     /// The answer, or `None` where the forge has no such thing.
     fn get(&self, path: &str) -> Result<Option<Value>> {
-        match self.call("GET", path, None)? {
+        self.get_as(None, path)
+    }
+
+    fn get_as(&self, user: Option<&str>, path: &str) -> Result<Option<Value>> {
+        match self.call_as(user, "GET", path, None)? {
             (200, value) => Ok(Some(value)),
             (404, _) => Ok(None),
             (status, _) => bail!("the forge answered {status} to GET {path}"),
@@ -567,6 +596,120 @@ impl Request {
         Ok(())
     }
 
+    /// The pushes in the newest rows of the activity feed as `user` sees it, by
+    /// row and account, and the last row read. It reads `feed_rows` rows, or down
+    /// to the row `until`.
+    fn feed(
+        &self,
+        api: &Api,
+        repo: &str,
+        user: Option<&str>,
+        until: Option<u64>,
+    ) -> Result<(BTreeMap<u64, String>, u64)> {
+        let (mut pushes, mut read, mut last) = (BTreeMap::new(), 0, 0);
+        for page in 1.. {
+            let path = format!("/repos/{repo}/activities/feeds?limit=50&page={page}");
+            let rows = api.get_as(user, &path)?;
+            let rows = rows.as_ref().and_then(Value::as_array);
+            let rows = rows.with_context(|| format!("the forge shows no activity of {repo}"))?;
+            for row in rows {
+                last = row["id"].as_u64().context("a row of activity has no id")?;
+                // The pushes of a deleted account count for nothing.
+                let account = &row["act_user"];
+                if row["op_type"] == "commit_repo" && account["id"].as_u64().is_some() {
+                    let name = account["login"].as_str().context("a push of nobody")?;
+                    pushes.insert(last, name.to_owned());
+                }
+            }
+            read += rows.len();
+            let done = match until {
+                Some(row) => last <= row,
+                None => read >= self.feed_rows as usize,
+            };
+            if rows.is_empty() || done {
+                break;
+            }
+        }
+        Ok((pushes, last))
+    }
+
+    /// Why the forge keeps the pushes of `name` from others, and the repair.
+    fn hidden(&self, api: &Api, name: &str) -> Result<Vec<&'static str>> {
+        let user = api.get(&format!("/users/{name}"))?.unwrap_or_default();
+        let (status, settings) = api.call_as(Some(name), "GET", "/user/settings", None)?;
+        let mut why = Vec::new();
+        if user["visibility"] == "private" {
+            why.push("its visibility is private, set it to `limited`");
+        }
+        // One that must change its password first, for example, is refused.
+        if status != 200 {
+            why.push("the forge does not show whether it hides its activity");
+        } else if settings["hide_activity"] == true {
+            why.push("it hides its activity, switch that off in its own settings");
+        }
+        Ok(why)
+    }
+
+    /// The adaptor proves the opening of a pull request from the branch's pushes
+    /// in the activity feed. The forge leaves out those of an account whose
+    /// activity the reader may not see, without an error (#3657). So compare what
+    /// both see, and ask about each account that may write and has no push there.
+    fn unseen(&self, api: &Api) -> Result<()> {
+        let reader = &self.adaptor.name;
+        for repo in &self.adaptor.writes {
+            let (all, last) = self.feed(api, repo, None, None)?;
+            // Read second and as far down, so that a new row is not missing here.
+            let (seen, _) = self.feed(api, repo, Some(reader), Some(last))?;
+            let mut accounts = BTreeMap::<&str, usize>::new();
+            for (row, name) in &all {
+                *accounts.entry(name).or_default() += usize::from(!seen.contains_key(row));
+            }
+            let writers = api.get(&format!("/repos/{repo}/assignees"))?;
+            let writers = writers.as_ref().and_then(Value::as_array);
+            let writers =
+                writers.with_context(|| format!("the forge names no writer of {repo}"))?;
+            let writers = writers.iter().filter_map(|user| user["login"].as_str());
+            let mut quiet = Vec::new();
+            for name in writers {
+                let own = same(name, reader) || same(name, &self.lander.name);
+                if !own && !accounts.contains_key(name) {
+                    quiet.push(name);
+                }
+            }
+            let mut found = false;
+            let mut warn = |name: &str, why: String| {
+                found = true;
+                report!(
+                    "{WARNING}{reader} cannot see the pushes of {name} in {repo}: {why}. A Ready \
+                     for a branch that {name} pushed would stay pending"
+                );
+            };
+            for (name, missing) in accounts.iter().filter(|(_, missing)| **missing > 0) {
+                let why = match self.hidden(api, name)? {
+                    none if none.is_empty() => "the forge does not say why".into(),
+                    some => some.join(", and "),
+                };
+                warn(
+                    name,
+                    format!("{missing} are missing in its activity feed; {why}"),
+                );
+            }
+            for name in quiet {
+                let why = self.hidden(api, name)?;
+                if !why.is_empty() {
+                    warn(name, why.join(", and "));
+                }
+            }
+            if !found {
+                report!(
+                    "{reader} sees every push in the newest {} rows of the activity feed of {repo}",
+                    self.feed_rows
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn hook(&self, api: &Api) -> Result<()> {
         let secret = self.hook.secret.as_ref().context("no webhook secret")?;
         for repo in &self.adaptor.repositories {
@@ -606,6 +749,7 @@ impl Request {
             Step::Pushes => self.pushes(&api),
             Step::Mains => self.mains(&api),
             Step::Users => self.users(sys, &api),
+            Step::Feed => self.unseen(&api),
             Step::Hook => self.hook(&api),
             Step::Allow => {
                 for repo in &self.lander.repositories {
@@ -725,7 +869,7 @@ pub fn reaches_loopback(allowed: Option<&str>) -> bool {
 mod tests {
     use super::*;
     use crate::sys::{Input, Output};
-    use std::{cell::RefCell, collections::BTreeMap};
+    use std::cell::RefCell;
 
     /// The forge's API and admin command, played.
     struct Forge {
@@ -914,6 +1058,7 @@ mod tests {
                 ..user("v3-lander")
             },
             adaptor: user("v3-forge"),
+            feed_rows: 100,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
                 events: vec!["issues".into()],
@@ -1044,6 +1189,121 @@ mod tests {
         ];
         let said = Token(reads.into(), "v3-forge");
         assert_eq!(r.lacks(&said, "tok9").unwrap(), ["read:repository"]);
+    }
+
+    /// The activity of one repository, newest first: row, kind and account. The
+    /// adaptor's user gets none of an account that is private or hides it.
+    struct Activity {
+        rows: Vec<(u64, &'static str, &'static str)>,
+        private: Vec<&'static str>,
+        hides: Vec<&'static str>,
+        /// The forge refuses to answer for it.
+        locked: Vec<&'static str>,
+        asked: RefCell<Vec<String>>,
+    }
+    impl System for Activity {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            let Input::Secret(text) = &cmd.input else {
+                panic!("no request")
+            };
+            let text = std::str::from_utf8(text).unwrap();
+            assert!(text.contains("request = \"GET\""), "it changes nothing");
+            let user = text.split("Sudo: ").nth(1);
+            let user = user.map(|rest| rest.split('"').next().unwrap());
+            let path = text.split("http://f/api/v1").nth(1).unwrap();
+            let path = path.split('"').next().unwrap();
+            self.asked.borrow_mut().push(path.to_owned());
+            let (mut status, mut value) = (200, json!({"is_admin": true}));
+            if let Some(page) = path.strip_prefix("/repos/o/one/activities/feeds?limit=50&page=") {
+                let hidden = |name| self.private.contains(&name) || self.hides.contains(&name);
+                let rows = self.rows.iter().filter(|r| user.is_none() || !hidden(r.2));
+                let rows = rows.map(|(id, kind, name)| {
+                    let number = if *name == "Ghost" { -1 } else { 7 };
+                    json!({"id": id, "op_type": kind, "act_user": {"id": number, "login": name}})
+                });
+                let rows: Vec<_> = rows.collect();
+                let page = page.parse::<usize>().unwrap() - 1;
+                value = json!(rows.chunks(2).nth(page).unwrap_or_default());
+            } else if path == "/repos/o/one/assignees" {
+                let all = ["v3-forge", "v3-lander", "ann", "bob", "cid", "dan", "eve"];
+                value = all.map(|name| json!({"login": name})).into();
+            } else if let Some(name) = path.strip_prefix("/users/") {
+                let private = self.private.contains(&name);
+                value = json!({"visibility": if private { "private" } else { "limited" }});
+            } else if path == "/user/settings" {
+                let user = user.unwrap();
+                value = json!({"hide_activity": self.hides.contains(&user)});
+                if self.locked.contains(&user) {
+                    status = 403;
+                }
+            }
+            Ok(Output::success(format!("{value}\n{status}")))
+        }
+    }
+
+    #[test]
+    fn an_account_whose_pushes_the_adaptor_cannot_see_is_named() {
+        let (_dir, _forge, mut r) = setup();
+        r.step = Step::Feed;
+        let go = |r: &Request, forge: &Activity| {
+            crate::MESSAGES.set(Some(vec![]));
+            forge.asked.take();
+            r.run(forge).unwrap();
+            crate::MESSAGES.take().unwrap()
+        };
+        let push = "commit_repo";
+        let mut forge = Activity {
+            rows: vec![
+                (9, push, "ann"),
+                (8, push, "bob"),
+                (7, "create_issue", "cid"),
+                (6, push, "bob"),
+                (5, push, "Ghost"),
+                (4, push, "v3-forge"),
+            ],
+            private: vec![],
+            hides: vec![],
+            locked: vec![],
+            asked: Default::default(),
+        };
+        // Only where the adaptor opens pull requests does it need the pushes.
+        assert_eq!(go(&r, &forge), Vec::<String>::new());
+        r.adaptor.writes = vec!["o/one".into()];
+        let all = "v3-forge sees every push in the newest 100 rows of the activity feed of o/one";
+        assert_eq!(go(&r, &forge), [all]);
+
+        // `bob` has pushed, `cid` and `dan` may.
+        forge.private = vec!["bob", "Ghost"];
+        forge.hides = vec!["bob", "cid"];
+        forge.locked = vec!["dan"];
+        let said = go(&r, &forge);
+        let named = [
+            (
+                "bob",
+                "2 are missing in its activity feed; its visibility is private, set it to `limited`, and it hides",
+            ),
+            (
+                "cid",
+                "it hides its activity, switch that off in its own settings",
+            ),
+            ("dan", "the forge does not show whether it hides"),
+        ];
+        assert_eq!(said.len(), named.len(), "{said:?}");
+        for (line, (name, why)) in said.iter().zip(named) {
+            let start =
+                format!("{WARNING}v3-forge cannot see the pushes of {name} in o/one: {why}");
+            assert!(line.starts_with(&start), "{line}");
+        }
+
+        // No push yet: only the accounts themselves can tell.
+        forge.rows = vec![(1, "create_repo", "ann")];
+        assert_eq!(go(&r, &forge).len(), 3);
+        // It reads no further than the figure says, and as far for both.
+        forge.rows = (1..=9).rev().map(|id| (id, push, "ann")).collect();
+        r.feed_rows = 3;
+        go(&r, &forge);
+        let pages = |n| format!("/repos/o/one/activities/feeds?limit=50&page={n}");
+        assert_eq!(forge.asked.borrow()[1..5], [1, 2, 1, 2].map(pages));
     }
 
     #[test]
