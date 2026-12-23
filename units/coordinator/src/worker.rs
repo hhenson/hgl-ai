@@ -899,6 +899,27 @@ impl Pool<'_> {
         if !eligible.is_empty() {
             eligible = filter(eligible).map_err(ordered)?;
         }
+        // A host whose bridge does not answer takes no new task, which would
+        // hold a place for nothing. A task in hand has its place, so there such
+        // a host only comes last. The binding in force needs no bind.
+        let current = s.workers.get(w).filter(|h| !h.cleared);
+        let current = current.and_then(|h| h.current.as_ref());
+        let (silent, mut answers): (Vec<_>, Vec<_>) = eligible
+            .into_iter()
+            .partition(|b| s.silent.contains(&b.host) && Some(b) != current);
+        if start {
+            passed.extend(silent.into_iter().map(|b| {
+                let login = b.account.as_deref().unwrap_or_default();
+                let why = format!("{login}: the bridge of {} does not answer", b.host);
+                Passed {
+                    why: Refusal::new(Cause::Hold, why),
+                    binding: Some(b),
+                }
+            }));
+        } else {
+            answers.extend(silent);
+        }
+        let eligible = answers;
         let mut best = None;
         let mut refused = Vec::new();
         for binding in eligible {

@@ -1241,6 +1241,9 @@ impl Dispatch {
                     Evidence::Written => (),
                     Evidence::Voided => return Ok(Delivery::Refused(String::new())),
                     Evidence::Unknown => {
+                        if again::waits_for_host(hub, &j.row.task, &b.host).await? {
+                            return Err(Unanswered::known(&step).into());
+                        }
                         let until =
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
                         let request = step.bind();

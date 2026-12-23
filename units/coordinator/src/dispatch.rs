@@ -266,11 +266,27 @@ impl Row {
         self.wants_room = true;
     }
 
-    /// Whether a bind for the task itself has no known outcome. An operator's
-    /// step has a list of its own.
-    fn binds(&self) -> bool {
+    /// The open bind of the implementor. An operator's step has a list of its
+    /// own.
+    fn open_step(&self) -> Option<&Step> {
         let step = self.pending.as_ref().filter(|_| !self.work.ended);
-        step.is_some_and(|p| p.asked.is_none() && p.choice.is_ok())
+        step.filter(|p| p.asked.is_none() && p.choice.is_ok())
+    }
+
+    /// Whether a bind of the task has no known outcome: the implementor's, one
+    /// of a review or a send-back, or one that its next lifetime waits for.
+    fn binds(&self) -> bool {
+        self.open_step().is_some()
+            || (!self.work.ended && self.routing.asked(&self.task).next().is_some())
+            || self.reopens_after_bind()
+    }
+
+    /// Whether one of them is for this seat.
+    fn binds_seat(&self, seat: &hgl_ai_kit::Seat) -> bool {
+        let mut asked = self.routing.asked(&self.task);
+        !self.work.ended
+            && (self.open_step().is_some_and(|p| p.worker.seat() == *seat)
+                || asked.any(|(b, _)| b.worker.seat() == *seat))
     }
 
     /// The allowances whose reset tries this task again.
@@ -394,6 +410,11 @@ impl Journal {
             self.row.work.writers.extend(history.writers);
         }
         s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
+        s.silent = again::silent_hosts(hub, &self.row.task).await?;
+        // A pick that is out already stands. Another needs its void first.
+        for (bind, _) in self.row.routing.asked(&self.row.task) {
+            s.silent.remove(&bind.binding.host);
+        }
         Ok(s)
     }
 
@@ -522,20 +543,38 @@ async fn rows(hub: &dyn Hub) -> Result<Option<(Vec<Row>, Revision)>> {
 /// A bridge gave no answer to a bind, or to its void. The outcome is not known,
 /// so the task keeps its place, and no other task waits for it (#4239).
 #[derive(Debug)]
-struct Unanswered(String);
+struct Unanswered {
+    host: String,
+    why: String,
+    /// It was asked now, and not left out since the host is known to be silent.
+    asked: bool,
+}
 
 impl Unanswered {
     fn of(bind: &Bind<'_>) -> Self {
         let (role, host) = (&bind.worker.role, &bind.binding.host);
-        Self(format!(
-            "the bridge of {host} did not answer the bind of {role}"
-        ))
+        Self {
+            host: host.clone(),
+            why: format!("the bridge of {host} did not answer the bind of {role}"),
+            asked: true,
+        }
+    }
+
+    fn known(bind: &Bind<'_>) -> Self {
+        let (role, host) = (&bind.worker.role, &bind.binding.host);
+        Self {
+            host: host.clone(),
+            why: format!(
+                "the bind of {role} waits for the bridge of {host}, which does not answer"
+            ),
+            asked: false,
+        }
     }
 }
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "binding unanswered: {}", self.0)
+        write!(f, "binding unanswered: {}", self.why)
     }
 }
 
@@ -696,18 +735,19 @@ impl Dispatch {
         trigger: u64,
         e: anyhow::Error,
     ) -> Result<()> {
-        let Some(Unanswered(why)) = e.downcast_ref() else {
+        let Some(Unanswered { host, why, asked }) = e.downcast_ref() else {
             return Err(e);
         };
         let at = self.step_due(hub);
-        again::unanswered(&BIND, hub, task, trigger, at, why).await
+        again::unanswered(hub, task, trigger, at, (host, why, *asked)).await
     }
 
-    /// Take the task off that list, unless a bind of it is still open.
+    /// The task waits for no bridge now, unless a bind of it is still open. Its
+    /// entry is due at once: `bind_again` takes it off and offers the room.
     async fn bind_over(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
         if again::lists(&BIND, hub, task).await? && !Box::pin(Row::newest(hub, task)).await?.binds()
         {
-            again::set(&BIND, hub, task, 0, None).await?;
+            again::over(hub, task).await?;
         }
         Ok(())
     }
@@ -716,9 +756,15 @@ impl Dispatch {
     /// holds back nothing else.
     async fn bind_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
         let reads = self.tuning.get().history_reads;
-        let (mut j, rev) = Journal::load(hub, task, None, reads).await?;
+        let (mut j, mut rev) = Journal::load(hub, task, None, reads).await?;
+        if let Some(mut at) = rev.filter(|_| j.row.reopens_after_bind()) {
+            if let Err(e) = Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await {
+                return self.bind_later(hub, task, trigger, e).await;
+            }
+            (j, rev) = Journal::load(hub, task, None, reads).await?;
+        }
         // The route below takes up a repeated request and a review.
-        let own = j.row.binds() && j.row.pending.as_ref().is_some_and(|p| p.resent.is_none());
+        let own = j.row.open_step().is_some_and(|p| p.resent.is_none());
         if let Some(rev) = rev.filter(|_| own) {
             let offer = Some(trigger);
             let done = self.try_finish(hub, &mut j, rev, true, offer, trigger);
@@ -728,6 +774,17 @@ impl Dispatch {
             self.park(hub, &mut j, rev).await?;
         }
         Box::pin(self.route(hub, task, trigger)).await?;
+        // Unless the route has listed it anew.
+        if !again::held(&BIND, hub).await?.contains(task) {
+            // One that the route could not come to is tried again. Its host is
+            // not known to be silent any more.
+            let open = Box::pin(Row::newest(hub, task)).await?.binds();
+            let later = open.then(|| again::Later::Record(self.step_due(hub)));
+            again::set(&BIND, hub, task, trigger, later).await?;
+        }
+        // A host that answers again can take what was refused for it.
+        self.route_reviews(hub, trigger, None, Some(task), None)
+            .await?;
         Box::pin(self.fill_room(hub, trigger, false)).await
     }
 
@@ -800,8 +857,13 @@ impl Dispatch {
                 "decision id already used"
             );
         } else if let Ok(pick) = &step.choice {
-            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
             let bind = step.request().again(journal.row.reopened());
+            if step.asked.is_none()
+                && again::waits_for_host(hub, &journal.row.task, &pick.binding.host).await?
+            {
+                return Err(Unanswered::known(&bind).into());
+            }
+            let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
             let request = bind.bind();
             let id = request.id.clone().unwrap();
             let Answer::Reply(answer) = hub.request(request, until).await? else {
@@ -1187,6 +1249,8 @@ impl Dispatch {
             }
             (all, revision) = rows(hub).await?.context("missing task pool")?;
         }
+        // Also those whose bind was asked for just now.
+        let held = again::held(&BIND, hub).await?;
         let rows = all;
         // These need no place, so a full N does not take them off the list.
         let kept = rows
@@ -1505,7 +1569,11 @@ impl Dispatch {
             return Ok(Handled::Done);
         }
         if let Fact::BindAgain(task) = &fact {
-            Box::pin(self.bind_again(hub, task, m.place.seq)).await?;
+            // Another bind can have found the host silent since this wake. The
+            // task then has a later one.
+            if !again::held(&BIND, hub).await?.contains(task) {
+                Box::pin(self.bind_again(hub, task, m.place.seq)).await?;
+            }
             return Ok(Handled::Done);
         }
         if let Fact::Reading(account) = &fact {
@@ -1567,12 +1635,25 @@ impl Dispatch {
         let Some(task) = task else {
             return Ok(Handled::Done);
         };
-        let bound = matches!(fact, Fact::Bound(..));
+        let seat = match &fact {
+            Fact::Bound(_, seat) => Some(seat.clone()),
+            _ => None,
+        };
+        let bound = seat.is_some();
         let opened = matches!(fact, Fact::Reopened(_));
         let answered = matches!(fact, Fact::Done(..));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
         let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
+        // The bridge wrote a bind that had no answer.
+        if let Some(seat) = &seat
+            && !began
+            && again::lists(&BIND, hub, &task).await?
+            && Box::pin(Row::newest(hub, &task)).await?.binds_seat(seat)
+        {
+            Box::pin(self.bind_again(hub, &task, m.place.seq)).await?;
+            return Ok(result);
+        }
         if !began && (bound || !matches!(result, Handled::Done)) {
             // A refused bind ends the wait for the document all the same.
             if !bound && matches!(result, Handled::Refused(_)) {
@@ -1634,7 +1715,15 @@ impl Dispatch {
         task: Task,
         initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
-        Box::pin(self.fold_one(hub, m, fact, task, initial, false)).await
+        let folded = self.fold_one(hub, m, fact, task.clone(), initial, false);
+        match Box::pin(folded).await {
+            // A reopened issue waits for the bind of its earlier lifetime.
+            Err(e) => {
+                self.bind_later(hub, &task, m.place.seq, e).await?;
+                Ok(Handled::Done)
+            }
+            done => done,
+        }
     }
 
     /// With `replay`, of a lifetime that began before this event, only change

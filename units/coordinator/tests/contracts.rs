@@ -554,16 +554,16 @@ fn bind_requests(p: &Player) -> Vec<Message> {
     sent.filter(|m| m.env.kind == "req.bridge.bind").collect()
 }
 
-/// Handle the event while the bridge gives no answer to a bind for this issue.
-/// Any other bind is done.
-async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, issue: u64) -> Handled {
+/// Handle the event while this host's bridge gives no answer. A bind on any
+/// other host is done.
+async fn with_silence(d: Dispatch, p: &Player, ctx: &Ctx, m: &Message, silent: &str) -> Handled {
     let mut n = bind_requests(p).len();
     let answers = async {
         loop {
             p.hub.until(|_| bind_requests(p).len() > n).await;
             let bind = bind_requests(p)[n].clone();
             n += 1;
-            if bind.body["worker"]["issue"] == issue {
+            if bind.body["host"] == silent {
                 p.clock.set(bind.env.until.unwrap());
                 continue;
             }

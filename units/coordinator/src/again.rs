@@ -125,6 +125,9 @@ struct Ask {
     /// What gave no answer, for the health check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// The host whose bridge gave no answer. New picks pass it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
 }
 
 impl Asks {
@@ -163,6 +166,7 @@ impl Asks {
             failing,
             not_run: matches!(later, Later::NotRun(_)),
             reason: None,
+            host: None,
         };
         match old {
             Some(i) => self.asks[i] = ask,
@@ -206,23 +210,76 @@ pub(crate) async fn set(
     update(list, hub, |asks| asks.set(task, trigger, later, now)).await
 }
 
-/// The same for a bind with no answer, with what gave none.
+/// A bind that has no answer from this host, with the text for the health
+/// check. With `asked`, one was just sent: each other bind that waits for the
+/// host then waits as long, so that one ask at a time finds out.
 pub(crate) async fn unanswered(
-    list: &List,
     hub: &dyn Hub,
     task: &Task,
     trigger: u64,
     at: Time,
-    reason: &str,
+    (host, reason, asked): (&str, &str, bool),
 ) -> Result<()> {
     let now = hub.clock().now();
-    update(list, hub, |asks| {
+    update(&BIND, hub, |asks| {
+        let on_host = |a: &&mut Ask| a.host.as_deref() == Some(host);
+        let mut at = at;
+        if asked {
+            for other in asks.asks.iter_mut().filter(on_host) {
+                // Its earlier wake can be out already. This one has a new ID.
+                (other.at, other.trigger) = (at, trigger);
+            }
+        } else if let Some(known) = asks.asks.iter_mut().filter(on_host).map(|a| a.at).max() {
+            at = known;
+        }
         asks.set(task, trigger, Some(Later::Unanswered(at)), now);
         if let Some(ask) = asks.asks.iter_mut().find(|a| a.task == *task) {
             ask.reason = Some(reason.to_owned());
+            ask.host = Some(host.to_owned());
         }
     })
     .await
+}
+
+/// A listed bind has its outcome. Its entry stays for one wake, which offers
+/// the room to the tasks that were refused for the host. The others that wait
+/// for the host are due as well.
+pub(crate) async fn over(hub: &dyn Hub, task: &Task) -> Result<()> {
+    let now = hub.clock().now();
+    update(&BIND, hub, |asks| {
+        let Some(own) = asks.asks.iter_mut().find(|a| a.task == *task) else {
+            return;
+        };
+        if !own.unanswered {
+            return;
+        }
+        (own.unanswered, own.reason, own.at) = (false, None, own.at.min(now));
+        let Some(host) = own.host.take() else {
+            return;
+        };
+        for other in &mut asks.asks {
+            if other.host.as_ref() == Some(&host) {
+                other.at = other.at.min(now);
+            }
+        }
+    })
+    .await
+}
+
+/// The hosts that gave no answer to a bind of another task.
+pub(crate) async fn silent_hosts(hub: &dyn Hub, task: &Task) -> Result<BTreeSet<String>> {
+    let (asks, _) = Asks::read(&BIND, hub).await?;
+    let others = asks.asks.into_iter().filter(|a| a.task != *task);
+    Ok(others.filter_map(|a| a.host).collect())
+}
+
+/// Whether a first bind of this task on this host is not sent now, since the
+/// host is known to be silent. A task that is listed itself can ask.
+pub(crate) async fn waits_for_host(hub: &dyn Hub, task: &Task, host: &str) -> Result<bool> {
+    let (asks, _) = Asks::read(&BIND, hub).await?;
+    let now = hub.clock().now();
+    let known = |a: &Ask| a.at > now && a.host.as_deref() == Some(host);
+    Ok(asks.asks.iter().all(|a| a.task != *task) && asks.asks.iter().any(known))
 }
 
 /// The tasks of this list whose next try is still to come.

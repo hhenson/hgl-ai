@@ -67,9 +67,19 @@ not known, so the step or the review order stays open and keeps its place, and
 the event goes on with the other tasks. `doc.coordinator.binds` lists the task
 with the reason. A watcher publishes a `bind-again` decision when
 `step_retry_seconds` have passed, which the coordinator consumes to ask once
-more. Until then no event of another task asks for it. The health check
-`open-binds` names each such task and the host that gave no answer, and `why`
-shows each new try.
+more. Until then no event of another task asks for it. A `bound` event of that
+worker takes it up at once. An issue that is opened again waits in the same
+list while the bind of its earlier lifetime has no answer to its void.
+
+A host in that list takes no new task, so a silent bridge does not fill N. If no
+other account can take the task, its `park` says so with the word `hold`. A
+review or a repeated request, whose task has its place, goes to another host if
+one can take it. Else it joins the list with no ask. The binds that wait for one
+host are asked for one at a time: no answer to one moves the others as well.
+Once the host answers, all of them are due, and the room is offered again.
+
+The health check `open-binds` names each such task and the host that gave no
+answer, and `why` shows each new try.
 
 The `park` of a refusal states what the task waits for in `for` (#3886):
 
@@ -77,7 +87,7 @@ The `park` of a refusal states what the task waits for in `for` (#3886):
 | --- | --- |
 | `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
 | `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
-| `hold` | a dispatch hold |
+| `hold` | a dispatch hold, or a host whose bridge gives no answer to a bind |
 | `family` | no account of a family that may review, whatever stands against one |
 | `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
 

@@ -496,7 +496,7 @@ async fn a_silent_bridge_leaves_the_implementor_that_ran_out_for_later() {
     let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
     let end = author_ran_out(&p);
     assert_eq!(
-        with_silence(service(), &p, &ctx, &end, 12).await,
+        with_silence(service(), &p, &ctx, &end, "host-a").await,
         Handled::Done
     );
     assert_eq!(binds(&p).len(), 1);
@@ -512,14 +512,14 @@ async fn a_silent_bridge_leaves_the_implementor_that_ran_out_for_later() {
     // The bind is not due yet, and then it is.
     let early = offer("rules-early");
     assert_eq!(
-        with_silence(service(), &p, &ctx, &early, 12).await,
+        with_silence(service(), &p, &ctx, &early, "host-a").await,
         Handled::Done
     );
     assert_eq!(binds(&p).len(), 1);
     p.clock.advance(chrono::Duration::seconds(300));
     let late = offer("rules-late");
     assert_eq!(
-        with_silence(service(), &p, &ctx, &late, 12).await,
+        with_silence(service(), &p, &ctx, &late, "host-a").await,
         Handled::Done
     );
     assert_eq!(binds(&p).len(), 2);
@@ -538,4 +538,23 @@ async fn a_silent_bridge_leaves_the_implementor_that_ran_out_for_later() {
     assert_eq!(open_binds(&ctx).await.0, Level::Ok);
     assert!(answering.findings().is_empty());
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The event that offers the room makes the pick itself.
+#[tokio::test]
+async fn an_offer_asks_a_silent_bridge_once_for_the_pick_it_makes() {
+    let (p, _, ctx) = writing(&["claude-a"]).await;
+    play(&ctx, &author_ran_out(&p)).await;
+    assert!(binds(&p).is_empty());
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let row = r["mix"].as_array_mut().unwrap().last_mut().unwrap();
+        row["models"][0]["accounts"] = json!(["claude-a", "claude-b"]);
+    })
+    .await;
+    let mut offer = changed(0);
+    offer.env.id = "rules-offer".into();
+    inject(&p, &mut offer);
+    let outcome = with_silence(service(), &p, &ctx, &offer, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(binds(&p).len(), 1);
 }
