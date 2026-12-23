@@ -247,8 +247,11 @@ which only the bridge knows.
 
 ## Instructions
 
-The implementor's prompt says how to ask for a Ready build, for tests and
-for debugging, how the answers come, and what is not available. The text is
+The implementor's prompt says how to ask for a Ready build, how the answers
+come, and what is not available. `note send --kind debug` and `--kind
+write-tests` are refused in the turn with the reason (#4206): no part of the
+farm starts a debugger or a test writer yet, so such an ask would wait for
+nobody. The text is
 in `skills/`, compiled into the program: no home is read or written, and
 v2's skill is not needed. Where the branch has changed one unit since
 `main`, the prompt has the whole command with that unit and its platform.
