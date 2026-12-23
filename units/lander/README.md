@@ -209,7 +209,7 @@ until the journal shows what was saved. Until then the kit asks again every 30 s
 the lander takes other messages. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
-console, Slack or the operator admits the head again, and only for that ask. A push
+owner or the operator admits the head again, and only for that ask. A push
 that leaves the head and a later one that returns to it end this, as they start
 another visit for the coordinator. A landing of the pull request ends it too. A drop of
 another head does not (#3468). `override merge` is

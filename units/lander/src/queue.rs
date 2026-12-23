@@ -181,10 +181,12 @@ fn check_land(fixed: &Value, body: &Value) -> Result<()> {
         fixed["kind"] == "req.lander.land" && fixed["v"] == 1,
         "invalid Land request"
     );
+    // The contract lets owner ask in the place of console and slack. A saved
+    // request can still be from one of those.
     ensure!(
         matches!(
             fixed["sender"].as_str(),
-            Some("coordinator" | "console" | "slack" | "operator")
+            Some("coordinator" | "owner" | "operator" | "console" | "slack")
         ),
         "unauthorized Land sender"
     );
