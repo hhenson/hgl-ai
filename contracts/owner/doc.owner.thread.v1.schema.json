@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
+  "description": "doc.owner.thread.<id>: one question or conversation. Extracted from v2's `Thread`, `Message`, `QOption`, `Answer` and `ThreadState` (crates/owner/src/model.rs), the record of the threads bucket, with their wire names. Added: `relayed` on an answer and a message; and, each optional (#3859), what a question's card shows and what became of the owner's words; and, each optional (#3947), what a thread records for search and decisions. A message whose sender is `operator` is the way out `close`: it states no word of the owner. Key: the thread id.",
   "type": "object",
   "required": ["id", "kind", "title", "state", "seat", "created_at", "updated_at", "seq"],
   "properties": {
@@ -64,7 +64,76 @@
           "outcome": { "description": "Added (#3859): true on a seat's message that says what came of the owner's words; only after the owner has spoken in the thread. There can be several: a card shows the newest.", "type": "boolean" },
           "taken_by": { "description": "Added (#3859): the seat whose turn took the owner's words, written as `seat`. Only on a message of the owner. Absent while their note waits.", "type": "string", "minLength": 1 },
           "taken_at": { "description": "Added (#3859): when that turn took them.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-          "dropped": { "description": "Added (#3859): no seat takes the owner's words: why their note was given up. Never beside `taken_by`.", "type": "string", "minLength": 1 }
+          "dropped": { "description": "Added (#3859): no seat takes the owner's words: why their note was given up. Never beside `taken_by`.", "type": "string", "minLength": 1 },
+          "via": { "description": "Added (#3947): where it was said, from the sender that the hub proved.", "type": "string", "enum": ["page", "slack", "terminal"] },
+          "links": {
+            "description": "Added (#3947): the records that the message rests on.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["to"],
+              "properties": {
+                "to": { "description": "`repo#n`, a commit, a document's name or an address.", "type": "string", "minLength": 1 },
+                "text": { "type": "string" }
+              }
+            }
+          },
+          "unknown": { "description": "Added (#3947): true on a message that says \"I don't know\". It stands in place of a link.", "type": "boolean" },
+          "asks_back": { "description": "Added (#3947): true on a message that asks a question back. It stands in place of a link.", "type": "boolean" },
+          "model": { "description": "Added (#3947): the model that said it.", "type": "string", "minLength": 1 },
+          "left_out": { "description": "Added (#3947): true where pasted text was left out of it.", "type": "boolean" }
+        }
+      }
+    },
+    "projects": { "description": "Added (#3947): the repositories that the thread is about, each once, sorted.", "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$" } },
+    "model": { "description": "Added (#3947): the owner's choice for the thread: the name of a row in the rules' menu of models.", "type": "string", "minLength": 1 },
+    "day": { "description": "Added (#3947): this conversation holds the terminal's words of that day, `YYYY-MM-DD`.", "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "decisions": {
+      "description": "Added (#3947): the owner's decisions in this thread. One that is replaced or struck stays.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "at", "line", "by"],
+        "properties": {
+          "id": { "description": "The decision's id, which a correction and a strike name.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+          "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+          "line": { "description": "The decision in one line.", "type": "string", "minLength": 1, "maxLength": 300, "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$" },
+          "by": { "description": "Who wrote the line: `owner`, `operator` or a seat, as it is written.", "type": "string", "minLength": 1 },
+          "message": { "description": "The id of the owner's message that it rests on.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+          "issue": { "description": "The issue it is about, `repo#n`.", "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$" },
+          "replaces": {
+            "description": "The older decision that this one replaces, with its thread.",
+            "type": "object",
+            "required": ["thread", "id"],
+            "properties": { "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" }, "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" } }
+          },
+          "replaced_by": {
+            "description": "The newer decision that replaces this one, with its thread.",
+            "type": "object",
+            "required": ["thread", "id"],
+            "properties": { "thread": { "type": "string", "pattern": "^[qc]-[0-9a-f]{8}$" }, "id": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" } }
+          },
+          "struck_at": { "description": "When the owner struck it: it does not hold.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
+        }
+      }
+    },
+    "changes": {
+      "description": "Added (#3947): what was done from this thread, from the units' replies and events. Never from a model's sentence.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "at", "kind", "what", "by"],
+        "properties": {
+          "id": { "description": "The change's id, so that it is recorded once.", "type": "string", "pattern": "^[A-Za-z0-9_-]{1,160}$" },
+          "at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+          "kind": { "type": "string", "enum": ["rule", "hold", "task", "comment", "priority", "land", "deploy", "again", "end_run"] },
+          "what": { "description": "The change in one line.", "type": "string", "minLength": 1, "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$" },
+          "by": { "description": "What let it through: the owner's tap, the table of powers, or a command of the operator.", "type": "string", "enum": ["tap", "table", "command"] },
+          "repo": { "type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$" },
+          "issue": { "description": "The issue's number in `repo`.", "type": "integer", "minimum": 1 },
+          "pr": { "description": "The pull request's number in `repo`.", "type": "integer", "minimum": 1 },
+          "key": { "description": "rule, hold: the key of doc.rules.", "type": "string", "minLength": 1 },
+          "revision": { "description": "rule, hold: the revision of doc.rules that has it.", "type": "integer", "minimum": 1 }
         }
       }
     },

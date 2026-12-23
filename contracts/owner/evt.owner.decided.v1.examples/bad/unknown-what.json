@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000028",
+    "kind": "evt.owner.decided",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "owner"
+  },
+  "body": {
+    "id": "dec-3947-0002",
+    "thread": "c-39470001",
+    "what": "replaced",
+    "line": "Release every two weeks.",
+    "by": "seat-a",
+    "issue": "demo#12"
+  }
+}

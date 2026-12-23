@@ -9,7 +9,9 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use tokio::task::JoinHandle;
 
 mod answers;
+mod fences;
 mod labels;
+mod limits;
 mod memory;
 mod orders;
 mod refresh;
@@ -354,9 +356,22 @@ impl Rig {
         self.restarted_on(hub).await
     }
 
-    async fn restarted_on(mut self, hub: Arc<dyn Hub>) -> Self {
+    async fn restarted_on(self, hub: Arc<dyn Hub>) -> Self {
+        let ingress = service_on(hub, &self.world);
+        self.restarted_as(ingress).await
+    }
+
+    /// Start again with these figures.
+    async fn limited(self, figures: Figures) -> Self {
+        let mut ingress = service(&self.bus, &self.world);
+        let service = Arc::get_mut(&mut ingress).unwrap();
+        service.risk = risk::Risk::new(&service.repos, figures.valid().unwrap(), None);
+        self.restarted_as(ingress).await
+    }
+
+    async fn restarted_as(mut self, ingress: Arc<Ingress>) -> Self {
         self.work.abort();
-        self.ingress = service_on(hub, &self.world);
+        self.ingress = ingress;
         risk::load(&self.ingress).await.unwrap();
         self.ingress.reconcile().await.unwrap();
         risk::start(&self.ingress).await.unwrap();

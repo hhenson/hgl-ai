@@ -4,7 +4,7 @@
 //! still decides whether a request is taken. A delivery is acknowledged only once it is
 //! answered: after a stop the hub gives it again.
 use super::due::{Due, Job, Trouble};
-use super::{Ingress, read::backoff, risk};
+use super::{Ingress, risk};
 use futures::stream::{FuturesUnordered, StreamExt};
 use hgl_ai_kit::{
     Answer, Clock, Deliveries, Delivery, Doc, Draft, EventStep, Hub, HubError, Message, NoteInbox,
@@ -136,7 +136,7 @@ async fn finish(ingress: &Ingress, open: Open) {
         }
         match hub.answer(&msg, body.clone()).await {
             Ok(()) => break,
-            Err(HubError::Unreachable { .. }) => backoff(hub).await,
+            Err(HubError::Unreachable { .. }) => ingress.risk.wait(hub).await,
             // As the kit too: one that the hub does not let this unit answer.
             Err(error) => {
                 tracing::warn!(%id, %error, "cannot answer");
@@ -160,7 +160,7 @@ async fn forget(ingress: &Ingress) {
     let keys = loop {
         match hub.doc_keys(risk::REFRESHED).await {
             Ok(keys) => break keys,
-            Err(HubError::Unreachable { .. }) => backoff(hub).await,
+            Err(HubError::Unreachable { .. }) => ingress.risk.wait(hub).await,
             Err(error) => {
                 tracing::warn!(%error, "could not list the kept answers");
                 break Vec::new();
