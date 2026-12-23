@@ -145,6 +145,8 @@ parser = "lines"
 needs = ["tool:git", "tool:cargo"]
 
 # --- test (ci.yml `test`, all three platforms) ---
+# `--no-fail-fast`: cargo else stops at the first test binary with a failure and
+# the summary hides the later ones (hgl-ai#3662).
 # On macOS the release's cpp-macos runs the workspace tests with the
 # dependencies at opt-level=3 (the --config flag); the other platforms keep
 # ci.yml's command. cpp-macos also sets the SDK environment for this step,
@@ -154,8 +156,8 @@ needs = ["tool:git", "tool:cargo"]
 [[step]]
 name = "test"
 on = ["main", "pull-request", "workflow-dispatch"]
-run.default = "cargo test --workspace --locked --message-format=json"
-run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
+run.default = "cargo test --workspace --no-fail-fast --locked --message-format=json"
+run.macos = "cargo test --workspace --no-fail-fast --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
 parallel_safe = true
 memory_per_job_mib = 448
 job_budget_mib = 5376
@@ -168,18 +170,18 @@ parser = "cargo"
 [[step]]
 name = "test-full"
 on = ["nightly", "release"]
-run.windows = "cargo test --workspace --all-features --locked --message-format=json"
+run.windows = "cargo test --workspace --no-fail-fast --all-features --locked --message-format=json"
 run.default = '''
 set -e
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
-cargo test --workspace --locked "$@" --message-format=json
+cargo test --workspace --no-fail-fast --locked "$@" --message-format=json
 '''
 run.macos = '''
 set -e
 set --
 if [ -f crates/hgl_cli/tests/hgraph/gate.txt ]; then set -- --features nightly; fi
-cargo test --workspace --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
+cargo test --workspace --no-fail-fast --locked "$@" --config "profile.dev.package.'*'.opt-level=3" --message-format=json
 '''
 parallel_safe = true
 memory_per_job_mib = 512
