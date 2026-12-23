@@ -11,8 +11,18 @@ work=$(mktemp -d "$out/coordinator.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 dir=$work/units/coordinator
 mkdir -p "$dir/tests"
-cargo build --release --locked --tests --bins --features integration --message-format=json > "$work/messages" ||
-    { cat "$work/messages"; exit 1; }
+# The service is the release build. The tests have Cargo's test profile, as the gate's
+# `cargo test` has: optimised, they would hide a stack overflow (hgl-ai#3833).
+build() {
+    cargo "$@" --locked --message-format=json > "$work/built" || { cat "$work/built"; exit 1; }
+}
+build build --release --bins
+cat "$work/built" > "$work/messages"
+build test --no-run --features integration
+# Cargo also builds the service in that profile. The builder packs each program that
+# is named here, so that one is left out.
+jq -c 'select(.reason != "compiler-artifact" or .executable == null or .profile.test)' \
+    "$work/built" >> "$work/messages"
 cat "$work/messages"
 jq -r 'select(.reason == "compiler-artifact" and .executable != null)
     | [ .target.kind[0], .target.name, .profile.test, .executable ] | @tsv' "$work/messages" |
