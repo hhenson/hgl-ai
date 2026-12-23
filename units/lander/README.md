@@ -190,8 +190,9 @@ coordinator asks for it at this visit of the head: its newest `forward` decision
 rule `contract-read` for the PR and head names the designer and the note. Until the read
 holds, line 1 is `missing` and no gate is asked for. Each check asks all of this again:
 
-- The decision and its `trigger` are of this visit. One that puts an older note on record
-  does not count.
+- The decision is of this visit, and its `trigger` is no earlier than the push that brought
+  the branch back to this head, if it ever left. One that puts an older note on record does
+  not count.
 - The designer is the only one that `doc.rules` names now.
 - That designer's topic of the task sent `evt.roles.done` with the PR, the head, the
   decision's ID as `about.step` and the note's ID as `about.ask`. A helper's completion
@@ -212,7 +213,9 @@ same. An attempt binds these event kinds too then.
 
 **Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
 until it can pack them (#2689), and no role can send the designer's read
-(`units/coordinator/README.md`). With a row, an ask would end or wait for good.
+(`units/coordinator/README.md`). The coordinator's note does not ask for `about.ask` yet
+either, and its own check does without: until both change, a done by the words of that note
+is held here. With a row, an ask would end or wait for good.
 
 ### A review that the settings waive
 

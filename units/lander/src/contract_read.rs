@@ -5,7 +5,7 @@
 //! and sent the done.
 //! The final review has to be asked for after that. The rules are those of
 //! units/coordinator/src/dispatch/routing/contract_read.rs, which asks for it.
-use crate::{evidence::Target, history::READ_RULE, review_facts::Receipt, schema::accepts};
+use crate::{evidence::Target, history::READ_RULE, review_facts::Receipt, schema::accepts, visits};
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Message,
@@ -144,14 +144,16 @@ pub(crate) fn check(
     revoked: impl Fn(&str, u64) -> bool,
 ) -> Result<Read> {
     // The newest: a later request of this visit replaces the earlier. One whose
-    // note went out in an earlier visit can be put on record in this one.
+    // note went out in an earlier visit can be put on record in this one. `after`
+    // cannot show that: the lander can first see a visit later than the coordinator.
+    let returned = visits::returned(originals.iter().copied(), (t.repo, t.pr, t.head));
     let present = || {
         let all = originals.iter().copied();
         all.filter(move |m| m.place.seq > after)
     };
     let asked = present()
         .filter_map(|m| request(m, t))
-        .rfind(|asked| asked.trigger > after);
+        .rfind(|asked| asked.trigger >= returned);
     let asked = asked.context(
         "missing: the coordinator's request for the designer's read of the contract at this head",
     )?;
@@ -645,10 +647,39 @@ mod tests {
     /// the earlier visit is put on record only then.
     #[test]
     fn a_request_of_an_earlier_visit_is_not_one_of_this() {
-        let events = read(&"a".repeat(40));
-        judged(&events, 5).unwrap();
-        let e = judged(&events, 6).unwrap_err().to_string();
-        assert!(e.contains("the coordinator's request"), "{e}");
+        let head = "a".repeat(40);
+        let pushed = |seq: u64, head: &str, push: u64| {
+            let env = json!({"sender":"forge","about":{"repo":"demo","issue":12,"pr":34,
+                "head":head}});
+            let body = json!({"kind":"pull-request-synchronized","push":push});
+            event(seq, "evt.forge.pr", 1, env, body)
+        };
+        for (trigger, holds) in [(2, false), (5, false), (6, true)] {
+            let mut events = read(&head);
+            events[4].body["trigger"] = json!(trigger);
+            events.push(pushed(1, &head, 1));
+            events.push(pushed(3, &"c".repeat(40), 2));
+            events.push(pushed(6, &head, 3));
+            match judged(&events, 6) {
+                Ok(_) => assert!(holds, "{trigger}"),
+                Err(e) => {
+                    let e = e.to_string();
+                    assert!(!holds && e.contains("the coordinator's request"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// The lander asked the receiver of a first visit only after the event that
+    /// the request answers. The coordinator does not ask again.
+    #[test]
+    fn a_request_can_answer_an_event_from_before_the_lander_saw_the_visit() {
+        let mut events = read(&"a".repeat(40));
+        judged(&events, 6).unwrap();
+        events[4].body["trigger"] = json!(3);
+        judged(&events, 6).unwrap();
+        // What was said by then still does not count.
+        judged(&events, 10).unwrap_err();
     }
 
     /// The rules can name another designer, two or none while the gate runs.
