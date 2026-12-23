@@ -370,13 +370,15 @@ pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdin = io::stdin().lock();
     let parsed = parse_process(&args, &mut stdin);
+    // Neither output is locked: a command that serves runs until its process stops, and a
+    // log line of any other thread would wait for the lock all that time (hgl-ai#3740).
     let code = run_parsed(
         cmd,
         &args,
         parsed,
         &mut stdin,
-        &mut stdout().lock(),
-        &mut io::stderr().lock(),
+        &mut stdout(),
+        &mut io::stderr(),
     );
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
