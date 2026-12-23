@@ -1,8 +1,9 @@
 //! The `contracts` command (cmd.checks.contracts.v1): against the base, nothing of a
-//! contract is removed or made stricter inside a major version; an example is never
-//! changed; an addition has an example; a major version's files go only when no
-//! `unit.toml` names it. Without a base only the files are judged: every JSON file under
-//! `contracts/` parses, and each schema has an `ok` and a `bad` example.
+//! contract is removed or made stricter inside a major version, and a closed list of values
+//! gains none; an example is never changed; an addition has an example; a major version's
+//! files go only when no `unit.toml` names it. Without a base only the files are judged:
+//! every JSON file under `contracts/` parses, each schema has an `ok` and a `bad` example,
+//! and an open list is written as one, with an `ok` example of an unknown value.
 //!
 //! Moved from v2 (crates/ci): `ci v3-contracts` (`v3.rs`, `contract_errors`: the files),
 //! the lost/new/kept comparison of `compare_tests::compare` (here over the files of the
@@ -178,6 +179,9 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
             }
         }
     }
+    for (path, schema) in &head_schemas {
+        open_lists(&mut report, head, &head_paths, path, schema)?;
+    }
     let Some(base) = &input.base else {
         report.set("compared", json!(false));
         return Ok(report);
@@ -301,6 +305,51 @@ fn check_with(input: &Input, diff: &Diff) -> Result<Report> {
         }
     }
     Ok(report)
+}
+
+/// Each open list of a schema is written as one, and an `ok` example holds a value that
+/// its description does not name.
+fn open_lists(
+    report: &mut Report,
+    head: &dyn Source,
+    head_paths: &[String],
+    path: &str,
+    schema: &Value,
+) -> Result<()> {
+    let lists = schema::open_lists(schema);
+    if lists.is_empty() {
+        return Ok(());
+    }
+    let id = path.strip_suffix(SCHEMA).unwrap_or(path);
+    let mut examples = Vec::new();
+    for example in head_paths {
+        if classify(example).is_some_and(|(i, kind)| i == id && kind == "ok") {
+            let text = head.read(example)?.unwrap_or_default();
+            // One that does not parse is `not-json`.
+            examples.extend(serde_json::from_str::<Value>(&text).ok());
+        }
+    }
+    for list in lists {
+        let unknown = |v: &Value| {
+            v.as_str()
+                .is_some_and(|v| !list.known.iter().any(|k| k == v))
+        };
+        let shown = examples
+            .iter()
+            .any(|e| schema::values_at(e, &list.at).into_iter().any(unknown));
+        let wrong = match list.wrong {
+            Some(wrong) => wrong,
+            None if !shown => "no ok example has a value that its description does not name",
+            None => continue,
+        };
+        let at = if list.at.is_empty() {
+            "the schema"
+        } else {
+            &list.at
+        };
+        report.push(Finding::new("open-list", path, format!("{at}: {wrong}")));
+    }
+    Ok(())
 }
 
 /// A schema that is in both trees and differs.
@@ -448,6 +497,50 @@ mod tests {
             "{}",
         );
         assert_eq!(rules(nested, None), ["no-example"]);
+    }
+
+    #[test]
+    fn a_closed_list_gains_no_value_inside_a_major_version() {
+        let kind = |values: &str| {
+            contract(&schema(&format!(
+                r#","kind":{{"type":"string","enum":[{values}]}}"#
+            )))
+        };
+        let base = kind(r#""a""#);
+        assert!(rules(base.clone(), Some(base.clone())).is_empty());
+        // Neither an example of the new value nor its absence changes that.
+        let grown = with(
+            kind(r#""a","b""#),
+            &format!("{ID}.examples/ok/two.json"),
+            r#"{"id":"a","kind":"b"}"#,
+        );
+        assert_eq!(rules(grown.clone(), Some(base)), ["closed-list"]);
+        assert!(rules(grown, None).is_empty());
+    }
+
+    #[test]
+    fn an_open_list_has_an_example_of_an_unknown_value() {
+        let open = |rest: &str| {
+            contract(&schema(&format!(
+                r#","kind":{{"type":"string",{rest}"description":"Open list: `a`; a reader takes any other as \"other\"."}}"#
+            )))
+        };
+        let list = open(r#""pattern":"^[a-z]+$","#);
+        let two = format!("{ID}.examples/ok/two.json");
+        assert_eq!(rules(list.clone(), None), ["open-list"]);
+        let known = with(list.clone(), &two, r#"{"id":"a","kind":"a"}"#);
+        assert_eq!(rules(known, None), ["open-list"]);
+        let bad = format!("{ID}.examples/bad/two.json");
+        let refused = with(list.clone(), &bad, r#"{"id":"a","kind":"b"}"#);
+        assert_eq!(rules(refused, None), ["open-list"]);
+        let shown = with(list, &two, r#"{"env":{},"body":{"id":"a","kind":"b"}}"#);
+        assert!(rules(shown, None).is_empty());
+        let closed = with(
+            open(r#""enum":["a","b"],"#),
+            &two,
+            r#"{"id":"a","kind":"b"}"#,
+        );
+        assert_eq!(rules(closed, None), ["open-list"]);
     }
 
     #[test]
