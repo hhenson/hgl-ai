@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "req-3964-0216",
+    "kind": "req.owner.answer",
+    "v": 2,
+    "time": "20261223T160100Z",
+    "sender": "console",
+    "until": "20261223T160600Z"
+  },
+  "body": {
+    "type": "accept",
+    "id": "c-39640001",
+    "proposal": "prop-3964-land",
+    "user": "github:owner-login",
+    "session": "a session"
+  }
+}

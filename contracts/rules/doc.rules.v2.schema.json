@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`.",
+  "description": "doc.rules: key `rules` of the bucket doc_rules, one document; its revision is the bucket's. Each section is the v2 value it names, which v2 keeps in separate hub keys or in the fleet and host files. Every section is optional. Added (#2445, #2452, decision 15; hgl-ai#2448): tasks_in_hand (N), accounts with their limits, mix, context, timeline_kept, a hold's `covers`, a control seat's `account`, the designer role, and the stall rows handover, unbound_work, bound_after_task and round_end_owed. Added (hgl-ai#3953): deputy; (hgl-ai#3964): powers; (hgl-ai#3983): ways and wakes. v2 (hgl-ai#2448; the designer's ruling, PR #2478 comment 88713): a seat row gains a v3 arm and the role designer, so the document takes the next major number. doc.rules.v1 stays unchanged beside it, as kit code and a file.unit.v1 example name it; both describe the one document `rules`.",
   "properties": {
     "dispatch_hold": {
       "type": "object",
@@ -2801,6 +2801,197 @@
         "host",
         "models",
         "default"
+      ]
+    },
+    "powers": {
+      "type": "object",
+      "description": "Added (hgl-ai#3964; page 9, one gate): what the deputy may have done, by act: `task`, `pass`, `decision`, `priority`, `rule`, `way`, `again`, `end_run`, `land`, `deploy`, as evt.roles.proposed names them. Unit owner reads it for each proposal. An act with no row is never done, and with no section none is. What always waits for the owner's tap (page 9, \"Fixed in code\") does so whatever a row says. Only the owner, after a tap, and the operator set it.",
+      "additionalProperties": {
+        "type": "object",
+        "description": "One act: `at_once`, on the owner's `tap`, or `never`. At once, `deputy.limits` still holds.",
+        "properties": {
+          "asked": {
+            "type": "string",
+            "enum": [
+              "at_once",
+              "tap",
+              "never"
+            ],
+            "description": "Where the note that started the turn carried the owner's words."
+          },
+          "alone": {
+            "type": "string",
+            "enum": [
+              "at_once",
+              "tap",
+              "never"
+            ],
+            "description": "In every other case."
+          }
+        },
+        "required": [
+          "asked",
+          "alone"
+        ]
+      }
+    },
+    "ways": {
+      "type": "object",
+      "description": "Added (hgl-ai#3983; page 9, what it remembers): the owner's ways of working, by an id. A turn of a role loads the lines that are for it whole, after the base layers and before the topic. At most 60, which rules checks. Only the owner, after a tap, and the operator set them.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "description": "The way of working, in one line.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+          },
+          "roles": {
+            "description": "The roles that it is for, at least one; `all` is every role that writes to the owner.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "controller",
+                "architect",
+                "triage",
+                "implementor",
+                "reviewer",
+                "debugger",
+                "test-writer",
+                "pin-updater",
+                "screen",
+                "designer",
+                "deputy",
+                "all"
+              ]
+            },
+            "oneOf": [
+              {
+                "const": [],
+                "description": "Refused: an empty list is both this branch and the next, so it matches two of the oneOf. A line for no role is never loaded."
+              },
+              {
+                "type": "array",
+                "description": "A list with at least one item."
+              }
+            ]
+          },
+          "thread": {
+            "description": "The thread where the owner said it.",
+            "type": "string",
+            "pattern": "^[qc]-[0-9a-f]{8}$"
+          },
+          "at": {
+            "description": "When the owner said it.",
+            "type": "string",
+            "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+          }
+        },
+        "required": [
+          "text",
+          "roles"
+        ]
+      }
+    },
+    "wakes": {
+      "type": "object",
+      "description": "Added (hgl-ai#3983; page 9, what wakes it): the events that wake the deputy. Absent: only the owner's message does. Only the owner, after a tap, and the operator set it.",
+      "properties": {
+        "rows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "event": {
+                "type": "string",
+                "pattern": "^evt\\.[a-z][a-z0-9-]*\\.[a-z][a-z0-9_.-]*$",
+                "description": "The event's kind."
+              },
+              "when": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "description": "As in `urgent`: body fields and the values that match; every field must match one of its values. Absent: every such event."
+              },
+              "stage": {
+                "description": "count: the event is counted and starts nothing. beside: it wakes the deputy, and goes to the owner as without this row. instead: it waits `minutes` for the deputy's message, and then goes out under it; without one it goes out as it is. An event that is a p1 question never waits.",
+                "type": "string",
+                "enum": [
+                  "count",
+                  "beside",
+                  "instead"
+                ]
+              },
+              "minutes": {
+                "description": "instead: how long the event waits for the deputy.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "per_day": {
+                "description": "beside, instead: how many wakes a day this row may start, by the day in UTC. Past it, the events go out as without this row.",
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "event",
+              "stage"
+            ],
+            "oneOf": [
+              {
+                "properties": {
+                  "stage": {
+                    "const": "count"
+                  },
+                  "minutes": {
+                    "enum": [],
+                    "description": "Absent: only `instead` waits."
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "stage": {
+                    "const": "beside"
+                  },
+                  "minutes": {
+                    "enum": [],
+                    "description": "Absent: only `instead` waits."
+                  }
+                },
+                "required": [
+                  "per_day"
+                ]
+              },
+              {
+                "properties": {
+                  "stage": {
+                    "const": "instead"
+                  }
+                },
+                "required": [
+                  "minutes",
+                  "per_day"
+                ]
+              }
+            ]
+          }
+        },
+        "gather_minutes": {
+          "description": "Events of one subject within so many minutes are one wake. Absent: 5.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "rows"
       ]
     }
   }

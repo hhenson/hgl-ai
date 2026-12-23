@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "evt-3964-0021",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-task-with-the-request-of-a-rule",
+    "act": "task",
+    "request": {
+      "kind": "req.rules.set",
+      "body": {
+        "key": "tasks_in_hand",
+        "value": 8,
+        "reason": "More tasks at once.",
+        "by": "deputy",
+        "thread": "c-39640001"
+      }
+    },
+    "sentence": "File a task: the builder keeps its log after a restart.",
+    "note": "note-3964-0001"
+  }
+}

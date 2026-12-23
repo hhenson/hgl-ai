@@ -155,8 +155,9 @@ impl Gate {
     }
 }
 
-// units/forge/src/adaptor/ready.rs, Assignment::owns. The owner supplies
-// exact filenames and directory prefixes for the bound task.
+// Matched as in units/forge/src/adaptor/ready.rs, Assignment::owns. The scope is the
+// unit that the gate was chosen for, as exact filenames and directory prefixes. No
+// assignment names paths. What the task's labels allow is Forge's check at Ready.
 fn clean_path(path: &str) -> bool {
     !path.contains('\\')
         && !path.chars().any(char::is_control)
@@ -239,7 +240,7 @@ impl Remotes {
     }
 
     /// Call inside the repository lease, after staging the merge.
-    /// Supply the bound task's scope and unfiltered EVT history. Read the
+    /// Supply the scope of the gate's unit and unfiltered EVT history. Read the
     /// current EVT position independently from the source after checking Git.
     /// Reopen the root-owned file each time, including the final dispatch check.
     /// The Git mark detects takeover and does not grant the lease. `risk` is

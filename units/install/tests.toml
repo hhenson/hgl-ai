@@ -4,6 +4,10 @@
 repo = "hgl-ai"
 unit = "install"
 
+# `pairs::` runs from a checkout alone, by `sh ci/v3-gate.sh --integration install`: it has a
+# user manager in rootless Podman, which cannot start in a step (hgl-ai#3921), and the
+# helper of units/deploy.
+
 # No real time, no process, no hub.
 [[step]]
 name = "unit"
@@ -19,7 +23,7 @@ time = "10m"
 
 [[step]]
 name = "integration"
-run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept::"
+run = "cd units/install && tests/unit fixtures:: requests::tests exec_input backup_copies --skip worker::fixtures && HGL_INSTALL_TEST_BINARY=./hgl-ai-install tests/integration --skip kept:: --skip pairs::"
 needs = ["step:contracts", "tool:nats-server", "tool:sqlite3", "tool:git"]
 time = "20m"
 

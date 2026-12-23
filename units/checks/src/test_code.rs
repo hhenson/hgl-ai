@@ -1,0 +1,262 @@
+//! Which of v3's Rust code only tests compile, for `test-sleeps`. From v2:
+//! `crates/ci/src/test_sleeps.rs` (`test_spans`, `test_code`), `test_time.rs` (the `cfg`
+//! predicates and the module walk) and `rust_source.rs` (`module_dir`, `module_decls`,
+//! `path_attr`), with v3's test feature `integration` and its test directories, and
+//! reading the files that it is given in place of a checkout.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+};
+
+use regex::Captures;
+
+use crate::rust_source::{
+    Span, cfg_predicate, cfg_spans_in, matching_delimiter, predicate_args, re, retain_spans,
+    rust_construct_end, skip_space, split_predicates, strip_comments,
+};
+
+/// The `target_os` values the units support; both are `unix`.
+const PLATFORMS: &[&str] = &["linux", "macos"];
+/// The features that only a test build turns on: v3's, and two that copied code names.
+const FEATURES: [&str; 3] = ["integration", "integration-tests", "test-util"];
+
+fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
+    let expression = expression.trim();
+    if expression == "test" {
+        return test;
+    }
+    if let Some(feature) = re!(r#"^feature\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return features.contains(&&feature[1]);
+    }
+    if expression == "unix" {
+        return true;
+    }
+    if let Some(family) = re!(r#"^target_family\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return &family[1] == "unix";
+    }
+    if let Some(target) = re!(r#"^target_os\s*=\s*"([^"]*)"$"#).captures(expression) {
+        return &target[1] == os;
+    }
+    let Some(call) = re!(r"^(not|all|any)\s*\(").captures(expression) else {
+        return false;
+    };
+    let Some(args) = predicate_args(expression, &call) else {
+        return false;
+    };
+    let mut parts = split_predicates(args).into_iter();
+    match &call[1] {
+        "not" => parts
+            .next()
+            .is_some_and(|part| !holds(part, test, features, os)),
+        "all" => parts.all(|part| holds(part, test, features, os)),
+        _ => parts.any(|part| holds(part, test, features, os)),
+    }
+}
+
+/// Whether the predicate needs `test` or a test feature, whatever its other
+/// conditions (a target, say) turn out to be.
+fn requires_test(expression: &str) -> bool {
+    let expression = expression.trim();
+    if expression == "test"
+        || re!(r#"^feature\s*=\s*"(?:integration|integration-tests|test-util)"$"#)
+            .is_match(expression)
+    {
+        return true;
+    }
+    let Some(call) = re!(r"^(all|any)\s*\(").captures(expression) else {
+        return false;
+    };
+    let Some(args) = predicate_args(expression, &call) else {
+        return false;
+    };
+    let mut parts = split_predicates(args).into_iter();
+    if &call[1] == "all" {
+        parts.any(requires_test)
+    } else {
+        parts.all(requires_test)
+    }
+}
+
+/// Whether the item is test code: it needs a test configuration, or some platform
+/// compiles it only in one.
+fn test_gated(expression: &str) -> bool {
+    requires_test(expression)
+        || PLATFORMS.iter().any(|os| {
+            !holds(expression, false, &[], os)
+                && [&FEATURES[..0], &FEATURES[..]].iter().any(|features| {
+                    holds(expression, true, features, os) || holds(expression, false, features, os)
+                })
+        })
+}
+
+/// Whether a leading `#![cfg(...)]` puts the whole file in a test build. `code` has
+/// comments and literals blanked; `text` keeps the literals at the same offsets.
+fn test_file(code: &str, text: &str) -> bool {
+    let mut pos = skip_space(code, 0);
+    while let Some(attr) = re!(r"^#\s*!\s*\[").find(&code[pos..]) {
+        let bracket = pos + attr.end() - 1;
+        let Some(end) = matching_delimiter(code, bracket, b'[', b']') else {
+            break;
+        };
+        if let Some(cfg) = re!(r"^\s*cfg\s*\(").find(&code[bracket + 1..end]) {
+            let opening = bracket + cfg.end();
+            if matching_delimiter(code, opening, b'(', b')')
+                .is_some_and(|closing| test_gated(cfg_predicate(&text[opening + 1..closing])))
+            {
+                return true;
+            }
+        }
+        pos = skip_space(code, end + 1);
+    }
+    false
+}
+
+/// Items of a production file that only tests compile.
+fn test_spans(code: &str, text: &str) -> Vec<Span> {
+    let mut spans = cfg_spans_in(code, text, test_gated);
+    spans.extend(
+        re!(r"(?m)^[ \t]*#\s*\[\s*(?:tokio\s*::\s*)?test\b")
+            .find_iter(code)
+            .filter_map(|attr| {
+                let bracket = attr.start() + attr.as_str().find('[')?;
+                let end = matching_delimiter(code, bracket, b'[', b']')? + 1;
+                Some((attr.start(), rust_construct_end(code, end)?))
+            }),
+    );
+    spans
+}
+
+/// A target's `tests/` and `benches/`, and the kit's shared test support.
+fn test_directory(path: &str) -> bool {
+    re!(r"^(?:units/[^/]+|kit)/(?:tests|benches)/|^kit/src/testing(?:/|\.rs$)").is_match(path)
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn normalize_join(base: &str, path: &str) -> String {
+    let mut result = PathBuf::new();
+    for part in Path::new(base).join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            _ => result.push(part),
+        }
+    }
+    result
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn module_dir(path: &str) -> &str {
+    let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+    if matches!(name, "lib.rs" | "main.rs" | "mod.rs") || directory.ends_with("/bin") {
+        directory
+    } else {
+        path.strip_suffix(".rs").unwrap_or(path)
+    }
+}
+
+fn module_decls(text: &str) -> impl Iterator<Item = Captures<'_>> {
+    re!(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;").captures_iter(text)
+}
+
+fn preceding_line(text: &str, offset: usize) -> &str {
+    let start = text[..offset].rfind('\n').map_or(0, |at| at + 1);
+    text[..start].trim_end().rsplit('\n').next().unwrap_or("")
+}
+
+fn path_attr(line: &str) -> Option<&str> {
+    re!(r#"#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]\s*$"#)
+        .captures(line)
+        .and_then(|attr| attr.get(1))
+        .map(|path| path.as_str())
+}
+
+fn inline_modules(raw: &str) -> Vec<(usize, usize, String)> {
+    let (_, code) = strip_comments(raw);
+    re!(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{")
+        .captures_iter(&code)
+        .filter_map(|m| {
+            let attr = m.get(0)?;
+            let opening = attr.end() - 1;
+            let closing = matching_delimiter(&code, opening, b'{', b'}')?;
+            let segment = path_attr(preceding_line(raw, attr.start())).unwrap_or(&m[1]);
+            Some((opening, closing, segment.to_owned()))
+        })
+        .collect()
+}
+
+/// The files that `text`, a file's test code, declares as modules.
+fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
+    let binary = re!(r"^(?:units/[^/]+|kit)/tests/[^/]+\.rs$").is_match(path);
+    let base = if binary {
+        parent(path)
+    } else {
+        module_dir(path)
+    };
+    let inline = inline_modules(raw);
+    let mut candidates = Vec::new();
+    for m in module_decls(text) {
+        let offset = m.get(0).map_or(0, |m| m.start());
+        let enclosed = inline
+            .iter()
+            .filter(|(start, end, _)| *start < offset && offset < *end)
+            .map(|(_, _, segment)| segment.as_str())
+            .collect::<Vec<_>>();
+        let mod_base = if enclosed.is_empty() {
+            base.to_owned()
+        } else {
+            normalize_join(base, &enclosed.join("/"))
+        };
+        if let Some(attr) = path_attr(preceding_line(text, offset)) {
+            let directory = if enclosed.is_empty() {
+                parent(path)
+            } else {
+                &mod_base
+            };
+            candidates.push(normalize_join(directory, attr));
+        } else {
+            let name = &m[1];
+            candidates.extend([
+                normalize_join(&mod_base, &format!("{name}.rs")),
+                normalize_join(&mod_base, &format!("{name}/mod.rs")),
+            ]);
+        }
+    }
+    candidates
+}
+
+/// Each file with test code, cut to that code; its lines stay where they were. Test
+/// directories and modules declared by test code count whole.
+pub fn test_code(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut whole = Vec::new();
+    for (path, raw) in files {
+        let (text, code) = strip_comments(raw);
+        if test_directory(path) || test_file(&code, &text) {
+            whole.push(path.clone());
+            continue;
+        }
+        let test = retain_spans(raw, test_spans(&code, &text));
+        if !test.trim().is_empty() {
+            whole.extend(test_modules(path, &test, raw));
+            found.insert(path.clone(), test);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(path) = whole.pop() {
+        let Some(raw) = files.get(&path) else {
+            continue;
+        };
+        if seen.insert(path.clone()) {
+            whole.extend(test_modules(&path, raw, raw));
+            found.insert(path, raw.clone());
+        }
+    }
+    found
+}

@@ -269,6 +269,20 @@ the flight. Its versions and health conditions then go too.
 `service` boolean. Install provisions the initial image and journal, fixed
 helpers and narrow sudo grants. The agent never takes a path from an order.
 
+Under `Type=notify` the agent sends `READY=1` once, after the first save of its
+host report. One that cannot connect or read a helper is never ready.
+
+The agent reads its units at its start. One that is no longer in
+`[deploy.agent.units]` loses its installed and prior version in the report. Its
+journal and its failed builds stay. Until it comes back, deploy treats it as a
+unit that this host never had: it gives no order for it, and does not count the
+contracts that it provides. When it comes back, the agent reads its version from
+the helper, as at the first start, so any version can have been installed
+meanwhile. Take a unit out only while no order for it is under way. If its order
+has begun or is `broken`, the record stays as it is. An order that the agent had
+not taken yet is ended with `hgl-ai deploy override end`. While the unit stays in the
+settings, a helper that reports another version than the record is an error.
+
 The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 `deploy_user`, `binary`, `stage` and optionally `manager` and `hands_over`, one key and value

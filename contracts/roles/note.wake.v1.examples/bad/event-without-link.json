@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "note-3983-0007",
+    "kind": "note.wake",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "notifier",
+    "to": "deputy"
+  },
+  "body": {
+    "event": {
+      "kind": "evt.deploy.rolled_back",
+      "id": "evt-3983-0001",
+      "title": "The owner unit was rolled back on host-a"
+    },
+    "stage": "beside"
+  }
+}

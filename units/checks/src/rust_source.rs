@@ -1,8 +1,9 @@
-//! Masking Rust test code, for the literals rule. v2's `crates/ci/src/rust_source.rs`:
-//! `mask_rust_tests`, `strip_comments`, `cfg_spans` and `mask`, moved with what they
-//! call. Masks retain newlines and byte offsets, so a finding keeps its line. Not carried:
-//! `retain_spans`, `string_literals`, the module walk (`production_files` and its helpers)
-//! and `crate_of`, which v2's other ratchets use.
+//! Masking Rust code, for the literals and `test-sleeps` rules. v2's
+//! `crates/ci/src/rust_source.rs`: `mask_rust_tests`, `strip_comments`, `cfg_spans`,
+//! `mask`, `retain_spans` and `string_literals`, moved with what they call. Masks retain
+//! newlines and byte offsets, so a finding keeps its line. Not carried: the module walk
+//! (`production_files`; `test_code.rs` has what it needs of it) and `crate_of`, which v2's
+//! other ratchets use.
 
 use regex::Captures;
 
@@ -34,6 +35,20 @@ pub fn mask(text: &str, spans: &[Span]) -> String {
     for &(start, end) in spans {
         blank(&mut bytes[start..end]);
     }
+    masked_string(bytes)
+}
+
+pub fn retain_spans(text: &str, mut spans: Vec<Span>) -> String {
+    spans.sort_unstable();
+    let mut bytes = text.as_bytes().to_vec();
+    let mut kept_end = 0;
+    for (start, end) in spans {
+        if start > kept_end {
+            blank(&mut bytes[kept_end..start]);
+        }
+        kept_end = kept_end.max(end);
+    }
+    blank(&mut bytes[kept_end..]);
     masked_string(bytes)
 }
 
@@ -138,6 +153,64 @@ pub fn strip_comments(text: &str) -> (String, String) {
         }
     }
     (masked_string(no_comments), masked_string(code))
+}
+
+/// Each string literal as its offset and the text it denotes.
+pub fn string_literals(text: &str) -> Vec<(usize, String)> {
+    comments_and_literals(text)
+        .into_iter()
+        .filter(|&(_, _, comment)| !comment)
+        .filter_map(|(start, end, _)| {
+            let literal = &text[start..end];
+            let opening = literal.find('"')?;
+            let prefix = &literal[..opening];
+            // A character literal such as `'"'` has a quote before its `"`.
+            if prefix.contains('\'') {
+                return None;
+            }
+            let body = &literal[opening + 1..];
+            let hashes = prefix.matches('#').count();
+            let body = body
+                .get(..body.len().checked_sub(hashes + 1)?)
+                .unwrap_or(body);
+            Some((
+                start,
+                if prefix.contains('r') {
+                    body.to_owned()
+                } else {
+                    unescape(body)
+                },
+            ))
+        })
+        .collect()
+}
+
+fn unescape(body: &str) -> String {
+    let mut text = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'r') => text.push('\n'),
+            Some('t') => text.push('\t'),
+            // A continued line drops the break and the next line's indentation.
+            Some('\n') => while chars.next_if(|c| c.is_whitespace()).is_some() {},
+            Some(other @ ('"' | '\'' | '\\')) => text.push(other),
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                text.push(u8::from_str_radix(&hex, 16).map_or('\0', char::from));
+            }
+            Some('u') => {
+                chars.by_ref().take_while(|&c| c != '}').for_each(drop);
+                text.push('\0');
+            }
+            _ => text.push('\0'),
+        }
+    }
+    text
 }
 
 pub fn matching_delimiter(code: &str, start: usize, opening: u8, closing: u8) -> Option<usize> {

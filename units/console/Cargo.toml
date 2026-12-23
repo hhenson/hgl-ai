@@ -41,6 +41,7 @@ webauthn-rs = "0.6.2"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "test-util"] }
+tracing-subscriber = "0.3"
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 
 [build-dependencies]

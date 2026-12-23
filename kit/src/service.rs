@@ -37,6 +37,7 @@ mod alive;
 mod ready;
 
 pub(crate) use ready::take_socket;
+pub use ready::tell_ready;
 
 /// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
 pub const BUILD_COMMIT: Option<&str> = {

@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "evt-3964-0003",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-rule",
+    "act": "rule",
+    "request": {
+      "kind": "req.rules.set",
+      "body": {
+        "key": "tasks_in_hand",
+        "value": 8,
+        "reason": "More tasks at once.",
+        "by": "deputy",
+        "thread": "c-39640001"
+      }
+    },
+    "sentence": "Work on eight tasks at once, until now six.",
+    "note": "note-3964-0001"
+  }
+}

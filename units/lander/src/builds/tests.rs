@@ -15,6 +15,16 @@ macro_rules! fixture {
     };
 }
 
+/// The contract's row of a step that the landed recipe leaves out, as step `name`.
+fn left_out(name: &str) -> Value {
+    let build =
+        fixture!("builder/doc.builder.build.v2.examples/ok/gate-step-left-out-by-landed-recipe");
+    let mut rows = build["steps"].as_array().unwrap().iter();
+    let mut row = rows.find(|r| r["status"] == "skipped").unwrap().clone();
+    row["name"] = json!(name);
+    row
+}
+
 // A gate restating a worker's Ready build and its release tests on the same tree.
 struct Gate {
     unit: &'static str,
@@ -425,10 +435,7 @@ async fn only_full_steps_and_explained_omissions_prove_a_gate() {
                 build,
                 json!({"status":"skipped","trigger_skip":"main-only"}),
             ),
-            (
-                build,
-                json!({"status":"skipped","reason":"left out by the landed recipe"}),
-            ),
+            (build, left_out("compile")),
             (false, json!({"status":"skipped","selection":"unrelated"})),
             (
                 false,
@@ -466,7 +473,7 @@ async fn only_full_steps_and_explained_omissions_prove_a_gate() {
 async fn a_reused_release_run_must_execute_every_test_step() {
     for skip in [
         json!({"name":"integration","status":"skipped","trigger_skip":"main-only"}),
-        json!({"name":"integration","status":"skipped","reason":"left out by the landed recipe"}),
+        left_out("integration"),
     ] {
         let mut g = Gate::new();
         for d in [&mut g.tested, &mut g.run, &mut g.verdict.body] {
@@ -493,7 +500,7 @@ async fn reuse_cannot_rewrite_why_a_step_ran_or_was_skipped() {
     for row in [
         json!({"name":"pack","status":"skipped","selection":"unrelated"}),
         json!({"name":"pack","status":"skipped","trigger_skip":"release-only"}),
-        json!({"name":"pack","status":"skipped","reason":"left out by the landed recipe"}),
+        left_out("pack"),
     ] {
         let mut g = Gate::new();
         g.maker["steps"][2] = row;

@@ -1,0 +1,31 @@
+{
+  "id": "c-39640001",
+  "kind": "conversation",
+  "title": "What to do next",
+  "state": "open",
+  "seat": "deputy",
+  "created_at": "20261223T160000Z",
+  "updated_at": "20261223T160300Z",
+  "seq": 120,
+  "messages": [
+    {
+      "id": "req-3964-0001",
+      "sender": "owner",
+      "user": "github:owner-login",
+      "at": "20261223T160000Z",
+      "body": "A release every two weeks. And ask whether a date has a time zone.",
+      "via": "page"
+    }
+  ],
+  "proposals": [
+    {
+      "id": "prop-3964-x",
+      "at": "20261223T160100Z",
+      "act": "pass",
+      "sentence": "Ask the architect whether a date has a time zone.",
+      "to": "architect",
+      "note": "note-3964-0001",
+      "state": "waiting"
+    }
+  ]
+}

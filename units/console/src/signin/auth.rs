@@ -39,6 +39,8 @@ use crate::settings::{Live, Settings};
 pub const SESSION_COOKIE: &str = "hgl_v3_session";
 pub const FLOW_COOKIE: &str = "hgl_v3_flow";
 pub const LOGIN_COOKIE: &str = "hgl_v3_login";
+/// All that the console sets and reads.
+pub const OWN_COOKIES: [&str; 3] = [SESSION_COOKIE, FLOW_COOKIE, LOGIN_COOKIE];
 
 /// The name under which [`Auth::page_key`] is computed. No cookie has it.
 const PAGE_KEY_MAC: &str = "hgl_v3_page_key";

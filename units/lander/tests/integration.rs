@@ -1008,6 +1008,9 @@ async fn changed_evidence_after_save_requires_reconciliation_without_a_push() ->
 #[path = "integration/independence.rs"]
 mod independence;
 
+#[path = "integration/waiver.rs"]
+mod waiver;
+
 #[tokio::test]
 async fn only_a_current_zero_from_forge_clears_blocking_threads() -> Result<()> {
     let (hub, _) = MemoryHub::scripted();
