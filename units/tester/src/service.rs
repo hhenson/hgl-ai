@@ -16,6 +16,10 @@ const PREFIX: &str = "doc.tester.run.";
 // The run includes the original ask and about, which publication strips.
 const RUN_LIMIT: usize = hgl_ai_kit::hub::nats::MAX_MESSAGE_BYTES - (64 << 10);
 
+/// What a row keeps in a result that is too large: the outcome, and the word
+/// of the build's plan, which readers compare with it.
+const KEPT: [&str; 5] = ["name", "status", "flaky", "selection", "trigger_skip"];
+
 fn fit_result(run: &mut Value) -> Result<()> {
     if serde_json::to_vec(run)?.len() <= RUN_LIMIT {
         return Ok(());
@@ -24,7 +28,7 @@ fn fit_result(run: &mut Value) -> Result<()> {
     if let Some(rows) = run["steps"].as_array_mut() {
         for row in rows {
             if let Some(row) = row.as_object_mut() {
-                row.retain(|k, _| matches!(k.as_str(), "name" | "status" | "flaky"));
+                row.retain(|k, _| KEPT.contains(&k.as_str()));
             }
         }
     }
@@ -771,6 +775,11 @@ impl Worker {
         );
         crate::asker::check_build(r, &b)?;
         ensure!(b["replaced"].is_null(), "build replaced");
+        // `full` is from the event, and the steps that run are from the record.
+        ensure!(
+            r["kind"] != "release" || r["full"].is_null() || r["full"] == plan::full(r, &b),
+            "build leaves out other steps than its event says"
+        );
         if r["kind"] == "release" && r["purpose"] != "nightly" {
             let name = crate::admit::identity(r, &b)?;
             d = advance(h.as_ref(), id, |r| r["fingerprint"] = name.clone().into()).await?;
@@ -1353,7 +1362,10 @@ mod tests {
     #[test]
     fn encoded_size_limit_keeps_all_suite_outcomes() {
         let rows = (0..4000)
-            .map(|i| json!({"name":format!("suite-{i}"),"status":"fail","reason":"x".repeat(300)}))
+            .map(|i| {
+                json!({"name":format!("suite-{i}"),"status":"skipped","selection":"unrelated",
+                "reason":"x".repeat(300)})
+            })
             .collect::<Vec<_>>();
         let mut run = json!({"steps":rows,"status":"fail"});
         assert!(serde_json::to_vec(&run).unwrap().len() > RUN_LIMIT);
@@ -1362,7 +1374,7 @@ mod tests {
         assert_eq!(run["steps"].as_array().unwrap().len(), 4000);
         assert_eq!(
             run["steps"][3999],
-            json!({"name":"suite-3999","status":"fail"})
+            json!({"name":"suite-3999","status":"skipped","selection":"unrelated"})
         );
     }
 

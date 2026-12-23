@@ -10,6 +10,7 @@ mod converge;
 mod errors;
 mod lineage;
 mod overrides;
+mod planned;
 mod progress;
 mod rehearsals;
 mod replay;

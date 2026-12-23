@@ -36,11 +36,33 @@ pub fn times(v: &Value) -> Result<u32> {
         .context("invalid test count")
 }
 
+/// The plan that a release run of `b` follows. The builder makes one only for a
+/// gate or Ready build of a whole repository. Every other run has its own scope.
+pub fn test_plan<'a>(r: &Value, b: &'a Value) -> Option<&'a Value> {
+    let whole = r["kind"] == "release" && r["worktree_trigger"] != "nightly";
+    let planned =
+        b["unit"] == "repository" && matches!(b["purpose"].as_str(), Some("gate" | "ready"));
+    b.get("test_plan")
+        .filter(|plan| whole && planned && !plan.is_null())
+}
+
+/// Whether nothing but its `on` leaves a step out of this run, as v2's
+/// `ran_full`: no omission from the build, and no path in its plan.
+pub fn full(r: &Value, b: &Value) -> bool {
+    let rows = test_plan(r, b).and_then(Value::as_array);
+    r["kind"] == "release"
+        && b["without"].is_null()
+        && rows
+            .into_iter()
+            .flatten()
+            .all(|row| row["selection"].is_null())
+}
+
 fn initial(h: &dyn Hub, host: &str, id: &str, kind: &str, asked: Value, b: &Value) -> Value {
     let mut r = json!({"v":1,"id":id,"kind":kind,"repo":b["repo"],"host":host,"arch":b["arch"],
         "platform":b["platform"],"executor":"local","started_at":utc_stamp(h.clock().now()),
         "log_dir":"","steps":[],"status":"queued","asked":asked,"build":b["id"],"builder":b["host"],
-        "unit":b["unit"],"purpose":b["purpose"],"full":kind=="release" && b["without"].is_null()});
+        "unit":b["unit"],"purpose":b["purpose"]});
     for k in ["head", "base_sha", "tree", "for"] {
         if !b[k].is_null() {
             r[k] = b[k].clone()
@@ -108,6 +130,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
             r[k] = v.clone()
         }
     }
+    r["full"] = full(&r, b).into();
     if let Some(a) = &m.env.about {
         r["about"] = json!(a)
     }
@@ -165,6 +188,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
             r[k] = v.clone()
         }
     }
+    r["full"] = full(&r, &b).into();
     selectors(&r)?;
     crate::asker::of(&r)?;
     Ok(r)
@@ -264,5 +288,45 @@ fn a_retry_changes_delivery_but_not_the_ask() {
         let mut changed = next.clone();
         changed["request"][part][key] = "other".into();
         assert!(!same_ask(&first, &changed));
+    }
+}
+
+#[test]
+fn only_a_path_in_the_plan_of_a_whole_repository_makes_a_run_less_than_full() {
+    let run = |kind: &str, trigger: &str| json!({"kind":kind,"worktree_trigger":trigger});
+    let build = |unit: &str, purpose: &str, word: Value| {
+        let mut row = json!({"name":"docs"});
+        if let Some(word) = word.as_object() {
+            row.as_object_mut().unwrap().extend(word.clone());
+        }
+        json!({"unit":unit,"purpose":purpose,"test_plan":[{"name":"test"}, row]})
+    };
+    let path = || json!({"selection":"unrelated"});
+    let on = json!({"trigger_skip":"trigger-mismatch"});
+    let release = run("release", "full");
+    for purpose in ["gate", "ready"] {
+        assert!(!full(&release, &build("repository", purpose, path())));
+        assert!(full(&release, &build("repository", purpose, on.clone())));
+        assert!(full(&release, &build("repository", purpose, Value::Null)));
+    }
+    // No plan is followed here, so none makes the run less than full.
+    for (r, unit, purpose) in [
+        (&release, "builder", "gate"),
+        (&release, "repository", "artifact"),
+        (&run("release", "nightly"), "repository", "gate"),
+    ] {
+        let b = build(unit, purpose, path());
+        assert!(
+            test_plan(r, &b).is_none() && full(r, &b),
+            "{unit} {purpose}"
+        );
+    }
+    let custom = run("custom", "full");
+    let b = build("repository", "gate", path());
+    assert!(test_plan(&custom, &b).is_none() && !full(&custom, &b));
+    // An omission from the build still does, with a plan and without.
+    for mut b in [b, json!({"unit":"builder","purpose":"artifact"})] {
+        b["without"] = "integration".into();
+        assert!(!full(&release, &b));
     }
 }

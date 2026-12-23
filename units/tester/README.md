@@ -15,6 +15,17 @@ night alone. Redelivery and a restart go on from that document even if
 newer artifacts have arrived.
 Named runs can repeat a test. Only release runs produce verdicts.
 
+A gate or Ready build of the unit `repository` can have a `test_plan`
+(hgl-ai#3548). Its release run then follows that plan in place of each
+step's `on`. The tester reads the plan from the build's record, also on a
+restart and for `again`. The plan needs one row for each step of the packed
+`tests.toml` for this platform and processor. A name twice, a missing row or
+an unknown step ends the run as not run, with that reason. A step left out is
+a row `skipped` with the plan's word, and a run that leaves out every step
+passes. A step that runs but needs one left out is not run. The run's `full`
+is false if a path left out a step (`selection`). A step that only its `on`
+left out (`trigger_skip`) keeps it true.
+
 Copied from v2 at `5d60fb4daba39ed7ed9fe02f3c1be9c20906ca61`.
 The shared run path uses the landed #2406 port of v2
 `d7c9aae8c2aa433fae99d4eed35cde1fc1e745fd`. See #2405 for the split.
