@@ -40,11 +40,6 @@ fn closing_kind(note: &Value) -> bool {
         .is_some_and(|k| CLOSING.contains(&k))
 }
 
-/// The login and run fields that a host-only pin binding never has.
-const PIN_REFUSES: [&str; 8] = [
-    "account", "model", "session", "runtime", "family", "level", "profile", "effort",
-];
-
 /// The note is addressed to this worker in exactly one form: a legacy seat
 /// name in `to`, or `to_parts` naming this worker by kind, role (with its
 /// stage), repository and issue. Parts that a reader does not know are
@@ -106,7 +101,7 @@ impl Closing {
             // A pin worker's binding names a host alone (review 11006, 6):
             // no login, model or option of a run. A reader ignores a part
             // it does not know (V5).
-            b.is_object() && PIN_REFUSES.iter().all(|k| b.get(*k).is_none())
+            crate::pin::host_alone(b)
         } else {
             text(&b["account"], r"^[a-z0-9][a-z0-9_-]{0,31}$")
                 && text(&b["family"], r"^[a-z][a-z0-9-]{0,22}$")
