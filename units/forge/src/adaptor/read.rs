@@ -1,6 +1,7 @@
 //! Current open records at startup and an explicit read of one issue or PR.
 use super::{
-    Delivery, ForgejoForge, Ingress, decisions, landings, record, risk, sync, sync::Origin, tiers,
+    Delivery, ForgejoForge, Ingress, decisions, find, landings, receipts, record, risk, sync,
+    sync::Origin, tiers, write,
 };
 use crate::{
     Error, MAX_JSON, Result,
@@ -28,6 +29,9 @@ impl Unit for Reader {
         checks.push(self.0.tiers.check());
         checks.push(self.0.landings.check());
         checks.push(self.0.decisions.check());
+        checks.push(self.0.writes.check());
+        checks.push(self.0.receipts.check());
+        checks.push(self.0.find.check());
         checks
     }
 
@@ -42,10 +46,19 @@ impl Unit for Reader {
         if [decisions::DECIDED, decisions::ANSWER].contains(&msg.env.kind.as_str()) {
             return decisions::handle(&self.0, hub, msg).await;
         }
+        if msg.env.kind == receipts::SUBJECT {
+            return receipts::handle(&self.0, hub, msg).await;
+        }
         super::ready::handle(&self.0, hub, msg).await
     }
 
     async fn request(&self, ctx: &Ctx, msg: &Message) -> Reply {
+        if msg.env.kind == find::REQUEST {
+            return self.0.find.answer(ctx.hub.clock().as_ref(), msg).await;
+        }
+        if msg.env.kind == write::KIND {
+            return write::answer(&self.0, ctx.hub.as_ref(), msg).await;
+        }
         if risk::Kind::of(&msg.env.kind).is_none() {
             return Reply::refused(format!("{} is not a request of this unit", msg.env.kind));
         }

@@ -22,11 +22,17 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 use super::ForgejoForge;
-use crate::{Result, http::Http, invalid, private_text};
+use crate::{
+    Result,
+    http::{Http, Transport},
+    invalid, private_text,
+};
 mod decisions;
 pub use decisions::Figures as DecidedFigures;
 mod due;
 mod figures;
+mod find;
+pub use find::Figures as FindFigures;
 mod landings;
 pub use landings::Figures as LandedFigures;
 mod later;
@@ -35,7 +41,9 @@ mod pulls;
 pub use pulls::Figures as ReadFigures;
 mod read;
 mod ready;
+mod receipts;
 pub use ready::{Figures as RefusedFigures, Row as ReadyRow};
+pub use receipts::Figures as ReceiptFigures;
 mod record;
 mod risk;
 pub use risk::Figures;
@@ -48,6 +56,8 @@ mod threads;
 mod tiers;
 use normalize::Delivery;
 pub use tiers::Figures as TierFigures;
+mod write;
+pub use write::Figures as WriteFigures;
 
 pub const ROLE: &str = "forge";
 
@@ -78,6 +88,12 @@ pub struct Settings {
     pub landed: LandedFigures,
     #[serde(default)]
     pub decided: DecidedFigures,
+    #[serde(default)]
+    pub write: WriteFigures,
+    #[serde(default)]
+    pub receipt: ReceiptFigures,
+    #[serde(default)]
+    pub find: FindFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -106,7 +122,10 @@ struct Ingress {
     tiers: tiers::Tiers,
     landings: landings::Landings,
     decisions: decisions::Decisions,
+    receipts: receipts::Receipts,
+    find: find::Texts,
     later: later::Later,
+    writes: write::Writes,
     stats: Arc<Stats>,
 }
 
@@ -138,8 +157,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]` and `[forge.decided]`
-    /// are read again there.
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.decided]`,
+    /// `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -159,6 +178,9 @@ impl Receiver {
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
         let decided = cfg.decided.clone().valid()?;
         let decisions = decisions::Decisions::new(decided, file.clone());
+        let writes = write::Writes::new(cfg.write.valid()?, file.clone());
+        let receipts = receipts::Receipts::new(cfg.receipt.valid()?, file.clone());
+        let texts = cfg.find.clone().valid()?;
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -188,7 +210,12 @@ impl Receiver {
         {
             return Err(invalid("missing or invalid forge repository settings"));
         }
-        let transport = Arc::new(Http::new()?);
+        let http: Arc<dyn Transport> = Arc::new(Http::new()?);
+        let others = find::Others::default();
+        let transport = Arc::new(find::Counted {
+            inner: http.clone(),
+            others: others.clone(),
+        });
         let mut repos = BTreeMap::new();
         for name in &cfg.repositories {
             let repo = ForgejoForge {
@@ -206,6 +233,11 @@ impl Receiver {
                 return Err(invalid("ambiguous repository names"));
             }
         }
+        let copied = repos
+            .values()
+            .map(|repo| find::yielding(repo, http.clone(), &others))
+            .collect();
+        let find = find::Texts::new(copied, texts.place(), texts, file.clone());
         Ok(Self {
             listener: TcpListener::bind(addr).await?,
             ingress: Arc::new(Ingress {
@@ -224,7 +256,10 @@ impl Receiver {
                 tiers,
                 landings,
                 decisions,
+                receipts,
+                find,
                 later: Default::default(),
+                writes,
                 repos,
                 hub,
                 stats: Arc::default(),
@@ -241,6 +276,7 @@ impl Receiver {
         tiers::load(&ingress).await?;
         landings::load(&ingress).await?;
         decisions::load(&ingress).await?;
+        receipts::load(&ingress).await?;
         let service = async move {
             // First what landed, so the scan does not report its issue as open.
             landings::once(&ingress).await;
@@ -255,7 +291,9 @@ impl Receiver {
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
             workers.spawn(decisions::work(ingress.clone()));
+            workers.spawn(receipts::work(ingress.clone()));
             workers.spawn(later::work(ingress.clone()));
+            workers.spawn(find_work(ingress.clone()));
             let hub = Arc::new(later::LaterHub::new(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
                 .consume(&[
@@ -264,6 +302,7 @@ impl Receiver {
                     landings::SUBJECT,
                     decisions::DECIDED,
                     decisions::ANSWER,
+                    receipts::SUBJECT,
                 ])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
@@ -305,6 +344,11 @@ impl Receiver {
             .with_graceful_shutdown(shutdown)
             .await
     }
+}
+
+async fn find_work(ingress: Arc<Ingress>) {
+    let clock = ingress.hub.clock();
+    ingress.find.work(clock.as_ref()).await;
 }
 
 fn endpoint(value: &str) -> Result<(SocketAddr, String)> {
@@ -384,6 +428,23 @@ async fn receive(State(ingress): State<Arc<Ingress>>, request: Request) -> Statu
     }
 }
 
+/// Tell the copy of the issues what a signed delivery is about, also one that has no event.
+fn hear(ingress: &Ingress, payload: &Value) {
+    let repository = &payload["repository"];
+    let name = repository["full_name"].as_str().unwrap_or_default();
+    let Some(repo) = ingress.repos.get(&name.to_ascii_lowercase()) else {
+        return;
+    };
+    if repository["private"] == true || repository["internal"] == true {
+        ingress.find.hide(&repo.repo);
+    }
+    let mut items = ["issue", "pull_request"].into_iter();
+    if let Some(number) = items.find_map(|item| payload[item]["number"].as_u64()) {
+        let now = ingress.hub.clock().now();
+        ingress.find.hear(&repo.repo, number, now);
+    }
+}
+
 async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<(), StatusCode> {
     let (parts, body) = request.into_parts();
     let bytes = signed_body(&ingress.key, &parts.headers, body).await?;
@@ -391,10 +452,17 @@ async fn delivery(ingress: &Ingress, request: Request) -> std::result::Result<()
         .and_then(|value| value.to_str().ok())
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    if !Delivery::supports_header(event) {
+    let supported = Delivery::supports_header(event);
+    let payload: Value = match serde_json::from_slice(&bytes) {
+        Ok(payload) => payload,
+        Err(_) if !supported => return Ok(()),
+        Err(_) => return Err(StatusCode::BAD_REQUEST),
+    };
+    // Whatever becomes of this delivery: the copy reads the item itself.
+    hear(ingress, &payload);
+    if !supported {
         return Ok(());
     }
-    let payload: Value = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
     let Some(delivery) = Delivery::route(event, &payload) else {
         return Ok(());
     };

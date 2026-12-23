@@ -6,7 +6,8 @@
 //!
 //! A reviewer's request is planned again by the route. What the implementor
 //! was asked is kept in the row, under IDs made from the turn's end, so a cut
-//! one is finished and never made twice.
+//! one is finished and never made twice. A turn that failed for another cause
+//! leaves its request here too (failed.rs), for the same binding alone.
 use super::*;
 use crate::{
     allowance::Offered,
@@ -24,7 +25,7 @@ pub(in crate::dispatch) struct Unread {
     short: Option<Short>,
 }
 
-/// The implementor's turn that ran out, with what it was asked.
+/// The implementor's turn that ran out or failed, with what it was asked.
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::dispatch) struct Spent {
     request: Resent,
@@ -43,7 +44,8 @@ fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
 
 impl Routing {
     pub(in crate::dispatch) fn short(&self) -> Option<&Short> {
-        self.quota.as_ref()?.short.as_ref()
+        let review = self.quota.as_ref().and_then(|q| q.short.as_ref());
+        review.or(self.dispute_short.as_ref())
     }
 
     pub(super) fn unread(&self, order: Option<&Order>) -> bool {
@@ -51,14 +53,21 @@ impl Routing {
         unread.is_some_and(|(q, o)| q.order == o.id)
     }
 
-    /// Keep what the request waits for. Whether that is new.
+    /// Whether a review request is kept that an allowance can be short for.
+    pub(super) fn waits_for_account(&self) -> bool {
+        self.quota.is_some() || self.dispute_short.is_some()
+    }
+
+    /// Keep what the request waits for: one that ran out, or that of a dispute
+    /// that is not out yet. Whether that is new.
     pub(super) fn await_usage(&mut self, trigger: u64, spent: BTreeSet<Offered>) -> bool {
-        let Some(unread) = &mut self.quota else {
-            return false;
-        };
         let short = listed(trigger, spent);
-        let new = unread.short != short;
-        unread.short = short;
+        let (kept, other) = match &mut self.quota {
+            Some(unread) => (&mut unread.short, self.dispute_short.take()),
+            None => (&mut self.dispute_short, None),
+        };
+        let new = *kept != short || other.is_some();
+        *kept = short;
         new
     }
 }
@@ -111,28 +120,57 @@ impl Dispatch {
             return Ok(());
         }
         if crate::worker::review(&worker.role) {
-            let order = row.owed_review(hub, &worker, &b["notes"]).await?;
-            if let Some(order) = order.map(|o| o.id.clone()) {
-                row.routing.quota = Some(Unread { order, short: None });
-            }
-            return Ok(());
+            self.keep_review(hub, row, m, &worker).await?;
+        } else if author {
+            self.keep_request(hub, row, m, None).await?;
         }
+        Ok(())
+    }
+
+    /// Have the route plan the review again that this turn left without an
+    /// answer. Whether it left one.
+    pub(super) async fn keep_review(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        m: &Message,
+        worker: &Worker,
+    ) -> Result<bool> {
+        let order = row.owed_review(hub, worker, &m.body["notes"]).await?;
+        let Some(order) = order.map(|o| o.id.clone()) else {
+            return Ok(false);
+        };
+        row.routing.quota = Some(Unread { order, short: None });
+        Ok(true)
+    }
+
+    /// Keep what the implementor was asked, for `fail_over`. `again` is the
+    /// number of the try after a failed turn. Whether it goes out again.
+    pub(super) async fn keep_request(
+        &self,
+        hub: &dyn Hub,
+        row: &mut Row,
+        m: &Message,
+        again: Option<usize>,
+    ) -> Result<bool> {
+        let b = &m.body;
+        let worker = row.task.worker("impl");
         let notes = b["notes"].as_array().into_iter().flatten();
         let notes = notes.filter_map(|n| n["id"].as_str().map(str::to_owned));
         let notes: Vec<_> = notes.collect();
-        if !author || notes.is_empty() || row.in_hand(b["end_head"].as_str()) {
-            return Ok(());
+        if notes.is_empty() || row.in_hand(b["end_head"].as_str()) {
+            return Ok(false);
         }
         let Some(doc) = closing::worker_doc(hub, &worker).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior);
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let history = seats.workers.get(&worker).filter(|h| !h.cleared);
         let bound = history.and_then(|h| h.current.as_ref());
         if bound.is_none_or(|now| b["binding"] != now.number) || went_on(&doc, &b["id"]) {
-            return Ok(());
+            return Ok(false);
         }
         let last = match &row.last_note {
             Some(id) => hub.fetch(id).await?,
@@ -149,6 +187,7 @@ impl Dispatch {
             pr: None,
             head: None,
             supersedes: bound_by(&doc).map(str::to_owned),
+            again,
         };
         match last {
             Some(note) => {
@@ -169,7 +208,7 @@ impl Dispatch {
         let kept = row.spent.as_ref().map(|s| s.request.at);
         // Its decision is out: this is a replay.
         if kept == Some(request.at) || hub.fetch(&request.id(&row.task)).await?.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         row.spent = Some(Box::new(Spent {
             request,
@@ -177,11 +216,11 @@ impl Dispatch {
             tried: 0,
             short: None,
         }));
-        Ok(())
+        Ok(true)
     }
 
     /// Ask the implementor again what its spent turn left, once for each event
-    /// that can give an account room.
+    /// that can give an account room. After a failed turn no room is needed.
     pub(super) async fn fail_over(
         &self,
         hub: &dyn Hub,
@@ -235,8 +274,9 @@ impl Dispatch {
         let now = hub.clock().now();
         let own = current.account.clone().zip(current.model.clone());
         let own = own.map(|(account, model)| Offered { account, model });
-        // Its session is there, so the account it has goes first.
-        if own.is_some_and(|o| rules.usable(&o, &usage, now)) {
+        // Its session is there, so the account it has goes first. A failed
+        // turn was not the account's fault, and binds no other.
+        if spent.request.again.is_some() || own.is_some_and(|o| rules.usable(&o, &usage, now)) {
             let note = spent.request.note(&task);
             let seq = self.notes.send(hub, &worker.seat(), note).await?;
             self.repeated(hub, &mut j.row, seq).await?;
@@ -312,7 +352,7 @@ impl Dispatch {
     /// Finish a repeat to the same binding whose note is out: that note starts
     /// a turn at once, whatever cut its decision. Whether there was one. The
     /// caller saves the row.
-    async fn finish_repeat(&self, hub: &dyn Hub, row: &mut Row) -> Result<bool> {
+    pub(super) async fn finish_repeat(&self, hub: &dyn Hub, row: &mut Row) -> Result<bool> {
         // A step to another account has its own decision.
         let binds = row.pending.as_ref().is_some_and(|p| p.resent.is_some());
         let Some(spent) = row.spent.as_ref().filter(|_| !binds) else {
@@ -335,10 +375,14 @@ impl Dispatch {
             .read_at(&Place::new(NOTES, seq))
             .await?
             .context("the repeated note is unavailable")?;
-        let mut body = json!({"trigger":request.at,"rule":Resent::RULE,"action":"assign",
+        let reason = match request.again {
+            Some(n) => format!("its turn failed: the same request to the worker it has, try {n}"),
+            None => "its allowance is back: the same request to the worker it has".into(),
+        };
+        let mut body = json!({"trigger":request.at,"rule":request.rule(),"action":"assign",
             "state":"applied","to":null,"candidates":[],"worker":task.worker("impl").seat(),
             "note":noted(&note),
-            "reason":"its allowance is back: the same request to the worker it has"});
+            "reason":reason});
         if let Some(class) = request.body.get("class") {
             body["note"]["class"] = class.clone();
         }

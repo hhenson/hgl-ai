@@ -33,7 +33,7 @@ fn replay(m: &Message, seq: u64) -> Message {
     m
 }
 
-fn next_writer(seq: u64) -> Message {
+pub(super) fn next_writer(seq: u64) -> Message {
     let mut end = writer(seq);
     end.body["id"] = json!("20261220T090000Z-next");
     end.body["start_head"] = json!(HEAD);
@@ -239,7 +239,7 @@ async fn a_start_and_end_must_agree_and_prove_any_prior_link() {
     }
 }
 
-fn topic(seq: u64, role: &str) -> Message {
+pub(super) fn topic(seq: u64, role: &str) -> Message {
     let mut r = ready(seq, HEAD, None);
     r.env.seat = None;
     r.env.role = Some(role.into());

@@ -410,8 +410,8 @@ pub(super) async fn left_open(
     let Some(landed) = ingress.landings.last(&repo.repo, issue) else {
         return Ok(false);
     };
-    let path = format!("{}/issues/{issue}/timeline", repo.repo_api(&repo.repo)?);
-    for row in repo.list("issue timeline", &path).await? {
+    let path = format!("{}/issues/{issue}", repo.repo_api(&repo.repo)?);
+    for row in repo.timeline(&path).await? {
         if row["type"] == "reopen" {
             let at = sync::date(&row["created_at"]);
             let at = at.ok_or_else(|| crate::invalid("a reopening has no time"))?;
@@ -486,22 +486,33 @@ async fn comment(
     landed: &Landed,
     live: &str,
 ) -> Result<(), String> {
-    let marker = landed.marker();
-    let path = format!("{api}/issues/{}/comments", landed.pr);
-    let rows = repo.list("issue comments", &path).await;
-    let rows = rows.map_err(|_| "the comments could not be read")?;
-    // Only the adaptor's own: anyone can write the marker.
-    let told = |row: &Value| {
-        row["user"]["id"] == writer && row["body"].as_str().is_some_and(|b| b.contains(&marker))
-    };
-    if rows.iter().any(told) {
-        return Ok(());
-    }
     let Landed { head, merge, .. } = landed;
     // No issue is named: the forge would take it for a reference.
     let mut text = format!("Landed on `{main}` as {merge}, from head {head}.");
     if live != head {
         text += &format!(" The branch has moved since: {live} has not landed.");
+    }
+    comment_once(repo, api, writer, landed.pr, &text, &landed.marker()).await
+}
+
+/// The text and then its marker, unless the adaptor has written that comment already.
+pub(super) async fn comment_once(
+    repo: &ForgejoForge,
+    api: &str,
+    writer: u64,
+    pr: u64,
+    text: &str,
+    marker: &str,
+) -> Result<(), String> {
+    let path = format!("{api}/issues/{pr}/comments");
+    let rows = repo.list("issue comments", &path).await;
+    let rows = rows.map_err(|_| "the comments could not be read")?;
+    // Only the adaptor's own, and only at the end: anyone can write the marker, and a
+    // review that the adaptor shows can quote one.
+    let ends = |body: &str| body.trim_end().ends_with(marker);
+    let told = |row: &Value| row["user"]["id"] == writer && row["body"].as_str().is_some_and(ends);
+    if rows.iter().any(told) {
+        return Ok(());
     }
     let body = json!({"body":format!("{text}\n\n{marker}")});
     write(repo, Method::Post, &path, &body, "the comment").await

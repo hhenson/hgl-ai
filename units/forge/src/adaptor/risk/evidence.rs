@@ -2,7 +2,7 @@
 //! and the labels and the label history of each subject. v2's `closing`,
 //! `tier_issue`, `issue_labels` and `label_history`.
 use super::{ForgejoForge, Ingress, Target, memory::Memory};
-use crate::adaptor::{normalize, record, review, sync};
+use crate::adaptor::{normalize, receipts, record, review, sync};
 use crate::{Error, MAX_JSON, Result, fact, invalid, not_found, resp, sha_at};
 use hgl_ai_kit::{Hub, hub::is_repo};
 use regex::Regex;
@@ -106,8 +106,7 @@ fn last_of(rows: &[Value]) -> Option<u64> {
 /// over only where a second read has it in the same places. If not, the rows of
 /// both reads come back.
 async fn timeline_opt(repo: &ForgejoForge, api: &str) -> Result<Option<(Vec<Value>, Doubt)>> {
-    let path = format!("{api}/timeline");
-    let list = async || repo.list_opt("issue timeline", &path).await;
+    let list = async || repo.timeline_opt(api).await;
     let nulls = |rows: &[Value]| {
         let rows = rows.iter().enumerate();
         rows.filter(|(_, row)| row.is_null())
@@ -850,7 +849,9 @@ async fn closing(
             .list("issue comments", &format!("{api}/issues/{number}/comments"))
             .await?
         {
-            texts.push(text(&row, "body")?);
+            // The issues that a shown review cites are no references of the forge.
+            let body = text(&row, "body")?;
+            texts.push(receipts::outside_block(&body).to_owned());
         }
         for row in code_comments(repo, &api, number).await? {
             texts.push(text(&row, "body")?);

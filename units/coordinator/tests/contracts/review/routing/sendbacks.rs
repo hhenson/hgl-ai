@@ -431,7 +431,8 @@ async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
         let (mut p, unit, ctx, m) = setup_route(19, true, false).await;
         let answering = p.answer_requests(&unit).await;
         play(&ctx, &m).await;
-        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "findings")).await;
+        play(&ctx, &receipt(&asks(&p)[0], 10, NEON, "clean")).await;
+        play(&ctx, &refused(11, "BLOCKED", "checks_failed")).await;
         let waits = |p: &Player| {
             let mut said = decisions(p, "park");
             said.retain(|m| m.body["reason"].to_string().contains("sent back by"));
@@ -458,7 +459,7 @@ async fn a_later_ready_at_a_sent_back_head_records_its_wait_once() {
                 .to_string()
                 .contains(&decision.env.id)
         );
-        assert_eq!(asks(&p).len(), 1);
+        assert_eq!(asks(&p).len(), 2);
         play(&ctx, &ready(14, HEAD, Some(40))).await;
         assert_eq!(waits(&p).len(), 2, "{point}");
         assert!(answering.findings().is_empty());
@@ -734,3 +735,6 @@ async fn a_pin_takeover_that_won_before_a_push_is_recorded_and_keeps_its_place()
 
 #[path = "sendback_order.rs"]
 mod order;
+
+#[path = "disputes.rs"]
+mod disputes;

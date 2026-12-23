@@ -20,6 +20,9 @@ Webhook, Ready and review thread slices of #2392. Copied from v2 at
   puts them together
 - `crates/forge/src/forge/http`, its tests, `private_text.rs` and
   `origin_of` from `crates/forge/src/exec.rs`
+- the comment, the labels and the new issue of `forgejo/write.rs`, the dependencies of
+  `forgejo.rs`, and their cases from `crates/forge/src/forge/write/conformance.rs`
+  (read at `69b82d40`)
 - `crates/proto/src/events/forge.rs` and the merge fields in `events.rs`
 
 Run `hgl-ai-forge` with the kit's host file. Set `[forge.hub]` to the
@@ -451,7 +454,7 @@ states (#3968): a decision's `issue`, an answer's `about`. One that states none 
   not there, the comment has no id, and a later correction does not find the comment.
 - Every text of somebody is in a code block that nothing in it can end. So a `@name`
   notifies nobody, and `closes #n` closes and refers to nothing. Known secrets and home
-  paths are masked first (`redact.rs`, as in the other units), then a long text is cut at
+  paths are masked first (`src/redact.rs`, as in the other units), then a long text is cut at
   `quoted` characters, with a link to the whole.
 - The event is saved in `doc.forge.recorded.*` first, and one worker does the rest. A
   repeat finds the comment by its marker and the author. The issues are fixed right
@@ -483,6 +486,105 @@ console_url = "https://console.example"  # no default; the link is <console_url>
 
 It works like `[forge.risk]` below. Without `console_url` a comment names the thread and
 has no link, and the health check warns.
+
+## Writes on request
+
+`req.forge.write` (v1 and v2) makes one write that records no event: a new issue, a
+comment, a label added, taken off or renamed, and in v2 a dependency set or removed.
+The answer is `done` with `forge-write-result.v1` once the write was read back, or
+`refused`. There is no `accepted` before it.
+
+**Who.** The sender is the one that the hub proved, checked before the key is looked up.
+
+- A bridge, release and the operator may ask for all but the dependencies, which are the
+  operator's alone.
+- Owner has three: a new issue without `ready` and `priority`, a comment, and `priority`
+  set or taken off.
+- What lowers a risk names the owner's `thread`: to add `risk:low`, or to take off
+  `risk:sensitive`, `risk-high` or a `tier-N`. A new issue and a renaming have no field for
+  a thread, so there it is refused. The adaptor checks that a thread is named, and does
+  not read it.
+
+**Where.** The repository needs a `[[forge.ready]]` row, whose `writer_id` must be the
+account of the token. Without a row, as in a repository that v3 only follows, only a new
+issue is written.
+
+**The key** is bound by its first request to the sender, the op and the whole body, in
+`doc.forge.write.*`. It stays bound: that document is never removed. The same again is the
+same write, under any request id. Anything else under the key is refused.
+
+**Once.** A new issue and a comment end with the line `<!-- hgl-ai-key:KEY -->`. They are
+found again by that last line and the account, a new issue among those updated since its
+`first_attempt`. A change of a label or a dependency is found by the state of the issue
+and, if somebody changed it back since, by the account's own row in the timeline, which is
+read whole (`page=0`). So a repeat does not undo what came later. A dependency's answer
+always has the state of now.
+
+If the forge gave no answer, or one that can follow a write (a 5xx), the adaptor looks
+again every `retry_s`. Only after `settle_s` without a trace does it make the write
+again. A write that the forge said it made is never made again. A request ends with its
+`until`. It is then refused with the reason, and the same key asked again goes on from
+there.
+
+**Order.** The writes on one issue go one after another, in the order of the requests.
+While one waits for the forge, those behind it wait too, and no others: each new issue
+stands alone, and so do the renamings in one repository. The health check `write` names
+one that waits.
+
+**Text.** Titles and bodies are masked by the shared rule (`src/redact.rs`) before they
+are sent. A key that looks like a secret stands in the marker as its digest.
+
+A comment that the account may not make (HTTP 401, 403, 404 or 423) is `done` with
+`declined`, as in v2. A new issue that the forge made without its labels is refused, with
+its number, also where the answer was lost: it leaves them out without an error if the token
+may not set them.
+
+A dependency is refused if the other issue is known to wait on this one already. Where the
+forge has no list of the other issue's waits, as with dependencies turned off in its
+repository, the write is sent and the forge judges it. To take a label off is
+refused if the repository has another label whose name is that label's ID: the forge would
+take that one.
+
+```toml
+[forge.write]
+retry_s = 5     # the wait before the forge is looked at again
+settle_s = 120  # so long a write with no answer can still arrive; at least 60
+limit_s = 300   # the time of a request that names no `until`
+```
+
+It works like `[forge.risk]` below. The health check `write` shows it.
+
+## Review receipt
+
+The text of each review's receipt (`evt.roles.receipt`) stands in one comment on its pull
+request (#3767): the verdict, the head and main, the reviewer with its model, the evidence,
+the limitations, the rules of the findings and the disputes. Credentials and home paths are
+masked (`src/redact.rs`, as in the other units). What the reviewer wrote is in a code block,
+so it mentions nobody and refers to no issue, and the risk evidence below does not look for
+closing issues there. After 60000 characters it is cut, and the comment says so.
+
+- The comment is saved in `doc.forge.receipt.*` first, by the event's ID, and one worker
+  writes it. A repeat finds it by its marker and the author. Once it is settled it is not
+  written again, also if a person deletes it.
+- It is written on a closed pull request too, and after the head has moved: it names the head
+  of the review.
+- The first start with this leaves out the receipts from before it, also those that the
+  consumer still gives: a new one gives all that EVT holds, and an old one what came while the
+  program was changed. Each later start reads on from the last receipt that was saved or the
+  last start, whichever is later. `doc.forge.receipts` has both places.
+- Nothing is written where the repository has no `[[forge.ready]]` row. The receipt of a
+  batch, which only v2 made, and an architect's sign-off get no comment.
+- As any comment does, it makes the lander ask for the risk evidence again.
+
+While a comment could not be written, the health check `receipt` names the pull request and
+the reason, and it is tried again. Other events do not wait.
+
+```toml
+[forge.receipt]
+retry_s = 30   # the wait after a comment that could not be written
+```
+
+It works like `[forge.risk]` below. The health check `receipt` shows it.
 
 ## Risk evidence
 
@@ -823,6 +925,64 @@ Limits:
   refuses landings until `schema` allows the new one.
 - A repository without the hook stores a question's ref and gives no answer. The
   lander must then refuse it.
+
+## Search in the issues
+
+`req.forge.find` finds issues and pull requests by their titles, texts and comments
+(hgl-ai#3982; `src/adaptor/find.rs`). The adaptor reads them from the forge into a copy of its
+own and answers from that. The words are compared as unit **owner** compares them
+(`src/text.rs`): each must be there, in any order, also inside a longer word; quotes make a
+phrase; case, accents and line breaks do not count. The newest change stands first.
+
+```
+hgl-ai issues find WORDS... [--repo R] [--open] [--from D] [--to D] [--limit N] [--after NEXT] [--json]
+```
+
+The command connects with `[hub]` of the host file, and in a seat's turn by the turn's relay.
+The bridge must let the role send `req.forge.find` for that.
+
+- **The copy** is one file for each item, private to the adaptor's user. The folded text is
+  also held in memory; a hit's sentence is read from the file. Delete the directory, and it is
+  filled again: at the next event, search hit or full read, or at a start.
+- **Filling:** a full read lists every item and reads those that differ from the copy, so one
+  that was cut short goes on where it was. It runs at each start and every `every_s`.
+- **Between full reads** each signed webhook that names an item has it read again, before the
+  full read goes on, also one that gives no event.
+  What no webhook told, also an edited or deleted comment, is found by the next full read.
+- **It gives way:** one request at a time, `pace_ms` apart, and only while no other request of
+  the adaptor is under way.
+- **`as_of`** is now, or the time of the first webhook whose item is still to be read. After a
+  start it is the last full read, until the first one of this start has ended. It cannot know of
+  a webhook that the forge never sent.
+- **While the copy is filled the first time** the answer has `filling: true`, and `as_of` is
+  1970, since the copy is complete to no time yet.
+- **Private repositories:** no rule says yet which role may read which repository. So the text
+  of one that is private, internal or not known to be public goes to `operator` only. A bridge's
+  search leaves it out and names it in `withheld`, or is refused where it asks for it or where
+  nothing else is left. The forge is asked for this at a start, before any full read, and every
+  `visibility_s`. A failed answer counts as not known, and a good one holds for three of these
+  at most. A webhook that says "private" counts at once.
+- **Bounds:** a hit has at most 1000 characters.
+- **Not searched:** the text of reviews and their inline comments.
+
+`filling` and `withheld` are not in `forge-find-result.v1` yet, whose readers ignore them.
+
+```toml
+[forge.find]
+# dir = "/an/absolute/path"  # else hgl-ai/forge/issues in $XDG_STATE_HOME, or in .local/state at home
+pace_ms = 1000      # between two requests of the copy
+every_s = 21600     # from one full read to the next
+visibility_s = 60   # from one question whether a repository is public to the next
+retry_s = 60        # the wait after a failure
+rows = 20           # the issues of one answer, at most
+hits = 5            # the places shown of one issue
+side_chars = 200    # of the sentence, on each side of a hit
+slow_ms = 500       # the health check warns of a slower search
+answer_wait_s = 30  # how long the command waits, on its own host
+```
+
+It is read again each time, but `dir` only at a start. The health check `issues` shows how far
+the copy is and what could not be read.
 
 ## Webhooks
 

@@ -2,6 +2,7 @@
 mod again;
 mod allowance;
 mod cap;
+mod cause;
 mod class;
 mod dispatch;
 mod events;
@@ -29,6 +30,7 @@ mod worker;
 mod writers;
 
 pub use cap::*;
+pub use cause::{Cause, For, Refusal};
 pub use class::*;
 pub use dispatch::*;
 pub use evt::read_history;

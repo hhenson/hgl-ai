@@ -430,12 +430,14 @@ pub(super) async fn begin(
     }
     let mut note = None;
     let mut found = None;
+    let mut given_up = Vec::new();
     if let Some(msg) = msg {
         // What admission checked, checked again at the revision that the
         // start replaces: a replay can mark a send in between.
         let journal = dispatch::journal(bus, &doc.name, &doc.value).await?;
         let older = parent.is_some_and(|(_, v)| dispatch::replies_to(&bus.senders, v, msg));
-        if (dispatch::waits(&bus.senders, &doc.value, msg) && !older)
+        given_up = replies::given_up(bus, &doc.value, msg).await;
+        if (dispatch::waits(&bus.senders, &doc.value, msg) && !older && given_up.is_empty())
             || dispatch::publishing(&bus.senders, &doc.value, &journal, msg)
         {
             return Ok(Begun::Not);
@@ -468,6 +470,12 @@ pub(super) async fn begin(
         // Whoever finds the turn admitted ends these, though the hub no
         // longer has the note.
         next["turn"]["answers"] = replies::ends(&doc.name, &doc.value, msg, found.as_ref());
+        if let Some(ids) = next["turn"]["answers"].as_array_mut() {
+            ids.extend(given_up.iter().cloned());
+        }
+        if !delist(bus, &doc, &mut next, job, &given_up).await? {
+            return Ok(Begun::Not);
+        }
         if let Some(found) = &found {
             let at = note.as_ref().and_then(|(_, _, at)| *at);
             replies::claim(&mut next["turn"], &msg.env.id, at, found);
@@ -496,6 +504,14 @@ pub(super) async fn begin(
     }
     if let (Some(msg), Some(found)) = (msg, &found)
         && !replies::stands(bus, (&doc.name, &doc.value), parent, msg, found).await?
+    {
+        withdraw(bus, &mut doc, &job.id).await?;
+        return Ok(Begun::Not);
+    }
+    // A new try can begin after the first look, as a `fresh` can for a reply.
+    if let Some(msg) = msg
+        && !given_up.is_empty()
+        && replies::given_up(bus, &doc.value, msg).await != given_up
     {
         withdraw(bus, &mut doc, &job.id).await?;
         return Ok(Begun::Not);
@@ -556,6 +572,44 @@ async fn relist(
         ids.push(ask["id"].clone());
     }
     record["role"]["asked"] = asked;
+    hand_over(bus, doc, next, job, record).await
+}
+
+/// Take the waits `over` out of the handoff before the turn that ends them with
+/// no reply: roles lists each ask there as outstanding. As [`relist`] otherwise,
+/// which lists one again where the turn does not run after all.
+async fn delist(
+    bus: &Bus,
+    doc: &Record,
+    next: &mut Value,
+    job: &mut Job,
+    over: &[Value],
+) -> Result<bool> {
+    let Some(at) = next["handoff"]["revision"].as_u64() else {
+        return Ok(true);
+    };
+    let key = handoff_doc(seat::name_of(&doc.name));
+    let Some(old) = bus.hub.doc_get_at(&key, Revision(at)).await? else {
+        return Ok(true);
+    };
+    let mut record = old.value;
+    let Some(asked) = record["role"]["asked"].as_array_mut() else {
+        return Ok(true);
+    };
+    if asked.extract_if(.., |id| over.contains(id)).count() == 0 {
+        return Ok(true);
+    }
+    hand_over(bus, doc, next, job, record).await
+}
+
+/// Write `record` as the handoff that the turn of `job` is given.
+async fn hand_over(
+    bus: &Bus,
+    doc: &Record,
+    next: &mut Value,
+    job: &mut Job,
+    record: Value,
+) -> Result<bool> {
     let Some(revision) = put_handoff(bus, doc, &record).await? else {
         return Ok(false);
     };

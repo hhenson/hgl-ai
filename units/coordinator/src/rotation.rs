@@ -1,6 +1,6 @@
 //! Account rotation, from routing/rotation.rs. A login identifies the account on
 //! its serving host. A guard supplies the collection age and the windows to gate.
-use crate::Account;
+use crate::{Account, Cause, Refusal};
 use hgl_ai_kit::{Time, clock::parse_stamp};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,15 +61,15 @@ struct Limit {
     stop_at_pct: Option<f64>,
 }
 
-fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, String> {
+fn used(buckets: impl Iterator<Item = f64>) -> Result<f64, Refusal> {
     let mut used: Option<f64> = None;
     for pct in buckets {
         if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
-            return Err("invalid usage".into());
+            return Err(Refusal::new(Cause::Unread, "invalid usage"));
         }
         used = Some(used.map_or(pct, |u| u.max(pct)));
     }
-    used.ok_or_else(|| "no collected usage".into())
+    used.ok_or_else(|| Refusal::new(Cause::Unread, "no collected usage"))
 }
 
 impl Policy {
@@ -94,7 +94,7 @@ impl Policy {
         model: &str,
         records: &[UsageRecord],
         now: Time,
-    ) -> Result<f64, String> {
+    ) -> Result<f64, Refusal> {
         let record = records
             .iter()
             .filter(|r| {
@@ -112,12 +112,12 @@ impl Policy {
                     &r.account,
                 )
             })
-            .ok_or("no collected usage")?;
-        let stale = "usage reading is stale";
-        let observed = parse_stamp(&record.observed_at).ok_or(stale)?;
-        let collected = parse_stamp(&record.collected_at).ok_or(stale)?;
+            .ok_or_else(|| Refusal::new(Cause::Unread, "no collected usage"))?;
+        let stale = || Refusal::new(Cause::Unread, "usage reading is stale");
+        let observed = parse_stamp(&record.observed_at).ok_or_else(stale)?;
+        let collected = parse_stamp(&record.collected_at).ok_or_else(stale)?;
         if observed > collected || collected > now {
-            return Err(stale.into());
+            return Err(stale());
         }
         if self.reservations.iter().any(|r| {
             r.runtime == record.runtime
@@ -128,7 +128,7 @@ impl Policy {
                     .and_then(parse_stamp)
                     .is_none_or(|t| now < t)
         }) {
-            return Err("account reserved".into());
+            return Err(Refusal::new(Cause::Reserved, "account reserved"));
         }
         let exhausted = |scope: &str| {
             record
@@ -137,7 +137,7 @@ impl Policy {
                 .any(|e| e.scope == scope && parse_stamp(&e.resets_at).is_none_or(|t| now < t))
         };
         if record.limit_reached.is_some() || exhausted("all") || exhausted(model) {
-            return Err("account spent".into());
+            return Err(Refusal::new(Cause::Spent, "account spent"));
         }
         let guards = || {
             self.guards
@@ -149,7 +149,7 @@ impl Policy {
                 || (now - observed).num_seconds() > guard.max_age_s
                 || (now - collected).num_seconds() > guard.max_age_s
             {
-                return Err(stale.into());
+                return Err(stale());
             }
             for limit in &guard.limits {
                 let pct = used(
@@ -160,15 +160,16 @@ impl Policy {
                         .map(|b| b.used_pct),
                 )?;
                 if exhausted(&limit.scope) || pct >= 100.0 {
-                    return Err("account spent".into());
+                    return Err(Refusal::new(Cause::Spent, "account spent"));
                 }
                 if let Some(stop) = limit.stop_at_pct
                     && pct >= stop
                 {
-                    return Err(format!(
+                    let why = format!(
                         "{} {} is {pct}% used (rotation limit {stop}%)",
                         limit.scope, limit.window
-                    ));
+                    );
+                    return Err(Refusal::new(Cause::Stop, why));
                 }
             }
         }
@@ -187,13 +188,14 @@ impl Policy {
             .peekable();
         if counted.peek().is_none() && !record.buckets.is_empty() {
             let scopes: BTreeSet<_> = record.buckets.iter().map(|b| &b.scope).collect();
-            return Err(format!(
+            let why = format!(
                 "no collected usage for {model}: the reading has only the scopes {scopes:?}, and no guard names one"
-            ));
+            );
+            return Err(Refusal::new(Cause::Unread, why));
         }
         let pct = used(counted)?;
         if pct >= 100.0 {
-            return Err("account spent".into());
+            return Err(Refusal::new(Cause::Spent, "account spent"));
         }
         Ok(pct)
     }

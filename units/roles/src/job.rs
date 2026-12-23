@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[derive(Deserialize)]
 pub struct Binding {
@@ -391,6 +392,17 @@ impl Job {
             .iter()
             .find(|i| crate::replies::ready(&i.note, i.matched.as_ref()))
             .map(|i| &i.note)
+    }
+    /// The newest assign or send-back of the turn, by its kind and body: the coordinator
+    /// sends the request of a failed turn again with both unchanged, under another id.
+    pub fn order(&self) -> Option<String> {
+        let kind = |i: &Item| i.note["env"]["kind"].as_str().map(str::to_owned);
+        let orders = self.items().iter().filter_map(|i| Some((i, kind(i)?)));
+        let (newest, kind) = orders
+            .filter(|(_, kind)| matches!(kind.as_str(), "note.assign" | "note.sendback"))
+            .max_by_key(|(i, _)| i.seq)?;
+        let text = format!("{kind}\n{}", newest.note["body"]);
+        Some(format!("{:x}", Sha256::digest(text)))
     }
     /// The commit of `main` to merge, where the newest send-back names a real conflict.
     pub fn conflict(&self) -> Option<&str> {

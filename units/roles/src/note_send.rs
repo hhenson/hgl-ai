@@ -207,7 +207,23 @@ fn check_target(d: &Draft, review: Option<&crate::review::Review>) -> Result<()>
     Ok(())
 }
 
+/// Why an ask for a helper is refused (hgl-ai#4206). The coordinator routes no such ask yet
+/// and this program runs no helper's turn (`Job::parse`), so one that went out would wait for
+/// nobody. The change that starts helpers sends `evt.roles.asked` here instead.
+fn no_helper(kind: &str) -> String {
+    let helper = if kind == "debug" {
+        "debugger"
+    } else {
+        "test writer"
+    };
+    format!(
+        "refused, and nothing was sent: no {helper} can be started, since the farm does not \
+         start helpers yet. Go on without one. If you cannot, say so with --kind blocked"
+    )
+}
+
 /// What the author says with a Ready, masked.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Said {
     pub headline: String,
     pub text: String,
@@ -259,19 +275,7 @@ impl TurnHandler<'_> {
         let kind = match d.kind.as_str() {
             "receipt" => "evt.roles.receipt",
             "signoff" => "evt.roles.signoff",
-            "debug" | "write-tests" => {
-                body["ask"] = json!(if d.kind == "debug" { "debug" } else { "tests" });
-                if let Some(build) = d.build {
-                    body["build"] = json!(build);
-                }
-                if let Some(run) = d.run {
-                    body["run"] = json!(run);
-                }
-                if let Some(times) = d.times {
-                    body["times"] = json!(times);
-                }
-                "evt.roles.asked"
-            }
+            "debug" | "write-tests" => bail!(no_helper(&d.kind)),
             "ready" => {
                 ensure!(out.ready.is_none(), "already requested a Ready build");
                 let headline = headline(d.headline.as_deref())?;

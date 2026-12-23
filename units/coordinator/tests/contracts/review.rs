@@ -588,6 +588,9 @@ mod reconciliation;
 #[path = "review/reopened.rs"]
 mod reopened;
 
+#[path = "review/deputy.rs"]
+mod deputy;
+
 #[path = "review/visits.rs"]
 mod visits;
 

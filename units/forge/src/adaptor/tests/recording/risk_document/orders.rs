@@ -22,22 +22,22 @@ const PLACES: [Place; 4] = [
     Place {
         at: (HERE, 41),
         labels: "alpha/issues/41/labels",
-        page: "alpha/issues/41/timeline?limit=50",
+        page: "alpha/issues/41/timeline?page=0",
     },
     Place {
         at: ("owner/tools", 5),
         labels: "tools/issues/5/labels",
-        page: "tools/issues/5/timeline?limit=50",
+        page: "tools/issues/5/timeline?page=0",
     },
     Place {
         at: ("owner/more", 6),
         labels: "more/issues/6/labels",
-        page: "more/issues/6/timeline?limit=50",
+        page: "more/issues/6/timeline?page=0",
     },
     Place {
         at: (HERE, 12),
         labels: "alpha/issues/12/labels",
-        page: "alpha/issues/12/timeline?limit=50",
+        page: "alpha/issues/12/timeline?page=0",
     },
 ];
 const ITSELF: usize = 0;

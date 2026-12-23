@@ -242,6 +242,52 @@ async fn a_cut_at_the_end_of_a_spent_review_asks_the_next_account_once() {
     }
 }
 
+/// Another account has room for the same model, and has not read the change.
+#[tokio::test]
+async fn a_dispute_waits_for_the_account_that_gave_the_findings() {
+    let (mut p, unit, ctx, first) = reviewing(true).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut finding = receipt(&first, 0, NEON, "findings");
+    finding.env.id = "finding-1".into();
+    inject(&p, &mut finding);
+    give(&ctx, &finding).await;
+    assert_eq!(all(&p, "note.sendback").len(), 1);
+    // codex-b is spent when the author disputes.
+    give(&ctx, &review_ran_out(&p, &first)).await;
+    let mut m = ready(0, HEAD, Some(40));
+    m.env.id = "ready-2".into();
+    inject(&p, &mut m);
+    for _ in 0..2 {
+        give(&ctx, &m).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 1));
+        assert_eq!(waiting(&ctx).await, 1);
+        let said = decisions(&p, "escalate");
+        assert_eq!(said.len(), 1);
+        assert!(reason(&said[0]).contains("only the binding that gave the findings"));
+    }
+    assert!(resets(&p, &ctx).await.is_empty());
+    read_again(&p, &ctx, "codex-b").await;
+    let reset = resets(&p, &ctx).await;
+    assert_eq!(reset.len(), 1);
+    for _ in 0..2 {
+        give(&ctx, &reset[0]).await;
+        assert_eq!((binds(&p).len(), asks(&p).len()), (1, 2));
+        assert_eq!(waiting(&ctx).await, 0);
+    }
+    let second = asks(&p).pop().unwrap();
+    assert_eq!(second.env.recipient(), first.env.recipient());
+    assert_eq!(second.body["review"]["earlier"], HEAD);
+    let findings = &second.body["review"]["findings"];
+    assert_eq!(findings[0]["seq"], finding.place.seq);
+    let mut clean = receipt(&second, 0, NEON, "clean");
+    clean.env.id = "clean-1".into();
+    inject(&p, &mut clean);
+    give(&ctx, &clean).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 2));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
 /// An implementor at work on claude-a. The mix offers these accounts.
 async fn writing(accounts: &[&str]) -> (Player, UnitToml, Ctx) {
     let (p, unit, ctx) = coding().await;
@@ -441,4 +487,74 @@ async fn an_owed_push_keeps_the_implementor_on_its_host() {
     assert_eq!((bound.len(), all(&p, "note.assign").len()), (1, 1));
     assert_eq!(bound[0].body["account"], "codex-b");
     assert!(answering.findings().is_empty());
+}
+
+/// Each offer of room tries the stopped tasks first (#4239).
+#[tokio::test]
+async fn a_silent_bridge_leaves_the_implementor_that_ran_out_for_later() {
+    use hgl_ai_kit::Level;
+    let (mut p, unit, ctx) = writing(&["claude-a", "claude-b"]).await;
+    let end = author_ran_out(&p);
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &end, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 1);
+    let (level, detail) = open_binds(&ctx).await;
+    assert_eq!(level, Level::Warn);
+    assert!(detail.contains("demo#12: the bridge of host-a"), "{detail}");
+    let offer = |id: &str| {
+        let mut m = changed(0);
+        m.env.id = id.into();
+        inject(&p, &mut m);
+        m
+    };
+    // The bind is not due yet, and then it is.
+    let early = offer("rules-early");
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &early, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 1);
+    p.clock.advance(chrono::Duration::seconds(300));
+    let late = offer("rules-late");
+    assert_eq!(
+        with_silence(service(), &p, &ctx, &late, "host-a").await,
+        Handled::Done
+    );
+    assert_eq!(binds(&p).len(), 2);
+    assert!(all(&p, "note.assign").is_empty());
+
+    p.clock.advance(chrono::Duration::seconds(300));
+    let due = binds_due(&p, &ctx, 1).await.remove(0);
+    let answering = p.answer_requests(&unit).await;
+    for _ in 0..2 {
+        play(&ctx, &due).await;
+        assert_eq!(all(&p, "note.assign").len(), 1);
+    }
+    let bound = binds(&p);
+    assert_eq!(bound.len(), 3);
+    assert!(bound.iter().all(|b| b.body == bound[0].body));
+    assert_eq!(open_binds(&ctx).await.0, Level::Ok);
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+/// The event that offers the room makes the pick itself.
+#[tokio::test]
+async fn an_offer_asks_a_silent_bridge_once_for_the_pick_it_makes() {
+    let (p, _, ctx) = writing(&["claude-a"]).await;
+    play(&ctx, &author_ran_out(&p)).await;
+    assert!(binds(&p).is_empty());
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let row = r["mix"].as_array_mut().unwrap().last_mut().unwrap();
+        row["models"][0]["accounts"] = json!(["claude-a", "claude-b"]);
+    })
+    .await;
+    let mut offer = changed(0);
+    offer.env.id = "rules-offer".into();
+    inject(&p, &mut offer);
+    let outcome = with_silence(service(), &p, &ctx, &offer, "host-a").await;
+    assert_eq!(outcome, Handled::Done);
+    assert_eq!(binds(&p).len(), 1);
 }

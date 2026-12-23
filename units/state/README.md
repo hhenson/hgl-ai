@@ -17,6 +17,17 @@ A task is in the queue only with the label `ready`. `priority` only orders it
 (hgl-ai#3604); in v2 it was enough alone. A stored row changes at the task's
 next label event, or by `override rebuild`. A reopened issue is queued by the
 labels it kept, since the forge sends no label event for them (hgl-ai#3651).
+The reopen also removes `landed`, which tells of the task's present lifetime
+alone; the timeline keeps the landing (hgl-ai#3711). An opening after a landing
+is a reopen also with no closure between them, since the forge states none from
+while its adaptor was away. So the forge's override `read` of an issue that a
+landing left open queues it again, if its labels allow that. A restart of the
+service folds the stored rows again. That corrects issues reopened earlier, and
+can queue one left open by a landing that the forge stated as opened before
+hgl-ai#3716: close it, or take off `ready`.
+The description of `landed` in `doc.state.task.v3` does not yet say that a
+reopen removes it. That is a follow-up in a contracts change of its own: rule 1
+of `units/README.md` keeps a unit and the contracts out of one change.
 
 A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
@@ -30,6 +41,20 @@ coordinator's `not-run` decision, whose `trigger` is the EVT place of the
 report. It stays as long as the wait that the report began. Until that
 decision comes, the report's own reason is shown. `status REPO#N` shows the
 decision's reason in its line.
+
+A `park` that states its cause in `for` gives that word to `state.for` and to
+`change.for` in the timeline. Without it the task waits for the owner. The
+same events end the wait whatever its cause (hgl-ai#3880).
+
+`doc.state.usual.<repo>` says how long each step usually takes: the median of
+its last 50 durations, over all tasks and for each `unit:<unit>` label that the
+issue has when the step ends. A new detail alone ends no step. A duration is
+between the times at which the hub took two events. The index keeps them, so a
+backlog or a replay gives the same figures. Read it with
+`hgl-ai state get usual.REPO`. `override.state.v1` does not take this key for
+`rebuild`: a restart of the service folds it again.
+
+The task's `headline` is from its newest Ready that states one (hgl-ai#3881).
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.
@@ -60,6 +85,11 @@ correlates a result with its ask, within that seat and task.
 
 The seat document shows one wait. The newest outstanding retry takes
 precedence, followed by the current bridge wait and then a test handoff.
+The wait of a `limited` seat is on `seat`: the arms of `waits` in
+`doc.state.seat.v2` refuse `account`. Its `detail` names the account and the
+fullest window of its last `evt.bridge.account`, with the window's reset.
+That is not the end of the wait. The bridge can stop a seat at a limit of the
+rules, below 100% and in another window, and `evt.bridge.seat` does not say why.
 Replay retains the other asks. A release verdict ends its test wait.
 Recovery can publish an older start late. State compares distinct stored
 start stamps from one tester first, then matching run starts in EVT order.
@@ -131,8 +161,9 @@ if the complete before/after record or its event envelope would exceed
 the kit limits. Recording larger repairs is tracked on #2391.
 
 Preserve the index and rebuild journals with the durable consumer.
-The kit has no bounded EVT scan or acceptance timestamp, so the
-index grows with history and its first hub write supplies the observation time.
+The kit has no bounded EVT scan, so the index grows with history. Each entry
+keeps the time at which the hub took the event. An entry that an earlier
+version wrote keeps the time of its index write.
 The CLI applies timeline retention using the hub clock. Expired documents
 remain in storage because the kit has no delete operation. The rule
 `timeline_kept` counts from the task's end; without it a timeline expires as

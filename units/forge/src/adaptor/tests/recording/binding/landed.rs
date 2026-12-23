@@ -402,6 +402,33 @@ async fn a_start_states_an_issue_left_open_only_if_it_was_opened_again_since() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reopening_after_many_records_is_seen() {
+    // With the reference, the closure and the reopening: one page, one more, and
+    // more than two.
+    for before in [47, 48, 110] {
+        for reopened in [false, true] {
+            let mut rig = Rig::bound().await;
+            rig.ingress.reconcile().await.unwrap();
+            rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+            rig.hear(event(Some(12))).await;
+            assert_eq!(rig.states(), ["closed", "open"]);
+            rig.forge(|f| {
+                f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+                let rows = f.issue_timeline.as_array_mut().unwrap();
+                rows.extend(remarks(401..401 + before));
+                rows.push(turn(900, "close", AFTER));
+                let last = if reopened { "reopen" } else { "comment" };
+                rows.push(turn(901, last, AFTER));
+            });
+            rig.restart().await;
+            rig.ingress.reconcile().await.unwrap();
+            let openings = 1 + usize::from(reopened);
+            assert_eq!(rig.openings(), openings, "{before} {reopened}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_start_that_settles_a_landing_tells_a_reopening_from_an_issue_left_open() {
     for reopened in [false, true] {
         let mut rig = Rig::bound().await;

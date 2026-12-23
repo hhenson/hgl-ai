@@ -1,0 +1,27 @@
+{
+  "env": {
+    "id": "note-0141-7c1e",
+    "kind": "note.report",
+    "v": 2,
+    "time": "20261218T182000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0035-7c1e"
+    },
+    "to_parts": {
+      "kind": "worker",
+      "role": "impl",
+      "repo": "demo",
+      "issue": 12
+    }
+  },
+  "body": {
+    "of": "tests",
+    "ask": "evt-0035-7c1e",
+    "build": "20261218-164657-83181b",
+    "waited_s": 3600,
+    "text": "No report came from a test writer within 3600 s. Go on without it.\n"
+  }
+}

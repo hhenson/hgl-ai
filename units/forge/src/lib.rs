@@ -4,6 +4,7 @@ use http::{Reply, Request, Transport};
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
 pub mod adaptor;
+pub mod command;
 mod comparison;
 mod fact;
 pub mod http;
@@ -12,6 +13,7 @@ mod private_text;
 pub mod receiver;
 mod redact;
 mod schema;
+mod text;
 
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +48,10 @@ fn invalid(msg: impl Into<String>) -> Error {
 }
 
 const PAGE_LIMIT: usize = 50;
+/// Where a Forgejo with the usual settings would cut a list: its page without a `limit`,
+/// and its largest one.
+const FORGE_PAGES: [usize; 2] = [30, PAGE_LIMIT];
+const TIMELINE: &str = "issue timeline";
 const MAX_JSON: usize = 8 << 20;
 const MAX_LIST: usize = 64 << 20;
 
@@ -85,6 +91,7 @@ fn pull_ref(number: u64) -> String {
     format!("refs/pull/{number}/head")
 }
 
+#[derive(Clone)]
 struct ForgejoForge {
     owner: String,
     repo: String,
@@ -181,8 +188,13 @@ impl ForgejoForge {
             .ok_or_else(|| not_found(what))
     }
 
-    /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404.
+    /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404. Not for a timeline,
+    /// whose count is of the page alone: [`Self::timeline_opt`] reads that.
     async fn list_opt(&self, what: &str, relative: &str) -> Result<Option<Vec<Value>>> {
+        let path = relative.split('?').next().unwrap_or_default();
+        if path.trim_end_matches('/').ends_with("/timeline") {
+            return Err(invalid("a timeline cannot be read as a counted list"));
+        }
         let sep = if relative.contains('?') { '&' } else { '?' };
         let first = self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}"));
         let authorization = self.read_authorization();
@@ -226,7 +238,7 @@ impl ForgejoForge {
             }
             let page = match serde_json::from_str::<Value>(&reply.body) {
                 Ok(Value::Array(page)) => page,
-                // An empty list some endpoints (an issue's timeline) give as `null`.
+                // Some endpoints give an empty list as `null`.
                 Ok(Value::Null) if count == 0 => Vec::new(),
                 _ => return Err(resp(what, "page is not a JSON array")),
             };
@@ -252,6 +264,61 @@ impl ForgejoForge {
             return Err(Error::PageLimit(what.into()));
         }
         Ok(Some(items))
+    }
+
+    /// The whole timeline of `issue`, which is `repos/OWNER/REPO/issues/NUMBER` also for a
+    /// pull request. A record that the forge cannot show is `null` in it.
+    async fn timeline(&self, issue: &str) -> Result<Vec<Value>> {
+        self.timeline_opt(issue)
+            .await?
+            .ok_or_else(|| not_found(TIMELINE))
+    }
+
+    /// As [`Self::timeline`]; `Ok(None)` when the forge has no such issue.
+    ///
+    /// Page zero is all of it. Forgejo counts only the rows of the answer, so a cut list
+    /// would look whole: at the size of a page, the next page is asked for too. That page
+    /// can have rows of a whole list, since Forgejo leaves out hidden rows after it cuts
+    /// the pages. Only a row that is not in the list counts.
+    ///
+    /// The limit of this check: a list that is cut and also has hidden rows is shorter
+    /// than a page, and is taken as whole. Forgejo 15 does not cut page zero, and to ask
+    /// for the next page of every short timeline would double the reads of nearly all.
+    async fn timeline_opt(&self, issue: &str) -> Result<Option<Vec<Value>>> {
+        let whole = format!("{issue}/timeline?page=0");
+        let Some(rows) = self.timeline_rows(&whole).await? else {
+            return Ok(None);
+        };
+        let size = rows.len();
+        if !FORGE_PAGES.contains(&size) {
+            return Ok(Some(rows));
+        }
+        let changed = || Error::ListingChanged(TIMELINE.into());
+        let next = format!("{issue}/timeline?limit={size}&page=2");
+        let next = self.timeline_rows(&next).await?.ok_or_else(changed)?;
+        let has_next = |rows: &[Value]| {
+            let mut next = next.iter().filter(|row| !row.is_null());
+            next.all(|row| rows.iter().any(|own| own["id"] == row["id"]))
+        };
+        if has_next(&rows) {
+            return Ok(Some(rows));
+        }
+        // It can have come between the two reads. Then it is in the list now.
+        let rows = self.timeline_rows(&whole).await?.ok_or_else(changed)?;
+        if !has_next(&rows) {
+            return Err(resp(TIMELINE, "the forge gave only a part of it"));
+        }
+        Ok(Some(rows))
+    }
+
+    async fn timeline_rows(&self, relative: &str) -> Result<Option<Vec<Value>>> {
+        match self.get_opt(TIMELINE, relative, MAX_LIST).await? {
+            None => Ok(None),
+            Some(Value::Array(rows)) => Ok(Some(rows)),
+            // So Forgejo gives an empty one.
+            Some(Value::Null) => Ok(Some(Vec::new())),
+            Some(_) => Err(resp(TIMELINE, "not a list")),
+        }
     }
 
     async fn pr_value(&self, repo: &str, number: u64, max: usize) -> Result<Value> {

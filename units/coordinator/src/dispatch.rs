@@ -2,7 +2,9 @@
 //! admission across tasks. Write the reservation before asking, then keep
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
-    Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
+    Binding, Complexity, For, Pool, Refusal, Request, Requirement, Rules, Snapshot, Task, Work,
+    Worker,
+    again::{self, BIND},
     allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
     wake::On,
@@ -154,6 +156,9 @@ struct Row {
     // tries the task again (allowance.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     short: Option<Short>,
+    // What the last refusal on record says that the task waits for (#3886).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<For>,
     // The last note that this unit sent to the implementor. Older rows go by
     // the decision that bound it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -175,10 +180,13 @@ struct Row {
     // Workers' builds and test runs that were not run, by the first ask.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reruns: Vec<routing::Rerun>,
-    // The implementor's turn ran out of allowance, until its request is out
-    // again or another turn starts (#4135).
+    // The implementor's turn ran out of allowance or failed, until its request
+    // is out again or another turn starts (#4135, #3645).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     spent: Option<Box<routing::Spent>>,
+    // Failed turns in a row, by the worker's role.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failures: BTreeMap<String, routing::Failures>,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -238,6 +246,7 @@ impl Row {
             wants_room: false,
             awaits: None,
             short: None,
+            parked: None,
             last_note: None,
             stepped: None,
             unserved: Vec::new(),
@@ -246,6 +255,7 @@ impl Row {
             reports: Vec::new(),
             reruns: Vec::new(),
             spent: None,
+            failures: BTreeMap::new(),
         }
     }
 
@@ -254,6 +264,29 @@ impl Row {
     fn await_state(&mut self, through: u64) {
         self.awaits = Some(through);
         self.wants_room = true;
+    }
+
+    /// The open bind of the implementor. An operator's step has a list of its
+    /// own.
+    fn open_step(&self) -> Option<&Step> {
+        let step = self.pending.as_ref().filter(|_| !self.work.ended);
+        step.filter(|p| p.asked.is_none() && p.choice.is_ok())
+    }
+
+    /// Whether a bind of the task has no known outcome: the implementor's, one
+    /// of a review or a send-back, or one that its next lifetime waits for.
+    fn binds(&self) -> bool {
+        self.open_step().is_some()
+            || (!self.work.ended && self.routing.asked(&self.task).next().is_some())
+            || self.reopens_after_bind()
+    }
+
+    /// Whether one of them is for this seat.
+    fn binds_seat(&self, seat: &hgl_ai_kit::Seat) -> bool {
+        let mut asked = self.routing.asked(&self.task);
+        !self.work.ended
+            && (self.open_step().is_some_and(|p| p.worker.seat() == *seat)
+                || asked.any(|(b, _)| b.worker.seat() == *seat))
     }
 
     /// The allowances whose reset tries this task again.
@@ -271,10 +304,15 @@ impl Row {
             .filter(|_| !self.work.ended)
     }
 
-    /// Whether a request that a turn left for want of allowance is still due.
+    /// Whether a request that a spent or failed turn left is still due.
     fn stopped(&self) -> bool {
         let binds = self.pending.as_ref().is_some_and(|p| p.resent.is_some());
         !self.work.ended && (binds || self.spent.is_some() || self.routing.quota.is_some())
+    }
+
+    /// Whether an earlier lifetime of the task ended before this one.
+    fn reopened(&self) -> bool {
+        self.closing.started > 0
     }
 
     fn key(task: &Task) -> String {
@@ -360,12 +398,10 @@ impl Journal {
         for doc in documents(hub, "doc.bridge.seat.").await? {
             s.seat(doc)?;
         }
-        // Only a bind is settled by the bridge consuming its number.
-        self.reservations.retain(|(w, b)| {
-            !s.workers
-                .get(w)
-                .is_some_and(|h| h.cleared || h.last_number >= b.number)
-        });
+        // Only a bind is settled by the bridge consuming its number. A worker
+        // can still show as cleared while its next lifetime's bind is open.
+        self.reservations
+            .retain(|(w, b)| s.workers.get(w).is_none_or(|h| h.last_number < b.number));
         s.pending.extend(self.reservations.iter().cloned());
         for r in &self.reserved_asks {
             s.pending.insert(r.worker.clone(), r.binding.clone());
@@ -373,7 +409,12 @@ impl Journal {
         if let Some(history) = s.tasks.remove(&self.row.task) {
             self.row.work.writers.extend(history.writers);
         }
-        s.set_aside(&self.row.task, &self.row.work.prior);
+        s.set_aside(&self.row.task, &self.row.work.prior, self.row.reopened());
+        s.silent = again::silent_hosts(hub, &self.row.task).await?;
+        // A pick that is out already stands. Another needs its void first.
+        for (bind, _) in self.row.routing.asked(&self.row.task) {
+            s.silent.remove(&bind.binding.host);
+        }
         Ok(s)
     }
 
@@ -446,7 +487,7 @@ async fn reconcile(
     if let Some(doc) = closing::worker_doc(hub, step.worker).await? {
         // Look for our write first, even if another step has since bound
         // the worker. Otherwise a consumed number can never arrive late.
-        let mut fenced = doc["cleared"] == true;
+        let mut fenced = doc["cleared"] == true && !step.again;
         for entry in doc["bindings"].as_array().into_iter().flatten() {
             if entry["step"] == step.id {
                 ensure!(
@@ -498,6 +539,46 @@ async fn rows(hub: &dyn Hub) -> Result<Option<(Vec<Row>, Revision)>> {
     }
     Ok(Some((rows, doc.revision)))
 }
+
+/// A bridge gave no answer to a bind, or to its void. The outcome is not known,
+/// so the task keeps its place, and no other task waits for it (#4239).
+#[derive(Debug)]
+struct Unanswered {
+    host: String,
+    why: String,
+    /// It was asked now, and not left out since the host is known to be silent.
+    asked: bool,
+}
+
+impl Unanswered {
+    fn of(bind: &Bind<'_>) -> Self {
+        let (role, host) = (&bind.worker.role, &bind.binding.host);
+        Self {
+            host: host.clone(),
+            why: format!("the bridge of {host} did not answer the bind of {role}"),
+            asked: true,
+        }
+    }
+
+    fn known(bind: &Bind<'_>) -> Self {
+        let (role, host) = (&bind.worker.role, &bind.binding.host);
+        Self {
+            host: host.clone(),
+            why: format!(
+                "the bind of {role} waits for the bridge of {host}, which does not answer"
+            ),
+            asked: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "binding unanswered: {}", self.why)
+    }
+}
+
+impl std::error::Error for Unanswered {}
 
 /// A concurrent rotation invalidates a read of all rows.
 async fn unmoved(hub: &dyn Hub, read: Revision) -> Result<()> {
@@ -622,6 +703,115 @@ impl Dispatch {
         Ok((outcome, revision))
     }
 
+    /// [`Self::finish`], but a bind that gets no answer is left for later.
+    /// Nothing is given then: the step stays open and keeps its place.
+    async fn try_finish(
+        &self,
+        hub: &dyn Hub,
+        journal: &mut Journal,
+        revision: Revision,
+        retry: bool,
+        offer: Option<u64>,
+        trigger: u64,
+    ) -> Result<Option<(Handled, Revision)>> {
+        match Box::pin(self.finish(hub, journal, revision, retry, offer)).await {
+            Ok(done) => {
+                self.bind_over(hub, &journal.row.task).await?;
+                Ok(Some(done))
+            }
+            Err(e) => {
+                let task = &journal.row.task;
+                self.bind_later(hub, task, trigger, e).await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// List a bind that got no answer for its next try. Any other error stays.
+    async fn bind_later(
+        &self,
+        hub: &dyn Hub,
+        task: &Task,
+        trigger: u64,
+        e: anyhow::Error,
+    ) -> Result<()> {
+        let Some(Unanswered { host, why, asked }) = e.downcast_ref() else {
+            return Err(e);
+        };
+        let at = self.step_due(hub);
+        again::unanswered(hub, task, trigger, at, (host, why, *asked)).await
+    }
+
+    /// The task waits for no bridge now, unless a bind of it is still open. Its
+    /// entry is due at once: `bind_again` takes it off and offers the room.
+    async fn bind_over(&self, hub: &dyn Hub, task: &Task) -> Result<()> {
+        if again::lists(&BIND, hub, task).await? && !Box::pin(Row::newest(hub, task)).await?.binds()
+        {
+            again::over(hub, task).await?;
+        }
+        Ok(())
+    }
+
+    /// Try a bind again that got no answer. With none again it waits on, and
+    /// holds back nothing else.
+    async fn bind_again(&self, hub: &dyn Hub, task: &Task, trigger: u64) -> Result<()> {
+        let reads = self.tuning.get().history_reads;
+        let (mut j, mut rev) = Journal::load(hub, task, None, reads).await?;
+        if let Some(mut at) = rev.filter(|_| j.row.reopens_after_bind()) {
+            if let Err(e) = Box::pin(self.reopen(hub, &mut j, &mut at, trigger)).await {
+                return self.bind_later(hub, task, trigger, e).await;
+            }
+            (j, rev) = Journal::load(hub, task, None, reads).await?;
+        }
+        // The route below takes up a repeated request and a review.
+        let own = j.row.open_step().is_some_and(|p| p.resent.is_none());
+        if let Some(rev) = rev.filter(|_| own) {
+            let offer = Some(trigger);
+            let done = self.try_finish(hub, &mut j, rev, true, offer, trigger);
+            let Some((_, rev)) = done.await? else {
+                return Ok(());
+            };
+            self.park(hub, &mut j, rev).await?;
+        }
+        Box::pin(self.route(hub, task, trigger)).await?;
+        // Unless the route has listed it anew.
+        if !again::held(&BIND, hub).await?.contains(task) {
+            // One that the route could not come to is tried again. Its host is
+            // not known to be silent any more.
+            let open = Box::pin(Row::newest(hub, task)).await?.binds();
+            let later = open.then(|| again::Later::Record(self.step_due(hub)));
+            again::set(&BIND, hub, task, trigger, later).await?;
+        }
+        // A host that answers again can take what was refused for it.
+        self.route_reviews(hub, trigger, None, Some(task), None)
+            .await?;
+        Box::pin(self.fill_room(hub, trigger, false)).await
+    }
+
+    /// Route the reviews of a repository, or of all, but not `past`. One whose
+    /// bind had no answer waits for its next try, unless this event is its `own`.
+    async fn route_reviews(
+        &self,
+        hub: &dyn Hub,
+        trigger: u64,
+        repo: Option<&str>,
+        past: Option<&Task>,
+        own: Option<&Task>,
+    ) -> Result<()> {
+        for input in self.review_inputs(hub).await? {
+            let task = &input.task;
+            if repo.is_some_and(|r| r != task.repo) || past == Some(task) {
+                continue;
+            }
+            // Read for each: a route before this one can take a while.
+            if own != Some(task) && again::held(&BIND, hub).await?.contains(task) {
+                continue;
+            }
+            Box::pin(self.route(hub, task, trigger)).await?;
+        }
+        Ok(())
+    }
+
     fn unassigned(&self, at: u64, why: &str, offered: bool) -> Unassigned {
         Unassigned {
             at,
@@ -667,12 +857,17 @@ impl Dispatch {
                 "decision id already used"
             );
         } else if let Ok(pick) = &step.choice {
+            let bind = step.request().again(journal.row.reopened());
+            if step.asked.is_none()
+                && again::waits_for_host(hub, &journal.row.task, &pick.binding.host).await?
+            {
+                return Err(Unanswered::known(&bind).into());
+            }
             let until = hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-            let bind = step.request();
             let request = bind.bind();
             let id = request.id.clone().unwrap();
             let Answer::Reply(answer) = hub.request(request, until).await? else {
-                bail!("binding unanswered")
+                return Err(Unanswered::of(&bind).into());
             };
             let (reply_id, reply) = Reply::of(&answer.body).context("invalid bridge reply")?;
             ensure!(id == reply_id, "bind reply id mismatch");
@@ -694,9 +889,14 @@ impl Dispatch {
                         // also mean the bridge found the original binding.
                         let until =
                             hub.clock().now() + chrono::Duration::seconds(self.bind_seconds.into());
-                        hub.request(bind.void(), until).await?;
+                        let answer = hub.request(bind.void(), until).await?;
                         evidence =
                             reconcile(hub, &bind, &reason, &mut journal.row.deferred).await?;
+                        if evidence == Evidence::Unknown
+                            && matches!(answer, Answer::NoAnswer { .. })
+                        {
+                            return Err(Unanswered::of(&bind).into());
+                        }
                         ensure!(evidence != Evidence::Unknown, "waiting for binding or void");
                     }
                     if evidence != Evidence::Written {
@@ -721,6 +921,7 @@ impl Dispatch {
         if published.is_none() {
             hub.publish(decision).await?;
         }
+        journal.row.parked = step.choice.as_ref().err().and_then(Refusal::word);
         if step.choice.is_ok() {
             // The note can outlive JetStream's duplicate window.
             let note = step.note();
@@ -827,7 +1028,7 @@ impl Dispatch {
         worker: &Worker,
         class: Complexity,
         s: &mut Snapshot,
-    ) -> Result<Result<crate::Recommendation, String>> {
+    ) -> Result<Result<crate::Recommendation, Refusal>> {
         let rules = rules(hub).await?;
         Self::restore(hub, &worker.task, s).await?;
         let usage = Self::usage(hub).await?;
@@ -867,12 +1068,13 @@ impl Dispatch {
         for task in tasks {
             if task != *current {
                 let row = Row::read(hub, &task).await?;
+                let again = row.reopened();
                 ends.insert(task.clone(), row.closing);
                 let mut work = row.work;
                 if let Some(history) = s.tasks.remove(&task) {
                     work.writers.extend(history.writers);
                 }
-                s.set_aside(&task, &work.prior);
+                s.set_aside(&task, &work.prior, again);
                 s.tasks.insert(task, work);
             }
         }
@@ -1026,12 +1228,20 @@ impl Dispatch {
     /// want of it, in owner priority, then label order. None of them has an
     /// event of its own to try it again (#3407). One that `start_labels` holds
     /// waits with them until other rules list its labels (#3612).
-    async fn fill_room(&self, hub: &dyn Hub, trigger: u64) -> Result<()> {
+    ///
+    /// `causes`: the event can have changed what the tasks wait for, so each is
+    /// tried, also while N is full.
+    ///
+    /// A bind that gets no answer leaves its task for later, and the others are
+    /// still offered the room (#4239).
+    async fn fill_room(&self, hub: &dyn Hub, trigger: u64, causes: bool) -> Result<()> {
         let Some((mut all, mut revision)) = rows(hub).await? else {
             return Ok(());
         };
         // Work in hand goes before a new task.
+        let held = again::held(&BIND, hub).await?;
         let stopped = all.iter().filter(|r| r.stopped());
+        let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
         if !stopped.is_empty() {
             for task in &stopped {
@@ -1039,6 +1249,8 @@ impl Dispatch {
             }
             (all, revision) = rows(hub).await?.context("missing task pool")?;
         }
+        // Also those whose bind was asked for just now.
+        let held = again::held(&BIND, hub).await?;
         let rows = all;
         // These need no place, so a full N does not take them off the list.
         let kept = rows
@@ -1064,7 +1276,7 @@ impl Dispatch {
         let owed: Vec<_> = open.filter(untold).map(|r| r.task.clone()).collect();
         let mut waiting: Vec<_> = rows
             .into_iter()
-            .filter(|r| !r.work.ended)
+            .filter(|r| !r.work.ended && !held.contains(&r.task))
             .filter(|r| match &r.pending {
                 // A cut delivery of this same event left it.
                 Some(step) => step.delivery() == trigger,
@@ -1094,13 +1306,21 @@ impl Dispatch {
             let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
             let mut rev = rev.context("missing task pool")?;
             let retry = j.row.pending.is_some();
+            let mut at_limit = false;
             if !retry {
                 let class = j.row.work.class;
                 let before = j.row.short.is_some();
                 let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
+                at_limit =
+                    refused.is_some() && rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit);
+                // One that waits for something else now says so, or the owner
+                // would not see that it needs them.
+                let word = refused.and_then(|s| s.choice.as_ref().err()?.word());
+                let told = word == j.row.parked;
                 if let Some(step) = refused
-                    && (j.row.closing.replayed != trigger || hub.fetch(&step.id()).await?.is_some())
+                    && ((j.row.closing.replayed != trigger && told)
+                        || hub.fetch(&step.id()).await?.is_some())
                 {
                     // Its refusal is on record. Say nothing new, but keep what
                     // it waits for now.
@@ -1109,8 +1329,8 @@ impl Dispatch {
                         j.save(hub, Some(rev)).await?;
                     }
                     tried(&j.row);
-                    if rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit) {
-                        full = true;
+                    full |= at_limit;
+                    if at_limit && !causes {
                         break;
                     }
                     continue;
@@ -1122,10 +1342,17 @@ impl Dispatch {
                     continue;
                 }
             }
-            let done = self.finish(hub, &mut j, rev, retry, Some(trigger)).await?;
-            self.park(hub, &mut j, done.1).await?;
-            tried(&j.row);
+            let offer = Some(trigger);
+            let done = self.try_finish(hub, &mut j, rev, retry, offer, trigger);
+            if let Some((_, rev)) = done.await? {
+                self.park(hub, &mut j, rev).await?;
+                tried(&j.row);
+            }
             crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
+            full |= at_limit;
+            if at_limit && !causes {
+                break;
+            }
         }
         // Without a place no allowance helps. The end that makes one offers it
         // to them all, so none of them waits for an account until then.
@@ -1341,16 +1568,23 @@ impl Dispatch {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
+        if let Fact::BindAgain(task) = &fact {
+            // Another bind can have found the host silent since this wake. The
+            // task then has a later one.
+            if !again::held(&BIND, hub).await?.contains(task) {
+                Box::pin(self.bind_again(hub, task, m.place.seq)).await?;
+            }
+            return Ok(Handled::Done);
+        }
         if let Fact::Reading(account) = &fact {
             allowance::heard(hub, account).await?;
             return Ok(Handled::Done);
         }
         if matches!(fact, Fact::Allowance) {
             // A review of work in hand goes before a new task.
-            for input in self.review_inputs(hub).await? {
-                Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
-            }
-            Box::pin(self.fill_room(hub, m.place.seq)).await?;
+            self.route_reviews(hub, m.place.seq, None, None, None)
+                .await?;
+            Box::pin(self.fill_room(hub, m.place.seq, true)).await?;
             return Ok(Handled::Done);
         }
         let landed = m.env.kind == "evt.lander.landed";
@@ -1386,29 +1620,40 @@ impl Dispatch {
                     Box::pin(self.route(hub, task, m.place.seq)).await?;
                 }
             }
-            let closing = task.filter(|_| landed);
-            for input in self.review_inputs(hub).await? {
-                if (closing.is_some() || repo.as_ref().is_none_or(|r| r == &input.task.repo))
-                    && closing.as_ref() != Some(&input.task)
-                {
-                    Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
-                }
-            }
+            // One that landed or began was routed above.
+            let own = task.as_ref().filter(|_| !landed && !began);
+            let closing = task.as_ref().filter(|_| landed);
+            let repo = repo.as_deref().filter(|_| closing.is_none());
+            self.route_reviews(hub, m.place.seq, repo, closing, own)
+                .await?;
             // An end makes room, and so can other rules.
             if rules || landed || began {
-                Box::pin(self.fill_room(hub, m.place.seq)).await?;
+                Box::pin(self.fill_room(hub, m.place.seq, rules)).await?;
             }
             return Ok(result);
         }
         let Some(task) = task else {
             return Ok(Handled::Done);
         };
-        let bound = matches!(fact, Fact::Bound(..));
+        let seat = match &fact {
+            Fact::Bound(_, seat) => Some(seat.clone()),
+            _ => None,
+        };
+        let bound = seat.is_some();
         let opened = matches!(fact, Fact::Reopened(_));
         let answered = matches!(fact, Fact::Done(..));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
         let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
+        // The bridge wrote a bind that had no answer.
+        if let Some(seat) = &seat
+            && !began
+            && again::lists(&BIND, hub, &task).await?
+            && Box::pin(Row::newest(hub, &task)).await?.binds_seat(seat)
+        {
+            Box::pin(self.bind_again(hub, &task, m.place.seq)).await?;
+            return Ok(result);
+        }
         if !began && (bound || !matches!(result, Handled::Done)) {
             // A refused bind ends the wait for the document all the same.
             if !bound && matches!(result, Handled::Refused(_)) {
@@ -1423,13 +1668,12 @@ impl Dispatch {
         // row of a new lifetime no longer has the end of the one before. A
         // helper's finished ask frees its place on an account.
         if ended || began || answered {
-            for input in self.review_inputs(hub).await? {
-                Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
-            }
+            self.route_reviews(hub, m.place.seq, None, None, None)
+                .await?;
         }
         // A label of the new lifetime can have come before it began.
         if ended || opened || began || answered {
-            Box::pin(self.fill_room(hub, m.place.seq)).await?;
+            Box::pin(self.fill_room(hub, m.place.seq, false)).await?;
         }
         Ok(result)
     }
@@ -1471,7 +1715,15 @@ impl Dispatch {
         task: Task,
         initial: Option<crate::pull::Staged>,
     ) -> Result<Handled> {
-        Box::pin(self.fold_one(hub, m, fact, task, initial, false)).await
+        let folded = self.fold_one(hub, m, fact, task.clone(), initial, false);
+        match Box::pin(folded).await {
+            // A reopened issue waits for the bind of its earlier lifetime.
+            Err(e) => {
+                self.bind_later(hub, &task, m.place.seq, e).await?;
+                Ok(Handled::Done)
+            }
+            done => done,
+        }
     }
 
     /// With `replay`, of a lifetime that began before this event, only change
@@ -1496,8 +1748,9 @@ impl Dispatch {
         // A skipped delivery may still owe its publication. A later step
         // must never supersede an ID that the hub hasn't recorded.
         Self::publish_review(hub, &journal.row).await?;
-        // A skipped bind still reserves room. Only its own redelivery
-        // retries it, so unrelated tasks and completions can proceed.
+        // A skipped bind, or one with no answer, still reserves room. Only
+        // its own redelivery or `bind_again` retries it, so unrelated tasks
+        // and completions can proceed.
         if journal
             .row
             .pending
@@ -1514,14 +1767,16 @@ impl Dispatch {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.scope.is_some());
-            let woken = matches!(fact, Fact::Wake(_)) && journal.row.closing.replayed != trigger;
+            let woken = matches!(fact, Fact::Wake(_) | Fact::Cleared(_))
+                && journal.row.closing.replayed != trigger;
             // The bind of a repeated request is not the event's own either.
             let resent = journal.row.pending.as_ref();
             let resent = resent.is_some_and(|p| p.resent.is_some());
             let offer = (resent || scoped && !woken).then_some(trigger);
-            let (outcome, revision) = self
-                .finish(hub, &mut journal, revision, true, offer)
-                .await?;
+            let done = self.try_finish(hub, &mut journal, revision, true, offer, trigger);
+            let Some((outcome, revision)) = done.await? else {
+                return Ok(Handled::Done);
+            };
             if offer.is_some() {
                 // The bind was refused, and not the event: the rest follows.
                 self.park(hub, &mut journal, revision).await?;
@@ -1808,6 +2063,12 @@ impl Dispatch {
                 woken = row.awaits.is_some() && row.pending.is_none();
                 woken
             }
+            // An implementor that was still to be cleared when the issue was
+            // opened again can be bound now.
+            Fact::Cleared(w) => {
+                woken = w.role == "impl" && row.wants_room && row.pending.is_none();
+                woken
+            }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
             Fact::Rules
@@ -1816,7 +2077,8 @@ impl Dispatch {
             | Fact::Other
             | Fact::Landed(_)
             | Fact::Bound(..)
-            | Fact::StepAgain(_) => {
+            | Fact::StepAgain(_)
+            | Fact::BindAgain(_) => {
                 return Ok(Handled::Done);
             }
         };
@@ -1863,10 +2125,9 @@ impl Dispatch {
             .as_ref()
             .is_some_and(|p| p.delivery() == trigger)
         {
-            let done = self
-                .finish(hub, &mut journal, revision, false, None)
-                .await?;
-            return Ok(done.0);
+            let done = self.try_finish(hub, &mut journal, revision, false, None, trigger);
+            // With no answer the event is done, and the bind is tried again.
+            return Ok(done.await?.map_or(Handled::Done, |(outcome, _)| outcome));
         }
         Ok(Handled::Done)
     }
@@ -1929,6 +2190,7 @@ impl Unit for Dispatch {
             crate::wake::check(ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::LAND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::STEP, ctx.hub.as_ref()).await,
+            crate::again::check(&BIND, ctx.hub.as_ref()).await,
             crate::again::check(&crate::again::RUN, ctx.hub.as_ref()).await,
             not_run,
         ]

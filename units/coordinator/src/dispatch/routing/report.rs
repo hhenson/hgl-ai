@@ -1,7 +1,7 @@
 //! A bound worker that stands still (#3643): its turn ended with nothing open
 //! and no Ready in hand, a reviewer's with no receipt for its review (#3713),
-//! its turn failed, or it says that it is blocked. No later event starts it
-//! again, so the controller is told once for each event.
+//! its turn failed and is not run again (failed.rs), or it says that it is
+//! blocked. No later event starts it again, so the controller is told once for each event.
 //!
 //! What to say is saved in the task's row with the event, under IDs made from
 //! the event's place. A cut one is finished and never made twice.
@@ -35,7 +35,15 @@ enum Halt {
         /// The head whose review a reviewer still owes.
         owed: Option<String>,
     },
-    Failed,
+    Failed {
+        /// How often its request went out again before this turn.
+        tries: usize,
+    },
+    /// A person or the controller ended its turn.
+    Settled {
+        /// What the task waits for now, if this turn left anything open.
+        next: Option<String>,
+    },
     Blocked,
 }
 
@@ -63,7 +71,7 @@ fn halt(m: &Message) -> Option<(Worker, Halt)> {
         }
         // The account's limit is not the worker's fault, nor the task's. Its
         // request goes out again by itself (quota.rs).
-        "failed" if b["outcome"] != "quota" => Halt::Failed,
+        "failed" if b["outcome"] != "quota" => Halt::Failed { tries: 0 },
         _ => return None,
     };
     Some((serde_json::from_value(b["seat"].clone()).ok()?, halt))
@@ -117,6 +125,25 @@ impl Row {
             r.at >= at && (r.to_worker || self.review.visit().is_none_or(|now| now.head != head))
         });
         !back && !refused
+    }
+
+    /// What starts the work again that this worker's settled turn left. None if
+    /// it left nothing: the Ready is in hand, or no review is owed.
+    async fn next_step(&self, hub: &dyn Hub, worker: &Worker, b: &Value) -> Result<Option<String>> {
+        if crate::worker::review(&worker.role) {
+            // An assign goes to the implementor alone.
+            let order = self.owed_review(hub, worker, &b["notes"]).await?;
+            let Task { repo, issue } = &self.task;
+            return Ok(order.map(|o| {
+                format!(
+                    "its review waits for `hgl-ai coordinator override step {repo}#{issue} \
+                     review --pr {} --head {} --reason TEXT`",
+                    o.intent.pr, o.intent.head
+                )
+            }));
+        }
+        let waits = worker.role == "impl" && !self.in_hand(b["end_head"].as_str());
+        Ok(waits.then(|| "the task waits for an assign or a note".into()))
     }
 
     /// The review request that this reviewer was given, if it stands, its turn
@@ -173,14 +200,24 @@ impl Halted {
                     refused,
                 )
             }
-            Halt::Failed => {
+            Halt::Settled { next } => {
+                let mut what = format!(
+                    "a person or the controller ended turn {turn} of {name}: it is not run again"
+                );
+                if let Some(next) = next {
+                    what += &format!(", and {next}");
+                }
+                ("turn-failed", what, failure(b))
+            }
+            Halt::Failed { tries } => {
                 let end = b["ending"]["kind"].as_str().unwrap_or_default();
                 let outcome = b["outcome"].as_str().unwrap_or_default();
-                (
-                    "turn-failed",
-                    format!("turn {turn} of {name} failed, outcome {outcome}, ending {end}"),
-                    failure(b),
-                )
+                let mut what =
+                    format!("turn {turn} of {name} failed, outcome {outcome}, ending {end}");
+                if tries > 0 {
+                    what += &format!(", after {tries} new tries in a row");
+                }
+                ("turn-failed", what, failure(b))
             }
             Halt::Blocked => {
                 let turn = match turn_at(doc, m) {
@@ -281,7 +318,7 @@ impl Report {
     }
 }
 
-fn id(task: &Task, trigger: u64) -> String {
+pub(super) fn id(task: &Task, trigger: u64) -> String {
     format!("halted-{trigger}-{}", crate::review::scope(task))
 }
 
@@ -301,6 +338,7 @@ impl Dispatch {
                 !r.decided || r.trigger > trigger || json!(r.worker.seat()) != m.body["seat"]
             });
         }
+        row.ended_clean(m)?;
         let Some((worker, mut halt)) = halt(m).filter(|(w, _)| w.task == row.task) else {
             return Ok(());
         };
@@ -309,10 +347,20 @@ impl Dispatch {
         };
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior);
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let bound = seats.workers.get(&worker);
         if bound.is_none_or(|h| h.cleared || h.current.is_none()) {
             return Ok(());
+        }
+        if let Halt::Failed { tries } = &mut halt {
+            if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
+                return Ok(());
+            }
+            *tries = row.failures.get(&worker.role).map_or(0, |f| f.tries);
+            if failed::ended_on_purpose(&m.body) {
+                let next = row.next_step(hub, &worker, &m.body).await?;
+                halt = Halt::Settled { next };
+            }
         }
         if let Halt::Idle { owed, .. } = &mut halt
             && crate::worker::review(&worker.role)

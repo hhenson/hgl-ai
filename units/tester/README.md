@@ -150,8 +150,10 @@ test, the launcher atomically replaces the setup record. A surviving
 setup record proves the test was never authorized, so recovery can
 release the claim once cap exits. Ambiguous records still block startup.
 
-A file that `run` names and the pack does not have ends the step as not run, and
-the reason names it. A file that a step leaves and the tester does not keep is
+A step whose `run` names a file or directory that the pack does not have fails at
+once, and the reason names it (hgl-ai#4213). The cause is in the change, so the
+worker that asked gets this result as any other, and no retry is made. A step that
+cannot start for another reason (the host, a need) is not run. A file that a step leaves and the tester does not keep is
 in the tester's log with its size and the limit, and in the step's reason where
 it was a report that the verdict needs.
 

@@ -52,6 +52,8 @@ pub(super) struct Bound {
     pending: VecDeque<Delivery>,
     /// The waits that a note taken here ends, as last judged.
     ended: Vec<Value>,
+    /// Those of them that an `assign` ends, their work being over with no result.
+    given_up: Vec<Value>,
     /// Notes held until what became of them is known and out: each with the
     /// turn that admitted it, or none while its document is not read yet. A
     /// failed read or acknowledgement leaves it here.
@@ -316,6 +318,7 @@ impl Bound {
             pending: VecDeque::new(),
             settling: Vec::new(),
             ended: Vec::new(),
+            given_up: Vec::new(),
             running: None,
             done: None,
             replays: requests::Replays::new(),
@@ -332,6 +335,16 @@ impl Bound {
 
     pub fn serves(&self, host: &str) -> bool {
         self.inbox.is_some() && self.here(host)
+    }
+
+    /// The notes of a worker served here that wait for its turn, once all that
+    /// were given before a restart came again. None: another host's, or too soon.
+    pub(super) fn asks_here(
+        &self,
+        host: &str,
+        now: Time,
+    ) -> Option<std::collections::vec_deque::Iter<'_, Delivery>> {
+        (self.worker() && self.serves(host) && !self.owed.out(now)).then(|| self.pending.iter())
     }
 
     fn cleared(&self) -> bool {
@@ -882,7 +895,7 @@ impl Bound {
         while let Some(d) = self.pending.get(i) {
             let msg = d.message.as_ref().unwrap();
             if self.owed.holds(msg, now)
-                || dispatch::waits(&bus.senders, &self.seen, msg)
+                || (dispatch::waits(&bus.senders, &self.seen, msg) && !self.gives_up(msg))
                 || dispatch::publishing(&bus.senders, &self.seen, &journal, msg)
             {
                 i += 1;
@@ -955,12 +968,14 @@ impl Bound {
         Ok(())
     }
 
-    /// Note the waits that a note taken here ends: one that closes its task,
-    /// or a reply that the records of its work prove. A record that cannot be
-    /// read proves nothing.
+    /// Note the waits that a note taken here ends: one that closes its task, a
+    /// reply that the records of its work prove, or an `assign` where they show
+    /// that no reply comes. A record that cannot be read proves nothing.
     async fn judge(&mut self, bus: &Bus) {
         let value = &self.seen;
-        let mut ended = Vec::new();
+        let (mut ended, mut given_up) = (Vec::new(), Vec::new());
+        let mut notes = self.pending.iter().filter_map(|d| d.message.as_ref().ok());
+        let assigned = notes.any(|msg| dispatch::assigns(value, msg));
         for ask in list(value, "asks").iter().filter(|a| dispatch::waiting(a)) {
             for msg in self.pending.iter().filter_map(|d| d.message.as_ref().ok()) {
                 let proven = match replies::prove(bus, value, ask, msg).await {
@@ -975,8 +990,23 @@ impl Bound {
                     break;
                 }
             }
+            if assigned && !ended.contains(&ask["id"]) && replies::fruitless(bus, value, ask).await
+            {
+                ended.push(ask["id"].clone());
+                given_up.push(ask["id"].clone());
+            }
         }
         self.ended = ended;
+        self.given_up = given_up;
+    }
+
+    /// Whether `msg` is an `assign` that ends every wait of the worker, as
+    /// [`Self::judge`] found. Its admission looks again.
+    fn gives_up(&self, msg: &Message) -> bool {
+        dispatch::assigns(&self.seen, msg)
+            && list(&self.seen, "asks")
+                .iter()
+                .all(|a| !dispatch::waiting(a) || self.given_up.contains(&a["id"]))
     }
 
     /// Whether a build or a test run of the worker is still awaited: for one

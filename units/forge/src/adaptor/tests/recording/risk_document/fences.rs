@@ -65,7 +65,7 @@ async fn a_record_that_only_the_last_look_at_the_pull_request_shows_is_remembere
     rig.idle().await;
     rig.world(|w| {
         // After the last read of a subject, and gone in the next attempt.
-        w.at("issues/41/timeline?limit=50", 2, |w| {
+        w.at("issues/41/timeline?page=0", 2, |w| {
             w.at("issues/40/timeline?page=0", 1, |w| {
                 let row = event(335, false, "risk-high", DATE, dev());
                 w.item(40).timeline.push(row);

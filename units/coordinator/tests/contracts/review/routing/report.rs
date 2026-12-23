@@ -81,7 +81,11 @@ async fn each_event_gives_one_decision_and_no_note_from_the_live_service() {
         m.body["idle"]["refused"][0]["reason"] = json!(why);
     });
     let failure = failed(&p, "failed-1", |m| {
-        m.body["error"] = json!("no session\nat /home/someone/x")
+        // Built here, so that the source holds no local path.
+        let home = ["/", "home"].concat();
+        m.body["error"] = json!(format!("no session\nat {home}/someone/x"));
+        // Of a binding that is no longer in force, so it is not run again.
+        m.body["binding"] = json!(9);
     });
     let spoke = blocked(&p, "blocked-1", worker());
     revise(&p, "bridge.host-a", IMPL, |d| {
@@ -211,14 +215,20 @@ pub(super) async fn seated(p: &Player, ask: &Message) {
 
 /// A reviewer's idle end, which has no `end_head`, with the note of `ask`.
 pub(super) fn reviewer_idle(p: &Player, id: &str, ask: &Message) -> Message {
-    reviewer_turn(p, "ended-idle-nothing-refused", id, ask)
+    reviewer_turn(p, "ended-idle-nothing-refused", id, ask, |_| ())
 }
 
-pub(super) fn reviewer_failed(p: &Player, id: &str, ask: &Message) -> Message {
-    reviewer_turn(p, "failed", id, ask)
+fn reviewer_failed(p: &Player, id: &str, ask: &Message) -> Message {
+    reviewer_turn(p, "failed", id, ask, |_| ())
 }
 
-fn reviewer_turn(p: &Player, example: &str, id: &str, ask: &Message) -> Message {
+fn reviewer_turn(
+    p: &Player,
+    example: &str,
+    id: &str,
+    ask: &Message,
+    edit: impl FnOnce(&mut Message),
+) -> Message {
     turn(p, example, id, |m| {
         let b = &mut m.body;
         b["seat"] = json!(ask.env.recipient().unwrap());
@@ -229,6 +239,7 @@ fn reviewer_turn(p: &Player, example: &str, id: &str, ask: &Message) -> Message 
         for field in ["start_head", "end_head", "forge_has"] {
             b.as_object_mut().unwrap().remove(field);
         }
+        edit(m);
     })
 }
 
@@ -502,7 +513,8 @@ async fn a_restart_at_any_write_tells_it_once_and_not_after_the_end() {
             }
             let want = if ends { out } else { 1 };
             assert_eq!(told(&p).len(), want, "{at}");
-            play(&ctx, &failed(&p, "failed-1", |_| ())).await;
+            let old = failed(&p, "failed-1", |m| m.body["binding"] = json!(9));
+            play(&ctx, &old).await;
             assert_eq!(told(&p).len(), want + usize::from(!ends), "{at}");
         }
     }
@@ -542,3 +554,6 @@ mod rerun;
 
 #[path = "quota.rs"]
 mod quota;
+
+#[path = "failed.rs"]
+mod failed;

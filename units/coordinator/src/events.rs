@@ -1,6 +1,6 @@
 //! Facts for admission. Unknown fields are ignored. Refuse an incomplete
 //! writer stamp before it can change review eligibility.
-use crate::{Complexity, Recommendation, Requirement, Task, Worker};
+use crate::{Complexity, Recommendation, Refusal, Requirement, Task, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message, Seat,
@@ -122,6 +122,8 @@ pub(crate) enum Fact {
     Reopened(Task),
     // A bridge wrote a binding for a worker or a topic.
     Bound(Task, Seat),
+    // A bridge cleared a worker that is no reviewer.
+    Cleared(Worker),
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
@@ -142,6 +144,8 @@ pub(crate) enum Fact {
     Reading(String),
     /// An operator's step is still open.
     StepAgain(Task),
+    /// A bind that no bridge answered is due again.
+    BindAgain(Task),
     Done(Worker, String),
     Other,
 }
@@ -160,10 +164,11 @@ impl Fact {
             | Self::ReceiptConflict(t, _, _)
             | Self::Wake(t)
             | Self::Again(t)
-            | Self::StepAgain(t) => Some(t),
+            | Self::StepAgain(t)
+            | Self::BindAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
-            Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
+            Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::Rules
             | Self::Allowance
@@ -384,6 +389,11 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     );
                     return Ok(Fact::Bound(t, seat));
                 }
+                if b["state"] == "cleared" && b["seat"]["kind"] == "worker" {
+                    let w: Worker = serde_json::from_value(b["seat"].clone())?;
+                    ensure!(b["task"] == json!(w.task), "wrong seat task");
+                    return Ok(Fact::Cleared(w));
+                }
                 return Ok(Fact::Other);
             }
             let w: Worker = serde_json::from_value(b["seat"].clone())?;
@@ -545,6 +555,12 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
         ("evt.bridge.turn", 2) => {
             ensure!(bridge, "invalid turn sender");
             turn(b)?;
+            // The deputy answers the owner. Its turn can name the task that
+            // the thread is about, yet is no work on it. One that claims to
+            // write goes on, so that the task's writers refuse it.
+            if b["role"] == "deputy" && b["can_write"] != true && b["phase"] != "round-end-done" {
+                return Ok(Fact::Other);
+            }
             match crate::cap::turn_task(b) {
                 Ok(task) => {
                     if b["can_write"] == true || b["phase"] == "round-end-done" {
@@ -651,6 +667,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::again::BIND.rule && b["state"] == "not-acted" {
+                Ok(Fact::BindAgain(task(about()?.issue)?))
             } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
                 Ok(Fact::Allowance)
             } else {
@@ -684,11 +702,11 @@ pub(crate) struct Step {
     pub resent: Option<Box<Resent>>,
     pub worker: Worker,
     pub class: Complexity,
-    pub choice: Result<Recommendation, String>,
+    pub choice: Result<Recommendation, Refusal>,
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
-/// (#4135). Its IDs come from that end, so the request goes out again once.
+/// (#4135) or failed (#3645). Its IDs come from that end, so the request goes out again once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Resent {
     /// The EVT place of the turn's end.
@@ -702,13 +720,25 @@ pub(crate) struct Resent {
     /// The decision that bound the worker before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
+    /// After a failed turn: which try in a row this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<usize>,
 }
 
 impl Resent {
-    pub const RULE: &str = "allowance-spent";
+    pub fn rule(&self) -> &'static str {
+        match self.again {
+            Some(_) => "failed-turn-again",
+            None => "allowance-spent",
+        }
+    }
 
     fn key(&self, task: &Task) -> String {
-        format!("quota-{}-{}", self.at, crate::review::scope(task))
+        let cause = match self.again {
+            Some(_) => "failed",
+            None => "quota",
+        };
+        format!("{cause}-{}-{}", self.at, crate::review::scope(task))
     }
 
     pub fn id(&self, task: &Task) -> String {
@@ -835,6 +865,7 @@ impl Step {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
+            again: false,
         }
     }
     pub fn decision_event(&self) -> Draft {
@@ -847,14 +878,17 @@ impl Step {
             }
             Err(why) => {
                 event["action"] = json!("park");
-                event["reason"] = json!(why);
+                event["reason"] = json!(why.why);
+                if let Some(word) = why.word() {
+                    event["for"] = json!(word);
+                }
             }
         }
         if let Some(asked) = &self.asked {
             asked.mark(&mut event);
         }
         if let Some(resent) = &self.resent {
-            event["rule"] = json!(Resent::RULE);
+            event["rule"] = json!(resent.rule());
             if let Some(old) = &resent.supersedes {
                 event["supersedes"] = json!(old);
             }
@@ -888,9 +922,14 @@ pub(crate) struct Bind<'a> {
     pub trigger: u64,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
+    /// The task's issue was opened again: a cleared worker can be bound.
+    pub again: bool,
 }
 
 impl Bind<'_> {
+    pub fn again(self, again: bool) -> Self {
+        Self { again, ..self }
+    }
     pub fn parts(&self) -> Value {
         let mut body = json!(self.binding);
         body["worker"] = self.worker.parts();
@@ -899,6 +938,9 @@ impl Bind<'_> {
     pub fn bind(&self) -> Draft {
         let mut body = self.parts();
         body["step"] = json!(self.id);
+        if self.again {
+            body["again"] = json!(true);
+        }
         let request = Draft::new("req.bridge.bind", body)
             .id(new_id())
             .about(About {
@@ -918,6 +960,7 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("again");
         body.insert("void".into(), json!(true));
         request
     }
