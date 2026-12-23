@@ -28,7 +28,8 @@ const PROBE: &str = "doc.state.task.>";
 pub struct Source {
     pub of: &'static str,
     pub contract: &'static str,
-    /// The only fields that the page is given, where it does not need the whole.
+    /// The only fields that the page is given, where it does not need the whole. A dot
+    /// goes into an object. A document with none of them is not shown.
     fields: &'static [&'static str],
     /// A build or a run is held until it has ended: the hub keeps every record.
     until_ended: bool,
@@ -51,8 +52,14 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
-pub const SOURCES: [Source; 7] = [
+pub const SOURCES: [Source; 8] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
+    // The issue's title alone, of a task's whole text.
+    all(
+        "doc.state.thread.",
+        "doc.state.thread.v2",
+        &["issue_text.title"],
+    ),
     all("doc.rules.rules", "doc.rules.v2", &["queue_priority"]),
     all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
     all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
@@ -133,11 +140,15 @@ impl Source {
         if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
             return Ok(None);
         }
-        let mut value = read(self.contract, value)?;
-        if let (Value::Object(m), false) = (&mut value, self.fields.is_empty()) {
-            m.retain(|k, _| self.fields.contains(&k.as_str()));
+        if !schema::accepts(self.contract, &value) {
+            return Err(format!("not {}", self.contract));
         }
-        Ok(Some(value))
+        let mut value = match self.fields {
+            [] => value,
+            fields => pick(&value, fields),
+        };
+        mask(&mut value);
+        Ok((value != json!({})).then_some(value))
     }
 }
 
@@ -148,6 +159,17 @@ pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
     }
     mask(&mut value);
     Ok(value)
+}
+
+fn pick(value: &Value, fields: &[&str]) -> Value {
+    let mut out = json!({});
+    for field in fields {
+        let path = || field.split('.');
+        if let Some(found) = path().try_fold(value, |v, key| v.get(key)) {
+            *path().fold(&mut out, |v, key| &mut v[key]) = found.clone();
+        }
+    }
+    out
 }
 
 fn mask(v: &mut Value) {
@@ -278,8 +300,10 @@ impl Feed {
                 state.status_at = at;
             }
             let value = read.unwrap_or_default();
-            // No page was told of it, so none has to hear that it is not there.
-            if value.is_none() && !state.docs.contains_key(&doc.name) {
+            // Nothing that a page was told of has changed: it does not hear of a comment
+            // on an issue, or of a build that was over before.
+            let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
+            if told == value.as_ref() {
                 return refused;
             }
             state.docs.insert(doc.name, Entry { at, value });

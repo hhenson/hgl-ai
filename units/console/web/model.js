@@ -3,6 +3,7 @@
 
 const TASK = "doc.state.task.";
 const RULES = "doc.rules.rules";
+const THREAD = "doc.state.thread.";
 const BUILD = "doc.builder.build.";
 const RUN = "doc.tester.run.";
 const DEPLOYED = "doc.deploy.host.";
@@ -144,12 +145,12 @@ function group(t, now, landedHours) {
   return t.queue ? "queue" : "unready";
 }
 
-export function row(key, t, status) {
+/** `title` is the issue's, from the task's thread. */
+export function row(key, t, status, title = "") {
   return {
     key,
     name: `${t.repo}#${t.issue}`,
-    // Unit state does not state it yet (hgl-ai#3825).
-    title: t.title ?? "",
+    title,
     issue: link(status.issue_url, t.repo, t.issue),
     group: null,
     step: t.landed && t.state?.name === "DONE" ? "Landed" : step(t.state?.name ?? "QUEUED", t.state?.for),
@@ -170,6 +171,8 @@ export const GROUPS = [
   { id: "landed", title: "Landed", empty: "Nothing landed in this time." },
 ];
 
+const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
+
 /** The groups with their rows, and how many open issues are in none of them. */
 export function tasks(docs, status, now) {
   const of = Object.fromEntries(GROUPS.map((g) => [g.id, []]));
@@ -189,14 +192,14 @@ export function tasks(docs, status, now) {
   const groups = GROUPS.map((g) => ({
     ...g,
     title: g.id === "landed" ? `Landed in the last ${status.landed_hours} h` : g.title,
-    rows: of[g.id].map((t) => ({ ...row(keys.get(t), t, status), group: g.id })),
+    rows: of[g.id].map((t) => ({ ...row(keys.get(t), t, status, titled(docs, keys.get(t))), group: g.id })),
   }));
   return { groups, unready };
 }
 
 export const task = (docs, key, status, now) => {
   const t = docs[TASK + key];
-  return t ? { ...row(key, t, status), group: group(t, now, status.landed_hours) } : null;
+  return t ? { ...row(key, t, status, titled(docs, key)), group: group(t, now, status.landed_hours) } : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */

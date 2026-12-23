@@ -74,6 +74,15 @@ test("a row says the step, the wait, the workers and the links in words", () => 
   assert.equal(model.link(null, "demo", 7), null);
 });
 
+test("a row has the title that the task's thread states", () => {
+  const all = {
+    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+  };
+  assert.deepEqual(model.tasks(all, STATUS, NOW).groups[0].rows.map((r) => r.title), ["v3 kit: a clock", ""]);
+  assert.equal(model.task(all, "demo.7", STATUS, NOW).title, "v3 kit: a clock");
+});
+
 test("a length of time", () => {
   const minute = 60_000;
   assert.equal(model.length(59_999), "less than a minute");
