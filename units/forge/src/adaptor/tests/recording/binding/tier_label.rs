@@ -22,7 +22,7 @@ fn working(ingress: &Arc<Ingress>) -> JoinHandle<()> {
 }
 
 /// The coordinator's candidate for PR 40 of task 12, at this place in EVT.
-fn decision(at: u64, head: &str, tier: u64) -> Message {
+pub(super) fn decision(at: u64, head: &str, tier: u64) -> Message {
     let dir = contracts();
     let file = "coordinator/evt.coordinator.decision.v2.examples/ok/candidate-with-tier.json";
     let mut m = Message::decode(

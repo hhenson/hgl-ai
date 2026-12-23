@@ -430,6 +430,7 @@ fn delay(failures: u32) -> i64 {
 }
 
 pub(super) const NO_ROW: &str = "the repository has no row in the settings";
+pub(super) const FOLLOWED: &str = "v3 only follows the repository, by the landing settings";
 
 async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
@@ -487,6 +488,9 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
             Ok(Some(work)) => {
                 let repair = match ingress.rows.of(&work.repo) {
                     Some(_) => "repair what it names",
+                    None if ingress.rows.followed().has(&work.repo) => {
+                        "take the line `followed` out of the landing settings"
+                    }
                     None => "put the repository's [[forge.ready]] row back",
                 };
                 // Of its last attempt, unless the worker has not got as far since.

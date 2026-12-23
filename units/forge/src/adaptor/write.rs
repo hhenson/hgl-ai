@@ -223,14 +223,22 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     Ok(Waiting { asked, turn, end })
 }
 
-/// Without a row the repository is another's to write, but for a new issue: so a fault
+/// Without a row, or where v3 only follows it, the repository is another's to write, but for a new issue: so a fault
 /// that is found here reaches who serves it (page 8).
 fn served(ingress: &Ingress, asked: &Asked) -> Result<(), String> {
     let repo = &asked.repo;
     if !ingress.repos.values().any(|r| r.repo == *repo) {
         return Err(format!("{repo} is not a repository of this adaptor"));
     }
-    if ingress.rows.of(repo).is_none() && !matches!(asked.op, Op::Issue { .. }) {
+    if matches!(asked.op, Op::Issue { .. }) {
+        return Ok(());
+    }
+    if ingress.rows.followed().has(repo) {
+        return Err(format!(
+            "v3 only follows {repo}, so only a new issue is written there"
+        ));
+    }
+    if ingress.rows.of(repo).is_none() {
         return Err(format!(
             "{repo} has no [[forge.ready]] row, so only a new issue is written there"
         ));
@@ -375,7 +383,7 @@ async fn attempt(
     }
     // A write is found again by its account, so none is made as another one.
     target.writer = provider::writer(repo).await?;
-    let row = ingress.rows.of(&asked.repo);
+    let row = ingress.rows.listed(&asked.repo);
     if row.is_some_and(|row| row.writer_id != target.writer) {
         return Err(refused(
             "the adaptor's token is not of the writer_id in [[forge.ready]]: correct one of them",

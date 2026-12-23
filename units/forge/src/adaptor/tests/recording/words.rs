@@ -671,6 +671,25 @@ async fn nothing_is_written_in_a_repository_that_has_no_row() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn in_a_followed_repository_nothing_is_written_and_nothing_is_owed() {
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.ingress = start(&rig.bus, &rig.state);
+    let service = Arc::get_mut(&mut rig.ingress).unwrap();
+    service.rows = binding::following(&["demo"]);
+    rig.go();
+    rig.rule(30).await;
+    let stated = json!({"issue":"demo#12"});
+    rig.decide("e-1", with(decision("dec-1"), stated)).await;
+    // This one would go to the rules' issue.
+    rig.decide("e-2", decision("dec-2")).await;
+    assert_eq!((rig.all(), rig.owed()), (0, None));
+    // It is over, also once the repository is served.
+    rig.restart().await;
+    assert_eq!((rig.all(), rig.owed()), (0, None));
+}
+
+#[tokio::test(start_paused = true)]
 async fn what_came_while_the_adaptor_was_away_is_written_in_order() {
     let mut rig = Rig::new();
     rig.stop();

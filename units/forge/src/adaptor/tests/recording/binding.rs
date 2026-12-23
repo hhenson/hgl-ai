@@ -570,6 +570,11 @@ pub(super) fn rows(repos: &[&str]) -> ready::Rows {
     table(repos.iter().map(row).collect())
 }
 
+/// The same, and the landing settings say that v3 only follows them.
+pub(super) fn following(repos: &[&str]) -> ready::Rows {
+    rows(repos).following(followed::Followed::of(repos))
+}
+
 fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
@@ -931,6 +936,7 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 
 mod claim;
 mod feed;
+mod follows;
 mod landed;
 mod reads;
 mod receipt_text;

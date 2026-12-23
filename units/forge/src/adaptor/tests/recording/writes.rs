@@ -1012,6 +1012,25 @@ async fn a_followed_repository_takes_only_a_new_issue_and_another_writer_nothing
     assert_eq!(rig.writes(), ["POST issues"]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_followed_repository_with_a_row_takes_only_a_new_issue_too() {
+    let mut rig = Rig::new();
+    let service = Arc::get_mut(&mut rig.ingress).unwrap();
+    service.rows = binding::following(&["demo"]);
+    rig.done("a", "operator", &new_issue("k1", &["triage"]));
+    for (i, (body, write)) in each().iter().enumerate() {
+        if *write != "POST issues" {
+            let why = rig.refused(&format!("b{i}"), "operator", body);
+            assert!(why.contains("only follows demo"), "{why}");
+        }
+    }
+    // The account of its row still counts.
+    rig.board(|b| b.writer = 8);
+    let why = rig.refused("c", "operator", &new_issue("k2", &[]));
+    assert!(why.contains("writer_id"), "{why}");
+    assert_eq!(rig.writes(), ["POST issues"]);
+}
+
 #[test]
 fn figures_that_could_make_a_write_twice_are_refused() {
     assert!(WriteFigures::default().valid().is_ok());
