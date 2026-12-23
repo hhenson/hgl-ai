@@ -495,6 +495,9 @@ impl Proofs {
                 let history = snapshot.workers.entry(r.worker.clone()).or_default();
                 history.written.insert(r.binding.number, r.binding.clone());
                 history.current = Some(r.binding.clone());
+                // Bound in this lifetime, whatever the bridge cleared before.
+                history.cleared = false;
+                history.set_aside = false;
                 history.last_number = r.binding.number;
                 history.hosts.insert(r.binding.host.clone());
             }

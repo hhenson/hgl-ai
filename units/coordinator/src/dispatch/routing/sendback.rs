@@ -423,6 +423,7 @@ impl Dispatch {
         let out = order.sent
             || match order.step() {
                 Some(step) => {
+                    let step = step.again(row.reopened());
                     hub.fetch(&order.id).await?.is_some()
                         || reconcile(hub, &step, "", &mut None).await? == Evidence::Written
                 }

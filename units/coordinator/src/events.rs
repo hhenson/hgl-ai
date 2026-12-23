@@ -122,6 +122,8 @@ pub(crate) enum Fact {
     Reopened(Task),
     // A bridge wrote a binding for a worker or a topic.
     Bound(Task, Seat),
+    // A bridge cleared a worker that is no reviewer.
+    Cleared(Worker),
     Turn(Task),
     // A worker says that it cannot go on.
     Blocked(Worker),
@@ -163,7 +165,7 @@ impl Fact {
             | Self::StepAgain(t) => Some(t),
             Self::Receipt(t, _) => Some(t),
             Self::Said(t, _) => Some(t),
-            Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
+            Self::Seat(w) | Self::Cleared(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::NotRun(n) => Some(&n.worker.task),
             Self::Rules
             | Self::Allowance
@@ -383,6 +385,11 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                         "wrong seat task"
                     );
                     return Ok(Fact::Bound(t, seat));
+                }
+                if b["state"] == "cleared" && b["seat"]["kind"] == "worker" {
+                    let w: Worker = serde_json::from_value(b["seat"].clone())?;
+                    ensure!(b["task"] == json!(w.task), "wrong seat task");
+                    return Ok(Fact::Cleared(w));
                 }
                 return Ok(Fact::Other);
             }
@@ -841,6 +848,7 @@ impl Step {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.choice.as_ref().unwrap().binding,
+            again: false,
         }
     }
     pub fn decision_event(&self) -> Draft {
@@ -894,9 +902,14 @@ pub(crate) struct Bind<'a> {
     pub trigger: u64,
     pub worker: &'a Worker,
     pub binding: &'a crate::Binding,
+    /// The task's issue was opened again: a cleared worker can be bound.
+    pub again: bool,
 }
 
 impl Bind<'_> {
+    pub fn again(self, again: bool) -> Self {
+        Self { again, ..self }
+    }
     pub fn parts(&self) -> Value {
         let mut body = json!(self.binding);
         body["worker"] = self.worker.parts();
@@ -905,6 +918,9 @@ impl Bind<'_> {
     pub fn bind(&self) -> Draft {
         let mut body = self.parts();
         body["step"] = json!(self.id);
+        if self.again {
+            body["again"] = json!(true);
+        }
         let request = Draft::new("req.bridge.bind", body)
             .id(new_id())
             .about(About {
@@ -924,6 +940,7 @@ impl Bind<'_> {
         let body = request.body.as_object_mut().expect("binding object");
         body.remove("account");
         body.remove("model");
+        body.remove("again");
         body.insert("void".into(), json!(true));
         request
     }

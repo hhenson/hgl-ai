@@ -136,7 +136,7 @@ impl Dispatch {
         };
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior);
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let history = seats.workers.get(&worker).filter(|h| !h.cleared);
         let bound = history.and_then(|h| h.current.as_ref());
         if bound.is_none_or(|now| b["binding"] != now.number) || went_on(&doc, &b["id"]) {

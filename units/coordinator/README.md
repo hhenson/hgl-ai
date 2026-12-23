@@ -790,6 +790,22 @@ old PRs opened and closed since the end. A landing that comes before the PR's
 opening is kept until that is known. The PR then needs the same fresh evidence as any PR
 that opens again. A PR that merged or landed stays with its lifetime.
 
+Each bind of a lifetime after the first says `again`, which lets the bridge
+take a worker that it cleared, under the next number (#3604). While the bridge
+has yet to clear the worker no bind is asked for: the task waits, with a `park`
+that says so, and `evt.bridge.seat` with `cleared` tries it again.
+
+### Take a task back
+
+There is no command for it (#3604):
+
+1. Take the label `ready` off the issue.
+2. Close the issue, and its pull request if it has one: the task ends only when
+   both are closed. The end frees the place in N, tells each worker and clears
+   it. A turn that is running ends first.
+3. Open the issue again, then the pull request. The task waits until it has
+   `ready`, and then gets a worker.
+
 ## An operator's step
 
 `hgl-ai coordinator override step REPO#N assign --reason TEXT [--account

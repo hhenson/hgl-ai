@@ -497,34 +497,141 @@ async fn a_reopening_before_the_pr_ends_goes_on_in_the_same_lifetime() {
     assert!(answering.findings().is_empty());
 }
 
-#[tokio::test]
-async fn a_new_lifetime_says_that_its_worker_was_cleared() {
-    let (p, unit, ctx, labelled) = setup().await;
-    let answering = p.answer_requests(&unit).await;
-    play(&ctx, &labelled).await;
-    let request = all(&p, "req.bridge.bind").pop().unwrap();
-    bridge_wrote(&p, &request).await;
+/// A task with a worker whose issue was closed. Gives the worker, and what
+/// makes a later event of the issue.
+async fn taken_back(
+    p: &Player,
+    ctx: &Ctx,
+    labelled: &Message,
+) -> (Value, impl Fn(u64, &str) -> Message) {
+    play(ctx, labelled).await;
+    let request = all(p, "req.bridge.bind").pop().unwrap();
+    assert_eq!(request.body["number"], 1);
+    assert!(request.body.get("again").is_none());
+    bridge_wrote(p, &request).await;
     let impl_ = request.body["worker"].clone();
-    let at = |seq, kind: &str| {
-        let mut m = labelled.clone();
+    let first = labelled.clone();
+    let at = move |seq, kind: &str| {
+        let mut m = first.clone();
         m.place.seq = seq;
         m.env.id = format!("event-{seq}");
         if kind != "labelled" {
             m.body = issue(seq, kind).body;
-            m.body["number"] = labelled.body["number"].clone();
+            m.body["number"] = first.body["number"].clone();
         }
         m
     };
-    play(&ctx, &at(20, "issue-closed")).await;
-    assert_eq!(told(&p, "note.closed"), [key(&impl_)]);
-    let doc = format!("doc.bridge.seat.{}", key(&impl_));
-    revise(&p, "bridge.host-b", &doc, |d| d["cleared"] = json!(true)).await;
-    play(&ctx, &at(21, "issue-opened")).await;
-    let again = at(22, "labelled");
+    play(ctx, &at(20, "issue-closed")).await;
+    assert_eq!(told(p, "note.closed"), [key(&impl_)]);
+    (impl_, at)
+}
+
+/// The bridge clears the worker. Gives the event that says so.
+async fn clear(p: &Player, seq: u64, worker: &Value) -> Message {
+    let doc = format!("doc.bridge.seat.{}", key(worker));
+    revise(p, "bridge.host-b", &doc, |d| d["cleared"] = json!(true)).await;
+    let mut m = event("bridge/evt.bridge.seat.v1.examples/ok/cleared-pending", seq);
+    m.body["seat"] = worker.clone();
+    m.body["task"] = json!({"repo":worker["repo"],"issue":worker["issue"]});
+    m
+}
+
+#[tokio::test]
+async fn a_task_opened_again_gets_one_bind_with_again_and_the_next_number() {
+    for cleared_first in [true, false] {
+        let (p, unit, ctx, labelled) = setup().await;
+        let answering = p.answer_requests(&unit).await;
+        let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+        let binds = || all(&p, "req.bridge.bind");
+        if cleared_first {
+            let cleared = clear(&p, 21, &impl_).await;
+            play(&ctx, &cleared).await;
+        }
+        play(&ctx, &at(22, "issue-opened")).await;
+        assert_eq!(binds().len(), 1, "the issue has no new label yet");
+        let again = at(23, "labelled");
+        fold(&p, &again).await;
+        play(&ctx, &again).await;
+        if !cleared_first {
+            assert!(wait(&p).contains("yet to clear"), "{}", wait(&p));
+            // Room alone does not make the bridge take it.
+            play(&ctx, &at(23, "labelled")).await;
+            let rules = event("rules/evt.rules.changed.v1.examples/ok/set", 24);
+            play(&ctx, &rules).await;
+            assert_eq!(binds().len(), 1);
+            let cleared = clear(&p, 25, &impl_).await;
+            play(&ctx, &cleared).await;
+            play(&ctx, &cleared).await;
+        }
+        play(&ctx, &again).await;
+        assert_eq!(binds().len(), 2, "{cleared_first}");
+        let bind = binds().pop().unwrap();
+        assert_eq!(bind.body["worker"], impl_);
+        assert_eq!(bind.body["again"], true);
+        assert_eq!(bind.body["number"], 2);
+        assert_eq!(all(&p, "note.assign").len(), 2, "{cleared_first}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+/// The document shows the worker cleared until the bridge has written the
+/// bind. That does not make the bind void.
+#[tokio::test]
+async fn an_unanswered_bind_of_a_task_opened_again_is_asked_again() {
+    let (p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+    clear(&p, 21, &impl_).await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let again = at(23, "labelled");
+    fold(&p, &again).await;
+    drop(answering);
+    let d = service();
+    let (outcome, ()) = tokio::join!(d.handle(&ctx, &again), async {
+        asked(&p, 2).await;
+        let request = all(&p, "req.bridge.bind").pop().unwrap();
+        p.clock.set(request.env.until.unwrap());
+    });
+    assert!(matches!(outcome, Handled::Stuck(_)), "{outcome:?}");
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &again).await;
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 3);
+    assert_eq!(binds[1].body, binds[2].body);
+    assert_eq!(binds[2].body["again"], true);
+    assert_eq!(binds[2].body["number"], 2);
+    assert_eq!(all(&p, "note.assign").len(), 2);
+    assert!(answering.findings().is_empty());
+}
+
+/// Nothing else starts the task here, since N is 0.
+#[tokio::test]
+async fn an_operators_step_binds_the_cleared_worker_of_a_task_opened_again() {
+    use crate::step::{assign, refusal, request, set_aside, take};
+    let (p, unit, ctx, labelled) = setup().await;
+    let answering = p.answer_requests(&unit).await;
+    let (impl_, at) = taken_back(&p, &ctx, &labelled).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        r["tasks_in_hand"] = json!(0)
+    })
+    .await;
+    play(&ctx, &at(22, "issue-opened")).await;
+    let again = at(23, "labelled");
     fold(&p, &again).await;
     play(&ctx, &again).await;
-    assert!(wait(&p).contains("cleared"), "{}", wait(&p));
-    assert_eq!(all(&p, "note.assign").len(), 1);
+    let number = labelled.body["number"].as_u64().unwrap();
+    let why = refusal(take(&ctx, &request("ov-1", number, assign())).await);
+    assert!(why.contains("yet to clear"), "{why}");
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+
+    clear(&p, 24, &impl_).await;
+    set_aside(take(&ctx, &request("ov-2", number, assign())).await);
+    let binds = all(&p, "req.bridge.bind");
+    assert_eq!(binds.len(), 2);
+    assert_eq!(binds[1].body["worker"], impl_);
+    assert_eq!(binds[1].body["again"], true);
+    assert_eq!(binds[1].body["number"], 2);
+    assert_eq!(all(&p, "note.assign").len(), 2);
     assert!(answering.findings().is_empty());
 }
 

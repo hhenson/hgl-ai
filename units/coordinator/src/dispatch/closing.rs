@@ -98,6 +98,7 @@ impl Asked {
             trigger: self.trigger,
             worker: &self.worker,
             binding: &self.binding,
+            again: false,
         }
     }
 }
@@ -518,10 +519,11 @@ impl Dispatch {
         if end.binds.is_empty() {
             return Ok(());
         }
+        let again = j.row.reopened();
         let mut open = Vec::new();
         let mut written = Vec::new();
         for asked in &end.binds {
-            match self.revoke(hub, asked).await? {
+            match self.revoke(hub, asked, again).await? {
                 Evidence::Written => {
                     if hub.fetch(&asked.id).await?.is_none() {
                         hub.publish(asked.decision()).await?;
@@ -578,8 +580,8 @@ impl Dispatch {
 
     // A bridge that does not answer leaves the bind open. Should it write
     // the binding later, its evt.bridge.seat brings the worker here.
-    async fn revoke(&self, hub: &dyn Hub, asked: &Asked) -> Result<Evidence> {
-        let bind = asked.bind();
+    async fn revoke(&self, hub: &dyn Hub, asked: &Asked, again: bool) -> Result<Evidence> {
+        let bind = asked.bind().again(again);
         if hub.fetch(&asked.id).await?.is_some() {
             return Ok(Evidence::Written);
         }
