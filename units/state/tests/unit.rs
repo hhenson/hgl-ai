@@ -1147,6 +1147,144 @@ async fn owner_wait_outlives_a_later_block_on_a_closed_question() {
     }
 }
 
+/// A writer's turn whose commit was refused, and the role's word on it.
+fn refused_turn() -> [Value; 4] {
+    let [taken, start, mut end] = worker_turn("assign", "coordinator");
+    let mut refused = example("evt.roles.blocked.v1", "commit-refused");
+    refused["body"]["commit_refused"]["turn"] = start["body"]["id"].clone();
+    end["body"]["id"] = start["body"]["id"].clone();
+    end["body"]["outcome"] = json!("blocked");
+    end["body"]["forge_has"] = json!(false);
+    end["body"].as_object_mut().unwrap().remove("end_head");
+    [taken, start, refused, end]
+}
+
+fn assert_waits(task: &Value, on: &str, detail: &str) {
+    let state = &task["state"];
+    assert_eq!(state["name"], "WAITING", "{state}");
+    assert_eq!(state["for"], on, "{state}");
+    let shown = state["detail"].as_str().unwrap_or_default();
+    assert!(shown.contains(detail), "{state}");
+}
+
+/// hgl-ai#4243: hgl-ai#3645 and hgl-ai#3767 stood at a push that could not come.
+#[tokio::test]
+async fn a_refused_commit_waits_for_a_change_and_never_for_a_push() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.12";
+    let [taken, start, refused, end] = refused_turn();
+    // The bridge states no `forge_has` for a round end that ran alone.
+    let mut alone = example("evt.bridge.turn.v2", "no-model-round-end-alone");
+    alone["body"]["outcome"] = json!("blocked");
+    let mut owing = alone.clone();
+    owing["body"]["forge_has"] = json!(false);
+    // The coordinator tells the controller of each block of a worker.
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(3);
+    apply(&p, &c, taken, 1).await;
+    apply(&p, &c, start, 2).await;
+    apply(&p, &c, refused, 3).await;
+    assert_eq!(get(&c, key).await["state"]["name"], "CODING");
+    for (at, event) in [(4, end), (5, escalate), (6, alone), (7, owing)] {
+        // The same from a warm fold and from a replay.
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, event.clone(), at).await;
+            let task = get(&c, key).await;
+            assert_waits(&task, "change", "home-path at src/report.rs:84");
+            assert_waits(&task, "change", "leftover-file at src/report.rs.orig");
+        }
+    }
+    let mut again = park();
+    again["body"]["rule"] = json!("commit-refused");
+    again["body"]["for"] = json!("change");
+    let reason = "commit refused again: home-path at src/report.rs:84";
+    again["body"]["reason"] = json!(reason);
+    apply(&p, &c, again, 8).await;
+    assert_waits(&get(&c, key).await, "change", reason);
+}
+
+#[tokio::test]
+async fn a_refused_commit_is_shown_also_when_its_turn_ended_first() {
+    for outcome in ["blocked", "failed"] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, mut refused, mut end] = refused_turn();
+        refused["body"]["commit_refused"]["omitted"] = json!(3);
+        end["body"]["outcome"] = json!(outcome);
+        if outcome == "failed" {
+            end["body"]["phase"] = json!("failed");
+            end["body"]["ending"] = json!({"kind":"crashed","why":"the run broke"});
+        }
+        for (i, event) in [taken, start, end].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "change");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, refused.clone(), 4).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_waits(&task, "change", "home-path at src/report.rs:84");
+            assert_waits(&task, "change", "and 3 more");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_commit_ends_its_wait_when_its_round_end_is_done() {
+    for told in [true, false] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, refused, end] = refused_turn();
+        let mut done = example("evt.bridge.turn.v2", "round-end-done");
+        let other = done.clone();
+        done["body"]["id"] = end["body"]["id"].clone();
+        done["body"]["from_turn"] = json!("event-4");
+        apply(&p, &c, taken, 1).await;
+        apply(&p, &c, start, 2).await;
+        if told {
+            apply(&p, &c, refused, 3).await;
+        }
+        apply(&p, &c, end, 4).await;
+        apply(&p, &c, other, 5).await;
+        assert_waits(&get(&c, "task.demo.12").await, "change", "commit refused");
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, done.clone(), 6).await;
+            let task = get(&c, "task.demo.12").await;
+            assert_eq!(task["state"]["name"], "QUEUED");
+            assert!(task.get("waits").is_none());
+        }
+    }
+}
+
+/// Another Git process held up the commit: there is no head to push yet.
+#[tokio::test]
+async fn a_commit_that_was_put_off_waits_with_its_reason() {
+    let why = "no commit: another git process holds the checkout";
+    for (outcome, detail) in [("busy", "commit put off"), ("failed", why)] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let [taken, start, _, mut end] = refused_turn();
+        end["body"]["outcome"] = json!(outcome);
+        if outcome == "failed" {
+            end["body"]["phase"] = json!("failed");
+            end["body"]["ending"] = json!({"kind":"crashed","why":why});
+        }
+        let mut done = example("evt.bridge.turn.v2", "round-end-done");
+        done["body"]["id"] = end["body"]["id"].clone();
+        done["body"]["from_turn"] = json!("event-3");
+        for (i, event) in [taken, start, end].into_iter().enumerate() {
+            apply(&p, &c, event, i as u64 + 1).await;
+        }
+        assert_waits(&get(&c, "task.demo.12").await, "change", detail);
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, done.clone(), 4).await;
+            assert_eq!(get(&c, "task.demo.12").await["state"]["name"], "QUEUED");
+        }
+    }
+}
+
 /// The coordinator escalates each block of a worker, and its decision names no question.
 #[tokio::test]
 async fn owner_wait_of_an_escalated_block_ends_with_its_question() {

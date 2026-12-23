@@ -119,6 +119,8 @@ struct ActiveTurn {
     legacy: Option<String>,
     state: &'static str,
     reported: Option<ReportedBlock>,
+    // The role said that this turn's commit was refused (hgl-ai#4243).
+    refused: bool,
 }
 
 struct ReportedBlock {
@@ -221,6 +223,8 @@ pub(super) struct Work {
     not_run: BTreeMap<u64, Wait>,
     // The question of each evt.roles.blocked that named one, by its place.
     blocked_asks: BTreeMap<u64, String>,
+    // The turn of each refused commit, by the place of the event that said so.
+    refused_commits: BTreeMap<u64, String>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -459,7 +463,8 @@ impl Work {
             let trigger = e.b["trigger"].as_u64();
             ask = trigger.and_then(|at| self.blocked_asks.get(&at).cloned());
         }
-        if e.kind == "evt.roles.blocked" {
+        // A refused commit names its turn, see `refuse`.
+        if e.kind == "evt.roles.blocked" && !e.b["commit_refused"].is_object() {
             if let Some(ask) = &ask {
                 self.blocked_asks.insert(place, ask.clone());
             }
@@ -484,6 +489,18 @@ impl Work {
         }
         self.unblock(place);
         self.wait(Wait::Owner { place, ask }, on, detail);
+    }
+    // The same tree is refused again, so only a change of the files helps.
+    fn refuse(&mut self, e: &Event, turn: &str, detail: &str, fleet: &Fleet) {
+        if let Some(active) = self.turns.get_mut(turn) {
+            active.refused = true;
+        }
+        self.refused_commits.insert(e.msg.place.seq, turn.into());
+        // It says more than an earlier wait for the same work.
+        self.waiting.retain(|key, (on, _)| {
+            !matches!(key, Wait::Push { turn: id, .. } if id == turn || on == "change")
+        });
+        self.block(e, "change", detail, fleet);
     }
     fn unblock(&mut self, origin: u64) {
         self.waiting
@@ -554,6 +571,12 @@ impl Work {
                 self.unblock(place);
                 self.landing = true;
             }
+            // The controller is told of a refused commit. The task still
+            // waits for the change, with the rule and the file as the reason.
+            "escalate"
+                if b["trigger"]
+                    .as_u64()
+                    .is_some_and(|at| self.refused_commits.contains_key(&at)) => {}
             "block" | "park" | "escalate" => {
                 // The contract has `for` on a park alone.
                 let on = b["for"].as_str().unwrap_or("owner");
@@ -702,25 +725,53 @@ impl Work {
                         legacy: e.msg.env.seat.clone(),
                         state: name,
                         reported: None,
+                        refused: false,
                     },
                 );
             }
             "ended" | "failed" => {
-                let reported = self.turns.remove(&id).and_then(|turn| turn.reported);
-                if b["forge_has"] == false {
+                let turn = self.turns.remove(&id);
+                let told = turn.as_ref().is_some_and(|turn| turn.refused);
+                let reported = turn.and_then(|turn| turn.reported);
+                // A turn that got no further than an earlier owed round end,
+                // or a round end that ran alone, states no `forge_has`.
+                let stopped = b["forge_has"].is_null() && b["from_turn"].is_string();
+                let refused =
+                    told || (b["outcome"] == "blocked" && (b["forge_has"] == false || stopped));
+                let owed = b["forge_has"] == false && !refused;
+                // An owed end names the head that was committed for it.
+                let push = owed && b["end_head"].is_string();
+                if refused {
+                    let known = self
+                        .waiting
+                        .iter()
+                        .any(|(key, (on, _))| matches!(key, Wait::Owner { .. }) && on == "change");
+                    // The round end that ran alone has nothing new to say.
+                    if !told && !known && !rows(&b["notes"]).is_empty() {
+                        self.refuse(e, &id, "commit refused", fleet);
+                    }
+                } else if owed {
+                    let (on, detail) = if push {
+                        ("push", "round end")
+                    } else {
+                        let why = b["ending"]["why"].as_str();
+                        ("change", why.unwrap_or("commit put off"))
+                    };
                     self.wait(
                         Wait::Push {
                             turn: id,
                             end: e.msg.env.id.clone(),
-                            seat,
+                            seat: seat.clone(),
                             binding: b["binding"].as_u64(),
                         },
-                        "push",
-                        "round end",
+                        on,
+                        detail,
                     );
-                } else if matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent") {
+                }
+                let limited = matches!(text(&b["ending"]["kind"]), "limit" | "allowance-spent");
+                if limited && !push {
                     self.wait(Wait::Allowance(seat), "allowance", "");
-                } else if b["outcome"] == "blocked" {
+                } else if b["outcome"] == "blocked" && !refused {
                     // The end confirms a block already projected during this
                     // turn, even if an answer or unblock has since cleared it.
                     let ask = e.about["ask"].as_str();
@@ -846,6 +897,10 @@ impl Work {
             }
             "evt.roles.ready" if self.matches_head(t, table, e.head()) => {
                 self.ready(e.msg.place.seq)
+            }
+            "evt.roles.blocked" if b["commit_refused"].is_object() => {
+                let refused = &b["commit_refused"];
+                self.refuse(e, text(&refused["turn"]), &refused_commit(refused), fleet)
             }
             "evt.roles.blocked" => self.block(e, "owner", "blocked", fleet),
             // Helper done closes the helper's assignment. The requester
@@ -1029,17 +1084,17 @@ impl Work {
         if !self.holds.is_empty() {
             return ("WAITING", "hold", "");
         }
-        if let Some((key, (on, detail))) =
-            self.waiting
-                .iter()
-                .min_by_key(|(_, (on, _))| match on.as_str() {
-                    "hold" => 0,
-                    "allowance" | "push" => 1,
-                    "review" | "signoff" => 2,
-                    "turn" => 4,
-                    _ => 3,
-                })
+        if let Some((key, (on, detail))) = self.waiting.iter().min_by_key(|(key, (on, _))| match on
+            .as_str()
         {
+            "hold" => 0,
+            "allowance" | "push" => 1,
+            "review" | "signoff" => 2,
+            "turn" => 5,
+            // Work that was not committed. A block says more.
+            _ if matches!(key, Wait::Push { .. }) => 4,
+            _ => 3,
+        }) {
             // The gate's wait has a platform's reason alone. The landing that
             // it stopped says that the gate was not run.
             if *key == Wait::Gate
@@ -1162,6 +1217,12 @@ impl Work {
                 end: text(&e.b["from_turn"]).into(),
                 seat: fleet::address(&e.b["seat"]),
                 binding: e.b["binding"].as_u64(),
+            });
+            // The files that were refused are committed and pushed.
+            let (id, refused) = (text(&e.b["id"]), &self.refused_commits);
+            self.waiting.retain(|key, _| {
+                !matches!(key, Wait::Owner { place, .. }
+                    if refused.get(place).is_some_and(|turn| turn == id))
             });
         } else if running
             || completion
@@ -1326,6 +1387,20 @@ pub fn closed_ask<'a>(e: &Event<'a>) -> Option<&'a str> {
         return None;
     }
     b["item"]["id"].as_str()
+}
+
+// What was refused, by rule, file and line (evt.roles.blocked.v1).
+fn refused_commit(refused: &Value) -> String {
+    let at = rows(&refused["at"]).iter().map(|hit| {
+        let line = hit["line"].as_u64().map(|n| format!(":{n}"));
+        let (rule, path) = (text(&hit["rule"]), text(&hit["path"]));
+        format!("{rule} at {path}{}", line.unwrap_or_default())
+    });
+    let mut at: Vec<_> = at.collect();
+    if let Some(more) = refused["omitted"].as_u64() {
+        at.push(format!("and {more} more"));
+    }
+    format!("commit refused: {}", at.join(", "))
 }
 
 // A binding can arrive before the decision that names its note. The role
