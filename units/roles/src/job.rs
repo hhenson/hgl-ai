@@ -400,12 +400,15 @@ fn conflict(item: &Item) -> Option<&Value> {
         .flatten()
 }
 
+/// The contract file at `path` under `contracts/`.
+#[cfg(test)]
+pub fn contract(path: &str) -> Value {
+    serde_json::from_str(&crate::inputs::CONTRACTS[path]).unwrap()
+}
+
 #[cfg(test)]
 pub fn example(name: &str) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts/roles/cmd.roles.turn.v2.examples/ok")
-        .join(format!("{name}.json"));
-    serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap()["request"].take()
+    contract(&format!("roles/cmd.roles.turn.v2.examples/ok/{name}.json"))["request"].take()
 }
 
 #[cfg(test)]

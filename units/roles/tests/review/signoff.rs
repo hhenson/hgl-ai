@@ -24,7 +24,7 @@ impl Fixture {
         req["seat"] = json!({"kind":"control","name":"architect"});
         req["target"] = json!({"kind":"inbox"});
         req["topic"] = json!({"seat":{"kind":"topic","name":"architect","repo":"demo","issue":12}});
-        let mut note = read(roots()[0].join("roles/note.signoff.v1.examples/ok/ask.json"));
+        let mut note = contract("roles/note.signoff.v1.examples/ok/ask.json");
         note["env"]["to"] = json!("architect");
         note["env"]["about"]["head"] = json!(self.head());
         req["notes"][0]["note"] = note;
@@ -95,7 +95,7 @@ fn an_architect_signs_once_at_the_exact_head_and_its_topic_goes_on() {
     assert_eq!(ack["note"]["body"], body);
     assert_eq!(ack["note"]["env"]["kind"], "evt.roles.signoff");
     assert_eq!(ack["note"]["env"]["v"], 2);
-    let errors = Contracts::open(&roots()).unwrap().check(
+    let errors = check(
         "cmd.roles.note-send.v1",
         &json!({"args":["--kind","signoff","--body-file","receipt","--json"],"result":ack,"exit":0}),
     );

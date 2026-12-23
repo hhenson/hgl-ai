@@ -535,9 +535,7 @@ mod tests {
         j.as_object_mut().unwrap().remove("create");
         j["role"] = json!("reviewer");
         j["seat"]["role"] = json!("review");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contracts/roles/note.review.v2.examples/ok/round-1.json");
-        let mut note: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut note = crate::job::contract("roles/note.review.v2.examples/ok/round-1.json");
         note["env"].as_object_mut().unwrap().remove("to");
         note["env"]["to_parts"] = j["seat"].clone();
         j["target"]["head"] = note["env"]["about"]["head"].clone();
@@ -633,9 +631,7 @@ mod tests {
         j["target"] = json!({"kind":"inbox"});
         j["topic"] = json!({"seat":{"kind":"topic","name":"arch","repo":"demo","issue":12}});
         j["topics"] = json!([j["topic"]["seat"]]);
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contracts/roles/note.signoff.v1.examples/ok/ask.json");
-        let mut note: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut note = crate::job::contract("roles/note.signoff.v1.examples/ok/ask.json");
         note["env"]["to"] = json!("arch");
         j["notes"][0]["note"] = note;
         j
@@ -751,9 +747,9 @@ mod tests {
 
     #[test]
     fn finding_reviewers_are_parts_or_legacy_seat_tokens() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contracts/roles/note.review.v2.examples/bad/finding-reviewer-written-worker-name.json");
-        let bad: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let bad = crate::job::contract(
+            "roles/note.review.v2.examples/bad/finding-reviewer-written-worker-name.json",
+        );
         let mut j = request();
         j["notes"][0]["note"]["body"] = bad["body"].clone();
         assert!(Job::parse(&j).is_err());

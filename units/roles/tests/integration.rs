@@ -1,6 +1,8 @@
 //! One built program, a real checkout and bare forge. The programs for
 //! other units are kit players. Shell glue supplies only their side effects.
-use hgl_ai_kit::testing::{command_player::CommandPlayer, player::Contracts};
+use hgl_ai_kit::testing::{
+    command_player::CommandPlayer, hub_process::OwnedDir, player::Contracts,
+};
 use hgl_ai_roles::Git;
 use serde_json::{Value, json};
 use std::{
@@ -18,14 +20,38 @@ mod platform;
 mod prepared;
 mod review;
 
-fn roots() -> [PathBuf; 1] {
-    [Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts")]
+#[path = "support/inputs.rs"]
+mod inputs;
+
+/// The contract file at `path` under `contracts/`.
+fn contract(path: &str) -> Value {
+    serde_json::from_str(&inputs::CONTRACTS[path]).unwrap()
+}
+/// Every schema, for as long as its directory is held.
+fn schemas() -> (OwnedDir, Contracts) {
+    let dir = inputs::staged(|name| name.ends_with(".schema.json"));
+    let contracts = Contracts::open(&[dir.path().to_owned()]).unwrap();
+    (dir, contracts)
+}
+fn check(id: &str, value: &Value) -> Vec<String> {
+    let (_dir, mut contracts) = schemas();
+    contracts.check(id, value)
+}
+/// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        dir.with_file_name("bin").join("hgl-ai-roles")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-roles").into()
+    }
 }
 fn read(p: impl AsRef<Path>) -> Value {
     serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
 }
 fn assign() -> Value {
-    read(roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/assign.json"))["request"].take()
+    contract("roles/cmd.roles.turn.v2.examples/ok/assign.json")["request"].take()
 }
 fn script(path: &Path, text: &str) {
     let tmp = path.with_extension("tmp");
@@ -68,8 +94,11 @@ impl Fixture {
             .unwrap();
         git.run(&src, ["push", "-q", "origin", "HEAD:main"])
             .unwrap();
+        let played = ["cap/", "seat/", "tree/"];
+        let staged = inputs::staged(|name| played.iter().any(|unit| name.starts_with(unit)));
+        let contracts = [staged.path().to_owned()];
         let player = |name: &str, id: &str, example: &str| {
-            let p = CommandPlayer::new(&roots(), id, &root.join(name)).unwrap();
+            let p = CommandPlayer::new(&contracts, id, &root.join(name)).unwrap();
             p.answer(example).unwrap();
             p
         };
@@ -80,8 +109,7 @@ impl Fixture {
         let cap = player("cap", "cmd.cap.run.v1", "passed.json");
         let run = player("run", "cmd.seat.run.v1", "codex-ok.json");
         fs::create_dir(root.join("bin")).unwrap();
-        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_hgl-ai-roles"), root.join("bin/roles"))
-            .unwrap();
+        std::os::unix::fs::symlink(program(), root.join("bin/roles")).unwrap();
         script(
             &root.join("bin/hgl-ai"),
             &format!(
@@ -188,7 +216,7 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
     }
     fn command(&self, req: &Value) -> Command {
         fs::write(self.root.join("request"), req.to_string()).unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-roles"));
+        let mut cmd = Command::new(program());
         cmd.args(["roles", "turn", "--request", "request", "--json"])
             .current_dir(&self.root)
             .env("XDG_STATE_HOME", self.root.join("state"))
@@ -225,7 +253,7 @@ hgl-ai note send --kind ready --to controller --body done --json >ack
         if !lines.is_empty() {
             record["control"] = json!({"out":lines,"in":[]});
         }
-        let mut contracts = Contracts::open(&roots()).unwrap();
+        let (_dir, mut contracts) = schemas();
         let errors = contracts.check("cmd.roles.turn.v2", &record);
         assert!(errors.is_empty(), "{errors:?} {record}");
         for msg in result["messages"].as_array().unwrap() {
@@ -284,7 +312,7 @@ impl Fixture {
     fn ready_pass(&self, handoff: &Value, build: &Value) -> Value {
         let mut j = assign();
         j["turn_id"] = json!("20261219T110000Z-host-a-impl-demo-12-1-2");
-        let mut note = read(roots()[0].join("roles/note.test.v1.examples/ok/ready-pass.json"));
+        let mut note = contract("roles/note.test.v1.examples/ok/ready-pass.json");
         note["body"]["head"] = json!(self.head());
         note["body"]["build"] = build.clone();
         let env = note["env"].as_object_mut().unwrap();
@@ -403,7 +431,7 @@ fn assist_mode_commits_and_pushes_what_a_turn_leaves() {
             .contains("note-0007-7c1e")
     );
     let receipt = read(f.root.join("stamped"));
-    let mut contracts = Contracts::open(&roots()).unwrap();
+    let (_dir, mut contracts) = schemas();
     for (kind, result) in [
         ("blocked", receipt.clone()),
         ("ready", read(f.root.join("ack"))),
@@ -485,10 +513,8 @@ fn a_restarted_bridge_pushes_the_owed_commit_once() {
     let first = f.head();
     assert_eq!(r["record"]["end_head"], first);
     assert_eq!(r["run"]["result_ok"], true);
-    let mut retry = read(
-        roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json"),
-    )["request"]
-        .take();
+    let mut retry =
+        contract("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json")["request"].take();
     retry["owed"]["turn"] = json!("evt-first");
     let blocked = f.turn(&retry);
     assert_eq!(blocked["record"]["from_turn"], "evt-first");
@@ -790,9 +816,7 @@ exec cat wait"#,
     assert_eq!(r["record"]["can_write"], true);
     f.pushed(&r);
     let record = json!({"args":["--request","request","--json"],"request":j,"control":{"in":[end],"out":warnings},"result":r,"exit":0});
-    let errors = Contracts::open(&roots())
-        .unwrap()
-        .check("cmd.roles.turn.v2", &record);
+    let errors = check("cmd.roles.turn.v2", &record);
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -810,9 +834,8 @@ fn a_held_turn_lock_defers_the_turn() {
 fn a_spent_allowance_keeps_the_previous_model_text_and_still_pushes() {
     let f = Fixture::new();
     let mut j = assign();
-    j["handoff"] = read(
-        roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json"),
-    )["request"]["handoff"]
+    j["handoff"] = contract("roles/cmd.roles.turn.v2.examples/ok/round-end-alone.json")["request"]
+        ["handoff"]
         .clone();
     f.run.answer("claude-quota.json").unwrap();
     let r = f.turn(&j);
@@ -1119,8 +1142,7 @@ fn hard_limits_win_over_truncated_stdout() {
 fn cap_and_pre_spawn_failures_name_the_start_error() {
     let f = Fixture::new();
     f.cap.answer("not-found.json").unwrap();
-    let why =
-        read(roots()[0].join("cap/cmd.cap.run.v1.examples/ok/not-found.json"))["error"].clone();
+    let why = contract("cap/cmd.cap.run.v1.examples/ok/not-found.json")["error"].clone();
     fs::write(f.root.join("cap-error"), why.as_str().unwrap()).unwrap();
     let r = f.turn(&assign());
     assert_eq!(
@@ -1507,7 +1529,7 @@ exit 1"#,
     let r = f.turn(&assign());
     assert_eq!(r["outcome"], "failed");
     assert_eq!(r["failure"]["ending"]["exit"], 42);
-    let played = read(roots()[0].join("seat/cmd.seat.run.v1.examples/ok/codex-ok.json"));
+    let played = contract("seat/cmd.seat.run.v1.examples/ok/codex-ok.json");
     assert_eq!(
         r["run"],
         json!({"session":played["result"]["session_id"],"result_ok":true})

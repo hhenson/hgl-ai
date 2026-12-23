@@ -159,18 +159,12 @@ mod tests {
     use super::*;
 
     fn contract(part: &str) -> Vec<(String, Value)> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contracts/bridge/cmd.bridge.prepared.v1.examples")
-            .join(part);
-        std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| {
-                let path = entry.unwrap().path();
-                let name = path.file_stem().unwrap().to_str().unwrap().to_owned();
-                (
-                    name,
-                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap(),
-                )
+        let dir = format!("bridge/cmd.bridge.prepared.v1.examples/{part}/");
+        crate::inputs::CONTRACTS
+            .iter()
+            .filter_map(|(name, text)| {
+                let name = name.strip_prefix(&dir)?.strip_suffix(".json")?;
+                Some((name.to_owned(), serde_json::from_str(text).unwrap()))
             })
             .collect()
     }
