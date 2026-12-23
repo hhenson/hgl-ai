@@ -32,6 +32,20 @@
         "high"
       ],
       "description": "v2 NotePriority; absent is normal."
+    },
+    "conflict": {
+      "type": "object",
+      "properties": {
+        "base": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "A full commit: the main that the lander refused the head against (evt.lander.refused `main`). The role merges exactly this commit, once it has checked that it is on origin's main."
+        }
+      },
+      "required": [
+        "base"
+      ],
+      "description": "Added (hgl-ai#3085): the head conflicts with main. Present only for a real conflict; a sendback for anything else leaves it out, and the role then merges nothing. Where main has moved on and the head still conflicts, the next sendback names the newer commit. Absent on older notes."
     }
   },
   "required": [
