@@ -217,6 +217,19 @@ fn taken(queue: &Queue, id: &str) -> Result<Reply> {
     Ok(reply)
 }
 
+/// The answer to a drop that was saved.
+fn dropped(ask: &LandAsk, action: Withdrawal) -> Changed {
+    Changed {
+        before: Some(json!(ask)),
+        // An unsettled push is settled first: landed, or dropped.
+        after: Some(match action {
+            Withdrawal::Removed => Value::Null,
+            Withdrawal::Reconcile => json!({"dropping":ask.request}),
+        }),
+        ..Default::default()
+    }
+}
+
 fn wrong_task(task: u64) -> String {
     format!("Forge binds this pull request to task {task}")
 }
@@ -386,6 +399,35 @@ impl Lander {
         }
     }
 
+    /// [Self::take_ask]. An ask that comes again can be saved already, by a
+    /// lander that stopped before its reply. The hub keeps the answer, so none
+    /// is a refusal before the saved queue was read.
+    async fn answer_ask(&self, msg: &Message) -> Reply {
+        let e = match self.take_ask(msg).await {
+            Ok(reply) => return reply,
+            Err(e) => e,
+        };
+        let about = msg.env.about.as_ref();
+        let Some(repo) = about.and_then(|a| a.repo.as_deref()) else {
+            return no(&e);
+        };
+        loop {
+            match Journal::saved(self.hub.as_ref(), repo, Revision(0)).await {
+                Ok(Some(queue)) if queue.accepted(msg) => {
+                    self.poke(Some(repo));
+                    return taken(&queue, &msg.env.id).unwrap_or_else(|e| no(&e));
+                }
+                Err(unread) if unread.is::<HubError>() => {
+                    let why = redact(&unread.to_string());
+                    tracing::warn!(repo, id = %msg.env.id, %why, "the saved queue is unread");
+                }
+                _ => return no(&e),
+            }
+            let retry = self.settings.current().figures.retry_seconds;
+            self.hub.clock().until(self.now() + seconds(retry)).await;
+        }
+    }
+
     async fn take_ask(&self, msg: &Message) -> Result<Reply> {
         let about = msg.env.about.as_ref().context("the ask names no target")?;
         let repo = about
@@ -412,10 +454,9 @@ impl Lander {
             None => Ok(()),
         };
         // The copy can be behind, so it alone refuses and ends nothing.
-        let mut task = self.history.lock().await.task_of(repo, pr);
+        let task = self.history.lock().await.task_of(repo, pr);
         if binds(task).is_err() {
-            task = self.task_now(repo, pr).await?;
-            binds(task)?;
+            binds(self.task_now(repo, pr).await?)?;
         }
         let r = self.repo(repo);
         let mut tries = 0;
@@ -469,17 +510,19 @@ impl Lander {
                 // must not hold off the ask that names the right one.
                 let asks = journal.queue().asks();
                 let old = asks.iter().find(|a| a.pr == pr && !a.under_way).cloned();
-                if let (Some(old), Some(_)) = (old, task)
-                    && old.task() != named
-                {
-                    binds(self.task_now(repo, pr).await?)?;
-                    let end = End {
-                        failure: "blocked",
-                        kind: "BLOCKED",
-                    };
-                    let body = refused(&old, end, &wrong_task(named), None);
-                    let ended = journal.refuse(&old, body).await;
-                    ended.context(NotNow("the earlier ask is not ended yet"))?;
+                if let Some(old) = old.filter(|a| a.task() != named) {
+                    // Also where the copy has no task yet.
+                    let task = self.task_now(repo, pr).await?;
+                    binds(task)?;
+                    if task.is_some() {
+                        let end = End {
+                            failure: "blocked",
+                            kind: "BLOCKED",
+                        };
+                        let body = refused(&old, end, &wrong_task(named), None);
+                        let ended = journal.refuse(&old, body).await;
+                        ended.context(NotNow("the earlier ask is not ended yet"))?;
+                    }
                 }
                 journal.enqueue(msg, intake).await
             }
@@ -541,9 +584,20 @@ impl Lander {
         let id = &req.env.id;
         let waited = self.waiting.lock().expect("overrides").remove(id);
         let s = self.settings.current();
-        // Checked once: the drop can be saved by now, whatever changed since.
-        if !waited {
-            Self::may_drop(&s, req, ov)?;
+        // One that this run allowed can be saved by now, whatever changed since.
+        if !waited && let Err(no) = Self::may_drop(&s, req, ov) {
+            // So can one that an earlier run or another instance allowed.
+            let Some(repo) = ov.item.repo.as_deref() else {
+                return Err(no);
+            };
+            return match Journal::dropped(self.hub.as_ref(), repo, id).await {
+                Ok(Some((ask, action))) => {
+                    self.poke(Some(repo));
+                    Ok(Some(dropped(&ask, action)))
+                }
+                Err(e) if e.is::<HubError>() => Ok(None),
+                _ => Err(no),
+            };
         }
         let repo = ov.item.repo.as_deref().context("missing repository")?;
         let r = self.repo(repo);
@@ -557,7 +611,7 @@ impl Lander {
         // The kit records this answer for good, so give it only once the
         // journal says whether the entry was dropped.
         let (ask, action) = match tried {
-            Ok(dropped) => dropped.context("entry changed")?,
+            Ok(done) => done.context("entry changed")?,
             Err(e) if lease_lost(&e) => {
                 self.note(repo, Some(format!("override {id}: {e:#}")));
                 self.let_go(repo, &mut slot).await;
@@ -567,15 +621,7 @@ impl Lander {
             Err(e) => return Err(e),
         };
         r.news.send_modify(|n| *n += 1);
-        Ok(Some(Changed {
-            before: Some(json!(ask)),
-            // An unsettled push is settled first: landed, or dropped.
-            after: Some(match action {
-                Withdrawal::Removed => Value::Null,
-                Withdrawal::Reconcile => json!({"dropping":ask.request}),
-            }),
-            ..Default::default()
-        }))
+        Ok(Some(dropped(&ask, action)))
     }
 
     fn may_drop(s: &Settings, req: &Message, ov: &Override) -> Result<()> {
@@ -1581,10 +1627,7 @@ impl Unit for Front {
         if msg.env.kind != "req.lander.land" || msg.env.v != 1 {
             return Reply::refused("not a request of the lander");
         }
-        match self.0.take_ask(msg).await {
-            Ok(reply) => reply,
-            Err(e) => no(&e),
-        }
+        self.0.answer_ask(msg).await
     }
 
     async fn way_or_later(&self, _: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {

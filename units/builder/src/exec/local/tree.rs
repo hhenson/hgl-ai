@@ -1,10 +1,13 @@
 //! A tree checkout can share its refs and object store with other places.
 //! Only the fetch of main gets write access to that store. A step or a query reads it.
 use super::Local;
-use crate::exec::{Cancel, ResourceWait};
+use crate::{
+    exec::{Cancel, ResourceWait},
+    lock::FileLock,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{self, File},
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -91,7 +94,7 @@ pub(super) fn checkout_reads(src: &Path) -> io::Result<Vec<PathBuf>> {
 
 // When tree has a clone lock, coordinate with its own Git commands too.
 // Tree reserves turn-<64 hex digits>.lock for turn locks.
-fn tree_lock(common: &Path, repo: &str, cancel: &Cancel) -> Result<Option<File>> {
+fn tree_lock(common: &Path, repo: &str, cancel: &Cancel) -> Result<Option<FileLock>> {
     let locks = common
         .parent()
         .context("missing clones directory")?
@@ -122,14 +125,11 @@ fn tree_lock(common: &Path, repo: &str, cancel: &Cancel) -> Result<Option<File>>
         Err(e) => return Err(e.into()),
     };
     ensure!(lock.metadata()?.is_file(), "invalid tree clone lock");
+    let mut lock = Some(lock);
     ResourceWait::unbounded("the fetch of main", cancel)
-        .until(|| match lock.try_lock() {
-            Ok(()) => Ok(Some(())),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(e),
-        })
-        .map_err(anyhow::Error::msg)?;
-    Ok(Some(lock))
+        .until(|| FileLock::try_file(&mut lock))
+        .map_err(anyhow::Error::msg)
+        .map(Some)
 }
 
 impl Local {
@@ -197,5 +197,29 @@ impl Local {
             .capture_within(&cmd, self.waits.get().fetch_main, cancel)?;
         ensure!(result.status.success(), "cannot fetch origin/main");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#3339: a child that another thread has forked holds such a copy until its
+    /// `exec`.
+    #[test]
+    fn the_clone_lock_ends_with_its_guard_and_not_with_the_last_copy_of_its_file() {
+        let root = tempfile::tempdir().unwrap();
+        let common = root.path().join("clones/demo");
+        let locks = root.path().join("clones/.locks");
+        fs::create_dir_all(&locks).unwrap();
+        fs::write(locks.join("demo.lock"), "").unwrap();
+        let take = || tree_lock(&common, "demo", &Cancel::default());
+        let held = take().unwrap().unwrap();
+        let _copy = held.copy();
+        let path = locks.join("demo.lock");
+        assert!(FileLock::try_lock_existing(&path).unwrap().is_none());
+        drop(held);
+        assert!(FileLock::try_lock_existing(&path).unwrap().is_some());
+        assert!(take().unwrap().is_some());
     }
 }

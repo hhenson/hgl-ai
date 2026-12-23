@@ -147,6 +147,18 @@ struct Kept {
     counted: Counted,
 }
 
+impl Kept {
+    /// What this override dropped, and whether its push is still to be settled.
+    fn dropped(&self, by: &str) -> Option<(LandAsk, Withdrawal)> {
+        let ask = &self.drops.iter().find(|d| d.by == by)?.ask;
+        let action = match self.queue.asks().contains(ask) {
+            true => Withdrawal::Reconcile,
+            false => Withdrawal::Removed,
+        };
+        Some((ask.clone(), action))
+    }
+}
+
 /// What this lander knows of its own outstanding push.
 enum Sent {
     /// Nothing: another run of the lander made the attempt.
@@ -240,10 +252,13 @@ impl Journal {
     }
 
     /// The saved queue, read without the lease. `None`: a write that was sent at
-    /// this revision can still arrive.
+    /// this revision can still arrive. Nothing is sent at revision 0.
     pub async fn saved(hub: &dyn Hub, repo: &str, sent: Revision) -> Result<Option<Queue>> {
         let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
-        let doc = hub.doc_get(&name).await?.context("lost dispatch state")?;
+        let Some(doc) = hub.doc_get(&name).await? else {
+            ensure!(sent == Revision(0), "lost dispatch state");
+            return Queue::new(repo).map(Some);
+        };
         if doc.revision <= sent {
             return Ok(None);
         }
@@ -252,6 +267,20 @@ impl Journal {
             None => Queue::new(repo),
         }
         .map(Some)
+    }
+
+    /// What the override `by` dropped, read without the lease.
+    pub async fn dropped(
+        hub: &dyn Hub,
+        repo: &str,
+        by: &str,
+    ) -> Result<Option<(LandAsk, Withdrawal)>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let doc = hub.doc_get(&name).await?;
+        match doc.filter(|d| d.value.get("asks").is_some()) {
+            Some(doc) => Ok(Self::restore(repo, &doc.value)?.dropped(by)),
+            None => Ok(None),
+        }
     }
 
     fn restore(repo: &str, value: &Value) -> Result<Kept> {
@@ -444,12 +473,8 @@ impl Journal {
         item: &Value,
         tail: u64,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
-        if let Some(done) = self.kept.drops.iter().find(|d| d.by == by).cloned() {
-            let action = match self.queue().asks().contains(&done.ask) {
-                true => Withdrawal::Reconcile,
-                false => Withdrawal::Removed,
-            };
-            return Ok(Some((done.ask, action)));
+        if let Some(done) = self.kept.dropped(by) {
+            return Ok(Some(done));
         }
         let ask = self.queue().asks().iter().find(|a| a.matches_item(item));
         let Some(ask) = ask.filter(|a| self.refusing() != Some(*a)).cloned() else {

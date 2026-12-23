@@ -6,7 +6,24 @@ use hgl_ai_kit::clock::Time;
 use std::time::Duration;
 
 fn name(host: &str) -> String {
-    format!("doc.builder.alive.{host}")
+    format!("doc.builder.sign.{host}")
+}
+
+/// Delete the sign that an older builder of `host` left at the name which is now the kit's,
+/// for `alive.v1` (hgl-ai#4020). The kit writes nothing there before.
+pub(super) async fn drop_old(h: &dyn Hub, host: &str) -> Result<()> {
+    let name = format!("doc.builder.alive.{host}");
+    while let Some(old) = h.doc_get(&name).await? {
+        if old.value["holds_secs"].is_null() {
+            break;
+        }
+        match h.doc_delete(&name, old.revision).await {
+            Ok(()) => break,
+            Err(HubError::Conflict { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Held while a sign is written, so that none follows the one that withdraws them.

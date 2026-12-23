@@ -15,6 +15,8 @@ mod beside;
 mod first;
 #[path = "tests/pins.rs"]
 mod pins;
+#[path = "tests/reload.rs"]
+mod reload;
 
 fn write(path: &Path, data: &str) -> Result<()> {
     fs::write(path, data)?;
@@ -629,7 +631,8 @@ async fn manager_recovers_after_config_rename_and_rejects_unrelated_generation()
     }
     run(&p, &manager, Mode::Apply).await?;
     assert_eq!(manager.starts.get(), 1);
-    p.file_mib += 1;
+    // Smaller, which the hub takes only by a restart.
+    p.file_mib -= 1;
     manager.profile.file_mib = p.file_mib;
     manager.interrupt.set(true);
     let error = run(&p, &manager, Mode::Apply).await.unwrap_err();
@@ -701,9 +704,9 @@ async fn interrupted_config_can_be_revised_or_reverted_on_either_side_of_rename(
     run(&original, &manager, Mode::Apply).await?;
     let layout = hub::contracts()?;
     let mut candidate = original.clone();
-    candidate.file_mib += 1;
+    candidate.file_mib -= 1;
     let mut revised = candidate.clone();
-    revised.file_mib += 1;
+    revised.file_mib -= 1;
     let journal = paths.root.join("generation");
     let live = fs::read_to_string(&journal)?;
 
@@ -716,7 +719,8 @@ async fn interrupted_config_can_be_revised_or_reverted_on_either_side_of_rename(
     run(&original, &manager, Mode::Apply).await?;
     assert_eq!(fs::read_to_string(&journal)?, live);
 
-    // Crash after rename, then revert to the already running generation.
+    // Crash after rename, then revert to what already runs. The hub may have taken more
+    // since its start, which its name does not show, so it starts again.
     manager.interrupt.set(true);
     assert_eq!(
         run(&candidate, &manager, Mode::Apply)
@@ -728,7 +732,8 @@ async fn interrupted_config_can_be_revised_or_reverted_on_either_side_of_rename(
     run(&original, &manager, Mode::Prepare).await?;
     run(&original, &manager, Mode::Apply).await?;
     run(&original, &manager, Mode::Verify).await?;
-    assert_eq!(manager.starts.get(), 1);
+    assert_eq!(manager.starts.get(), 2);
+    let live = fs::read_to_string(&journal)?;
 
     // The live G1 must remain authorized while replacing an unactivated G2
     // with G3, even through another interruption on each side of the rename.
@@ -758,7 +763,7 @@ async fn interrupted_config_can_be_revised_or_reverted_on_either_side_of_rename(
     manager.profile = revised.clone();
     run(&revised, &manager, Mode::Apply).await?;
     run(&revised, &manager, Mode::Verify).await?;
-    assert_eq!(manager.starts.get(), 2);
+    assert_eq!(manager.starts.get(), 3);
     assert_eq!(
         fs::read_to_string(&journal)?,
         hub::checked_name(&third.conf)?
@@ -1188,7 +1193,7 @@ async fn an_established_hub_takes_a_new_identity_and_keeps_the_rest() -> Result<
 }
 
 #[tokio::test]
-async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
+async fn running_services_stay_only_if_nothing_needs_a_stop() -> Result<()> {
     let (dir, mut p, paths, server) = setup()?;
     p.other_hosts = vec!["two".into()];
     let manager = FixtureManager::new(&dir, server, &p);
@@ -1219,14 +1224,15 @@ async fn running_services_stay_only_if_the_hub_need_not_change() -> Result<()> {
         let why = result.unwrap_err().to_string();
         assert!(why.starts_with("stop and disable") && why.ends_with("rules"));
     }
-    // A new identity changes the grants, which restarts the hub.
-    let conf = fs::read(paths.root.join("nats.conf"))?;
-    for mode in [Mode::Prepare, Mode::Apply] {
-        let why = run(&p, &manager, mode).await.unwrap_err().to_string();
-        assert!(why.contains("must change while") && why.contains("rules"));
-    }
-    assert_eq!(fs::read(paths.root.join("nats.conf"))?, conf);
-    assert_eq!(manager.starts.get(), 1);
+    // Without a directory that every hub has. It is named, and nothing is written.
+    let tools = paths.root.with_file_name("tools");
+    fs::remove_dir(&tools)?;
+    let why = run(&p, &manager, Mode::Apply).await.unwrap_err();
+    let named = format!("{} is not there", tools.display());
+    assert!(why.to_string().contains(&named), "{why}");
+    assert_eq!(fs::read_to_string(paths.root.join("nats.conf"))?, conf);
+    assert!(!tools.exists());
+    assert_eq!((manager.starts.get(), manager.reloads.get()), (1, 0));
     Ok(())
 }
 
@@ -1298,16 +1304,16 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     let waiting = tokio::spawn(async move { asks.next().await });
 
     // Another change still needs them stopped, also together with a new key.
-    p.file_mib += 1;
+    p.file_mib -= 1;
     let why = run(&p, &manager, Mode::Apply).await.unwrap_err();
     assert!(why.to_string().contains("must change while"), "{why}");
-    p.file_mib -= 1;
+    p.file_mib += 1;
     let read = || fs::read_to_string(paths.root.join("nats.conf"));
     assert_eq!(read()?, old);
 
     run(&p, &manager, Mode::Prepare).await?;
     let why = run(&p, &manager, Mode::Verify).await.unwrap_err();
-    assert!(why.to_string().contains("must change while"), "{why}");
+    assert!(why.to_string().contains("run install apply"), "{why}");
     assert_eq!(read()?, old);
 
     // Stopped after the new file, before the hub read it. The next run knows.
@@ -1320,12 +1326,12 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     assert!(run(&p, &manager, Mode::Verify).await.is_err());
     run(&p, &manager, Mode::Apply).await?;
     run(&p, &manager, Mode::Verify).await?;
-    assert_eq!((manager.reloads.get(), manager.starts.get()), (1, starts));
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (2, starts));
     assert_eq!(manager.inspect(&paths, true)?, pid);
     assert_eq!(hub::checked_name(&read()?)?, name);
     assert_eq!(fs::read_to_string(paths.root.join("generation"))?, name);
     run(&p, &manager, Mode::Apply).await?;
-    assert_eq!(manager.reloads.get(), 1);
+    assert_eq!(manager.reloads.get(), 2);
 
     // The one that waited gets its request, and no connection was lost.
     connect("console").await?;
@@ -1358,9 +1364,9 @@ async fn a_new_key_reaches_a_running_hub_by_a_reload_and_no_service_is_stopped()
     let edited = conf.replacen(&name, "hgl-v3-other", 1);
     assert!(hub::checked_name(&edited).is_err());
     manager.busy.replace(vec![]);
-    p.file_mib += 1;
+    p.file_mib -= 1;
     let next = Plan::build(&p, &paths, &manager.server, &hub::contracts()?)?;
-    assert!(!next.joins && next.config_changed);
+    assert!(!next.change.only_adds() && next.config_changed);
     assert_ne!(hub::checked_name(&next.conf)?, name);
     Ok(())
 }
@@ -1483,7 +1489,7 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     assert!(run(&p, &manager, Mode::Apply).await.is_err());
     run(&p, &manager, Mode::Apply).await?;
     run(&p, &manager, Mode::Verify).await?;
-    assert_eq!((manager.reloads.get(), manager.starts.get()), (1, starts));
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (2, starts));
     assert_eq!(manager.inspect(&paths, true)?, pid);
     let connects = &raw.statistics().connects;
     assert_eq!(connects.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -1542,6 +1548,6 @@ async fn the_consoles_key_goes_to_its_own_login_and_still_asks_nothing() -> Resu
     run(&p, &manager, Mode::Apply).await?;
     console::files(&own, &files).await?;
     assert!(connect(&given).await.is_err());
-    assert_eq!((manager.reloads.get(), manager.starts.get()), (2, starts));
+    assert_eq!((manager.reloads.get(), manager.starts.get()), (4, starts));
     Ok(())
 }

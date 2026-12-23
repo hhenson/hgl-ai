@@ -297,6 +297,22 @@ pub(crate) fn live(
     Ok((set, unknown))
 }
 
+/// The figures of `section` for `host` alone, by name.
+pub(crate) fn of_host(section: &Value, host: &str) -> Value {
+    let set = FIGURES.iter().filter_map(|(name, ..)| {
+        let value = section.get(name)?.get(host)?;
+        Some(((*name).to_owned(), value.clone()))
+    });
+    Value::Object(set.collect())
+}
+
+/// The section that sets for `host` what [`of_host`] gave.
+pub(crate) fn section_of(set: &Value, host: &str) -> Value {
+    let hosts = set.as_object().into_iter().flatten();
+    let section = hosts.map(|(name, value)| (name.clone(), json!({host:value})));
+    Value::Object(section.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

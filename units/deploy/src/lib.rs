@@ -19,6 +19,7 @@ use hgl_ai_kit::{Answer, Draft, Hub, HubError, Message, Reply, Revision, clock::
 pub use proof::{Entry, Plan, Release};
 use proto::{DeployRecord, DeployState as State, Operation, Order, SignedOrder};
 pub use requests::Requests;
+pub use restart::Boot;
 pub use round::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -162,6 +163,8 @@ pub struct Host {
     pub platform: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub units: Map<String, Record>,
     #[serde(default)]
     pub services: Set<String>,
@@ -176,6 +179,15 @@ pub struct Host {
     /// Of the document that it was read from.
     #[serde(skip)]
     pub revision: u64,
+}
+
+impl Host {
+    pub(crate) fn boot(&self) -> restart::Boot {
+        restart::Boot {
+            at: self.boot.clone(),
+            id: self.boot_id.clone(),
+        }
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
