@@ -19,6 +19,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 mod ask_again;
+mod commit;
 mod contract_read;
 mod dispute;
 mod failed;
@@ -27,6 +28,7 @@ mod report;
 mod rerun;
 mod sendback;
 mod unserved;
+pub(super) use commit::RefusedCommit;
 pub(super) use failed::Failures;
 pub(super) use quota::Spent;
 pub(super) use report::Report;

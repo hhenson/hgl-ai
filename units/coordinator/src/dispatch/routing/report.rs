@@ -5,10 +5,11 @@
 //!
 //! What to say is saved in the task's row with the event, under IDs made from
 //! the event's place. A cut one is finished and never made twice.
+use super::commit::{self, Next};
 use super::sendback::{Item, fit};
 use super::unserved::ESCALATION;
 use super::*;
-use crate::redact::quoted;
+use crate::{events::COMMIT_REFUSED, redact::quoted};
 use hgl_ai_kit::clock::parse_stamp;
 
 /// Kept until its note is out, or the worker's next turn starts.
@@ -45,6 +46,8 @@ enum Halt {
         next: Option<String>,
     },
     Blocked,
+    /// Its commit was refused again after the send-back.
+    Refused,
 }
 
 fn halt(m: &Message) -> Option<(Worker, Halt)> {
@@ -231,6 +234,15 @@ impl Halted {
                     vec![("its words".to_owned(), words)],
                 )
             }
+            Halt::Refused => {
+                let refused = &b["commit_refused"];
+                let turn = refused["turn"].as_str().unwrap_or_default();
+                let what = format!(
+                    "commit refused again: {}; {name} has to change these files (turn {turn})",
+                    commit::places(refused)
+                );
+                (COMMIT_REFUSED, what, Vec::new())
+            }
         };
         Self {
             trigger: m.place.seq,
@@ -304,6 +316,16 @@ impl Report {
     }
 
     fn decision(&self) -> Draft {
+        if self.rule == COMMIT_REFUSED {
+            // The task waits for a change of the files, not for a person's word.
+            let body = json!({"trigger":self.trigger,"rule":self.rule,"action":"park",
+                "for":"change","to":null,"reason":self.reason,"candidates":[],
+                "state":"applied"});
+            return Draft::new("evt.coordinator.decision", body)
+                .v(2)
+                .id(self.id())
+                .about(self.about());
+        }
         let to = match &self.to {
             Some(Seat::Control { name }) => Some(name),
             _ => None,
@@ -352,6 +374,16 @@ impl Dispatch {
         if bound.is_none_or(|h| h.cleared || h.current.is_none()) {
             return Ok(());
         }
+        if matches!(halt, Halt::Blocked)
+            && worker.role == "impl"
+            && m.body["commit_refused"].is_object()
+        {
+            match self.refused_commit(hub, row, m, &doc).await? {
+                Next::Handled => return Ok(()),
+                Next::Park => halt = Halt::Refused,
+                Next::Tell => (),
+            }
+        }
         if let Halt::Failed { tries } = &mut halt {
             if Box::pin(self.turn_again(hub, row, m, &worker)).await? {
                 return Ok(());
@@ -389,7 +421,10 @@ impl Dispatch {
         {
             return Ok(());
         }
-        let to = control(&rules(hub).await?, "controller");
+        let to = match halt {
+            Halt::Refused => None,
+            _ => control(&rules(hub).await?, "controller"),
+        };
         let tuning = self.tuning.get();
         let halted = Halted::read(m, worker, halt, &doc);
         row.reports.push(Report::new(halted, to, &tuning));

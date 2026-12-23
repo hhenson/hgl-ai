@@ -540,7 +540,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | `evt.bridge.turn` ended, with `idle`, not a reviewer's | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
 | `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
-| `evt.roles.blocked` of a worker | `worker-blocked` | always |
+| `evt.roles.blocked` of a worker | `worker-blocked` | always, but for a refused commit of the implementor (see "A commit that was refused") |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
 sent back, or that the forge refused, is not. One whose push the forge has yet
@@ -598,6 +598,24 @@ one that a bind displaced is (#4254). It is told at once and not run again.
   hand: that goes on;
 - a review that is still owed waits for the step `review` (see "Ask a reviewer
   again"). An `assign` goes to the implementor and does not restart it.
+
+### A commit that was refused
+
+`evt.roles.blocked` with `commit_refused` says that the role refused what the
+implementor's turn left (#4243). It is no crash, and the request does not go out
+again unchanged, also where the turn failed as well:
+
+- the first gives the same worker, in the binding that it has, one
+  `note.sendback` with each rule, file and line, and a `sendback` decision with
+  the rule `commit-refused`. It goes out once no turn runs. The round end that
+  the bridge runs alone does not take it up;
+- the next one before a clean turn gives a `park` with the same rule, `for`
+  `change` and the reason. No note goes out and nothing runs until an `assign`
+  or another note. A clean turn that took in a note sets the count back.
+
+A turn that also spent its allowance goes the way of `quota`, and the next
+turn's prompt has the refusal. If a person or the controller ended the turn,
+that is told and nothing goes back.
 
 ### Work that was not run
 

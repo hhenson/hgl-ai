@@ -28,12 +28,12 @@ pub(in crate::dispatch) struct Unread {
 /// The implementor's turn that ran out or failed, with what it was asked.
 #[derive(Clone, Serialize, Deserialize)]
 pub(in crate::dispatch) struct Spent {
-    request: Resent,
+    pub(super) request: Resent,
     /// The notes that the turn took in. They are over.
-    notes: Vec<String>,
+    pub(super) notes: Vec<String>,
     /// The last event that tried an account.
     #[serde(default)]
-    tried: u64,
+    pub(super) tried: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::dispatch) short: Option<Short>,
 }
@@ -77,6 +77,11 @@ fn went_on(doc: &Value, turn: &Value) -> bool {
     if doc["turn"]["id"].is_string() && doc["turn"]["id"] != *turn {
         return true;
     }
+    took_notes_after(doc, turn)
+}
+
+/// Whether a later turn that is over took up notes.
+pub(super) fn took_notes_after(doc: &Value, turn: &Value) -> bool {
     let turns = doc["turns"].as_array().into_iter().flatten();
     let mut later = turns
         .map(|t| &t["body"])
@@ -109,7 +114,9 @@ impl Dispatch {
         }
         if b["phase"] == "started" {
             // Its session goes on by itself.
-            let over = |s: &Spent| s.request.at < m.place.seq;
+            // The round end that runs alone takes up no send-back.
+            let alone = b["notes"].as_array().is_none_or(Vec::is_empty);
+            let over = |s: &Spent| s.request.at < m.place.seq && !(s.request.refused && alone);
             if author && row.spent.as_deref().is_some_and(over) {
                 row.spent = None;
             }
@@ -121,7 +128,8 @@ impl Dispatch {
         }
         if crate::worker::review(&worker.role) {
             self.keep_review(hub, row, m, &worker).await?;
-        } else if author {
+        } else if author && !row.parked_commit(&b["id"]) {
+            // The next turn's prompt has a refusal of this one's commit.
             self.keep_request(hub, row, m, None).await?;
         }
         Ok(())
@@ -188,6 +196,7 @@ impl Dispatch {
             head: None,
             supersedes: bound_by(&doc).map(str::to_owned),
             again,
+            refused: false,
         };
         match last {
             Some(note) => {
@@ -275,8 +284,9 @@ impl Dispatch {
         let own = current.account.clone().zip(current.model.clone());
         let own = own.map(|(account, model)| Offered { account, model });
         // Its session is there, so the account it has goes first. A failed
-        // turn was not the account's fault, and binds no other.
-        if spent.request.again.is_some() || own.is_some_and(|o| rules.usable(&o, &usage, now)) {
+        // turn or commit was not the account's fault, and binds no other.
+        let direct = spent.request.again.is_some() || spent.request.refused;
+        if direct || own.is_some_and(|o| rules.usable(&o, &usage, now)) {
             let note = spent.request.note(&task);
             let seq = self.notes.send(hub, &worker.seat(), note).await?;
             self.repeated(hub, &mut j.row, seq).await?;
@@ -376,10 +386,18 @@ impl Dispatch {
             .await?
             .context("the repeated note is unavailable")?;
         let reason = match request.again {
+            _ if request.refused => {
+                "the commit of its turn was refused: back to the worker it has".into()
+            }
             Some(n) => format!("its turn failed: the same request to the worker it has, try {n}"),
             None => "its allowance is back: the same request to the worker it has".into(),
         };
-        let mut body = json!({"trigger":request.at,"rule":request.rule(),"action":"assign",
+        let action = if request.refused {
+            "sendback"
+        } else {
+            "assign"
+        };
+        let mut body = json!({"trigger":request.at,"rule":request.rule(),"action":action,
             "state":"applied","to":null,"candidates":[],"worker":task.worker("impl").seat(),
             "note":noted(&note),
             "reason":reason});
@@ -392,6 +410,8 @@ impl Dispatch {
             .about(About {
                 repo: Some(task.repo.clone()),
                 issue: Some(task.issue),
+                pr: request.pr.filter(|_| request.refused),
+                head: request.head.clone().filter(|_| request.refused),
                 ..About::default()
             });
         if published(hub, &decision, None).await?.is_none() {
