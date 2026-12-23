@@ -1462,6 +1462,39 @@ async fn the_terminals_words_are_a_record_of_their_day() {
     assert!(fleet.pending().await.is_empty());
 }
 
+/// Nobody would be told of what the owner writes there; the decisions in it are the owner's.
+#[tokio::test]
+async fn the_owner_writes_into_no_days_thread() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let c = fleet
+        .recorded("w-1", record("2026-12-23", "owner", "Land it."))
+        .await;
+    let d = fleet.decides("d-1", decide(&c, "It lands today.")).await;
+    let before = fleet.thread(&c).await;
+    let well = say(&c, "Well?");
+    for (who, id, body) in [
+        ("console", "r-1", well.clone()),
+        ("slack", "r-2", well.clone()),
+        ("operator", "r-3", relayed(well)),
+    ] {
+        let refused = fleet.owner_says(who, id, body).await;
+        assert!(
+            refusal(&refused).contains("start a new conversation"),
+            "{who}"
+        );
+    }
+    assert_eq!(fleet.thread(&c).await, before);
+    assert!(fleet.sent("note.").is_empty());
+
+    let line = json!({ "line": "It lands tomorrow." });
+    fleet.decides("d-2", correct(&c, &d, line)).await;
+    fleet.decides("d-3", strike(&c, &d)).await;
+    fleet
+        .recorded("w-2", record("2026-12-23", "operator", "Not today, then."))
+        .await;
+}
+
 #[tokio::test]
 async fn only_the_operator_records() {
     let fleet = Fleet::new().await;
