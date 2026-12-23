@@ -169,7 +169,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **scheduler** | Says when each timed job is due, by a tick. It does none of the work. | Ticks. | Hub host. |
 | **watcher** | Looks for what is stuck and says so. | Stalls. | Hub host. |
 | **usage** | Counts what each account has left and what work costs, by task, model, account and host. | The usage record. | Hub host. |
-| **owner** | Holds the owner's words: questions, answers and threads. Has done what they allow, by one table (proposed). | Threads and answers. Decisions, and what became of each proposal (proposed). | Hub host. |
+| **owner** | Holds the owner's words: questions, answers and threads. Carries out what they allow, by one table (proposed). | Threads and answers. Decisions, and what became of each proposal (proposed). | Hub host. |
 | **notifier** | Tells the owner what happened: what is urgent at once, the rest in a digest and a report. | What was sent, and whether it arrived. | Hub host. |
 | **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it reads documents and sends requests. | Hub host. |
 | **slack** | The same, in Slack. | Nothing. | Hub host. |
@@ -208,7 +208,7 @@ two kinds of seat.
 | Its role | Controller, triage, architect, designer or deputy. | Implementor, reviewer, debugger or test writer. |
 | It is there | Always. | From the step that first needs it until its task is over. |
 | Its name | Its own, which it keeps: the controller, triage, the architect, the designer, the deputy. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
-| Its account, model and host | A row of the rules document names the account and the model. The host is the account's. The deputy's row is a menu of models, each with its accounts in order: the owner picks the model, for a message or a thread. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
+| Its account, model and host | A row of the rules document names the account and the model. The host is the account's. The deputy has a menu of models in its place, each with its accounts in order: the owner picks the model, for a message or a thread. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
 | Its state | A session for each topic that it works on, and for a topic that changes files that task's tree ([below](#context-in-layers)). The deputy keeps none. | Of two levels: the task's, which the tree is, and the model's, which the session is ([below](#the-two-levels-of-state)). Both stay in place while the task is open, and both are cleared with it. |
 
 The designer is a control role of its own, with a layer of its own

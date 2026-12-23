@@ -387,9 +387,9 @@ asked again.
 ## The chat, proposed
 
 [Page 9](9-chat.md) adds the deputy, a role that answers the owner, and the gate in unit
-**owner** that has done what the owner allows (hgl-ai#3857). It would be the tenth matter, and
-draws again two more features, each in part. With it 101 of the 133 are kept and 32 are drawn
-again.
+**owner** that carries out what the owner allows (hgl-ai#3857). It would be the tenth matter,
+and draws again two more features, each in part. With it 101 of the 133 are kept and 32 are
+drawn again.
 
 | `design/` | With the chat | Why |
 | --- | --- | --- |
