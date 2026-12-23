@@ -3,6 +3,17 @@
 
 const TASK = "doc.state.task.";
 const RULES = "doc.rules.rules";
+const THREAD = "doc.state.thread.";
+const BUILD = "doc.builder.build.";
+const RUN = "doc.tester.run.";
+const DEPLOYED = "doc.deploy.host.";
+const HOST = "doc.state.host.";
+const ACCOUNT = "doc.usage.account.";
+
+/** The documents under a prefix, each with the rest of its name. */
+const under = (docs, prefix) =>
+  Object.entries(docs).filter(([name]) => name.startsWith(prefix)).map(([name, doc]) => [name.slice(prefix.length), doc]);
+const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 /** The step in words, by `state.name`. */
 const STEPS = {
@@ -108,7 +119,6 @@ const workers = (task) =>
 export function inOrder(tasks, first) {
   const rank = (t) => (first.includes(t.repo) ? first.indexOf(t.repo) : first.length);
   const opened = (t) => time(t.queue?.created_at) ?? 0;
-  const text = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
   return [...tasks].sort((a, b) =>
     !a.queue - !b.queue ||
     !a.priority - !b.priority ||
@@ -135,12 +145,12 @@ function group(t, now, landedHours) {
   return t.queue ? "queue" : "unready";
 }
 
-export function row(key, t, status) {
+/** `title` is the issue's, from the task's thread. */
+export function row(key, t, status, title = "") {
   return {
     key,
     name: `${t.repo}#${t.issue}`,
-    // Unit state does not state it yet (hgl-ai#3825).
-    title: t.title ?? "",
+    title,
     issue: link(status.issue_url, t.repo, t.issue),
     group: null,
     step: t.landed && t.state?.name === "DONE" ? "Landed" : step(t.state?.name ?? "QUEUED", t.state?.for),
@@ -161,6 +171,8 @@ export const GROUPS = [
   { id: "landed", title: "Landed", empty: "Nothing landed in this time." },
 ];
 
+const titled = (docs, key) => docs[THREAD + key]?.issue_text?.title ?? "";
+
 /** The groups with their rows, and how many open issues are in none of them. */
 export function tasks(docs, status, now) {
   const of = Object.fromEntries(GROUPS.map((g) => [g.id, []]));
@@ -180,14 +192,14 @@ export function tasks(docs, status, now) {
   const groups = GROUPS.map((g) => ({
     ...g,
     title: g.id === "landed" ? `Landed in the last ${status.landed_hours} h` : g.title,
-    rows: of[g.id].map((t) => ({ ...row(keys.get(t), t, status), group: g.id })),
+    rows: of[g.id].map((t) => ({ ...row(keys.get(t), t, status, titled(docs, keys.get(t))), group: g.id })),
   }));
   return { groups, unready };
 }
 
 export const task = (docs, key, status, now) => {
   const t = docs[TASK + key];
-  return t ? { ...row(key, t, status), group: group(t, now, status.landed_hours) } : null;
+  return t ? { ...row(key, t, status, titled(docs, key)), group: group(t, now, status.landed_hours) } : null;
 };
 
 /** The place in the hub of the last event folded into a task: its timeline has it too. */
@@ -242,3 +254,143 @@ export const timeline = (rows) =>
     change: r.change ? { from: step(r.change.from), to: step(r.change.to, r.change.for) } : null,
     sender: r.sender,
   })).reverse();
+
+// ---- Health ---------------------------------------------------------------------------
+
+const PURPOSES = {
+  iterate: "to try a change",
+  ready: "for a review",
+  gate: "to land",
+  custom: "as asked by a role",
+  release: "for a release",
+  artifact: "to install",
+  nightly: "for the night",
+};
+const STATUS = { queued: "In the queue", paused: "Paused", running: "Runs" };
+
+/** The last progress of each piece of work, by its id, and its task: state has both. */
+function progress(docs) {
+  const of = new Map();
+  for (const [, t] of under(docs, TASK)) {
+    for (const p of t.progress ?? []) {
+      const said = (name) => p.fields?.find((f) => f.name === name)?.value;
+      of.set(p.work.id, { task: t, step: said("step") ?? said("suite") ?? null, usual: said("usual_s") ?? null });
+    }
+  }
+  return of;
+}
+
+const leftOut = (row) => row.selection === "unrelated" || Boolean(row.trigger_skip);
+
+/** Each build and test run that has not ended, the longest first. */
+export function runs(docs, status) {
+  const said = progress(docs);
+  const row = (kind) => ([id, r]) => {
+    const p = said.get(id);
+    const steps = r.steps ?? [];
+    const issue = p?.task.issue ?? r.issue;
+    const running = steps.filter((s) => s.status === "running").map((s) => s.name);
+    return {
+      id,
+      kind,
+      // The first unit of hgl-ai has the name of the whole repository.
+      of: r.unit && r.unit !== "repository" ? `${r.repo}, ${r.unit}` : r.repo,
+      why: PURPOSES[r.purpose] ?? r.purpose ?? r.kind ?? "",
+      issue: issue ? { name: `${r.repo}#${issue}`, url: link(status.issue_url, r.repo, issue) } : null,
+      status: STATUS[r.status] ?? r.status,
+      live: r.status === "running",
+      reason: r.reason ?? "",
+      // No count of the steps: those that the change does not need are in it.
+      now: running.length ? running : p?.step ? [p.step] : [],
+      usual: p?.usual ? length(p.usual * 1000) : "",
+      unneeded: steps.filter((s) => s.status === "skipped" && leftOut(s)).map((s) => s.name),
+      untested: (r.test_plan ?? []).filter(leftOut).map((s) => s.name),
+      host: r.host,
+      platform: [r.platform, r.arch].filter(Boolean).join("-"),
+      since: r.started_at,
+    };
+  };
+  return [...under(docs, BUILD).map(row("Build")), ...under(docs, RUN).map(row("Tests"))]
+    .sort((a, b) => b.live - a.live || text(a.since, b.since) || text(a.id, b.id));
+}
+
+const ROUNDS = {
+  building: "Its new version is built",
+  checking: "Its new version is checked",
+  installing: "Its new version is installed",
+  verifying: "Its new version is tried",
+  rolling_back: "Goes back to the version before",
+  restoring: "Goes back to the version before",
+  broken: "Broken",
+};
+
+/** A unit on a host: what deploy (`u`) and its own start (`up`) last said of it. */
+function unitSays(u, up) {
+  if (ROUNDS[u?.state]) return [u.state === "broken" ? "bad" : "work", ROUNDS[u.state]];
+  // Deploy looks at a service once, after it has installed it.
+  const daemon = u?.status?.daemon;
+  if (daemon) return daemon.ready ? ["good", "Started, and was ready"] : ["bad", "Started, and was not ready"];
+  if (up) return ["good", "Has started"];
+  return ["", u.installed ? "Installed" : "Not installed"];
+}
+
+/** Each unit on each host, those that need a look first. None says whether it runs now. */
+export function services(docs) {
+  const rows = new Map();
+  const at = (host, unit) => {
+    const key = `${unit} ${host}`;
+    if (!rows.has(key)) rows.set(key, { unit, host });
+    return rows.get(key);
+  };
+  for (const [host, d] of under(docs, DEPLOYED)) {
+    for (const [unit, u] of Object.entries(d.units)) at(host, unit).deployed = u;
+  }
+  for (const [, h] of under(docs, HOST)) {
+    for (const up of h.units ?? []) at(h.host, up.unit).up = up;
+  }
+  const first = { bad: 0, work: 1 };
+  return [...rows.values()].map(({ unit, host, deployed: u, up }) => {
+    const [mark, says] = unitSays(u, up);
+    const daemon = u?.status?.daemon;
+    return {
+      unit, host, mark, says,
+      reason: u?.reason ?? "",
+      version: (up?.version ?? daemon?.running_version ?? u?.installed ?? "").slice(0, 9),
+      started: daemon?.started_at ?? null,
+    };
+  }).sort((a, b) => (first[a.mark] ?? 2) - (first[b.mark] ?? 2) || text(a.unit, b.unit) || text(a.host, b.host));
+}
+
+// ---- Accounts -------------------------------------------------------------------------
+
+const WINDOWS = { "5h": "5 hours", week: "Week", month: "Month" };
+
+/** Each account with its windows as they were last read. One that another replaced is left out. */
+export function accounts(docs) {
+  return under(docs, ACCOUNT)
+    .filter(([, a]) => !a.replaced_by)
+    .map(([id, a]) => ({
+      id,
+      name: a.label ?? a.login ?? a.account,
+      login: a.label && a.login ? a.login : "",
+      runtime: a.runtime,
+      plan: a.plan ?? "",
+      host: a.host,
+      read: a.observed_at,
+      limit: a.limit_reached ?? "",
+      windows: a.buckets.map((b) => ({
+        name: [WINDOWS[b.window] ?? b.window, b.scope === "all" ? "" : b.scope].filter(Boolean).join(", "),
+        used: b.used_pct,
+        resets: b.resets_at ?? null,
+        spent: a.forecast?.find((f) => f.scope === b.scope && f.window === b.window)?.spent_at ?? null,
+      })),
+    }))
+    .sort((a, b) => text(a.runtime, b.runtime) || text(a.name, b.name) || text(a.id, b.id));
+}
+
+/** When a time is, seen from now. */
+export function when(stamp, now) {
+  const at = time(stamp);
+  if (at === null) return "";
+  return at > now ? `in ${length(at - now)}` : `${length(now - at)} ago`;
+}

@@ -697,7 +697,9 @@ The scan uses numbered pages at the configured API base and restarts
 from page one if the listing changes. `doc.forge.open.*` names each issue
 and PR that was last published open. The scan also reads those absent from
 the open list, so a close or merge during downtime is published once. It
-does the same for a PR that only a create claim names. An item that the
+does the same for a PR that only a create claim names. For an open PR whose
+base is not `main_branch` it also states `pull-request-edited` with
+`base_changed` true, unless that edit is already published (#3744). An item that the
 forge no longer has is dropped with a warning. Webhooks read current fields even
 on closed items. Open and reopen deliveries include current labels in the
 same batch when the corresponding label subscription is enabled.

@@ -46,8 +46,9 @@ once state has folded that far. The coordinator then picks the worker. The
 health check `task-documents` names the tasks that wait, and does not fail.
 
 A task that is refused, as for `tasks_in_hand` or the repository cap, has no
-later event of its own. So the end of any task, and a change of the rules,
-offers the room to those that wait: by `queue_priority`, then by label place,
+later event of its own. Neither has one whose first bind the bridge refuses
+while no turn runs. So the end of any task, a helper's finished ask, a change of
+the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
 until N is full (#3407). Only one that gets a worker, or that the bridge
 refuses, has a new decision. State slots and open pull requests count toward the repository
 cap. A pull request that an end is known to have closed does not, even while
@@ -56,6 +57,18 @@ A bind that such an offer began holds its place, so a redelivery finishes it
 before it looks for more. A refusal is saved with the end of its step, and its
 `park` follows from there. The same event does not offer that task the room
 again: only a later one does.
+
+An allowance comes back with no event of a task (#2994). A task that is refused
+while N and its repository have room is listed in `doc.coordinator.allowances`
+with each account and model of the mix that usage holds back. The watcher
+follows `doc.usage.account.*`, and the times at which a spent window resets or a
+reservation ends. When a listed account can be used again it publishes one
+`allowance-reset` decision. The coordinator then routes the waiting reviews and
+offers the room. A task that is refused again is listed anew, so nothing repeats
+until the next reset. While N is full nothing is listed, since the end that makes
+a place offers it to every task. `evt.bridge.account` names the document of an
+account before usage has written it. The list keeps that name, so the watcher
+sees the first reading of an account too.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label
@@ -100,6 +113,9 @@ the built program on a live hub, with contract examples for its peers.
 contracts in one tar in the checkout's layout. `tests.toml` runs from that
 tar alone. Tests find their files from the working directory and the
 service one level above the test program, never from a build-time path.
+The service in it is the release build. The tests are built in Cargo's test
+profile, as the gate builds them, so that v3's tester and the gate see the same
+failures (hgl-ai#3833).
 
 ## Live figures
 
@@ -154,7 +170,9 @@ Ready order from `candidates.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
 a forge open or read proves the owning issue at the current head. That
 snapshot then stays fixed. The task row in the pool takes over, including
 later unbound pushes and closes. A Ready can come first and need not
-name a PR. A skipped push can reveal a return to an earlier head.
+name a PR. If it states a `branch`, that is a nonempty string, or the Ready
+is refused before anything is recorded. Roles and the forge check the remote
+branch itself. A skipped push can reveal a return to an earlier head.
 The coordinator looks up the first EVT place by ID before folding
 the facts. A different head invalidates earlier Ready claims even before
 binding. A new push to the same SHA needs a fresh draft read. After a

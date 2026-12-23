@@ -63,6 +63,10 @@ pub(crate) enum Fact {
     Wake(Task),
     /// A land ask is due again.
     Again(Task),
+    /// An account can be used again, for a task that waits.
+    Allowance,
+    /// A bridge read an account. Usage keeps the reading in this document.
+    Reading(String),
     /// An operator's step is still open.
     StepAgain(Task),
     Done(Worker, String),
@@ -87,6 +91,8 @@ impl Fact {
             Self::Receipt(t, _) => Some(t),
             Self::Seat(w) | Self::Blocked(w) | Self::Done(w, _) => Some(&w.task),
             Self::Rules
+            | Self::Allowance
+            | Self::Reading(_)
             | Self::Other
             | Self::Pull(_)
             | Self::Refusal(_)
@@ -312,6 +318,19 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
             );
             Ok(Fact::Seat(w))
         }
+        ("evt.bridge.account", 1) => {
+            ensure!(
+                bridge && crate::schema::accepts("evt.bridge.account.v1", b),
+                "invalid account event"
+            );
+            let account = b["account"].as_str().filter(|_| b["signed_in"] == true);
+            Ok(match (b["runtime"].as_str(), account) {
+                (Some(runtime), Some(account)) => {
+                    Fact::Reading(crate::allowance::account(runtime, account))
+                }
+                _ => Fact::Other,
+            })
+        }
         ("evt.forge.pr", 1) => Ok(Fact::Pull(crate::pull::Observation::read(m)?)),
         ("evt.roles.ready", 1) => {
             let a = about()?;
@@ -322,6 +341,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && a.pr != Some(0)
                     && a.pr != a.issue
                     && b["text"].as_str().is_some_and(|s| !s.is_empty())
+                    && b.get("branch")
+                        .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                     && b.get("override")
                         .is_none_or(|id| id.as_str().is_some_and(is_id)),
                 "invalid Ready"
@@ -517,6 +538,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                 Ok(Fact::Again(task(about()?.issue)?))
             } else if b["rule"] == crate::again::STEP.rule && b["state"] == "not-acted" {
                 Ok(Fact::StepAgain(task(about()?.issue)?))
+            } else if b["rule"] == crate::allowance::RULE && b["state"] == "not-acted" {
+                Ok(Fact::Allowance)
             } else {
                 Ok(Fact::Other)
             }

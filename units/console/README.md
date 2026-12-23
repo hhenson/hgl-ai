@@ -4,17 +4,23 @@ One page on which the owner sees what v3 does. First slice of hgl-ai#2403 (hgl-a
 It only reads: no button, no route that writes, and no message sent for the page.
 
 - Provides nothing of its own; the kit's `health`, and `override` with `skip` and `unskip`.
-- Consumes `doc.state.task.v1`, `doc.state.timeline.v1` and `doc.rules.v2`, of which the
-  page is given `queue_priority` alone.
+- Consumes the documents in `unit.toml`. Of all but tasks and timelines the page is given
+  only the fields that it shows (`SOURCES` in `src/feed.rs`).
 - Commands: `hgl-ai console serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
 
 ## The page
 
 - **Tasks**, by `state`: in work, waits for a person, waits for something else, the queue,
-  landed. A row has the step in words, since when, each worker as `model @ account`, the
+  landed. A row has the issue's title, from `doc.state.thread`, the step in words, since when, each worker as `model @ account`, the
   rounds of review and the pull request.
 - **A task's timeline**, by its link: `doc.state.timeline.<repo>.<n>`, newest first. It is
   read again when the task's document changes.
+- **Health**, `#health`. Each build and test run that has not ended: for how long, how long
+  it usually takes, the step that runs and what was left out as not needed. No count of
+  steps, since those left out are in it. Then each service on each host, as it was last
+  stated.
+- **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
+  and when it is forecast to be spent.
 
 It derives nothing. A row is put in a group by its own fields and in the queue in the order
 of `hgl-ai status`. `for: room` is in the queue and is never shown as a question to a
@@ -23,13 +29,19 @@ an event that this version does not know is shown as it is stated. A document th
 its contract has it is named on the page and not shown. Known secrets and home paths are
 masked.
 
-Missing in the documents, asked of unit state on hgl-ai#3825: the issue's `title`, which the
-page shows once `doc.state.task` has it, and `for: room` where the coordinator parked a task
-for want of a free place.
+Missing in the documents, asked for on hgl-ai#3825:
+
+- `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
+  place.
+- `doc.builder.build` and `doc.tester.run`: the rows of `steps` while it runs. Until then
+  the step comes from the task's `progress`, and work without a task has none.
+- `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
+  installed it, and `units` holds only that it started, without the time.
 
 ## Live
 
-The service follows the documents with one watch for each source and holds them in memory.
+The service follows the documents with one watch for each source and holds them in memory,
+a build or a test run until it has ended.
 `api/live` is one stream (server-sent events) for each open page: all there is, then each
 change. A slow page is given the last of several changes. A beat comes where nothing changes.
 

@@ -28,21 +28,98 @@ const PROBE: &str = "doc.state.task.>";
 pub struct Source {
     pub of: &'static str,
     pub contract: &'static str,
-    /// The only fields that the page is given, where it does not need the whole.
+    /// The only fields that the page is given, where it does not need the whole. A dot
+    /// goes into an object. A document with none of them is not shown.
     fields: &'static [&'static str],
+    /// A build or a run is held until it has ended: the hub keeps every record.
+    until_ended: bool,
 }
 
-pub const SOURCES: [Source; 2] = [
+const fn all(of: &'static str, contract: &'static str, fields: &'static [&'static str]) -> Source {
+    let until_ended = false;
     Source {
-        of: "doc.state.task.",
-        contract: "doc.state.task.v1",
-        fields: &[],
-    },
+        of,
+        contract,
+        fields,
+        until_ended,
+    }
+}
+
+const fn live(of: &'static str, contract: &'static str, fields: &'static [&'static str]) -> Source {
     Source {
-        of: "doc.rules.rules",
-        contract: "doc.rules.v2",
-        fields: &["queue_priority"],
-    },
+        until_ended: true,
+        ..all(of, contract, fields)
+    }
+}
+
+pub const SOURCES: [Source; 8] = [
+    all("doc.state.task.", "doc.state.task.v1", &[]),
+    // The issue's title alone, of a task's whole text.
+    all(
+        "doc.state.thread.",
+        "doc.state.thread.v2",
+        &["issue_text.title"],
+    ),
+    all("doc.rules.rules", "doc.rules.v2", &["queue_priority"]),
+    all("doc.state.host.", "doc.state.host.v1", &["host", "units"]),
+    all("doc.deploy.host.", "doc.deploy.host.v1", &["units"]),
+    live(
+        "doc.builder.build.",
+        "doc.builder.build.v2",
+        &[
+            "id",
+            "repo",
+            "unit",
+            "purpose",
+            "issue",
+            "host",
+            "platform",
+            "arch",
+            "status",
+            "reason",
+            "started_at",
+            "steps",
+            "test_plan",
+        ],
+    ),
+    live(
+        "doc.tester.run.",
+        // A record does not say its version. The second accepts each good one of the first.
+        "doc.tester.run.v2",
+        &[
+            "id",
+            "repo",
+            "unit",
+            "purpose",
+            "kind",
+            "issue",
+            "host",
+            "platform",
+            "arch",
+            "status",
+            "reason",
+            "started_at",
+            "steps",
+            "build",
+        ],
+    ),
+    all(
+        "doc.usage.account.",
+        "doc.usage.account.v1",
+        &[
+            "runtime",
+            "account",
+            "login",
+            "label",
+            "host",
+            "plan",
+            "observed_at",
+            "buckets",
+            "limit_reached",
+            "forecast",
+            "replaced_by",
+        ],
+    ),
 ];
 
 impl Source {
@@ -58,11 +135,20 @@ impl Source {
         if value.is_null() || value["withdrawn"] == true {
             return Ok(None);
         }
-        let mut value = read(self.contract, value)?;
-        if let (Value::Object(m), false) = (&mut value, self.fields.is_empty()) {
-            m.retain(|k, _| self.fields.contains(&k.as_str()));
+        // Before its contract is looked at: there are far more of these than of the others.
+        let live = ["queued", "paused", "running"];
+        if self.until_ended && value["status"].as_str().is_some_and(|s| !live.contains(&s)) {
+            return Ok(None);
         }
-        Ok(Some(value))
+        if !schema::accepts(self.contract, &value) {
+            return Err(format!("not {}", self.contract));
+        }
+        let mut value = match self.fields {
+            [] => value,
+            fields => pick(&value, fields),
+        };
+        mask(&mut value);
+        Ok((value != json!({})).then_some(value))
     }
 }
 
@@ -73,6 +159,17 @@ pub fn read(contract: &str, mut value: Value) -> Result<Value, String> {
     }
     mask(&mut value);
     Ok(value)
+}
+
+fn pick(value: &Value, fields: &[&str]) -> Value {
+    let mut out = json!({});
+    for field in fields {
+        let path = || field.split('.');
+        if let Some(found) = path().try_fold(value, |v, key| v.get(key)) {
+            *path().fold(&mut out, |v, key| &mut v[key]) = found.clone();
+        }
+    }
+    out
 }
 
 fn mask(v: &mut Value) {
@@ -203,6 +300,12 @@ impl Feed {
                 state.status_at = at;
             }
             let value = read.unwrap_or_default();
+            // Nothing that a page was told of has changed: it does not hear of a comment
+            // on an issue, or of a build that was over before.
+            let told = state.docs.get(&doc.name).and_then(|e| e.value.as_ref());
+            if told == value.as_ref() {
+                return refused;
+            }
             state.docs.insert(doc.name, Entry { at, value });
             true
         });
@@ -324,10 +427,12 @@ fn over(task: &Value, old: Time) -> bool {
             .is_some_and(|at| at < old)
 }
 
+/// Read when a page asks for one, and not followed.
+pub const TIMELINE: &str = "doc.state.timeline.v1";
+
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
 pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, HubError> {
-    const CONTRACT: &str = "doc.state.timeline.v1";
     let part = async |name: String| -> Result<Option<Value>, HubError> {
         let Some(doc) = hub.doc_get(&name).await? else {
             return Ok(None);
@@ -335,7 +440,7 @@ pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, Hu
         if doc.value["withdrawn"] == true {
             return Ok(None);
         }
-        let read = read(CONTRACT, doc.value);
+        let read = read(TIMELINE, doc.value);
         read.map(Some)
             .map_err(|why| HubError::Invalid(format!("{name} is {why}")))
     };

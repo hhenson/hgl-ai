@@ -3,6 +3,7 @@
 //! the same step and note ids through redelivery. Each attempt asks anew.
 use crate::{
     Binding, Complexity, Pool, Request, Requirement, Rules, Snapshot, Task, Work, Worker,
+    allowance::{self, Short},
     events::{Bind, Fact, Step, fact},
     wake::On,
 };
@@ -27,8 +28,8 @@ use closing::Lands;
 const KEY: &str = "doc.coordinator.pool";
 const RULES: &str = "doc.rules.rules";
 
-/// What others say of a task. The rules and the coordinator's own decisions
-/// are of none.
+/// What others say of a task. The rules, the readings of accounts and the
+/// coordinator's own decisions are of none.
 const TASK_EVENTS: [&str; 15] = [
     "evt.forge.issue",
     "evt.roles.ready",
@@ -146,6 +147,10 @@ struct Row {
     // EVT place. The wake then tries it again (wake.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     awaits: Option<u64>,
+    // What usage held back when the task was last refused. Its reset then
+    // tries the task again (allowance.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    short: Option<Short>,
     // The last note that this unit sent to the implementor. Older rows go by
     // the decision that bound it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,6 +224,7 @@ impl Row {
             deferred: None,
             wants_room: false,
             awaits: None,
+            short: None,
             last_note: None,
             stepped: None,
             unserved: Vec::new(),
@@ -233,6 +239,12 @@ impl Row {
     fn await_state(&mut self, through: u64) {
         self.awaits = Some(through);
         self.wants_room = true;
+    }
+
+    /// The allowances whose reset tries this task again.
+    fn waits_for_usage(&self) -> Option<&Short> {
+        let waits = self.wants_room && !self.work.ended;
+        self.short.as_ref().filter(|_| waits)
     }
 
     fn key(task: &Task) -> String {
@@ -519,7 +531,11 @@ impl Dispatch {
             .consume(
                 &[
                     &TASK_EVENTS[..],
-                    &["evt.rules.changed", "evt.coordinator.decision"],
+                    &[
+                        "evt.rules.changed",
+                        "evt.coordinator.decision",
+                        "evt.bridge.account",
+                    ],
                 ]
                 .concat(),
             )
@@ -656,8 +672,7 @@ impl Dispatch {
                         // Nothing of its own tries this task again. After an
                         // operator's step it waits as it did before.
                         if step.asked.is_none() {
-                            journal.row.wants_room =
-                                step.scope.is_some() && journal.row.deferred.is_none();
+                            journal.row.wants_room = journal.row.deferred.is_none();
                         }
                         journal.row.pending = None;
                         return Ok(Handled::Refused(reason));
@@ -687,6 +702,7 @@ impl Dispatch {
             }
             journal.row.wants_room = false;
             journal.row.awaits = None;
+            journal.row.short = None;
         }
         journal.row.pending = None;
         journal.row.deferred = None;
@@ -776,13 +792,25 @@ impl Dispatch {
         let rules = rules(hub).await?;
         Self::restore(hub, &worker.task, s).await?;
         let usage = Self::usage(hub).await?;
+        let now = hub.clock().now();
         let pool = Pool {
             rules: &rules,
             snapshot: s,
             usage: &usage,
-            now: hub.clock().now(),
+            now,
         };
-        Ok(pool.recommend(worker, class, Request::Bind, None))
+        let choice = pool.recommend(worker, class, Request::Bind, None);
+        // Without a place no allowance helps, and an end offers the place.
+        let short = choice.is_err()
+            && pool
+                .check_admission(&worker.task, &pool.snapshot.in_hand())
+                .is_ok();
+        s.spent = if short {
+            rules.spent(&usage, now)
+        } else {
+            BTreeSet::new()
+        };
+        Ok(choice)
     }
 
     async fn restore(hub: &dyn Hub, current: &Task, s: &mut Snapshot) -> Result<()> {
@@ -938,6 +966,8 @@ impl Dispatch {
         s.tasks.insert(row.task.clone(), row.work.clone());
         let worker = row.task.worker("impl");
         let choice = self.recommend(hub, &worker, class, s).await?;
+        let spent = std::mem::take(&mut s.spent);
+        row.short = (!spent.is_empty()).then_some(Short { at: trigger, spent });
         Ok(Some(Step {
             trigger,
             completed: None,
@@ -960,6 +990,18 @@ impl Dispatch {
             return Ok(());
         };
         let rules = rules(hub).await?;
+        // What the tasks tried here wait for. It is the whole list, written
+        // once at the end: every task that an allowance can help is tried,
+        // unless N is full.
+        let mut short = allowance::Listed::new();
+        let mut tried = |row: &Row| {
+            if let Some(s) = row.waits_for_usage() {
+                short.insert(row.task.clone(), s.clone());
+            }
+        };
+        let mut full = false;
+        let listed = rows.iter().filter(|r| r.short.is_some());
+        let mut listed: BTreeSet<_> = listed.map(|r| r.task.clone()).collect();
         // A cut can have come between a refusal and its park.
         let untold = |r: &&Row| r.unassigned.as_ref().is_some_and(|u| !u.told);
         let open = rows.iter().filter(|r| !r.work.ended);
@@ -998,28 +1040,49 @@ impl Dispatch {
             let retry = j.row.pending.is_some();
             if !retry {
                 let class = j.row.work.class;
+                let before = j.row.short.is_some();
                 let in_hand = Box::pin(self.admit(hub, &mut j, (trigger, true), class)).await?;
                 let refused = j.row.pending.as_ref().filter(|s| s.choice.is_err());
                 if let Some(step) = refused
                     && (j.row.closing.replayed != trigger || hub.fetch(&step.id()).await?.is_some())
                 {
-                    // Its refusal is on record. Say nothing new.
+                    // Its refusal is on record. Say nothing new, but keep what
+                    // it waits for now.
+                    if before || j.row.short.is_some() {
+                        j.row.pending = None;
+                        j.save(hub, Some(rev)).await?;
+                    }
+                    tried(&j.row);
                     if rules.tasks_in_hand.is_none_or(|limit| in_hand >= limit) {
+                        full = true;
                         break;
                     }
                     continue;
                 }
                 rev = j.save(hub, Some(rev)).await?;
                 if j.row.pending.is_none() {
+                    tried(&j.row);
                     crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
                     continue;
                 }
             }
             let done = self.finish(hub, &mut j, rev, retry, Some(trigger)).await?;
             self.park(hub, &mut j, done.1).await?;
+            tried(&j.row);
             crate::wake::set(hub, &task, On::Task, j.row.awaits).await?;
         }
-        Ok(())
+        // Without a place no allowance helps. The end that makes one offers it
+        // to them all, so none of them waits for an account until then.
+        if full {
+            listed.extend(std::mem::take(&mut short).into_keys());
+            for task in listed {
+                let (mut j, rev) = Journal::load(hub, &task, None, reads).await?;
+                if j.row.short.take().is_some() {
+                    j.save(hub, rev).await?;
+                }
+            }
+        }
+        allowance::replace(hub, &short).await
     }
 
     /// Pick a worker for the task, if it is due one. Gives the tasks in hand.
@@ -1035,6 +1098,7 @@ impl Dispatch {
         row.deferred = None;
         row.wants_room = false;
         row.awaits = None;
+        row.short = None;
         // Label edits can arrive in pieces while the queue still shows
         // ready. A held task keeps its last complete class and its slot.
         if row.work.control.is_some() || snapshot.in_hand().contains(&row.task) {
@@ -1216,6 +1280,18 @@ impl Dispatch {
             Box::pin(self.step_again(hub, task, m.place.seq)).await?;
             return Ok(Handled::Done);
         }
+        if let Fact::Reading(account) = &fact {
+            allowance::heard(hub, account).await?;
+            return Ok(Handled::Done);
+        }
+        if matches!(fact, Fact::Allowance) {
+            // A review of work in hand goes before a new task.
+            for input in self.review_inputs(hub).await? {
+                Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
+            }
+            Box::pin(self.fill_room(hub, m.place.seq)).await?;
+            return Ok(Handled::Done);
+        }
         let landed = m.env.kind == "evt.lander.landed";
         let Found { fact, task, staged } = match self.locate(hub, m, fact).await? {
             Ok(found) => found,
@@ -1268,6 +1344,7 @@ impl Dispatch {
         };
         let bound = matches!(fact, Fact::Bound(..));
         let opened = matches!(fact, Fact::Reopened(_));
+        let answered = matches!(fact, Fact::Done(..));
         let result = Box::pin(self.fold(hub, m, fact, task.clone(), staged)).await?;
         // Any event of the task can finish the reading of a new lifetime.
         let (ended, began) = self.ended_or_began(hub, &task, m.place.seq).await?;
@@ -1282,14 +1359,15 @@ impl Dispatch {
         }
         Box::pin(self.route(hub, &task, m.place.seq)).await?;
         // An end without a landing frees the same accounts as one with it. The
-        // row of a new lifetime no longer has the end of the one before.
-        if ended || began {
+        // row of a new lifetime no longer has the end of the one before. A
+        // helper's finished ask frees its place on an account.
+        if ended || began || answered {
             for input in self.review_inputs(hub).await? {
                 Box::pin(self.route(hub, &input.task, m.place.seq)).await?;
             }
         }
         // A label of the new lifetime can have come before it began.
-        if ended || opened || began {
+        if ended || opened || began || answered {
             Box::pin(self.fill_room(hub, m.place.seq)).await?;
         }
         Ok(result)
@@ -1647,7 +1725,13 @@ impl Dispatch {
             }
             // Nothing new is known. The route below tries the ask again.
             Fact::Again(_) => false,
-            Fact::Rules | Fact::Other | Fact::Landed(_) | Fact::Bound(..) | Fact::StepAgain(_) => {
+            Fact::Rules
+            | Fact::Allowance
+            | Fact::Reading(_)
+            | Fact::Other
+            | Fact::Landed(_)
+            | Fact::Bound(..)
+            | Fact::StepAgain(_) => {
                 return Ok(Handled::Done);
             }
         };

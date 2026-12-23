@@ -1,0 +1,118 @@
+# Owner
+
+First slice of hgl-ai#2397: an agent's question becomes one thread, the owner's answer is
+recorded on it once, and its seat gets the answer as a note. Conversations too.
+
+- Provides `doc.owner.thread.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
+  `req.owner.answer.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`,
+  and `override.owner.v1` with the way `close`.
+- Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
+  `doc.rules.v2` (the controller's and the architect's seat) and its own two events.
+- Commands: the group `thread` (below).
+
+## From an answer to its note
+
+1. `req.owner.answer` is checked in full before anything is written: who asks, the thread's
+   state, the option, and that its note fits the hub's largest message.
+2. `doc.owner.pending.<request>` holds the request.
+3. The thread's record is written by revision, so of two answers one is taken and the other
+   refused. Each message has the id of its request, so the same request is recorded once.
+4. `evt.owner.answer` (or `evt.owner.said`) is published under an id made from the request's,
+   its place is the record's `seq`, and the pending document goes.
+5. The unit reads its own event and sends the note under an id made from the event's. It tries
+   again until the hub has it.
+6. `evt.bridge.note` says what became of the note. Its seat and time go on the owner's
+   message, and on the answer, as `taken_by` and `taken_at`; a drop as `dropped`. A move is
+   no end: the note's next one counts. The first end that is recorded stays.
+
+Where the hub is lost between 2 and 4, the reply is `accepted` and the unit goes on at its next
+message, request, health check or start. The health check `inputs` names what is not finished.
+
+- A question's notes go to the seat that asked, a conversation's to the rules' controller or
+  to the controller or architect seat that the owner names.
+- `note.answer` has the thread in `about.ask`, which ends the asker's wait. `note.said` does
+  not, since it answers nothing.
+- The operator's request must say `relayed`, and a face's must not. The record, the event and
+  the note say it too.
+
+## Documents of its own
+
+A record is bounded. What it shortens or drops is kept whole beside it, since the hub holds
+events for 14 days only, and `thread show` puts it together again.
+
+| Document | Holds |
+| --- | --- |
+| `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole |
+| `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
+| `doc.owner.answered.<thread>` | An answer that the record shortened |
+| `doc.owner.pending.<request>` | An input that is not finished |
+| `doc.owner.note.<note>` | The thread and the message that a note carries |
+
+A question's `consequence`, `reason` and `example`, and a message's `outcome`, are kept as the
+seat gave them (hgl-ai#3859). None is required. An `outcome` from before the owner has spoken
+in the thread is kept as a plain message. Only the seat that asked withdraws a question.
+
+## Commands
+
+```
+hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
+hgl-ai thread show ID
+hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-file FILE] [--note TEXT]
+hgl-ai thread say ID --body TEXT
+hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
+hgl-ai thread close ID
+hgl-ai thread override close THREAD --reason REASON
+hgl-ai thread override skip|unskip MESSAGE --reason REASON
+hgl-ai thread serve | health
+```
+
+`answer`, `say`, `start` and `close` are the owner's words as the operator relays them, with
+`--user` (default `owner`), `--handle` and `--id`. They and `override` connect with `[hub]` of
+the host file, and `serve` with `[owner.hub]`. With no answer in time the outcome is not known:
+ask again with the `--id` that the command prints.
+
+In a control seat's turn a command goes by the turn's relay. The bridge may read
+`doc.owner.thread` alone, so there `show` has a long thread as its record does, and says so.
+
+`override close` closes any open thread, a question too, and states no word of the owner.
+`thread health` shows the settings. The service's own checks are in `req.owner.health`.
+
+## Settings
+
+`[owner.tuning]` of the host file is read again for each message, request and health check, so
+no change needs a restart. A bad value keeps the last good one, and the health check `settings`
+shows the values in force.
+
+| Key | Default | Range | |
+| --- | --- | --- | --- |
+| `messages_kept` | 50 | 1 to 500 | The newest messages in a record |
+| `text_kib` | 16 | 1 to 64 | One text in a record |
+| `record_kib` | 256 | 64 to 384 | A whole record |
+| `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
+| `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |
+
+## Source in v2
+
+Copied at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
+
+| From | To | Changed |
+| --- | --- | --- |
+| `crates/owner/src/model.rs` | `src/model.rs` | Bounds are settings; a message has its id and `relayed`; what is left out is given back |
+| `crates/owner/src/event.rs` | `src/event.rs` | The sender is the envelope's, not a subject's; no decision line; the way `close` |
+| `apply`, `owner_event`, `start_conversation`, `list`, `show_full`, `by_urgency` of `crates/owner/src/lib.rs` | `src/store.rs` | Record, then event, then note (v2 sent the note first) |
+| `fold_batch` of `crates/console/src/service.rs` | `src/service.rs` | The kit's service loop |
+| `thread list` and `show` of `crates/hgl-ai/src/cmd/owner.rs` | `src/command.rs` | Times are UTC |
+
+From units: `schema.rs`, `build.rs` and the shape of `settings.rs` from the notifier, `way.rs`
+from usage.
+
+## Left of hgl-ai#2397
+
+- The rules for a question's text (package B23): one example, 2 to 4 options and a
+  recommendation, the word limit, full forge links in place of bare numbers.
+- An answer posted on its issue by the unit. The note still asks the seat to post it.
+- The asking seat's own commands, `hgl-ai ask`, `ask reply` and `ask withdraw`, are the roles
+  unit's (hgl-ai#3860).
+
+Run `sh ci/v3-gate.sh --hub owner` on Linux, and with `--integration` for the real program on a
+live hub.

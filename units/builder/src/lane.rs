@@ -1117,11 +1117,7 @@ impl Lane {
             git_urls: self.cfg.git_urls.clone(),
             keep_going: b["keep_going"] == true,
             admission: self.admission.as_ref().map(|a| a.build()),
-            sdk_authority: if matches!(purpose, "artifact" | "release") {
-                driver::SdkAuthority::Current
-            } else {
-                Default::default()
-            },
+            sdk_authority: self.sdk_authority(repo, unit, purpose),
             ..planning
         };
         Ok(Prepared {
@@ -1143,6 +1139,25 @@ impl Lane {
             reviewed,
         })
     }
+
+    /// Whose installer pins may write the SDK cache (hgl-ai#3811). A build of main has its
+    /// own. A proof of a whole repository has those of the recipe that `recipe activate`
+    /// installed from main, never the change's.
+    fn sdk_authority(&self, repo: &str, unit: &str, purpose: &str) -> driver::SdkAuthority {
+        if matches!(purpose, "artifact" | "release") {
+            return driver::SdkAuthority::Current;
+        }
+        if !whole::planned(unit, purpose) {
+            return Default::default();
+        }
+        fs::read_to_string(self.cfg.installed_recipes(repo).join(unit))
+            .ok()
+            .and_then(|text| Recipe::parse(&text).ok())
+            .filter(|r| r.repo == repo && r.unit.as_deref() == Some(unit))
+            .filter(|r| r.steps.iter().any(driver::needs_hgraph) && r.hgraph_repo().is_some())
+            .map_or_else(Default::default, |r| driver::SdkAuthority::Active(r.into()))
+    }
+
     pub fn execute_job(
         &self,
         job: &Prepared,

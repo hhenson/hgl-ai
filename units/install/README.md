@@ -274,6 +274,7 @@ unverified and does not ask it: check it there.
 | coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
+| console | Its `port` is free on loopback and none of the profile's, see "The owner's page". | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -365,6 +366,29 @@ HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
   {"event": "evt.receiver.report"}
 ]' --reason 'escalations, roll-backs and receiver reports reach the owner (#3782)'
 ```
+
+**The owner's page.** The console (units/console) shows the tasks, the health and the
+accounts. One runs in the fleet, on the hub's host. It listens on loopback alone:
+
+```toml
+[program.console.settings]
+port = PORT                         # free, and none of the profile's three
+url = "https://hub.example:PORT"    # the proxy's name for it
+issue_url = "https://forge.example/owner/{repo}/issues/{n}"
+pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
+```
+
+`local` of the profile is not free: `install` refuses while something listens there.
+The private network reaches the page through its own proxy, beside v2's console:
+
+```sh
+tailscale serve --bg --https=PORT PORT
+```
+
+**It has no sign-in yet: whoever the network lets reach that port reads the page.** Never
+give it to `tailscale funnel`. Its key only reads, beside what every service does under
+its own name: it sends no request, although the contracts let the console ask for
+landings, rolls and rules once it has a sign-in (hgl-ai#2403).
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -794,7 +818,8 @@ reviewed file the same way.
 
 ## A new service on a running hub
 
-A service that is new in this installer, such as the notifier (#3787), needs a key
+A service that is new in this installer, such as the notifier (#3787) or the console
+(#3825), needs a key
 on a hub from before it. Until the hub has it, `doctor` and `stage` of the new
 installer refuse. No v3 service has to stop for it:
 

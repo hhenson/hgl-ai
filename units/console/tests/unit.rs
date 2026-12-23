@@ -132,9 +132,10 @@ async fn a_withdrawn_task_goes_and_a_bad_one_is_named() {
 
         let bad = json!({ "repo": "hgl-ai" });
         let at = state.doc_update(TASK, bad, at).await.unwrap();
-        let update = reader.until(|u| u["docs"].get(TASK).is_some()).await;
-        assert_eq!(update["docs"][TASK], Value::Null);
+        let update = reader.until(|u| u["status"].is_object()).await;
         assert_eq!(update["status"]["refused"], json!([TASK]));
+        // The page knows already that it is gone.
+        assert!(update["docs"].is_null());
         assert!(page.feed.check().detail.contains(TASK));
 
         state.doc_update(TASK, building(), at).await.unwrap();
@@ -251,4 +252,75 @@ async fn a_timeline_is_read_with_all_its_parts() {
         .unwrap();
     let read = feed::timeline(&console, key).await.unwrap().unwrap();
     assert_eq!(&read, rows);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_build_is_held_until_it_has_ended() {
+    let page = Page::new();
+    let builder = page.hub.connect("builder");
+    let running = example("builder/doc.builder.build.v2.examples/ok/running-handed-off.json");
+    let ended = example("builder/doc.builder.build.v2.examples/ok/ready-test-plan.json");
+    let live = "doc.builder.build.live";
+    let at = builder.doc_create(live, running.clone()).await.unwrap();
+    for n in 0..3 {
+        let name = format!("doc.builder.build.old-{n}");
+        builder.doc_create(&name, ended.clone()).await.unwrap();
+    }
+    // What is over is not read, so it is not named as bad.
+    let bad = json!({ "status": "pass" });
+    let old = "doc.builder.build.old-bad";
+    builder.doc_create(old, bad).await.unwrap();
+    let bad = json!({ "status": "running" });
+    let odd = "doc.builder.build.odd";
+    builder.doc_create(odd, bad).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let mut new = reader.reader();
+        let all = new.until(followed).await;
+        assert_eq!(all["status"]["refused"], json!([odd]));
+        let docs = all["docs"].as_object().unwrap();
+        assert_eq!(docs.keys().collect::<Vec<_>>(), [live]);
+        assert_eq!(docs[live]["steps"], running["steps"]);
+        assert!(docs[live].get("handoff").is_none());
+
+        builder.doc_update(live, ended, at).await.unwrap();
+        let update = new.until(|u| u["docs"].is_object()).await;
+        assert_eq!(update["docs"], json!({ live: null }));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_page_has_a_title_and_no_more_of_the_text() {
+    let page = Page::new();
+    let state = page.hub.connect("state");
+    let name = "doc.state.thread.demo.7";
+    let mut thread = example("state/doc.state.thread.v2.examples/ok/edited-issue-and-reply.json");
+    let title = thread["issue_text"]["title"].clone();
+    assert!(title.is_string());
+    let at = state.doc_create(name, thread.clone()).await.unwrap();
+    // A later part has no title.
+    let part = example("state/doc.state.thread.v2.examples/ok/second-part.json");
+    let second = "doc.state.thread.demo.7.2";
+    state.doc_create(second, part).await.unwrap();
+
+    let mut reader = page.reader();
+    page.beside(async {
+        reader.until(followed).await;
+        let all = reader.reader().until(followed).await;
+        let shown = json!({ "issue_text": { "title": title } });
+        assert_eq!(all["docs"], json!({ name: shown }));
+
+        // A comment changes nothing that the page has. A new title does.
+        thread["comments"] = json!([]);
+        let at = state.doc_update(name, thread.clone(), at).await.unwrap();
+        thread["issue_text"]["title"] = json!("another title");
+        state.doc_update(name, thread, at).await.unwrap();
+        let update = reader.until(|u| u["docs"].is_object()).await;
+        let shown = json!({ "issue_text": { "title": "another title" } });
+        assert_eq!(update["docs"], json!({ name: shown }));
+    })
+    .await;
 }

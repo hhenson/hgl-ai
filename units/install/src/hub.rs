@@ -42,7 +42,12 @@ pub const APPLICATIONS: &[&str] = &[
     "deploy",
     "deploy-agent",
     "notifier",
+    "console",
 ];
+
+/// Services whose key sends no request, whatever the contracts let them ask. The
+/// console has no sign-in yet (hgl-ai#3825): who reaches its page speaks for no one.
+const ASK_NOTHING: &[&str] = &["console"];
 
 /// Identities with a key and no service here. Forgejo runs the receiver as a
 /// Git hook, under its own login, so its key goes there (`install landing`).
@@ -116,9 +121,30 @@ impl Keys {
             .chain([&admin])
             .collect::<BTreeSet<_>>();
         ensure!(distinct.len() == users.len() + 1, "repeated public key");
-        layout
-            .render_accounts(&[admin], &users)
-            .map_err(anyhow::Error::msg)
+        let render = |layout: &Layout| {
+            layout
+                .render_accounts(std::slice::from_ref(&admin), &users)
+                .map_err(anyhow::Error::msg)
+        };
+        // Only the line of the key differs. What the hub exports to the account stays
+        // as in the contracts, so such a key too joins a running hub by a reload.
+        let mut less = layout.clone();
+        for request in &mut less.requests {
+            let asks = |s: &String| !ASK_NOTHING.contains(&s.as_str());
+            request.senders.retain(asks);
+        }
+        let less = render(&less)?;
+        let narrow = |line: &str| {
+            let (_, id) = line.split_once(MARK)?;
+            let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
+            let line = ASK_NOTHING.contains(&id).then(|| less.lines().find(own));
+            line.flatten().map(str::to_owned)
+        };
+        let full = render(layout)?;
+        Ok(full
+            .lines()
+            .map(|line| narrow(line).unwrap_or_else(|| line.into()) + "\n")
+            .collect())
     }
     pub fn audit(&self, layout: &Layout, conf: &str) -> Result<()> {
         let accounts = self.accounts(layout)?;

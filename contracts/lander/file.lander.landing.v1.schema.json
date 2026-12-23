@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "file.lander.landing: the root-owned landing settings (v2's /etc/hgl-ai/landing.toml), read as JSON. The lander and the coordinator read it; only the owner writes it.",
+  "description": "file.lander.landing: the root-owned landing settings (v2's /etc/hgl-ai/landing.toml), read as JSON. The lander and the coordinator read it, and the forge adaptor reads one line of it alone, a repository's `followed`; only the owner writes it.",
   "properties": {
     "github": {
       "type": "object",
@@ -171,10 +171,16 @@
                 }
               },
               "coordinator_lands": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "v2's own switch: no v3 unit reads it as its own."
               },
               "lander_serves": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "v2's own switch: no v3 unit reads it as its own."
+              },
+              "followed": {
+                "type": "boolean",
+                "description": "Added (hgl-ai#3109; page 8, the pilot): v3 follows this repository and does not serve it: another lander lands there, and a landing is recorded with the mark `followed` (evt.lander.landed). Absent or false is served. The lander, the coordinator and the forge adaptor read this one line. A mistyped name reads as served, since a reader ignores what it does not know."
               },
               "auto_land_block_labels": {
                 "type": "array",
@@ -184,7 +190,8 @@
                 }
               },
               "train": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "v2's own switch: no v3 unit reads it as its own."
               },
               "train_wait_minutes": {
                 "type": "integer",

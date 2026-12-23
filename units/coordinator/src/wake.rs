@@ -199,8 +199,10 @@ pub(crate) async fn once(
     Ok(())
 }
 
-/// Publish a wake for each wait whose document has caught up.
+/// Publish a wake for each wait whose document has caught up, and for an
+/// allowance that is back.
 pub async fn wakes(hub: &dyn Hub) -> Result<()> {
+    crate::allowance::wakes(hub).await?;
     let Some(doc) = hub.doc_get(WAITS).await? else {
         return Ok(());
     };
@@ -240,13 +242,14 @@ async fn behind(hub: &dyn Hub) -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Wake each parked row, and each land ask and operator's step that is due
-/// again.
+/// Wake each parked row, each land ask and operator's step that is due again,
+/// and the tasks that wait for an allowance.
 pub async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     tokio::select! {
         ended = folds(hub.clone()) => ended,
         ended = crate::again::watch(&crate::again::LAND, hub.clone()) => ended,
-        ended = crate::again::watch(&crate::again::STEP, hub) => ended,
+        ended = crate::again::watch(&crate::again::STEP, hub.clone()) => ended,
+        ended = crate::allowance::watch(hub) => ended,
     }
 }
 
