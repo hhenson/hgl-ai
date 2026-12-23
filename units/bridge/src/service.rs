@@ -14,6 +14,7 @@ struct Inbox {
     programs: program::Programs,
     accounts: accounts::Shown,
     load: load::Load,
+    room: host::Room,
 }
 
 impl Drop for Inbox {
@@ -35,6 +36,7 @@ impl Unit for Inbox {
             self.shown.check(),
             self.programs.check(),
             self.load.check(),
+            self.room.check(),
         ];
         checks.extend(self.accounts.checks());
         checks
@@ -184,6 +186,7 @@ pub(super) async fn start(
     };
     let programs = program::Programs::of(&opts);
     let load = load::Load::start(&bus, &host, opts.file.clone(), &shown);
+    let room = host::Room::start(&bus, &host, opts.file.clone(), &shown);
     // Before the rules are read: they may name only a login that is reported.
     let mut reports = accounts::Accounts::default();
     reports.set(&bus, &opts, &opts.tuning, &Value::Null);
@@ -229,6 +232,7 @@ pub(super) async fn start(
             programs,
             accounts,
             load,
+            room,
         })
         .await?;
     Ok((running, link, stops))
