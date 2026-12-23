@@ -222,8 +222,14 @@ impl Gate<'_> {
     }
 
     /// A pass of this head on this main, whoever asked for it. The newest
-    /// that still stands: the records behind both statements are read.
-    async fn pass(&self, hub: &dyn Hub, platform: &str) -> Result<Option<Work>> {
+    /// that still stands: the records behind both statements are read. If none
+    /// does, why the newest pass of each build was refused, by the build's id.
+    async fn pass(
+        &self,
+        hub: &dyn Hub,
+        platform: &str,
+    ) -> Result<Result<Work, BTreeMap<String, String>>> {
+        let mut refused = BTreeMap::new();
         for verdict in self.events("tester", "evt.tester.verdict").rev() {
             let Some(built) = self
                 .events("builder", "evt.builder.built")
@@ -231,9 +237,13 @@ impl Gate<'_> {
             else {
                 continue;
             };
+            let id = built.body["id"].as_str().unwrap_or_default().to_owned();
             // The builder alone can name the recipe it holds from main. Its
             // statement and its record have to agree on it.
             let Some(build_recipe) = built.body["recipe_rev"].as_u64() else {
+                refused
+                    .entry(id)
+                    .or_insert_with(|| "its build names no recipe".into());
                 continue;
             };
             let packed = BTreeMap::new();
@@ -249,7 +259,7 @@ impl Gate<'_> {
             };
             match want.verdict_state(hub, built, verdict).await {
                 Ok(_) => {
-                    return Ok(Some(Work {
+                    return Ok(Ok(Work {
                         build: built.place.seq,
                         verdict: verdict.place.seq,
                         build_recipe,
@@ -261,10 +271,12 @@ impl Gate<'_> {
                 Err(e) if e.is::<HubError>() => {
                     return Err(e.context("a pass of this gate is unread"));
                 }
-                Err(_) => {}
+                Err(e) => {
+                    refused.entry(id).or_insert_with(|| e.to_string());
+                }
             }
         }
-        Ok(None)
+        Ok(Err(refused))
     }
 
     /// The newest build of this gate from before the branch's present visit, and
@@ -289,9 +301,10 @@ impl Gate<'_> {
 
     /// `Err` ends the ask: the gate failed, or was not run.
     pub async fn state(&self, hub: &dyn Hub, platform: &str) -> Result<State> {
-        if let Some(work) = self.pass(hub, platform).await? {
-            return Ok(State::Pass(work));
-        }
+        let refusals = match self.pass(hub, platform).await? {
+            Ok(work) => return Ok(State::Pass(work)),
+            Err(refusals) => refusals,
+        };
         let mut after = String::new();
         let mut seen = BTreeSet::new();
         let mut refused = false;
@@ -354,7 +367,8 @@ impl Gate<'_> {
                 if v["word"] != "pass" {
                     return Err(failed("tests", platform, run));
                 }
-                anyhow::bail!("{platform}: the pass {id} does not prove this gate");
+                let why = refusals.get(&id).map_or("no reason known", String::as_str);
+                anyhow::bail!("{platform}: the pass {id} does not prove this gate: {why}");
             }
             if let Some(b) = self
                 .statements("tester", "evt.tester.not_run")

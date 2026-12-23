@@ -2125,7 +2125,8 @@ async fn a_finding_during_the_gate_stops_a_queued_head_until_a_later_clean() -> 
 }
 
 /// #3526: a later clean that saw another `main` answers no finding where the stage needs
-/// the current one, and the ask waits for the next review.
+/// the current one. The status shows the review as missing (#3551), and the ask waits for
+/// the next one.
 #[tokio::test]
 async fn a_finding_answered_on_another_main_waits_for_a_review_of_this_one() -> Result<()> {
     let (fleet, hub) = Fleet::on_memory(Work::Pass).await?;
@@ -2147,10 +2148,13 @@ async fn a_finding_answered_on_another_main_waits_for_a_review_of_this_one() -> 
     fleet.ask("coordinator", fleet.landing()).await?;
     until(&lander, &hub, |hub| {
         let last = stated(hub, STATUS).pop();
-        last.is_some_and(|m| row(&m, 2).0 == "holds" && row(&m, 4).0 != "holds")
+        last.is_some_and(|m| row(&m, 2).1.contains("after the findings at EVT "))
     })
     .await;
     let last = stated(&hub, STATUS).pop().unwrap();
+    // With line 1 unmet too, the coordinator takes the review as not judged.
+    assert_eq!(row(&last, 1).0, "holds", "{}", last.body);
+    assert_eq!(row(&last, 2).0, "missing", "{}", last.body);
     let (status, why) = row(&last, 4);
     assert_eq!(status, "missing");
     assert!(why.starts_with("review findings at EVT "), "{why}");
