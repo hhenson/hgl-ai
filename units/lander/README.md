@@ -314,6 +314,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
   head. A later opening with no comparison replaces none (#3377).
+  An edit that states `base_changed` as false keeps it, and needs a new read (#3738).
   A return requires a newer push (#2791). Only original reviews,
   signoffs, builds and verdicts after that push count. A new gate can
   restate verified work with its own build and run IDs. Check the union of paths
