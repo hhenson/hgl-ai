@@ -59,10 +59,6 @@ fn adaptor_user() -> String {
 fn worker_user() -> String {
     "v3-worker".into()
 }
-/// Where the go-live kit put the login that this one replaces (#2426).
-fn worker_file() -> String {
-    "~/.config/hgl-v3/worker.git".into()
-}
 fn feed_rows() -> NonZeroU32 {
     const { NonZeroU32::new(500).unwrap() }
 }
@@ -147,9 +143,9 @@ struct Forges {
     /// The workers' own user. It pushes the task branches.
     #[serde(default = "worker_user")]
     worker: String,
-    /// The login of that user, which Git of the v3 user reads.
-    #[serde(default = "worker_file")]
-    worker_file: String,
+    /// The login of that user, which Git of the v3 user reads. By default beside
+    /// the adaptor's token, where the go-live put the one that it replaces.
+    worker_file: Option<String>,
     /// `owner/name` of each further repository that a build reads.
     #[serde(default)]
     worker_reads: Vec<String>,
@@ -163,7 +159,7 @@ impl Default for Forges {
         Self {
             adaptor: adaptor_user(),
             worker: worker_user(),
-            worker_file: worker_file(),
+            worker_file: None,
             worker_reads: Vec::new(),
             feed_rows: feed_rows(),
         }
@@ -468,11 +464,15 @@ impl Plan {
             let what = format!("program.{unit}.settings.{}", keys.join("."));
             under(self.word(unit, keys)?, what)
         };
+        let adaptor = path("forge", &["token_file"])?;
         let made = Secrets {
             lander: path("lander", &["forge", "credential"])?,
-            adaptor: path("forge", &["token_file"])?,
             hook: path("forge", &["secret_file"])?,
-            worker: under(&self.forge.worker_file, "forge.worker_file".into())?,
+            worker: match &self.forge.worker_file {
+                Some(file) => under(file, "forge.worker_file".into())?,
+                None => adaptor.with_file_name("worker.git"),
+            },
+            adaptor,
         };
         let all = [&made.lander, &made.adaptor, &made.hook, &made.worker];
         ensure!(
@@ -1942,7 +1942,7 @@ mod tests {
                         said.push("kept".into());
                     }
                     drop(kept);
-                    let words = words.replace(" /home/svc/.config/hgl-v3/worker.git", "");
+                    let words = words.replace(" /home/svc/s/worker.git", "");
                     self.ran.borrow_mut().push((words, input));
                     let said = serde_json::json!({"ok": true, "messages": said});
                     return Ok(Output::success(said.to_string()));
@@ -2404,10 +2404,7 @@ mod tests {
         assert_eq!(hook.worker.scopes, "write:repository");
         assert_eq!(hook.worker.writes, hook.lander.repositories);
         assert_eq!(hook.database, Path::new("/f/data/f.db"));
-        assert_eq!(
-            kept["/home/svc/.config/hgl-v3/worker.git"],
-            "v3-worker:tok3"
-        );
+        assert_eq!(kept["/home/svc/s/worker.git"], "v3-worker:tok3");
         assert_eq!(
             (hook.api.as_str(), hook.main.as_str()),
             ("http://127.0.0.1:3/api/v1", "main")
@@ -2421,10 +2418,7 @@ mod tests {
         assert_eq!(landing, Some("/etc/hgl-v3/landing.toml"));
         let worker: Worker = stage["worker"].clone().try_into().unwrap();
         assert_eq!(worker.user, "v3-worker");
-        assert_eq!(
-            worker.file,
-            Path::new("/home/svc/.config/hgl-v3/worker.git")
-        );
+        assert_eq!(worker.file, Path::new("/home/svc/s/worker.git"));
         assert_eq!((worker.writes, worker.reads), (hook.worker.writes, vec![]));
 
         let again: Vec<&str> = CHECKS
@@ -2572,7 +2566,7 @@ mod tests {
     #[test]
     fn the_workers_get_a_user_of_their_own_and_the_earlier_login_goes_last() {
         let host = Host::new();
-        let file = "/home/svc/.config/hgl-v3/worker.git";
+        let file = "/home/svc/s/worker.git";
         let hold = |login: &str| host.kept.borrow_mut().insert(file.into(), login.into());
         hold("hgl-bot:old");
         let steps = host.run().unwrap();

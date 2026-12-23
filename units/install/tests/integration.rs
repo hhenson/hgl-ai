@@ -554,10 +554,8 @@ fn the_adaptor_limit_is_staged_alone_and_a_bad_one_keeps_the_last() {
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);
     assert!(worker(f.home.join("worker.git").to_str().unwrap()));
     let before = fs::read_to_string(&f.file).unwrap();
-    assert!(
-        before.contains("[install.worker]\nuser = \"v3-worker\""),
-        "{before}"
-    );
+    let own: toml::Table = toml::from_str(&before).unwrap();
+    assert_eq!(own["install"]["worker"]["reads"][0].as_str(), Some("o/two"));
     // Another stage leaves it.
     f.adaptor("codex");
     assert_eq!(fs::read_to_string(&f.file).unwrap(), before);

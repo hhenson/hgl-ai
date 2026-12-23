@@ -587,7 +587,7 @@ dir = "/var/backups/hgl-v3"         # the default
 [forge]
 adaptor = "v3-forge"                # the default: the adaptor's user
 worker = "v3-worker"                # the default: the workers' user
-worker_file = "~/.config/hgl-v3/worker.git" # the default: its login for Git
+worker_file = "~/example/worker.git" # its login for Git, by default beside token_file
 worker_reads = ["owner/compiler"]   # what builds fetch besides, default none
 feed_rows = 500                     # the default, see "Pushes that the adaptor cannot see"
 
@@ -676,9 +676,8 @@ tester.
   `[[forge.ready]]` row, and read those of `forge.worker_reads`. It never pushes
   `main` or merges into it: a rule of `main` that names it is refused.
 - **`worker_reads`** names what a recipe fetches from the forge (`[[git]]`) and v3 does
-  not serve. For `hgl_std` that is the compiler and Core. Without it those builds end
-  as not run.
-- **Its login** is in `worker_file`, which the v3 user's `~/.gitconfig` includes. The
+  not serve. Without it those builds end as not run.
+- **Its login** is in `worker_file`, which the v3 user's Git settings include. The
   command replaces an earlier login for the same forge there and no other file. It
   refuses if Git has a second login for the forge from elsewhere, for Git would send both.
 - **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the

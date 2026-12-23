@@ -89,12 +89,18 @@ pub fn token(home: &Path, path: &Path, api: &str, user: &str) -> Result<String> 
     Ok(token)
 }
 
+/// Git as the v3 user has it. A command here gets no environment of its own.
+fn git(home: &Path) -> Result<Cmd> {
+    let home = home.to_str().context("a path is not UTF-8")?;
+    Ok(Cmd::new("git").env("HOME", home).cwd("/"))
+}
+
 /// The files from which Git takes a login for the forge, each as often as it
 /// gives one. With two, Git sends both and the forge refuses them.
-fn sources(sys: &dyn System, api: &str) -> Result<Vec<PathBuf>> {
+fn sources(sys: &dyn System, home: &Path, api: &str) -> Result<Vec<PathBuf>> {
     let out = sys.run(
-        &Cmd::new("git")
-            .args(["config", "--global", "--includes", "--show-origin", "-z"])
+        &git(home)?
+            .args(["config", "--includes", "--show-origin", "-z"])
             .args(["--get-regexp", r"^http\.(.*\.)?extraheader$"])
             .bounded_output(1 << 16),
     )?;
@@ -119,8 +125,8 @@ fn sources(sys: &dyn System, api: &str) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn alone(sys: &dyn System, path: &Path, api: &str) -> Result<bool> {
-    let found = sources(sys, api)?;
+fn alone(sys: &dyn System, home: &Path, path: &Path, api: &str) -> Result<bool> {
+    let found = sources(sys, home, api)?;
     if let Some(other) = found.iter().find(|f| *f != path) {
         bail!(
             "Git of the v3 user has another login for the forge, in {}. Take it out",
@@ -133,7 +139,7 @@ fn alone(sys: &dyn System, path: &Path, api: &str) -> Result<bool> {
 
 /// Whose login the file holds, if it is there. It changes nothing.
 pub fn holds(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result<Option<String>> {
-    alone(sys, path, &login.api)?;
+    alone(sys, home, path, &login.api)?;
     ensure!(path.starts_with(home), "a secret belongs under this home");
     let managed = Managed::new(home, unsafe { libc::geteuid() });
     // Before the first run its directory can be missing too.
@@ -161,11 +167,11 @@ pub fn keep(sys: &dyn System, home: &Path, path: &Path, login: &Login) -> Result
             report!("that of {old} is gone from it");
         }
     }
-    if !alone(sys, path, &login.api)? {
+    if !alone(sys, home, path, &login.api)? {
         let name = path.to_str().context("a path is not UTF-8")?;
         let add = ["config", "--global", "--add", "include.path", name];
         ensure!(
-            sys.run(&Cmd::new("git").args(add))?.ok() && alone(sys, path, &login.api)?,
+            sys.run(&git(home)?.args(add))?.ok() && alone(sys, home, path, &login.api)?,
             "Git of the v3 user does not read {name}"
         );
         report!("Git of the v3 user reads it");
@@ -183,7 +189,7 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
             again,
         )];
     };
-    let token = alone(sys, &worker.file, &worker.api).and_then(|reads| {
+    let token = alone(sys, &host.home, &worker.file, &worker.api).and_then(|reads| {
         ensure!(reads, "Git does not read {}", worker.file.display());
         token(&host.home, &worker.file, &worker.api, &worker.user)
     });
@@ -292,7 +298,8 @@ mod tests {
         fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
             let line = cmd.line();
             assert!(!line.contains("tok"), "a secret on a command line");
-            assert!(line.starts_with("git config --global "));
+            assert!(line.starts_with("git config "));
+            assert!(cmd.env.iter().any(|(key, _)| key == "HOME"));
             if let Some(path) = line.split(" --add include.path ").nth(1) {
                 if !self.deaf.get() {
                     let site = "http.https://f/forge/.extraheader";
@@ -462,7 +469,7 @@ mod fixtures {
     use super::*;
     use crate::{
         access::{Hook, Request, Step, User},
-        sys::{Output, RealSystem},
+        sys::RealSystem,
     };
     use hgl_ai_kit::{Level, testing::hub_process::OwnedDir};
     use std::{
@@ -472,22 +479,6 @@ mod fixtures {
         process::{Command, Stdio},
         thread::JoinHandle,
     };
-
-    /// This host, but with the v3 user's home for Git.
-    struct Home(PathBuf);
-    impl System for Home {
-        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
-            let mut cmd = cmd.clone();
-            if cmd.program == "git" {
-                let file = self.0.join(".gitconfig");
-                cmd = cmd
-                    .env("GIT_CONFIG_GLOBAL", file.to_str().unwrap())
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_TERMINAL_PROMPT", "0");
-            }
-            RealSystem.run(&cmd)
-        }
-    }
 
     struct Forge {
         dir: OwnedDir,
@@ -627,7 +618,7 @@ mod fixtures {
         let home = OwnedDir::new("worker-home").unwrap();
         let home = home.path().canonicalize().unwrap();
         fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-        let sys = Home(home.clone());
+        let sys = RealSystem;
         let file = home.join(".config/hgl-v3/worker.git");
         let old = forge.token(
             "hgl-bot",
@@ -642,7 +633,8 @@ mod fixtures {
         };
         keep(&sys, &home, &file, &login("hgl-bot", Some(&old))).unwrap();
         let git = |args: &[&str]| {
-            let cmd = Cmd::new("git").args(args.iter().copied()).cwd(&home);
+            let cmd = super::git(&home).unwrap().args(args.iter().copied());
+            let cmd = cmd.env("GIT_TERMINAL_PROMPT", "0").cwd(&home);
             sys.run(&cmd).unwrap().ok()
         };
         let url = |repo: &str| format!("{}/own/{repo}.git", forge.site);
