@@ -163,12 +163,45 @@ impl Machine for Play {
     }
 }
 
+/// Gives its answer at each question, and none where it has none: it hangs.
+#[derive(Default)]
+struct Varz {
+    answer: Mutex<Option<Result<Value, &'static str>>>,
+    asked: tokio::sync::Notify,
+}
+
+impl Varz {
+    fn set(&self, answer: Option<Result<Value, &'static str>>) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn uses(&self, used: u64) {
+        self.set(Some(Ok(json!({"jetstream":{"config":{"max_storage":100},
+            "stats":{"storage":used}}}))));
+    }
+}
+
+#[async_trait::async_trait]
+impl Port for Varz {
+    async fn varz(&self, monitor: std::net::SocketAddr, _: u32) -> Result<Vec<u8>> {
+        assert_eq!(monitor.to_string(), "127.0.0.1:8323");
+        let answer = self.answer.lock().unwrap().clone();
+        self.asked.notify_one();
+        match answer {
+            Some(Ok(varz)) => Ok(varz.to_string().into()),
+            Some(Err(why)) => anyhow::bail!(why),
+            None => std::future::pending().await,
+        }
+    }
+}
+
 struct T {
     p: Player,
     bus: Bus,
     dir: tempfile::TempDir,
     tuning: tuning::Shown,
     machine: Arc<Play>,
+    port: Arc<Varz>,
 }
 
 impl T {
@@ -192,13 +225,15 @@ impl T {
             dir,
             tuning: Default::default(),
             machine: Default::default(),
+            port: Default::default(),
         }
     }
 
     fn start(&self) -> Load {
         let file = Some(self.dir.path().join("host.toml"));
         let machine = self.machine.clone();
-        Load::of(&self.bus, PLAYED_HOST, file, &self.tuning, machine)
+        let port = self.port.clone();
+        Load::of(&self.bus, PLAYED_HOST, file, &self.tuning, machine, port)
     }
 
     /// The document, once it is of `stamp`.
@@ -283,9 +318,10 @@ async fn a_write_that_fails_loses_no_sample_and_health_says_why() {
     t.written("20261218T120910Z").await;
     let mut shown = load.shown.0.subscribe();
     let mut check = async |written: &str, failed: bool| {
-        let wanted = |(at, wrong): &(Option<String>, Option<String>)| {
-            let not = wrong.as_ref().is_some_and(|w| w.starts_with("not written"));
-            at.as_deref() == Some(written) && not == failed
+        let wanted = |state: &State| {
+            let wrong = state.wrong.as_ref();
+            let not = wrong.is_some_and(|w| w.starts_with("not written"));
+            state.written.as_deref() == Some(written) && not == failed
         };
         shown.wait_for(wanted).await.unwrap();
         load.check().line()
@@ -305,4 +341,104 @@ async fn a_write_that_fails_loses_no_sample_and_health_says_why() {
     // 1 and 2: the sample that was not written counts.
     assert_eq!(doc["history"][0]["load_1"], 1.5);
     check("20261218T121010Z", false).await;
+}
+
+fn hub_host(warn: u32, fail: u32) -> String {
+    format!(
+        "[tree]\nwork_root = '/work'\n[hub_store]\nmonitor = '127.0.0.1:8323'\n\
+         warn_percent = {warn}\nfail_percent = {fail}\n"
+    )
+}
+
+impl T {
+    /// The document's `hub_store` and the health row, both of the sample of `stamp`.
+    async fn store(&self, load: &Load, stamp: &str) -> (Value, String) {
+        let doc = self.written(stamp).await;
+        assert!(doc["now"]["load_1"].is_number(), "{doc}");
+        let mut shown = load.shown.0.subscribe();
+        let of = |state: &State| state.written.as_deref() == Some(stamp);
+        shown.wait_for(of).await.unwrap();
+        (doc["hub_store"].clone(), load.check().line())
+    }
+
+    fn host_file(&self, text: &str) {
+        std::fs::write(self.dir.path().join("host.toml"), text).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hubs_store_goes_by_the_host_file_as_it_is_at_each_sample() {
+    let t = T::new(&hub_host(60, 85));
+    t.port.uses(70);
+    let load = t.start();
+    let of = |level: &str| json!({"used_bytes":70,"limit_bytes":100,"level":level});
+    let (store, health) = t.store(&load, "20261218T120910Z").await;
+    assert_eq!(store, of("warn"));
+    assert!(
+        health.starts_with("ok") && health.contains("warns from 60% and fails from 85%"),
+        "{health}"
+    );
+
+    t.host_file(&hub_host(50, 70));
+    t.advance(30);
+    let (store, health) = t.store(&load, "20261218T120940Z").await;
+    assert_eq!(store, of("fail"));
+    assert!(health.contains("from 50% and fails from 70%"), "{health}");
+
+    // With 90 and 80 it would be ok.
+    t.host_file(&hub_host(90, 80));
+    t.advance(30);
+    let (store, health) = t.store(&load, "20261218T121010Z").await;
+    assert_eq!(store, of("fail"));
+    assert!(
+        health.starts_with("warn")
+            && health.contains("warn_percent (90)")
+            && health.contains("from 50% and fails from 70%"),
+        "{health}"
+    );
+
+    // Not the hub's host any more.
+    t.host_file("[tree]\nwork_root = '/work'\n");
+    t.advance(30);
+    let (store, health) = t.store(&load, "20261218T121040Z").await;
+    assert_eq!(store, Value::Null);
+    assert!(
+        health.starts_with("ok") && !health.contains("store"),
+        "{health}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_monitor_port_that_does_not_answer_holds_up_no_document() {
+    let t = T::new(&hub_host(60, 85));
+    t.port.set(Some(Err("connection refused")));
+    let load = t.start();
+    let (store, health) = t.store(&load, "20261218T120910Z").await;
+    assert_eq!(store, Value::Null);
+    assert!(
+        health.starts_with("warn") && health.contains("monitor port: connection refused"),
+        "{health}"
+    );
+    t.port.asked.notified().await;
+
+    // One that takes the question and says nothing.
+    t.port.set(None);
+    t.advance(30);
+    t.port.asked.notified().await;
+    t.advance(5);
+    let mut shown = load.shown.0.subscribe();
+    let late = |state: &State| {
+        let wrong = state.wrong.as_ref();
+        wrong.is_some_and(|w| w.contains("no answer in 5 s"))
+    };
+    let written = shown.wait_for(late).await.unwrap().written.clone();
+    let doc = t.written(&written.unwrap()).await;
+    assert_eq!(doc["now"]["load_1"], 2.0);
+    assert!(doc.get("hub_store").is_none(), "{doc}");
+
+    t.port.uses(1);
+    t.advance(25);
+    let (store, health) = t.store(&load, "20261218T121010Z").await;
+    assert_eq!(store["level"], "ok");
+    assert!(health.starts_with("ok"), "{health}");
 }

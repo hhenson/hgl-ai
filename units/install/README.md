@@ -19,7 +19,14 @@ the command line.
 
 1. On Linux use the **same** TOML profile as #2675. Its fields are
    `machine`, `account`, `uid`, `home`, `host`, `listen`, `loopback`,
-   `client`, `local`, `monitor`, `memory_mib` and `file_mib`. Keep the
+   `client`, `local`, `monitor`, `memory_mib` and `file_mib`.
+   `reply_age_seconds` (600 to 86400) is how long the hub keeps a reply and
+   knows a request that is asked again. A new hub gets 7200. Without the field
+   a hub that is there keeps its own age, so the commands that apply its own
+   profile (`install profile` names none) do not change it. Apply sets it on
+   the running hub without a restart, also while v3 services run; a bad value
+   is refused before anything is written. `prepare` names a change, and
+   `doctor` shows the age in force. Keep the
    running hub's 4096 and 65536 MiB ceilings. Run `install prepare` and
    `install verify` with the profile on stdin. Review drift before
    `install apply`. Only apply installs or activates the hub. An unchanged
@@ -68,6 +75,11 @@ the command line.
    the hub's store is doctor warns and fails, see "Health". They go to the
    hub's host alone, are 1 to 100, and the first is below the second. A
    figure that `[limits]` does not name stays as it is.
+   Each save on the hub's host also writes them, with the hub's monitor
+   address, to `[hub_store]` of the host file. The bridge takes them from
+   there (#4021). Set them in `[limits]` alone. A host that was staged
+   before this has the table from its next stage on: `[limits]` with one
+   figure is enough.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap

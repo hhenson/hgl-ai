@@ -1,6 +1,7 @@
 //! `doc.owner.thread.<id>` (`doc.owner.thread.v1`): one record per question or
 //! conversation, which this unit alone writes. v2's `crates/owner/src/model.rs`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -48,6 +49,30 @@ word_enum!(
 word_enum!(
     /// How the owner answered (OWN-2).
     Choice, "answer", { Accept => "accept", Option => "option", Reject => "reject", Other => "other" });
+
+word_enum!(
+    /// Where the owner said it, from the sender that the hub proved.
+    Via, "channel", { Page => "page", Slack => "slack", Terminal => "terminal" });
+
+word_enum!(
+    /// What let a change through: the owner's tap, the table of powers, or a command of the
+    /// operator.
+    Leave, "leave", { Tap => "tap", Table => "table", Command => "command" });
+
+/// What a change is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Rule,
+    Hold,
+    Task,
+    Comment,
+    Priority,
+    Land,
+    Deploy,
+    Again,
+    EndRun,
+}
 
 /// One option of a question: a short label and its line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +167,15 @@ pub struct Answer {
     pub fate: Fate,
 }
 
+/// A record that a message rests on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    /// `repo#n`, a commit, a document's name or an address.
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// One message of a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -167,6 +201,115 @@ pub struct Message {
     /// The owner's: whether a seat has them.
     #[serde(flatten)]
     pub fate: Fate,
+    /// The owner's: where they were said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Via>,
+    /// This one and the four below are kept as they are: nothing here writes them yet
+    /// (hgl-ai#3958, #3977).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks_back: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_out: bool,
+}
+
+/// A decision and its thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionRef {
+    pub thread: String,
+    pub id: String,
+}
+
+impl fmt::Display for DecisionRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.thread, self.id)
+    }
+}
+
+/// A decision of the owner in one line. One that is replaced or struck stays.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Decision {
+    pub id: String,
+    pub at: String,
+    pub line: String,
+    /// Who wrote the line: `owner`, `operator` or a seat.
+    pub by: String,
+    /// The owner's message that it rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<DecisionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<DecisionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub struck_at: Option<String>,
+}
+
+impl Decision {
+    /// `d-0123456789ab, 27 Nov 14:05, by owner (demo#12): <line> [struck]`
+    fn shown(&self) -> String {
+        let mut s = format!("{}, {}, by {}", self.id, short(&self.at), self.by);
+        if let Some(issue) = &self.issue {
+            s.push_str(&format!(" ({issue})"));
+        }
+        s.push_str(&format!(": {}", self.line));
+        if let Some(older) = &self.replaces {
+            s.push_str(&format!(" [replaces {older}]"));
+        }
+        if let Some(newer) = &self.replaced_by {
+            s.push_str(&format!(" [replaced by {newer}]"));
+        }
+        if self.struck_at.is_some() {
+            s.push_str(" [struck]");
+        }
+        s
+    }
+}
+
+/// What was done from a thread, from the units' replies and events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub id: String,
+    pub at: String,
+    pub kind: ChangeKind,
+    /// The change in one line.
+    pub what: String,
+    pub by: Leave,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// A key of the rules, and their revision that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+}
+
+impl Change {
+    /// `27 Nov 14:05, by command: <what> (fleet.open_prs.demo, revision 45)`
+    fn shown(&self) -> String {
+        let mut s = format!("{}, by {}: {}", short(&self.at), self.by, self.what);
+        let repo = self.repo.as_deref().unwrap_or_default();
+        let number = self.issue.or(self.pr).map(|n| format!("#{n}"));
+        let place = format!("{repo}{}", number.unwrap_or_default());
+        let revision = self.revision.map(|n| format!("revision {n}"));
+        let of = [Some(place), self.key.clone(), revision];
+        let of: Vec<_> = of.into_iter().flatten().filter(|s| !s.is_empty()).collect();
+        if !of.is_empty() {
+            s.push_str(&format!(" ({})", of.join(", ")));
+        }
+        s
+    }
 }
 
 impl Message {
@@ -185,10 +328,13 @@ impl Message {
 
 /// `<who>, 27 Nov 14:05` from a compact UTC stamp (OWN-10); another text as it is.
 pub fn signed(who: &str, stamp: &str) -> String {
-    let short = parse_stamp(stamp)
+    format!("{who}, {}", short(stamp))
+}
+
+fn short(stamp: &str) -> String {
+    parse_stamp(stamp)
         .map(|t| t.format("%-d %b %H:%M").to_string())
-        .unwrap_or_else(|| stamp.to_string());
-    format!("{who}, {short}")
+        .unwrap_or_else(|| stamp.to_string())
 }
 
 /// `2026-11-27` from a compact UTC stamp: the date an agent quotes with a handle.
@@ -232,12 +378,29 @@ pub struct Thread {
     /// The newest messages; [`Thread::older`] more are in documents of their own.
     #[serde(default)]
     pub messages: Vec<Message>,
+    /// The repositories that the thread is about, sorted ([`Thread::find_projects`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub projects: BTreeSet<String>,
+    /// The owner's choice of a model, and the day whose words a thread of the terminal
+    /// holds: kept as they are (hgl-ai#3958, #3977).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
+    /// The decisions written last, the newest write last; more can be in documents of
+    /// their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<Decision>,
+    /// The changes recorded last; more can be in documents of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
     /// The place in the events' stream of the last event folded in.
     pub seq: u64,
     /// Messages left out of this record (the oldest), each in `doc.owner.whole.<id>.`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub older: u64,
-    /// Some text of this record is shortened; a document of its own has it whole.
+    /// Some text of this record is shortened, or decisions or changes are left out of it;
+    /// documents of their own have them whole.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
 }
@@ -251,6 +414,9 @@ fn is_zero(n: &u64) -> bool {
 pub struct Limits {
     /// The newest messages a record keeps.
     pub messages: usize,
+    /// The decisions and the changes a record keeps, of each those written last.
+    pub decisions: usize,
+    pub changes: usize,
     /// A message body, the context or the question in a record, at most (bytes).
     pub text: usize,
     /// A record's size at most, encoded: well inside the bucket's value limit.
@@ -272,6 +438,9 @@ pub struct Left {
     pub dropped: Vec<(u64, Message)>,
     /// The answer, where the record shortens it.
     pub answer: Option<Answer>,
+    /// Decisions and changes that the record no longer holds.
+    pub decisions: Vec<Decision>,
+    pub changes: Vec<Change>,
 }
 
 const SHORTENED: &str = "\n[... shortened in the record; `hgl-ai thread show` reads it whole]";
@@ -308,8 +477,9 @@ pub fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
 }
 
 impl Thread {
-    /// Keep the record within `limits`: long texts shortened, the newest messages, fewer
-    /// if they are still too large, and always the last one. Returns what is left out.
+    /// Keep the record within `limits`: long texts shortened; the newest messages, the
+    /// decisions and the changes written last, fewer if they are still too large, and
+    /// always the last one of each. Returns what is left out.
     pub fn bound(&mut self, limits: &Limits) -> Left {
         let mut left = Left::default();
         let mut cut = false;
@@ -335,12 +505,28 @@ impl Thread {
                 left.cut.push(whole);
             }
         }
+        while self.decisions.len() > limits.decisions.max(1) {
+            left.decisions.push(self.decisions.remove(0));
+        }
+        while self.changes.len() > limits.changes.max(1) {
+            left.changes.push(self.changes.remove(0));
+        }
         while self.messages.len() > 1
             && (self.messages.len() > limits.messages || self.encoded_len() > limits.record)
         {
             left.dropped.push((self.older, self.messages.remove(0)));
             self.older += 1;
         }
+        while self.encoded_len() > limits.record {
+            if self.changes.len() > 1 {
+                left.changes.push(self.changes.remove(0));
+            } else if self.decisions.len() > 1 {
+                left.decisions.push(self.decisions.remove(0));
+            } else {
+                break;
+            }
+        }
+        cut |= !left.decisions.is_empty() || !left.changes.is_empty();
         self.cut |= cut;
         left
     }
@@ -369,6 +555,29 @@ impl Thread {
 
     pub fn option(&self, label: &str) -> Option<&QOption> {
         self.options.iter().find(|o| o.label == label)
+    }
+
+    pub fn decision(&self, id: &str) -> Option<&Decision> {
+        self.decisions.iter().find(|d| d.id == id)
+    }
+
+    /// The decision `id`, moved behind the others: a record drops the ones before it first.
+    pub fn touch_decision(&mut self, id: &str) -> Option<&mut Decision> {
+        let at = self.decisions.iter().position(|d| d.id == id)?;
+        let d = self.decisions.remove(at);
+        self.decisions.push(d);
+        self.decisions.last_mut()
+    }
+
+    /// Add the repositories of the thread's issue, of each change and of each link. None
+    /// goes: the record may have dropped the message that it came from.
+    pub fn find_projects(&mut self) {
+        let links = self.messages.iter().flat_map(|m| &m.links);
+        let issues = links.map(|l| l.to.as_str()).chain(self.issue.as_deref());
+        let issues = issues.filter_map(|to| Some(parse_issue(to)?.0));
+        let changed = self.changes.iter().filter_map(|c| c.repo.clone());
+        let found: Vec<_> = issues.chain(changed).filter(|r| is_repo(r)).collect();
+        self.projects.extend(found);
     }
 
     /// `repo#number` split, when the issue is one.
@@ -461,9 +670,22 @@ impl Thread {
                 s.push_str(&format!("({fate})\n"));
             }
         }
+        if !self.decisions.is_empty() {
+            s.push_str("\nDecisions:\n");
+        }
+        for d in &self.decisions {
+            s.push_str(&format!("  {}\n", d.shown()));
+        }
+        if !self.changes.is_empty() {
+            s.push_str("\nChanges:\n");
+        }
+        for c in &self.changes {
+            s.push_str(&format!("  {}\n", c.shown()));
+        }
         if self.partial() {
             s.push_str(&format!(
-                "\nNot all of it: {} older messages are left out, and long texts are shortened.\n",
+                "\nNot all of it: {} older messages are left out, long texts are shortened, and \
+                 older decisions and changes can be missing.\n",
                 self.older
             ));
         }
@@ -504,6 +726,42 @@ pub fn parse_issue(s: &str) -> Option<(String, u64)> {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     let n: u64 = n.parse().ok()?;
     (ok && n > 0).then(|| (r.to_string(), n))
+}
+
+/// A repository's name as the contracts have it.
+fn is_repo(s: &str) -> bool {
+    (1..=100).contains(&s.len())
+        && !s.starts_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// `s` as the issue of a decision, `repo#n`, where it is one: a thread's issue can be
+/// another identifier.
+pub fn issue_ref(s: &str) -> Option<String> {
+    let (repo, n) = parse_issue(s)?;
+    (is_repo(&repo) && n < 10u64.pow(19)).then(|| format!("{repo}#{n}"))
+}
+
+/// Characters of a decision's line at most, as `doc.owner.thread.v1` has it.
+const DECISION_MAX: usize = 300;
+
+/// `s` as a decision's line: its words on one line, cut where there are too many.
+pub fn decision_line(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= DECISION_MAX {
+        return s;
+    }
+    s.chars()
+        .take(DECISION_MAX - 1)
+        .chain(['\u{2026}'])
+        .collect()
+}
+
+/// The id of the decision that the request `request` makes: the same one however often the
+/// request is given.
+pub fn decision_id(request: &str) -> String {
+    format!("d-{}", &derived("decision", request)[..12])
 }
 
 /// Thread ids: `q-` or `c-` and eight hex digits; also a subject token and a bucket key.
@@ -564,6 +822,13 @@ mod tests {
         assert_eq!(parse_issue("spec/rule-7"), None);
         assert_eq!(parse_issue("a#0"), None);
         assert!("p2".parse::<Priority>().unwrap() < Priority::P3);
+        assert_eq!(issue_ref("demo#980").as_deref(), Some("demo#980"));
+        for bad in ["spec/rule-7", ".demo#1", "demo#18446744073709551615"] {
+            assert_eq!(issue_ref(bad), None, "{bad}");
+        }
+        assert_eq!(decision_line(" a\n b "), "a b");
+        let long = decision_line(&"é".repeat(301));
+        assert!(long.chars().count() == 300 && long.ends_with("é…"));
         let mut s = "é".repeat(100);
         assert!(shorten(&mut s, 120));
         assert!(s.len() <= 120 && s.ends_with("reads it whole]"));

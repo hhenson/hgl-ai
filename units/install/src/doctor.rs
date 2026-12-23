@@ -307,6 +307,15 @@ async fn hub_checks(host: &Host, s: &Settings, before: &Units) -> Result<Vec<Che
     // A disconnected process can leave a pull behind until its expiry.
     let local = components::watch(before, |unit| components::read(host, &[unit]));
     let mut checks = components::records(&js, s, &local).await?;
+    let reply = js.get_stream("REPLY").await?.cached_info().clone();
+    checks.push(Check::ok(
+        "hub replies",
+        format!(
+            "kept {} s (reply_age_seconds of the hub's profile), {} MiB now",
+            reply.config.max_age.as_secs(),
+            reply.state.bytes >> 20
+        ),
+    ));
     // What runs under a login of its own is not staged here, and answers all the same.
     let mut asked = s.clone();
     for app in components::apart(host) {

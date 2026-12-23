@@ -17,7 +17,7 @@ use axum::{
 };
 
 pub use auth::{Auth, Session};
-pub use pages::{Refused, poster, session};
+pub use pages::{PAGE_KEY, Refused, poster, session};
 pub(crate) use store::guarded;
 pub use store::{Known, passkeys, remove_passkey};
 
@@ -33,6 +33,7 @@ pub fn routes() -> Router<Arc<App>> {
             "/signin.css",
             file(css, include_str!("../../web/signin.css")),
         )
+        .route("/key.js", file(js, include_str!("../../web/key.js")))
         .route(
             "/passkey.js",
             file(js, include_str!("../../web/passkey.js")),
@@ -43,6 +44,7 @@ pub fn routes() -> Router<Arc<App>> {
         )
         .route("/signin", get(pages::signin))
         .route("/api/session", get(pages::session_info))
+        .route("/api/passkeys", get(pages::own_passkeys))
         .route("/auth/github", get(pages::github_start))
         .route("/auth/github/callback", get(pages::github_callback))
         .route("/auth/apple", get(pages::apple_start))

@@ -24,9 +24,13 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread say ID (--body TEXT | --body-file FILE) [RELAY]
        hgl-ai thread start --title TEXT (--body TEXT | --body-file FILE) [--seat SEAT] [--issue REPO#N] [RELAY]
        hgl-ai thread close ID [RELAY]
+       hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE] [RELAY]
+       hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N] [RELAY]
+       hgl-ai thread strike ID DECISION [RELAY]
        hgl-ai thread override [WAY ITEM --reason REASON ...]
        hgl-ai thread serve | health
-The operator relays the owner's words with answer, say, start and close.
+The operator relays the owner's words with answer, say, start, close, decide,
+correct and strike. `show` has the ids of decisions, and with --json those of messages.
 RELAY: [--user NAME] [--handle HANDLE] [--id ID]";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -142,7 +146,10 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
                 search: flags.get("--search").map(str::to_owned),
             })
         }
-        [verb @ ("answer" | "say" | "start" | "close"), rest @ ..] => relay(verb, rest),
+        [
+            verb @ ("answer" | "say" | "start" | "close" | "decide" | "correct" | "strike"),
+            rest @ ..,
+        ] => relay(verb, rest),
         ["reply" | "withdraw", ..] => Err(usage(
             "a reply or a withdrawal is the asking seat's, from its turn: `hgl-ai ask reply ID` or \
              `hgl-ai ask withdraw ID`",
@@ -157,6 +164,8 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
         "answer" => &["--body", "--body-file", "--note"],
         "say" => &["--body", "--body-file"],
         "start" => &["--body", "--body-file", "--title", "--seat", "--issue"],
+        "decide" => &["--line", "--issue", "--replaces", "--message"],
+        "correct" => &["--line", "--issue"],
         _ => &[],
     };
     let known = [&["--user", "--handle", "--id"], own].concat();
@@ -211,6 +220,32 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
             set("id", Some(id));
             set("type", Some("close"));
             format!("close {id}")
+        }
+        ("decide", [id]) if flags.get("--line").is_some() => {
+            set("id", Some(id));
+            set("type", Some("decide"));
+            for (flag, field) in [
+                ("--line", "line"),
+                ("--issue", "issue"),
+                ("--message", "message"),
+            ] {
+                set(field, flags.get(flag));
+            }
+            if let Some(older) = flags.get("--replaces") {
+                let (thread, decision) = older
+                    .split_once('/')
+                    .ok_or_else(|| usage(format!("--replaces {older:?} is not THREAD/DECISION")))?;
+                body["replaces"] = json!({ "thread": thread, "id": decision });
+            }
+            format!("decide {id}")
+        }
+        ("correct" | "strike", [id, decision]) => {
+            set("id", Some(id));
+            set("type", Some(verb));
+            set("decision", Some(decision));
+            set("line", flags.get("--line"));
+            set("issue", flags.get("--issue"));
+            format!("{verb} {id} {decision}")
         }
         _ => return Err(usage(format!("{verb}: wrong arguments"))),
     };

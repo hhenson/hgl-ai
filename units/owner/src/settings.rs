@@ -21,6 +21,9 @@ const FIX: &str = "correct [owner.tuning] in the host file, no restart is needed
 pub struct Tuning {
     /// The newest messages that a thread's record keeps.
     pub messages_kept: u32,
+    /// The decisions, and the changes, that a thread's record keeps: those written last.
+    pub decisions_kept: u32,
+    pub changes_kept: u32,
     /// KiB of one text in a record: a message, the context, the question.
     pub text_kib: u32,
     /// KiB of a whole record.
@@ -35,6 +38,8 @@ impl Default for Tuning {
     fn default() -> Self {
         Self {
             messages_kept: 50,
+            decisions_kept: 50,
+            changes_kept: 50,
             text_kib: 16,
             record_kib: 256,
             quote_kib: 256,
@@ -49,11 +54,21 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 5] = [
+const KEYS: [Key; 7] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
         slot: |t| &mut t.messages_kept,
+    },
+    Key {
+        name: "decisions_kept",
+        range: 1..=500,
+        slot: |t| &mut t.decisions_kept,
+    },
+    Key {
+        name: "changes_kept",
+        range: 1..=500,
+        slot: |t| &mut t.changes_kept,
     },
     Key {
         name: "text_kib",
@@ -129,6 +144,8 @@ impl Tuning {
         let kib = |n: u32| (n as usize) << 10;
         Limits {
             messages: self.messages_kept as usize,
+            decisions: self.decisions_kept as usize,
+            changes: self.changes_kept as usize,
             text: kib(self.text_kib),
             record: kib(self.record_kib),
             quote: kib(self.quote_kib),

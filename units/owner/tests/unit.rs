@@ -50,6 +50,27 @@ fn say(id: &str, body: &str) -> Value {
     json!({ "id": id, "type": "owner_message", "user": "github:owner-login", "body": body })
 }
 
+fn decide(id: &str, line: &str) -> Value {
+    json!({ "id": id, "type": "decide", "user": "github:owner-login", "line": line })
+}
+
+fn correct(id: &str, decision: &str, with: Value) -> Value {
+    let mut body = json!({ "id": id, "type": "correct", "decision": decision });
+    body.as_object_mut()
+        .unwrap()
+        .extend(with.as_object().unwrap().clone());
+    body
+}
+
+fn strike(id: &str, decision: &str) -> Value {
+    json!({ "id": id, "type": "strike", "decision": decision })
+}
+
+fn rule(thread: &str, keys: Value) -> Value {
+    json!({ "revision": 45, "keys": keys, "stamp": "20261218T182000Z", "by": "owner",
+        "reason": "demo may have 6", "thread": thread })
+}
+
 fn start(title: &str) -> Value {
     json!({ "type": "start", "user": "slack:U0123", "title": title, "body": "Weekly?" })
 }
@@ -204,6 +225,29 @@ impl Fleet {
         };
         self.bus.until(|h| count(h) >= n).await;
         self.sent("note.")
+    }
+
+    /// What the unit says of decisions: each event's envelope and body.
+    fn decided(&self) -> Vec<(Value, Value)> {
+        let all = self.sent("evt.owner.decided").into_iter();
+        all.map(|(_, env, body)| (env, body)).collect()
+    }
+
+    /// A decision, its correction or its strike from the console: the decision's id.
+    async fn decides(&self, id: &str, body: Value) -> String {
+        let reply = self.owner_says("console", id, body).await;
+        assert_eq!(reply.state, State::Done, "{reply:?}");
+        reply.value.unwrap()["decision"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// The rules say that a key changed, once the unit has read it.
+    async fn rule_changed(&self, up: &mut Running, id: &str, body: Value) {
+        let draft = Draft::new("evt.rules.changed", body).id(id);
+        self.bus.connect("rules").publish(draft).await.unwrap();
+        assert_eq!(handled(up, id).await, Handled::Done);
     }
 
     async fn pending(&self) -> Vec<String> {
@@ -781,4 +825,532 @@ async fn the_commands_read_the_threads() {
     let shown = fleet.show(&["show", Q]).await.unwrap();
     assert!(shown.text.contains("Answer: accept b: Change it"));
     assert!(fleet.show(&["show", "q-ffffffff"]).await.is_err());
+}
+
+/// The thread's issue, a link of a message and a change each name a repository. A thread
+/// from before gets its projects at the start, once.
+#[tokio::test]
+async fn a_thread_has_its_projects() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    assert_eq!(fleet.thread(Q).await["projects"], json!(["demo"]));
+    up.stop().await.unwrap();
+
+    let owner = fleet.owner();
+    let name = format!("doc.owner.thread.{Q}");
+    let doc = owner.doc_get(&name).await.unwrap().unwrap();
+    let mut old = doc.value;
+    old.as_object_mut().unwrap().remove("projects");
+    old["messages"] = json!([{ "sender": "seat-ctl", "at": "20261218T000000Z", "body": "See.",
+        "links": [{ "to": "example-repo#3" }, { "to": "doc.state.task.demo.12" }] }]);
+    old["changes"] = json!([{ "id": "chg-1", "at": "20261218T000000Z", "kind": "end_run",
+        "what": "Ended.", "by": "tap", "repo": "another" }]);
+    owner
+        .doc_update(&name, old.clone(), doc.revision)
+        .await
+        .unwrap();
+    // One with an identifier that is no issue has none, and is not written.
+    let mut none = old.clone();
+    for field in ["messages", "changes"] {
+        none.as_object_mut().unwrap().remove(field);
+    }
+    (none["id"], none["issue"]) = (json!("q-00000002"), json!("spec/rule-7"));
+    let other = "doc.owner.thread.q-00000002";
+    let first = owner.doc_create(other, none).await.unwrap();
+
+    let up = fleet.start().await;
+    let revision = async |name: &str| owner.doc_get(name).await.unwrap().unwrap().revision;
+    let given = revision(&name).await;
+    old["projects"] = json!(["another", "demo", "example-repo"]);
+    assert_eq!(fleet.thread(Q).await, old);
+    up.stop().await.unwrap();
+    let _up = fleet.start().await;
+    assert_eq!(
+        (revision(&name).await, revision(other).await),
+        (given, first)
+    );
+}
+
+#[tokio::test]
+async fn a_message_has_where_it_was_said() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let mut claimed = say(Q, "One.");
+    claimed["via"] = json!("terminal");
+    fleet.said("r-1", claimed).await;
+    fleet.owner_says("slack", "r-2", say(Q, "Two.")).await;
+    fleet
+        .owner_says("operator", "r-3", relayed(say(Q, "Three.")))
+        .await;
+    fleet
+        .seat_says(
+            worker(),
+            Q,
+            "m-1",
+            json!({ "type": "message", "text": "Four." }),
+        )
+        .await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    let t = fleet.thread(Q).await;
+    let via: Vec<_> = t["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["via"])
+        .collect();
+    assert_eq!(
+        via,
+        [
+            &json!("page"),
+            &json!("slack"),
+            &json!("terminal"),
+            &Value::Null
+        ]
+    );
+}
+
+/// Each kind of answer is a decision by itself, in the words of the question and the option,
+/// and has no event but its own.
+#[tokio::test]
+async fn an_answer_is_a_decision() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    let answers = [
+        (json!({ "choice": "accept" }), "Drain wording: Change it"),
+        (
+            json!({ "choice": "option", "option": "a" }),
+            "Drain wording: Keep it",
+        ),
+        (json!({ "choice": "reject" }), "Drain wording: rejected"),
+        (
+            json!({ "choice": "other", "text": "Neither:\nfold them" }),
+            "Drain wording: Neither: fold them",
+        ),
+    ];
+    for (n, (answer, line)) in answers.into_iter().enumerate() {
+        let (thread, request) = (format!("q-0000000{n}"), format!("r-{n}"));
+        fleet
+            .seat_says(worker(), &thread, &format!("ask-{n}"), ask())
+            .await;
+        assert_eq!(handled(&mut up, &format!("ask-{n}")).await, Handled::Done);
+        let mut body = answer;
+        (body["id"], body["type"]) = (json!(thread), json!("answer"));
+        // Also where the operator relays it: the words are the question's.
+        let id = fleet.owner_says("operator", &request, relayed(body)).await;
+        let id = id.value.unwrap()["decision"].clone();
+        let t = fleet.thread(&thread).await;
+        assert_eq!(
+            t["decisions"],
+            json!([{ "id": id, "at": t["answer"]["at"], "line": line, "by": "owner",
+                "message": request, "issue": "demo#12" }])
+        );
+    }
+    assert!(fleet.decided().is_empty());
+}
+
+#[tokio::test]
+async fn a_decision_is_made_corrected_and_struck() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let c = fleet.said("r-1", start("The release cadence")).await;
+    let mut body = decide(&c, "Release weekly.");
+    (body["message"], body["issue"]) = (json!("r-1"), json!("demo#12"));
+    let d = fleet.decides("r-2", body.clone()).await;
+    // The same request again changes nothing.
+    let again = fleet.owner_says("console", "r-2", body).await;
+    assert_ne!(again.state, State::Refused);
+    let t = fleet.thread(&c).await;
+    let at = &t["messages"][0]["at"];
+    assert_eq!(
+        t["decisions"],
+        json!([{ "id": d, "at": at, "line": "Release weekly.", "by": "owner",
+            "message": "r-1", "issue": "demo#12" }])
+    );
+    let events = fleet.decided();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0["about"], json!({ "repo": "demo", "issue": 12 }));
+    assert_eq!(
+        events[0].1,
+        json!({ "id": d, "thread": c, "what": "decided", "line": "Release weekly.",
+            "by": "owner", "issue": "demo#12",
+            "message": { "id": "r-1", "text": "Weekly?", "at": at } })
+    );
+    assert_eq!(
+        t["seq"],
+        json!(
+            fleet
+                .owner()
+                .fetch(events[0].0["id"].as_str().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .place
+                .seq
+        )
+    );
+
+    // Another issue: the event has both. The line and its writer stay.
+    fleet
+        .decides("r-3", correct(&c, &d, json!({ "issue": "other#3" })))
+        .await;
+    let event = fleet.decided().remove(1).1;
+    assert_eq!(
+        (
+            &event["what"],
+            &event["issue"],
+            &event["was_issue"],
+            &event["line"]
+        ),
+        (
+            &json!("corrected"),
+            &json!("other#3"),
+            &json!("demo#12"),
+            &json!("Release weekly.")
+        )
+    );
+    // Another line, which the operator writes.
+    let line = correct(&c, &d, json!({ "line": "Release on Mondays." }));
+    let reply = fleet.owner_says("operator", "r-4", relayed(line)).await;
+    assert_eq!(reply.state, State::Done, "{reply:?}");
+    let event = fleet.decided().remove(2).1;
+    assert_eq!(
+        (&event["by"], &event["was_issue"]),
+        (&json!("operator"), &Value::Null)
+    );
+    // The owner confirms it by the same line; once more says nothing new.
+    let same = correct(&c, &d, json!({ "line": "Release on Mondays." }));
+    fleet.decides("r-5", same.clone()).await;
+    assert_eq!(fleet.thread(&c).await["decisions"][0]["by"], "owner");
+    let twice = fleet.owner_says("console", "r-6", same).await;
+    assert!(refusal(&twice).contains("says that already"));
+
+    // The first request once more, after the corrections: nothing is published again.
+    let limits = Live::default().refresh().limits();
+    let stored = fleet.bus.stored();
+    let first = stored
+        .iter()
+        .find_map(|m| m.decode().ok().filter(|m| m.env.id == "r-2"));
+    let calls = fleet.bus.sent_calls().len();
+    let taken = store::take(fleet.owner().as_ref(), &first.unwrap(), &limits).await;
+    assert!(matches!(taken, Ok(store::Outcome::Taken(t)) if t.repeated));
+    assert_eq!(fleet.bus.sent_calls().len(), calls);
+
+    fleet.decides("r-7", strike(&c, &d)).await;
+    let event = fleet.decided().remove(4).1;
+    assert_eq!(
+        (&event["what"], &event["line"]),
+        (&json!("struck"), &json!("Release on Mondays."))
+    );
+    assert!(fleet.thread(&c).await["decisions"][0]["struck_at"].is_string());
+    let text = fleet.show(&["show", &c]).await.unwrap().text;
+    let shown = format!("  {d}, 18 Dec 00:00, by owner (other#3): Release on Mondays. [struck]\n");
+    assert!(text.contains(&shown), "{text}");
+
+    // What names nothing that is there, or no message of the owner, is refused whole.
+    fleet
+        .seat_says(
+            worker(),
+            Q,
+            "m-1",
+            json!({ "type": "message", "text": "Hi" }),
+        )
+        .await;
+    assert_eq!(handled(&mut up, "m-1").await, Handled::Done);
+    let mut seats = decide(Q, "x");
+    seats["message"] = json!("m-1");
+    let mut others = decide(Q, "x");
+    others["message"] = json!("r-1");
+    let mut unknown = decide(&c, "x");
+    unknown["replaces"] = json!({ "thread": Q, "id": "d-9" });
+    let before = (fleet.thread(Q).await, fleet.thread(&c).await);
+    for (n, (body, why)) in [
+        (strike(&c, "d-9"), "no decision d-9 in c-"),
+        (strike(&c, &d), "is struck"),
+        (correct(&c, &d, json!({ "line": "y" })), "is struck"),
+        (strike(Q, &d), "no decision"),
+        (decide("q-ffffffff", "x"), "no thread q-ffffffff"),
+        (seats, "is not the owner's"),
+        (others, "no message r-1"),
+        (unknown, "no decision d-9 in q-"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = fleet.owner_says("console", &format!("bad-{n}"), body).await;
+        assert!(refusal(&reply).contains(why), "{why}: {reply:?}");
+    }
+    assert_eq!((fleet.thread(Q).await, fleet.thread(&c).await), before);
+    assert_eq!(fleet.decided().len(), 5);
+    assert!(fleet.pending().await.is_empty());
+    // A decision starts no turn: the one note is of the conversation's start.
+    assert_eq!(fleet.sent("note.").len(), 1);
+}
+
+/// A decision of one thread replaces another's, which says so in its own; the thread's issue
+/// is the decision's where it states none.
+#[tokio::test]
+async fn a_decision_replaces_one_of_another_thread() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let older = fleet.decides("r-1", accept(Q)).await;
+    let c = fleet.said("r-2", start("The wording again")).await;
+    let mut body = decide(&c, "Keep the wording.");
+    body["replaces"] = json!({ "thread": Q, "id": older });
+    let newer = fleet.decides("r-3", body.clone()).await;
+    let event = fleet.decided().remove(0).1;
+    assert_eq!(event["replaces"], body["replaces"]);
+    assert!(event["issue"].is_null());
+    let by = json!({ "thread": c, "id": newer });
+    assert_eq!(fleet.thread(Q).await["decisions"][0]["replaced_by"], by);
+    // One that is replaced is not replaced again, but by the thread's own newest.
+    let twice = fleet.owner_says("console", "r-4", body).await;
+    assert!(refusal(&twice).contains(&format!("replaced already, by {c}/{newer}")));
+    let mut own = decide(Q, "Neither.");
+    own["replaces"] = by;
+    fleet.decides("r-5", own).await;
+    assert_eq!(fleet.decided()[1].1["issue"], "demo#12");
+    let text = fleet.show(&["show", &c]).await.unwrap().text;
+    assert!(
+        text.contains(&format!("[replaces {Q}/{older}] [replaced by {Q}/d-")),
+        "{text}"
+    );
+}
+
+/// The hub goes away before each write of a correction, or of a decision that replaces
+/// another, and the process ends: at its start the unit finishes it, each step once.
+#[tokio::test]
+async fn a_stopped_unit_finishes_a_decision() {
+    let (q, pending) = (format!("doc.owner.thread.{Q}"), "doc.owner.pending.r-3");
+    // Counted from the request on.
+    let cuts = [
+        ("plan", pending, 1),
+        ("record", "", 0),
+        ("the older one's mark", q.as_str(), 0),
+        ("event", "evt.owner.decided", 0),
+        ("place", "", 1),
+        ("the end", pending, 2),
+    ];
+    for replaces in [true, false] {
+        for (step, name, after) in cuts {
+            if !replaces && name == q {
+                continue;
+            }
+            let fleet = Fleet::new().await;
+            let mut up = fleet.start().await;
+            fleet.question(&mut up).await;
+            let older = fleet.decides("r-1", accept(Q)).await;
+            let mut first = start("The wording again");
+            first["issue"] = json!("demo#12");
+            let c = fleet.said("r-2", first).await;
+            let body = if replaces {
+                let mut body = decide(&c, "Keep it.");
+                body["replaces"] = json!({ "thread": Q, "id": older });
+                body
+            } else {
+                let d = fleet.decides("r-0", decide(&c, "Keep it.")).await;
+                correct(&c, &d, json!({ "issue": "other#3" }))
+            };
+            // Every event is read, so nothing but the request writes from here on.
+            fleet.check("h-1", "inputs").await;
+            let before = fleet.decided().len();
+            let own = format!("doc.owner.thread.{c}");
+            fleet
+                .bus
+                .cut(if name.is_empty() { &own } else { name }, after);
+            let reply = fleet.owner_says("console", "r-3", body).await;
+            assert_eq!(reply.state, State::Accepted, "{step}: {reply:?}");
+            up.stop().await.unwrap();
+            assert_eq!(fleet.pending().await.len(), 1, "{step}");
+
+            let _up = fleet.start().await;
+            assert!(fleet.pending().await.is_empty(), "{step}");
+            let events = fleet.decided();
+            assert_eq!(events.len(), before + 1, "{step}");
+            let event = &events[before].1;
+            let t = fleet.thread(&c).await;
+            assert_eq!(t["decisions"].as_array().unwrap().len(), 1, "{step}");
+            assert_eq!(
+                t["messages"].as_array().unwrap().len(),
+                3 - usize::from(replaces)
+            );
+            if replaces {
+                let by = json!({ "thread": c, "id": event["id"] });
+                let older = &fleet.thread(Q).await["decisions"][0];
+                assert_eq!(older["replaced_by"], by, "{step}");
+            } else {
+                assert_eq!(
+                    (&event["issue"], &event["was_issue"]),
+                    (&json!("other#3"), &json!("demo#12")),
+                    "{step}"
+                );
+            }
+        }
+    }
+}
+
+/// A change of the rules that names a thread is on it, once; one that names none, or a
+/// thread that is not here, is on none.
+#[tokio::test]
+async fn a_change_of_the_rules_stands_on_its_thread() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let one = rule(Q, json!(["fleet.open_prs.demo"]));
+    fleet
+        .rule_changed(&mut up, "rules-rev-45", one.clone())
+        .await;
+    let held = rule(Q, json!(["dispatch_hold.7"]));
+    fleet.rule_changed(&mut up, "rules-rev-46", held).await;
+    let many = rule(Q, json!(["dispatch_hold", "fleet"]));
+    fleet.rule_changed(&mut up, "rules-rev-47", many).await;
+    let at = "20261218T182000Z";
+    let changes = json!([
+        { "id": "rules-rev-45", "at": at, "kind": "rule", "what": "demo may have 6",
+            "by": "command", "key": "fleet.open_prs.demo", "revision": 45 },
+        { "id": "rules-rev-46", "at": at, "kind": "hold", "what": "demo may have 6",
+            "by": "command", "key": "dispatch_hold.7", "revision": 45 },
+        { "id": "rules-rev-47", "at": at, "kind": "rule",
+            "what": "demo may have 6 (dispatch_hold, fleet)", "by": "command", "revision": 45 },
+    ]);
+    let t = fleet.thread(Q).await;
+    assert_eq!(t["changes"], changes);
+
+    let mut none = one.clone();
+    none.as_object_mut().unwrap().remove("thread");
+    fleet.rule_changed(&mut up, "rules-rev-48", none).await;
+    for (id, thread) in [
+        ("rules-rev-49", "q-ffffffff"),
+        ("rules-rev-50", "the owner"),
+    ] {
+        fleet
+            .rule_changed(&mut up, id, rule(thread, json!(["fleet"])))
+            .await;
+    }
+    // The first one is given again.
+    let stored = fleet.bus.stored();
+    let again = stored
+        .iter()
+        .find_map(|m| m.decode().ok().filter(|m| m.env.id == "rules-rev-45"));
+    let limits = Live::default().refresh().limits();
+    store::rules_changed(fleet.owner().as_ref(), &again.unwrap(), &limits)
+        .await
+        .unwrap();
+    assert_eq!(fleet.thread(Q).await, t);
+    let text = fleet.show(&["show", Q]).await.unwrap().text;
+    let line = "18 Dec 18:20, by command: demo may have 6 (fleet.open_prs.demo, revision 45)";
+    assert!(text.contains(line), "{text}");
+}
+
+/// A record at its bound gives its decisions and changes back whole, and one that it has
+/// dropped is corrected, struck and replaced as any other.
+#[tokio::test]
+async fn every_decision_and_change_is_kept() {
+    let fleet = Fleet::new().await;
+    let tuning = hgl_ai_owner::settings::Tuning {
+        decisions_kept: 2,
+        changes_kept: 2,
+        ..Default::default()
+    };
+    let started = service::start(fleet.owner(), Arc::new(Live::fixed(tuning))).await;
+    let mut up = started.unwrap();
+    fleet.question(&mut up).await;
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        fleet.clock.advance(Duration::minutes(1));
+        ids.push(
+            fleet
+                .decides(&format!("r-{n}"), decide(Q, &format!("Line {n}")))
+                .await,
+        );
+        let change = rule(
+            Q,
+            json!([format!("fleet.k{}", ["a", "b", "c", "d", "e"][n])]),
+        );
+        fleet
+            .rule_changed(&mut up, &format!("rules-rev-{n}"), change)
+            .await;
+    }
+    let kept = |t: &Value, field: &str| -> Vec<String> {
+        let rows = t[field].as_array().unwrap().iter();
+        rows.map(|r| r["id"].as_str().unwrap().to_owned()).collect()
+    };
+    let t = fleet.thread(Q).await;
+    assert_eq!(kept(&t, "decisions"), ids[3..]);
+    assert_eq!(kept(&t, "changes"), ["rules-rev-3", "rules-rev-4"]);
+    assert_eq!(t["cut"], true);
+
+    // Each is brought back, changed, and dropped again by the next ones.
+    for round in ["Once", "Twice"] {
+        let line = json!({ "line": round });
+        fleet
+            .decides(&format!("c-{round}"), correct(Q, &ids[0], line))
+            .await;
+    }
+    assert_eq!(
+        kept(&fleet.thread(Q).await, "decisions"),
+        [ids[4].as_str(), &ids[0]]
+    );
+    fleet.decides("s-1", strike(Q, &ids[1])).await;
+    let mut newer = decide(Q, "Line 5");
+    newer["replaces"] = json!({ "thread": Q, "id": ids[2] });
+    ids.push(fleet.decides("r-5", newer).await);
+    assert_eq!(
+        kept(&fleet.thread(Q).await, "decisions"),
+        [ids[5].as_str(), &ids[2]]
+    );
+    // A change that the record has dropped is known too.
+    let stored = fleet.bus.stored();
+    let old = stored
+        .iter()
+        .find_map(|m| m.decode().ok().filter(|m| m.env.id == "rules-rev-0"));
+    let before = fleet.thread(Q).await;
+    let limits = tuning.limits();
+    store::rules_changed(fleet.owner().as_ref(), &old.unwrap(), &limits)
+        .await
+        .unwrap();
+    assert_eq!(fleet.thread(Q).await, before);
+
+    let full = fleet.show(&["show", Q]).await.unwrap().value;
+    assert_eq!(kept(&full, "decisions"), ids);
+    let rows = full["decisions"].as_array().unwrap();
+    let lines: Vec<_> = rows.iter().map(|d| d["line"].as_str().unwrap()).collect();
+    assert_eq!(
+        lines,
+        ["Twice", "Line 1", "Line 2", "Line 3", "Line 4", "Line 5"]
+    );
+    assert!(rows[1]["struck_at"].is_string() && rows[2]["replaced_by"]["id"] == ids[5]);
+    let changes: Vec<_> = (0..5).map(|n| format!("rules-rev-{n}")).collect();
+    assert_eq!(kept(&full, "changes"), changes);
+    assert!(full["cut"].is_null());
+}
+
+/// The owner's message that a decision rests on is in its event whole where the record has
+/// shortened it, and as much of it as an event holds where it is larger.
+#[tokio::test]
+async fn a_decision_quotes_the_whole_message() {
+    let fleet = Fleet::new().await;
+    let mut up = fleet.start().await;
+    fleet.question(&mut up).await;
+    let long = format!("{}END", "w".repeat(200 << 10));
+    fleet.said("r-1", say(Q, &long)).await;
+    // Two bytes each, encoded: its own note just holds it.
+    let huge = "\"".repeat(MAX_MESSAGE_BYTES / 2 - 3000);
+    fleet.said("r-2", say(Q, &huge)).await;
+    for (id, message) in [("r-3", "r-1"), ("r-4", "r-2")] {
+        let mut body = decide(Q, "So be it.");
+        body["message"] = json!(message);
+        fleet.decides(id, body).await;
+    }
+    let events = fleet.decided();
+    assert_eq!(events[0].1["message"]["text"], long);
+    let text = events[1].1["message"]["text"].as_str().unwrap();
+    assert!(
+        text.len() > huge.len() / 2 && text.contains("shortened"),
+        "{}",
+        text.len()
+    );
 }

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use async_nats::jetstream::{
@@ -448,12 +448,56 @@ pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
         .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
 }
 
+/// The seconds that a hub may keep a reply. The most is what the kit's layout gives it,
+/// and what it knew a request for before this was a setting.
+pub const REPLY_AGES: std::ops::RangeInclusive<u32> = 600..=DUPLICATE_WINDOW.as_secs() as u32;
+
+/// What a new hub gets.
+pub const REPLY_AGE: Duration = Duration::from_secs(7200);
+
+/// How long `REPLY` keeps a reply. `REQ` knows a request asked again for the same time: one
+/// whose reply is gone is then a new request, and its unit answers what it did.
+#[derive(Clone, Copy)]
+pub enum ReplyAge {
+    /// Leave it as it is.
+    Keep,
+    Set(Duration),
+    /// Refuse any other.
+    Is(Duration),
+}
+
+fn reply_age_ok(age: Duration) -> bool {
+    age.subsec_nanos() == 0
+        && u32::try_from(age.as_secs()).is_ok_and(|age| REPLY_AGES.contains(&age))
+}
+
+/// The hub takes both changes while it runs. `REQ` must never know a request for longer
+/// than its reply is kept, also between the two writes.
+async fn set_reply_age(js: &jetstream::Context, age: Duration) -> Result<()> {
+    let mut reply = js.get_stream(REPLIES).await?.cached_info().config.clone();
+    let mut req = js.get_stream(REQUESTS).await?.cached_info().config.clone();
+    let shorter = age < reply.max_age;
+    let same = reply.max_age == age && reply.duplicate_window == age;
+    (reply.max_age, reply.duplicate_window) = (age, age);
+    let mut changes = vec![(reply, same)];
+    let same = req.duplicate_window == age;
+    req.duplicate_window = age;
+    changes.insert(if shorter { 0 } else { 1 }, (req, same));
+    for (config, same) in changes {
+        if !same {
+            js.update_stream(&config)
+                .await
+                .with_context(|| format!("cannot set reply_age_seconds on {}", config.name))?;
+        }
+    }
+    Ok(())
+}
+
 fn stream_limits(cfg: &Config) -> bool {
     cfg.storage == StorageType::File
         && cfg.max_messages == -1
         && cfg.max_bytes == -1
         && cfg.max_message_size == (nats::MAX_MESSAGE_BYTES + (64 << 10)) as i32
-        && cfg.duplicate_window == DUPLICATE_WINDOW
         && cfg.discard == DiscardPolicy::Old
         && !cfg.no_ack
         && !cfg.sealed
@@ -519,7 +563,8 @@ pub async fn provision(
     js: &jetstream::Context,
     layout: &Layout,
     missing: Missing<'_>,
-) -> Result<()> {
+    age: ReplyAge,
+) -> Result<Duration> {
     if matches!(missing, Missing::Create) {
         let mut made = 0;
         layout
@@ -527,6 +572,9 @@ pub async fn provision(
             .await
             .map_err(anyhow::Error::msg)?;
         report!("layout applied, {made} created");
+    }
+    if let ReplyAge::Set(age) = age {
+        set_reply_age(js, age).await?;
     }
     for row in &layout.streams {
         let stream = js.get_stream(&row.name).await?;
@@ -537,6 +585,7 @@ pub async fn provision(
                 && cfg.max_messages_per_subject == -1
                 && cfg.allow_direct
                 && cfg.subjects == row.subjects
+                && cfg.duplicate_window == DUPLICATE_WINDOW
                 && cfg.max_age == MAX_AGE,
             "common stream drift"
         );
@@ -548,19 +597,32 @@ pub async fn provision(
             && cfg.max_messages_per_subject == -1
             && cfg.retention == RetentionPolicy::WorkQueue
             && cfg.max_age.is_zero()
+            && reply_age_ok(cfg.duplicate_window)
             && cfg.subjects == ["req.>", "_req.>"],
         "request stream drift"
     );
+    let known = cfg.duplicate_window;
     let reply = js.get_stream(REPLIES).await?;
     let cfg = &reply.cached_info().config;
     ensure!(
         stream_limits(cfg)
             && cfg.retention == RetentionPolicy::Limits
             && cfg.max_messages_per_subject == 1
-            && cfg.max_age == DUPLICATE_WINDOW
+            && reply_age_ok(cfg.max_age)
+            && cfg.duplicate_window == cfg.max_age
             && cfg.subjects == [format!("{}.>", nats::REPLY_PREFIX)],
         "reply stream drift"
     );
+    let kept = cfg.max_age;
+    if let ReplyAge::Set(age) | ReplyAge::Is(age) = age {
+        ensure!(
+            kept == age && known == age,
+            "the hub keeps a reply {} s and knows a request {} s, the profile says {} s (reply_age_seconds): run install apply",
+            kept.as_secs(),
+            known.as_secs(),
+            age.as_secs()
+        );
+    }
     let mut to_make = vec![];
     for u in layout.units.iter().filter(|u| u.identity.is_some()) {
         if let Missing::Allow(new) | Missing::Add(new) = &missing
@@ -583,7 +645,7 @@ pub async fn provision(
         }
     }
     report!("stream and bucket layout verified");
-    Ok(())
+    Ok(kept)
 }
 
 pub fn endpoint(text: &str) -> Result<String> {

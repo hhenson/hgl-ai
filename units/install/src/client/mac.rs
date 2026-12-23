@@ -520,7 +520,7 @@ fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
 }
 
 #[cfg(test)]
-mod home {
+pub(super) mod home {
     use super::*;
     use hgl_ai_kit::testing::hub_process::OwnedDir;
 
@@ -912,7 +912,7 @@ echo confined
         }
         let text = fs::read_to_string(home.join("host.toml"))?;
         assert!(
-            !text.contains("[bridge") && !text.contains(".cred"),
+            !text.contains("[bridge") && !text.contains(".cred") && !text.contains("hub_store"),
             "{text}"
         );
         for (app, root) in [("builder", "build"), ("tester", "test")] {
