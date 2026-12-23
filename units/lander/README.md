@@ -90,6 +90,35 @@ event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
+### A followed repository
+
+`followed = true` of a repository in the landing settings (#3109, #3111) says that another
+lander lands there. This one has no right on its `main`. The line is read at each look, at
+each ask and override, and at both checks of an attempt.
+
+- It only fetches from the forge. It sends no push: no mark, no question to the receiver and
+  no staged merge. A land ask and an override (`merge`, `drop`) are refused.
+- Each merge into `main` that `evt.forge.pr` tells of is recorded once as
+  `evt.lander.landed` with the mark `followed`. `doc.lander.follow.<repo>` has the place up
+  to which that is done. It is saved after the event, whose ID is of the merge.
+- `units` has each `units/<unit>/` that the merge touched and that has a `unit.toml` after
+  it. Its platforms are the `verdicts` of its row. Without a row they are those of its
+  `unit.toml`, and where the repository has `verdicts`, only the ones named there. Set
+  one of the two if a `unit.toml` names a platform that has no builder. A refresh of the
+  kit's dependencies names no unit, as after a landing by the rules.
+- `previous_main` is there for a merge commit of the head. After a squash, a rebase or a
+  fast-forward it is not known. The units are then those of all that came since the last
+  recorded merge. The first merge recorded has none before it: its last commit alone counts.
+- A merge that git does not show on `main` waits, with those after it, and the health check
+  `landing` names it.
+- **The line is set on a served repository.** Merges count from the first look that finds
+  it. Open asks stay, and nothing judges them until the line is out again. A push of this
+  lander that is not settled then has to be settled first: take the line out until it is.
+- **The line is taken out.** The place is deleted, and the repository is served from the next
+  look.
+- Settings that cannot be read leave a served repository served, where nothing can land
+  without them. Else nothing is done until they can be read.
+
 ### A loss
 
 A part of EVT can be gone for good (#3257, `src/loss.rs`): places that were never
@@ -546,6 +575,9 @@ and the gate request. Each write of a refusal fails in turn. Interrupted
 evidence writes are unit tests of `history.rs`. `loss.rs` has the changes that land
 past a loss and those that wait.
 
+`follow.rs` has a followed repository: a merge recorded once, over a restart and each write
+that fails, and asks, overrides and a line set in the middle of an attempt that move nothing.
+
 `tests/integration/matrix.rs` does so for the kit and the contracts, with three units on two
 systems. `checks.sh` plays `hgl-ai-checks`. One result is withheld, one is of another
 recipe, main moves, an inventory does not fit, and the designer's read is late.
@@ -610,8 +642,10 @@ both refs before the next holder reconciles the missed push.
   does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
-- Not done: `land check`, `evt.lander.landed` for a merge made by hand
-  and repositories that follow another (#3111).
+- Not done: `land check`, and `evt.lander.landed` for a merge made by hand on a served
+  repository.
+- A merge on a followed repository whose event is gone from EVT before the lander read it is
+  not recorded. The log names the places.
 - Paths outside configured prefixes currently contribute tier 2 (#2924).
   Recorded origins, new sensitive files and `tier3_new_exceptions` still need
   the rest of v2's path checks (#2929). A tier 2 waiver can be wrong for those files.

@@ -5,6 +5,7 @@ mod closing;
 mod contract_read;
 pub mod count;
 pub mod evidence;
+mod follow;
 pub mod git;
 pub mod history;
 mod hygiene;

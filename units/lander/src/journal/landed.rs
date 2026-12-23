@@ -5,11 +5,15 @@ use hgl_ai_kit::{Draft, hub::Seat};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// The id of the event of a merge, whoever made it.
+pub(crate) fn landed_id(repo: &str, pr: u64, merge: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(format!("{repo}\0{pr}\0{merge}")));
+    format!("merged-{}", &digest[..24])
+}
+
 impl Record {
     pub fn landed_id(&self) -> String {
-        let key = format!("{}\0{}\0{}", self.ask.repo, self.ask.pr, self.staged.merge);
-        let digest = format!("{:x}", Sha256::digest(key));
-        format!("merged-{}", &digest[..24])
+        landed_id(&self.ask.repo, self.ask.pr, &self.staged.merge)
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {

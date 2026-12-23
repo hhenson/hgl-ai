@@ -146,6 +146,7 @@ mod gate;
 mod landed;
 pub use gate::{Asked, Gate, Work, Works};
 pub(crate) use gate::{current_visit, platforms};
+pub(crate) use landed::landed_id;
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 

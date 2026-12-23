@@ -141,6 +141,52 @@ fn defaults(file: &Value, repo: &str) -> BTreeSet<String> {
     names.map(|name| platform(name).to_owned()).collect()
 }
 
+/// The units that a merge by another lander touched and left in the tree, each
+/// with the platforms of its gate: those of the owner's row. A followed
+/// repository needs no rows. Then they are those of the manifest, and of them only
+/// the ones that the repository's own `verdicts` name, where it has any.
+pub(crate) async fn touched(
+    ws: &GitWorkspace,
+    file: &Value,
+    repo: &str,
+    merge: &str,
+    paths: &BTreeSet<String>,
+) -> Result<Vec<GateUnit>> {
+    let units: Vec<String> = plan::units(paths).into_iter().collect();
+    let files: Vec<_> = units
+        .iter()
+        .map(|unit| format!("{merge}:units/{unit}/unit.toml"))
+        .collect();
+    let texts = ws.texts(&files).await?;
+    let (rows, defaults) = (plan::rows(file, repo), defaults(file, repo));
+    let mut found = Vec::new();
+    for (unit, text) in units.into_iter().zip(texts) {
+        let Some(text) = text else { continue };
+        let platforms: BTreeSet<String> = match rows[unit.as_str()]["verdicts"].as_array() {
+            Some(row) => row
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+            None => match manifest(&unit, Some(&text)) {
+                Ok(named) => named
+                    .into_iter()
+                    .filter(|p| defaults.is_empty() || defaults.contains(p))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(repo, why = %e, "a unit of a merge is not recorded");
+                    continue;
+                }
+            },
+        };
+        if !platforms.is_empty() {
+            let platforms = platforms.into_iter().collect();
+            found.push(GateUnit { unit, platforms });
+        }
+    }
+    Ok(found)
+}
+
 /// A row too short for its target would prove less than the change needs.
 fn covers<'a>(row: &GateUnit, needed: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let lacks = |platform: &&str| !row.platforms.iter().any(|p| p == platform);
