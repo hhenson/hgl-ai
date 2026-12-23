@@ -1052,9 +1052,9 @@ before answering the kit, including after a transient publish failure.
 
 Truncated bodies keep the longest UTF-8 prefix within the decoded and
 encoded limits and `cut` records the original byte length. For bodies of
-262144 bytes or less that overflow only after escaping, v1 disallows
-`cut`. The adaptor warns and omits that optional text. Oversized required
-data gets HTTP 413.
+262144 bytes or less that overflow only after escaping, the event has
+`wire_cut` in place of `body` and `cut`: the longest `prefix` that fits, and
+the body's length as `original_bytes`. Oversized required data gets HTTP 413.
 Invalid old pending records are kept in `doc.forge.rejected.*` for inspection.
 
 ## Blocking review threads

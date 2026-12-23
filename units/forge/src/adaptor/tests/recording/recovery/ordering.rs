@@ -705,6 +705,89 @@ async fn escaped_text_keeps_the_longest_wire_prefix_and_original_byte_length() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn text_too_large_only_by_its_escapes_is_a_wire_cut_in_each_event() {
+    let mixed = format!(
+        "{}{}",
+        "\u{1}".repeat(170_000),
+        "é\t\"\\\u{1}".repeat(5_000)
+    );
+    for original in [mixed, "\u{1}".repeat(262_144)] {
+        let (bus, _) = MemoryHub::scripted();
+        let mut row = issue(12);
+        row["title"] = json!("t".repeat(1025));
+        row["body"] = json!(&original);
+        let comment = json!({"id":4,"body":original,"created_at":DATE,"updated_at":DATE});
+        let path = "repos/Owner/alpha/issues/comments/4";
+        let ingress = scripted(
+            &bus,
+            Scripted::new(API)
+                .ok(PR, &pr().to_string())
+                .ok(ISSUE, &row.to_string())
+                .ok(path, &comment.to_string()),
+        );
+        for (header, payload) in [
+            ("issues", json!({"action":"opened","issue":issue(12)})),
+            ("issues", json!({"action":"edited","issue":issue(12)})),
+            (
+                "issue_comment",
+                json!({"action":"created","issue":issue(12),"comment":{"id":4}}),
+            ),
+            (
+                "issue_comment",
+                json!({"action":"edited","issue":issue(12),"comment":{"id":4}}),
+            ),
+            (
+                "pull_request_approved",
+                json!({"action":"reviewed","pull_request":pr(),"sender":{"id":2},
+                "review":{"id":8,"type":"pull_request_review_approved","commit_id":HEAD,"content":original}}),
+            ),
+        ] {
+            delivery(&ingress, signed(header, payload)).await.unwrap();
+        }
+        let dir = contracts();
+        let mut kinds = Vec::new();
+        for event in bus.stored() {
+            let mut message = event.decode().unwrap();
+            let kind = message.body["kind"].as_str().unwrap().to_owned();
+            if kind == "issue-labelled" {
+                continue;
+            }
+            let errors = contract::check(
+                &[dir.path().to_owned()],
+                &format!("{}.v1", message.env.kind),
+                &message.to_json(),
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(message.body.get("body").is_none(), "{kind}");
+            assert!(message.body.get("cut").is_none(), "{kind}");
+            if kind.starts_with("issue") {
+                assert_eq!(message.body["title_cut"], 1025);
+            }
+            assert_eq!(message.body["wire_cut"]["original_bytes"], original.len());
+            let prefix = message.body["wire_cut"]["prefix"].as_str().unwrap();
+            assert!(!prefix.is_empty() && prefix.len() < original.len());
+            assert!(original.starts_with(prefix));
+            assert!(event.bytes.len() <= MAX_MESSAGE_BYTES);
+            // One more character does not fit.
+            let next = original[prefix.len()..].chars().next().unwrap();
+            message.body["wire_cut"]["prefix"] = json!(format!("{prefix}{next}"));
+            assert!(message.encode().len() > MAX_MESSAGE_BYTES);
+            kinds.push(kind);
+        }
+        assert_eq!(
+            kinds,
+            [
+                "issue-opened",
+                "issue-edited",
+                "comment-created",
+                "comment-edited",
+                "review"
+            ]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn first_closed_observation_uses_the_pull_ref_even_if_the_branch_moved() {
     for merged in [false, true] {
         let mut row = closed_pr(C, DATE);
