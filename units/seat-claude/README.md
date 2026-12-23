@@ -27,9 +27,10 @@ The shared half lives in `kit/src/adaptor/` (`hgl_ai_kit::adaptor`, #2604).
 | `program` | `claude` on `PATH` | |
 | `host` | the host name | a usage record's `host` |
 | `max_line` | 16 MiB | the longest line of the CLI's output kept |
-| `usage_timeout` | `2m` | one usage or version probe, or one renewal |
+| `usage_timeout` | `2m` | one usage or version probe, one renewal, or one question for its account |
 | `renew_before` | `30m` | how long before its end a login's sign-in is renewed, at most `4h` |
 | `usage_every` | `15m` | the bridge's `usage_every_s`: set both |
+| `keep_transcripts` | `14d` | how long the transcript of an ended task is kept |
 
 Each command reads the file afresh. `renew_before` is at least `usage_every`,
 `usage_timeout` and 5 minutes together (22m), or no reading of the bridge comes before a
@@ -41,6 +42,21 @@ A binding's directory, `where`'s answer, is `<login>/sessions/<seat parts>.<numb
 It is the CLI's `CLAUDE_CONFIG_DIR` for that binding's runs and holds a copy of the
 login's saved credentials, so a binding signs in as its login and holds no other binding's
 session.
+
+## The transcript of an ended task
+
+`forget` moves the CLI's `projects/` of the binding to
+`<login>/sessions/.ended/<seat parts>.<number>.<end, UTC>/` and deletes the rest, the copy
+of the sign-in too (hgl-ai#3765). A person reads the `.jsonl` files there. No run continues
+them, and links that a worker left among them are gone.
+
+- `forget`, `where` and `usage` delete what ended `keep_transcripts` ago or longer. The
+  bridge calls `usage` for each login every 15m. A new time holds for what is there already;
+  `0d` keeps nothing.
+- With a bad value the last good one stays in force (`<logins>/.keep_transcripts`), and
+  `health` shows both.
+- An earlier version refuses the key and deletes none of these: before a roll back, take the
+  key out of the host file and remove `sessions/.ended/`.
 
 ## One sign-in for a login's bindings
 
@@ -66,8 +82,22 @@ until a command outside does the rest (hgl-ai#3797, `src/claude/renewal.rs`).
   are not tried again. A login with no `.credentials.json` is signed out, and no copy
   changes that. One whose file is cleared, empty or cut off is signed in from a binding.
 - `seat-claude login` gives the new sign-in to every binding, whatever it holds.
-- Not closed: a worker that has a sign-in of another account, good at the vendor, can sign
-  the login in as that account. `seat-claude login` repairs it.
+- A login is bound to the account of its sign-in (hgl-ai#3835): `.renewal.account` in its
+  directory, which no worker can write, holds a fingerprint of the vendor's two ids
+  (`organizationUuid`, `accountUuid`).
+  - What the vendor renewed of an offer must name that account. Another one is refused, the
+    offer is overwritten, and a warning says so without a name. The login's own renewal is
+    not checked: no worker can write that file.
+  - The name is the vendor's answer to `claude -p /usage` in `<login>/renewal.offer`, which
+    the CLI writes to `.claude.json` (`oauthAccount`). `claude auth status` there names
+    nobody: it only reads that file (2.1.354).
+  - With no name the renewed sign-in stays in `renewal.offer`, neither taken nor lost, and
+    each command asks again. Until then no other offer is renewed. It goes once the login
+    has a newer one.
+  - A login without a record is bound, with a warning, to the account it has at the first
+    command. If that is the wrong one, `seat-claude login` repairs it.
+  - `seat-claude login` binds the login anew, also to another account. Do not sign in with
+    `claude auth login` in its directory: the record would stay the old account's.
 
 Roll back to a version before hgl-ai#3804, whose bindings need links, in this order:
 
@@ -77,7 +107,7 @@ Roll back to a version before hgl-ai#3804, whose bindings need links, in this or
    `for c in sessions/*/.credentials.json; do cmp -s .credentials.json "$c" && rm "$c"; done`
    A copy that is left holds a sign-in that the login has not: go back to 2.
 4. Remove `sessions/*/.credentials.json.hgl`, `.credentials.json.hgl`, `renewal/`,
-   `.renewal.lock` and `.renewal.refused` there, and `renew_before` and `usage_every` from
+   `renewal.offer/`, `.renewal.account`, `.renewal.lock` and `.renewal.refused` there, and `renew_before` and `usage_every` from
    the host file: an earlier version refuses a key it does not know.
 5. Install the earlier version and start the bridge. Its `where` makes each link.
 

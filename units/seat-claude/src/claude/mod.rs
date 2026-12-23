@@ -109,6 +109,62 @@ pub struct Settings {
     pub renew_before: Option<serde_json::Value>,
     /// The bridge's `usage_every_s`, where that is not its default (`15m`).
     pub usage_every: Option<serde_json::Value>,
+    /// How long the transcript of an ended task is kept (`14d`; hgl-ai#3765). Any value is
+    /// read, as for `renew_before` ([`Kept`]).
+    pub keep_transcripts: Option<serde_json::Value>,
+}
+
+/// How long the transcript of an ended task is kept. A bad value must not delete what the
+/// last good one keeps, and each command is a process of its own, so that one is in a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub time: Duration,
+    /// Why the value in force is not the one written.
+    pub bad: Option<String>,
+    last_good: PathBuf,
+}
+
+const KEEP_TRANSCRIPTS: Duration = Duration::from_secs(14 * 86_400);
+
+impl Kept {
+    fn of(written: &Option<serde_json::Value>, logins: &std::path::Path) -> Self {
+        // No account's name begins with a dot.
+        let last_good = logins.join(".keep_transcripts");
+        let read = |s: &str| hgl_ai_kit::settings::parse_duration(s);
+        let (time, bad) = match written {
+            None => (KEEP_TRANSCRIPTS, None),
+            Some(v) => match v.as_str().and_then(read) {
+                Some(time) => (time, None),
+                None => {
+                    let last = std::fs::read_to_string(&last_good).ok();
+                    (
+                        last.and_then(|s| read(&s)).unwrap_or(KEEP_TRANSCRIPTS),
+                        Some(format!("keep_transcripts is not a duration (`14d`): {v}")),
+                    )
+                }
+            },
+        };
+        Kept {
+            time,
+            bad,
+            last_good,
+        }
+    }
+
+    /// Note a good value that comes into force.
+    pub fn note(&self) -> std::io::Result<()> {
+        let text = format!("{}s", self.time.as_secs());
+        if self.bad.is_some()
+            || std::fs::read_to_string(&self.last_good).is_ok_and(|last| last == text)
+        {
+            return Ok(());
+        }
+        let part = self
+            .last_good
+            .with_extension(format!("{}", std::process::id()));
+        std::fs::write(&part, text)?;
+        std::fs::rename(part, &self.last_good)
+    }
 }
 
 /// How often the bridge reads each login's usage, which renews it in time: the default of
@@ -187,6 +243,7 @@ pub struct Config {
     pub renew_before_least: Duration,
     /// Why a value in force is not the one written.
     pub renew_before_bad: Option<String>,
+    pub keep_transcripts: Kept,
 }
 
 impl Config {
@@ -219,6 +276,7 @@ impl Config {
             None => Duration::from_secs(120),
         };
         let renewal = Renewal::of(s, usage_timeout);
+        let keep_transcripts = Kept::of(&s.keep_transcripts, &logins);
         let mut limits = Limits::default();
         if let Some(n) = s.max_line {
             limits.max_line = n;
@@ -248,6 +306,7 @@ impl Config {
             renew_before: renewal.before,
             renew_before_least: renewal.least,
             renew_before_bad: renewal.bad,
+            keep_transcripts,
         })
     }
 
@@ -379,6 +438,37 @@ mod tests {
             version_of("2.1.0-beta.1 (Claude Code)").as_deref(),
             Some("2.1.0-beta.1")
         );
+    }
+
+    /// hgl-ai#3765: a slip in the setting deletes nothing that the value before it keeps.
+    #[test]
+    fn a_bad_time_for_transcripts_keeps_the_last_good_one() {
+        let d = tempfile::tempdir().unwrap();
+        let host = d.path().join("host.toml");
+        let read = |line: &str| {
+            let logins = d.path().display();
+            let text = format!("[seat-claude]\nlogins = \"{logins}\"\n{line}\n");
+            std::fs::write(&host, text).unwrap();
+            let kept = Config::load(&host, &Ctx::default())
+                .unwrap()
+                .keep_transcripts;
+            kept.note().unwrap();
+            (kept.time.as_secs() / 86_400, kept.bad.is_some())
+        };
+        for (line, days, bad) in [
+            ("keep_transcripts = \"soon\"", 14, true),
+            ("keep_transcripts = \"90d\"", 90, false),
+            ("keep_transcripts = \"90 days\"", 90, true),
+            ("keep_transcripts = 3", 90, true),
+            ("keep_transcripts = \"48h\"", 2, false),
+            ("keep_transcripts = \"\"", 2, true),
+            // Left out, the default is the value in force.
+            ("", 14, false),
+            ("keep_transcripts = \"-1d\"", 14, true),
+            ("keep_transcripts = \"0d\"", 0, false),
+        ] {
+            assert_eq!(read(line), (days, bad), "{line}");
+        }
     }
 
     #[test]

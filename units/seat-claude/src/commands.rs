@@ -422,8 +422,10 @@ fn usage_of(cfg: &Config, account: &str) -> anyhow::Result<Value> {
         dir: &login,
         timeout: cfg.usage_timeout,
     };
-    // The bridge calls this at its own interval, which renews an idle account's login too.
+    // The bridge calls this at its own interval, which renews an idle account's login too,
+    // and deletes the transcripts whose time is up.
     settle(cfg, &login)?;
+    expire(cfg, &login);
     let got = runtime(crate::claude::usage::collect(&src, &cfg.host, account))?;
     match got {
         Ok(record) => Ok(serde_json::to_value(record)?),
@@ -441,6 +443,17 @@ fn settle(cfg: &Config, login: &Path) -> anyhow::Result<()> {
         tracing::warn!("the login's sign-in: {e}");
     }
     Ok(())
+}
+
+/// Delete the transcripts of ended tasks whose time is up; nothing waits for it.
+fn expire(cfg: &Config, login: &Path) {
+    let keep = &cfg.keep_transcripts;
+    let gone = keep
+        .note()
+        .and_then(|()| session::expire(login, keep.time, chrono::Utc::now()));
+    if let Err(e) = gone {
+        tracing::warn!("deleting the old transcripts: {e}");
+    }
 }
 
 fn export(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
@@ -560,6 +573,7 @@ fn where_(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
         .map_err(|e| refuse(None, format!("the binding's directory: {e}")))?;
     debug_assert_eq!(dir, binding_dir(&login, &b));
     settle(cfg, &login)?;
+    expire(cfg, &login);
     Ok(json!({ "dir": dir.to_string_lossy() }))
 }
 
@@ -575,8 +589,9 @@ fn forget(cfg: &Config, req: &Value) -> anyhow::Result<Value> {
             "the binding holds a newer sign-in, and the vendor did not answer for it",
         ));
     }
-    let forgotten =
-        session::forget(&login, &b).map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    let forgotten = session::forget(&login, &b, chrono::Utc::now())
+        .map_err(|e| refuse(None, format!("forgetting: {e}")))?;
+    expire(cfg, &login);
     Ok(json!({ "forgotten": forgotten }))
 }
 
@@ -624,6 +639,22 @@ fn checks(config: anyhow::Result<Config>) -> Vec<Check> {
             "renewal",
             format!("{renewed}: {bad}"),
             format!("correct renew_before and usage_every in [{UNIT}] of the host file"),
+        ),
+    });
+    let kept = &cfg.keep_transcripts;
+    let time = kept.time.as_secs();
+    let time = match time {
+        t if t % 86_400 == 0 => format!("{}d", t / 86_400),
+        t if t % 3600 == 0 => format!("{}h", t / 3600),
+        t => format!("{t}s"),
+    };
+    let time = format!("the transcript of an ended task is kept for {time}");
+    out.push(match &kept.bad {
+        None => Check::ok("transcripts", time),
+        Some(bad) => Check::warn(
+            "transcripts",
+            format!("{time}: {bad}"),
+            format!("correct keep_transcripts in [{UNIT}] of the host file"),
         ),
     });
     out.push(match std::fs::symlink_metadata(&cfg.logins.root) {

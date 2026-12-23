@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use chrono::Duration;
 use hgl_ai_kit::{
-    About, Answer, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock, Seat,
-    State,
+    About, Answer, Clock as _, Draft, Handled, Hub, HubError, Level, Reply, Running, ScriptedClock,
+    Seat, State,
     hub::{memory::MemoryHub, nats::MAX_MESSAGE_BYTES, relay::RelayHub},
     testing::relay::PlayedRelay,
 };
 use hgl_ai_owner::{
     command, service,
-    settings::Live,
+    settings::{Live, Tuning},
     store::{self, RULES},
     terminal::{Outbox, Words, check_caller},
 };
@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 #[path = "support/inputs.rs"]
 mod inputs;
 use inputs::CONTRACTS;
+#[path = "support/search.rs"]
+mod search;
 
 const Q: &str = "q-0123abcd";
 
@@ -91,7 +93,7 @@ impl Fleet {
     /// The owner may not write a note yet.
     async fn without_notes() -> Self {
         let (bus, clock) = MemoryHub::scripted();
-        for unit in ["common", "owner", "bridge", "rules"] {
+        for unit in ["common", "owner", "bridge", "rules", "state"] {
             let text = &CONTRACTS[&format!("{unit}/hub.toml")];
             let mut rights: Value = toml::from_str(text).unwrap();
             if unit == "owner" {
@@ -1640,7 +1642,11 @@ async fn words_wait_until_the_hub_is_back() {
         fleet.bus.until(|h| !h.stored().is_empty()).await;
         fleet.clock.advance(Duration::seconds(31));
     });
-    let why = format!("{:#}", sent.unwrap_err());
+    let sent = sent.unwrap_err();
+    // A caller that has the words too need not send them again.
+    let result = sent.downcast_ref::<hgl_ai_kit::command::WithValue>();
+    assert_eq!(result.unwrap().value["kept"], true);
+    let why = format!("{sent:#}");
     assert!(why.contains("not recorded yet, kept in") && why.contains("no answer to"));
     assert!(!why.contains('\n'), "{why}");
     let (level, detail) = (outbox.check().level, outbox.check().detail);
@@ -1692,6 +1698,10 @@ async fn words_that_do_not_go_are_named() {
     let id = keep(2, "Done.").unwrap();
     fleet.sends(&outbox, &id).await.unwrap();
     assert_eq!(waiting(&dir.path().join("terminal")), 1);
+
+    // Words that another call has sent meanwhile are no failure.
+    let shown = fleet.sends(&outbox, &id).await.unwrap();
+    assert!(shown.contains("another call has sent"), "{shown}");
 
     // At the bound the new words are refused, and the ones that wait stay.
     let full = outbox.keep(words(&["--of", "owner"], "More."), at(3), 20);
