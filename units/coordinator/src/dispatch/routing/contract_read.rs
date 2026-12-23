@@ -350,6 +350,7 @@ fn request(
         supersedes,
         bind: false,
         sent: false,
+        again: None,
     };
     let (repo, issue) = (&task.repo, task.issue);
     order.intent.text = Some(format!(

@@ -684,7 +684,7 @@ pub(crate) struct Step {
     pub choice: Result<Recommendation, String>,
 }
 
-/// The request of an operator's step, `override step TASK assign`.
+/// The request of an operator's step, `override step TASK assign` or `review`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AskedBy {
     pub request: String,
