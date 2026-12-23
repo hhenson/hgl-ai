@@ -13,7 +13,7 @@ async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Re
     let made = own.stream_state("evt.>").await?.created;
     let seats = own.stream_state(loss::SEATS).await?.created;
     let two = |seats| Lost {
-        ranges: vec![2..=2],
+        ranges: std::iter::once(2..=2).collect(),
         remade: None,
         seats,
     };

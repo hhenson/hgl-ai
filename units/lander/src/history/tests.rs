@@ -319,7 +319,7 @@ async fn the_time_of_the_seat_documents_speaks_only_for_a_later_loss() {
         h.take(&all[0], BIG).await.unwrap();
         h.take(&all[4], BIG).await.unwrap();
         let lost = h.lost().unwrap();
-        assert_eq!(lost.ranges, [2..=4]);
+        assert_eq!(lost.ranges, Vec::from_iter([(2, 4)].map(|(a, b)| a..=b)));
         assert_eq!(lost.seats.is_some(), early);
         // Neither a restart nor another EVT makes up for it.
         assert_eq!(load(&hub).await.lost(), Some(lost));
