@@ -25,7 +25,7 @@ fn working(ingress: &Arc<Ingress>) -> JoinHandle<()> {
 }
 
 /// The contract's example with findings, for PR 40 of task 12.
-fn example(id: &str, at: u64) -> Message {
+pub(super) fn example(id: &str, at: u64) -> Message {
     let dir = contracts();
     let file = "roles/evt.roles.receipt.v2.examples/ok/findings.json";
     let bytes = std::fs::read(dir.path().join(file)).unwrap();

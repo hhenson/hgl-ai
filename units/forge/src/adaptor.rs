@@ -32,6 +32,7 @@ pub use decisions::Figures as DecidedFigures;
 mod due;
 mod figures;
 mod find;
+mod followed;
 pub use find::Figures as FindFigures;
 mod landings;
 pub use landings::Figures as LandedFigures;
@@ -77,6 +78,9 @@ pub struct Settings {
     pub owner: String,
     pub repositories: Vec<String>,
     pub main_branch: String,
+    /// The root-owned landing settings: which repositories v3 only follows.
+    #[serde(default)]
+    pub landing_settings: Option<String>,
     pub review_bot: String,
     #[serde(default)]
     pub risk: Figures,
@@ -158,7 +162,8 @@ pub struct Receiver {
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
     /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]`, `[forge.decided]`,
-    /// `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again there.
+    /// `[forge.write]`, `[forge.receipt]` and `[forge.find]` are read again there, and
+    /// the landing settings in their own file.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -170,7 +175,8 @@ impl Receiver {
         {
             return Err(invalid("no supported webhook subscriptions"));
         }
-        let rows = ready::Rows::new(ready::valid(cfg)?, file.clone());
+        let rows = ready::Rows::new(ready::valid(cfg)?, file.clone())
+            .following(followed::Followed::open(cfg.landing_settings.as_deref())?);
         let refusals = ready::Refusals::new(cfg.refused.valid()?, file.clone());
         let figures = cfg.risk.valid()?;
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());

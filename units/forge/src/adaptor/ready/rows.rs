@@ -2,7 +2,7 @@
 //! are taken. A row says who writes there and which label allows which paths. The
 //! task, its worker and its branch come from the Ready and the hub.
 use super::{Settings, branch_ok, clean_path};
-use crate::adaptor::figures::Source;
+use crate::adaptor::{figures::Source, followed::Followed};
 use crate::invalid;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -34,19 +34,40 @@ struct Scope {
 type Table = Arc<Vec<Row>>;
 
 /// The rows in force. Each attempt reads them again.
-pub(in crate::adaptor) struct Rows(Source<Table>);
+pub(in crate::adaptor) struct Rows {
+    table: Source<Table>,
+    followed: Followed,
+}
 
 impl Rows {
     pub(in crate::adaptor) fn new(first: Table, file: Option<PathBuf>) -> Self {
-        Self(Source::new(first, file, valid))
+        Self {
+            table: Source::new(first, file, valid),
+            followed: Followed::default(),
+        }
+    }
+
+    pub(in crate::adaptor) fn following(self, followed: Followed) -> Self {
+        Self { followed, ..self }
+    }
+
+    pub(in crate::adaptor) fn followed(&self) -> &Followed {
+        &self.followed
     }
 
     /// Also why the file's rows are not the ones in force.
     pub(super) fn now(&self) -> (Table, Option<String>) {
-        self.0.now()
+        self.table.now()
     }
 
+    /// The row by which an event is recorded there. None also for a repository that v3
+    /// only follows, whatever row it has.
     pub(in crate::adaptor) fn of(&self, repo: &str) -> Option<Row> {
+        self.listed(repo).filter(|_| !self.followed.has(repo))
+    }
+
+    /// The row in the file, also of a followed repository.
+    pub(in crate::adaptor) fn listed(&self, repo: &str) -> Option<Row> {
         self.now().0.iter().find(|row| row.repo == repo).cloned()
     }
 }

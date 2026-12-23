@@ -25,7 +25,7 @@ impl Drop for Rig {
     }
 }
 
-fn event(issue: Option<u64>) -> Draft {
+pub(super) fn event(issue: Option<u64>) -> Draft {
     Draft::new(
         landings::SUBJECT,
         json!({"merge":{"merge_commit":MERGE,"resulting_main":MERGE,"previous_main":BASE},
@@ -41,7 +41,7 @@ fn event(issue: Option<u64>) -> Draft {
     })
 }
 
-fn message(clock: &dyn Clock, draft: Draft) -> Message {
+pub(super) fn message(clock: &dyn Clock, draft: Draft) -> Message {
     let (env, body) = draft.stamp("lander", clock);
     Message {
         env,
