@@ -25,17 +25,27 @@ fn at(place: &Place) -> At {
     (place.stream.clone(), place.seq)
 }
 
-/// A request whose answer is still to come, with its delivery.
+/// A request whose answer is still to come.
 struct Open {
     msg: Message,
     waiting: risk::Waiting,
-    acker: Arc<dyn Acker>,
+}
+
+/// What becomes of a delivery that the kit has.
+enum Given {
+    /// The kit's own answer is sent.
+    Now,
+    Later(Box<Open>),
+    /// Given again while its request is open. The one answer is for both.
+    Joined,
 }
 
 pub(super) struct Later {
-    /// The deliveries that the kit has. One has a value once the unit will answer it later.
-    given: Mutex<BTreeMap<At, Option<(Message, risk::Waiting)>>>,
+    given: Mutex<BTreeMap<At, Given>>,
     open: Mutex<VecDeque<Open>>,
+    /// Every delivery of each request that is open. The hub gives one again that is not
+    /// acknowledged for long, and at once where it is dropped.
+    held: Mutex<BTreeMap<At, Vec<Arc<dyn Acker>>>>,
     wake: Notify,
     /// The kept answers, each due when nobody can ask for it again.
     kept: Due,
@@ -46,6 +56,7 @@ impl Default for Later {
         Self {
             given: Mutex::default(),
             open: Mutex::default(),
+            held: Mutex::default(),
             wake: Notify::new(),
             kept: Due::new("a kept answer was not removed"),
         }
@@ -58,16 +69,31 @@ impl Later {
     pub fn hold(&self, msg: &Message, waiting: risk::Waiting) -> Option<risk::Waiting> {
         match self.given.lock().unwrap().get_mut(&at(&msg.place)) {
             Some(slot) => {
-                *slot = Some((msg.clone(), waiting));
+                let msg = msg.clone();
+                *slot = Given::Later(Box::new(Open { msg, waiting }));
                 None
             }
             None => Some(waiting),
         }
     }
 
+    /// Whether this is given again while its request is open. It then asks for nothing.
+    pub fn join(&self, msg: &Message) -> bool {
+        let at = at(&msg.place);
+        if !self.held.lock().unwrap().contains_key(&at) {
+            return false;
+        }
+        let mut given = self.given.lock().unwrap();
+        given
+            .get_mut(&at)
+            .map(|slot| *slot = Given::Joined)
+            .is_some()
+    }
+
     fn holds(&self, place: &Place) -> bool {
         let given = self.given.lock().unwrap();
-        given.get(&at(place)).is_some_and(Option::is_some)
+        let slot = given.get(&at(place));
+        slot.is_some_and(|slot| !matches!(slot, Given::Now))
     }
 
     /// Remove this kept answer at that time.
@@ -100,11 +126,7 @@ async fn send(ingress: &Ingress) {
 
 async fn finish(ingress: &Ingress, open: Open) {
     let hub = ingress.hub.as_ref();
-    let Open {
-        msg,
-        waiting,
-        acker,
-    } = open;
+    let Open { msg, waiting } = open;
     let id = &msg.env.id;
     let body = waiting.reply(ingress, hub).await.with_reason().body(id);
     loop {
@@ -122,9 +144,12 @@ async fn finish(ingress: &Ingress, open: Open) {
             }
         }
     }
-    // Else it comes again, and gets the answer that is kept.
-    if let Err(error) = acker.ack().await {
-        tracing::warn!(%id, %error, "cannot acknowledge a request that was answered");
+    let held = ingress.later.held.lock().unwrap().remove(&at(&msg.place));
+    for acker in held.into_iter().flatten() {
+        // Else it comes again, and gets the answer that is kept.
+        if let Err(error) = acker.ack().await {
+            tracing::warn!(%id, %error, "cannot acknowledge a request that was answered");
+        }
     }
 }
 
@@ -186,14 +211,16 @@ struct LaterAck {
 }
 
 impl LaterAck {
-    fn take(&self) -> Option<(Message, risk::Waiting)> {
-        self.ingress
-            .later
-            .given
-            .lock()
-            .unwrap()
-            .remove(&self.at)
-            .flatten()
+    fn take(&self) -> Option<Given> {
+        self.ingress.later.given.lock().unwrap().remove(&self.at)
+    }
+
+    /// Keep the delivery with its open request. False: that is answered by now.
+    fn joined(&self) -> bool {
+        let mut held = self.ingress.later.held.lock().unwrap();
+        held.get_mut(&self.at)
+            .map(|all| all.push(self.acker.clone()))
+            .is_some()
     }
 }
 
@@ -201,17 +228,18 @@ impl LaterAck {
 impl Acker for LaterAck {
     /// The kit is done with it. It is acknowledged once it is answered.
     async fn ack(&self) -> Result<()> {
-        let Some((msg, waiting)) = self.take() else {
-            return self.acker.ack().await;
-        };
         let later = &self.ingress.later;
-        later.open.lock().unwrap().push_back(Open {
-            msg,
-            waiting,
-            acker: self.acker.clone(),
-        });
-        later.wake.notify_one();
-        Ok(())
+        match self.take() {
+            Some(Given::Later(open)) => {
+                let all = vec![self.acker.clone()];
+                later.held.lock().unwrap().insert(self.at.clone(), all);
+                later.open.lock().unwrap().push_back(*open);
+                later.wake.notify_one();
+                Ok(())
+            }
+            Some(Given::Joined) if self.joined() => Ok(()),
+            _ => self.acker.ack().await,
+        }
     }
 
     async fn nak(&self, delay: std::time::Duration) -> Result<()> {
@@ -247,13 +275,13 @@ impl LaterHub {
     }
 }
 
-fn wrapped(ingress: &Arc<Ingress>, d: Delivery) -> Delivery {
+pub(super) fn wrapped(ingress: &Arc<Ingress>, d: Delivery) -> Delivery {
     let place = match &d.message {
         Ok(msg) if msg.env.kind == risk::REQUEST => at(&msg.place),
         _ => return d,
     };
     let given = &ingress.later.given;
-    given.lock().unwrap().insert(place.clone(), None);
+    given.lock().unwrap().insert(place.clone(), Given::Now);
     let (subject, message, delivered) = (d.subject.clone(), d.message.clone(), d.delivered);
     let acker = LaterAck {
         ingress: ingress.clone(),

@@ -63,6 +63,9 @@ pub(in crate::adaptor) struct Waiting {
 /// The answer. Where `Later` sends it, this is only what the kit is told: nobody
 /// gets that.
 pub(in crate::adaptor) async fn answer(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Reply {
+    if ingress.later.join(msg) {
+        return Reply::accepted();
+    }
     let waiting = match take(ingress, hub, msg).await {
         Ok(waiting) => waiting,
         Err(reply) => return reply,

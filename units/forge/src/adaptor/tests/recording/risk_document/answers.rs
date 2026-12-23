@@ -1,6 +1,7 @@
 //! An answer that comes later does not hold the service, and is not kept for ever.
 use super::*;
-use hgl_ai_kit::{Answer, Running};
+use hgl_ai_kit::{Answer, Delivery, HubError, Running, hub::Acker};
+use tokio::sync::watch;
 
 const KEPT: &str = "doc.forge.refreshed.";
 
@@ -104,6 +105,56 @@ async fn a_request_that_a_stop_left_unanswered_is_answered_after_the_start() {
     let reply = ask.await.unwrap();
     assert_eq!(reply.body["state"], "done", "{}", reply.body);
     served.stop().await;
+}
+
+/// Counts the acknowledgements.
+struct Counted(Arc<watch::Sender<usize>>);
+
+#[async_trait::async_trait]
+impl Acker for Counted {
+    async fn ack(&self) -> std::result::Result<(), HubError> {
+        self.0.send_modify(|count| *count += 1);
+        Ok(())
+    }
+    async fn nak(&self, _: Duration) -> std::result::Result<(), HubError> {
+        panic!("it is not returned")
+    }
+    async fn term(&self) -> std::result::Result<(), HubError> {
+        panic!("it is not terminated")
+    }
+    async fn in_progress(&self) -> std::result::Result<(), HubError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_given_again_while_it_is_open_asks_for_no_other_read() {
+    let rig = rig().await;
+    let work = tokio::spawn(later::work(rig.ingress.clone()));
+    let begin = rig.bus.gate(&format!("put:{DOC}"));
+    rig.ingress.risk.read_asked("alpha", 40, "first");
+    begin.reached().await;
+    let msg = rig.request("ask-1", HEAD, json!({"by":"opened"}));
+    let count = Arc::new(watch::Sender::new(0));
+    // As the kit does with each delivery of the one record.
+    for delivered in 1..=3 {
+        let acker = Box::new(Counted(count.clone()));
+        let d = Delivery::new(risk::REQUEST.into(), Ok(msg.clone()), delivered, acker);
+        let d = later::wrapped(&rig.ingress, d);
+        assert_eq!(rig.ask(&msg).await.state, ReplyState::Accepted);
+        d.ack().await.unwrap();
+    }
+    assert_eq!(*count.borrow(), 0);
+    begin.open();
+    count.subscribe().wait_for(|n| *n == 3).await.unwrap();
+    rig.idle().await;
+    let doc = rig.doc().await.unwrap();
+    assert_eq!(doc.value["read"]["refresh"]["asks"], json!(["ask-1"]));
+    let hub = rig.bus.connect(ROLE);
+    let kept = hub.doc_get(&format!("{KEPT}ask-1")).await.unwrap().unwrap();
+    // No later attempt has moved the document from what the answer names.
+    assert_eq!(kept.value["reply"]["value"]["revision"], doc.revision.0);
+    work.abort();
 }
 
 #[tokio::test(start_paused = true)]
