@@ -1,10 +1,15 @@
 use super::*;
 use futures::StreamExt;
 use hgl_ai_kit::{Clock, Place, ScriptedClock, hub::memory::MemoryHub};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const HEAD: &str = "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60";
-const EXAMPLES: &str = "../../contracts/forge/doc.forge.risk.v1.examples/ok";
+
+/// The contract's good examples as the build read them (build.rs). A tester has no checkout.
+static EXAMPLES: LazyLock<BTreeMap<String, Value>> = LazyLock::new(|| {
+    let text = include_str!(concat!(env!("OUT_DIR"), "/risk-examples.json"));
+    serde_json::from_str(text).unwrap()
+});
 
 fn target() -> Target<'static> {
     Target {
@@ -17,8 +22,7 @@ fn target() -> Target<'static> {
 }
 
 fn example(name: &str) -> Value {
-    let text = std::fs::read_to_string(format!("{EXAMPLES}/{name}.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
+    EXAMPLES[name].clone()
 }
 
 fn all_issues() -> Issues {
@@ -57,13 +61,10 @@ fn any_high(labels: &Labels) -> bool {
 #[test]
 fn each_contract_example_is_read_or_gives_no_credit() {
     let mut read = BTreeMap::new();
-    for file in std::fs::read_dir(EXAMPLES).unwrap() {
-        let name = file.unwrap().file_name().into_string().unwrap();
-        let name = name.strip_suffix(".json").unwrap().to_owned();
-        let doc = example(&name);
+    for (name, doc) in EXAMPLES.iter() {
         let push = doc["read"]["visit"]["push"].as_u64();
         let stay = push.map_or(Stay::Opened, Stay::Push);
-        let said = match judged(&doc, stay, &[], &[]) {
+        let said = match judged(doc, stay, &[], &[]) {
             Ok(labels) if any_high(&labels) => "high",
             Ok(_) => "clear",
             Err(_) => "none",
