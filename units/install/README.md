@@ -267,14 +267,30 @@ It serves `rules`, `hold`, `status`, `usage`, `build` and `test`. The lander's
 commands need its own program with the same file:
 `.local/bin/v3/units/lander/bin/hgl-ai-lander pending` or `override`.
 
-**The first task.** The adaptor opens a pull request only for a task with a
-`[[forge.ready]]` row (units/forge), and reads the rows at its start. Stage the
-forge again with the row and `replace = true`, then restart it. If its token was
-made without rows, it cannot write: see "Rights" below.
+**The first task.** The adaptor opens pull requests only in a repository with a
+`[[forge.ready]]` row (units/forge). Give one row for each repository at the
+first stage, in the forge's settings:
+
+```toml
+[[program.forge.settings.ready]]
+repo = "demo"
+writer_id = 7                       # the number of the adaptor's forge user
+[[program.forge.settings.ready.scope]]
+label = "unit:{unit}"               # an issue with this label
+paths = ["units/{unit}/"]           # may change these paths
+```
+
+A task needs no edit and no restart: its worker and branch come from its Ready.
+For another scope, stage the forge again with `replace = true`. It may run
+meanwhile, and reads the rows again at each Ready. A new repository also joins
+`repositories`, which needs a restart. If `install landing` makes the adaptor's
+user, its number is known only then: correct `writer_id` the same way before the
+first task, and in the file of `install landing` too. Until then a Ready is
+refused, and the health check `ready` says why.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
-their own, with doctor, the operator's commands, a first review by the rules below,
-its clean receipt up to the lander's ask, and a later row. It joins units, so no
+their own, with the row above, doctor, the operator's commands, a first review by
+the rules below and its clean receipt up to the lander's ask. It joins units, so no
 suite runs it. Run it before a first start from a new release set.
 
 ## First rules
@@ -572,6 +588,7 @@ manifest = "/reviewed/forge/unit.toml"
 secret_file = "~/example/hook.secret" # made here
 token_file = "~/example/forge.token"  # made here
 # url, events, api_base, owner, repositories, ... as units/forge has them
+[[program.forge.settings.ready]]     # one for each repository, see "The first task"
 
 [receiver]
 path = "/reviewed/hgl-ai-forge"
@@ -591,9 +608,11 @@ service = "forgejo.service"         # the default
   killed leaves both to the next one, which deletes them first. The last line says
   that they are gone, or names what is left.
 - **Rights.** Both users are restricted: they see only the repositories they are
-  given. The lander's token may only write repositories. The adaptor's may only
-  read, unless `[[forge.ready]]` has rows. To change a token's rights remove its
-  file and run the command again. Remove the old token on the forge.
+  given. The lander's token may only write repositories. The adaptor's may
+  write them too if its settings have a `[[forge.ready]]` row when the token is
+  made, and otherwise only read. A later task, scope or row changes no token. To
+  change a token's rights remove its file and run the command again. Remove the
+  old token on the forge.
 - **Needed first.** The v3 user can read `landing.path` and each program,
   manifest and credential that the file names. `main` protected with named users, and any other credential that
   the settings name, such as the mirror's. What is missing is named.
