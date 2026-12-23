@@ -953,6 +953,66 @@ fn a_receipt_that_the_stage_refuses_answers_no_finding() {
     }
 }
 
+/// #3512: only a receipt that a stage of the matched rule could use is worth a Git read.
+#[test]
+fn a_writer_family_receipt_is_usable_only_by_a_stage_of_the_matched_rule() {
+    let counts = "writer_family_counts = true\n";
+    let text = |main: &str, more: &str| {
+        let stage = "[[rule.path]]\nid = \"p\"\n[[rule.path.stage]]\nid = \"s\"\n\
+                     proof = [\"bridge\"]\n";
+        format!(
+            "[[rule]]\nid = \"other\"\nwhen = {{ repo = [\"other\"] }}\n{stage}main = \"any\"\n\
+             carry = [\"delta\"]\n{counts}[[rule]]\nid = \"r\"\n{stage}main = \"{main}\"\n{more}"
+        )
+    };
+    let delta = format!("{counts}carry = [\"delta\"]\n");
+    let model = format!("{delta}reviewer = {{ model = [\"another\"] }}\n");
+    let authors = format!("{delta}family_not_in = [\"authors\"]\n");
+    // Its base and its main are not proved. The role `review-final` is no stage's.
+    let of_role = |last: bool| {
+        let mut own = sol_or_astra(53, last, "gpt");
+        own.body["main"] = json!(BASE);
+        own.body["receipt_checkout"]["main"] = json!(BASE);
+        own.body["review_base"] = json!(HEAD);
+        check(
+            &[writer(), sol_or_astra(41, false, "test-first"), own],
+            false,
+        )
+    };
+    let (fits, other_role, mut wrote) = (of_role(false), of_role(true), of_role(false));
+    let seat = wrote.receipts[1].seat.clone();
+    let Fact::Known(seats) = &mut wrote.change.contributors else {
+        panic!("contributors");
+    };
+    seats.push(seat);
+    for (main, more, usable, but_for_main) in [
+        ("disjoint", "", false, false),
+        ("disjoint", counts, false, false),
+        ("disjoint", &delta, true, true),
+        ("any", &delta, true, true),
+        ("current", &delta, false, true),
+        ("disjoint", &model, false, false),
+        ("disjoint", &authors, false, false),
+    ] {
+        let doc = policy(1, &text(main, more));
+        // Only an answer to a finding needs the stage's role and another seat.
+        for (facts, old_main, want) in [
+            (&fits, false, usable),
+            (&other_role, false, usable),
+            (&wrote, false, usable),
+            (&fits, true, but_for_main),
+            (&other_role, true, false),
+            (&wrote, true, false),
+        ] {
+            let rule = judge(Ok(&doc), &facts.change, &[]);
+            assert_eq!(rule.rule(), Some("r"), "{rule}");
+            let got = facts.usable_by_writer_family(Ok(&doc), &rule, old_main);
+            let want: BTreeSet<u64> = want.then_some(53).into_iter().collect();
+            assert_eq!(got, want, "{main} {more} {old_main}");
+        }
+    }
+}
+
 /// #3267: a waiver can let a change land for which no rule is judged.
 #[test]
 fn without_a_rule_only_a_review_of_a_carried_main_answers_a_finding() {

@@ -180,6 +180,27 @@ impl Judgement {
         change: &Change,
         r: &Receipt,
     ) -> bool {
+        self.any_stage(policy, change, r, true)
+    }
+
+    /// [`Self::takes`] without the role, which [`judge`] does not ask for: whether `r`
+    /// can fill a stage of the rule judged.
+    pub(crate) fn can_fill(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        change: &Change,
+        r: &Receipt,
+    ) -> bool {
+        self.any_stage(policy, change, r, false)
+    }
+
+    fn any_stage(
+        &self,
+        policy: Result<&PolicyDoc, &str>,
+        change: &Change,
+        r: &Receipt,
+        by_role: bool,
+    ) -> bool {
         let (Some(rule), Ok(policy)) = (self.rule(), policy.and_then(PolicyDoc::rows)) else {
             return false;
         };
@@ -194,7 +215,7 @@ impl Judgement {
         paths.flat_map(|x| &x.path).any(|path| {
             let search = Search::new(policy, path, &change, &[]);
             path.stage.iter().enumerate().any(|(i, stage)| {
-                (!wrote || role.as_ref() == Some(&stage.role(i)))
+                (!by_role || !wrote || role.as_ref() == Some(&stage.role(i)))
                     && search.refuses(stage, r, None).is_none()
             })
         })
