@@ -823,6 +823,16 @@ impl Picture {
         if let Some(t) = e.task() {
             tasks.insert(t);
         }
+        // The record of a close names the question alone. Its tasks are those
+        // that wait on it.
+        if let Some(ask) = tasks::closed_ask(e) {
+            tasks.extend(
+                self.work
+                    .iter()
+                    .filter(|(_, work)| work.waiting_on_ask(ask))
+                    .map(|(t, _)| t.clone()),
+            );
+        }
         // PR history can identify an earlier owner. A NOTE belongs only
         // to the task named by its decision, delivery or turn.
         let pr = e.pr();

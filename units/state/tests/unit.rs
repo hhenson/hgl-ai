@@ -1037,6 +1037,152 @@ async fn owner_wait_ends_only_on_recovery_for_this_task() {
     assert_eq!(get(&c, key).await["state"]["for"], "review");
 }
 
+fn owner_override(way: &str, item: &str, outcome: &str) -> Value {
+    let mut v = example("override-record.v1", "merge-done");
+    v["env"]["kind"] = json!("evt.owner.override");
+    v["env"]["sender"] = json!("owner");
+    v["body"] = json!({"request":"r-1","by":"operator","way":way,"item":{"id":item},
+        "reason":"asked again","outcome":outcome});
+    if outcome == "refused" {
+        v["body"]["refusal"] = json!("it is closed");
+    }
+    v
+}
+
+/// The record of a close names no task, only the question.
+#[tokio::test]
+async fn owner_wait_ends_when_the_operator_closes_its_question() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+    apply(&p, &c, blocked, 1).await;
+    let others = [
+        owner_override("close", "q-1234abcd", "done"),
+        owner_override("close", "q-0123abcd", "refused"),
+        owner_override("skip", "q-0123abcd", "done"),
+    ];
+    for (i, other) in others.into_iter().enumerate() {
+        apply(&p, &c, other, i as u64 + 2).await;
+        assert_eq!(get(&c, "task.demo.12").await["state"]["for"], "owner");
+    }
+    let close = owner_override("close", "q-0123abcd", "done");
+    // The same from a warm fold and from a replay.
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, close.clone(), 5).await;
+        let task = get(&c, "task.demo.12").await;
+        assert_eq!(task["state"]["name"], "QUEUED");
+        assert!(task.get("waits").is_none());
+    }
+    let history = get(&c, "timeline.demo.12").await;
+    let last = history["rows"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["kind"], "evt.owner.override");
+    assert_eq!(last["change"]["to"], "QUEUED");
+}
+
+#[tokio::test]
+async fn owner_wait_does_not_start_on_a_question_that_is_closed() {
+    for by_turn_end in [false, true] {
+        for (ask, waits) in [("q-0123abcd", false), ("q-1234abcd", true)] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let [taken, start, mut end] = worker_turn("assign", "coordinator");
+            let mut blocked = example("evt.roles.blocked.v1", "blocked");
+            blocked["env"]["about"]["ask"] = json!(ask);
+            end["body"]["outcome"] = json!("blocked");
+            end["env"]["about"]["ask"] = json!(ask);
+            let close = owner_override("close", "q-0123abcd", "done");
+            let mut events = vec![taken, start, close];
+            if !by_turn_end {
+                events.push(blocked);
+            }
+            let last = events.len() as u64 + 1;
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &c, event, i as u64 + 1).await;
+            }
+            // The same from a warm fold and from a replay.
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, end.clone(), last).await;
+                let task = get(&c, "task.demo.12").await;
+                if waits {
+                    assert_eq!(task["state"]["for"], "owner");
+                } else {
+                    assert_eq!(task["state"]["name"], "QUEUED");
+                    assert!(task.get("waits").is_none());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn owner_wait_outlives_a_later_block_on_a_closed_question() {
+    let mut open = example("evt.roles.blocked.v1", "blocked");
+    open["env"]["about"]["ask"] = json!("q-1234abcd");
+    for (earlier, detail) in [(park(), "waiting for a dependency"), (open, "blocked")] {
+        for by_turn_end in [false, true] {
+            let (_, c) = context();
+            let p = Projector::default();
+            let [taken, start, mut end] = worker_turn("assign", "coordinator");
+            let mut blocked = example("evt.roles.blocked.v1", "blocked");
+            blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+            end["body"]["outcome"] = json!("blocked");
+            end["env"]["about"]["ask"] = json!("q-0123abcd");
+            let close = owner_override("close", "q-0123abcd", "done");
+            let mut events = vec![taken, start, close, earlier.clone()];
+            if !by_turn_end {
+                events.push(blocked);
+            }
+            let last = events.len() as u64 + 1;
+            for (i, event) in events.into_iter().enumerate() {
+                apply(&p, &c, event, i as u64 + 1).await;
+            }
+            for handler in [&p, &Projector::default()] {
+                apply(handler, &c, end.clone(), last).await;
+                let task = get(&c, "task.demo.12").await;
+                assert_eq!(task["state"]["for"], "owner");
+                assert_eq!(task["state"]["detail"], detail);
+            }
+        }
+    }
+}
+
+/// The coordinator escalates each block of a worker, and its decision names no question.
+#[tokio::test]
+async fn owner_wait_of_an_escalated_block_ends_with_its_question() {
+    let mut blocked = example("evt.roles.blocked.v1", "blocked");
+    blocked["env"]["about"]["ask"] = json!("q-0123abcd");
+    let mut escalate = park();
+    escalate["body"]["action"] = json!("escalate");
+    escalate["body"]["rule"] = json!("worker-blocked");
+    escalate["body"]["trigger"] = json!(1);
+    let mut unrelated = escalate.clone();
+    unrelated["body"]["trigger"] = json!(88001);
+    let close = owner_override("close", "q-0123abcd", "done");
+    let mut answer = example("evt.owner.answer.v1", "accept");
+    answer["env"]["about"] = json!({"repo":"demo","issue":12});
+    for (second, third, waits) in [
+        (&escalate, &close, false),
+        (&close, &escalate, false),
+        (&escalate, &answer, false),
+        (&unrelated, &close, true),
+    ] {
+        let (_, c) = context();
+        let p = Projector::default();
+        apply(&p, &c, blocked.clone(), 1).await;
+        apply(&p, &c, second.clone(), 2).await;
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, third.clone(), 3).await;
+            let task = get(&c, "task.demo.12").await;
+            if waits {
+                assert_eq!(task["state"]["for"], "owner");
+            } else {
+                assert_eq!(task["state"]["name"], "QUEUED");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn owner_wait_keeps_the_blocked_question_through_turn_end() {
     for replacement in [None, Some("question"), Some("park")] {

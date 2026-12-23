@@ -50,6 +50,8 @@ pub struct Fleet {
     tree_seats: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
+    // Questions that the operator closed. A thread never opens again.
+    pub(super) closed_asks: BTreeSet<String>,
     pub(super) requests: requests::Requests,
 }
 impl Fleet {
@@ -336,7 +338,12 @@ impl Fleet {
                 }
                 self.unit(e, out);
             }
-            _ if e.kind.ends_with(".override") => self.unit(e, out),
+            _ if e.kind.ends_with(".override") => {
+                if let Some(ask) = tasks::closed_ask(e) {
+                    self.closed_asks.insert(ask.into());
+                }
+                self.unit(e, out);
+            }
             _ => {}
         }
         tasks
