@@ -71,9 +71,11 @@ function alerts() {
     out.push(`The console has lost the hub since ${since}. This is what the hub said then.`);
   }
   if (!status?.lost) {
-    for (const [of, why] of Object.entries(status?.sources ?? {})) {
-      if (why && why !== "not read yet") out.push(`Cannot read ${of}: ${why}`);
-    }
+    const wrong = Object.entries(status?.sources ?? {}).filter(([, why]) => why && why !== "not read yet");
+    // One for each unit: they fail together, as before the hub gives the right.
+    const [signs, others] = [wrong.filter(([of]) => of.endsWith(".alive.")), wrong.filter(([of]) => !of.endsWith(".alive."))];
+    for (const [of, why] of others) out.push(`Cannot read ${of}: ${why}`);
+    if (signs.length) out.push(`Cannot read whether these run: ${signs.map(([of]) => of.split(".")[1]).join(", ")}. ${signs[0][1]}`);
   }
   if (status?.refused.length) {
     out.push(`Not shown, as they are not what their contract says: ${status.refused.join(", ")}`);
@@ -172,6 +174,7 @@ function statusView({ active, queue }, day, open) {
   const waiting = active.filter((r) => !r.person && r.waits);
   const working = active.filter((r) => !r.person && !r.waits).length;
   const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
+  const silent = model.services(state.docs, now()).filter((s) => s.silent);
   const fact = (name, ...value) => [h("dt", null, name), h("dd", null, value)];
   return h("section", { id: "status" },
     h("h2", null, working ? "Work is moving. " : "No task is being worked on. ",
@@ -184,7 +187,9 @@ function statusView({ active, queue }, day, open) {
         open.some((q) => q.holds) ? `${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task. ` : "",
         // Last, so that nothing stands behind a time that counts.
         `The oldest was asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`) : null,
-      persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null));
+      persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null,
+      silent.length ? fact("Silent", h("a", { href: "#health" }, some(silent.length, "service")), ": ",
+        list([...silent.slice(0, 3).map((s) => `${s.unit} on ${s.host} since ${clock(s.silent)}`), ...(silent.length > 3 ? [`${silent.length - 3} more`] : [])]), ".") : null));
 }
 
 /** What the reader has chosen and written, by question. It outlives a sign-in in this tab. */
@@ -562,20 +567,20 @@ const serviceRow = (s) =>
   h("tr", { "data-row": `${s.unit} ${s.host}` },
     cell("", null, s.unit),
     cell("on", null, s.host),
-    cell("", null, badge(s.mark, s.says), s.reason ? h("small", null, s.reason) : null),
+    cell("", null, badge(s.mark, s.says), s.silent ? h("small", null, `since ${clock(s.silent)}`) : null, s.reason ? h("small", null, s.reason) : null),
     cell("started", { class: "nowrap", title: clock(s.started) }, model.when(s.started, now())),
     cell("version", null, s.version));
 
 function healthView() {
-  const [runs, services] = [model.runs(state.docs, state.status), model.services(state.docs)];
+  const [runs, services] = [model.runs(state.docs, state.status), model.services(state.docs, now())];
   return [
     h("section", null, h("h2", null, "Builds and tests"),
       runs.length ? table(["What", "Of", "Task", "State", "For", "Step now", "Host"], runs.map(runRow), "runs")
         : h("p", { class: "empty card" }, "No build and no test runs or waits.")),
     h("section", null, h("h2", null, "Services"),
-      services.length ? table(["Service", "Host", "Last said", "Started", "Version"], services.map(serviceRow), "services")
+      services.length ? table(["Service", "Host", "State", "Started", "Version"], services.map(serviceRow), "services")
         : h("p", { class: "empty card" }, "No service has said that it started."),
-      h("p", { class: "quiet" }, "This is what was last said of each service. No document says yet whether it runs now.")),
+      h("p", { class: "quiet" }, "“Runs” and “Silent” are by the service's own sign of life: it runs and reaches the hub. That does not say that its work goes on. Of one without a sign this is what was last said.")),
     loadView(),
   ];
 }

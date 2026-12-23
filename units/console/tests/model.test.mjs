@@ -247,7 +247,7 @@ test("a service is shown as it was last stated, those that need a look first", (
     "doc.state.host.host-a": { host: "host-a", units: [{ unit: "bridge", version: "c".repeat(40) }] },
     "doc.state.host.host-b": { host: "host-b", units: [{ unit: "bridge", version: "d".repeat(40) }] },
     "doc.state.host.host-c": { host: "host-c" },
-  });
+  }, NOW);
   assert.deepEqual(rows.map((r) => `${r.unit} ${r.host}: ${r.says}`), [
     "builder host-a: Started, and was not ready", "rules host-a: Broken",
     "lander host-a: Its new version is tried",
@@ -256,6 +256,29 @@ test("a service is shown as it was last stated, those that need a look first", (
   ]);
   // Its own last start is newer than what deploy saw.
   assert.equal(rows[3].version, "ccccccccc");
+});
+
+test("a service runs, or is silent, by its own sign of life", () => {
+  const sign = (unit, host, at, every_s = 60) => [`doc.${unit}.alive.${host}`, { unit, host, version: "3.0.1", id: `${unit}-1`, started_at: "20261223T100000Z", at, every_s }];
+  const unit = (more) => ({ state: "idle", installed: "a".repeat(40), reason: null, ...more });
+  const rows = model.services({
+    ...Object.fromEntries([
+      sign("bridge", "host-a", "20261223T115700Z"), sign("bridge", "host-b", "20261223T115659Z"),
+      // Its own beat is slower.
+      sign("state", "host-a", "20261223T115000Z", 600),
+      sign("rules", "host-a", "20261223T100000Z"), sign("usage", "host-a", "20261223T100000Z"),
+    ]),
+    "doc.deploy.host.host-a": { units: {
+      bridge: unit({ status: { daemon: { running_version: "b".repeat(40), pid: 1, started_at: "20261222T100000Z", ready: false } } }),
+      // It stopped because deploy changes it, and because it was taken off.
+      rules: unit({ state: "installing" }), usage: unit({ installed: null }), tester: unit(),
+    } },
+  }, NOW);
+  assert.deepEqual(rows.map((r) => `${r.unit} ${r.host}: ${r.says} ${r.silent ?? ""}`), [
+    "bridge host-b: Silent 20261223T115659Z", "rules host-a: Its new version is installed ",
+    "bridge host-a: Runs ", "state host-a: Runs ", "tester host-a: Installed ", "usage host-a: Not installed ",
+  ]);
+  assert.deepEqual([rows[2].version, rows[2].started], ["3.0.1", "20261223T100000Z"]);
 });
 
 test("an account has its windows, each with its reset and its forecast", () => {
