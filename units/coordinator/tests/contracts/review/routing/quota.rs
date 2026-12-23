@@ -223,7 +223,8 @@ async fn a_cut_at_the_end_of_a_spent_review_asks_the_next_account_once() {
         ("doc.coordinator.pool", 0),
         ("doc.coordinator.pool", 1),
         ("evt.coordinator.decision", 0),
-        ("note.worker.review.demo.12", 0),
+        ("review-inbox", 0),
+        ("review-inbox-ack", 0),
     ] {
         let (p, unit, ctx, first) = reviewing(true).await;
         let answering = p.answer_requests(&unit).await;

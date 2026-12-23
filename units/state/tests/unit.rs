@@ -7036,6 +7036,97 @@ async fn a_held_landing_goes_before_a_gate_that_was_not_run() {
     assert_eq!(pr["waits"]["result"], "not-run");
 }
 
+// The coordinator's word on the report at this place, which it does not act on.
+fn not_run_decision(task: (&str, u64), trigger: u64, reason: &str) -> Value {
+    let mut v = example("evt.coordinator.decision.v2", "not-acted");
+    v["env"]["about"] = json!({"repo":task.0,"issue":task.1});
+    v["body"]["trigger"] = json!(trigger);
+    v["body"]["rule"] = json!("not-run");
+    v["body"]["action"] = json!("park");
+    v["body"]["reason"] = json!(reason);
+    v
+}
+
+#[tokio::test]
+async fn a_workers_wait_says_that_its_build_was_not_run() {
+    let (_, c) = context();
+    let p = Projector::default();
+    let key = "task.demo.7";
+    let report = example("evt.builder.not_run.v1", "ready-worker");
+    let why = "nothing runs: build b-1 was not run (no builder); it is asked for again";
+    let task = ("demo", 7);
+    apply(&p, &c, report.clone(), 1).await;
+    let before = get(&c, key).await["state"].clone();
+    assert_eq!(before["detail"], report["body"]["reason"]);
+    // The word on another report is not of this wait.
+    apply(&p, &c, not_run_decision(task, 9, "nothing runs: other"), 2).await;
+    assert_eq!(get(&c, key).await["state"], before);
+    for handler in [&p, &Projector::default()] {
+        apply(handler, &c, not_run_decision(task, 1, why), 3).await;
+        let row = get(&c, key).await;
+        assert_eq!(row["state"]["for"], "build");
+        assert_eq!(row["state"]["detail"], why);
+        assert_eq!(row["waits"]["detail"], why);
+        // The same wait goes on.
+        assert_eq!(row["state"]["since"], before["since"]);
+        assert_eq!(row["state"]["place"], before["place"]);
+    }
+    let shown = command::run(c.hub.as_ref(), &args(&["status", "demo#7"]))
+        .await
+        .unwrap();
+    assert!(shown.text.contains(why), "{}", shown.text);
+    // A newer report begins the wait anew, and an old word cannot return.
+    let mut newer = report;
+    newer["body"]["id"] = json!("20261220-110000-ab0099");
+    newer["body"]["reason"] = json!("the disk is full");
+    apply(&p, &c, newer, 4).await;
+    apply(&p, &c, not_run_decision(task, 1, why), 5).await;
+    assert_eq!(get(&c, key).await["state"]["detail"], "the disk is full");
+}
+
+#[tokio::test]
+async fn a_landing_says_that_its_gate_was_not_run() {
+    for platform in [false, true] {
+        let (_, c) = context();
+        let p = Projector::default();
+        let key = "task.demo.17";
+        let status = landing_status("not_ready", &[("gate", "missing", "not asked")]);
+        let about = status["env"]["about"].clone();
+        let mut link = forge_pr_at("opened", &"a".repeat(40));
+        link["env"]["about"]["issue"] = json!(17);
+        apply(&p, &c, link, 1).await;
+        let mut refused = example("evt.lander.refused.v1", "not-run");
+        refused["env"]["about"] = about.clone();
+        refused["body"]["main"] = status["body"]["main"].clone();
+        refused["body"]["line"] = json!("demo#18: build not run: no builder BLOCKED");
+        if platform {
+            // The gate's own report gives the task a wait of its own.
+            let mut gate = example("evt.builder.not_run.v1", "no-builder");
+            gate["env"]["about"] = about;
+            gate["body"]["repo"] = json!("demo");
+            gate["body"]["head"] = status["body"]["head"].clone();
+            gate["body"]["base_sha"] = status["body"]["main"].clone();
+            apply(&p, &c, gate, 2).await;
+        }
+        apply(&p, &c, refused.clone(), 3).await;
+        let state = get(&c, key).await["state"].clone();
+        assert_eq!(state["for"], "build");
+        assert_eq!(state["detail"], refused["body"]["line"]);
+        let why = "nothing runs: the gate was not run (no builder); it is asked for again";
+        for handler in [&p, &Projector::default()] {
+            apply(handler, &c, not_run_decision(("demo", 17), 3, why), 4).await;
+            let state = get(&c, key).await["state"].clone();
+            assert_eq!(state["for"], "build");
+            assert_eq!(state["detail"], why);
+        }
+        // The lander's next status ends that wait, and the old word with it.
+        let hold = landing_status("not_ready", &[("holds", "fails", HELD)]);
+        apply(&p, &c, hold, 5).await;
+        apply(&p, &c, not_run_decision(("demo", 17), 3, why), 6).await;
+        assert_eq!(get(&c, key).await["state"]["detail"], HELD_DETAIL);
+    }
+}
+
 // A close as the bridge states it: the first turn admits the closure, and a
 // run again names no note in either half.
 fn close_turn(topic: bool, kind: &str, phase: &str, run: u64, again: bool) -> Value {
