@@ -15,7 +15,8 @@ One loop for each repository of the landing settings, beside the kit's service:
    A refusal with `"value": {"again": true}` is a fault of the lander: a lost
    lease, a hub fault, unusable landing settings, or an earlier push or refusal
    that is not settled. It says nothing of the change. Ask again later under a new
-   ID, as the hub keeps the answer to the old one (#3407).
+   ID, as the hub keeps the answer to the old one (#3407). There is no answer while
+   it is not known whether the ask was saved.
 2. **Stage.** Read `main` and the PR head from the forge and commit the merge
    on the second host. A moved head, a conflict, a closed PR or a head already
    on `main` ends the ask.
@@ -66,16 +67,17 @@ request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
-delivered stops every landing and fails the health check until `unskip`
-delivers it. The copy also keeps the time when the hub made `EVT`, saved before
+delivered stops every landing and fails the health check. `unskip` delivers one that
+`skip` set aside. It cannot deliver one whose envelope the kit cannot read: the kit
+acknowledges that without the lander. Nothing does until the way out of #3257
+exists, so ask the architect. The copy also keeps the time when the hub made `EVT`, saved before
 the first event is taken. It is compared at each start, before each judgement
 and at each reading of the tail. If `EVT` was made again, nothing lands and
 `evidence` fails until the way out of #3257 exists: do not reset the copy by
 hand. A page or fact lost after it was saved stops the lander's start.
-The health check `evidence` is ok only when the next place is empty and an own
-event of this run is within what was read; otherwise it says what is unproven.
-The place of the lander's own status event stands for the EVT tail
-until the kit reads it (#2649).
+The health check `evidence` is ok only when the next place is empty and the newest
+place that this run knows of was read; otherwise it says what is unproven.
+An end and a landing are decided only after EVT was read to its tail.
 
 ### Which gate
 
@@ -169,7 +171,8 @@ document shows its removal by the owner of the pull request's repository.
   read.
 
 `override drop` needs a sender that `landing.overriders` names. Its answer waits
-until the journal shows what was saved. The drop is kept for its pull request, task
+until the journal shows what was saved. Until then the kit asks again every 30 s, and
+the lander takes other messages. The drop is kept for its pull request, task
 and head (#3384). A request that the coordinator sent before it knew of the drop
 can come days later, so its asks for that head are refused. An ask from the
 console, Slack or the operator admits the head again, and only for that ask. A push
@@ -436,7 +439,7 @@ both refs before the next holder reconciles the missed push.
   shows how long its branch has been at this visit.
 - A push that failed before a restart is counted as unknown, though its reason may
   have been shown.
-- Accepted IDs accumulate in the repository document. Bound its size
+- Accepted IDs and drops accumulate in the repository document. Bound its size
   before live use without invalidating old request IDs.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
   show whether the approval was dismissed, superseded or deleted. Until

@@ -799,3 +799,49 @@ async fn returning_to_the_same_head_requires_new_originals_but_allows_restatemen
 
 #[path = "fences/repository.rs"]
 mod repository;
+
+/// Whether an ask was saved is known without the lease, once the document has
+/// moved past the revision that the save was sent at.
+#[tokio::test]
+async fn a_save_is_read_without_the_lease() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    let sent = journal.revision();
+    // The save can still arrive.
+    assert!(Journal::saved(h.as_ref(), "demo", sent).await?.is_none());
+    journal.enqueue(&msg, Time::UNIX_EPOCH).await?;
+    let queue = Journal::saved(h.as_ref(), "demo", sent).await?.unwrap();
+    assert!(queue.accepted(&msg));
+    Ok(())
+}
+
+/// The kit can run a way again after a later one, also in another run.
+#[tokio::test]
+async fn an_earlier_drop_keeps_its_answer_after_a_later_one() -> Result<()> {
+    let (hub, _) = MemoryHub::scripted();
+    let r = Rig::new().await?;
+    let (msg, _, _) = dispatch_inputs(&r, &hub).await?;
+    let h = Arc::new(hub.connect("lander"));
+    let mut journal = Journal::acquire(h.clone(), "demo", "first", TTL).await?;
+    let mut later = msg.clone();
+    later.env.id = "land-later".into();
+    later.place.seq += 1;
+    let mut drops = Vec::new();
+    for (by, ask) in [("drop-1", &msg), ("drop-2", &later)] {
+        journal.enqueue(ask, Time::UNIX_EPOCH).await?;
+        let a = journal.queue().asks()[0].clone();
+        let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
+        let dropped = journal.drop_ask(by, &item, 0).await?;
+        assert_eq!(dropped, Some((a, Withdrawal::Removed)));
+        drops.push((by, item, dropped));
+    }
+    journal.release().await?;
+    let mut next = Journal::acquire(h, "demo", "next", TTL).await?;
+    for (by, item, dropped) in drops {
+        assert_eq!(next.drop_ask(by, &item, 0).await?, dropped, "{by}");
+    }
+    Ok(())
+}

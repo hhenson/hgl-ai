@@ -11,7 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
-    Draft, Hub, Lease, LeaseError, Message, Time, fenced_write, hub, lock_acquire, lock_get,
+    Draft, Hub, Lease, LeaseError, Message, Revision, Time, fenced_write, hub, lock_acquire,
+    lock_get,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -108,7 +109,8 @@ pub(crate) use gate::{current_visit, platforms};
 
 const OTHER_PRIMARY: &str = "attempt is not bound to this primary";
 
-/// The last entry an override dropped. The kit can run the way again.
+/// An entry that an override dropped. The kit can run the way again, also after
+/// a later drop.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 struct Dropped {
     by: String,
@@ -139,7 +141,7 @@ struct Refusal {
 struct Kept {
     queue: Queue,
     attempt: Option<Record>,
-    dropped: Option<Dropped>,
+    drops: Vec<Dropped>,
     fences: Vec<Fence>,
     refusal: Option<Refusal>,
     counted: Counted,
@@ -232,12 +234,32 @@ impl Journal {
         Ok(lock_get(hub, &name).await?.map(|r| r.until))
     }
 
+    /// The revision that the last write was sent at, also of one that failed.
+    pub fn revision(&self) -> Revision {
+        self.lease.revision()
+    }
+
+    /// The saved queue, read without the lease. `None`: a write that was sent at
+    /// this revision can still arrive.
+    pub async fn saved(hub: &dyn Hub, repo: &str, sent: Revision) -> Result<Option<Queue>> {
+        let name = format!("doc.lander.dispatch.{}", queue::token(repo)?);
+        let doc = hub.doc_get(&name).await?.context("lost dispatch state")?;
+        if doc.revision <= sent {
+            return Ok(None);
+        }
+        match doc.value.get("asks") {
+            Some(_) => Queue::restore(repo, &doc.value),
+            None => Queue::new(repo),
+        }
+        .map(Some)
+    }
+
     fn restore(repo: &str, value: &Value) -> Result<Kept> {
         if value == &json!({}) {
             return Ok(Kept {
                 queue: Queue::new(repo)?,
                 attempt: None,
-                dropped: None,
+                drops: Vec::new(),
                 fences: Vec::new(),
                 refusal: None,
                 counted: Counted::default(),
@@ -259,10 +281,17 @@ impl Journal {
         if let Some(r) = &refusal {
             queue.refusable(&r.ask).context("invalid saved refusal")?;
         }
+        let drops = match value.get("drops") {
+            Some(drops) => serde_json::from_value(drops.clone())?,
+            // Saved when only the last one was kept.
+            None => serde_json::from_value::<Option<Dropped>>(part("dropped"))?
+                .into_iter()
+                .collect(),
+        };
         Ok(Kept {
             queue,
             attempt,
-            dropped: serde_json::from_value(part("dropped"))?,
+            drops,
             fences: match value.get("fences") {
                 Some(fences) => serde_json::from_value(fences.clone())?,
                 None => Vec::new(),
@@ -360,8 +389,8 @@ impl Journal {
         Self::check_front(&kept.queue, kept.attempt.as_ref())?;
         let mut value = serde_json::to_value(&kept.queue)?;
         value["attempt"] = json!(kept.attempt);
-        if let Some(dropped) = &kept.dropped {
-            value["dropped"] = json!(dropped);
+        if !kept.drops.is_empty() {
+            value["drops"] = json!(kept.drops);
         }
         if !kept.fences.is_empty() {
             value["fences"] = json!(kept.fences);
@@ -415,7 +444,7 @@ impl Journal {
         item: &Value,
         tail: u64,
     ) -> Result<Option<(LandAsk, Withdrawal)>> {
-        if let Some(done) = self.kept.dropped.clone().filter(|d| d.by == by) {
+        if let Some(done) = self.kept.drops.iter().find(|d| d.by == by).cloned() {
             let action = match self.queue().asks().contains(&done.ask) {
                 true => Withdrawal::Reconcile,
                 false => Withdrawal::Removed,
@@ -428,7 +457,7 @@ impl Journal {
         };
         let mut kept = self.kept.clone();
         let action = kept.queue.withdraw(item)?;
-        kept.dropped = Some(Dropped {
+        kept.drops.push(Dropped {
             by: by.into(),
             ask: ask.clone(),
         });

@@ -312,14 +312,7 @@ impl History {
 
     /// The task that Forge last named for this pull request.
     pub fn task_of(&self, repo: &str, pr: u64) -> Option<u64> {
-        self.facts.values().rev().find_map(|m| {
-            let a = m.env.about.as_ref()?;
-            (m.env.sender == "forge"
-                && m.env.kind == "evt.forge.pr"
-                && a.repo.as_deref() == Some(repo)
-                && a.pr == Some(pr))
-            .then_some(a.issue)?
-        })
+        task_of(self.facts.values(), repo, pr)
     }
 
     /// `issues`: what the forge's risk evidence names beside the task. Their
@@ -355,6 +348,22 @@ impl History {
             through: self.head.through,
         }
     }
+}
+
+/// [History::task_of] in these facts, which come in the order of their places.
+pub fn task_of<'a>(
+    facts: impl DoubleEndedIterator<Item = &'a Message>,
+    repo: &str,
+    pr: u64,
+) -> Option<u64> {
+    facts.rev().find_map(|m| {
+        let a = m.env.about.as_ref()?;
+        (m.env.sender == "forge"
+            && m.env.kind == "evt.forge.pr"
+            && a.repo.as_deref() == Some(repo)
+            && a.pr == Some(pr))
+        .then_some(a.issue)?
+    })
 }
 
 async fn write(
