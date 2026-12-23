@@ -103,7 +103,7 @@ async fn read(hub: &dyn Hub, key: &str) -> Result<(hgl_ai_kit::Doc, Option<hgl_a
     ensure!(
         matches!(
             name.split('.').next(),
-            Some("host" | "seat" | "unit" | "task" | "pr" | "timeline" | "thread")
+            Some("host" | "seat" | "unit" | "task" | "pr" | "timeline" | "thread" | "usual")
         ),
         "unknown state key"
     );
