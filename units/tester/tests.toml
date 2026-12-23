@@ -18,3 +18,10 @@ name = "parsers"
 run = "tests/parsers"
 parser = "cargo"
 time = "10m"
+
+[[step]]
+name = "hub"
+run = "tests/hub"
+parser = "cargo"
+needs = ["tool:nats-server"]
+time = "10m"
