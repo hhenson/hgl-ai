@@ -1,5 +1,7 @@
 //! Package the event contracts with the executable. The kit's test reader
 //! looks up files in a checkout, which a deployed service does not have.
+//! A packed test program has none either, so the examples that the risk tests
+//! list are embedded too.
 use serde_json::Value;
 use std::{collections::BTreeMap, env, fs, path::Path};
 
@@ -46,8 +48,33 @@ fn references(v: &Value, refs: &mut Vec<String>) {
     }
 }
 
+/// Every example in `dir` by its name, without `.json`.
+fn examples(dir: &Path) -> BTreeMap<String, Value> {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        println!("cargo:rerun-if-changed={}", path.display());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let name = name.strip_suffix(".json").unwrap().to_owned();
+        let value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        found.insert(name, value);
+    }
+    found
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=unit.toml");
+    let risk = examples(Path::new(
+        "../../contracts/forge/doc.forge.risk.v1.examples/ok",
+    ));
+    let out = env::var_os("OUT_DIR").unwrap();
+    let out = Path::new(&out);
+    fs::write(
+        out.join("risk-examples.json"),
+        serde_json::to_vec(&risk).unwrap(),
+    )
+    .unwrap();
     let mut schemas = BTreeMap::new();
     let unit: toml::Table = toml::from_str(include_str!("unit.toml")).unwrap();
     for id in ["provides", "consumes"]
@@ -66,7 +93,7 @@ fn main() {
         include_schema(&path, &mut schemas);
     }
     fs::write(
-        Path::new(&env::var_os("OUT_DIR").unwrap()).join("schemas.json"),
+        out.join("schemas.json"),
         serde_json::to_vec(&schemas).unwrap(),
     )
     .unwrap();

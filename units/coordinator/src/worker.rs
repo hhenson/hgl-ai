@@ -35,7 +35,7 @@ impl Worker {
     }
 }
 
-fn review(role: &str) -> bool {
+pub(crate) fn review(role: &str) -> bool {
     role == "review" || role.starts_with("review-")
 }
 

@@ -2,7 +2,7 @@
 //! Real `hgl-ai-usage` executable and live JetStream hub. Other units play contract examples.
 
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::Arc;
 
@@ -14,6 +14,10 @@ use hgl_ai_kit::testing::{
 use hgl_ai_kit::{Draft, Hub, UtcClock};
 use serde_json::{Value, json};
 
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -23,13 +27,33 @@ impl Drop for Daemon {
 }
 
 fn example(path: &str) -> Value {
-    let file = Path::new("../../contracts").join(path);
-    serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    serde_json::from_str(&CONTRACTS[path]).unwrap()
+}
+
+fn layout() -> Layout {
+    let hubs = CONTRACTS
+        .iter()
+        .filter(|(name, _)| name.ends_with("/hub.toml"));
+    let hubs: Vec<_> = hubs
+        .map(|(name, text)| (name.clone(), text.clone()))
+        .collect();
+    Layout::from_files(&hubs).unwrap()
+}
+
+/// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
+fn program() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    if dir.ends_with("tests") {
+        dir.with_file_name("bin").join("hgl-ai-usage")
+    } else {
+        env!("CARGO_BIN_EXE_hgl-ai-usage").into()
+    }
 }
 
 #[tokio::test]
 async fn live_account_reading_rewrite_restart_and_cli() {
-    let layout = Layout::read(Path::new("../../contracts")).unwrap();
+    let layout = layout();
     let live = LaidOut::start(&layout, &["usage", "bridge.host-a", "operator"]).await;
     let dir = OwnedDir::new("usage").unwrap();
     let credential = dir.path().join("key");
@@ -47,7 +71,7 @@ async fn live_account_reading_rewrite_restart_and_cli() {
     )
     .unwrap();
     let command = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_hgl-ai-usage"));
+        let mut c = Command::new(program());
         c.env("HGL_AI_HOST_FILE", &settings);
         c
     };
@@ -90,7 +114,7 @@ async fn live_account_reading_rewrite_restart_and_cli() {
 
     // The list of ways and a bad figure need no settings, so no hub.
     let offline = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hgl-ai-usage"))
+        Command::new(program())
             .env("HGL_AI_HOST_FILE", dir.path().join("missing.toml"))
             .args(args)
             .output()

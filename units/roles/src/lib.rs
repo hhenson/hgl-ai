@@ -7,6 +7,9 @@ mod child;
 mod close;
 mod endpoint;
 mod git;
+#[cfg(test)]
+#[path = "../tests/support/inputs.rs"]
+mod inputs;
 mod job;
 mod launch;
 mod limits;

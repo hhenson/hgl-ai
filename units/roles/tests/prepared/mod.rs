@@ -51,8 +51,7 @@ fn serve(listener: &TcpListener, reply: impl FnOnce(&Value) -> Option<String>) -
     let request: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(request["token"], TOKEN);
     let mut record = json!({"request":request,"reply":{"error":"none"}});
-    let mut contracts = Contracts::open(&roots()).unwrap();
-    let errors = contracts.check("cmd.bridge.prepared.v1", &record);
+    let errors = check("cmd.bridge.prepared.v1", &record);
     assert!(errors.is_empty(), "{errors:?} {record}");
     let prepared = record["request"]["prepared"].take();
     if let Some(line) = reply(&prepared) {
@@ -64,7 +63,7 @@ fn serve(listener: &TcpListener, reply: impl FnOnce(&Value) -> Option<String>) -
 impl Fixture {
     fn bound_command(&self, req: &Value, listener: &TcpListener) -> Command {
         let from = self.command(req);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai-roles"));
+        let mut cmd = Command::new(program());
         for (key, value) in from.get_envs() {
             if let Some(value) = value {
                 cmd.env(key, value);

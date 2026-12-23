@@ -59,7 +59,7 @@ exec run/program "$@"
         req["role"] = json!("reviewer");
         req["seat"]["role"] = json!(role);
         req["target"]["head"] = json!(self.head());
-        let mut note = read(roots()[0].join("roles/note.review.v2.examples/ok/round-1.json"));
+        let mut note = contract("roles/note.review.v2.examples/ok/round-1.json");
         note["env"].as_object_mut().unwrap().remove("to");
         note["env"]["to_parts"] = req["seat"].clone();
         note["env"]["about"]["head"] = req["target"]["head"].clone();
@@ -191,8 +191,10 @@ exec run/program "$@"
         let ack = read(self.root.join("ack"));
         assert_eq!(ack["note"]["body"], receipt["body"]);
         assert_eq!(ack["note"]["env"]["v"], 2);
-        let errors = Contracts::open(&roots()).unwrap().check("cmd.roles.note-send.v1",
-            &json!({"args":["--kind","receipt","--body-file","receipt","--json"],"result":ack,"exit":0}));
+        let errors = check(
+            "cmd.roles.note-send.v1",
+            &json!({"args":["--kind","receipt","--body-file","receipt","--json"],"result":ack,"exit":0}),
+        );
         assert!(errors.is_empty(), "{errors:?}");
         r
     }
@@ -426,9 +428,8 @@ fn reviewer_cannot_grant_the_task_as_its_session_or_publish_after_a_lost_release
 
 fn detach(f: &Fixture) {
     f.git.run(&f.src, ["checkout", "--detach", "-q"]).unwrap();
-    let mut made = read(roots()[0].join("tree/cmd.tree.make.v1.examples/ok/reviewer-at-head.json"))
-        ["result"]
-        .take();
+    let mut made =
+        contract("tree/cmd.tree.make.v1.examples/ok/reviewer-at-head.json")["result"].take();
     let file = &mut made["file"];
     file.as_object_mut().unwrap().remove("branch");
     file["review"] = json!(true);

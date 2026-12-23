@@ -62,9 +62,7 @@ impl Fixture {
         let r = lines.pop().unwrap();
         let record = json!({"args":["--request","request","--json"],"request":req,"result":r,
             "exit":0,"control":{"out":lines,"in":[end]}});
-        let errors = Contracts::open(&roots())
-            .unwrap()
-            .check("cmd.roles.turn.v2", &record);
+        let errors = check("cmd.roles.turn.v2", &record);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(r["outcome"], "failed", "{r}");
         assert_eq!(

@@ -270,7 +270,7 @@ async fn only_a_change_to_the_current_binding_invalidates_corroborated_effort() 
 }
 
 // The review NOTE is stored, but its acknowledgement never comes back.
-struct LostReviewAck;
+pub(super) struct LostReviewAck;
 #[async_trait::async_trait]
 impl Notes for LostReviewAck {
     async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {

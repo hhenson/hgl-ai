@@ -351,11 +351,8 @@ mod tests {
         assert_eq!(ctrl.apply(&end).as_deref(), Some("stop"));
         let record = json!({"args":["--request","turn.json","--json"],"request":req,"control":{"out":[event],"in":[end]},"exit":0,
           "result":{"messages":[],"outcome":"failed","failure":{"turn_id":j.turn_id,"why":"stop","ending":{"kind":"controller-ended","reason":"stop"}}}});
-        let mut contracts =
-            Contracts::open(&[
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contracts")
-            ])
-            .unwrap();
+        let dir = crate::inputs::staged(|name| name.ends_with(".schema.json"));
+        let mut contracts = Contracts::open(&[dir.path().to_owned()]).unwrap();
         let errors = contracts.check("cmd.roles.turn.v2", &record);
         assert!(errors.is_empty(), "{errors:?}");
         end.as_object_mut().unwrap().remove("warning");

@@ -245,12 +245,10 @@ mod tests {
 
     #[test]
     fn every_matched_example_ends_its_wait_and_every_refused_one_does_not() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../contracts/roles/cmd.roles.turn.v2.examples/ok");
+        let dir = "roles/cmd.roles.turn.v2.examples/ok/";
         let mut seen = [0, 0];
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let name = entry.unwrap().path();
-            let name = name.file_stem().unwrap().to_str().unwrap();
+        let names = crate::inputs::CONTRACTS.keys();
+        for name in names.filter_map(|name| name.strip_prefix(dir)?.strip_suffix(".json")) {
             let refused = name.starts_with("refused-");
             if !refused && !name.starts_with("matched-") {
                 continue;

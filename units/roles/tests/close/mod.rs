@@ -2,7 +2,7 @@
 use super::*;
 
 fn example() -> Value {
-    read(roots()[0].join("roles/cmd.roles.turn.v2.examples/ok/landed-distil.json"))
+    contract("roles/cmd.roles.turn.v2.examples/ok/landed-distil.json")
 }
 
 /// The example's request, at the host whose place tree's examples name.
@@ -14,7 +14,7 @@ pub fn landed() -> Value {
 }
 
 fn closed(mut req: Value) -> Value {
-    let note = read(roots()[0].join("roles/note.closed.v1.examples/ok/closed.json"));
+    let note = contract("roles/note.closed.v1.examples/ok/closed.json");
     req["notes"][0]["note"] = note;
     req
 }
@@ -304,9 +304,7 @@ fn a_turn_level_end_stops_a_held_removal() {
     assert_eq!(r["messages"], example()["result"]["messages"]);
     let record = json!({"args":["--request","request","--json"],"request":req,"result":r,"exit":0,
         "control":{"out":[],"in":[end]}});
-    let errors = Contracts::open(&roots())
-        .unwrap()
-        .check("cmd.roles.turn.v2", &record);
+    let errors = check("cmd.roles.turn.v2", &record);
     assert!(errors.is_empty(), "{errors:?}");
     drop(stdin);
 }

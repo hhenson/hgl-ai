@@ -36,6 +36,9 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 
+[build-dependencies]
+serde_json = "1"
+
 [[test]]
 name = "integration"
 required-features = ["integration"]

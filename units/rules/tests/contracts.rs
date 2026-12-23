@@ -1,15 +1,32 @@
-use hgl_ai_kit::testing::contract;
+use hgl_ai_kit::testing::{contract, hub_process::OwnedDir};
 use hgl_ai_rules::{RULES, schema};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::fs;
+
+#[path = "support/inputs.rs"]
+mod inputs;
+use inputs::CONTRACTS;
+
+/// The kit's player reads a directory: the contracts and the unit's manifest in one.
+fn staged() -> OwnedDir {
+    let dir = OwnedDir::new("rules-contracts").unwrap();
+    for (name, text) in CONTRACTS.iter() {
+        let path = dir.path().join("contracts").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    fs::write(dir.path().join("unit.toml"), include_str!("../unit.toml")).unwrap();
+    dir
+}
 
 #[tokio::test]
 async fn service() {
     // revert.json reads revision 40. Seed a real bucket revision before
     // starting the service. The guarded edits name independent snapshots.
+    let dir = staged();
     contract::service(
-        &["../../contracts".into()],
-        Path::new("unit.toml"),
+        &[dir.path().join("contracts")],
+        &dir.path().join("unit.toml"),
         |hub| async move {
             let value = json!({"tasks_in_hand":3});
             let mut revision = hub.doc_create(RULES, value.clone()).await?;
@@ -34,20 +51,16 @@ fn compiled_schemas_match_every_example() {
         ("scheduler", "evt.scheduler.tick.v1"),
     ] {
         for (dir, ok) in [("ok", true), ("bad", false)] {
-            let root = format!("../../contracts/{unit}/{id}.examples/{dir}");
+            let dir = format!("{unit}/{id}.examples/{dir}/");
             let mut count = 0;
-            for file in fs::read_dir(root).unwrap() {
-                let path = file.unwrap().path();
-                if path.extension().is_none_or(|e| e != "json") {
-                    continue;
-                }
-                let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            for (name, text) in CONTRACTS.iter().filter(|(name, _)| name.starts_with(&dir)) {
+                let v: Value = serde_json::from_str(text).unwrap();
                 let value = if id.starts_with("doc.") {
                     &v
                 } else {
                     &v["body"]
                 };
-                assert_eq!(schema::accepts(id, value), ok, "{}", path.display());
+                assert_eq!(schema::accepts(id, value), ok, "{name}");
                 count += 1;
             }
             assert!(count > 0);
