@@ -985,6 +985,21 @@ async fn a_source_change_that_wins_refuses_both_refs() {
         assert!(!out.status.success(), "{change}: {}", text(&out));
         r.assert_unmoved(change);
         assert!(r.refusals().contains(why), "{change}: {}", r.refusals());
+        if change == "close" {
+            // Of two, the path names one. The list has both, the newest first.
+            let ask = json!({"title": "again", "head": "task", "base": "main"});
+            let made = forge
+                .api("writer", "POST", &format!("{api}/pulls"), ask)
+                .await;
+            assert_eq!(made["number"], 2);
+            let path = format!("{api}/pulls/main/task");
+            let named = forge.api("writer", "GET", &path, Value::Null).await;
+            assert!(named["number"] == 1 || named["number"] == 2, "{named}");
+            let path = format!("{api}/pulls?state=all&limit=50");
+            let listed = forge.api("writer", "GET", &path, Value::Null).await;
+            assert_eq!(listed.as_array().unwrap().len(), 2);
+            assert_eq!([&listed[0]["number"], &listed[1]["number"]], [2, 1]);
+        }
     }
 }
 

@@ -452,24 +452,19 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                     None => return Ok(Reply::new(404, "")),
                 }
             }
-            "pulls?state=all&limit=50" | "pulls?state=open&limit=50"
-                if f.fail_after_post && f.posts > 0 =>
-            {
-                return Ok(Reply::new(503, ""));
-            }
-            "pulls?state=open&limit=50" if f.paged => {
-                return Ok(Reply::new(200, json!([f.pulls[0]]).to_string())
-                    .with_header("x-total-count", f.pulls.len().to_string()));
-            }
-            "pulls?state=open&limit=50&page=2" if f.fail_page => return Ok(Reply::new(500, "")),
-            "pulls?state=open&limit=50&page=2" => {
-                return Ok(Reply::new(200, json!(&f.pulls[1..]).to_string())
-                    .with_header("x-total-count", f.pulls.len().to_string()));
-            }
-            "pulls?state=all&limit=50" => json!(f.pulls),
-            "pulls?state=open&limit=50" => {
-                let open = f.pulls.iter().filter(|p| p["state"] == "open");
-                json!(open.collect::<Vec<_>>())
+            // As Forgejo: the newest first.
+            _ if path.starts_with("pulls?state=all&limit=50") => {
+                let page = path.split("&page=").nth(1);
+                let page = page.map_or(1, |page| page.parse::<usize>().unwrap());
+                if f.fail_after_post && f.posts > 0 || f.fail_page && page == 2 {
+                    return Ok(Reply::new(503, ""));
+                }
+                let mut pulls = f.pulls.iter().collect::<Vec<_>>();
+                pulls.sort_by_key(|p| std::cmp::Reverse(p["number"].as_u64()));
+                let size = if f.paged { 1 } else { 50 };
+                let rows = pulls.chunks(size).nth(page - 1).unwrap_or_default();
+                return Ok(Reply::new(200, json!(rows).to_string())
+                    .with_header("x-total-count", pulls.len().to_string()));
             }
             "pulls/40" if f.pull_unavailable => return Ok(Reply::new(503, "")),
             "pulls/40" => {

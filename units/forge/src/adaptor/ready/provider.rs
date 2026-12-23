@@ -4,8 +4,8 @@ use super::{
     retry, rows, shown, unread,
 };
 use crate::{
-    MAX_JSON,
-    http::{Method, Request},
+    MAX_JSON, PAGE_LIMIT,
+    http::{self, Method, Request},
     sha_at,
 };
 use hgl_ai_kit::hub::is_repo;
@@ -184,30 +184,25 @@ impl Ready<'_> {
     }
 
     /// The pull request of the branch. `known`: its number, where the claim has one.
-    // Forgejo answers by base and head for a pull request of any state, so a
-    // closed one is found too. Of several it names one, but it makes no second
-    // open one between the same two branches. One to another base is found by
-    // its known number or, before there is a number, among the open ones. The
-    // list of all grows with each task (hgl-ai#4211).
+    // Forgejo answers by base and head at once, for a pull request of any state,
+    // but names one of several. The list has the others, also those to another
+    // base. The branch had none before its task, and none beside the claim's own
+    // when that was made, so the list is read only back to there (hgl-ai#4211).
     pub(super) async fn branch_pr(&self, known: Option<u64>) -> Result<Option<u64>> {
         let pulls = format!("{}/pulls", self.api()?);
-        let branch = &self.work.branch;
-        let mut found = self
-            .own_pull(&format!("{pulls}/{}/{branch}", self.base))
-            .await?;
+        let path = format!("{pulls}/{}/{}", self.base, self.work.branch);
+        let mut found = self.own_pull(&path).await?;
         if let Some(known) = known {
-            return match found {
-                Some(other) if other != known => Err(self.two(known, other)),
-                Some(_) => Ok(found),
-                None => self.own_pull(&format!("{pulls}/{known}")).await,
-            };
+            if found.is_none() {
+                found = self.own_pull(&format!("{pulls}/{known}")).await?;
+            }
+            if let Some(other) = found.filter(|&number| number != known) {
+                return Err(self.two(known, other));
+            }
         }
-        let open = self
-            .repo
-            .list("open pull requests", &format!("{pulls}?state=open"))
-            .await
-            .map_err(|_| unread("the list of open pull requests"))?;
-        for pull in &open {
+        // Issues and pull requests are numbered in one row.
+        let after = known.unwrap_or(self.work.issue);
+        for pull in &self.pulls_after(&pulls, after).await? {
             let Some(number) = self.own(pull)? else {
                 continue;
             };
@@ -218,6 +213,70 @@ impl Ready<'_> {
             }
         }
         Ok(found)
+    }
+
+    /// Those of any state with a higher number than `after`, newest first. One
+    /// that is made during the read moves the others to later pages: go on after
+    /// the last one taken.
+    async fn pulls_after(&self, pulls: &str, after: u64) -> Result<Vec<Value>> {
+        let unusable = || unread("the list of the newest pull requests");
+        let mut found = Vec::new();
+        let mut last: Option<u64> = None;
+        let mut repeated: Option<u64> = None;
+        let mut size: Option<usize> = None;
+        let mut newest: Option<usize> = None;
+        let first = self
+            .repo
+            .url(&format!("{pulls}?state=all&limit={PAGE_LIMIT}"));
+        for page in 1..=http::MAX_PAGES {
+            let url = match page {
+                1 => first.clone(),
+                _ => format!("{first}&page={page}"),
+            };
+            let reply = self
+                .repo
+                .fetch(&url, http::JSON, MAX_JSON, "newest pull requests")
+                .await
+                .map_err(|_| unusable())?
+                .ok_or_else(unusable)?;
+            let total = reply
+                .header("x-total-count")
+                .and_then(|count| count.trim().parse::<usize>().ok())
+                .ok_or_else(unusable)?;
+            let size = *size.get_or_insert(total);
+            match newest.replace(total) {
+                Some(old) if old > total => return Err(unusable()),
+                Some(old) if old < total => repeated = last,
+                _ => (),
+            }
+            let rows: Vec<Value> = serde_json::from_str(&reply.body).map_err(|_| unusable())?;
+            if rows.is_empty() && size > 0 {
+                return Err(unusable());
+            }
+            for row in rows {
+                let number = row["number"].as_u64().ok_or_else(unusable)?;
+                if let Some(seen) = repeated {
+                    if number < seen {
+                        return Err(unusable());
+                    }
+                    if number == seen {
+                        repeated = None;
+                    }
+                    continue;
+                }
+                if number <= after {
+                    return Ok(found);
+                }
+                if last.replace(number).is_some_and(|last| last <= number) {
+                    return Err(unusable());
+                }
+                found.push(row);
+            }
+            if found.len() >= size {
+                return Ok(found);
+            }
+        }
+        Err(unusable())
     }
 
     /// As [`Self::own`], of the one at `path`. None also if the forge has none there.

@@ -179,6 +179,38 @@ async fn an_order_that_the_agent_never_took_can_be_ended_once_the_unit_is_out() 
     running.stop().await.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_agent_without_a_broken_unit_stops_until_the_unit_is_back() {
+    let (f, mut running) = memory().await;
+    let (p, flight, local) = ends::broken(&f).await;
+    let before = f.report().await["units"]["builder"].clone();
+    let out = start(&f, &[]).await.unwrap();
+    assert_eq!(out["units"]["builder"], before);
+    let mut store = Store::load(f.hub("deploy"), "demo").await.unwrap();
+    let stopped = store.turn(&p, &f.opts, &f.schemas, |_| None).await;
+    let why = stopped.unwrap_err().to_string();
+    assert!(
+        why.contains("unknown unit builder") && why.contains(&flight),
+        "{why}"
+    );
+
+    // Back in the settings and repaired, its order can be ended.
+    start(&f, &[("builder", &local)]).await.unwrap();
+    ends::put(&local, false);
+    ends::asked(&f, &mut running, "e1", &flight).await;
+    let p = f.tick().await;
+    let ((), _) = tokio::join!(
+        async { f.apply(&p, &local).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    let ended = f.report().await["units"]["builder"].clone();
+    assert_eq!(
+        (&ended["state"], &ended["installed"]),
+        (&json!("idle"), &json!(OLD))
+    );
+    running.stop().await.unwrap();
+}
+
 /// The order of a unit has ended, and the agent starts without that unit before the
 /// service reads the outcome. It waits for that, and then forgets the version.
 #[cfg(feature = "integration")]

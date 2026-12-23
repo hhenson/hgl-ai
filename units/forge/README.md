@@ -113,8 +113,8 @@ changed paths from the unique merge base. A comparison with inconsistent
 tree pages, incompatible Git modes or an oversized encoded snapshot is
 refused before creation. An HTTP 200 that is not the answer asked for,
 such as a proxy's error page, a truncated body or a missing count, proves
-nothing and is retried. The v2 branch cases use all states here because
-even a closed PR spends the branch. The comparison cases cover range
+nothing and is retried. A PR of the branch in any state counts, because
+even a closed one spends the branch. The comparison cases cover range
 parents and recursive trees. Merge commit verification, statuses
 and root-only reads are outside this slice.
 
@@ -225,8 +225,11 @@ at the PR's creation if the PR's own row is missing, and at the creation of its
 task if the branch has no earlier row. A task's branch must not be older.
 
 Ready asks the forge for the PR by base and branch, which also finds a closed
-one. If that finds none, it reads the PR by its saved number. Without a number it
-also reads the open PRs, for one to another base. It never lists all PRs (#4211).
+one. If that finds none, it reads the PR by its saved number. The forge names only
+one, so Ready also reads the list, newest first, for a second PR or one to another
+base. It ends at the saved number or, without one, at the task's own number. So it
+reads one page for each 50 PRs made since then, whatever the repository's age. A
+PR made during the read does not end it (#4211).
 
 Both histories can lag the live branch. Tracking starts on the claimed
 branch even if a scan or hook published the opening before the first

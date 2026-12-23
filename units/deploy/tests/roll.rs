@@ -38,6 +38,8 @@ mod inputs;
 mod landings;
 #[path = "roll/limits.rs"]
 mod limits;
+#[path = "roll/marker.rs"]
+mod marker;
 #[path = "roll/overrides.rs"]
 mod overrides;
 #[path = "roll/platforms.rs"]
@@ -129,7 +131,8 @@ impl Fleet {
             memory: None,
             clients: clients
                 .into_iter()
-                .map(|h| (h.identity().to_string(), h))
+                // By unit: one with an identity for each host has the name before the dot.
+                .map(|h| (h.identity().split('.').next().unwrap().to_owned(), h))
                 .collect(),
             opts,
             schemas: Schemas::open(root).unwrap(),
@@ -539,6 +542,8 @@ struct Fake {
     stop: Option<tokio::sync::Notify>,
     busy: bool,
     unavailable: Mutex<(usize, bool)>,
+    // The agent still runs the program that this helper replaced.
+    replaced: bool,
     // How often the service cannot be put back.
     unsettled: Mutex<usize>,
 }
@@ -562,6 +567,7 @@ impl Fake {
             stop: None,
             busy: false,
             unavailable: Mutex::new((0, false)),
+            replaced: false,
             unsettled: Mutex::new(0),
         }
     }
@@ -630,6 +636,9 @@ impl Helper for Fake {
     }
     fn install_in_flight(&self) -> Result<bool> {
         Ok(self.busy)
+    }
+    fn runs_here(&self) -> bool {
+        !self.replaced
     }
     async fn rollback(&self) -> Result<()> {
         self.log("rollback");
@@ -925,7 +934,8 @@ async fn deploy_program_on_jetstream() {
 async fn dependent_recovery_on_jetstream() {
     // The live service is the sole writer of the plan. Use a current
     // input here and exercise restored snapshots on the scripted hub.
-    jetstream(async |f| {
+    // An override goes to the builder of the host that made the build.
+    jetstream_on("lab1", None, async |f| {
         f.seed_with_package(
             "tester",
             Some(json!([{
@@ -975,9 +985,24 @@ async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
 
 #[cfg(feature = "integration")]
 async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
+    jetstream_on("demo", set, story).await;
+}
+
+/// `host` has the played builder and tester, where their rows give each host its own.
+#[cfg(feature = "integration")]
+async fn jetstream_on(host: &str, set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
     use hgl_ai_kit::testing::layout::{LaidOut, Layout};
     let layout = Layout::read(std::path::Path::new("../../contracts")).unwrap();
-    let ids = [IDS.as_slice(), &["operator"]].concat();
+    let per_host = |id: &str| layout.units.iter().any(|u| u.unit == id && u.per_host);
+    let ids: Vec<_> = IDS
+        .iter()
+        .chain(&["operator"])
+        .map(|id| match per_host(id) {
+            true => format!("{id}.{host}"),
+            false => id.to_string(),
+        })
+        .collect();
+    let ids: Vec<_> = ids.iter().map(String::as_str).collect();
     let hub = LaidOut::start(&layout, &ids).await;
     let mut clients = vec![];
     for id in ids {

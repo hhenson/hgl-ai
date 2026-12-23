@@ -132,6 +132,10 @@ pub trait Helper: Send + Sync {
     fn install_in_flight(&self) -> Result<bool> {
         Ok(false)
     }
+    /// This process runs the program that is installed now, and not one it replaced.
+    fn runs_here(&self) -> bool {
+        true
+    }
 }
 
 async fn invoke(
@@ -313,6 +317,13 @@ impl Helper for Local {
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
     }
+    // The link leads to the file that was started, also once another has its name.
+    #[cfg(target_os = "linux")]
+    fn runs_here(&self) -> bool {
+        let of = |path: &Path| upgrade::BinaryId::of(path).ok();
+        let own = of(Path::new("/proc/self/exe"));
+        own.is_some() && own == of(&self.binary)
+    }
     async fn rollback(&self) -> Result<()> {
         self.helper("rollback").await?;
         Ok(())
@@ -443,6 +454,27 @@ mod tests {
         };
         assert_eq!(parts.0, 3);
         assert_eq!(hash, hex::encode(Sha256::digest(vec![7; size])));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_knows_that_its_program_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local = Local {
+            helper: "/helper".into(),
+            stage: dir.path().into(),
+            binary: std::env::current_exe().unwrap(),
+            artifact: "program".into(),
+            service: false,
+            host_file: PathBuf::new(),
+        };
+        assert!(local.runs_here());
+        // The same bytes in another file: the version put back, or a new one.
+        let copy = dir.path().join("program");
+        std::fs::copy(&local.binary, &copy).unwrap();
+        local.binary = copy;
+        assert!(!local.runs_here());
+        local.binary = dir.path().join("none");
+        assert!(!local.runs_here());
     }
     #[test]
     fn rollout_only_accepts_a_supervised_clean_status_and_never_repairs() {

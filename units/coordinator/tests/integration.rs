@@ -289,9 +289,18 @@ const GATE: &str = "[github.gate.hgl-ai]\nreview_receipt = true\nlander_serves =
                     [github.gate.hgl-ai.units.repository]\nverdicts = [\"linux-x86_64\"]\n\
                     [landing]\noverriders = []\n";
 
+/// The identity of `unit`, that of `host` where its row gives each host one.
+fn identity(layout: &Layout, unit: &str, host: &str) -> String {
+    match layout.units.iter().any(|u| u.unit == unit && u.per_host) {
+        true => format!("{unit}.{host}"),
+        false => unit.to_owned(),
+    }
+}
+
 /// A live hub with the other units' documents, and the program's host file.
 async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathBuf) {
     let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let builder = identity(&layout, "builder", "host-a");
     let units = [
         "coordinator",
         "operator",
@@ -302,7 +311,7 @@ async fn rig(edit: impl FnOnce(&mut Value)) -> (LaidOut, Played, OwnedDir, PathB
         "usage",
         "bridge.host-a",
         "bridge.host-b",
-        "builder",
+        &builder,
     ];
     let live = LaidOut::start(&layout, &units).await;
     let clock = || Arc::new(UtcClock);
@@ -816,7 +825,9 @@ async fn the_built_program_asks_again_for_a_workers_build_that_was_not_run() {
     let (live, played, _dir, settings) =
         rig(|rules| rules["stall_limits"]["not_run_wait"] = json!("1s")).await;
     let clock = Arc::new(UtcClock);
-    let builder = live.connect("builder", clock).await.unwrap();
+    let layout = Layout::read("../../contracts".as_ref()).unwrap();
+    let builder = identity(&layout, "builder", "host-a");
+    let builder = live.connect(&builder, clock).await.unwrap();
     let mut asks = builder.requests("builder").await.unwrap();
     let mut binds = played.bridge.requests("bridge").await.unwrap();
     played.label(FIRST).await;
