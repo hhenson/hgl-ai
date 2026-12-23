@@ -134,6 +134,9 @@ async fn service_refuses_the_example_of_an_empty_ready_branch() {
     let dir = OwnedDir::new("coordinator-contracts").unwrap();
     copy_dir(Path::new(CONTRACTS), dir.path());
     let mut bad = example("roles/evt.roles.ready.v1.examples/ok/first-issue-branch.json");
+    // The player keeps a bad event's id, and an example of evt.forge.refused.v1
+    // names the good Ready's. That one must not find this.
+    bad["env"]["id"] = json!("ready-empty-branch");
     bad["body"]["branch"] = json!("");
     let file = dir
         .path()
