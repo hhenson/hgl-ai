@@ -31,6 +31,8 @@ pub struct Source {
     /// The only fields that the page is given, where it does not need the whole. A dot
     /// goes into an object. A document with none of them is not shown.
     fields: &'static [&'static str],
+    /// The fields that no page is given, wherever they stand in the document.
+    without: &'static [&'static str],
     /// A build or a run is held until it has ended: the hub keeps every record.
     until_ended: bool,
 }
@@ -41,6 +43,7 @@ const fn all(of: &'static str, contract: &'static str, fields: &'static [&'stati
         of,
         contract,
         fields,
+        without: &[],
         until_ended,
     }
 }
@@ -52,7 +55,7 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
-pub const SOURCES: [Source; 8] = [
+pub const SOURCES: [Source; 10] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -79,6 +82,8 @@ pub const SOURCES: [Source; 8] = [
             "reason",
             "started_at",
             "steps",
+            "total_steps",
+            "queue_position",
             "test_plan",
         ],
     ),
@@ -100,9 +105,17 @@ pub const SOURCES: [Source; 8] = [
             "reason",
             "started_at",
             "steps",
+            "total_steps",
+            "queue_position",
             "build",
         ],
     ),
+    // Its questions, and the answers with what came of them.
+    // Not who gave them: reading needs no sign-in, and that is the name of a login.
+    Source {
+        without: &["user", "handle"],
+        ..all("doc.owner.thread.", "doc.owner.thread.v1", &[])
+    },
     all(
         "doc.usage.account.",
         "doc.usage.account.v1",
@@ -115,11 +128,13 @@ pub const SOURCES: [Source; 8] = [
             "plan",
             "observed_at",
             "buckets",
+            "exhaustion",
             "limit_reached",
             "forecast",
             "replaced_by",
         ],
     ),
+    all("doc.bridge.load.", "doc.bridge.load.v1", &[]),
 ];
 
 impl Source {
@@ -147,6 +162,7 @@ impl Source {
             [] => value,
             fields => pick(&value, fields),
         };
+        leave_out(&mut value, self.without);
         mask(&mut value);
         Ok((value != json!({})).then_some(value))
     }
@@ -170,6 +186,17 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
         }
     }
     out
+}
+
+fn leave_out(v: &mut Value, names: &[&str]) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|name, _| !names.contains(&name.as_str()));
+            m.values_mut().for_each(|v| leave_out(v, names));
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| leave_out(v, names)),
+        _ => {}
+    }
 }
 
 fn mask(v: &mut Value) {
@@ -429,26 +456,47 @@ fn over(task: &Value, old: Time) -> bool {
 
 /// Read when a page asks for one, and not followed.
 pub const TIMELINE: &str = "doc.state.timeline.v1";
+const THREAD: &str = "doc.state.thread.v2";
 
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
 pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, HubError> {
-    let part = async |name: String| -> Result<Option<Value>, HubError> {
-        let Some(doc) = hub.doc_get(&name).await? else {
+    parts(hub, TIMELINE, &format!("doc.state.timeline.{key}"), "rows").await
+}
+
+/// The reviews of a task's pull request with their findings, in the forge's order. Of the
+/// task's text the page is given these and the title, and no comment.
+pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
+    let name = format!("doc.state.thread.{key}");
+    let reviews = parts(hub, THREAD, &name, "reviews").await?;
+    let shown = ["id", "at", "verdict", "body", "findings"];
+    Ok((reviews.iter().flatten())
+        .map(|r| pick(r, &shown))
+        .collect())
+}
+
+/// The list `field` of a document that can have several parts, over all of them.
+async fn parts(
+    hub: &dyn Hub,
+    contract: &str,
+    first: &str,
+    field: &str,
+) -> Result<Option<Vec<Value>>, HubError> {
+    let part = async |name: &str| -> Result<Option<Value>, HubError> {
+        let Some(doc) = hub.doc_get(name).await? else {
             return Ok(None);
         };
         if doc.value["withdrawn"] == true {
             return Ok(None);
         }
-        let read = read(TIMELINE, doc.value);
+        let read = read(contract, doc.value);
         read.map(Some)
             .map_err(|why| HubError::Invalid(format!("{name} is {why}")))
     };
-    let first = format!("doc.state.timeline.{key}");
-    let Some(mut head) = part(first.clone()).await? else {
+    let Some(mut head) = part(first).await? else {
         return Ok(None);
     };
-    let take = |v: &mut Value| match v["rows"].take() {
+    let take = |v: &mut Value| match v[field].take() {
         Value::Array(rows) => rows,
         _ => Vec::new(),
     };
@@ -456,9 +504,7 @@ pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, Hu
     for n in 2..=head["parts"].as_u64().unwrap_or(1) {
         let name = format!("{first}.{n}");
         let missing = || HubError::Invalid(format!("{name} is missing"));
-        rows.append(&mut take(
-            &mut part(name.clone()).await?.ok_or_else(missing)?,
-        ));
+        rows.append(&mut take(&mut part(&name).await?.ok_or_else(missing)?));
     }
     Ok(Some(rows))
 }

@@ -1,0 +1,13 @@
+{
+  "args": [
+    "--kind",
+    "ready",
+    "--body-file",
+    "ready.md",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {
+    "error": "a Ready needs --headline: one line of at most 160 characters, what this lets the user do or what no longer goes wrong"
+  }
+}

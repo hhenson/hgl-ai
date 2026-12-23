@@ -1,0 +1,210 @@
+//! A run's record alone tells what it waits for and which step it is on.
+use super::*;
+use hgl_ai_kit::Revisions;
+
+const CHECK: &str = "artifacts/pack/tests/check";
+const GATE_RUN: &str = "20261219-101502-3cb902";
+
+/// Packed tests that each wait for one line of the test.
+struct Gate {
+    line: std::fs::File,
+    program: Vec<u8>,
+    _dir: tempfile::TempDir,
+}
+
+impl Gate {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("gate");
+        let path = std::ffi::CString::new(gate.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // Open at both ends, so that neither side waits for the other to open.
+        let mut both = std::fs::OpenOptions::new();
+        let line = both.read(true).write(true).open(&gate).unwrap();
+        let program = format!(
+            "#!/bin/sh\nread line <'{}'\necho 'test unit ... ok'\n",
+            gate.display()
+        );
+        Self {
+            line,
+            program: program.into_bytes(),
+            _dir: dir,
+        }
+    }
+    fn open(&mut self) {
+        std::io::Write::write_all(&mut self.line, b"go\n").unwrap();
+    }
+}
+
+/// The record as it is once `is` holds.
+async fn until(record: &mut Revisions, is: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let doc = record.next().await.unwrap().unwrap();
+        if is(&doc.value) {
+            return doc.value;
+        }
+    }
+}
+
+fn runs_unit(r: &Value) -> bool {
+    r["status"] == "running" && r["steps"][0]["status"] == "running"
+}
+
+fn waits(r: &Value, at: Option<u64>, why: &str) -> bool {
+    r["status"] == "queued" && r["queue_position"].as_u64() == at && r["reason"] == why
+}
+
+/// The run that tests `build`, which has one.
+async fn run_of(h: &dyn Hub, build: &Value) -> String {
+    let runs = crate::service::records(h).await.unwrap();
+    let run = runs.iter().find(|r| r["build"] == *build).unwrap();
+    format!("doc.tester.run.{}", run["id"].as_str().unwrap())
+}
+
+/// A further build of `built`, with the builder's record of it.
+async fn another(p: &Player, built: &Value, id: &str, change: impl Fn(&mut Value)) -> Value {
+    let mut other = built.clone();
+    other["env"]["id"] = format!("built-{id}").into();
+    other["body"]["id"] = id.into();
+    change(&mut other["body"]);
+    p.connect("builder")
+        .doc_create(&format!("doc.builder.build.{id}"), build_doc(p, &other))
+        .await
+        .unwrap();
+    other
+}
+
+#[tokio::test]
+async fn a_run_is_followed_from_queued_to_its_end_by_its_record() {
+    let e = Examples::new();
+    let manifest = UnitToml::load(&e.manifest()).unwrap();
+    let mut p = Player::new(&e.roots()).unwrap();
+    p.limit_reads(&manifest);
+    let dir = tempfile::tempdir().unwrap();
+    let mut gate = Gate::new();
+    let own = BTreeMap::from([(CHECK.to_owned(), gate.program.clone())]);
+    let (built, server) = pack_with(&p, own).await;
+    let h = p.connect("tester");
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    let first = format!("doc.tester.run.{GATE_RUN}");
+    let mut first = h.doc_watch(&first).await.unwrap();
+    until(&mut first, runs_unit).await;
+
+    // Named tests of the same task, one of which the trigger leaves out.
+    let mut request = requests::custom(&p, &built);
+    request["body"]["steps"] = json!(["unit", "night"]);
+    request["body"]["worktree_trigger"] = "full".into();
+    request["body"].as_object_mut().unwrap().remove("times");
+    let reply = ask(&mut p, &mut service, "req.tester.run.v1", &request).await;
+    assert_eq!(reply.state, State::Accepted, "{reply:?}");
+    let id = request["body"]["id"].as_str().unwrap();
+    let mut record = h.doc_watch(&format!("doc.tester.run.{id}")).await.unwrap();
+    let task = format!("waits for test run {GATE_RUN} of the same task");
+    let queued = until(&mut record, |r| waits(r, Some(1), &task)).await;
+    assert_eq!(queued["steps"], json!([]));
+
+    // A run of no task waits for the place alone, and so comes before it.
+    let artifact = another(&p, &built, "20261219-090503-ab12cd", |b| {
+        b["purpose"] = "artifact".into();
+        b["base_sha"] = b["head"].clone();
+        b["version"] = b["head"].clone();
+    });
+    let artifact = artifact.await;
+    deliver_build(&mut p, &mut service, &artifact).await;
+    let place = "waits for a free place: test-a has 1 test run at a time";
+    let second = run_of(h.as_ref(), &artifact["body"]["id"]).await;
+    let mut second = h.doc_watch(&second).await.unwrap();
+    until(&mut second, |r| waits(r, Some(1), place)).await;
+    until(&mut record, |r| waits(r, Some(2), &task)).await;
+    // Neither has started, and no event says so.
+    assert_eq!(events(&p, "evt.tester.run").len(), 1);
+
+    gate.open();
+    let first = until(&mut first, |r| r["status"] == "pass").await;
+    // The first of its kind had nothing to go by. The next has the first.
+    assert!(first["usual_ms"].is_null());
+    let usual = &first["wall_ms"];
+    let next = until(&mut second, |r| runs_unit(r) && r["usual_ms"] == *usual).await;
+    until(&mut record, |r| waits(r, Some(1), place)).await;
+    gate.open();
+    until(&mut second, |r| r["status"] == "pass").await;
+
+    let running = until(&mut record, runs_unit).await;
+    assert!(running["queue_position"].is_null() && running["reason"].is_null());
+    assert_eq!(running["total_steps"], 2);
+    let night = &running["steps"][1];
+    assert_eq!(night["name"], "night");
+    assert_eq!(night["status"], "skipped");
+    assert_eq!(night["trigger_skip"], "trigger-mismatch");
+    let mut contracts = Contracts::open(&e.roots()).unwrap();
+    for r in [&queued, &running, &next] {
+        let errors = contracts.check("doc.tester.run.v2", r);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    gate.open();
+    let ended = until(&mut record, |r| r["status"] == "pass").await;
+    assert_eq!(ended["steps"][0]["status"], "pass");
+    assert_eq!(ended["steps"][1], *night);
+    assert!(ended["queue_position"].is_null() && ended["reason"].is_null());
+    // Neither of the two others ran just these tests.
+    assert!(ended["usual_ms"].is_null());
+
+    w.drained().await;
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+    let errors = p.check_published(&manifest);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[tokio::test]
+async fn a_run_names_the_one_whose_result_it_waits_for_and_an_end_leaves_no_step_running() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // One each: cap's double leaves the program of an ended run at its gate.
+    let (never, mut gate) = (Gate::new(), Gate::new());
+    let same = "20261219-090501-ab12cd";
+    let own = BTreeMap::from([
+        (CHECK.to_owned(), never.program.clone()),
+        (format!("{same}:{CHECK}"), gate.program.clone()),
+    ]);
+    let (built, server) = pack_with(&p, own).await;
+    let h = p.connect("tester");
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    deliver_build(&mut p, &mut service, &built).await;
+    let first = format!("doc.tester.run.{GATE_RUN}");
+    let mut first = h.doc_watch(&first).await.unwrap();
+    until(&mut first, runs_unit).await;
+    let of = built["body"]["id"].clone();
+    let same = another(&p, &built, same, |b| {
+        b["reused"] = json!({"from":of,"host":"host-a","how":"pass"});
+    });
+    let same = same.await;
+    deliver_build(&mut p, &mut service, &same).await;
+    let second = run_of(h.as_ref(), &same["body"]["id"]).await;
+    let mut second = h.doc_watch(&second).await.unwrap();
+    let why = format!("waits for test run {GATE_RUN} of the same build");
+    until(&mut second, |r| waits(r, None, &why)).await;
+
+    let mut end = fixture(&p, "override.tester.v2", "end.json");
+    end["body"]["item"]["id"] = GATE_RUN.into();
+    let reply = ask(&mut p, &mut service, "override.tester.v2", &end).await;
+    assert_eq!(reply, Reply::done());
+    let ended = until(&mut first, |r| r["status"] == "not-run").await;
+    assert_eq!(ended["reason"], "ended");
+    assert_eq!(ended["steps"][0]["name"], "unit");
+    assert_eq!(ended["steps"][0]["status"], "stopped");
+
+    // Without a result to take over, it does the work itself.
+    until(&mut second, runs_unit).await;
+    gate.open();
+    let passed = until(&mut second, |r| r["status"] == "pass").await;
+    assert!(passed["reason"].is_null() && passed["reused"].is_null());
+    w.drained().await;
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}

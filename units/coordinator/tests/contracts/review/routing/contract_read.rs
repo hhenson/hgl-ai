@@ -1,0 +1,603 @@
+//! The designer's read of a contract change comes before its last review
+//! (#2693). The bridge, the designer and the reviewers are played.
+use super::landing::asked;
+use super::*;
+
+/// A repository with units, whose contracts have a gate.
+fn landing() -> Value {
+    let row = json!({"verdicts":["linux-x86_64"]});
+    let gate = json!({"review_receipt":true,"tier3_paths":[],"units":{"contracts":row,"tree":row}});
+    json!({"github":{"gate":{"demo":gate}},"landing":{"overriders":[]}})
+}
+fn reads() -> Dispatch {
+    Dispatch {
+        landing: serde_json::from_value(landing()).unwrap(),
+        ..played(false)
+    }
+}
+async fn give(ctx: &Ctx, m: &Message) {
+    let done = reads().handle(ctx, m).await;
+    assert_eq!(done, Handled::Done, "{} {}", m.env.kind, m.place.seq);
+}
+
+fn designer() -> Seat {
+    Seat::Topic {
+        name: "designer".into(),
+        repo: "demo".into(),
+        issue: 12,
+    }
+}
+
+/// A change of these files, and its Ready. Day 19 has two stages, day 14 one.
+async fn change(day: u8, files: Value) -> (Player, UnitToml, Ctx, Message) {
+    let mut w = writer(3);
+    w.body["family"] = json!("gpt");
+    let (p, unit, ctx) = setup_unopened(day, true, Some(MAIN), Some(w)).await;
+    revise(&p, "rules", "doc.rules.rules", |r| {
+        let seat = json!({"name":"designer","role":"designer","account":"claude-a","model":"claude-opus-5-5"});
+        r["seat"].as_array_mut().unwrap().push(seat);
+    })
+    .await;
+    let mut opened = pr(5, "opened-with-files", HEAD, Some(12));
+    opened.body["files"] = files;
+    give(&ctx, &opened).await;
+    give(&ctx, &pr(6, "read", HEAD, Some(12))).await;
+    (p, unit, ctx, ready(7, HEAD, Some(40)))
+}
+async fn contract(day: u8) -> (Player, UnitToml, Ctx, Message) {
+    change(day, json!(["contracts/demo/a.json"])).await
+}
+
+fn requests(p: &Player) -> Vec<Message> {
+    all(p, "note.assign")
+}
+
+/// The designer's done for this request, or its objection.
+fn word(note: &Message, seq: u64, objects: bool) -> Message {
+    let mut m = event("roles/evt.roles.done.v2.examples/ok/triaged", seq);
+    if objects {
+        m.env.kind = "evt.roles.blocked".into();
+        m.env.v = 1;
+        m.body["text"] = json!("the field has two meanings");
+    }
+    m.env.about = note.env.about.clone();
+    m.env.seat = None;
+    m.env.seat_parts = Some(note.env.recipient().unwrap().into());
+    m.env.role = Some("designer".into());
+    m
+}
+
+/// The end of the turn that took this request in.
+fn ended(note: &Message, seq: u64) -> Message {
+    let mut m = event(
+        "bridge/evt.bridge.turn.v2.examples/ok/ended-escalate-by-topic",
+        seq,
+    );
+    m.body["id"] = json!(format!("20261219T113010Z-host-a-designer-demo-12-1-{seq}"));
+    m.body["seat"] = json!(note.env.recipient().unwrap());
+    m.body["role"] = json!("designer");
+    m.body["notes"] = json!([{"id":note.env.id}]);
+    m
+}
+
+/// Only the played controller's note has no contract, until #2947.
+fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
+    let mut found = p.check_published(unit);
+    found.retain(|f| !f.contains("note.escalate"));
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// Why the last review or the landing does not go on.
+fn reasons(p: &Player, rule: &str) -> Vec<String> {
+    let mut said = decisions(p, "escalate");
+    said.retain(|m| m.body["rule"] == rule);
+    said.iter()
+        .map(|m| m.body["reason"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn one_request_goes_out_and_the_last_review_follows_the_read() {
+    for order in ["read-first", "review-first", "end-before-done"] {
+        let (mut p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let (notes, said) = (requests(&p), decisions(&p, "forward"));
+        assert_eq!((notes.len(), said.len()), (1, 1));
+        let (note, decision) = (&notes[0], &said[0]);
+        assert_eq!(note.env.recipient(), Some(designer()));
+        let about = note.env.about.as_ref().unwrap();
+        assert_eq!(about.step.as_ref(), Some(&decision.env.id));
+        for about in [about, decision.env.about.as_ref().unwrap()] {
+            assert_eq!((about.issue, about.pr), (Some(12), Some(40)));
+            assert_eq!(about.head.as_deref(), Some(HEAD));
+        }
+        assert_eq!(decision.body["rule"], "contract-read");
+        assert_eq!(decision.body["state"], "applied");
+        assert_eq!(decision.body["to"], "designer");
+        assert_eq!(decision.body["note"]["seq"], note.place.seq);
+        assert_eq!(decision.body["note"]["id"], json!(note.env.id));
+        let text = note.body["text"].as_str().unwrap();
+        for part in [HEAD, "pr: 40", "issue: 12", &decision.env.id, &note.env.id] {
+            assert!(text.contains(part), "{text}");
+        }
+        // The first of two stages does not wait.
+        assert_eq!(asks(&p).len(), 1);
+
+        let first = receipt(&asks(&p)[0], 41, NEON, "clean");
+        let (done, end) = (word(note, 42, false), ended(note, 43));
+        let steps = match order {
+            "read-first" => [&done, &end, &first],
+            "review-first" => [&first, &done, &end],
+            _ => [&first, &end, &done],
+        };
+        for step in &steps[..2] {
+            give(&ctx, step).await;
+            give(&ctx, step).await;
+            assert_eq!(asks(&p).len(), 1, "{order}");
+        }
+        give(&ctx, steps[2]).await;
+        assert_eq!(asks(&p).len(), 2, "{order}");
+        assert_eq!(decisions(&p, "review")[1].body["binding"]["model"], CARBON);
+        assert!(asked(&p).is_empty());
+        for again in [&m, &first, &done, &end, &changed(44)] {
+            give(&ctx, again).await;
+        }
+        assert_eq!(asks(&p).len(), 2);
+        give(&ctx, &receipt(&asks(&p)[1], 53, CARBON, "clean")).await;
+        assert_eq!(asked(&p).len(), 1);
+        assert_eq!((requests(&p).len(), asks(&p).len()), (1, 2));
+        assert_eq!(decisions(&p, "forward").len(), 1);
+        // The two reviewers are bound, and nobody for the read.
+        assert_eq!(all(&p, "req.bridge.bind").len(), 2);
+        let shown = usize::from(order == "end-before-done");
+        assert_eq!(decisions(&p, "escalate").len(), shown, "{order}");
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn a_single_stage_waits_for_the_read() {
+    let (mut p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    give(&ctx, &word(&note, 41, false)).await;
+    assert!(asks(&p).is_empty() && decisions(&p, "escalate").is_empty());
+    give(&ctx, &ended(&note, 42)).await;
+    assert_eq!(asks(&p).len(), 1);
+    // The read is no receipt.
+    assert!(asked(&p).is_empty());
+    give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "clean")).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 1));
+    assert!(answering.findings().is_empty());
+    keeps_contracts(&mut p, &unit);
+}
+
+#[tokio::test]
+async fn nothing_but_the_exact_done_and_its_turn_opens_the_last_review() {
+    for (case, why) in [
+        ("prose", Some("no done that names")),
+        ("generic", Some("no done that names")),
+        ("step", Some("no done that names")),
+        ("pr", Some("no done that names")),
+        ("head", Some("no done that names")),
+        ("note", Some("no done that names")),
+        ("control-seat", Some("no done that names")),
+        ("role", Some("no done that names")),
+        ("host", Some("not of the turn")),
+        ("after-the-turn", Some("not of the turn")),
+        ("failed", Some("turn ended failed")),
+        ("revoked", Some("revoked")),
+        ("objection", Some("two meanings")),
+        ("other-turn", None),
+        ("other-seat", None),
+        ("no-end", None),
+    ] {
+        let (mut p, unit, ctx, m) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let note = requests(&p).remove(0);
+        let mut done = word(&note, 41, case == "objection");
+        let mut end = ended(&note, 42);
+        let about = done.env.about.as_mut().unwrap();
+        match case {
+            "generic" => (about.step, about.pr, about.head) = (None, None, None),
+            "step" => about.step = Some("read-other".into()),
+            "pr" => about.pr = Some(41),
+            "head" => about.head = Some(NEXT.into()),
+            "note" => about.note = Some("note-other".into()),
+            "control-seat" => {
+                done.env.seat_parts = None;
+                done.env.seat = Some("designer".into());
+            }
+            "role" => done.env.role = Some("architect".into()),
+            "host" => done.env.sender = "bridge.host-b".into(),
+            "after-the-turn" => done.place.seq = 45,
+            "failed" => {
+                end.body["phase"] = json!("failed");
+                end.body["outcome"] = json!("failed");
+                end.body["ending"] = json!({"kind":"crashed"});
+            }
+            "other-turn" => end.body["notes"] = json!([{"id":"note-other"}]),
+            "other-seat" => end.body["seat"]["name"] = json!("arch"),
+            _ => (),
+        }
+        let mut d = reads();
+        if case == "revoked" {
+            let mut file = landing();
+            file["landing"]["revoked"] = json!([{"identity":"bridge.host-a","through_seq":42}]);
+            d.landing = serde_json::from_value(file).unwrap();
+        }
+        if case != "prose" {
+            assert_eq!(d.handle(&ctx, &done).await, Handled::Done, "{case}");
+        }
+        if case != "no-end" {
+            assert_eq!(d.handle(&ctx, &end).await, Handled::Done, "{case}");
+        }
+        assert!(asks(&p).is_empty() && asked(&p).is_empty(), "{case}");
+        let shown = reasons(&p, "contract-read");
+        match why {
+            Some(why) => assert!(shown.iter().any(|r| r.contains(why)), "{case}: {shown:?}"),
+            None => assert!(shown.is_empty(), "{case}: {shown:?}"),
+        }
+        assert_eq!(requests(&p).len(), 1, "{case}");
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+#[tokio::test]
+async fn an_unverified_sender_is_refused_and_a_later_done_lifts_an_objection() {
+    let (p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    let mut foreign = word(&note, 40, false);
+    foreign.env.sender = "roles".into();
+    let refused = reads().handle(&ctx, &foreign).await;
+    assert!(matches!(refused, Handled::Refused(_)), "{refused:?}");
+    give(&ctx, &word(&note, 41, true)).await;
+    assert_eq!(reasons(&p, "contract-read").len(), 1);
+    give(&ctx, &word(&note, 42, false)).await;
+    assert!(asks(&p).is_empty());
+    give(&ctx, &ended(&note, 43)).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_head_needs_a_read_of_its_own() {
+    let (p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let old = requests(&p).remove(0);
+    give(&ctx, &word(&old, 8, false)).await;
+    let mut push = pr(10, "synchronized-with-files", NEXT, Some(12));
+    push.body["files"] = json!(["contracts/demo/a.json"]);
+    push.body["whole"] = json!(true);
+    let mut next = writer(11);
+    next.body["id"] = json!("20261220T090000Z-next");
+    next.body["start_head"] = json!(HEAD);
+    next.body["end_head"] = json!(NEXT);
+    next.body["family"] = json!("gpt");
+    for m in [
+        push,
+        next,
+        pr(12, "read", NEXT, Some(12)),
+        pr(13, "unlabelled", NEXT, None),
+        ready(14, NEXT, Some(40)),
+        ended(&old, 15),
+    ] {
+        give(&ctx, &m).await;
+    }
+    let notes = requests(&p);
+    assert_eq!(notes.len(), 2);
+    let said = decisions(&p, "forward");
+    assert_eq!(said[1].body["supersedes"], json!(said[0].env.id));
+    assert!(asks(&p).is_empty());
+    let about = notes[1].env.about.as_ref().unwrap();
+    assert_eq!(about.head.as_deref(), Some(NEXT));
+    give(&ctx, &word(&notes[1], 16, false)).await;
+    give(&ctx, &ended(&notes[1], 17)).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_read_of_the_same_head_on_another_pull_request_does_not_count() {
+    let (p, unit, ctx, m) = contract(14).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let old = requests(&p).remove(0);
+    let mut close = pr(10, "opened", HEAD, None);
+    close.body = json!({"kind":"pull-request-closed","closed_at":"2026-12-20T09:00:00Z"});
+    give(&ctx, &close).await;
+    let mut opened = pr(11, "opened-with-files", HEAD, Some(12));
+    opened.body["files"] = json!(["contracts/demo/a.json"]);
+    for mut m in [
+        opened,
+        pr(12, "read", HEAD, Some(12)),
+        pr(13, "unlabelled", HEAD, None),
+        ready(14, HEAD, Some(41)),
+    ] {
+        m.env.about.as_mut().unwrap().pr = Some(41);
+        give(&ctx, &m).await;
+    }
+    let notes = requests(&p);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1].env.about.as_ref().unwrap().pr, Some(41));
+    give(&ctx, &word(&old, 15, false)).await;
+    give(&ctx, &ended(&old, 16)).await;
+    assert!(asks(&p).is_empty());
+    give(&ctx, &word(&notes[1], 17, false)).await;
+    give(&ctx, &ended(&notes[1], 18)).await;
+    assert_eq!(asks(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn a_last_review_from_before_the_read_is_asked_for_again() {
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    // The settings show no units yet, so both stages go out.
+    play(&ctx, &m).await;
+    play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    assert_eq!((asks(&p).len(), requests(&p).len()), (2, 0));
+    give(&ctx, &receipt(&asks(&p)[1], 42, CARBON, "clean")).await;
+    assert!(asked(&p).is_empty());
+    let note = requests(&p).remove(0);
+    give(&ctx, &word(&note, 43, false)).await;
+    give(&ctx, &ended(&note, 44)).await;
+    assert!(asked(&p).is_empty());
+    // The first stage stands.
+    let notes = asks(&p);
+    assert_eq!(notes.len(), 3);
+    assert_eq!(notes[2].env.recipient(), notes[1].env.recipient());
+    give(&ctx, &receipt(&notes[2], 45, CARBON, "clean")).await;
+    assert_eq!((asked(&p).len(), asks(&p).len()), (1, 3));
+    assert!(answering.findings().is_empty());
+}
+
+/// The early last review is still out when the read opens. Its answer comes
+/// before or after that of the review asked for again.
+#[tokio::test]
+async fn a_late_answer_to_an_early_last_review_asks_for_no_third() {
+    for early_first in [true, false] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        // The settings show no units yet, so both stages go out.
+        play(&ctx, &m).await;
+        play(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 2);
+        give(&ctx, &changed(42)).await;
+        let note = requests(&p).remove(0);
+        give(&ctx, &word(&note, 43, false)).await;
+        give(&ctx, &ended(&note, 44)).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[2].env.recipient(), notes[1].env.recipient());
+        let (early, again) = (&notes[1], &notes[2]);
+        if early_first {
+            let late = receipt(early, 45, CARBON, "clean");
+            for _ in 0..2 {
+                give(&ctx, &late).await;
+                assert_eq!((asks(&p).len(), asked(&p).len()), (3, 0));
+            }
+            give(&ctx, &receipt(again, 46, CARBON, "clean")).await;
+        } else {
+            give(&ctx, &receipt(again, 45, CARBON, "clean")).await;
+            give(&ctx, &receipt(early, 46, CARBON, "clean")).await;
+        }
+        assert_eq!((asks(&p).len(), asked(&p).len()), (3, 1), "{early_first}");
+        assert_eq!(decisions(&p, "review").len(), 3);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_the_policy_keeps_the_request() {
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    give(&ctx, &m).await;
+    let note = requests(&p).remove(0);
+    revise(&p, "rules", "doc.rules.rules", |r| r["review"] = policy(14)).await;
+    give(&ctx, &changed(40)).await;
+    give(&ctx, &receipt(&asks(&p)[0], 41, NEON, "clean")).await;
+    // One stage is enough now, but it was asked for before the read.
+    assert!(asked(&p).is_empty());
+    give(&ctx, &word(&note, 42, false)).await;
+    give(&ctx, &ended(&note, 43)).await;
+    assert_eq!((requests(&p).len(), asks(&p).len()), (1, 2));
+    give(&ctx, &receipt(&asks(&p)[1], 44, NEON, "clean")).await;
+    assert_eq!(asked(&p).len(), 1);
+    assert!(answering.findings().is_empty());
+}
+
+/// The policy drops its last stage once the read is open. The first stage is
+/// the last one now, and its review was asked for before the read.
+#[tokio::test]
+async fn a_first_review_from_before_the_read_cannot_become_the_last() {
+    for answered_before in [false, true] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        let note = requests(&p).remove(0);
+        give(&ctx, &word(&note, 41, false)).await;
+        give(&ctx, &ended(&note, 42)).await;
+        assert_eq!(asks(&p).len(), 1);
+        let first = receipt(&asks(&p)[0], 43, NEON, "clean");
+        if answered_before {
+            give(&ctx, &first).await;
+        }
+        let before = asks(&p).len();
+        assert_eq!(before, 1 + usize::from(answered_before));
+        revise(&p, "rules", "doc.rules.rules", |r| {
+            let stages = &mut r["review"]["rule"][0]["path"][0]["stage"];
+            stages.as_array_mut().unwrap().pop().unwrap();
+        })
+        .await;
+        give(&ctx, &changed(44)).await;
+        let notes = asks(&p);
+        assert_eq!(notes.len(), before + 1, "{answered_before}");
+        let again = notes.last().unwrap();
+        assert_eq!(again.env.recipient(), notes[0].env.recipient());
+        // The early answer, late or repeated, neither counts nor asks anew.
+        give(&ctx, &first).await;
+        give(&ctx, &changed(45)).await;
+        assert_eq!((asks(&p).len(), asked(&p).len()), (before + 1, 0));
+        give(&ctx, &receipt(again, 46, NEON, "clean")).await;
+        assert_eq!((asks(&p).len(), asked(&p).len()), (before + 1, 1));
+        assert_eq!(requests(&p).len(), 1);
+        assert!(decisions(&p, "escalate").is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn without_an_independent_designer_the_reason_is_shown() {
+    for case in ["none", "two", "wrote"] {
+        let (p, unit, ctx, m) = contract(14).await;
+        let answering = p.answer_requests(&unit).await;
+        if case == "wrote" {
+            let mut turn = writer(8);
+            turn.body["id"] = json!("20261221T010000Z-designer");
+            turn.body["start_head"] = json!(HEAD);
+            turn.body["family"] = json!("gpt");
+            turn.body["seat"] = json!(designer());
+            turn.body["role"] = json!("designer");
+            give(&ctx, &turn).await;
+        } else {
+            revise(&p, "rules", "doc.rules.rules", |r| {
+                let seats = r["seat"].as_array_mut().unwrap();
+                let mut last = seats.pop().unwrap();
+                if case == "two" {
+                    seats.push(last.clone());
+                    last["name"] = json!("designer-b");
+                    seats.push(last);
+                }
+            })
+            .await;
+        }
+        give(&ctx, &m).await;
+        give(&ctx, &m).await;
+        let shown = reasons(&p, "contract-read");
+        assert_eq!(shown.len(), 1, "{case}");
+        let why = if case == "wrote" {
+            "designer wrote"
+        } else {
+            "no single designer"
+        };
+        assert!(shown[0].contains(why), "{shown:?}");
+        assert!(requests(&p).is_empty() && asks(&p).is_empty());
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_unit_has_no_read_and_an_unserved_area_no_landing() {
+    for (files, read, lands) in [
+        (json!(["units/tree/a.rs"]), false, true),
+        (json!(["units/other/a.rs"]), false, false),
+        (json!(["kit/src/a.rs"]), false, false),
+        (json!([]), false, false),
+        (
+            json!(["contracts/demo/a.json", "units/tree/a.rs"]),
+            true,
+            false,
+        ),
+    ] {
+        let (mut p, unit, ctx, m) = change(14, files.clone()).await;
+        let answering = p.answer_requests(&unit).await;
+        give(&ctx, &m).await;
+        assert_eq!(requests(&p).len(), usize::from(read), "{files}");
+        if let Some(note) = requests(&p).first() {
+            give(&ctx, &word(note, 41, false)).await;
+            give(&ctx, &ended(note, 42)).await;
+        }
+        give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "clean")).await;
+        give(&ctx, &changed(44)).await;
+        assert_eq!(asked(&p).len(), usize::from(lands), "{files}");
+        let shown = reasons(&p, "area-unserved").len();
+        assert_eq!(shown, usize::from(!lands), "{files}");
+        assert!(answering.findings().is_empty());
+        keeps_contracts(&mut p, &unit);
+    }
+}
+
+/// The hub takes the designer's note and its answer is lost.
+struct LoseAck;
+#[async_trait::async_trait]
+impl Notes for LoseAck {
+    async fn send(&self, hub: &dyn Hub, seat: &Seat, note: Draft) -> anyhow::Result<u64> {
+        let read = note.kind == "note.assign";
+        let seq = Inbox.send(hub, seat, note).await?;
+        anyhow::ensure!(!read, "lost note acknowledgement");
+        Ok(seq)
+    }
+}
+
+#[tokio::test]
+async fn restart_after_each_write_keeps_one_request() {
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("doc.coordinator.pool", 2),
+        ("doc.coordinator.pool", 3),
+        ("evt.coordinator.decision", 0),
+        ("evt.coordinator.decision", 1),
+        ("evt.coordinator.decision", 2),
+        ("note", 0),
+    ] {
+        let (p, unit, ctx, m) = contract(19).await;
+        let answering = p.answer_requests(&unit).await;
+        let mut d = reads();
+        if point == "note" {
+            d.notes = Arc::new(LoseAck);
+        } else {
+            p.hub.cut(point, after);
+        }
+        let outcome = d.handle(&ctx, &m).await;
+        assert!(
+            matches!(outcome, Handled::Stuck(_)),
+            "{point} {after}: {outcome:?}"
+        );
+        // The designer can answer before the decision is on record.
+        if let Some(note) = requests(&p).first() {
+            give(&ctx, &word(note, 41, false)).await;
+        }
+        give(&ctx, &m).await;
+        give(&ctx, &m).await;
+        let (notes, said) = (requests(&p), decisions(&p, "forward"));
+        assert_eq!((notes.len(), said.len()), (1, 1), "{point} {after}");
+        assert_eq!(said[0].body["note"]["id"], json!(notes[0].env.id));
+        let calls = p.hub.sent_calls();
+        for id in [&notes[0].env.id, &said[0].env.id] {
+            assert_eq!(calls.iter().filter(|(_, sent)| sent == id).count(), 1);
+        }
+        give(&ctx, &word(&notes[0], 41, false)).await;
+        give(&ctx, &ended(&notes[0], 42)).await;
+        give(&ctx, &receipt(&asks(&p)[0], 43, NEON, "clean")).await;
+        assert_eq!(asks(&p).len(), 2, "{point} {after}");
+        assert_eq!(requests(&p).len(), 1);
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_note_that_is_out_when_the_task_ends_gets_its_decision() {
+    let (p, unit, ctx, m) = contract(19).await;
+    let answering = p.answer_requests(&unit).await;
+    let mut d = reads();
+    d.notes = Arc::new(LoseAck);
+    assert!(matches!(d.handle(&ctx, &m).await, Handled::Stuck(_)));
+    assert!(decisions(&p, "forward").is_empty());
+    let mut landed = event("lander/evt.lander.landed.v1.examples/ok/by-rules", 9);
+    landed.env.about = status(9, MAIN).env.about;
+    landed.env.about.as_mut().unwrap().issue = Some(12);
+    give(&ctx, &landed).await;
+    give(&ctx, &m).await;
+    assert_eq!((requests(&p).len(), decisions(&p, "forward").len()), (1, 1));
+    assert!(answering.findings().is_empty());
+}

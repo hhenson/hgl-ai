@@ -1,0 +1,18 @@
+{
+  "issues": [
+    {
+      "repo": "demo",
+      "issue": 12,
+      "title": "The release cadence",
+      "state": "open",
+      "updated_at": "20261223T160500Z",
+      "hits": [
+        {
+          "comment": 901
+        }
+      ]
+    }
+  ],
+  "next": "n-0001",
+  "as_of": "20261223T165900Z"
+}

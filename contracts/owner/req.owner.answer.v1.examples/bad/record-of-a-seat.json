@@ -1,0 +1,18 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000020",
+    "kind": "req.owner.answer",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "operator",
+    "until": "20261223T160200Z"
+  },
+  "body": {
+    "type": "record",
+    "day": "2026-12-23",
+    "body": "Good.",
+    "of": "seat-a",
+    "user": "owner",
+    "relayed": true
+  }
+}

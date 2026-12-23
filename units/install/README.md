@@ -64,6 +64,10 @@ the command line.
    adaptor's own default limits together, since the adaptor must end its
    CLI itself. It can be staged alone and acts from the next command. A
    refused value leaves the last one in force, which doctor shows.
+   `store_warn_percent` (60) and `store_fail_percent` (85) are from how full
+   the hub's store is doctor warns and fails, see "Health". They go to the
+   hub's host alone, are 1 to 100, and the first is below the second. A
+   figure that `[limits]` does not name stays as it is.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -274,7 +278,7 @@ unverified and does not ask it: check it there.
 | coordinator | The first rules are set, see "First rules". Until then its `pool` row fails. | |
 | forge | The forge answers at `api_base`. | |
 | notifier | The rules' `urgent` has every row that the owner wants, see "The owner's notices". | |
-| console | Its `port` is free on loopback and none of the profile's, see "The owner's page". | |
+| console | It has a login of its own and a command of its own, see "The owner's page". | |
 
 The installer cannot see what a build holds. Check it in a clone, with
 `git merge-base --is-ancestor <landing commit of the change> <commit of the
@@ -368,27 +372,82 @@ HGL_AI_HOST_FILE=$v3/operator.toml $v3/bin/hgl-ai rules set urgent '[
 ```
 
 **The owner's page.** The console (units/console) shows the tasks, the health and the
-accounts. One runs in the fleet, on the hub's host. It listens on loopback alone:
+accounts. One runs in the fleet, on the hub's host, **under a login of its own**: every
+agent runs under the hub's login or a further user's, and one there could read the cookie
+key or add a passkey, so the sign-in would prove nothing (#3931). `install console FILE`,
+run as root, puts it there:
 
 ```toml
-[program.console.settings]
-port = PORT                         # free, and none of the profile's three
-url = "https://hub.example:PORT"    # the proxy's name for it
+account = "hgl-v3"                  # the v3 service login
+login = "hgl-v3-console"            # the default: the console's, made before by root
+agents = ["v2-user"]                # further logins here with agents; default none
+health_wait = "60s"                 # the default
+step_wait = "10m"                   # the default, for each step
+restart_wait = "10s"                # the default, before a failed console starts again
+reload_seconds = 30                 # the default, for the hub to read its file again
+reload_check_ms = 100               # the default, between two questions whether it has
+
+[program]                           # the reviewed build
+path = "/reviewed/hgl-ai-console"
+sha256 = "..."
+manifest = "/reviewed/console/unit.toml"
+
+[settings]                          # [console], as units/console has it
+port = PORT                         # below 1024 and free
+url = "https://hub.example:HTTPS"   # the proxy's name for it
 issue_url = "https://forge.example/owner/{repo}/issues/{n}"
 pr_url = "https://forge.example/owner/{repo}/pulls/{n}"
+[settings.sign_in]                  # with a user; `hub` and `dir` are the command's to set
+users = [{ email = "owner@example.com", handle = "Owner" }]
 ```
 
-`local` of the profile is not free: `install` refuses while something listens there.
-The private network reaches the page through its own proxy, beside v2's console:
+Before the first run, as root. `$dir` is the login's home, such as `hgl-v3-console` in
+`/var/lib`, and only root may write its parents. The two lines with `sign-in` keep v2's
+passkeys:
 
 ```sh
-tailscale serve --bg --https=PORT PORT
+useradd --system --user-group --no-create-home --home-dir "$dir" \
+  --shell /usr/sbin/nologin hgl-v3-console
+own="-o hgl-v3-console -g hgl-v3-console"
+install -d -m 0700 $own "$dir" "$dir/sign-in"
+install -m 0600 $own "$v2_data/console/passkeys.json" "$dir/sign-in/"
+tailscale serve --bg --https=HTTPS PORT
+hgl-ai-install install console FILE
 ```
 
-**It has no sign-in yet: whoever the network lets reach that port reads the page.** Never
-give it to `tailscale funnel`. Its key only reads, beside what every service does under
-its own name: it sends no request, although the contracts let the console ask for
-landings, rolls and rules once it has a sign-in (hgl-ai#2403).
+The proxy goes first: the command stops an earlier console of the hub's login for good, and
+its port, which any program can then take, must no longer be served.
+
+- **It checks first.** The login has no further group and its home is its own. sudo lets none
+  of the logins with agents run commands as it: the hub's, those in `agents`, and each user
+  as whom one of these may run any. The command reads their lists of rules. It refuses a rule
+  for all users, one whose users it cannot tell, such as an alias or a group, and an answer
+  of sudo that is not clear. It prints each command that one of them may run as root: judge
+  those yourself. A refusal has changed nothing.
+- **The key** is made by the console's login and never leaves it. Root keeps the public half
+  in `/etc/hgl-v3/console.pub`, and the installer takes the console's key from there alone,
+  so no file of the hub's login says whose it is. The hub's login gives up its earlier key.
+  The hub takes the change by a reload, so no v3 service stops.
+- **The console sends no request yet**, whatever the contracts say (`ASK_NOTHING` in
+  `src/hub.rs`), until the corrections to its sign-in are read again (#3931). After that only
+  a key under its own login may, and the command puts none there without a user in
+  `sign_in`. One that the hub's login holds only reads.
+- **The port is below 1024**, so no agent can take this one and stand in for the page while
+  the console is stopped. That is all it holds. The session's cookie also goes to every other
+  HTTPS port of the same name, and an agent behind one of those gets it (#4030). So does one
+  whose login may change the proxy.
+- **The service** is the host's own, `hgl-v3-console.service`: `systemctl status`, and its
+  log with `journalctl -u`. Doctor has the rows `console service` and `console login`. The
+  second fails if the hub's login can open the console's files.
+- **Again** for a new program or other settings, with the whole file. It restarts the
+  console, and nobody has to sign in again. After a failure run it again too.
+- For GitHub, Apple or Google, put the secret in the login's home, 0600 and its own, before
+  the run that names it, and enter `<url>/auth/<provider>/callback` at the provider.
+- `install login` and `install root` refuse the console's login for an agent.
+
+**Whoever the network lets reach the page reads it, without a sign-in.** Never give it to
+`tailscale funnel`. `install stage` still takes the console, under the hub's login and
+without `sign_in`, for a page that is only read.
 
 `sh real.sh` starts the real programs of this checkout from a stage on a hub of
 their own, with the row above, doctor, the operator's commands, a first review by
@@ -610,6 +669,11 @@ unsupported. The bridge owns admission for each real binding (#2684).
 
 More rows name what would stop or harm a task later:
 
+- `hub store`, on the hub's host: used and limit of the hub's file store, and the two
+  `[limits]` figures in force (#3941). A full store refuses every write, so the services
+  stop. It is read from the hub's monitor port, with no key and no request, and so shows
+  on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
+  row for a program that watches the hub.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
@@ -826,15 +890,18 @@ installer refuse. No v3 service has to stop for it:
 1. `install profile` prints the profile of the hub that runs here. Feed it to
    `install prepare`. It must say `the hub takes new keys by a reload`.
 2. Feed it to `install apply`, then to `install verify`.
-3. Stage and start the service as in "First start beside v2".
+3. Stage and start the service as in "First start beside v2". For the console run
+   `install console FILE` in place of all three, see "The owner's page".
 
 Apply writes the key, the definition of the service and the hub's configuration,
 and lets the hub read that again (SIGHUP). The process, its connections and what
 waits on them stay. No reload changes the server's name, so the file keeps it, with
 the generation of the new text beside it. Apply ends once the hub knows every key.
-It waits `reload_seconds` of the profile for that, 30 if not set, and prints the value.
+It waits `reload_seconds` of the profile for that, 30 if not set, asks every
+`reload_check_ms`, 100 if not set, and prints both.
 If it is interrupted, or the hub refuses the reload, repeat it.
 
+The console's key may also change, or go to a login of its own, this way.
 This holds only where keys are all that is new. For any other change of the
 configuration, such as a new unit in the contracts or another limit, `prepare`
 names the services that must stop first, and apply restarts the hub.

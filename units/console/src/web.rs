@@ -1,5 +1,6 @@
 //! The page and its data, over plain HTTP on loopback. A TLS proxy gives it to the private
-//! network, as it does v2's console. There is no route that writes.
+//! network, as it does v2's console. No route here writes: the one that does is in `answer`,
+//! and those of the sign-in are in `signin`.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc};
 
@@ -9,16 +10,18 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response, Sse, sse::Event},
-    routing::get,
+    routing::{get, post},
 };
 use futures::Stream;
 use hgl_ai_kit::{Hub, HubError};
 use serde_json::json;
 
 use crate::{
+    answer,
     feed::{self, Feed},
     redact::single_line,
     settings::Live,
+    signin::{self, Auth},
 };
 
 pub struct App {
@@ -27,6 +30,7 @@ pub struct App {
     pub feed: Arc<Feed>,
     pub hub: Arc<dyn Hub>,
     pub live: Arc<Live>,
+    pub auth: Arc<Auth>,
 }
 
 /// v2's headers, for a page that loads its own files and nothing else.
@@ -43,8 +47,8 @@ const HEADERS: [(header::HeaderName, &str); 6] = [
     (header::CACHE_CONTROL, "no-store"),
 ];
 
-/// The page has no sign-in yet, so a page of another site must not reach it by a name of
-/// its own that it points at this address: the request names the console itself.
+/// The page is read without a sign-in, so a page of another site must not reach it by a
+/// name of its own that it points at this address: the request names the console itself.
 fn names_us(headers: &HeaderMap, address: SocketAddr, url: Option<&str>) -> bool {
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -100,7 +104,14 @@ async fn timeline(State(app): State<Arc<App>>, Path(key): Path<String>) -> Respo
         return fail(StatusCode::NOT_FOUND, "no such task");
     }
     match feed::timeline(app.hub.as_ref(), &key).await {
-        Ok(Some(rows)) => Json(json!({ "rows": rows })).into_response(),
+        Ok(Some(rows)) => {
+            // The timeline stands without them, and the page says that they are missing.
+            let (reviews, why) = match feed::reviews(app.hub.as_ref(), &key).await {
+                Ok(reviews) => (reviews, None),
+                Err(e) => (Vec::new(), Some(single_line(&e.to_string(), 300))),
+            };
+            Json(json!({ "rows": rows, "reviews": reviews, "no_reviews": why })).into_response()
+        }
         Ok(None) => fail(
             StatusCode::NOT_FOUND,
             "the hub has no timeline of this task",
@@ -131,7 +142,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/model.js", file(js, include_str!("../web/model.js")))
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
+        .route("/api/threads/{id}/answer", post(answer::answer))
         .route("/healthz", get(|| async { "ok\n" }))
+        .merge(signin::routes())
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)

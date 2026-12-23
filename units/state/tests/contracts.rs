@@ -75,8 +75,14 @@ fn release_tests_run_every_packed_program_with_stable_options() {
     );
     // The integration tier starts the program that the same step built.
     let compile = lines(include_str!("../recipe.toml")).pop().unwrap();
-    for option in ["--bins", "--tests", "--features integration"] {
-        assert!(compile.contains(option), "{compile}: no {option}");
+    assert_eq!(compile, "sh pack.sh");
+    let pack = include_str!("../pack.sh");
+    for option in [
+        "build --release --bins",
+        "build test --no-run",
+        "--features integration",
+    ] {
+        assert!(pack.contains(option), "pack.sh: no {option}");
     }
 }
 

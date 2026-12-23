@@ -1465,14 +1465,22 @@ impl Trees {
 
     /// Every task directory under `work_root`, with its measured size.
     pub fn list(&self) -> Result<Vec<LocalTree>> {
+        let mut out = self.unmeasured()?;
+        for tree in &mut out {
+            tree.record.size_bytes = dir_size(&tree.dir);
+        }
+        Ok(out)
+    }
+
+    /// [`Trees::list`] without the walk: each `size_bytes` is 0.
+    pub(crate) fn unmeasured(&self) -> Result<Vec<LocalTree>> {
         let mut out = Vec::new();
         for (seat, task, review, dir) in self.task_dirs()? {
-            let size = dir_size(&dir);
             let file = read_task(&dir)
                 .ok()
                 .filter(|f| f.seat == seat && f.task() == task && f.review == review);
             let record = match &file {
-                Some(f) => self.record(&dir, f, size),
+                Some(f) => self.record(&dir, f, 0),
                 None => TreeRecord {
                     host: self.host.clone(),
                     seat: seat.clone(),
@@ -1481,7 +1489,7 @@ impl Trees {
                     path: dir.display().to_string(),
                     branch: None,
                     created_at: mtime_stamp(&dir),
-                    size_bytes: size,
+                    size_bytes: 0,
                     families: Vec::new(),
                     class: None,
                     class_seq: None,
@@ -2060,6 +2068,20 @@ pub fn dir_size(p: &Path) -> u64 {
         }
     }
     total
+}
+
+/// A tree's size and that of its own `build` directory, in one walk. No figure
+/// for the second where `build` is absent, a link or not a directory.
+pub(crate) fn tree_sizes(dir: &Path) -> (u64, Option<u64>) {
+    let (mut total, mut build) = (0, None);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let bytes = dir_size(&e.path());
+        total += bytes;
+        if e.file_name() == "build" && e.file_type().is_ok_and(|t| t.is_dir()) {
+            build = Some(bytes);
+        }
+    }
+    (total, build)
 }
 
 fn mkdir(p: &Path) -> Result<()> {

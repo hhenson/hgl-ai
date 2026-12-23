@@ -45,9 +45,68 @@ pub const APPLICATIONS: &[&str] = &[
     "console",
 ];
 
-/// Services whose key sends no request, whatever the contracts let them ask. The
-/// console has no sign-in yet (hgl-ai#3825): who reaches its page speaks for no one.
+/// Services that send no request yet, whatever the contracts let them ask. The console
+/// stays here until the corrections to its sign-in are read again (hgl-ai#3931).
 const ASK_NOTHING: &[&str] = &["console"];
+
+/// Services with a login of their own, under which no agent runs, and which alone holds
+/// their key (`install console`, hgl-ai#3931). Root keeps the public half. While the hub's
+/// login still holds a whole key, an agent might too, so that key sends no request, whatever
+/// the contracts let it ask.
+pub const APART: &[&str] = &["console"];
+
+/// The public half of a key that is with a login of its own, in root's directory.
+pub fn public_file(principal: &str) -> String {
+    format!("{principal}.pub")
+}
+
+/// Root's directory for v3, and who root is. In a test both are the test's own.
+fn by_root(_home: &Path) -> (std::path::PathBuf, u32) {
+    #[cfg(test)]
+    return (_home.join("by-root"), unsafe { libc::geteuid() });
+    #[cfg(not(test))]
+    ("/etc/hgl-v3".into(), 0)
+}
+
+/// The public key of `principal`, if the key itself is with a login of its own: as root
+/// keeps it, and from no file that the hub's login, and so an agent, could write. An earlier
+/// key that an interrupted handover left here is then nobody's: the hub is told this one.
+pub fn apart(home: &Path, principal: &str) -> Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    if !APART.contains(&principal) {
+        return Ok(None);
+    }
+    let (dir, root) = by_root(home);
+    let file = dir.join(public_file(principal));
+    let state = match file.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot look at {}", file.display())),
+    };
+    let above = dir.symlink_metadata()?;
+    ensure!(
+        above.is_dir()
+            && state.is_file()
+            && state.nlink() == 1
+            && [&above, &state]
+                .iter()
+                .all(|m| m.uid() == root && m.mode() & 0o022 == 0),
+        "{} must be a plain file that only root can change. As root: install {principal} FILE \
+         again",
+        file.display()
+    );
+    Ok(Some(public_key(&std::fs::read_to_string(&file)?)?))
+}
+
+/// A user's public key, and no seed.
+pub fn public_key(text: &str) -> Result<String> {
+    let key = text.trim();
+    ensure!(
+        key.starts_with('U') && nkeys::KeyPair::from_public_key(key).is_ok(),
+        "not the public key of a hub user"
+    );
+    Ok(key.into())
+}
 
 /// Identities with a key and no service here. Forgejo runs the receiver as a
 /// Git hook, under its own login, so its key goes there (`install landing`).
@@ -99,6 +158,8 @@ pub fn principals(layout: &Layout, hosts: &[String]) -> Result<Vec<(String, Stri
 pub struct Keys {
     pub admin: Credential,
     pub users: Vec<Credential>,
+    /// Identities whose key another login holds (`APART`), with its public half.
+    pub apart: Vec<(String, String)>,
 }
 
 impl Keys {
@@ -109,10 +170,15 @@ impl Keys {
         Ok(format!("server_name: {}\n{body}", generation(&body)))
     }
     pub fn accounts(&self, layout: &Layout) -> Result<String> {
+        self.accounts_but(layout, ASK_NOTHING)
+    }
+    /// The accounts, where `mute` and a key of [`APART`] that is still here ask nothing.
+    fn accounts_but(&self, layout: &Layout, mute: &[&str]) -> Result<String> {
         let users = self
             .users
             .iter()
             .map(|c| (c.identity.clone(), c.public_key()))
+            .chain(self.apart.iter().cloned())
             .collect::<Vec<_>>();
         let admin = self.admin.public_key();
         let distinct = users
@@ -130,14 +196,15 @@ impl Keys {
         // as in the contracts, so such a key too joins a running hub by a reload.
         let mut less = layout.clone();
         for request in &mut less.requests {
-            let asks = |s: &String| !ASK_NOTHING.contains(&s.as_str());
+            let asks = |s: &String| !APART.contains(&s.as_str()) && !mute.contains(&s.as_str());
             request.senders.retain(asks);
         }
         let less = render(&less)?;
         let narrow = |line: &str| {
             let (_, id) = line.split_once(MARK)?;
             let own = |l: &&str| l.split_once(MARK).is_some_and(|(_, of)| of == id);
-            let line = ASK_NOTHING.contains(&id).then(|| less.lines().find(own));
+            let held = APART.contains(&id) && self.users.iter().any(|c| c.identity == id);
+            let line = (held || mute.contains(&id)).then(|| less.lines().find(own));
             line.flatten().map(str::to_owned)
         };
         let full = render(layout)?;
@@ -216,10 +283,27 @@ jetstream {{
         Ok(())
     }
 
-    /// Waits until the running hub knows each key. A reload has no answer.
-    pub async fn known(&self, url: &str, seconds: u32) -> Result<()> {
+    /// Waits until the running hub has read its file and knows each key. A reload has no
+    /// answer. `read` says whether it is done, which no key that is elsewhere can show. It is
+    /// asked, as each key is tried, every `check_ms`.
+    pub async fn known(
+        &self,
+        url: &str,
+        seconds: u32,
+        check_ms: u32,
+        read: impl Fn() -> Result<bool>,
+    ) -> Result<()> {
         let limit = std::time::Duration::from_secs(seconds.into());
         let end = tokio::time::Instant::now() + limit;
+        let between = std::time::Duration::from_millis(check_ms.into());
+        while !read()? {
+            ensure!(
+                tokio::time::Instant::now() < end,
+                "the hub did not read its configuration again in {seconds} s (reload_seconds). \
+                 It runs on as before. Its log says why, .local/state/hgl-v3/logs/nats.log"
+            );
+            tokio::time::sleep(between).await;
+        }
         for c in &self.users {
             while let Err(e) = NatsHub::connect_with(url, c, Arc::new(UtcClock)).await {
                 ensure!(
@@ -229,7 +313,7 @@ jetstream {{
                      .local/state/hgl-v3/logs/nats.log",
                     c.identity
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::time::sleep(between).await;
             }
         }
         Ok(())
@@ -289,7 +373,8 @@ fn is_generation(name: &str) -> bool {
 const MARK: &str = "  # ";
 
 /// `conf` for a server that runs `old`, where it is `old` with the keys of new
-/// identities and nothing else. A server takes those by a reload, but no reload
+/// identities, or another key or other rights of one in `APART`, and nothing else. A
+/// server takes those by a reload, but no reload
 /// changes its name. So the name stays, with the generation of the new body
 /// beside it. `old` itself if nothing changed.
 pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
@@ -301,11 +386,12 @@ pub fn joined(old: &str, conf: &str) -> Result<Option<String>> {
     }
     let identity = |line: &str| line.split_once(MARK).map(|(_, id)| id.to_owned());
     let known: BTreeSet<_> = was.lines().filter_map(identity).collect();
-    let rest = body
-        .lines()
-        .filter(|line| identity(line).is_none_or(|id| known.contains(&id)));
+    let stays = |line: &&str| {
+        identity(line).is_none_or(|id| known.contains(&id) && !APART.contains(&id.as_str()))
+    };
+    let rest = body.lines().filter(stays);
     Ok(rest
-        .eq(was.lines())
+        .eq(was.lines().filter(stays))
         .then(|| format!("server_name: {name}{MARK}{}\n{body}", generation(&body))))
 }
 
@@ -513,5 +599,35 @@ mod tests {
         assert_eq!(local_url("0.0.0.0", 4222), "nats://127.0.0.1:4222");
         assert_eq!(local_url("2001:db8::1", 4222), "nats://[2001:db8::1]:4222");
         assert_eq!(connect_host("::"), "::1");
+    }
+
+    /// hgl-ai#3931: which key of the console may ask, now and once `ASK_NOTHING` lets it.
+    #[test]
+    fn the_console_asks_only_once_it_is_let_and_only_with_a_key_of_its_own_login() {
+        let layout = contracts().unwrap();
+        let (admin, key) = (
+            Credential::generate("admin").unwrap(),
+            Credential::generate("console").unwrap(),
+        );
+        let (public, id) = (key.public_key(), key.identity.clone());
+        let ours = Keys {
+            admin,
+            users: vec![key],
+            apart: vec![],
+        };
+        let theirs = Keys {
+            admin: ours.admin.clone(),
+            users: vec![],
+            apart: vec![(id, public)],
+        };
+        let asks = |keys: &Keys, mute: &[&str]| {
+            let conf = keys.accounts_but(&layout, mute).unwrap();
+            let line = conf.lines().find(|l| l.ends_with("  # console")).unwrap();
+            line.contains("req.owner.answer")
+        };
+        assert!(!asks(&ours, ASK_NOTHING) && !asks(&theirs, ASK_NOTHING));
+        assert!(!asks(&ours, &[]) && asks(&theirs, &[]));
+        let conf = theirs.accounts(&layout).unwrap();
+        assert_eq!(conf, theirs.accounts_but(&layout, &["console"]).unwrap());
     }
 }

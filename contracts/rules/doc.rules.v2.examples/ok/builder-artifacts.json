@@ -1,0 +1,8 @@
+{
+  "builder": {
+    "step_artifacts_mib": {
+      "build-1": 1024,
+      "build-2": 0
+    }
+  }
+}

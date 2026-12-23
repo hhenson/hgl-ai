@@ -61,12 +61,20 @@ pub struct Rules {
     pub fleet: Fleet,
     pub seat: Vec<Control>,
     pub dispatch_hold: Holds,
+    pub stall_limits: StallLimits,
     pub usage_dispatch: Policy,
     /// By repository, the labels that its tasks start by.
     pub start_labels: BTreeMap<String, Vec<String>>,
     /// Absent, or not readable: no reviewer of a writer's family counts.
     #[serde(deserialize_with = "review_rows")]
     pub review: Option<review_policy::Policy>,
+}
+
+/// The limits of the rules that the coordinator itself keeps.
+#[derive(Default, Debug, Deserialize)]
+#[serde(default)]
+pub struct StallLimits {
+    pub not_run_wait: Option<String>,
 }
 
 fn review_rows<'de, D: serde::Deserializer<'de>>(

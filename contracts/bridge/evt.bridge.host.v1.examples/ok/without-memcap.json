@@ -1,0 +1,36 @@
+{
+  "env": {
+    "id": "evt-3893-7c1e",
+    "kind": "evt.bridge.host",
+    "v": 1,
+    "time": "20261218T163400Z",
+    "sender": "bridge.host-a"
+  },
+  "body": {
+    "host": "host-a",
+    "work_root_free_gb": 41,
+    "free_measured": true,
+    "trees": [
+      {
+        "key": "host-a=demo=12",
+        "kind": "task",
+        "task": {
+          "repo": "demo",
+          "issue": 12
+        },
+        "size_bytes": 912000000,
+        "build_bytes": 456000000
+      },
+      {
+        "key": "host-a=demo=40=test",
+        "kind": "test",
+        "task": {
+          "repo": "demo",
+          "issue": 40
+        },
+        "size_bytes": 455000000,
+        "build_bytes": null
+      }
+    ]
+  }
+}

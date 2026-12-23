@@ -1,0 +1,42 @@
+{
+  "env": {
+    "id": "req-3948-0024",
+    "kind": "req.owner.import",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "operator",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "thread": {
+      "id": "q-39480001",
+      "kind": "question",
+      "issue": "demo#7",
+      "priority": "p2",
+      "state": "answered",
+      "seat": "seat-a",
+      "created_at": "20261130T080000Z",
+      "updated_at": "20261130T093000Z",
+      "question": "Keep the old log format?",
+      "options": [
+        {
+          "label": "a",
+          "line": "Keep it"
+        },
+        {
+          "label": "b",
+          "line": "Drop it"
+        }
+      ],
+      "suggested": "b",
+      "answer": {
+        "choice": "option",
+        "option": "b",
+        "user": "github:owner-login",
+        "at": "20261130T093000Z"
+      },
+      "messages": [],
+      "seq": 412
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "env": {
+    "id": "req-3948-0032",
+    "kind": "req.forge.find",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "operator",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "words": ""
+  }
+}

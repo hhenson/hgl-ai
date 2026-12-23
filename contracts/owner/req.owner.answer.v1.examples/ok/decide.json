@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "01JFM394700000000000000001",
+    "kind": "req.owner.answer",
+    "v": 1,
+    "time": "20261223T160000Z",
+    "sender": "operator",
+    "until": "20261223T160200Z"
+  },
+  "body": {
+    "id": "c-39470001",
+    "type": "decide",
+    "line": "Release weekly, from the next tag on.",
+    "user": "owner",
+    "relayed": true
+  }
+}

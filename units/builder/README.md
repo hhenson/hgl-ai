@@ -49,7 +49,7 @@ the key and never its value.
 | --- | --- | --- | --- |
 | `reread` | `30s` | 1 s to 1 h | between two reads of this table |
 | `kept_retry` | `30s` | 1 s to 1 h | between two tries to free a checkout that a remote command may still write |
-| `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build after the hub did not answer |
+| `owner_retry` | `30s` | 1 s to 1 h | between two tries to take a queued build, or to state what it waits for, after the hub did not answer |
 | `fetch_main` | `10m` | 10 s to 1 h | for one fetch of main, which other builds of the repository wait for; a running fetch keeps the one it started with |
 | `remote_grace` | `10s` | 6 s to 20 s | between TERM and KILL for what a remote command left; a running command keeps the one it started with |
 | `step_output` | `5s` | 1 s to 60 s | for the rest of a remote step's output once its session has ended; an error about a missing cap result names it if it ran out |
@@ -124,6 +124,13 @@ the three times in milliseconds, which are never off.
 | `step_cpu_burst_ms` | 250 | The same for the recent reading. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
+| `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
+
+`step_artifacts_mib` is no admission rule. It also holds on a lane without a
+step pool, and for each step that ends after a change. A step passes only with
+every file that its `artifacts` match (#3897). One that does not fit, one past
+the 100 files of a step, and a link or a directory fail it. The reason names the
+file, its size and the limit. There is no retry, which would leave out the same.
 
 The host file's `resources` holds the figures at the start. It is install's,
 so only the owner changes it. The owner's channels and the operator change a
@@ -168,6 +175,27 @@ not measured is left out. The builder logs the same as one `waiting:` line.
 Both change only when the step or the reason changes or a figure moves by
 4 GiB or 16 cores. `build status` reads the hub's record, which has no live
 step state, so it does not show the wait.
+
+## What a pending record states
+
+`doc.builder.build.<id>` says where the build is, also for a build without a
+task. Nothing acts on these fields. A write of them that fails ends no build,
+and the next one makes it good.
+
+- **Queued and waiting:** `reason` says for what, in words: the checkout, a
+  place on the host, or the end of a drain. `queue_position` is its place among
+  the waiting builds of its host. Those that have their checkout come first. A
+  build that starts at once states neither.
+- **Running:** `steps` has a row for each step that started, ended or was left
+  out, with its `selection`, `trigger_skip` or `reason`. `total_steps` counts
+  only the steps that this build runs, with the packing. `usual_ms` is the
+  median time of the passes of this unit on this host with the same recipe,
+  stated before the first step. It is absent where there is none.
+- **Ended:** `total_steps` counts all rows, those left out too, as the lander
+  and deploy check. A build that a restart stopped states no total, and its
+  running steps are `stopped`.
+
+A running build that waits for the same work of another build has no steps yet.
 
 ## Grants
 

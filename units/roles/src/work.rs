@@ -100,6 +100,10 @@ pub struct WorkRecord {
     /// The last Ready build that was asked for: its head, and the author's text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<(String, String)>,
+    /// The headline of that Ready, by the same head. It is apart from `ready` so that the
+    /// program before this field and the one after read each other's journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline: Option<(String, String)>,
 }
 
 impl WorkRecord {

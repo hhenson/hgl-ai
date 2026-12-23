@@ -1,5 +1,6 @@
-//! An operator's step, `override step TASK assign` (#3644). It starts a named
-//! task now, or gives the worker that a task has one more turn. The step is
+//! An operator's step (#3644). `override step TASK assign` starts a named task
+//! now, or gives the worker that a task has one more turn. `override step TASK
+//! land` asks for the landing once more at the same head (#3908). The step is
 //! saved in the task's row before anything goes out, under IDs made from its
 //! request, so a cut one is finished and never taken twice.
 use super::*;
@@ -30,6 +31,8 @@ struct Ask {
     account: Option<String>,
     model: Option<String>,
     reason: String,
+    /// The change to land, as the operator read it: its PR and head.
+    land: Option<(u64, String)>,
 }
 
 fn read(req: &Message) -> Result<Ask, String> {
@@ -44,25 +47,34 @@ fn read(req: &Message) -> Result<Ask, String> {
         return Err(format!("the way {} is not served yet", b["way"]));
     }
     let value = &b["value"];
-    if value["step"] != "assign" {
-        return Err(format!("the step {} is not served yet", value["step"]));
-    }
-    for part in ["to", "over", "carried", "wrote"] {
+    let step = value["step"].as_str().unwrap_or_default();
+    let others = match step {
+        "assign" => &["to", "over", "carried", "wrote"][..],
+        "land" => &["to", "over", "carried", "wrote", "account", "model"],
+        _ => return Err(format!("the step {step:?} is not served yet")),
+    };
+    for part in others {
         if value.get(part).is_some_and(|v| *v != false) {
-            return Err(format!("an assign with {part:?} is not served yet"));
+            return Err(format!("{step} with {part:?} is not served yet"));
         }
     }
     let item = &b["item"];
-    if item.get("pr").is_some() || item.get("head").is_some() {
-        return Err("an assign acts on no change: name no pull request and no head".into());
-    }
     let text = |v: &Value| v.as_str().map(str::to_owned);
+    let change = item["pr"].as_u64().zip(text(&item["head"]));
+    let land = match step {
+        "land" => Some(change.ok_or("a landing names its pull request and its head")?),
+        _ if item.get("pr").is_some() || item.get("head").is_some() => {
+            return Err("an assign acts on no change: name no pull request and no head".into());
+        }
+        _ => None,
+    };
     Ok(Ask {
         task: serde_json::from_value(json!({"repo":item["repo"],"issue":item["issue"]}))
             .map_err(|_| "it names no task")?,
         account: text(&value["account"]),
         model: text(&value["model"]),
         reason: text(&b["reason"]).unwrap_or_default(),
+        land,
     })
 }
 
@@ -130,7 +142,11 @@ impl Dispatch {
         let tuning = self.tuning.get();
         let mut last = String::new();
         for _ in 0..tuning.step_tries {
-            match Box::pin(self.step(hub, &req.env.id, &ask)).await {
+            let outcome = match &ask.land {
+                Some(change) => Box::pin(self.land_again(hub, &req.env.id, &ask, change)).await,
+                None => Box::pin(self.step(hub, &req.env.id, &ask)).await,
+            };
+            match outcome {
                 Ok(Ok(set_aside)) => {
                     return WayOutcome::Done(Changed {
                         set_aside,
@@ -142,6 +158,13 @@ impl Dispatch {
                 }
                 Err(e) => last = e.to_string(),
             }
+        }
+        if ask.land.is_some() {
+            return WayOutcome::Refused(format!(
+                "no outcome after {} tries: {}",
+                tuning.step_tries,
+                single_line(&last, tuning.escalation_bytes),
+            ));
         }
         // For the health check alone: the entry is there since before the bind.
         if let Err(e) = again::silent(&STEP, hub, &ask.task).await {
@@ -157,6 +180,63 @@ impl Dispatch {
             tuning.step_retry_seconds,
             STEP.check,
         ))
+    }
+
+    /// Ask for the landing of this change once more, at the same head and with
+    /// no new review. The lander's answer has to have ended the last ask.
+    async fn land_again(
+        &self,
+        hub: &dyn Hub,
+        request: &str,
+        ask: &Ask,
+        (pr, head): &(u64, String),
+    ) -> Result<Result<Vec<String>, String>> {
+        let tuning = self.tuning.get();
+        let task = &ask.task;
+        let refused = |why: String| Ok(Err(why));
+        let load = async || Journal::load(hub, task, None, tuning.history_reads).await;
+        let (mut j, rev) = load().await?;
+        let Some(rev) = rev else {
+            return refused("the coordinator has no such task".into());
+        };
+        if j.row.work.ended {
+            return refused("the task is over".into());
+        }
+        let Some(now) = j.row.review.visit() else {
+            return refused("it has no open pull request with a known head".into());
+        };
+        if (now.pr, &now.head) != (*pr, head) {
+            return refused(format!(
+                "the change has moved: it is #{} at {} now",
+                now.pr, now.head
+            ));
+        }
+        if !j.row.routing.lands_by(request) {
+            let asked = AskedBy {
+                request: request.into(),
+                reason: single_line(&ask.reason, tuning.step_reason_bytes),
+                supersedes: None,
+            };
+            let dropped = !j.row.refusals.drops(&now, task.issue).is_empty();
+            if let Err(why) = j.row.routing.want_landing(&now, dropped, asked) {
+                return refused(why.into());
+            }
+            // Saved before anything goes out. A cut one is taken up by the
+            // next event of the task as well.
+            j.save(hub, Some(rev)).await?;
+        }
+        let tail = hub.events_tail().await?.seq;
+        Box::pin(self.route(hub, task, tail)).await?;
+        let (mut j, rev) = load().await?;
+        if j.row.routing.unwanted(request) {
+            j.save(hub, rev).await?;
+            return refused(
+                "its review or its sign-off no longer holds at this head, or an answer to its \
+                 review stands in the way: see hgl-ai coordinator why"
+                    .into(),
+            );
+        }
+        Ok(Ok(Vec::new()))
     }
 
     /// When an open step is tried again, from now on.

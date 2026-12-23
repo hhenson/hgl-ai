@@ -33,7 +33,8 @@ fn contracts() -> Vec<PathBuf> {
         "usage",
         "rules",
         "roles",
-        "watcher",
+        "builder",
+        "tester",
     ]
     .map(|name| root.join(name))
     .into()

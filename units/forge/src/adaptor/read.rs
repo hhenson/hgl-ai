@@ -72,7 +72,11 @@ impl Unit for Reader {
             Ok(()) => true,
             Err(StatusCode::SERVICE_UNAVAILABLE) => {
                 let key = record::key(&repo.repo, number);
-                self.0.finish_request(hub, &key, id).await.unwrap_or(false)
+                let done = self.0.finish_request(hub, &key, id).await.unwrap_or(false);
+                while done && self.0.asked(hub, repo, number, id).await.is_err() {
+                    backoff(hub).await;
+                }
+                done
             }
             Err(_) => false,
         };
@@ -220,6 +224,7 @@ impl Ingress {
                 .map(|item| item["number"].as_u64().filter(|n| *n > 0))
                 .collect::<Option<BTreeSet<_>>>()
                 .ok_or_else(|| invalid("invalid open issue number"))?;
+            self.landings.listed(&repo.repo, &listed);
             for item in &rows {
                 if item["pull_request"].is_object()
                     && let Some(number) = item["number"].as_u64()
@@ -380,15 +385,15 @@ impl Ingress {
         if let Some(id) = request
             && record::completed(hub, &self.risk, &key, id).await?
         {
-            // A stop can have come before the read of the pull request. It is
-            // published once for this request.
-            self.pulls.asked(&repo.repo, number, id, hub.clock().now());
-            return Ok(());
+            return self.asked(hub, repo, number, id).await;
         }
         let issue = match initial {
             Some((before, row)) if before == revision().await? => row,
             _ => fetch().await?,
         };
+        if issue["number"] == number && issue["state"] == "closed" {
+            self.landings.closed(&repo.repo, number);
+        }
         let pull = issue["pull_request"].is_object();
         if pull {
             // Its read waits for this lock, so it follows the snapshot.
@@ -408,6 +413,32 @@ impl Ingress {
         record::publish(hub, &self.risk, repo, facts, &payload, request).await?;
         if pull && let Some(id) = request {
             self.risk.read_asked(&repo.repo, number, id);
+            self.pulls.asked(&repo.repo, number, id, hub.clock().now());
+        }
+        Ok(())
+    }
+
+    // An earlier try published the snapshot of this explicit `read`. A stop or a
+    // failure can have come before the reads that follow it. Only a pull request
+    // has those, and its cursor is there by now. Err: the hub is away.
+    async fn asked(
+        &self,
+        hub: &dyn Hub,
+        repo: &ForgejoForge,
+        number: u64,
+        id: &str,
+    ) -> std::result::Result<(), StatusCode> {
+        let pull = match record::published(hub, repo, number).await {
+            Ok(cursor) => cursor.is_some(),
+            Err(StatusCode::SERVICE_UNAVAILABLE) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(status) => {
+                tracing::warn!(repo=%repo.repo, number, %status, "could not repeat an explicit read");
+                false
+            }
+        };
+        if pull {
+            self.risk.read_asked(&repo.repo, number, id);
+            // It is published once for this request.
             self.pulls.asked(&repo.repo, number, id, hub.clock().now());
         }
         Ok(())

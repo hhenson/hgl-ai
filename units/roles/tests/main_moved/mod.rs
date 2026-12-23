@@ -1,7 +1,8 @@
 //! hgl-ai#3793: the role brings the task's branch up to date with main.
 use super::*;
 
-const READY: &str = "hgl-ai note send --kind ready --body done --json >../../../ack";
+const READY: &str =
+    "hgl-ai note send --kind ready --headline Sooner. --body done --json >../../../ack";
 const LATER: &str = "20261219T110000Z-host-a-impl-demo-12-1-2";
 
 impl Fixture {

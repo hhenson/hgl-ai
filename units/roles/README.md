@@ -123,10 +123,18 @@ the round end would commit it.
 
 ## Asking for a Ready build
 
-Inside the turn, `note send --kind ready [--unit UNIT] [--platform
-linux|macos|windows] --body-file FILE` asks for a release build at the head
-that the round end pushes (#2676). The answer has sequence zero and
+Inside the turn, `note send --kind ready --headline TEXT [--unit UNIT]
+[--platform linux|macos|windows] --body-file FILE` asks for a release build
+at the head that the round end pushes (#2676). The answer has sequence zero and
 `deferred`: it is no result. A push that fails sends no build.
+
+`--headline` is one line of at most 160 characters for the owner: what the
+change lets the user do, or what no longer goes wrong (#3881). Without it,
+or with one that does not fit, also after masking, the command fails and
+says what is wanted. Each Ready states it anew. The journal keeps it with
+the author's text, by the head. `evt.roles.ready` has it in `headline` and
+below the first line of its text. A journal from before it gives a Ready
+without one.
 
 The role reads `platforms` of `units/UNIT/unit.toml` as data and runs
 nothing of a recipe. `--platform` limits the list to one OS. Of what is

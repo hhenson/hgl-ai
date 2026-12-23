@@ -75,19 +75,43 @@ const BUILD: &str = "doc.builder.build.20261222-120000-ab0001";
 /// The receiver's own identity, for a tree without its contract file.
 const RIGHTS: &str = "unit = \"receiver\"\nidentity = \"receiver\"\n";
 
-async fn start_hub() -> LaidOut {
+fn layout() -> Layout {
     let made: &[(String, String)] = include!(concat!(env!("OUT_DIR"), "/layout.rs"));
     let mut files = made.to_vec();
     if !files.iter().any(|(name, _)| name == "receiver/hub.toml") {
         files.push(("receiver/hub.toml".into(), RIGHTS.into()));
     }
-    let layout = Layout::from_files(&files).unwrap();
+    Layout::from_files(&files).unwrap()
+}
+
+/// The builder's identity, that of one host where its row gives each host one.
+fn builder() -> String {
+    let layout = layout();
+    let own = layout.units.iter().find(|u| u.unit == "builder").unwrap();
+    let id = own.identity.clone().unwrap();
+    if own.per_host {
+        format!("{id}.host-a")
+    } else {
+        id
+    }
+}
+
+async fn start_hub() -> LaidOut {
+    let builder = &*builder();
     let hub = LaidOut::start(
-        &layout,
-        &["receiver", "rules", "builder", "owner", "bridge.host-a"],
+        &layout(),
+        &[
+            "receiver",
+            "rules",
+            builder,
+            "owner",
+            "bridge.host-a",
+            "forge",
+            "lander",
+        ],
     )
     .await;
-    for (who, doc) in [("rules", RULES), ("builder", BUILD)] {
+    for (who, doc) in [("rules", RULES), (builder, BUILD)] {
         let h = hub.connect(who, Arc::new(UtcClock)).await.unwrap();
         h.doc_create(doc, json!({"n": 1})).await.unwrap();
     }

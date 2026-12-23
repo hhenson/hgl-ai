@@ -5,7 +5,7 @@
 
 use std::{
     ops::RangeInclusive,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -13,7 +13,10 @@ use std::{
 use hgl_ai_kit::{Check, settings};
 use toml::{Table, Value};
 
-use crate::redact::single_line;
+use crate::{
+    redact::single_line,
+    signin::{guarded, settings::SignIn},
+};
 
 const FIX: &str = "correct [console] in the host file, no restart is needed";
 
@@ -30,15 +33,18 @@ pub struct Tuning {
     /// Seconds without a change after which the page is told that all is well. It takes
     /// the console for lost after three of them.
     pub beat_seconds: u32,
+    /// Seconds for which unit owner's reply to an answer is awaited.
+    pub answer_seconds: u32,
 }
 
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            landed_hours: 24,
+            landed_hours: 168,
             hub_check_seconds: 5,
             hub_answer_seconds: 5,
             beat_seconds: 10,
+            answer_seconds: 15,
         }
     }
 }
@@ -49,7 +55,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 4] = [
+const KEYS: [Key; 5] = [
     Key {
         name: "landed_hours",
         range: 1..=720,
@@ -69,6 +75,11 @@ const KEYS: [Key; 4] = [
         name: "beat_seconds",
         range: 1..=300,
         slot: |t| &mut t.beat_seconds,
+    },
+    Key {
+        name: "answer_seconds",
+        range: 1..=120,
+        slot: |t| &mut t.answer_seconds,
     },
 ];
 
@@ -117,6 +128,10 @@ impl Tuning {
         Duration::from_secs(self.beat_seconds.into())
     }
 
+    pub fn answer(&self) -> Duration {
+        Duration::from_secs(self.answer_seconds.into())
+    }
+
     fn shown(mut self) -> String {
         let mut default = Self::default();
         KEYS.iter()
@@ -129,7 +144,7 @@ impl Tuning {
     }
 }
 
-fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
+pub(crate) fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
     for name in table.keys().filter(|name| !known(name)) {
         bad.push(format!("unknown key {}", single_line(name, 64)));
     }
@@ -148,6 +163,8 @@ pub struct Settings {
     /// Where a pull request is read, with `{repo}` and `{n}`.
     pub pr_url: Option<String>,
     pub tuning: Tuning,
+    /// Who may sign in, and how.
+    pub sign_in: SignIn,
 }
 
 fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
@@ -162,7 +179,9 @@ fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
 }
 
 impl Settings {
-    fn apply(&mut self, table: &Table) -> Vec<String> {
+    /// `open`: why who may sign in is not taken from this file. The last good list stays,
+    /// and nobody is let in meanwhile (`Auth::files`).
+    fn apply(&mut self, table: &Table, open: Option<String>) -> Vec<String> {
         let mut bad = Vec::new();
         match table.get("port") {
             None => {
@@ -186,7 +205,19 @@ impl Settings {
             }
         }
         self.tuning.apply(table.get("tuning"), &mut bad);
-        let known = ["hub", "port", "url", "issue_url", "pr_url", "tuning"];
+        match open {
+            None => self.sign_in.apply(table.get("sign_in"), &mut bad),
+            Some(why) => bad.push(format!("sign_in is not read: {}", single_line(&why, 300))),
+        }
+        let known = [
+            "hub",
+            "port",
+            "url",
+            "issue_url",
+            "pr_url",
+            "tuning",
+            "sign_in",
+        ];
         unknown(table, |name| known.contains(&name), &mut bad);
         bad
     }
@@ -194,12 +225,13 @@ impl Settings {
     fn shown(&self) -> String {
         let url = |v: &Option<String>| v.clone().unwrap_or_else(|| "none".into());
         format!(
-            "port {}, url {}, issue_url {}, pr_url {}, {}",
+            "port {}, url {}, issue_url {}, pr_url {}, {}, {}",
             self.port.map_or("none".into(), |port| port.to_string()),
             url(&self.url),
             url(&self.issue_url),
             url(&self.pr_url),
-            self.tuning.shown()
+            self.tuning.shown(),
+            self.sign_in.shown()
         )
     }
 }
@@ -243,6 +275,11 @@ impl Live {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The host file, but for a test without one.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// The values in force, as the file was last read.
     pub fn now(&self) -> Settings {
         self.state().settings.clone()
@@ -251,14 +288,15 @@ impl Live {
     /// Read the file again. One that cannot be read whole, such as one half written,
     /// changes nothing.
     pub fn refresh(&self) -> Settings {
-        let read = self
-            .path
-            .as_ref()
-            .map(|path| settings::load_from::<Table>(path, "console"));
+        // Looked at first: what others wrote is then not taken, also once it is closed.
+        let read = self.path.as_ref().map(|path| {
+            let open = guarded(path).err().map(|e| e.to_string());
+            settings::load_from::<Table>(path, "console").map(|table| (table, open))
+        });
         let mut state = self.state();
         match read {
             None => {}
-            Some(Ok(table)) => state.bad = state.settings.apply(&table),
+            Some(Ok((table, open))) => state.bad = state.settings.apply(&table, open),
             // The parser's error can quote the file, so it is not shown.
             Some(Err(_)) => {
                 state.bad = vec!["the host file does not hold a readable [console]".into()];
@@ -292,10 +330,13 @@ mod tests {
     #[test]
     fn a_bad_value_keeps_the_last_good_one_of_its_key() {
         let mut s = Settings::default();
-        let bad = s.apply(&table(
-            "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
+        let bad = s.apply(
+            &table(
+                "port = 9000\nissue_url = 'https://f.example/{repo}/issues/{n}'\n\
              [tuning]\nlanded_hours = 48\nbeat_seconds = 3",
-        ));
+            ),
+            None,
+        );
         assert_eq!(bad, Vec::<String>::new());
         let good = s.clone();
         assert_eq!(
@@ -303,16 +344,19 @@ mod tests {
             (48, 3)
         );
 
-        let bad = s.apply(&table(
-            "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
+        let bad = s.apply(
+            &table(
+                "port = 90000\nissue_url = 'https://f.example/issues'\nlisten = 1\n\
              [tuning]\nlanded_hours = 0\nbeat_seconds = 'x'",
-        ));
+            ),
+            None,
+        );
         assert_eq!(s, good);
         assert_eq!(bad.len(), 5, "{bad:?}");
         assert_eq!(bad[2], "landed_hours is 0, not an integer from 1 to 720");
 
         // A key that is gone has its default again.
-        assert_eq!(s.apply(&Table::new()), ["port is not set"]);
+        assert_eq!(s.apply(&Table::new(), None), ["port is not set"]);
         assert_eq!(s, Settings::default());
     }
 
@@ -326,6 +370,6 @@ mod tests {
             ..Settings::default()
         });
         let shown = live.check().detail;
-        assert!(shown.contains("landed_hours 48 (default 24)"), "{shown}");
+        assert!(shown.contains("landed_hours 48 (default 168)"), "{shown}");
     }
 }

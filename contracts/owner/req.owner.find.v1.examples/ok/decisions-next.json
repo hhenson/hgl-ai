@@ -1,0 +1,14 @@
+{
+  "env": {
+    "id": "req-3948-0005",
+    "kind": "req.owner.find",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "bridge.host-a",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "decided": true,
+    "after": "n-0001"
+  }
+}

@@ -8,6 +8,9 @@
 //! An operator's step whose bind no bridge answered is the same (#3585): it
 //! holds a place in N, and a request that came too late has no event. It is
 //! listed in a document of its own.
+//!
+//! So is a worker's build or test run that was not run (#3729). A gate that
+//! was not run waits with the land asks (#3908).
 use crate::Task;
 use anyhow::Result;
 use futures::StreamExt;
@@ -46,7 +49,17 @@ pub(crate) const STEP: List = List {
     fix: "check that the bridge of the task's worker runs, and its health",
 };
 
-/// Why a land ask is tried again, and when.
+/// Workers' builds and test runs that were not run.
+pub(crate) const RUN: List = List {
+    doc: "doc.coordinator.reruns",
+    rule: "run-again",
+    why: "a worker's build or test run that was not run is due again",
+    check: "run-asks",
+    unanswered: "no answer from the builder or the tester",
+    fix: "check that the builder and the tester run, and their health",
+};
+
+/// Why an ask is tried again, and when.
 #[derive(Clone, Copy)]
 pub(crate) enum Later {
     /// The lander did not answer. No other ask goes out before this time.
@@ -58,6 +71,17 @@ pub(crate) enum Later {
     /// The lander could not take it for a fault of its own: `failing` if that
     /// was its answer to the try before as well.
     Fault { at: Time, failing: bool },
+    /// Its work was not run, and is asked for again then.
+    NotRun(Time),
+}
+
+impl Later {
+    pub fn at(self) -> Time {
+        match self {
+            Self::Unanswered(at) | Self::Held(at) | Self::Record(at) | Self::NotRun(at) => at,
+            Self::Fault { at, .. } => at,
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Serialize, Deserialize)]
@@ -82,6 +106,9 @@ struct Ask {
     /// The lander could not take it, twice or more in a row.
     #[serde(default)]
     failing: bool,
+    /// Nothing runs until then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    not_run: bool,
 }
 
 impl Asks {
@@ -107,7 +134,7 @@ impl Asks {
                 (at, true, false)
             }
             Later::Held(at) => (at, true, false),
-            Later::Record(at) => (at, false, false),
+            Later::Record(at) | Later::NotRun(at) => (at, false, false),
             Later::Fault { at, failing } => (at, false, failing),
         };
         let since = old.map_or(now, |i| self.asks[i].since);
@@ -118,6 +145,7 @@ impl Asks {
             at,
             unanswered,
             failing,
+            not_run: matches!(later, Later::NotRun(_)),
         };
         match old {
             Some(i) => self.asks[i] = ask,
@@ -143,9 +171,9 @@ impl Asks {
     }
 }
 
-/// Until when no ask goes out, if the lander left one without an answer.
-pub(crate) async fn quiet(hub: &dyn Hub) -> Result<Option<Time>> {
-    let (asks, _) = Asks::read(&LAND, hub).await?;
+/// Until when no ask of this list goes out, if one was left without an answer.
+pub(crate) async fn quiet(list: &List, hub: &dyn Hub) -> Result<Option<Time>> {
+    let (asks, _) = Asks::read(list, hub).await?;
     Ok(asks.quiet_until.filter(|at| *at > hub.clock().now()))
 }
 
@@ -223,6 +251,19 @@ pub(crate) async fn watch(list: &List, hub: Arc<dyn Hub>) -> Result<()> {
             () = due => (),
         }
     }
+}
+
+/// The tasks for which nothing runs, each with the time of its next try.
+pub(crate) async fn unrun(hub: &dyn Hub) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for list in [&LAND, &RUN] {
+        let (asks, _) = Asks::read(list, hub).await?;
+        found.extend(asks.asks.iter().filter(|a| a.not_run).map(|a| {
+            let Task { repo, issue } = &a.task;
+            format!("{repo}#{issue} until {}", a.at.format("%FT%TZ"))
+        }));
+    }
+    Ok(found)
 }
 
 /// What waits, for the health check.

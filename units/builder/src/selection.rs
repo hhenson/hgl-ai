@@ -417,8 +417,8 @@ pub(crate) mod tests {
             _: &[(String, String)],
             _: crate::exec::ArtifactTarget<'_>,
             _: &Cancel,
-        ) -> Vec<std::path::PathBuf> {
-            Vec::new()
+        ) -> crate::exec::Collected {
+            Default::default()
         }
         fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
             if self

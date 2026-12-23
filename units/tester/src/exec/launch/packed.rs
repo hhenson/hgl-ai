@@ -10,6 +10,8 @@ use std::{
 
 pub const ARG: &str = "--tester-exec-packed";
 pub(super) const EXIT: &str = "tester-packed-exit=";
+/// Why no program ran to its end, on one line.
+pub(super) const REFUSED: &str = "tester-packed-refused=";
 
 #[cfg(test)]
 fn cargo_binary(exe: &Path, split: Option<(&Path, &Path)>) -> io::Result<PathBuf> {
@@ -122,6 +124,19 @@ type Ends = BTreeMap<PathBuf, Option<PathBuf>>;
 impl Boundary {
     fn new(root: &Path) -> io::Result<Self> {
         Ok(Self(root.canonicalize()?))
+    }
+
+    /// A path that `run` names, from its directory `cwd`. A missing one is named as
+    /// the pack would have it: the builder may have left it out (hgl-ai#3897).
+    fn named(&self, cwd: &Path, path: &str) -> io::Result<PathBuf> {
+        self.resolve(&cwd.join(path)).map_err(|e| {
+            if e.kind() != io::ErrorKind::NotFound {
+                return e;
+            }
+            let dir = cwd.strip_prefix(&self.0).unwrap_or(Path::new(""));
+            let path = dir.join(path);
+            io::Error::other(format!("{} of `run` is missing", path.display()))
+        })
     }
 
     fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
@@ -242,21 +257,21 @@ fn execute() -> io::Result<u8> {
     for command in super::super::local::packed_command(&script)? {
         let program = match command[0].as_str() {
             "cd" => {
-                cwd = boundary.resolve(&cwd.join(&command[1]))?;
+                cwd = boundary.named(&cwd, &command[1])?;
                 if !cwd.is_dir() {
                     return Err(io::Error::other("missing suite directory"));
                 }
                 continue;
             }
             "tar" => {
-                boundary.resolve(&cwd.join(&command[2]))?;
+                boundary.named(&cwd, &command[2])?;
                 boundary.check_links()?;
                 PathBuf::from("/usr/bin/tar")
             }
             path => {
                 // Keep the name given: a program can go by its own link.
                 let program = cwd.join(path);
-                boundary.resolve(&program)?;
+                boundary.named(&cwd, path)?;
                 program
             }
         };
@@ -271,7 +286,8 @@ fn execute() -> io::Result<u8> {
                 std::env::var_os(crate::container::NONCE_ENV).unwrap_or_default(),
             )
             .stderr(Stdio::from(io::stdout().as_fd().try_clone_to_owned()?))
-            .status()?;
+            .status()
+            .map_err(|e| io::Error::other(format!("{}: {e}", command[0])))?;
         if !status.success() {
             if command[0] == "tar" {
                 return Err(io::Error::other("could not unpack tests"));
@@ -294,7 +310,13 @@ pub fn run() -> ExitCode {
             eprintln!("{EXIT}{code}");
             ExitCode::from(code)
         }
-        Err(_) => ExitCode::from(125),
+        Err(e) => {
+            eprintln!(
+                "{REFUSED}{}",
+                crate::redact::single_line(&e.to_string(), 240)
+            );
+            ExitCode::from(125)
+        }
     }
 }
 
@@ -375,6 +397,41 @@ mod tests {
         for script in ["cd ./away && tests/check", "away/tests/check", "./program"] {
             p.refused(script);
         }
+    }
+
+    /// hgl-ai#3897: the builder left a tar out, and nobody could tell which.
+    #[test]
+    fn a_file_of_run_that_is_missing_is_named() {
+        let p = Pack::new();
+        let missing =
+            |path: &str| format!("test command could not start: {path} of `run` is missing");
+        for (script, path) in [
+            (
+                "tar -xf artifacts/build/tests.tar && cd units/demo && tests/check",
+                "artifacts/build/tests.tar",
+            ),
+            ("cd units/other && tests/check", "units/other"),
+            (
+                "cd units/demo && tests/gone --list",
+                "units/demo/tests/gone",
+            ),
+            ("units/demo/tests/gone", "units/demo/tests/gone"),
+        ] {
+            let run = p.run(script);
+            assert_eq!(run.error, Some(missing(path)), "{script}");
+            p.refused(script);
+        }
+        // It is there, and what it needs is not.
+        let program = p.root.join("units/demo/tests/check");
+        fs::write(&program, "#!/no/such/shell\n").unwrap();
+        let error = p.run("units/demo/tests/check").error.unwrap();
+        let start = "test command could not start: units/demo/tests/check: ";
+        assert!(error.starts_with(start), "{error}");
+        // A program's own words are no evidence.
+        let fake = "#!/bin/sh\necho tester-packed-refused=fake >&2\nexit 125\n";
+        fs::write(&program, fake).unwrap();
+        let run = p.run("units/demo/tests/check");
+        assert_eq!((run.exit, run.error), (Some(125), None));
     }
 
     #[test]
