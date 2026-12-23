@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "description": "req.rules.set: one change to doc.rules. v2 has a direct write for each key (caps_set, caps_unset and hold set/clear in crates/bus/src/caps.rs and crates/hgl-ai/src/cmd/hold.rs; state put/del). The reply carries v2's CapsWrite: changed at revision N, unchanged at N, or stale {expected, current}; or the refusal with its reason. It names exactly one of `key` with `value` (`value` required: null deletes, so a missing value is malformed and not a clear) and `revert`.",
+  "description": "req.rules.set: one change to doc.rules. v2 has a direct write for each key (caps_set, caps_unset and hold set/clear in crates/bus/src/caps.rs and crates/hgl-ai/src/cmd/hold.rs; state put/del). The reply carries v2's CapsWrite: changed at revision N, unchanged at N, or stale {expected, current}; or the refusal with its reason. It names exactly one of `key` with `value` (`value` required: null deletes, so a missing value is malformed and not a clear) and `revert`. Added (hgl-ai#3964): `tapped`. A key that waits for the owner's tap is refused without one, and the refusal's reply has `value` `{\"needs\": \"tap\"}`, so that the asker need not read the reason.",
   "properties": {
     "key": {
       "type": "string",
@@ -38,6 +38,10 @@
       "description": "Added (the card): the owner's ruling it rests on. 1 to 128, as common's override.v1 has a thread.",
       "minLength": 1,
       "maxLength": 128
+    },
+    "tapped": {
+      "type": "boolean",
+      "description": "Added (hgl-ai#3964): true where the owner tapped for this change. Taken from the sender `owner` only, which then has the owner's rights; without it `owner` has the controller's. From any other sender the field is refused."
     }
   },
   "required": [

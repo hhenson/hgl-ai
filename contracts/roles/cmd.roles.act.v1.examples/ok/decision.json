@@ -1,0 +1,24 @@
+{
+  "args": [
+    "decision",
+    "--thread",
+    "c-39640001",
+    "--sentence",
+    "Record: a release every two weeks.",
+    "--line",
+    "Release every two weeks.",
+    "--message",
+    "req-3964-0001",
+    "--issue",
+    "demo#12",
+    "--instead-of",
+    "q-0badc0de:dec-3947-0001",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "prop-3964-decision",
+    "act": "decision",
+    "state": "proposed"
+  }
+}

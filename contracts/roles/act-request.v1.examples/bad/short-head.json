@@ -1,0 +1,11 @@
+{
+  "kind": "req.lander.land",
+  "body": {
+    "thread": "c-39640001"
+  },
+  "about": {
+    "repo": "demo",
+    "pr": 16,
+    "head": "1f0d3c4"
+  }
+}

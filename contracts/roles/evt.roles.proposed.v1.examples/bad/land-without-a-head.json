@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "evt-3964-0022",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-land-without-a-head",
+    "act": "land",
+    "request": {
+      "kind": "req.lander.land",
+      "body": {
+        "thread": "c-39640001"
+      },
+      "about": {
+        "repo": "demo",
+        "pr": 16
+      }
+    },
+    "sentence": "Land demo#16, the new release day.",
+    "note": "note-3964-0001"
+  }
+}

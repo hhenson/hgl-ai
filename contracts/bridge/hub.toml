@@ -19,9 +19,9 @@ access = "w"
 # Who may send each req.bridge.<name> (page 3, "Who may ask what").
 [[request]]
 name = "req.bridge.run"
-senders = ["coordinator", "bridge", "operator"]
+senders = ["coordinator", "bridge", "owner", "operator"]
 roles = ["controller"]
-note = "A bridge sends it for its controller role only."
+note = "A bridge sends it for its controller role only; owner only to end a run or a wait."
 
 [[request]]
 name = "req.bridge.bind"
