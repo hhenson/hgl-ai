@@ -11,23 +11,40 @@ async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Re
     }
     let own = hub.connect("lander");
     let made = own.stream_state("evt.>").await?.created;
-    let check = async |through, missing, tail| {
-        let check = caught_up(&own, (made, through, missing), tail).await;
+    let seats = own.stream_state(loss::SEATS).await?.created;
+    let two = |seats| Lost {
+        ranges: std::iter::once(2..=2).collect(),
+        remade: None,
+        seats,
+    };
+    let check = async |through, lost, tail| {
+        let check = caught_up(&own, (made, through, lost), tail).await;
         serde_json::to_value(check).unwrap().to_string()
     };
     let ok = check(3, None, 3).await;
     assert!(ok.contains("read through EVT 3, the newest place"), "{ok}");
-    for (through, missing, tail, why) in [
+    for (through, lost, tail, why) in [
         (0, None, 0, "EVT 1 waits"),
         (2, None, 0, "EVT 3 waits"),
         (3, None, 0, "not known to be the newest"),
         (3, None, 5, "through EVT 3 of at least 5"),
-        (3, Some((2, 2)), 3, "without 2 to 2: nothing lands"),
+        (
+            3,
+            Some(two(Some(seats))),
+            3,
+            "EVT 2 to 2 is lost: a change lands only",
+        ),
+        (3, Some(two(None)), 3, "nothing lands"),
     ] {
-        let said = check(through, missing, tail).await;
+        let said = check(through, lost, tail).await;
         assert!(said.contains(why), "{said}");
         assert!(!said.contains("\"ok\""), "{said}");
     }
+    // What the rule gets past is a warning. Where it proves nothing, it fails.
+    let said = check(3, Some(two(Some(seats))), 3).await;
+    assert!(said.contains("\"warn\""), "{said}");
+    let said = check(3, Some(two(None)), 3).await;
+    assert!(said.contains("\"fail\""), "{said}");
     hub.cut("stream:EVT", 0);
     let unread = check(3, None, 3).await;
     assert!(unread.contains("not known whether"), "{unread}");

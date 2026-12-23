@@ -847,19 +847,20 @@ async fn an_earlier_drop_keeps_its_answer_after_a_later_one() -> Result<()> {
     let mut later = msg.clone();
     later.env.id = "land-later".into();
     later.place.seq += 1;
+    let evt = h.stream_state("evt.>").await?;
     let mut drops = Vec::new();
     for (by, ask) in [("drop-1", &msg), ("drop-2", &later)] {
         journal.enqueue(ask, Time::UNIX_EPOCH).await?;
         let a = journal.queue().asks()[0].clone();
         let item = json!({"repo":a.repo,"pr":a.pr,"head":a.head,"id":a.request,"at":a.revision});
-        let dropped = journal.drop_ask(by, &item, 0).await?;
+        let dropped = journal.drop_ask(by, &item, &evt).await?;
         assert_eq!(dropped, Some((a, Withdrawal::Removed)));
         drops.push((by, item, dropped));
     }
     journal.release().await?;
     let mut next = Journal::acquire(h, "demo", "next", TTL).await?;
     for (by, item, dropped) in drops {
-        assert_eq!(next.drop_ask(by, &item, 0).await?, dropped, "{by}");
+        assert_eq!(next.drop_ask(by, &item, &evt).await?, dropped, "{by}");
     }
     Ok(())
 }
