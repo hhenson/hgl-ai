@@ -341,6 +341,8 @@ pub(crate) fn fact(m: &Message) -> Result<Fact> {
                     && a.pr != Some(0)
                     && a.pr != a.issue
                     && b["text"].as_str().is_some_and(|s| !s.is_empty())
+                    && b.get("branch")
+                        .is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                     && b.get("override")
                         .is_none_or(|id| id.as_str().is_some_and(is_id)),
                 "invalid Ready"

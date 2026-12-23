@@ -167,7 +167,9 @@ Ready order from `candidates.rs` at `564092aba6cbcb1e934fbae7079941e4eb86914e`.
 a forge open or read proves the owning issue at the current head. That
 snapshot then stays fixed. The task row in the pool takes over, including
 later unbound pushes and closes. A Ready can come first and need not
-name a PR. A skipped push can reveal a return to an earlier head.
+name a PR. If it states a `branch`, that is a nonempty string, or the Ready
+is refused before anything is recorded. Roles and the forge check the remote
+branch itself. A skipped push can reveal a return to an earlier head.
 The coordinator looks up the first EVT place by ID before folding
 the facts. A different head invalidates earlier Ready claims even before
 binding. A new push to the same SHA needs a fresh draft read. After a
