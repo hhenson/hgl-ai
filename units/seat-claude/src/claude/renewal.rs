@@ -10,6 +10,11 @@
 //! - A copy that a worker wrote is only an offer (hgl-ai#3826): its tokens and its end are
 //!   what the worker says. The vendor renews it here, outside the sandbox, and only what
 //!   comes of that is the login's. A refused offer changes nothing and is overwritten.
+//! - Nor may an offer change whose login it is (hgl-ai#3835): the login is bound to the
+//!   account of its sign-in, and the vendor names the account of what it renewed. Another
+//!   one is refused. With no name it is kept here, for the next command to ask again: the
+//!   refresh token of the offer is used up. The login's own file is renewed unasked, since
+//!   no worker can write that.
 //! - [`settle`] does so with each offer, renews a login that ends within `renew_before`,
 //!   before the CLI of any worker would ([`CLI_RENEWS`]), and gives the login's file to
 //!   every binding. A running CLI reads its file again before each request (2.1.354).
@@ -33,7 +38,7 @@ use hgl_ai_kit::adaptor::stamp::sha256_hex;
 
 use super::Config;
 use super::auth::{self, FILE};
-use super::usage::{Sources, run_claude};
+use super::usage::{Sources, USAGE, run_claude};
 
 /// How long before its end the CLI of a worker renews a sign-in by itself (2.1.354).
 pub const CLI_RENEWS: Duration = Duration::from_secs(5 * 60);
@@ -42,8 +47,12 @@ pub const CLI_RENEWS: Duration = Duration::from_secs(5 * 60);
 /// command left there is read too.
 const PART: &str = ".credentials.json.hgl";
 const LOCK: &str = ".renewal.lock";
-/// The CLI's directory for a renewal. No worker can write it.
+/// The CLI's directory for a renewal of the login's own file. No worker can write it.
 const RENEWAL: &str = "renewal";
+/// The same for an offer. What the vendor renewed stays there until it has a name.
+const OFFER: &str = "renewal.offer";
+/// The fingerprint of the account that the login is bound to. No worker can write it.
+const ACCOUNT: &str = ".renewal.account";
 /// The hashes of the refresh tokens that the vendor refused, of the copies still there.
 const REFUSED: &str = ".renewal.refused";
 /// The end that a copy is given to be renewed at once.
@@ -138,8 +147,8 @@ fn offered(own: &SignIn, offer: &SignIn) -> SignIn {
 
 /// What came of a renewal.
 enum Outcome {
-    /// The new sign-in is the login's.
-    Renewed,
+    /// The new sign-in is in the directory of the renewal.
+    Renewed(SignIn),
     Refused,
     /// The vendor did not say: out of reach, or the CLI did not run.
     Unknown,
@@ -224,6 +233,39 @@ impl<'a> Held<'a> {
         Ok(dirs)
     }
 
+    /// The account that the login is bound to. One that was signed in before there was a
+    /// record is bound to the account it has now; `None`: the vendor named none yet.
+    fn account(&self) -> io::Result<Option<String>> {
+        let bound = std::fs::read_to_string(self.login.join(ACCOUNT)).unwrap_or_default();
+        if !bound.trim().is_empty() {
+            return Ok(Some(bound.trim().into()));
+        }
+        let now = auth::account(self.login);
+        if now.is_some() {
+            tracing::warn!(
+                "the login had no record of its account and is bound to the one it has now; \
+                 `seat-claude login` binds it anew"
+            );
+            self.bind(now.as_deref())?;
+        }
+        Ok(now)
+    }
+
+    fn bind(&self, account: Option<&str>) -> io::Result<()> {
+        let (file, part) = (
+            self.login.join(ACCOUNT),
+            self.login.join(format!("{ACCOUNT}.hgl")),
+        );
+        remove(&part)?;
+        match account {
+            None => remove(&file),
+            Some(account) => {
+                write_new(&part, account.as_bytes())?;
+                std::fs::rename(part, file)
+            }
+        }
+    }
+
     /// What a stopped command left in the login's own directory, where no worker writes.
     fn recover(&self) -> io::Result<()> {
         for path in [self.login.join(RENEWAL).join(FILE), self.login.join(PART)] {
@@ -237,11 +279,19 @@ impl<'a> Held<'a> {
         remove(&self.login.join(RENEWAL))
     }
 
-    /// Have the vendor renew what the bindings offer, the last to end first.
+    /// Have the vendor renew what the bindings offer, the last to end first. While one that
+    /// it renewed has no name, or the login has none, the others stay offers.
     async fn take_offers(&self, cfg: &Config) -> io::Result<()> {
+        if !self.take_renewed(cfg).await? {
+            return Ok(());
+        }
         let mut offers = Vec::new();
         for dir in self.bindings()? {
             offers.extend(self.offers(&dir));
+        }
+        if !offers.is_empty() && self.account()?.is_none() {
+            tracing::warn!("a binding's sign-in waits: the login's own account has no name yet");
+            return Ok(());
         }
         offers.sort_by_key(|o| std::cmp::Reverse(o.ends()));
         offers.dedup_by_key(|o| o.refresh_id());
@@ -250,17 +300,54 @@ impl<'a> Held<'a> {
             let Some(own) = self.own().filter(|own| offer.says_newer(own)) else {
                 continue;
             };
-            match self.renew(cfg, &offered(&own, &offer)).await? {
+            let dir = self.login.join(OFFER);
+            match self.renew(cfg, &offered(&own, &offer), &dir).await? {
                 Outcome::Refused => {
                     tracing::warn!("the vendor refused a sign-in that a binding held");
                     self.refuse(&offer)?;
                 }
                 // No answer says nothing of the next one: a worker can write a token that
                 // never gets a clear one.
-                Outcome::Renewed | Outcome::Unknown => {}
+                Outcome::Unknown => {}
+                Outcome::Renewed(_) if !self.take_renewed(cfg).await? => return Ok(()),
+                // Of another account, or with an end that is not the vendor's: used up.
+                Outcome::Renewed(_) => {
+                    if self.own().is_none_or(|own| offer.says_newer(&own)) {
+                        self.refuse(&offer)?;
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    /// Make what the vendor renewed of an offer the login's, where it is of the login's
+    /// account. `false`: nobody can say yet, and it stays.
+    async fn take_renewed(&self, cfg: &Config) -> io::Result<bool> {
+        let dir = self.login.join(OFFER);
+        let renewed = || {
+            let own = self.own()?;
+            SignIn::copy(&dir.join(FILE)).filter(|new| new.says_newer(&own))
+        };
+        if renewed().is_some() && auth::account(&dir).is_none() {
+            // It asks the vendor whose sign-in this is, and costs no turn of a model.
+            let _ = run_claude(&sources(cfg, &dir), &USAGE).await;
+        }
+        // Read after that: the CLI can have renewed it once more.
+        if let Some(new) = renewed() {
+            match (auth::account(&dir), self.account()?) {
+                (Some(its), Some(ours)) if its == ours => put(self.login, &new)?,
+                (Some(_), Some(_)) => tracing::warn!(
+                    "refused a sign-in that a binding held: it is of another account than the login"
+                ),
+                _ => {
+                    tracing::warn!("a renewed sign-in waits: the vendor named no account for it");
+                    return Ok(false);
+                }
+            }
+        }
+        remove(&dir)?;
+        Ok(true)
     }
 
     /// Give the login's file to every binding, apart from those that still offer one of
@@ -299,26 +386,18 @@ impl<'a> Held<'a> {
 
     /// Have the CLI renew `sign_in`, in a directory of its own: a refusal clears the copy
     /// that the CLI was given, and an unreachable vendor leaves it as it was. The copy
-    /// says that it has ended, or the CLI would not renew it yet.
-    async fn renew(&self, cfg: &Config, sign_in: &SignIn) -> io::Result<Outcome> {
-        let dir = self.login.join(RENEWAL);
-        remove(&dir)?;
-        private_dir(&dir)?;
+    /// says that it has ended, or the CLI would not renew it yet. A renewed one stays in
+    /// `dir` until the caller has put it in its place.
+    async fn renew(&self, cfg: &Config, sign_in: &SignIn, dir: &Path) -> io::Result<Outcome> {
+        remove(dir)?;
+        private_dir(dir)?;
         let mut value = sign_in.value.clone();
         value["claudeAiOauth"]["expiresAt"] = ENDED.into();
         write_new(&dir.join(FILE), &serde_json::to_vec(&value)?)?;
-        let src = Sources {
-            claude: &cfg.program,
-            env: &cfg.env,
-            dir: &dir,
-            timeout: cfg.usage_timeout,
-        };
-        let ran = run_claude(&src, &["auth", "status"]).await;
+        let ran = run_claude(&sources(cfg, dir), &["auth", "status"]).await;
         let outcome = match SignIn::copy(&dir.join(FILE)) {
             Some(new) if new.renewable() && new.ends().is_some_and(|e| e > ENDED) => {
-                // On an error the directory stays, for the next command to recover.
-                put(self.login, &new)?;
-                Outcome::Renewed
+                return Ok(Outcome::Renewed(new));
             }
             Some(new) if !new.renewable() => Outcome::Refused,
             _ => {
@@ -329,7 +408,7 @@ impl<'a> Held<'a> {
                 Outcome::Unknown
             }
         };
-        remove(&dir)?;
+        remove(dir)?;
         Ok(outcome)
     }
 
@@ -347,15 +426,26 @@ pub async fn settle<'a>(cfg: &Config, login: &'a Path, now: i64) -> io::Result<H
     if held.own().is_none() {
         return Ok(held);
     }
+    // Before anything asks the vendor: bound to what the login has now.
+    held.account()?;
     // Once more where a CLI renewed in between. What comes later yet is still an offer.
     for _ in 0..2 {
         held.recover()?;
         held.take_offers(cfg).await?;
-        if let Some(own) = held.due(cfg, now)
-            && let Outcome::Refused = held.renew(cfg, &own).await?
-        {
-            tracing::warn!("the vendor refused to renew the login's sign-in");
-            held.refuse(&own)?;
+        if let Some(own) = held.due(cfg, now) {
+            let dir = login.join(RENEWAL);
+            match held.renew(cfg, &own, &dir).await? {
+                // On an error the directory stays, for the next command to recover.
+                Outcome::Renewed(new) => {
+                    put(login, &new)?;
+                    remove(&dir)?;
+                }
+                Outcome::Refused => {
+                    tracing::warn!("the vendor refused to renew the login's sign-in");
+                    held.refuse(&own)?;
+                }
+                Outcome::Unknown => {}
+            }
         }
         if !held.give()? {
             break;
@@ -369,11 +459,15 @@ pub fn give(login: &Path) -> io::Result<()> {
     Held::lock(login)?.give().map(drop)
 }
 
-/// After a sign-in by a person: it goes to every binding, whatever that one holds.
+/// After a sign-in by a person: it goes to every binding, whatever that one holds, and the
+/// login is bound to its account, also where that is another one.
 pub fn signed_in(login: &Path) -> io::Result<()> {
     // Before the lock: it is what the person's CLI has just written.
     let new = SignIn::copy(&login.join(FILE)).ok_or(io::ErrorKind::InvalidData)?;
+    let account = auth::account(login);
     let held = Held::lock(login)?;
+    held.bind(account.as_deref())?;
+    remove(&login.join(OFFER))?;
     for dir in held.bindings()?.iter().map(PathBuf::as_path).chain([login]) {
         put(dir, &new)?;
         remove(&dir.join(PART))?;
@@ -384,6 +478,15 @@ pub fn signed_in(login: &Path) -> io::Result<()> {
 /// The time that [`settle`] takes.
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+fn sources<'a>(cfg: &'a Config, dir: &'a Path) -> Sources<'a> {
+    Sources {
+        claude: &cfg.program,
+        env: &cfg.env,
+        dir,
+        timeout: cfg.usage_timeout,
+    }
 }
 
 /// The copies in a binding's directory.
