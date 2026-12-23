@@ -2418,7 +2418,7 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
         base: None,
         full: true,
     };
-    // `check-lists` has the group of `test` and goes first (hgl-compiler#2694).
+    // `check-lists` has the group of `test` and goes first (compiler#2694).
     let initial = [
         "fmt",
         "check-lists",

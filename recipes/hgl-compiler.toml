@@ -87,7 +87,7 @@ time = "10m"
 parser = "lines"
 patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 
-# --- Every hand-kept count and list check, early (hgl-compiler#2694) ---
+# --- Every hand-kept count and list check, early (compiler#2694) ---
 # `test` runs these among all the tests; here a failure shows at once. Both have the Cargo
 # group of `test`: they run before it and it reuses what they built. The pins' checks run
 # the pinned cases, which `cargo test` leaves to `nightly`, so a change of a pin runs them
