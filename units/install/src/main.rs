@@ -16,6 +16,7 @@ mod access;
 mod client;
 mod components;
 mod conf;
+mod console;
 mod doctor;
 mod files;
 pub mod forge;
@@ -67,6 +68,9 @@ struct Profile {
     /// How long the hub keeps a reply, and knows a request that is asked again.
     #[serde(default = "reply_age_seconds")]
     reply_age_seconds: u32,
+    /// How often it is asked in that time whether it has.
+    #[serde(default = "reload_check_ms")]
+    reload_check_ms: u32,
     #[serde(default)]
     other_hosts: Vec<String>,
     #[serde(default)]
@@ -75,6 +79,9 @@ struct Profile {
 
 fn reload_seconds() -> u32 {
     30
+}
+fn reload_check_ms() -> u32 {
+    100
 }
 
 fn reply_age_seconds() -> u32 {
@@ -161,6 +168,10 @@ impl Profile {
             "reply_age_seconds must be {} to {}",
             hub::REPLY_AGES.start(),
             hub::REPLY_AGES.end()
+        );
+        ensure!(
+            (10..=10_000).contains(&self.reload_check_ms),
+            "reload_check_ms must be 10 to 10000"
         );
         Ok(())
     }
@@ -324,6 +335,34 @@ async fn install(args: &[&str]) -> Result<()> {
             }
             return owner.landing(file.as_ref(), !rest.is_empty());
         }
+        ["install", "console", file] => {
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            owner::stop_by_signals();
+            return owner.console(file.as_ref());
+        }
+        // The parts of `console`: two as its login, two as the hub's.
+        ["install", "console-key"] => {
+            let key = console::key(&home()?)?;
+            report!("{key}");
+            return Ok(());
+        }
+        ["install", "console-files"] => {
+            return whole(console::files(&home()?, &request()?).await);
+        }
+        ["install", "console-handover"] => {
+            let host = client::Host::open()?;
+            let manager = console::manager(&host);
+            return whole(console::hand_over(&host, &request()?, manager));
+        }
+        ["install", "console-health", wait] => {
+            let wait = hgl_ai_kit::settings::parse_duration(wait).context("invalid wait")?;
+            return whole(console::health(&client::Host::open()?, wait).await);
+        }
         // The parts of `landing`, each run as the user whose files it handles.
         ["install", "profile"] => {
             let home = home()?;
@@ -463,7 +502,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

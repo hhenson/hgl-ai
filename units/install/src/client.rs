@@ -394,7 +394,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
     Ok(())
 }
 
-fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos-arm64"
     } else if cfg!(target_arch = "aarch64") {
@@ -414,6 +414,16 @@ fn unit_manifest(text: &str) -> Result<UnitToml> {
     value
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid manifest"))
+}
+
+/// The manifest beside the program that `install console` is given.
+pub fn console_manifest(text: &str) -> Result<()> {
+    let unit = unit_manifest(text)?;
+    ensure!(
+        unit.name == crate::console::NAME && unit.platforms.iter().any(|p| p == platform()),
+        "program.manifest is not the console's for this host"
+    );
+    Ok(())
 }
 
 fn local_service<'a>(unit: &'a str, role: &'a str) -> &'a str {
@@ -682,6 +692,11 @@ impl Host {
         Ok(c)
     }
 
+    /// The public key of a service that runs under a login of its own.
+    pub fn apart(&self, role: &str) -> Result<Option<String>> {
+        crate::hub::apart(&self.home, role)
+    }
+
     // v2 users/audit: the exact layout now comes from the contract renderer.
     // Compare the whole account block including imports, exports, placement,
     // identity marks and both directions of every user's permissions.
@@ -715,11 +730,18 @@ impl Host {
             hosts.first() == Some(&s.host),
             "wrong local bridge identity"
         );
-        let mut users = vec![];
+        let (mut users, mut apart) = (vec![], vec![]);
         for (role, id) in crate::hub::principals(&layout, &hosts)? {
-            users.push(self.credential(&role, &id)?);
+            match self.apart(&role)? {
+                Some(key) => apart.push((id, key)),
+                None => users.push(self.credential(&role, &id)?),
+            }
         }
-        let keys = crate::hub::Keys { admin, users };
+        let keys = crate::hub::Keys {
+            admin,
+            users,
+            apart,
+        };
         keys.audit(&layout, &conf)?;
         Ok((keys, hosts, name))
     }
@@ -975,6 +997,17 @@ impl Host {
                     crate::hub::APPLICATIONS.contains(&name),
                     "no staged launch definition"
                 );
+                if crate::hub::APART.contains(&name) {
+                    ensure!(
+                        self.apart(name)?.is_none(),
+                        "{name} has a login of its own here: install {name} FILE"
+                    );
+                    // An agent of this login could read the sign-in's keys.
+                    ensure!(
+                        !input.settings.contains_key("sign_in"),
+                        "a sign-in needs a login under which no agent runs: install {name} FILE"
+                    );
+                }
                 if self.role == Role::Hub {
                     let app = local_service(name, role);
                     crate::plan::check_app(

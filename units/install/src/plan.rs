@@ -346,6 +346,7 @@ pub async fn admin(p: &Profile) -> Result<async_nats::jetstream::Context> {
     let keys = Keys {
         admin,
         users: vec![],
+        apart: vec![],
     };
     Ok(keys.admin(&p.url()).await?.1)
 }
@@ -425,6 +426,7 @@ pub fn profile(home: &Path) -> Result<(String, Profile)> {
         file_mib: mib("max_file_store")?,
         reload_seconds: crate::reload_seconds(),
         reply_age_seconds: crate::reply_age_seconds(),
+        reload_check_ms: crate::reload_check_ms(),
         other_hosts: text
             .lines()
             .filter_map(|l| Some(l.split_once("  # bridge.")?.1.to_owned()))
@@ -620,7 +622,7 @@ impl Plan {
             intent.validate(paths, active)?;
             retiring.push(intent);
         }
-        let mut users = Vec::new();
+        let (mut users, mut apart) = (Vec::new(), Vec::new());
         let principals = hub::principals(layout, &p.hosts())?;
         if let Some(old) = &old {
             for identity in old
@@ -638,6 +640,12 @@ impl Plan {
             }
         }
         for (principal, id) in principals {
+            if present(&creds)?
+                && let Some(key) = hub::apart(&p.home, &principal)?
+            {
+                apart.push((id, key));
+                continue;
+            }
             let origin = format!("# issued by {} for {principal}\n", admin.public_key());
             let file = creds.join(format!("{principal}.cred"));
             let label = format!("  # {id}");
@@ -674,7 +682,11 @@ impl Plan {
             };
             users.push(c);
         }
-        let keys = Keys { admin, users };
+        let keys = Keys {
+            admin,
+            users,
+            apart,
+        };
         let conf = keys.render(layout, p, root)?;
         let joined = match &old {
             Some(old) => hub::joined(old, &conf)?,
@@ -896,6 +908,8 @@ pub trait Manager {
     fn busy(&self) -> Vec<String>;
     fn capacity(&self, paths: &Paths, used_memory: u64, used_disk: u64) -> Result<()>;
     fn health(&self, paths: &Paths) -> Result<()>;
+    /// When the running hub last read its configuration.
+    fn loaded(&self) -> Result<String>;
 }
 
 async fn check_removals(plan: &Plan, js: &async_nats::jetstream::Context) -> Result<()> {
@@ -990,8 +1004,9 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
     }
     if reload {
         report!(
-            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds)",
-            p.reload_seconds
+            "the hub takes new keys by a reload, without a restart. Apply waits up to {} s for it (reload_seconds) and asks every {} ms (reload_check_ms)",
+            p.reload_seconds,
+            p.reload_check_ms
         );
     }
     report!("#2479 pending: all units can read all events, notes and identified buckets");
@@ -1024,8 +1039,11 @@ async fn run_with(p: &Profile, host: &impl Manager, mode: Mode, layout: Layout) 
                     "service changed before activation"
                 );
                 if reload {
+                    let before = host.loaded()?;
                     host.control(&["kill", "--signal=HUP", SERVICE])?;
-                    plan.keys.known(&host.url(), p.reload_seconds).await?;
+                    let read = || Ok(host.loaded()? != before);
+                    let (seconds, ms) = (p.reload_seconds, p.reload_check_ms);
+                    plan.keys.known(&host.url(), seconds, ms, read).await?;
                 } else {
                     host.control(&[if pid.is_some() { "restart" } else { "start" }, SERVICE])?;
                 }
