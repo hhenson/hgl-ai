@@ -163,3 +163,35 @@ async fn a_feed_with_no_push_of_the_branch_says_so_and_goes_on_once_they_are_see
         assert_eq!(state.lock().unwrap().posts, 1);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_start_goes_on_past_an_open_pull_request_with_an_unseen_pusher() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        unseen: true,
+        lose_reply: true,
+        open_items: json!([{"number":40},{"number":41}]),
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let ready = ready_note(&ingress);
+    assert!(matches!(apply(&ingress, &ready).await, Handled::Stuck(_)));
+
+    let restarted = start(&bus, &state);
+    let deferred = restarted.reconcile().await.unwrap();
+    let numbers: Vec<_> = deferred.iter().map(|(_, number)| *number).collect();
+    assert_eq!(numbers, [40]);
+    let hub = restarted.hub.as_ref();
+    let (repo, number) = deferred[0];
+    // The case is this one, and not a read that failed.
+    let read = restarted.read(hub, repo, number, None).await;
+    assert_eq!(read, Err(sync::NO_PUSH));
+    assert!(snapshots(&bus).is_empty());
+    assert!(bus.stored().iter().any(|m| m.subject == "evt.forge.issue"
+        && m.decode().unwrap().env.about.unwrap().issue == Some(41)));
+
+    state.lock().unwrap().unseen = false;
+    let read = restarted.read(hub, repo, number, None).await;
+    assert_eq!(read, Ok(()));
+    assert_eq!(snapshots(&bus).len(), 1);
+}

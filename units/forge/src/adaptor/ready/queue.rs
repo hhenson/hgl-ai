@@ -32,6 +32,9 @@ struct Queue {
     running: bool,
     /// A Ready can have come since the worker looked last.
     more: bool,
+    /// Why the worker got no further, where the Ready's own record cannot say so:
+    /// the kit still has the delivery, or the hub is away.
+    why: Option<String>,
 }
 
 impl Queues {
@@ -39,19 +42,35 @@ impl Queues {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn names(&self) -> Vec<(String, String)> {
+    /// The key and the name of each, and what its worker waits for.
+    fn shown(&self) -> Vec<(String, String, Option<String>)> {
         let rows = self.rows();
-        let names = rows.iter().map(|(key, q)| (key.clone(), q.name.clone()));
-        names.collect()
+        let shown = |(key, q): (&String, &Queue)| (key.clone(), q.name.clone(), q.why.clone());
+        rows.iter().map(shown).collect()
+    }
+
+    fn name(&self, key: &str) -> String {
+        let name = self.rows().get(key).map(|queue| queue.name.clone());
+        name.unwrap_or_default()
+    }
+
+    fn waits(&self, key: &str, why: Option<String>) {
+        if let Some(queue) = self.rows().get_mut(key) {
+            queue.why = why;
+        }
     }
 
     fn start(&self, key: &str, name: String) {
         let mut rows = self.rows();
-        let running = rows.get(key).is_some_and(|queue| queue.running);
+        let (running, why) = match rows.remove(key) {
+            Some(queue) => (queue.running, queue.why),
+            None => (false, None),
+        };
         let queue = Queue {
             name,
             running,
             more: true,
+            why,
         };
         rows.insert(key.to_owned(), queue);
         self.wake.notify_one();
@@ -386,12 +405,14 @@ fn delay(failures: u32) -> i64 {
 
 pub(super) const NO_ROW: &str = "the repository has no row in the settings";
 
-async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Front> {
+async fn run_front(ingress: &Ingress, key: &str, work: &Work, failures: u32) -> Result<Front> {
     let hub = ingress.hub.as_ref();
     let Some(mut held) = Held::take(hub, work).await? else {
         return Ok(Front::Settled);
     };
     let mut watch = hub.doc_watch(&held.key).await.map_err(|_| hub_away())?;
+    // From here its own record says what it waits for.
+    ingress.queues.waits(key, None);
     let termed = async {
         while let Some(Ok(doc)) = watch.next().await {
             if doc.value["hold"] == "termed" {
@@ -431,9 +452,9 @@ async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Fron
 }
 
 pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<Check> {
-    let queues = ingress.queues.names();
+    let queues = ingress.queues.shown();
     let mut checks = Vec::new();
-    for (key, name) in queues {
+    for (key, name, early) in queues {
         let front = async { Cursor::load(hub, &key).await?.front(hub).await }.await;
         match front {
             Ok(None) => (),
@@ -442,9 +463,10 @@ pub(in crate::adaptor) async fn checks(ingress: &Ingress, hub: &dyn Hub) -> Vec<
                     Some(_) => "repair what it names",
                     None => "put the repository's [[forge.ready]] row back",
                 };
-                // Of its last attempt.
+                // Of its last attempt, unless the worker has not got as far since.
                 let held = hub.doc_get(&held_key(&work.id)).await.ok().flatten();
-                let why = held.as_ref().and_then(|doc| doc.value["why"].as_str());
+                let last = held.as_ref().and_then(|doc| doc.value["why"].as_str());
+                let why = early.as_deref().or(last);
                 let why = why.map(|why| format!(": {why}")).unwrap_or_default();
                 checks.push(Check::fail(
                     name,
@@ -491,7 +513,7 @@ async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<b
     let Some(work) = cursor.front(hub).await? else {
         return Ok(false);
     };
-    match run_front(ingress, &work, *failures).await? {
+    match run_front(ingress, key, &work, *failures).await? {
         Front::Settled => {
             *failures = 0;
             cursor.advance(hub).await?;
@@ -503,12 +525,26 @@ async fn drain_one(ingress: &Ingress, key: &str, failures: &mut u32) -> Result<b
 
 async fn drain(ingress: &Ingress, key: String) {
     let mut failures = 0;
+    let mut logged = None;
     loop {
         match drain_one(ingress, &key, &mut failures).await {
-            Ok(true) => (),
-            Ok(false) if ingress.queues.end(&key) => return,
-            Ok(false) => (),
-            Err(_) => backoff(ingress.hub.as_ref()).await,
+            Ok(more) => {
+                logged = None;
+                ingress.queues.waits(&key, None);
+                if !more && ingress.queues.end(&key) {
+                    return;
+                }
+            }
+            Err(stop) => {
+                let why = stop.why();
+                if logged.as_ref() != Some(&why) {
+                    let queue = ingress.queues.name(&key);
+                    tracing::warn!(%queue,%why,"deferred Ready waits");
+                    logged = Some(why.clone());
+                }
+                ingress.queues.waits(&key, Some(why));
+                backoff(ingress.hub.as_ref()).await;
+            }
         }
     }
 }
@@ -544,7 +580,7 @@ mod tests {
         assert_eq!(queues.take(), None, "one worker for each task");
         assert!(!queues.end("a"));
         assert!(queues.end("a"));
-        assert!(queues.names().is_empty());
+        assert!(queues.shown().is_empty());
         queues.start("a", "ready-a-1".into());
         assert_eq!(queues.take().as_deref(), Some("a"));
     }

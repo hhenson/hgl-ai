@@ -210,6 +210,13 @@ impl Stop {
             other => other,
         }
     }
+
+    fn why(self) -> String {
+        match self {
+            Self::Refused(refusal) => refusal.line,
+            Self::Unpublished(why) | Self::Stuck(why) => why,
+        }
+    }
 }
 
 impl From<Stop> for Handled {
