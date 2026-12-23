@@ -1,7 +1,7 @@
 //! Forgejo checks and the single create operation for a task branch.
 use super::{
-    Cause, ForgejoForge, Intent, Ready, Refusal, Result, Stop, Tracking, record, refuse, retry,
-    rows, shown,
+    Cause, ForgejoForge, Intent, Ready, Refusal, Result, Stop, Tracking, failed, record, refuse,
+    retry, rows, shown, unread,
 };
 use crate::{
     MAX_JSON,
@@ -33,7 +33,7 @@ pub(super) async fn tip(repo: &ForgejoForge, branch: &str, gone: Cause) -> Resul
             gone,
             format!(
                 "the forge has no single branch {}: push it, then send a new Ready",
-                shown(branch)
+                branch
             ),
         )
     };
@@ -41,13 +41,13 @@ pub(super) async fn tip(repo: &ForgejoForge, branch: &str, gone: Cause) -> Resul
     let rows = repo
         .get_opt("branch ref", &format!("{api}/git/refs/{suffix}"), MAX_JSON)
         .await
-        .map_err(|_| retry())?
+        .map_err(|_| unread("a branch"))?
         .ok_or_else(absent)?;
     // Forgejo returns a prefix search, even for a full branch name.
     let name = format!("refs/{suffix}");
     let mut exact = rows
         .as_array()
-        .ok_or_else(retry)?
+        .ok_or_else(|| unread("a branch"))?
         .iter()
         .filter(|row| row["ref"] == name);
     let row = exact.next().ok_or_else(absent)?;
@@ -69,7 +69,7 @@ fn api(repo: &ForgejoForge) -> Result<String> {
 }
 
 /// Every changed path is in what the labels allow.
-pub(super) fn inside(allowed: &BTreeSet<String>, files: &[String]) -> Result<()> {
+pub(super) fn inside(allowed: &BTreeSet<String>, files: &[String], quoted: usize) -> Result<()> {
     let outside = files.iter().filter(|path| !rows::covers(allowed, path));
     let mut rest = outside.clone();
     let Some(first) = rest.next() else {
@@ -82,8 +82,8 @@ pub(super) fn inside(allowed: &BTreeSet<String>, files: &[String]) -> Result<()>
     let allowed = allowed.iter().map(String::as_str).collect::<Vec<_>>();
     let why = format!(
         "{}{more} is outside {}, which the issue's labels allow: take it out of the change",
-        shown(first),
-        shown(&allowed.join(", "))
+        shown(first, quoted),
+        shown(&allowed.join(", "), quoted)
     );
     let refusal = Refusal::new(Cause::Outside, why);
     Err(Stop::Refused(refusal.paths(outside)))
@@ -94,7 +94,7 @@ pub(super) fn inside(allowed: &BTreeSet<String>, files: &[String]) -> Result<()>
 fn a_refusal_names_the_first_twenty_paths_that_are_outside() {
     let files = (0..25).map(|i| format!("kit/{i}")).collect::<Vec<_>>();
     let allowed = BTreeSet::from(["units/demo/".to_owned()]);
-    let Err(Stop::Refused(refusal)) = inside(&allowed, &files) else {
+    let Err(Stop::Refused(refusal)) = inside(&allowed, &files, 300) else {
         panic!("not refused");
     };
     let body = json!(refusal);
@@ -132,7 +132,7 @@ impl Ready<'_> {
             .repo
             .get("Ready task", &path, MAX_JSON)
             .await
-            .map_err(|_| retry())?;
+            .map_err(|_| unread("the task's issue"))?;
         if issue["number"] != work.issue || !issue["pull_request"].is_null() {
             return Err(refuse(
                 Cause::Closed,
@@ -155,11 +155,11 @@ impl Ready<'_> {
                 Cause::NoScope,
                 format!(
                     "no label of {task} ({}) has a scope in [[forge.ready]]: label the issue, or add the scope",
-                    shown(&labels.join(", "))
+                    shown(&labels.join(", "), self.quoted)
                 ),
             ));
         }
-        inside(&allowed, files)?;
+        inside(&allowed, files, self.quoted)?;
         let base = tip(self.repo, self.base, Cause::Comparison).await?;
         let tip = tip(self.repo, &work.branch, Cause::Moved).await?;
         if let Some(tracking) = tracking {
@@ -169,15 +169,14 @@ impl Ready<'_> {
             };
             record::observe_cursor(tracking.hub, self.repo, tracking.pr, branch)
                 .await
-                .map_err(|_| retry())?;
+                .map_err(|e| failed(e, "the pull request's head", &work.branch))?;
         }
         if tip != work.head {
             return Err(refuse(
                 Cause::Moved,
                 format!(
                     "branch {} is at {tip}, not at the Ready's {}: send a Ready for its present head",
-                    shown(&work.branch),
-                    work.head
+                    work.branch, work.head
                 ),
             ));
         }
@@ -195,10 +194,14 @@ impl Ready<'_> {
                 &format!("{}/pulls?state=all", self.api()?),
             )
             .await
-            .map_err(|_| retry())?;
+            .map_err(|_| unread("the list of pull requests"))?;
         let mut found = None;
         for pull in pulls {
-            if pull["head"]["ref"].as_str().ok_or_else(retry)? != self.work.branch {
+            if pull["head"]["ref"]
+                .as_str()
+                .ok_or_else(|| unread("the list of pull requests"))?
+                != self.work.branch
+            {
                 continue;
             }
             // A deleted fork can leave its branch name in the PR history.
@@ -212,20 +215,20 @@ impl Ready<'_> {
                     name.split_once('/')
                         .is_some_and(|(owner, repo)| is_repo(owner) && is_repo(repo))
                 })
-                .ok_or_else(retry)?;
+                .ok_or_else(|| unread("the list of pull requests"))?;
             if !name.eq_ignore_ascii_case(&full) {
                 continue;
             }
             let number = pull["number"]
                 .as_u64()
                 .filter(|&n| n > 0)
-                .ok_or_else(retry)?;
-            let branch = shown(&self.work.branch);
+                .ok_or_else(|| unread("the list of pull requests"))?;
+            let branch = &self.work.branch;
             if pull["state"] != "open" {
                 return Err(refuse(
                     Cause::Branch,
                     format!(
-                        "pull request #{number} of branch {branch} is closed: a branch has one pull request"
+                        "pull request #{number} of branch {branch} is closed: a branch and a task have one pull request, so the operator has to act"
                     ),
                 ));
             }
@@ -253,7 +256,7 @@ impl Ready<'_> {
             .repo
             .get("forge writer", "user", MAX_JSON)
             .await
-            .map_err(|_| retry())?;
+            .map_err(|_| unread("the adaptor's own user"))?;
         if actor["id"] != intent.writer_id {
             return Err(refuse(
                 Cause::Forge,
@@ -264,7 +267,7 @@ impl Ready<'_> {
             ));
         }
         if self.live(None, files).await?.base != base {
-            return Err(retry());
+            return Err(retry("main moved during the checks"));
         }
         Ok(())
     }
@@ -280,7 +283,7 @@ impl Ready<'_> {
         // The claim may have waited behind other hub writes. Recheck
         // live evidence with no hub round trip before the POST.
         if self.live(None, files).await.map_err(NotCreated)?.base != base {
-            return Err(NotCreated(retry()));
+            return Err(NotCreated(retry("main moved during the checks")));
         }
         let body = json!({
             "title": format!("Task #{}",intent.issue),
@@ -304,12 +307,19 @@ impl Ready<'_> {
             ))
             .await
             .map_err(|err| match err {
-                crate::Error::NotSent => NotCreated(retry()),
+                crate::Error::NotSent => NotCreated(retry(
+                    "the forge could not be reached to create the pull request",
+                )),
                 _ => Uncertain,
             })?;
         match reply.status {
             201 => (),
-            421 | 425 | 429 => return Err(NotCreated(retry())),
+            421 | 425 | 429 => {
+                return Err(NotCreated(retry(format_args!(
+                    "the forge put off the creation of the pull request (HTTP {})",
+                    reply.status
+                ))));
+            }
             // Explicit request, permission, or protocol rejections. Avoid
             // treating arbitrary client-range proxy codes as proof.
             400..=407 | 409..=415 | 417 | 422..=424 | 426 | 428 | 431 | 451 | 501 | 505 => {
@@ -350,7 +360,7 @@ impl Ready<'_> {
             .repo
             .pr_value(&self.repo.repo, number, MAX_JSON)
             .await
-            .map_err(|_| retry())?;
+            .map_err(|_| unread("the pull request"))?;
         if !intent.matches(number, &pull) {
             return Err(refuse(
                 Cause::Branch,

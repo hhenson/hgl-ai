@@ -1,7 +1,7 @@
 //! The tasks in hand: each saved create claim. A claim is followed also after
 //! its worker was cleared or its repository's row has left the settings.
 use super::{
-    BINDINGS, Cause, ForgejoForge, Hub, Ingress, Intent, Result, provider, refuse, retry, shown,
+    BINDINGS, Cause, ForgejoForge, Hub, Ingress, Intent, Result, hub_away, provider, refuse,
 };
 use crate::invalid;
 use axum::http::StatusCode;
@@ -87,8 +87,7 @@ impl Claim {
                 Cause::Branch,
                 format!(
                     "branch {} is task #{}'s: push this task's work to a branch of its own",
-                    shown(&self.branch),
-                    other.issue
+                    self.branch, other.issue
                 ),
             ))
         })
@@ -99,8 +98,8 @@ impl Claim {
     }
 
     async fn read(&self, hub: &dyn Hub) -> Result<Option<Intent>> {
-        let doc = hub.doc_get(&self.key).await.map_err(|_| retry())?;
-        doc.map(|doc| serde_json::from_value(doc.value).map_err(|_| retry()))
+        let doc = hub.doc_get(&self.key).await.map_err(|_| hub_away())?;
+        doc.map(|doc| serde_json::from_value(doc.value).map_err(|_| hub_away()))
             .transpose()
     }
 
@@ -108,6 +107,28 @@ impl Claim {
     pub(in crate::adaptor) async fn bound(&self, hub: &dyn Hub) -> Result<Option<u64>> {
         let intent = self.read(hub).await?;
         Ok(intent.and_then(|intent| intent.pr.or(intent.created)))
+    }
+
+    /// The PR of a create whose answer was lost, among `pulls`. It can have closed
+    /// before anything read it, and then only the marker tells whose it is.
+    pub(in crate::adaptor) async fn lost(
+        &self,
+        hub: &dyn Hub,
+        pulls: &[Value],
+    ) -> Result<Option<u64>> {
+        let Some(intent) = self.read(hub).await?.filter(Intent::is_lost) else {
+            return Ok(None);
+        };
+        let numbers = pulls.iter().filter_map(|pull| {
+            let number = pull["number"].as_u64()?;
+            intent.matches_identity(number, pull).then_some(number)
+        });
+        Ok(numbers.max())
+    }
+
+    /// Whether the create was sent, and nothing says which PR it made.
+    pub(in crate::adaptor) async fn is_lost(&self, hub: &dyn Hub) -> Result<bool> {
+        Ok(self.read(hub).await?.is_some_and(|intent| intent.is_lost()))
     }
 
     // A scan or sync may recover this PR before the next Ready attempt.

@@ -14,17 +14,22 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 pub struct Figures {
     /// So many tasks with a refused Ready are kept and shown, the newest first.
     pub shown: u8,
+    /// So many characters of a quoted name or list stand in a refusal.
+    pub quoted: u16,
 }
 
 impl Default for Figures {
     fn default() -> Self {
-        Self { shown: 5 }
+        Self {
+            shown: 5,
+            quoted: 300,
+        }
     }
 }
 
 impl Figures {
     pub(in crate::adaptor) fn valid(self) -> crate::Result<Self> {
-        if self.shown == 0 {
+        if self.shown == 0 || self.quoted == 0 {
             return Err(crate::invalid("a figure of [forge.refused] is 0"));
         }
         Ok(self)
@@ -54,6 +59,10 @@ impl Refusals {
         self.newest.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn quoted(&self) -> usize {
+        self.figures.now().0.quoted.into()
+    }
+
     pub(super) fn add(&self, hub: &dyn Hub, task: String, why: &str) {
         let shown = self.figures.now().0.shown.into();
         let mut newest = self.newest();
@@ -71,7 +80,7 @@ impl Refusals {
     }
 
     fn check(&self, rows: &Rows) -> Check {
-        let (Figures { shown }, wrong) = self.figures.now();
+        let (Figures { shown, quoted }, wrong) = self.figures.now();
         let (rows, unread) = rows.now();
         let newest = self.newest();
         let lines = newest.iter().take(shown.into()).map(|r| {
@@ -79,7 +88,10 @@ impl Refusals {
             format!("; {} refused {at}: {}", r.task, r.why)
         });
         let lines = lines.collect::<String>();
-        let figures = format!("{} repositories, shown {shown}", rows.len());
+        let figures = format!(
+            "{} repositories, shown {shown}, quoted {quoted}",
+            rows.len()
+        );
         match wrong.or(unread) {
             Some(why) => Check::warn(
                 "ready",

@@ -89,6 +89,8 @@ struct Forge {
     ref_updates: Vec<&'static str>,
     activity_actor: u64,
     activity_unavailable: bool,
+    /// The adaptor may not see the activity of who pushed the branch.
+    unseen: bool,
     /// The branch has no activity from before the PR.
     late_branch: bool,
     /// Rows of another branch between the opening and the first update.
@@ -148,6 +150,7 @@ impl Default for Forge {
             ref_updates: vec![],
             activity_actor: 8,
             activity_unavailable: false,
+            unseen: false,
             late_branch: false,
             unrelated: 0,
             feed_pages: usize::MAX,
@@ -256,6 +259,7 @@ fn activities(f: &Forge) -> Vec<Value> {
         }
     }
     feed.reverse();
+    feed.retain(|row| !f.unseen || row["op_type"] != "commit_repo");
     feed
 }
 
@@ -364,7 +368,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 }
                 let feed = activities(&f);
                 // A short feed still takes two pages.
-                let size = 50.min(feed.len() - 1);
+                let size = 50.min(feed.len() - 1).max(1);
                 let page = feed.chunks(size).nth(page - 1).unwrap();
                 return Ok(Reply::new(200, json!(page).to_string())
                     .with_header("x-total-count", feed.len().to_string()));

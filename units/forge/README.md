@@ -47,7 +47,8 @@ label = "unit:kit"
 paths = ["kit/"]
 
 [forge.refused]
-shown = 5   # so many tasks with a refused Ready are kept for the health check
+shown = 5     # so many tasks with a refused Ready are kept for the health check
+quoted = 300  # so many characters of a quoted name or list stand in a refusal
 ```
 
 `writer_id` is the numeric ID of the dedicated forge writer. Its token needs to
@@ -62,7 +63,7 @@ A scope with no `label` holds for every task. A path ending in `/` allows a
 directory tree, `"/"` the whole repository, and any other path one file. So the
 row of a repository without `units/` has one scope, `paths = ["/"]`.
 
-The rows and the figure are read again at each attempt: a change needs no restart.
+The rows and the figures are read again at each attempt: a change needs no restart.
 A file that is not valid leaves the last good ones in force, and the health check
 `ready` says why. The other settings of `[forge]`, also `repositories` and
 `main_branch`, are read at the start only.
@@ -70,9 +71,11 @@ A file that is not valid leaves the last good ones in force, and the health chec
 **The worker.** A Ready names its task's `impl` worker in `seat_parts`. The adaptor
 reads `doc.bridge.seat.<worker>` at each attempt. The Ready is taken if the worker
 is not cleared and a binding that is not void names the host whose bridge sent it.
-An earlier binding counts: a Ready can wait while its task moves to another host,
-and the check of the live head decides whether it is current. A repeat of a
-published Ready is done also after its worker was cleared.
+An earlier binding counts once a finished turn has proven it: a Ready can wait while
+its task moves to another host, and the check of the live head decides whether it is
+current. The bridge voids an unproven one at a move, and its Ready is refused. A
+repeat of a published Ready is done and never refused, whatever has changed since:
+the settings, or its worker was cleared.
 
 **The branch** is the Ready's, which roles checked on the forge. A Ready without one
 takes the branch of the task's saved claim. The main branch and a branch that
@@ -95,7 +98,9 @@ and in health only:
 - a Ready with no readable task or head: there is nothing to publish under;
 - a message that is no valid `evt.roles.ready.v1`, or whose id is another Ready's:
   the contract has no cause for it;
-- a refused unskip: the operator has the answer, and can ask again.
+- a refused unskip: the operator has the answer. Once the hub has the event of the
+  first refusal, each unskip gets the same answer, and only a new Ready helps. Until
+  then an unskip is checked afresh.
 
 A task is in hand from its saved claim (`doc.forge.binding.*`) on, also after its
 row has left the settings: scans, webhooks and the start follow its branch and its
@@ -125,7 +130,8 @@ Uncertain outcomes keep the claim spent, including malformed success
 replies and server or gateway failures that may follow creation.
 The adaptor saves any returned number before the next read. After a lost
 reply or restart, it reconciles by branch, writer, marker, any saved
-number and current PR fields. An empty list cannot rule out an in-flight
+number and current PR fields. The start finds one that closed meanwhile the
+same way, and publishes its closure. An empty list cannot rule out an in-flight
 write. A crash before sending or before recording a rejection requires
 operator proof of non-creation to reset the claim. Keep the marker until
 the binding is confirmed. Never reuse a task branch. A push updates
@@ -138,7 +144,9 @@ On a transient failure the adaptor saves the whole event and its place in
 issue and branch, to a per-task FIFO in `doc.forge.retry.*` before
 acknowledgement. Each queue that holds a Ready has one worker, found from
 the slots at the start, which ends when the queue is empty. Health reports
-the ID at the front of each such queue. Other tasks continue independently.
+the ID at the front of each such queue and what its last attempt waited for: the
+read of the forge that failed, the hub, or a state that is not there yet. The log
+has each new reason. Other tasks continue independently.
 
 A queued Ready keeps its branch, writer, main branch and forge: if one of them
 changes in the settings, it is refused. Its worker's record and the scopes are read
@@ -227,6 +235,13 @@ no earlier push exists. The first push is then the opening. Its head
 must be the one in the create reply or, if the reply was lost, in the
 opening timeline row. That row has the PR's author and creation time.
 Any other first push defers.
+
+Forgejo leaves out of the feed, without an error, the rows of an account whose
+activity the adaptor's user may not see: one that is `private` or hides its
+activity (#3657). If the feed was read to its end and has no push of the branch,
+the Ready waits and its reason says this. Set the account to `limited`, or let it
+show its activity. The Ready then goes on by itself. `install landing` names such
+accounts beforehand.
 
 For a lost reply or another changed head, the adaptor uses branch
 activity immediately before creation to identify the opening. A

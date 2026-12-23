@@ -1,7 +1,7 @@
 //! `evt.forge.refused.v1`: a refused Ready is published once, before it is settled.
 //! The refusal is saved first. So the Ready stays refused after a stop, also if
 //! what was wrong is put right meanwhile, and no other event is made for it.
-use super::{Attempt, Hub, Result, Stop, digest, read_doc, retry};
+use super::{Attempt, Hub, Result, Stop, digest, hub_away, read_doc};
 use hgl_ai_kit::{About, Draft};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -79,12 +79,16 @@ fn key(id: &str) -> String {
     format!("doc.forge.refused.{id}")
 }
 
-/// An error if an earlier attempt refused this Ready.
+/// An error if an earlier attempt refused this Ready. An operator who gives it
+/// again asks once more, unless the hub has the event: then the answer is out.
 pub(super) async fn earlier(hub: &dyn Hub, id: &str, attempt: Attempt) -> Result<()> {
     let Some(doc) = read_doc(hub, &key(id), attempt).await? else {
         return Ok(());
     };
-    let saved: Saved = serde_json::from_value(doc.value).map_err(|_| retry())?;
+    let saved: Saved = serde_json::from_value(doc.value).map_err(|_| hub_away())?;
+    if attempt == Attempt::Unskip && !saved.sent {
+        return Ok(());
+    }
     Err(Stop::Refused(saved.refusal))
 }
 
@@ -100,7 +104,7 @@ pub(super) async fn publish(
     let event = format!("refused-{}", digest(id));
     let (mut saved, revision, new) = match hub.doc_get(&key).await.map_err(untold)? {
         Some(doc) => {
-            let saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| retry())?;
+            let saved = serde_json::from_value::<Saved>(doc.value).map_err(|_| hub_away())?;
             (saved, doc.revision, false)
         }
         None => {

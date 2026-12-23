@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{ForgejoForge, MAX_JSON, MAX_LIST, PAGE_LIMIT, http, sha_at};
 
-use super::{Anchor, Origin, Target, UPSTREAM};
+use super::{Anchor, NO_PUSH, Origin, Target, UPSTREAM};
 
 /// One PR's branch in the activity feed of its repository.
 pub(super) struct Feed<'a> {
@@ -33,6 +33,8 @@ struct History {
     recent: u64,
     /// The read limit or the oldest kept row came before the anchor.
     cut: bool,
+    /// Read to the end of the feed, past the PR's creation.
+    whole: bool,
 }
 
 /// As [`History`], with the opening proved.
@@ -69,6 +71,7 @@ impl History {
                 }
                 _ => initial,
             },
+            None if self.whole && self.updates.is_empty() => return Err(NO_PUSH),
             None => {
                 let known = origin
                     .empty
@@ -452,6 +455,7 @@ impl<'a> Feed<'a> {
             settled: anchor.map_or(0, |anchor| anchor.activity),
             recent: 0,
             cut: false,
+            whole: false,
         };
         let finish = |mut found: History| {
             found.updates.reverse();
@@ -566,6 +570,7 @@ impl<'a> Feed<'a> {
             }
             if count == total {
                 if opened {
+                    found.whole = true;
                     return finish(found);
                 }
                 break;
