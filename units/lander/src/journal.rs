@@ -4,7 +4,7 @@ use crate::{
     attempt::{self, Attempt, By, Land},
     count::{Counted, Fate},
     landing::{Remotes, Staged},
-    queue::{self, LandAsk, Queue, Withdrawal},
+    queue::{self, LandAsk, NotNow, Queue, Withdrawal},
     review_judge::{Judgement, Outcome},
     review_policy::{MAX_STAGES, check_id},
     settings::Figures,
@@ -389,7 +389,7 @@ impl Journal {
         }
         if let Some(r) = &kept.refusal {
             let open = kept.queue.refusable(&r.ask);
-            open.context("the refusal of the earlier ask is not stated yet")?;
+            open.context(NotNow("the refusal of the earlier ask is not stated yet"))?;
         }
         self.save(kept).await
     }
