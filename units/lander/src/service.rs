@@ -395,10 +395,16 @@ impl Lander {
             // Saved, although its public view may be owed: the next round
             // publishes it. A refusal here would be about a queued ask.
             if result.is_ok() || journal.queue().accepted(msg) {
-                let asks = journal.queue().asks();
-                let place = asks.iter().position(|a| a.pr == pr);
+                // The public view can lag, so the reply names the entry (#3389).
+                let queue = journal.queue();
+                let entry = queue.entry_of(&msg.env.id).context("no accepted ask")?;
+                let mut value = json!({"request":entry});
+                if let Some(i) = queue.asks().iter().position(|a| a.request == entry) {
+                    value["place"] = json!(i + 1);
+                    value["of"] = json!(queue.asks().len());
+                }
                 let mut reply = Reply::accepted();
-                reply.value = place.map(|i| json!({"place":i + 1,"of":asks.len()}));
+                reply.value = Some(value);
                 r.news.send_modify(|n| *n += 1);
                 return Ok(reply);
             }
@@ -795,7 +801,11 @@ impl Lander {
             return Ok(Next::Waits);
         }
         if let Some((end, why)) = end {
-            let body = refused(ask, end, &why, judged.main.as_deref());
+            let mut body = refused(ask, end, &why, judged.main.as_deref());
+            let lacked = judged.standing.lacked();
+            if !lacked.is_empty() {
+                body["ids"] = json!(lacked);
+            }
             ensure!(
                 schema::accepts("evt.lander.refused.v1", &body),
                 "invalid refusal"
@@ -944,7 +954,7 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
-            hold_labels: &s.hold_labels,
+            hold_labels: &|| s.hold_labels.clone(),
             unit: &unit,
             rows: Some(&j.rows),
             work: &j.work,
@@ -1109,7 +1119,8 @@ impl Lander {
             full_repo: &s.full(&ask.repo),
             issues: &view.issues,
             risk_wait: seconds(s.figures.risk_seconds),
-            hold_labels: &s.hold_labels,
+            // Of now, at each check: an owner's new hold stops this attempt.
+            hold_labels: &|| self.settings.current().hold_labels,
             unit,
             rows: Some(&judged.rows),
             work: &judged.work,
