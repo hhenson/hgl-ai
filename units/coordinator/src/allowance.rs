@@ -63,6 +63,11 @@ struct Known {
     waits: Listed,
     accounts: BTreeSet<String>,
     logins: BTreeMap<Login, Signed>,
+    /// The usage documents that may not have the reading of a sign-in yet, with
+    /// its EVT place. Until then they show the figures from before.
+    folding: BTreeMap<String, u64>,
+    /// The tasks in review that were routed meanwhile, by such figures.
+    reviews: BTreeSet<Task>,
 }
 
 /// Whether a login is signed in, and the event that last changed it. One that
@@ -80,6 +85,10 @@ struct Saved {
     accounts: BTreeSet<String>,
     #[serde(default)]
     logins: Vec<Kept>,
+    #[serde(default)]
+    folding: BTreeMap<String, u64>,
+    #[serde(default)]
+    reviews: BTreeSet<Task>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -107,6 +116,8 @@ impl Known {
             waits: waits.collect(),
             accounts: saved.accounts,
             logins: logins.collect(),
+            folding: saved.folding,
+            reviews: saved.reviews,
         })
     }
 
@@ -130,6 +141,8 @@ impl Known {
         match self.logins.get_mut(&reading.login) {
             Some(old) if old.signed_in != signed_in && old.at < at => {
                 *old = Signed { at, signed_in };
+                self.folding
+                    .extend(reading.account.clone().map(|key| (key, at)));
             }
             None if !signed_in => {
                 let new = Signed { at, signed_in };
@@ -159,9 +172,21 @@ pub(crate) async fn signed_out(hub: &dyn Hub) -> Result<BTreeSet<Login>> {
     Ok(Known::read(hub).await?.0.signed_out())
 }
 
-/// Record what this task waits for, or that it waits for no allowance.
-pub(crate) async fn set(hub: &dyn Hub, task: &Task, short: Option<&Short>) -> Result<()> {
+/// Record what this task waits for, or that it waits for no allowance. One in
+/// review is kept too while usage is behind a sign-in. Do this before usage is
+/// read, so that the task goes by the new figures or is routed again.
+pub(crate) async fn set(
+    hub: &dyn Hub,
+    task: &Task,
+    short: Option<&Short>,
+    in_review: bool,
+) -> Result<()> {
     update(hub, |known| {
+        if !in_review {
+            known.reviews.remove(task);
+        } else if !known.folding.is_empty() {
+            known.reviews.insert(task.clone());
+        }
         match short {
             Some(short) => known.waits.insert(task.clone(), short.clone()),
             None => known.waits.remove(task),
@@ -196,6 +221,8 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
             logins: logins
                 .map(|(login, signed)| Kept { login, signed })
                 .collect(),
+            folding: known.folding,
+            reviews: known.reviews,
         })?;
         let written = match revision {
             Some(r) => hub.doc_update(WAITS, value, r).await,
@@ -210,10 +237,44 @@ async fn update(hub: &dyn Hub, edit: impl Fn(&mut Known)) -> Result<Known> {
     }
 }
 
+/// Once usage has the reading of a sign-in, publish a wake for the reviews that
+/// were routed before that. One wake routes them all.
+async fn folded(hub: &dyn Hub, known: &Known) -> Result<()> {
+    let mut done = BTreeMap::new();
+    for (key, at) in &known.folding {
+        let doc = hub.doc_get(key).await?.filter(|d| !d.is_deleted());
+        if doc.is_some_and(|d| d.value["place"].as_u64() >= Some(*at)) {
+            done.insert(key, at);
+        }
+    }
+    let Some(at) = done.values().copied().max() else {
+        return Ok(());
+    };
+    if let Some(task) = known.reviews.first() {
+        let id = format!("signed-in-{at}");
+        let why = format!("usage has the reading of the sign-in at EVT {at}");
+        crate::wake::once(hub, task, id, *at, RULE, "again", why).await?;
+    }
+    update(hub, |now| {
+        // One that came meanwhile gets a look of its own.
+        if now.reviews != known.reviews {
+            return;
+        }
+        now.folding
+            .retain(|key, at| done.get(key).is_none_or(|read| **read != *at));
+        if now.folding.is_empty() {
+            now.reviews.clear();
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 /// Publish a wake if a listed task can use an account again. One wake offers
 /// the room to every task that waits, so give no more than one for each look.
 /// Gives the time at which the next stop ends by itself.
 async fn look(hub: &dyn Hub, known: &Known) -> Result<Option<Time>> {
+    folded(hub, known).await?;
     let waits = &known.waits;
     if waits.is_empty() {
         return Ok(None);
@@ -253,8 +314,8 @@ pub(crate) async fn wakes(hub: &dyn Hub) -> Result<()> {
     look(hub, &known).await.map(drop)
 }
 
-/// Follow the list and, while a task is on it, the usage documents. As in
-/// `wake`, each look follows the opened watches, and a restart resumes from
+/// Follow the list and, while a task is on it or usage is behind a sign-in, the
+/// usage documents. As in `wake`, each look follows the opened watches, and a restart resumes from
 /// the list.
 pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     let mut lists = hub.doc_watch(WAITS).await?;
@@ -263,7 +324,7 @@ pub(crate) async fn watch(hub: Arc<dyn Hub>) -> Result<()> {
     let mut accounts = SelectAll::new();
     let mut watched = BTreeSet::new();
     loop {
-        if known.waits.is_empty() {
+        if known.waits.is_empty() && known.folding.is_empty() {
             accounts = SelectAll::new();
             watched.clear();
         } else {

@@ -76,6 +76,10 @@ the bridge's host and the login, and `doc.coordinator.allowances` keeps it over
 a restart. The refusal is `signed-out`. An operator's step cannot set it aside.
 A worker that is bound stays bound. The first reading that is signed in routes
 the waiting reviews and offers the room, as an allowance that is back does.
+Usage reads the same event and can be behind. So the document also keeps the
+place of the sign-in and the reviews that are routed meanwhile. Once
+`doc.usage.account.*` has folded that place, the watcher publishes one more
+`allowance-reset`, and those reviews go by the new figures.
 
 `start_labels` in `doc.rules` lists, by repository, the labels that a task
 starts by (#3612). A task starts by rule only if its issue has a listed label

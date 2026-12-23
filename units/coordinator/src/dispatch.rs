@@ -1298,7 +1298,8 @@ impl Dispatch {
             return Ok(Handled::Done);
         }
         // The watcher wakes only for a new task that waits. A review can wait
-        // for the login alone, so the sign-in itself offers the room too.
+        // for the login alone, so the sign-in itself offers the room too. Usage
+        // can still be behind this event: the watcher then routes it again.
         let back = match &fact {
             Fact::Reading(reading) => {
                 if !allowance::heard(hub, reading, m.place.seq).await? {
