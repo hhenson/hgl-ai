@@ -1,6 +1,7 @@
 //! The integration tier: the built `seat-claude`, with the stand-in of the `claude`
-//! CLI (`tests/stand-in/claude`). No test starts the real CLI, signs in or reads a
-//! login of the fleet. Each waits on the program's exit, never on time.
+//! CLI (`tests/stand-in/claude`). `real` alone starts the real CLI, by hand, against an
+//! API of its own. No test signs in or reads a login of the fleet. Each waits on the program's exit,
+//! never on time.
 #![cfg(feature = "integration")]
 
 use std::io::Write as _;
@@ -12,6 +13,7 @@ use hgl_ai_kit::testing::player::Contracts;
 use serde_json::{Value, json};
 
 mod examples;
+mod real;
 mod support;
 
 const OPUS: &str = "claude-opus-5-5";
@@ -397,12 +399,28 @@ fn a_run_can_message_its_own_subagents_and_no_other_session() {
 #[test]
 fn a_run_starts_agents_on_this_host_alone() {
     let given = given_settings();
+    assert_eq!(
+        given["permissions"]["deny"],
+        json!(["Agent(isolation:remote)"])
+    );
     let named = r#"say "isolation":"remote" to me"#;
+    let typed = r#"","subagent_type":"Explore","isolation":"worktree"#;
+    let own = "general-purpose";
     for (input, allowed) in [
-        (json!({"prompt": "go"}), true),
+        (json!({"prompt": "go", "subagent_type": own}), true),
+        (json!({"prompt": "go", "subagent_type": "Explore"}), true),
+        (json!({"prompt": named, "subagent_type": own}), true),
         (json!({"prompt": "go", "isolation": "worktree"}), true),
-        (json!({"prompt": named}), true),
-        (json!({"prompt": "go", "isolation": "remote"}), false),
+        (
+            json!({"subagent_type": "far", "isolation": "worktree"}),
+            true,
+        ),
+        // hgl-ai#3728: the checkout may define these, and send them to the cloud.
+        (json!({"prompt": "go", "subagent_type": "far"}), false),
+        (json!({"prompt": "go", "subagent_type": "Plan"}), false),
+        (json!({"prompt": "go"}), false),
+        (json!({"prompt": typed, "subagent_type": "far"}), false),
+        (json!({"subagent_type": own, "isolation": "remote"}), false),
         (json!({"isolation": "remote", "prompt": named}), false),
     ] {
         assert_eq!(

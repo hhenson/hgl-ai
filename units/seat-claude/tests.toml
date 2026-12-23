@@ -20,7 +20,7 @@ needs = ["step:unit"]
 time = "10m"
 
 # The built program with the stand-in for the `claude` CLI (tests/stand-in/claude).
-# No real CLI, sign-in or login of the fleet.
+# No real CLI (the ignored `real::` tests need one), sign-in or login of the fleet.
 [[step]]
 name = "integration"
 run = "tests/seat"
