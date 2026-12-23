@@ -260,7 +260,8 @@ impl Checkout {
             Err(e) => e.to_string(),
         };
         tracing::warn!("the Ready build goes on without the newest main: {why}");
-        // A merge without its commit is nobody's work.
+        // A merge without its commit is nobody's work. One with it in the journal stays, and
+        // the step below finishes it.
         if let Err(e) = self.trees.drop_merge(&self.dir, false) {
             let why = format!("the merge of main could not be undone: {e}");
             let end = self.ended(start, end["head"].as_str(), Some(why), true);
@@ -559,7 +560,8 @@ async fn run_held(
         prior.active.is_none() || j.owed.is_some(),
         "unfinished writer needs the bridge's owed.turn end id"
     );
-    // Nobody has seen a merge that a dead role left before its launch.
+    // Nobody has seen a merge that a dead role left before its launch. One that it was
+    // committing is its round end's.
     ck.trees.drop_merge(&ck.dir, false)?;
     // Refuse a wrong base before anything is committed or merged.
     if let Some(base) = j.conflict() {

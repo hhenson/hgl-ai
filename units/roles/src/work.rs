@@ -1806,13 +1806,15 @@ impl Trees {
     }
 
     /// Undo the role's merge where nobody has worked on it: before a launch showed it, or
-    /// (`unused`, after a run that failed) with the work tree as the merge left it.
+    /// (`unused`, after a run that failed) with the work tree as the merge left it. A merge
+    /// whose commit is in the journal stays: the next step finishes that commit, and can do
+    /// so only in this merge ([`Trees::finish_journal`]).
     pub(crate) fn drop_merge(&self, dir: &Path, unused: bool) -> Result<()> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
-        let Some(m) = &rec.merging else {
+        let Some(m) = rec.merging.as_ref().filter(|_| rec.committing.is_none()) else {
             return Ok(());
         };
-        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let untouched = || -> Result<bool> {
             let Some(git_dir) = self.git.checkout_git_dir(&self.checkout)? else {
                 return Ok(false);
