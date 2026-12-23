@@ -204,23 +204,25 @@ const build = (id, more = {}) => ({
   status: "running", started_at: at, steps: [], ...more,
 });
 
-test("a build says what runs and what the change does not need, and no count", () => {
+test("a build says what runs, how far it is and what the change does not need", () => {
   const fields = [{ name: "steps", value: 2, total: 75 }, { name: "step", value: "lint" }, { name: "usual_s", value: 840 }];
   const all = {
     ...docs(task(7, { name: "BUILDING", since: at }, { progress: [{ unit: "builder", place: 9, work: { kind: "build", id: "b-1" }, fields }] })),
     "doc.builder.build.b-1": build("b-1", { test_plan: [{ name: "unit" }, { name: "docs", selection: "unrelated" }, { name: "night", trigger_skip: "trigger-mismatch" }] }),
     "doc.builder.build.b-2": build("b-2", {
       unit: "repository", started_at: "20261223T100000Z",
+      total_steps: 4,
       steps: [{ name: "fmt", status: "pass" }, { name: "test", status: "running" }, { name: "web", status: "skipped", selection: "unrelated" }, { name: "pack", status: "skipped", reason: "a step before it failed" }],
     }),
-    "doc.builder.build.b-3": build("b-3", { status: "queued", unit: "demo", started_at: "20261223T090000Z" }),
+    "doc.builder.build.b-3": build("b-3", { status: "queued", unit: "demo", started_at: "20261223T090000Z", queue_position: 2, reason: "waits for its checkout" }),
+    "doc.builder.build.b-4": build("b-4", { status: "queued", started_at: "20261223T093000Z", queue_position: 1 }),
     "doc.tester.run.r-1": build("r-1", { purpose: undefined, kind: "rehearsal" }),
     "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
   };
   const rows = model.runs(all, STATUS);
   // The longest first, and what only waits after what runs.
-  assert.deepEqual(rows.map((r) => r.id), ["b-2", "b-1", "r-1", "b-3"]);
-  const [whole, one, run, queued] = rows;
+  assert.deepEqual(rows.map((r) => r.id), ["b-2", "b-1", "r-1", "b-4", "b-3"]);
+  const [whole, one, run, , queued] = rows;
   assert.deepEqual([one.now, one.usual, one.issue.name, one.of, one.why], [["lint"], "14 min", "demo#7", "demo, kit", "to land"]);
   // It has its task's title and leads to it. One without a task has neither.
   assert.deepEqual([one.title, one.area, one.key, one.usualMs], ["A clock", "kit", "demo.7", 840_000]);
@@ -228,7 +230,9 @@ test("a build says what runs and what the change does not need, and no count", (
   assert.deepEqual([one.unneeded, one.untested], [[], ["docs", "night"]]);
   assert.deepEqual([whole.now, whole.unneeded, whole.of, whole.issue], [["test"], ["web"], "demo", null]);
   assert.deepEqual([run.kind, run.why, run.now], ["Tests", "rehearsal", []]);
-  assert.deepEqual([queued.status, queued.of], ["In the queue", "demo"]);
+  assert.deepEqual([queued.status, queued.of, queued.place, queued.reason, queued.done], ["In the queue", "demo", 2, "waits for its checkout", ""]);
+  // The one that was left out does not count, the one that could not run does.
+  assert.deepEqual([whole.done, one.done, run.done], ["2 of 4 steps done", "", ""]);
   assert.ok(!JSON.stringify(rows).includes("75"));
 });
 

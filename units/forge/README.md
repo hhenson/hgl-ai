@@ -451,8 +451,8 @@ names another base repository, is not readable.
 A subject is one issue by its full repository name in lower case. The
 issue of the verified binding is the task. Closing issues are those whose
 timeline records this PR as closing them. A candidate that the forge
-answers with 404 is a mention. A comment with no `body` field makes the
-set unknown. `owner` is true only for the login and the verified account
+answers with 404 is a mention. A `PENDING` draft review names none. A
+comment with no `body` field makes the set unknown. `owner` is true only for the login and the verified account
 ID of the configured repository's owner, on every subject.
 
 The label history is `unknown`, never empty, if a page or a record of it

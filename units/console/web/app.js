@@ -240,7 +240,7 @@ const runItem = (r) => {
     h("div", { class: "ends" }, h("span", null, r.key ? h("a", { href: `#task/${r.key}` }, what) : h("b", null, what), " ", h("small", null, r.title ? r.area : "")),
       h("span", { title: clock(r.since) }, model.length(ms))),
     r.usualMs ? h("progress", { max: Math.max(r.usualMs, ms), value: ms, "aria-label": "Time so far against the usual time" }) : null,
-    h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", ")].filter(Boolean).join(", ")),
+    h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", "), r.done].filter(Boolean).join(", ")),
       r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
 };
 
@@ -251,7 +251,7 @@ function runsView() {
   return h("section", null, h("h2", null, "Builds and tests ", h("small", null, says.join(", "))),
     runs.length ? h("ul", { class: "card list runs" }, going.map(runItem),
       waiting.map((r) => h("li", null, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
-        h("small", null, [r.status.toLowerCase(), r.why, r.host, r.reason].filter(Boolean).join(", ")))))
+        h("small", null, [r.status.toLowerCase(), r.place && `number ${r.place} on ${r.host}`, r.why, r.place ? "" : r.host, r.reason].filter(Boolean).join(", ")))))
       : h("p", { class: "empty card" }, "No build and no test run is going."));
 }
 
@@ -392,9 +392,9 @@ const runRow = (r) =>
     cell("", null, r.kind, h("small", null, r.id)),
     cell("of", null, r.of, h("small", null, r.why)),
     cell("task", null, r.issue ? a(r.issue.url, r.issue.name) : ""),
-    cell("", null, badge(r.live ? "work" : "", r.status), r.reason ? h("small", null, r.reason) : null),
+    cell("", null, badge(r.live ? "work" : "", r.status), r.place ? h("small", null, `number ${r.place} on ${r.host}`) : null, r.reason ? h("small", null, r.reason) : null),
     cell("for", { class: "nowrap", title: clock(r.since) }, model.ago(r.since, now()), r.usual ? h("small", null, `usually ${r.usual}`) : null),
-    cell("now", null, r.now.join(", ") || (r.live ? h("span", { class: "quiet" }, "not stated") : ""),
+    cell("now", null, r.now.join(", ") || (r.live ? h("span", { class: "quiet" }, "not stated") : ""), r.done ? h("small", null, r.done) : null,
       names("Left out, not needed", r.unneeded), names("Tests left out, not needed", r.untested)),
     cell("on", null, r.host, h("small", null, r.platform)));
 
