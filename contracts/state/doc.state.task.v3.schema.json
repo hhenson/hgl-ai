@@ -194,11 +194,11 @@
     },
     "queue": {
       "type": "object",
-      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's priority or ready label and none of claimed, blocked, needs-owner or PR-ready (v2's Backlog, crates/gh/src/backlog.rs); absent otherwise. A note does not change it. The coordinator orders the queue as v2 does (backlog.rs order, then prioritise at :220, #2391): priority first; within each class, the repositories of doc.rules queue_priority first, in list order, and the others after them; then created_at oldest first; ties in the configured repository order, then by number. So with queue_priority [hgl-ai], a ready hgl-ai issue opened on the 15th comes before a ready hgl-compiler issue opened on the 10th. Left out: repo and number (the document's), title (no event that state folds carries it).",
+      "description": "Added (#2391: the backlog fold, the queue of tasks that can be claimed, moves to state; workflow 1: an issue labelled ready reaches the coordinator through this document): v2's QueueRow (crates/forge/src/forge/backlog.rs) of this task. Present while the task can be claimed: open, with the repository's ready label and none of claimed, blocked, needs-owner or PR-ready; absent otherwise. This differs from v2 (its Backlog, crates/gh/src/backlog.rs), where the priority label alone was enough: here it only orders the queue (hgl-ai#3604). A note does not change it. The coordinator orders the queue as v2 does (backlog.rs order, then prioritise at :220, #2391): priority first; within each class, the repositories of doc.rules queue_priority first, in list order, and the others after them; then created_at oldest first; ties in the configured repository order, then by number. So with queue_priority [hgl-ai], a ready hgl-ai issue opened on the 15th comes before a ready hgl-compiler issue opened on the 10th. Left out: repo and number (the document's), title (no event that state folds carries it).",
       "properties": {
         "priority": {
           "type": "boolean",
-          "description": "v2's QueueRow.priority: the repository's priority label is present; false, its ready label. While the row is present it equals `priority`."
+          "description": "v2's QueueRow.priority: the repository's priority label is present too, beside ready; false, it is not. While the row is present it equals `priority`."
         },
         "created_at": {
           "type": "string",

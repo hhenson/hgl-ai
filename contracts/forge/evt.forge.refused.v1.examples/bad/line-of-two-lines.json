@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "refused-two-lines",
+    "kind": "evt.forge.refused",
+    "v": 1,
+    "time": "20261223T090200Z",
+    "sender": "forge",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "head": "0e9d8c7b6a5f4e3d2c1b0a99887766554433221f"
+    }
+  },
+  "body": {
+    "ready": "ready-unbound-31",
+    "cause": "unbound",
+    "to": "operator",
+    "line": "The worker has no binding.\nLook at its record."
+  }
+}
