@@ -162,6 +162,7 @@ async fn a_finding_on_a_waived_change_needs_a_clean_review_of_this_main() -> Res
         waive(peers.settings.path(), WAIVES)?;
         // The task has no `complexity:` label.
         peers.events[0].body["names"] = json!(["risk:ordinary"]);
+        peers.events[0].body["labels"] = json!([31]);
         let mut document = earlier_credit_rules()?;
         if when != json!({}) {
             document["review"]["rule"][0]["when"] = when.clone();
