@@ -154,7 +154,8 @@ pub(in crate::dispatch) struct RefusedReady {
 enum Handed {
     /// Nothing is left to do. True if the implementor has the note.
     Over(bool),
-    /// The live service has no note for the controller yet.
+    /// The live service has no note for the controller yet, or the settings
+    /// only follow the repository.
     Waits,
 }
 
@@ -263,12 +264,14 @@ impl Dispatch {
         back: &HandBack,
         current: bool,
     ) -> Result<Handed> {
+        let followed = self.landing.followed(&task.repo);
         if let Some(to) = back.worker() {
             let note = Draft::new("note.sendback", json!({"text":back.text}));
             let note = back.addressed(task, note);
             let seq = match published(hub, &note, Some(to)).await? {
                 Some(seq) => seq,
                 None if !current => return Ok(Handed::Over(false)),
+                None if followed => return Ok(Handed::Waits),
                 None => self.notes.send(hub, to, note).await?,
             };
             let note = hub
@@ -286,6 +289,9 @@ impl Dispatch {
             if !current {
                 return Ok(Handed::Over(false));
             }
+            if followed {
+                return Ok(Handed::Waits);
+            }
             hub.publish(decision).await?;
         }
         let Some(to) = back.to.as_ref().filter(|_| current) else {
@@ -296,6 +302,9 @@ impl Dispatch {
         };
         let note = back.addressed(task, note);
         if published(hub, &note, Some(to)).await?.is_none() {
+            if followed {
+                return Ok(Handed::Waits);
+            }
             self.notes.send(hub, to, note).await?;
         }
         Ok(Handed::Over(false))

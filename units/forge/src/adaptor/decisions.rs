@@ -689,7 +689,10 @@ async fn record(
         let before = placed.as_ref().filter(|_| later.is_none());
         item.to = targets(entry, rule.as_ref(), before.map(|p| &p.on))?;
     }
-    let to = item.to.clone();
+    // Where v3 only follows, nothing is written and nothing is owed.
+    let followed = ingress.rows.followed();
+    let all = item.to.iter().cloned();
+    let (unwritten, to): (Vec<_>, Vec<_>) = all.partition(|issue| followed.has(&issue.repo));
     if let Some(key) = key {
         // Before anything can fail, so that no later one comes first on any of them.
         decisions.change(key, |open| {
@@ -721,7 +724,7 @@ async fn record(
     // issue can be written nothing is fixed.
     let first = free.first().map(|(issue, _)| *issue);
     let sure = fixed || entry.stated.is_some() || first == to.first();
-    if free.is_empty() || !sure {
+    if !to.is_empty() && (free.is_empty() || !sure) {
         return Err(left(owed).unwrap_or_else(|| HUB.into()));
     }
     let value = json!(item);
@@ -742,7 +745,14 @@ async fn record(
     let thread = hub.doc_get(&thread).await.map_err(away)?;
     let thread = thread.map(|doc| doc.value);
     let (figures, _) = decisions.figures.now();
-    let text = text::comment(entry, thread.as_ref(), &to, later.map(|p| &p.on), &figures);
+    let text = text::comment(
+        entry,
+        thread.as_ref(),
+        &item.to,
+        &unwritten,
+        later.map(|p| &p.on),
+        &figures,
+    );
     let text = format!("{text}\n\n{}", entry.marker());
     let mut noted = later.is_some();
     for (issue, lacks) in free {

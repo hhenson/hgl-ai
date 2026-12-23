@@ -426,6 +426,15 @@ async fn checked(
     let issue = about.issue.filter(|&i| i > 0).ok_or_else(nameless)?;
     let head = about.head.as_deref().filter(|s| exact_commit(s));
     let head = head.ok_or_else(nameless)?;
+    if ingress.rows.followed().has(repo) {
+        return Err(refuse(
+            Cause::NotServed,
+            format!(
+                "v3 only follows {}, by the landing settings: no Ready is taken there",
+                shown(repo, quoted)
+            ),
+        ));
+    }
     let Some(row) = ingress.rows.of(repo) else {
         return Err(refuse(
             Cause::NotServed,
@@ -720,9 +729,15 @@ async fn publish(
     let key = binding_key(name, issue);
     let _task = ingress.turns.of(&key).await;
     // A Ready whose row has left the settings has no authority to go on. It
-    // waits for the row or a skip.
+    // waits for the row or a skip, as does one whose repository is only followed now.
     let (Some(row), Some(repo)) = (ingress.rows.of(name), forge_of(ingress, name)) else {
-        return Err(Stop::Stuck(queue::NO_ROW.into()));
+        let followed = ingress.rows.followed().has(name);
+        let why = if followed {
+            queue::FOLLOWED
+        } else {
+            queue::NO_ROW
+        };
+        return Err(Stop::Stuck(why.into()));
     };
     if work.assignment != assignment_id(ingress, work, row.writer_id) {
         return Err(refuse(

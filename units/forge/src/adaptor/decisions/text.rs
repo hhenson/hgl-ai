@@ -9,10 +9,15 @@ use serde_json::Value;
 /// The most characters of a title or of an option.
 const SHORT: usize = 400;
 
+/// After the name of an issue that gets no comment.
+const FOLLOWED: &str = "in a repository that v3 only follows, so it is not recorded there";
+
+/// `unwritten`: those of `to` that get no comment, as v3 only follows their repository.
 pub(super) fn comment(
     entry: &Entry,
     thread: Option<&Value>,
     to: &[Issue],
+    unwritten: &[Issue],
     later: Option<&Issue>,
     figures: &Figures,
 ) -> String {
@@ -37,12 +42,15 @@ pub(super) fn comment(
         ));
     }
     if entry.is_decision() {
-        decision(&mut page, entry, thread, to);
+        decision(&mut page, entry, thread, to, unwritten);
     } else {
         answer(&mut page, entry, thread);
     }
     if entry.stated.is_none() {
         page.say(match to {
+            [now, ..] if unwritten.contains(now) => {
+                format!("It states no issue. The rules now put it on {now}, {FOLLOWED}.")
+            }
             [now, _, ..] => {
                 format!("It states no issue, so it is now recorded on {now}, as the rules say.")
             }
@@ -52,7 +60,13 @@ pub(super) fn comment(
     page.parts.join("\n\n")
 }
 
-fn decision(page: &mut Page, entry: &Entry, thread: Option<&Value>, to: &[Issue]) {
+fn decision(
+    page: &mut Page,
+    entry: &Entry,
+    thread: Option<&Value>,
+    to: &[Issue],
+    unwritten: &[Issue],
+) {
     let body = &entry.body;
     let what = body["what"].as_str().unwrap_or_default();
     let id = name(&body["id"]);
@@ -68,13 +82,23 @@ fn decision(page: &mut Page, entry: &Entry, thread: Option<&Value>, to: &[Issue]
         && let [now, before @ ..] = to
         && !before.is_empty()
     {
-        let before: Vec<_> = before.iter().map(Issue::to_string).collect();
-        let mut moved = format!("It was recorded on {}.", before.join(" and "));
+        let before = before.iter().filter(|issue| !unwritten.contains(issue));
+        let before: Vec<_> = before.map(Issue::to_string).collect();
+        let mut moved = Vec::new();
+        if !before.is_empty() {
+            moved.push(format!("It was recorded on {}.", before.join(" and ")));
+        }
         // Else it is only recorded somewhere else, which is said at the end.
         if entry.stated.is_some() {
-            moved += &format!(" It is now about {now}.");
+            moved.push(if unwritten.contains(now) {
+                format!("It is now about {now}, {FOLLOWED}.")
+            } else {
+                format!("It is now about {now}.")
+            });
         }
-        page.say(moved);
+        if !moved.is_empty() {
+            page.say(moved.join(" "));
+        }
     }
     if body["replaces"].is_object() {
         page.say(format!(

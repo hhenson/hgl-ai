@@ -23,6 +23,7 @@ pub(super) struct Reader(pub(super) Arc<Ingress>);
 impl Unit for Reader {
     async fn checks(&self, ctx: &Ctx) -> Vec<hgl_ai_kit::Check> {
         let mut checks = super::ready::checks(&self.0, ctx.hub.as_ref()).await;
+        checks.push(self.0.rows.followed().check());
         checks.push(self.0.docs.risk.check());
         checks.push(self.0.docs.review.check());
         checks.push(self.0.pulls.check());

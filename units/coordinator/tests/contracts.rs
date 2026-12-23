@@ -1839,6 +1839,8 @@ impl Drop for HostFile {
 mod accounts;
 #[path = "contracts/allowance.rs"]
 mod allowance;
+#[path = "contracts/followed.rs"]
+mod followed;
 #[path = "contracts/landing.rs"]
 mod landing;
 #[path = "contracts/late_state.rs"]

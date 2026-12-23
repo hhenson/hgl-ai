@@ -1121,6 +1121,9 @@ mod tuning;
 #[path = "routing/sendbacks.rs"]
 mod sendbacks;
 
+#[path = "routing/followed.rs"]
+mod followed;
+
 #[path = "routing/landing.rs"]
 mod landing;
 
