@@ -39,6 +39,7 @@ impl Site {
             armed: sender,
         })));
         let worker = Worker::new(Lane::new(fixture.lane.cfg.clone()).await.unwrap());
+        worker.shows.send_replace(Some(1));
         Self {
             fixture,
             memory,
@@ -340,6 +341,27 @@ printf 'caf\351\n'
         let program = packed.join("pack/bin").join(name);
         assert_eq!(fs::read_to_string(program).unwrap(), name);
     }
+}
+
+/// hgl-ai#4038: the builder's own disk is no fault of the change.
+#[tokio::test(start_paused = true)]
+async fn a_pack_that_the_host_fails_is_not_run() {
+    use crate::build::{BuildStatus, StepStatus};
+    let site = Site::new("[[step]]\nname='check'\nrun='true'\n").await;
+    let lane = &site.fixture.lane;
+    let job = lane
+        .prepare(&site.ask(FIRST), Value::Null, &Default::default())
+        .unwrap();
+    let packs = lane.cfg.root.join("artifacts");
+    let _ = fs::remove_dir_all(&packs);
+    fs::write(&packs, "in the way").unwrap();
+    let s = lane
+        .execute_job(&job, &Cancel::default(), &mut |_| {})
+        .unwrap();
+    assert_eq!(s.status, BuildStatus::NotRun, "{s:?}");
+    let pack = s.steps.iter().find(|s| s.name == "pack").unwrap();
+    assert_eq!(pack.status, StepStatus::NotRun);
+    assert!(s.not_run_reason().is_some());
 }
 
 /// hgl-ai#3009
@@ -862,6 +884,77 @@ async fn a_held_step_starts_when_the_rules_document_changes_its_figure() {
     let row = next().await;
     assert_eq!(row["in_force"]["figures"], start["in_force"]["figures"]);
     shown.0.abort();
+}
+
+/// hgl-ai#3319: the rules document has a bad set when the builder starts again, and the
+/// former builder has not ended yet.
+#[tokio::test(start_paused = true)]
+async fn a_restart_keeps_the_last_good_figures_and_shows_its_own_alone() {
+    const ROW: &str = "doc.builder.resources.host-a";
+    let site = Site::with("[[step]]\nname='lint'\nrun='true'\n", |r| {
+        r.step_pool_gib = Some(32);
+        r.step_reserve_gib = Some(0);
+    })
+    .await;
+    let h = site.h.as_ref();
+    let rules = site.memory.connect("rules");
+    let name = "doc.rules.rules";
+    let set = |figures: Value| json!({"builder":figures});
+    let good = set(json!({"step_backfill_seconds":{"host-a":60}}));
+    let good = rules.doc_create(name, good).await.unwrap();
+    // Takes the document as it is, and shows it if the row is its own.
+    let follow = async |worker: &Worker| {
+        worker.follow_resources(site.h.clone()).await.abort();
+        h.doc_get(ROW).await.unwrap().unwrap().value
+    };
+    let before = follow(&site.worker).await;
+    assert_eq!(before["owner"], 1);
+    let bad = set(json!({"step_backfill_seconds":{"host-a":60},
+        "step_reserve_gib":{"host-a":65536}}));
+    let bad = rules.doc_update(name, bad, good).await.unwrap();
+
+    // The host file has changed meanwhile. That counts where the rules set nothing.
+    let mut cfg = site.fixture.lane.cfg.clone();
+    cfg.resources.step_small_mib = Some(7);
+    let mut starts = Vec::new();
+    for epoch in [2, 3] {
+        let next = Worker::new(Lane::new(cfg.clone()).await.unwrap());
+        // Before it has taken over the row is its predecessor's.
+        assert_eq!(follow(&next).await["owner"], epoch - 1);
+        let (figures, _) = next.lane.pool().unwrap().figures();
+        assert_eq!(figures["step_backfill_seconds"], 60, "{figures}");
+        assert_eq!(figures["step_small_mib"], 7, "{figures}");
+        next.shows.send_replace(Some(epoch));
+        let row = follow(&next).await;
+        assert_eq!(row["owner"], epoch);
+        assert_eq!(row["in_force"]["figures"], figures);
+        assert_eq!(row["in_force"]["rules_revision"], good.0);
+        assert_eq!(row["refused"]["rules_revision"], bad.0, "{row}");
+        starts.push(next);
+    }
+
+    let last = set(json!({"step_backfill_seconds":{"host-a":90}}));
+    let last = rules.doc_update(name, last, bad).await.unwrap();
+    let row = follow(&starts[1]).await;
+    assert_eq!(row["in_force"]["rules_revision"], last.0);
+    for former in [&site.worker, &starts[0]] {
+        assert_eq!(follow(former).await, row);
+        let (figures, _) = former.lane.pool().unwrap().figures();
+        assert_eq!(figures["step_backfill_seconds"], 90, "it drains by them");
+    }
+
+    // A set that this host cannot have is not taken either.
+    let gone = json!({"step_reserve_gib":65536});
+    let mut old = row.clone();
+    old["in_force"]["set"] = gone;
+    owner::replace(h, ROW, old).await.unwrap();
+    let bad = set(json!({"step_poll_ms":{"host-a":0}}));
+    rules.doc_update(name, bad, last).await.unwrap();
+    let next = Worker::new(Lane::new(cfg).await.unwrap());
+    next.shows.send_replace(Some(4));
+    let row = follow(&next).await;
+    assert_eq!(row["in_force"]["figures"]["step_backfill_seconds"], 120);
+    assert_eq!(row["in_force"]["set"], json!({}));
 }
 
 /// hgl-ai#3897: also on a lane without a step pool, and for the next step that ends.

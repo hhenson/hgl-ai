@@ -369,10 +369,8 @@ impl Worker {
 
     pub(super) async fn retry_due(&self, h: &dyn Hub) {
         self.retry_landing.notified().await;
-        let clock = h.clock();
-        clock
-            .until(clock.now() + chrono::Duration::seconds(30))
-            .await;
+        let waits = &self.lane.cfg.waits;
+        waits.pause(h.clock().as_ref(), |w| w.look_retry).await;
     }
 
     /// The waits in force before the first command. With a bad table these are the last
@@ -447,6 +445,7 @@ impl Worker {
             checkouts: self.looked("checkouts", self.free_left(h.as_ref()).await),
         };
         self.signs.lock().await.owner = epoch;
+        self.shows.send_replace(Some(epoch));
         let worker = self.clone();
         Ok(tokio::spawn(async move {
             let fence = async {

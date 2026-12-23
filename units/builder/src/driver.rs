@@ -103,6 +103,8 @@ pub struct Options {
     pub git_urls: BTreeMap<String, String>,
     /// What the artifacts of each step may take.
     pub artifact_limit: crate::exec::ArtifactLimit,
+    /// How long their copy is tried again after a fault of the host.
+    pub waits: crate::waits::Live,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
 }

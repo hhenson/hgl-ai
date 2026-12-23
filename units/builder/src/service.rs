@@ -245,7 +245,10 @@ pub struct Worker {
     /// The connection of `start`, for work that outlives a delivery. The kit fences the
     /// hub that it gives a handler for `unskip` as soon as the handler returns.
     own: Arc<Mutex<Option<Bus>>>,
-    finished: Arc<tokio::sync::Notify>,
+    /// Changes when a build has left `active`.
+    finished: Arc<tokio::sync::watch::Sender<()>>,
+    /// The epoch of this start once it has taken over: what it shows from then on is its own.
+    shows: Arc<tokio::sync::watch::Sender<Option<i64>>>,
 }
 impl Worker {
     pub fn new(lane: Lane) -> Self {
@@ -253,6 +256,7 @@ impl Worker {
         let lane = Arc::new(lane);
         Self {
             finished: Default::default(),
+            shows: Default::default(),
             admin: lane.clone(),
             lane,
             active: Default::default(),
@@ -379,7 +383,7 @@ impl Worker {
                 worker.leave(h.as_ref(), &id).await;
             }
             worker.active.lock().unwrap().remove(&id);
-            worker.finished.notify_one();
+            worker.finished.send_replace(());
         });
     }
     /// Give back a tree that a fenced build still has. Its record is the successor's, and
@@ -774,8 +778,9 @@ impl Worker {
         tokio::task::spawn_blocking(move || lane.free(&tree, &user)).await?
     }
     pub async fn drained(&self) {
+        let mut finished = self.finished.subscribe();
         while !self.active.lock().unwrap().is_empty() {
-            self.finished.notified().await;
+            finished.changed().await.expect("the sender lives in self");
         }
     }
     /// After the last build: a successor runs already, and has only the shared file to
@@ -946,9 +951,18 @@ impl Worker {
             return Ok(d);
         }
         cancel.context("builder unavailable")?.cancel();
+        let mut finished = self.finished.subscribe();
         loop {
+            // Nothing here writes its end any more: its last write has failed, or is there.
+            if !self.active.lock().unwrap().contains_key(id) {
+                let d = get(h, id).await?;
+                ensure!(!self.fenced.is_cancelled(), "successor took over");
+                ensure!(!pending(&d.value), "builder unavailable");
+                return Ok(d);
+            }
             let doc = tokio::select! {
                 doc = updates.next() => doc.context("builder unavailable")??,
+                _ = finished.changed() => continue,
                 _ = cancelled(&self.fenced) => bail!("successor took over"),
             };
             if !pending(&doc.value) {

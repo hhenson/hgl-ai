@@ -528,6 +528,7 @@ impl StepContext<'_> {
             let mut spent = crate::exec::Spent::default();
             let mut all = crate::exec::Collected::default();
             let limit = self.opts.artifact_limit.get();
+            let mut tries = crate::exec::Tries::new(self.opts.waits.clone());
             let mut collect = |seen: &mut BTreeSet<(PathBuf, String)>, kept: &[PathBuf]| {
                 let target = crate::exec::ArtifactTarget {
                     dir: &dest,
@@ -535,9 +536,10 @@ impl StepContext<'_> {
                     spent: &mut spent,
                     seen,
                     limit,
+                    again: &mut tries,
                 };
                 let got = exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, target, cancel);
-                all.also(got.left_out);
+                all.also(got.left_out, got.lost);
                 let named = got.files.into_iter().map(|p| {
                     let rel = p.strip_prefix(log_dir).unwrap_or(&p).display().to_string();
                     (rel, p)
@@ -563,17 +565,22 @@ impl StepContext<'_> {
             }
             // The next unit to need the file could not tell why it is not there. A step
             // that has failed says so too, beside its own reason.
-            if let Some(why) = all.why()
+            let (why, fault) = (all.why(), all.fault());
+            if (why.is_some() || fault.is_some())
                 && matches!(st.status, StepStatus::Pass | StepStatus::Fail)
             {
-                left_out = st.status == StepStatus::Pass;
-                st.status = StepStatus::Fail;
-                let own = st
-                    .reason
-                    .take()
-                    .map(|r| format!("{r}; "))
-                    .unwrap_or_default();
-                st.reason = Some(own + &why);
+                if st.status == StepStatus::Pass {
+                    left_out = why.is_some();
+                    // A fault of the host alone is no verdict on the change.
+                    st.status = if left_out {
+                        StepStatus::Fail
+                    } else {
+                        StepStatus::NotRun
+                    };
+                }
+                let own = st.reason.take();
+                let all = [own, why, fault.map(|fault| fault.0)];
+                st.reason = Some(all.into_iter().flatten().collect::<Vec<_>>().join("; "));
             }
         }
         let bytes = read_log(&log);
