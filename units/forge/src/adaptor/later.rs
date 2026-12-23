@@ -16,9 +16,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-/// The wait after a kept answer could not be removed.
-const RETRY_S: u32 = 30;
-
 type At = (String, u64);
 
 fn at(place: &Place) -> At {
@@ -101,6 +98,12 @@ impl Later {
         self.kept.add(key, until);
     }
 
+    /// Once the worker has tried to remove all that is due by now.
+    #[cfg(test)]
+    pub async fn idle(&self, now: Time) {
+        self.kept.idle(now).await;
+    }
+
     fn next(&self) -> Option<Open> {
         self.open.lock().unwrap().pop_front()
     }
@@ -179,7 +182,7 @@ struct Forget<'a>(&'a Ingress);
 #[async_trait::async_trait]
 impl Job for Forget<'_> {
     fn retry_s(&self) -> u32 {
-        RETRY_S
+        self.0.docs.kept_retry_s()
     }
 
     async fn attempt(&self, key: &str) -> std::result::Result<(), Trouble> {

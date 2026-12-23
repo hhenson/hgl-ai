@@ -530,12 +530,14 @@ the PR is closed and the task's issue is closed or no task is bound.
 references = 64  # the most issues a PR's texts may name
 retry_s = 30     # the wait after a read that failed
 hub_retry_s = 1  # the wait before a hub call within a refresh or an answer is made again
+kept_retry_s = 30  # the wait after a kept answer that could not be removed
 asks = 64        # the most requests that one refresh answers; at most 64
 result_bytes = 1097728  # the most bytes of a document with a result; at most this
 ```
 
 A document that is larger than a new `result_bytes` can still be marked
-`refreshing`. All are read from the host file again at each attempt. A bad value
+`refreshing`. All are read from the host file again at each attempt, and
+`kept_retry_s` at each failed removal. A bad value
 changes nothing: the last good ones stay in force. The health check `risk`
 shows them, with what is wrong and the first PR without evidence.
 

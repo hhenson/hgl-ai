@@ -201,6 +201,44 @@ async fn an_answer_is_removed_once_its_time_has_passed() {
     served.stop().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_failed_removal_is_tried_again_after_the_wait_that_the_host_file_has_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.toml");
+    let wait = |s: u32| host_file(&file, &format!("[forge.risk]\nkept_retry_s={s}\n"));
+    let rig = Rig::new().await;
+    let mut ingress = service(&rig.bus, &rig.world);
+    let service = Arc::get_mut(&mut ingress).unwrap();
+    service.docs = risk::Documents::new(&service.repos, Figures::default(), Some(file.clone()));
+    let hub = rig.bus.connect(ROLE);
+    let clock = hub.clock();
+    let key = format!("{KEPT}over");
+    let doc = json!({"bound":"b","reply":{"state":"done"},"until":null});
+    hub.doc_create(&key, doc).await.unwrap();
+    let there = async || hub.doc_get(&key).await.unwrap().is_some();
+    let pass = async |s: i64| {
+        rig.clock.advance(chrono::Duration::seconds(s));
+        ingress.later.idle(clock.now()).await;
+    };
+
+    wait(7);
+    rig.bus.cut(&key, 0);
+    let begin = rig.bus.gate(&format!("get:{key}"));
+    let work = tokio::spawn(later::work(ingress.clone()));
+    begin.reached().await;
+    begin.open();
+    ingress.later.idle(clock.now()).await;
+    // The next failure goes by the new figure, with no restart.
+    wait(50);
+    rig.bus.cut(&key, 0);
+    pass(7).await;
+    pass(49).await;
+    assert!(there().await);
+    pass(1).await;
+    assert!(!there().await);
+    work.abort();
+}
+
 /// Once this answer is not there.
 async fn gone(rig: &Rig, id: &str) {
     use futures::StreamExt;
