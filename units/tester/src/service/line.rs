@@ -3,7 +3,6 @@
 //! place there. A run that waits for the result of another is not in the
 //! line: it needs no place.
 use super::*;
-use std::convert::Infallible;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum At {
@@ -79,6 +78,17 @@ impl Drop for Turn {
     }
 }
 
+/// The outcome of `work`. `aside` runs beside it, and is dropped at its end.
+pub(super) async fn beside<T>(work: impl Future<Output = T>, aside: impl Future<Output = ()>) -> T {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        done = &mut work => return done,
+        _ = aside => {}
+    }
+    work.await
+}
+
 /// A run that starts or ends waits for nothing.
 pub(super) fn clear(r: &mut Value) {
     if let Some(r) = r.as_object_mut() {
@@ -127,14 +137,10 @@ impl Worker {
         permits: &'a tokio::sync::Semaphore,
         cancel: &Cancel,
     ) -> Result<tokio::sync::SemaphorePermit<'a>> {
-        tokio::select! {
-            biased;
-            permit = acquire(permits, cancel) => permit,
-            never = self.keep_stated(h, id) => match never {},
-        }
+        beside(acquire(permits, cancel), self.keep_stated(h, id)).await
     }
 
-    async fn keep_stated(&self, h: &dyn Hub, id: &str) -> Infallible {
+    async fn keep_stated(&self, h: &dyn Hub, id: &str) {
         let mut line = self.line.subscribe();
         let mut stated = None;
         let now = |line: &tokio::sync::watch::Receiver<Line>| {
@@ -158,7 +164,7 @@ impl Worker {
                 }
             }
             if line.changed().await.is_err() {
-                return std::future::pending().await;
+                return;
             }
         }
     }

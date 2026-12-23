@@ -27,11 +27,7 @@ impl Rows {
 
 /// Keep the record's rows at the driver's last ones. While the hub is slow a
 /// later state takes the place of an earlier one, and the program goes on.
-async fn keep_rows(
-    h: &dyn Hub,
-    id: &str,
-    mut rows: tokio::sync::watch::Receiver<Option<Rows>>,
-) -> std::convert::Infallible {
+async fn keep_rows(h: &dyn Hub, id: &str, mut rows: tokio::sync::watch::Receiver<Option<Rows>>) {
     let mut stated = None;
     while rows.changed().await.is_ok() {
         if *rows.borrow() == stated {
@@ -56,7 +52,6 @@ async fn keep_rows(
             Err(e) => tracing::warn!(%id, %e, "steps not stated"),
         }
     }
-    std::future::pending().await
 }
 
 impl Worker {
@@ -137,11 +132,7 @@ impl Worker {
             Ok(d.summary)
         });
         // The result has every row, so its write need not wait for these.
-        let result = tokio::select! {
-            biased;
-            result = running => result,
-            never = keep_rows(record.as_ref(), id, stated) => match never {},
-        };
+        let result = line::beside(running, keep_rows(record.as_ref(), id, stated)).await;
         // No progress may follow the run's end, nor hold it back for long.
         over.send_replace(true);
         let _ = telling.await;
