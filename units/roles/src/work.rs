@@ -108,6 +108,21 @@ pub struct WorkRecord {
     /// program before this field and the one after read each other's journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headline: Option<(String, String)>,
+    /// The newest assign or send-back that a writer began with ([`crate::job::Job::order`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
+    /// A Ready whose build was not asked for, as another git held up the commit
+    /// (hgl-ai#4258). The next writer drops it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<Unsent>,
+}
+
+/// The Ready of a turn that could not commit. Only the same `order` again sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsent {
+    pub order: String,
+    pub build: crate::target::Choice,
+    pub said: crate::note_send::Said,
 }
 
 impl WorkRecord {

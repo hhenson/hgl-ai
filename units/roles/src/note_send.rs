@@ -223,6 +223,7 @@ fn no_helper(kind: &str) -> String {
 }
 
 /// What the author says with a Ready, masked.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Said {
     pub headline: String,
     pub text: String,

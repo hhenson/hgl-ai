@@ -32,38 +32,59 @@ fn own_tree(e: &Event) -> Option<String> {
 type TreeKey = (String, Task, String, bool);
 type Login = (String, String);
 
-/// What a limited seat waits for. The contract has no `on` for an account,
-/// so the detail names it, with the time its spent windows are over.
+/// What a limited seat waits for. The arms of `waits` in doc.state.seat.v2
+/// refuse an `on` of `account`, so the detail names the account.
+/// The bridge can also stop a seat at a limit of the rules, below 100%, and its
+/// event does not say at which. So this states the reading's fullest window
+/// with its reset, and never that the wait ends there.
 fn account_wait(login: &Login, reading: Option<&Value>, model: &str, now: &str) -> String {
     let name = match login.1.as_str() {
         "" => "its account".to_owned(),
         name => format!("account {name}"),
     };
-    match reading.and_then(|v| spent_until(v, model, now)) {
-        Some(at) => format!("{name}, spent until {at}"),
-        None => format!("{name}, which is spent"),
+    match reading.and_then(|v| fullest(v, model, now)) {
+        Some(window) => format!("{name}: {window}"),
+        None => name,
     }
 }
 
-// Stamps of one form order as text. The latest reset counts, since each spent
-// window bars the model. One with no known reset leaves the time unknown.
-fn spent_until(reading: &Value, model: &str, now: &str) -> Option<String> {
-    let ours = |w: &&Value| w["scope"] == "all" || w["scope"] == model;
-    let ended = rows(&reading["exhaustion"]);
-    let mut until: Option<&str> = None;
-    for w in ended.iter().filter(ours) {
-        until = until.max(w["resets_at"].as_str().filter(|&at| at > now));
-    }
-    let full = |w: &&Value| w["used_pct"].as_f64() >= Some(100.0);
-    for w in rows(&reading["buckets"]).iter().filter(ours).filter(full) {
-        let same = |e: &Value| e["scope"] == w["scope"] && e["window"] == w["window"];
-        match w["resets_at"].as_str() {
-            Some(at) => until = until.max(Some(at).filter(|&at| at > now)),
-            None if ended.iter().any(same) => {}
-            None => return None,
-        }
-    }
-    until.map(str::to_owned)
+// Among equally full windows one with no known reset goes first, then the
+// latest reset. Stamps of one form order as text. A window whose reset has
+// passed is over.
+fn fullest(reading: &Value, model: &str, now: &str) -> Option<String> {
+    let open = |w: &&Value| {
+        (w["scope"] == "all" || w["scope"] == model)
+            && w["resets_at"].as_str().is_none_or(|at| at > now)
+    };
+    let spent: Vec<_> = rows(&reading["exhaustion"]).iter().filter(open).collect();
+    // A spent window outlives a newer figure of it.
+    let listed = |w: &&Value| {
+        spent
+            .iter()
+            .any(|e| e["scope"] == w["scope"] && e["window"] == w["window"])
+    };
+    let buckets = rows(&reading["buckets"]).iter().filter(open);
+    let (used, reset, w) = buckets
+        .filter(|w| !listed(w))
+        .map(|w| (w["used_pct"].as_f64().unwrap_or(100.0), w))
+        .chain(spent.iter().map(|&w| (100.0, w)))
+        .map(|(used, w)| (used, w["resets_at"].as_str(), w))
+        .max_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.is_none().cmp(&b.1.is_none()))
+                .then_with(|| a.1.cmp(&b.1))
+        })?;
+    let level = if used >= 100.0 {
+        "spent".to_owned()
+    } else {
+        format!("{used}% used")
+    };
+    let reset = match reset {
+        Some(at) => format!("resets at {at}"),
+        None => "reset not known".to_owned(),
+    };
+    let (scope, window) = (text(&w["scope"]), text(&w["window"]));
+    Some(format!("{scope} {window} is {level}, {reset}"))
 }
 
 pub(super) struct Binding {
@@ -542,7 +563,7 @@ impl Fleet {
             }
         }
     }
-    // A reading can follow the seat's notice. It moves the time of the wait,
+    // A reading can follow the seat's notice. It changes the wait's detail,
     // never its start, and ends no wait: the bridge says when the seat may run.
     fn login(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
         // A login that is not signed in is stated without its host.
@@ -791,6 +812,15 @@ mod tests {
         assert!(!docs.contains_key(key));
         fold(&mut fleet, &mut docs, seat, 3);
         assert!(docs[key].get("waits").is_none());
+    }
+
+    // Its pattern alone would take any word. An arm of `waits` must match too.
+    #[test]
+    fn the_contract_refuses_a_wait_on_an_account() {
+        for (on, taken) in [("seat", true), ("account", false), ("allowance", false)] {
+            let wait = json!({"on":on,"since":"20261223T160100Z","detail":"account claude-b"});
+            assert_eq!(schema::field("doc.state.seat.v2", "waits", &wait), taken);
+        }
     }
 
     fn control_seat() -> Value {

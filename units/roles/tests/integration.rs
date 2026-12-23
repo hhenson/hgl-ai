@@ -244,6 +244,10 @@ hgl-ai note send --kind ready --headline Sooner. --to controller --body done --j
                     std::env::var("PATH").unwrap()
                 ),
             );
+        let settings = self.root.join("config/hgl-ai/host.toml");
+        if settings.exists() {
+            cmd.env("HGL_AI_HOST_FILE", settings);
+        }
         cmd
     }
     fn turn(&self, req: &Value) -> Value {

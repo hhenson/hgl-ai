@@ -3497,7 +3497,7 @@ async fn the_deputys_wait_for_an_account_names_it_and_the_known_time() {
     let first = get(&c, DEPUTY).await;
     assert_eq!(first["state"], "limited");
     assert_eq!(first["waits"]["on"], "seat");
-    assert_eq!(first["waits"]["detail"], "account claude-b, which is spent");
+    assert_eq!(first["waits"]["detail"], "account claude-b");
 
     // Another host's login of that name says nothing of this one.
     clock.advance(chrono::Duration::minutes(1));
@@ -3511,7 +3511,7 @@ async fn the_deputys_wait_for_an_account_names_it_and_the_known_time() {
     let timed = json!({
         "on":"seat",
         "since":first["waits"]["since"],
-        "detail":"account claude-b, spent until 20261223T190000Z",
+        "detail":"account claude-b: all 5h is spent, resets at 20261223T190000Z",
     });
     assert_eq!(get(&c, DEPUTY).await["waits"], timed);
     // The next beat keeps the time and the start, also after a restart.
@@ -3529,32 +3529,80 @@ async fn the_deputys_wait_for_an_account_names_it_and_the_known_time() {
 }
 
 #[tokio::test]
-async fn a_wait_for_an_account_has_a_time_only_where_each_reset_is_known() {
-    let mut open = deputy_login("20261223T190000Z");
-    let body = open["body"].as_object_mut().unwrap();
-    body.remove("exhaustion");
-    body["buckets"] = json!([
-        {"scope":"all","window":"5h","used_pct":100,"resets_at":"20261223T190000Z"},
-        {"scope":"model-b","window":"week","used_pct":100}
-    ]);
-    // Of two spent windows the later bars the seat. Another model's does not.
-    let mut later = open.clone();
-    later["body"]["buckets"][1]["resets_at"] = json!("20261225T090000Z");
-    let mut elsewhere = open.clone();
-    elsewhere["body"]["buckets"][1]["scope"] = json!("model-c");
-    let past = deputy_login("20261223T150000Z");
-    for (reading, detail) in [
-        (open, "account claude-b, which is spent"),
-        (past, "account claude-b, which is spent"),
-        (later, "account claude-b, spent until 20261225T090000Z"),
-        (elsewhere, "account claude-b, spent until 20261223T190000Z"),
+async fn a_wait_for_an_account_names_the_fullest_window_and_its_reset() {
+    let window = |scope: &str, window: &str, used: f64, resets_at: Option<&str>| {
+        let mut v = json!({"scope":scope,"window":window,"used_pct":used});
+        if let Some(at) = resets_at {
+            v["resets_at"] = json!(at);
+        }
+        v
+    };
+    let soon = Some("20261223T190000Z");
+    let late = Some("20261226T090000Z");
+    let past = Some("20261223T150000Z");
+    for (buckets, detail) in [
+        // The bridge can stop a seat at a limit of the rules, below 100%.
+        (
+            vec![
+                window("all", "5h", 20.0, soon),
+                window("all", "week", 95.5, late),
+            ],
+            "account claude-b: all week is 95.5% used, resets at 20261226T090000Z",
+        ),
+        // The time is the named window's own, not the end of the wait.
+        (
+            vec![
+                window("all", "5h", 100.0, soon),
+                window("all", "week", 95.0, late),
+            ],
+            "account claude-b: all 5h is spent, resets at 20261223T190000Z",
+        ),
+        (
+            vec![
+                window("all", "5h", 100.0, soon),
+                window("model-b", "week", 100.0, late),
+            ],
+            "account claude-b: model-b week is spent, resets at 20261226T090000Z",
+        ),
+        (
+            vec![
+                window("all", "5h", 100.0, soon),
+                window("model-b", "week", 100.0, None),
+            ],
+            "account claude-b: model-b week is spent, reset not known",
+        ),
+        // Another model's window does not bar the seat.
+        (
+            vec![
+                window("all", "5h", 40.0, soon),
+                window("model-c", "week", 100.0, late),
+            ],
+            "account claude-b: all 5h is 40% used, resets at 20261223T190000Z",
+        ),
+        // A window whose reset has passed is over.
+        (vec![window("all", "5h", 100.0, past)], "account claude-b"),
     ] {
+        let mut reading = deputy_login("20261223T190000Z");
+        let body = reading["body"].as_object_mut().unwrap();
+        body.remove("exhaustion");
+        body["buckets"] = json!(buckets);
         let (_, c) = context();
         let p = Projector::default();
         apply(&p, &c, reading, 1).await;
         apply(&p, &c, deputy_seat("limited"), 2).await;
         assert_eq!(get(&c, DEPUTY).await["waits"]["detail"], detail);
     }
+    // A spent window keeps its reset when a newer figure of it has none.
+    let mut reading = deputy_login("20261223T190000Z");
+    reading["body"]["buckets"] = json!([window("all", "5h", 3.0, None)]);
+    let (_, c) = context();
+    let p = Projector::default();
+    apply(&p, &c, reading, 1).await;
+    apply(&p, &c, deputy_seat("limited"), 2).await;
+    assert_eq!(
+        get(&c, DEPUTY).await["waits"]["detail"],
+        "account claude-b: all 5h is spent, resets at 20261223T190000Z"
+    );
 }
 
 #[tokio::test]

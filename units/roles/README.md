@@ -58,8 +58,23 @@ alone and is refused the same way sends no second one. The prompt gives the
 rules in one line beforehand.
 A commit that another Git process in the checkout holds up is tried again for
 `checkout_git`, with no new run of the model. If that process is still there,
-the turn ends `busy` and the round end is owed. The bridge runs it again alone
-once. If that ends `busy` too, one `evt.roles.blocked` says why.
+the round end is owed, and the bridge runs it again alone once. That run can
+send nothing: it prepares nothing, and the bridge drops the messages of such a
+turn. So the turn fails, and the coordinator sends its request again or tells
+the controller (#4258):
+
+| The commit is held up in | It ends |
+| --- | --- |
+| a turn that asked for a Ready build, or said nothing | `failed`. The journal keeps the Ready |
+| a turn that said something else and asked for no Ready | `busy` |
+| a turn that meets an older owed round end | `failed`: nothing was done with its note |
+| a round end alone | `failed`. It has no note, so the controller is told |
+
+The journal also has the newest assign or send-back that a writer began with,
+as a digest of kind and body. Where the next note is that one again, and the
+forge has all of the work, its turn asks for the kept Ready build and runs no
+model. Any other note goes to the model, and the next writer drops what was
+kept.
 Rejected and conflicted paths stay in the checkout. The repair starts at
 the checkpoint and carries its own writer's stamp. A round end alone runs
 no model.
