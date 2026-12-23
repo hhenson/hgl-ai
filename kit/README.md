@@ -143,6 +143,23 @@ The marks are read on connecting. After a change of the layout a unit connects a
 `fetch` by a unit that reads no note gives `None` for a note's id. Where the unit writes
 notes it is `Denied` for each id that is not an event's, as the id may be of its own note.
 
+## The contracts in the program
+
+A program carries the contracts that it was built with (hgl-ai#4083): each schema and each
+`hub.toml` of the tree's `contracts/`, as text, 1.6 MB. So an old and a new version of a unit
+on one host each read their own. A program that never opens them does not hold them.
+
+| From the program | In place of |
+| --- | --- |
+| `Contracts::built()` | `Contracts::open(&[dir])` |
+| `Layout::built()` | `Layout::read(dir)` |
+| `Schemas::built()` | `Schemas::new(&[dir])` |
+
+- No directory is read, and there is nothing to stage or clean up. `Contracts::schema(id)`
+  gives the path in the tree, `contracts/<unit>/<id>.schema.json`, which names the schema and
+  is no file of the host.
+- The examples are not in it: `examples` is an error there. Tests read the tree's or a pack's.
+
 ## The sign that a service runs
 
 A service writes `doc.<unit>.alive.<host>` (`alive.v1`) as it starts and then every
