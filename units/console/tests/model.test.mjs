@@ -12,8 +12,8 @@ const STATUS = {
 const task = (issue, state, more = {}) => ({ repo: "demo", issue, ...(state && { state }), ...more });
 const docs = (...tasks) =>
   Object.fromEntries(tasks.map((t) => [`doc.state.task.${t.repo}.${t.issue}`, t]));
-const shown = (d) => Object.fromEntries(
-  model.tasks(d, STATUS, NOW).groups.map((g) => [g.id, g.rows.map((r) => r.name)]));
+const shown = ({ active, queue, landed }) =>
+  Object.fromEntries(Object.entries({ active, queue, landed }).map(([id, rows]) => [id, rows.map((r) => r.name)]));
 
 test("each task is in one group, by its state", () => {
   const at = "20261223T100000Z";
@@ -30,10 +30,9 @@ test("each task is in one group, by its state", () => {
     task(9, { name: "DONE", since: "20261222T100000Z" }, { landed: { place: 8 } }),
     task(10, { name: "DONE", since: at }, { closed_at: "2026-12-23T10:00:00Z" }),
   );
-  assert.deepEqual(shown(all), {
-    work: ["demo#2", "demo#1"],
-    person: ["demo#3"],
-    waits: ["demo#4"],
+  assert.deepEqual(shown(model.tasks(all, STATUS, NOW)), {
+    // First what waits for a person, then the nearest to landing.
+    active: ["demo#3", "demo#2", "demo#4", "demo#1"],
     // A task that only waits for a free place is no question to a person.
     queue: ["demo#6", "demo#5"],
     landed: ["demo#8"],
@@ -67,6 +66,8 @@ test("a row says the step, the wait, the workers and the links in words", () => 
   assert.deepEqual(row.workers.map((w) => `${w.who}: ${w.does}`),
     ["claude-opus-5-5 @ claude-a: writes", "gpt-6.2-sol @ codex-b: reviews (spec)"]);
   assert.equal(row.issue, "https://forge.example/o/demo/issues/7");
+  const says = (name, round) => model.row("demo.7", task(7, { name }, { round }), STATUS).says;
+  assert.deepEqual([says("REVIEWING", 1), says("REVIEWING", 2), says("FIXING", 1), says("CODING", 0)], ["", ", round\u00a02", ", after review\u00a01", ""]);
   assert.deepEqual(row.pr, { name: "#40", url: "https://forge.example/o/demo/pulls/40" });
   // A state or a reason that this version does not know is shown as it is stated.
   assert.equal(model.step("WAITING", "moon"), "Waits: moon");
@@ -74,13 +75,67 @@ test("a row says the step, the wait, the workers and the links in words", () => 
   assert.equal(model.link(null, "demo", 7), null);
 });
 
-test("a row has the title that the task's thread states", () => {
+test("a task has its place on the way where its state tells it", () => {
+  const at = (name, reason, detail) => model.WAY[model.part({ name, for: reason, detail })] ?? null;
+  assert.deepEqual(["CODING", "FIXING", "BUILDING", "TESTING", "REVIEWING", "LANDING"].map((n) => at(n)),
+    ["Write", "Write", "Build", "Test", "Review", "Land"]);
+  assert.deepEqual(["push", "build", "test", "review", "family", "queue"].map((n) => at("WAITING", n)),
+    ["Write", "Build", "Test", "Review", "Review", "Land"]);
+  assert.deepEqual(["sendback", "test", "review"].map((n) => at("WAITING", "turn", n)), ["Write", "Test", "Review"]);
+  // A hold or a question can come at any place, and a new state is not guessed.
+  assert.deepEqual([at("WAITING", "hold"), at("WAITING", "owner"), at("WAITING", "turn", "moon"), at("SLEEPING")], [null, null, null, null]);
+});
+
+test("a title is a sentence, without what only the project needs", () => {
+  const says = (t) => Object.values(model.sentence(t));
+  assert.deepEqual(says("[P2] v3 builder: a retry stopped by another step hides the first (#3823)"), ["builder", "A retry stopped by another step hides the first"]);
+  assert.deepEqual(says("v3 forge, lander: a base that is changed is not noticed"), ["forge, lander", "A base that is changed is not noticed"]);
+  assert.deepEqual(says("v3 coordinator — a failed turn is never run again (#2409, #2410)"), ["coordinator", "A failed turn is never run again"]);
+  assert.deepEqual(says("v3 — a pin update enters the gate by its own Ready"), ["", "A pin update enters the gate by its own Ready"]);
+  // Names keep their letters, and what is not a part in front stays.
+  assert.deepEqual(says("v3 contracts: hgl_core has a pin"), ["contracts", "hgl_core has a pin"]);
+  assert.deepEqual(says("v3 tester: hgl progress lines are no errors"), ["tester", "hgl progress lines are no errors"]);
+  assert.deepEqual(says("v3 unit: lander"), ["", "v3 unit: lander"]);
+  assert.deepEqual(says("Design: a chat with the system"), ["", "Design: a chat with the system"]);
+  assert.deepEqual(says("The fold of `a: b` (slowly) loses a value"), ["", "The fold of `a: b` (slowly) loses a value"]);
+});
+
+test("a row has the title that the task's thread states, or else its number", () => {
   const all = {
-    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    ...docs(task(7, { name: "CODING", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T110000Z" })),
     "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
   };
-  assert.deepEqual(model.tasks(all, STATUS, NOW).groups[0].rows.map((r) => r.title), ["v3 kit: a clock", ""]);
-  assert.equal(model.task(all, "demo.7", STATUS, NOW).title, "v3 kit: a clock");
+  assert.deepEqual(model.tasks(all, STATUS, NOW).active.map((r) => [r.title, r.area]), [["A clock", "kit"], ["demo#8", ""]]);
+  assert.equal(model.task(all, "demo.7", STATUS).title, "A clock");
+});
+
+test("what landed is by day and project, and says what it was about", () => {
+  const done = (repo, issue, since) => ({ repo, issue, state: { name: "DONE", since }, landed: { place: issue } });
+  const all = docs(done("demo", 1, "20261223T090000Z"), done("other", 2, "20261223T100000Z"),
+    done("demo", 3, "20261223T110000Z"), done("demo", 4, "20261222T230000Z"), done("demo", 5, "20261220T100000Z"));
+  for (const [n, title] of [[1, "v3 kit: a clock"], [3, "v3 kit, forge: a bell"], [4, "v3 forge: a door"]]) {
+    all[`doc.state.thread.demo.${n}`] = { issue_text: { title } };
+  }
+  const zone = process.env.TZ;
+  process.env.TZ = "UTC";
+  try {
+    const { landed } = model.tasks(all, { ...STATUS, landed_hours: 168 }, NOW);
+    const days = model.days(landed, NOW, "en-US");
+    assert.deepEqual(days.map((d) => [d.day, d.projects.map((p) => [p.repo, p.rows.map((r) => r.name)])]), [
+      ["today", [["demo", ["demo#3", "demo#1"]], ["other", ["other#2"]]]],
+      ["yesterday", [["demo", ["demo#4"]]]],
+      ["on Sunday, December 20", [["demo", ["demo#5"]]]],
+    ]);
+    assert.deepEqual(model.about(days[0].rows), [["kit", 2], ["other", 1]]);
+  } finally {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  }
+});
+
+test("what the tasks wait for is counted in words", () => {
+  const wait = (n, reason) => model.row(`demo.${n}`, task(n, { name: "WAITING", for: reason }), STATUS);
+  assert.deepEqual(model.waits([wait(1, "review"), wait(2, "hold"), wait(3, "review")]), [["for a review", 2], ["held back by a hold", 1]]);
 });
 
 test("a length of time", () => {
@@ -121,18 +176,22 @@ test("a build says what runs and what the change does not need, and no count", (
       unit: "repository", started_at: "20261223T100000Z",
       steps: [{ name: "fmt", status: "pass" }, { name: "test", status: "running" }, { name: "web", status: "skipped", selection: "unrelated" }, { name: "pack", status: "skipped", reason: "a step before it failed" }],
     }),
-    "doc.builder.build.b-3": build("b-3", { status: "queued", started_at: "20261223T090000Z" }),
+    "doc.builder.build.b-3": build("b-3", { status: "queued", unit: "demo", started_at: "20261223T090000Z" }),
     "doc.tester.run.r-1": build("r-1", { purpose: undefined, kind: "rehearsal" }),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
   };
   const rows = model.runs(all, STATUS);
   // The longest first, and what only waits after what runs.
   assert.deepEqual(rows.map((r) => r.id), ["b-2", "b-1", "r-1", "b-3"]);
   const [whole, one, run, queued] = rows;
   assert.deepEqual([one.now, one.usual, one.issue.name, one.of, one.why], [["lint"], "14 min", "demo#7", "demo, kit", "to land"]);
+  // It has its task's title and leads to it. One without a task has neither.
+  assert.deepEqual([one.title, one.area, one.key, one.usualMs], ["A clock", "kit", "demo.7", 840_000]);
+  assert.deepEqual([whole.title, whole.key, whole.usualMs], ["", null, null]);
   assert.deepEqual([one.unneeded, one.untested], [[], ["docs", "night"]]);
   assert.deepEqual([whole.now, whole.unneeded, whole.of, whole.issue], [["test"], ["web"], "demo", null]);
   assert.deepEqual([run.kind, run.why, run.now], ["Tests", "rehearsal", []]);
-  assert.equal(queued.status, "In the queue");
+  assert.deepEqual([queued.status, queued.of], ["In the queue", "demo"]);
   assert.ok(!JSON.stringify(rows).includes("75"));
 });
 
@@ -194,4 +253,62 @@ test("a time of today is the time alone, 24 hours, in the reader's zone", () => 
     if (zone === undefined) delete process.env.TZ;
     else process.env.TZ = zone;
   }
+});
+
+const stamp = (clock) => `20261223T${clock.replace(":", "")}00Z`;
+const event = (clock, kind, to, reason, summary) => ({
+  at: stamp(clock), kind: `evt.${kind}`, summary, ...(to && { change: { to, ...(reason && { for: reason }) } }),
+});
+const told = (steps) => steps.map((s) => [s.says, s.outcome, s.took === null ? null : model.length(s.took),
+  s.waits.map((w) => `${model.length(w.ms)} ${w.for}`).join(", ")]);
+
+test("a timeline is told in rounds, each step with its time, its waits and its result", () => {
+  const rows = [
+    event("06:10", "bridge.seat", "WAITING", "turn"),
+    event("06:13", "bridge.turn", "CODING"),
+    event("06:14", "bridge.note"),
+    event("08:00", "bridge.turn", "WAITING", "build"),
+    event("08:05", "builder.progress", "BUILDING"),
+    event("08:14", "builder.built", "WAITING", "review", "pass ready demo"),
+    event("08:30", "bridge.turn", "REVIEWING"),
+    event("09:00", "roles.receipt", null, null, "findings"),
+    event("09:01", "bridge.note", "WAITING", "turn"),
+    event("09:21", "bridge.turn", "FIXING"),
+    event("10:00", "bridge.turn", "WAITING", "review"),
+    event("10:10", "bridge.turn", "REVIEWING"),
+    // The turn's end can come before its receipt, and a build can run beside a review.
+    event("10:15", "builder.built", null, null, "fail gate demo"),
+    event("10:40", "bridge.turn", "WAITING", "queue"),
+    event("10:40", "roles.receipt", null, null, "clean"),
+  ];
+  const finding = (thread, body) => ({ id: Number(thread), thread, body, path: "src/a.rs", line: 4, at: stamp("09:01") });
+  const reviews = [
+    { id: 1, verdict: "changes-requested", at: "2026-12-23T09:01:30Z", findings: [finding("7", "P1: a value is lost"), finding("7", "Mended.")] },
+    { id: 1, verdict: "changes-requested", at: "2026-12-23T09:01:30Z", findings: [finding("9", "P2: no test")] },
+    { id: 2, verdict: "approved", at: "2026-12-23T10:41:00Z", body: "clean" },
+  ];
+  const { rounds, spent } = model.story(rows, reviews, NOW);
+  assert.deepEqual(rounds.map((r) => told(r.steps)), [[
+    ["Written", "", "1 h 47 min", "3 min for its next turn to start"],
+    ["Built", "passed", "9 min", "5 min for a build"],
+    ["Reviewed", "changes asked for", "31 min", "16 min for a review"],
+  ], [
+    ["Corrected", "", "39 min", "20 min for its next turn to start"],
+    ["Built", "failed", null, ""],
+    ["Reviewed", "nothing found", "30 min", "10 min for a review"],
+    ["Waits for its turn to land", "", "1 h 20 min", ""],
+  ]]);
+  assert.deepEqual(rounds.flatMap((r) => r.steps.filter((s) => s.now).map((s) => s.name)), ["WAITING"]);
+  // The replies to a finding are not findings, and a review can be in two parts.
+  assert.deepEqual(rounds[0].steps[2].reviews.map((r) => r.findings.map((f) => `${f.says} ${f.where}`)),
+    [["P1: a value is lost src/a.rs:4", "P2: no test src/a.rs:4"]]);
+  assert.deepEqual(rounds[1].steps.flatMap((s) => s.reviews), []);
+  assert.deepEqual(spent.map((s) => [s.what, model.length(s.ms)]),
+    [["Writing", "2 h 26 min"], ["Waiting", "2 h 14 min"], ["Review", "1 h 1 min"], ["Build and test", "9 min"]]);
+});
+
+test("a story ends with the landing, and one without events is empty", () => {
+  const rows = [event("06:10", "bridge.turn", "LANDING"), event("06:20", "lander.landed", "DONE")];
+  assert.deepEqual(model.story(rows, [], NOW).rounds.map((r) => told(r.steps)), [[["Landing tried", "", "10 min", ""], ["Landed", "", null, ""]]]);
+  assert.deepEqual(model.story([], [], NOW), { rounds: [], spent: [] });
 });

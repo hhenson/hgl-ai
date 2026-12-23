@@ -94,7 +94,7 @@ async fn the_page_has_the_documents_and_each_change_after_them() {
         // Of the rules the page is given the queue's order alone.
         let order = json!({ "queue_priority": all["queue_priority"] });
         assert_eq!(whole["docs"], json!({ TASK: building(), RULES: order }));
-        assert_eq!(whole["status"]["landed_hours"], 24);
+        assert_eq!(whole["status"]["landed_hours"], 168);
 
         let mut changed = building();
         changed["round"] = json!(2);
@@ -208,7 +208,8 @@ async fn a_task_that_ended_long_ago_is_not_given_to_a_new_page() {
     let page = Page::new();
     let state = page.hub.connect("state");
     let now = page.hub.connect("console").clock().now();
-    for (n, hours) in [(1, 23), (2, 25)] {
+    let kept = i64::from(hgl_ai_console::settings::Tuning::default().landed_hours);
+    for (n, hours) in [(1, kept - 1), (2, kept + 1)] {
         let since = hgl_ai_kit::clock::utc_stamp(now - chrono::Duration::hours(hours));
         let done = json!({ "repo": "hgl-ai", "issue": n, "landed": { "place": 9 },
             "folded": { "place": 9, "id": "evt-9" },
@@ -252,6 +253,29 @@ async fn a_timeline_is_read_with_all_its_parts() {
         .unwrap();
     let read = feed::timeline(&console, key).await.unwrap().unwrap();
     assert_eq!(&read, rows);
+}
+
+#[tokio::test]
+async fn a_task_has_its_reviews_and_no_comment() {
+    let hub = MemoryHub::scripted().0;
+    let state = hub.connect("state");
+    let console = hub.connect("console");
+    let key = "demo.17";
+    assert!(feed::reviews(&console, key).await.unwrap().is_empty());
+
+    let thread = example("state/doc.state.thread.v2.examples/ok/edited-issue-and-reply.json");
+    let name = format!("doc.state.thread.{key}");
+    let at = state.doc_create(&name, thread.clone()).await.unwrap();
+    let read = feed::reviews(&console, key).await.unwrap();
+    let review = &thread["reviews"][0];
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0]["findings"], review["findings"]);
+    assert_eq!(read[0]["at"], review["at"]);
+    assert!(read[0].get("author").is_none(), "{read:?}");
+
+    let bad = json!({ "repo": "demo", "reviews": 7 });
+    state.doc_update(&name, bad, at).await.unwrap();
+    assert!(feed::reviews(&console, key).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]

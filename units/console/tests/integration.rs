@@ -273,11 +273,12 @@ async fn the_page_shows_the_documents_of_a_real_hub_and_follows_them() {
     let (status, text) = body(&address, "/api/timeline/demo.v3-building");
     let rows: Value = serde_json::from_str(&text).unwrap();
     assert_eq!((status, &rows["rows"]), (200, &timeline["rows"]));
+    assert_eq!(rows["no_reviews"], Value::Null);
     assert_eq!(body(&address, "/api/timeline/demo.none").0, 404);
     for (path, holds) in [
         ("/", "app.js"),
         ("/app.js", "model.js"),
-        ("/model.js", "Queue"),
+        ("/model.js", "export function tasks"),
     ] {
         let (status, text) = body(&address, path);
         assert!(status == 200 && text.contains(holds), "{path}");

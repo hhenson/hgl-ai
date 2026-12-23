@@ -396,6 +396,10 @@ the task waits for a new Ready.
   the forge's, so their clocks must agree. A document from before #3716 has no time of the
   landing: the time of its last write counts. The override `read` states the issue in any
   case.
+- The log names an issue that the landing did not close, and the health check `landed`
+  shows it until the forge shows it closed. That alone is no warning: the pull request
+  may have asked for it. After a restart the check can also show one that was closed
+  and opened again since.
 - If EVT no longer holds some of the events that the start has to read, a landing among
   them may never be closed. The log names the places, and the health check `landed` does
   until the next start: close by hand what landed then and is still open. The place moves

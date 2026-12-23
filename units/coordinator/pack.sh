@@ -18,7 +18,10 @@ build() {
 }
 build build --release --bins
 cat "$work/built" > "$work/messages"
-build test --no-run --features integration
+# Without debug data: with it the tests are over 700 MB, and the builder keeps 256 MiB of a
+# step's artifacts. It leaves a larger file out, so the tester found no tests.
+CARGO_PROFILE_DEV_DEBUG=false CARGO_PROFILE_TEST_DEBUG=false \
+    build test --no-run --features integration
 # Cargo also builds the service in that profile. The builder packs each program that
 # is named here, so that one is left out.
 jq -c 'select(.reason != "compiler-artifact" or .executable == null or .profile.test)' \
@@ -40,3 +43,8 @@ cp "$dir/hgl-ai-coordinator" "$out/"
 cp unit.toml tests.toml recipe.toml "$dir/"
 cp -R ../../contracts "$work/"
 tar -cf "$out/coordinator-tests.tar" -C "$work" units contracts
+size=$(wc -c < "$out/coordinator-tests.tar")
+if [ "$size" -gt 220000000 ]; then
+    echo "pack: coordinator-tests.tar has $size bytes, too near the 256 MiB that the builder keeps" >&2
+    exit 1
+fi

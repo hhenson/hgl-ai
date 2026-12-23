@@ -19,7 +19,7 @@ use crate::{
 use hgl_ai_kit::{Check, Handled, Hub, HubError, Message, Time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +27,8 @@ pub(super) const SUBJECT: &str = "evt.lander.landed";
 const PREFIX: &str = "doc.forge.landed.";
 /// How far the landings in EVT are saved: a start reads on from there.
 const THROUGH: &str = "doc.forge.landings";
+/// The health check names so many issues that were left open.
+const NAMED: usize = 5;
 
 /// `[forge.landed]` of the host file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -60,7 +62,8 @@ struct Landed {
     head: String,
     merge: String,
     settled: bool,
-    /// The task's issue was not known to be closed when this was settled.
+    /// The task's issue was not known to be closed when this was settled. Saved, so
+    /// that a try after a lost answer from the hub still tells it.
     #[serde(default)]
     left_open: bool,
     /// When the lander said so. None: the document is from before #3716.
@@ -107,13 +110,21 @@ fn landed(msg: &Message) -> Result<Landed, Handled> {
     })
 }
 
+/// The last settled landing of an issue.
+struct Last {
+    at: Time,
+    pr: u64,
+    /// It left the issue open, and nothing has shown the issue closed since.
+    open: bool,
+}
+
 /// What is not settled. A start finds it in the documents again.
 pub(super) struct Landings {
     figures: Source<Figures>,
     due: Due,
     open: Mutex<BTreeMap<String, Landed>>,
     /// The last settled landing of each issue, by repository and number.
-    last: Mutex<BTreeMap<(String, u64), Time>>,
+    last: Mutex<BTreeMap<(String, u64), Last>>,
     missed: Missed,
 }
 
@@ -138,14 +149,54 @@ impl Landings {
     fn settled(&self, landed: &Landed, written: Time) {
         let Some(issue) = landed.issue else { return };
         let at = landed.at.unwrap_or(written);
+        let key = (landed.repo.clone(), issue);
         let mut last = self.last.lock().unwrap();
-        let entry = last.entry((landed.repo.clone(), issue)).or_insert(at);
-        *entry = at.max(*entry);
+        if last.get(&key).is_none_or(|known| known.at <= at) {
+            let (pr, open) = (landed.pr, landed.left_open);
+            last.insert(key, Last { at, pr, open });
+        }
+    }
+
+    /// The forge shows this issue as closed.
+    pub fn closed(&self, repo: &str, issue: u64) {
+        let mut last = self.last.lock().unwrap();
+        if let Some(last) = last.get_mut(&(repo.to_owned(), issue)) {
+            last.open = false;
+        }
+    }
+
+    /// All that is open in the repository, as the start lists it.
+    pub fn listed(&self, repo: &str, open: &BTreeSet<u64>) {
+        let mut last = self.last.lock().unwrap();
+        for ((name, issue), last) in last.iter_mut() {
+            if name == repo && !open.contains(issue) {
+                last.open = false;
+            }
+        }
+    }
+
+    /// The issues that a landing left open, for the health check.
+    fn left(&self) -> Option<String> {
+        let last = self.last.lock().unwrap();
+        let mut open = last.iter().filter(|(_, last)| last.open);
+        let named: Vec<_> = open
+            .by_ref()
+            .take(NAMED)
+            .map(|((repo, issue), last)| format!("{repo}#{issue} by #{}", last.pr))
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        let more = match open.count() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Some(format!("issues left open: {}{more}", named.join(", ")))
     }
 
     fn last(&self, repo: &str, issue: u64) -> Option<Time> {
         let last = self.last.lock().unwrap();
-        last.get(&(repo.to_owned(), issue)).copied()
+        last.get(&(repo.to_owned(), issue)).map(|last| last.at)
     }
 
     /// Whether this issue or pull request has landed and may still have to be closed.
@@ -159,12 +210,15 @@ impl Landings {
         let (Figures { retry_s }, wrong) = self.figures.now();
         let figures = format!("retry_s {retry_s}");
         let gone = self.missed.gone();
-        let told = gone
-            .as_ref()
-            .map(|gone| format!("; {gone}"))
-            .unwrap_or_default();
+        // To leave an issue open can be what its pull request asked for, so that alone
+        // is no warning.
+        let told: String = [self.left(), gone.clone()]
+            .into_iter()
+            .flatten()
+            .map(|told| format!("; {told}"))
+            .collect();
         match (self.due.trouble(), wrong) {
-            (None, None) if gone.is_none() => Check::ok("landed", figures),
+            (None, None) if gone.is_none() => Check::ok("landed", format!("{figures}{told}")),
             (None, None) => Check::warn(
                 "landed",
                 format!("{figures}{told}"),
@@ -240,7 +294,9 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         let doc = hub.doc_get(&key).await.map_err(unread)?;
         let Some(doc) = doc else { continue };
         if doc.value["settled"] == true {
-            if let Ok(landed) = serde_json::from_value::<Landed>(doc.value) {
+            if let Ok(mut landed) = serde_json::from_value::<Landed>(doc.value) {
+                // Nothing would show that an issue of another's repository is closed.
+                landed.left_open &= ours(ingress, &landed).is_some();
                 ingress.landings.settled(&landed, doc.created);
             }
             continue;
@@ -320,6 +376,11 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
     match hub.doc_update(key, json!(landed), doc.revision).await {
         Ok(_) | Err(HubError::Conflict { .. }) => (),
         Err(_) => return Err((landed.name(), HUB.into())),
+    }
+    if landed.left_open
+        && let Some(issue) = landed.issue
+    {
+        tracing::warn!(pr=%landed.name(), issue, "a landing did not close its issue, which may still be open");
     }
     ingress.landings.settled(&landed, doc.created);
     ingress.landings.open.lock().unwrap().remove(key);

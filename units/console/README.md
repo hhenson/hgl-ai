@@ -10,11 +10,23 @@ It only reads: no button, no route that writes, and no message sent for the page
 
 ## The page
 
-- **Tasks**, by `state`: in work, waits for a person, waits for something else, the queue,
-  landed. A row has the issue's title, from `doc.state.thread`, the step in words, since when, each worker as `model @ account`, the
-  rounds of review and the pull request.
-- **A task's timeline**, by its link: `doc.state.timeline.<repo>.<n>`, newest first. It is
-  read again when the task's document changes.
+- **Now**, the first screen:
+  - The status, from the documents alone: what moves and what landed on the last day with a
+    landing, by part; what waits and for what; what is next; what waits for a person.
+  - The active tasks, each with its title, its place on the way (write, build, test, review,
+    land), the step in words, the round from the second on, and since when. First those that
+    wait for a person, then the nearest to landing. A hold or a question does not state the
+    place, so none is marked.
+  - Each build and test run that goes on: what it is for, its machine and step, its time
+    against the usual one where that is stated. Then those that wait, with the reason.
+  - The queue in its order, and what landed that day by project.
+- **Landed**: each day in the reader's zone, by project, with a link to the pull request.
+- **A task's story**, by its link, from `doc.state.timeline.<repo>.<n>`: the rounds, newest
+  first, each step with how long it took, what it waited for before, how it ended and what
+  the reviews found; and where the time went. The lengths are between the hub's own times.
+  The raw events are one click further. It is read again when the task's document changes.
+  Of the task's thread the page is given the title and, for this, the reviews of the pull
+  request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. No count of
   steps, since those left out are in it. Then each service on each host, as it was last
@@ -23,16 +35,19 @@ It only reads: no button, no route that writes, and no message sent for the page
   and when it is forecast to be spent.
 
 It derives nothing. A row is put in a group by its own fields and in the queue in the order
-of `hgl-ai status`. `for: room` is in the queue and is never shown as a question to a
-person. Open issues that are not labelled ready are counted, not listed. A state, a reason or
-an event that this version does not know is shown as it is stated. A document that is not as
-its contract has it is named on the page and not shown. Known secrets and home paths are
-masked.
+of `hgl-ai status`. A title is shown as a sentence: without its priority, its unit and the
+issues that it names. The unit stands behind it. `for: room` is in the queue and is never
+shown as a question to a person. Open issues that are not labelled ready are counted, not
+listed. A state, a reason or an event that this version does not know is shown as it is
+stated. A document that is not as its contract has it is named on the page and not shown.
+Known secrets and home paths are masked.
 
 Missing in the documents, asked for on hgl-ai#3825:
 
 - `doc.state.task`: `for: room` where the coordinator parked a task for want of a free
   place.
+- How long a step usually takes, so no task is marked as late (hgl-ai#3880).
+- What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
 - `doc.builder.build` and `doc.tester.run`: the rows of `steps` while it runs. Until then
   the step comes from the task's `progress`, and work without a task has none.
 - `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
@@ -78,7 +93,7 @@ credential = "/path/to/console.nk"
 
 | `[console.tuning]` | Default | Range | |
 | --- | --- | --- | --- |
-| `landed_hours` | 24 | 1 to 720 | How long a task that landed is shown |
+| `landed_hours` | 168 | 1 to 720 | How long a task that landed is shown |
 | `hub_check_seconds` | 5 | 1 to 300 | Between two checks of the hub, and before a failed read is tried again |
 | `hub_answer_seconds` | 5 | 1 to 60 | How long such a check waits for the hub's answer |
 | `beat_seconds` | 10 | 1 to 300 | Without a change until the page hears a beat |

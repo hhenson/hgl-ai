@@ -6,7 +6,7 @@ function h(tag, attributes, ...children) {
   for (const [name, value] of Object.entries(attributes ?? {})) {
     if (value !== null && value !== undefined && value !== false) e.setAttribute(name, value);
   }
-  e.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== ""));
+  e.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== ""));
   return e;
 }
 
@@ -71,7 +71,7 @@ const reading = () =>
 // ---- The views ------------------------------------------------------------------------
 
 const a = (url, ...text) => (url ? h("a", { href: url, target: "_blank", rel: "noreferrer" }, ...text) : h("span", null, ...text));
-const MARKS = { work: "work", person: "person asks", landed: "good", good: "good", bad: "bad" };
+const MARKS = { work: "work", good: "good", bad: "bad" };
 const badge = (mark, text) => h("span", { class: `badge ${MARKS[mark] ?? ""}` }, text);
 const cell = (label, attributes, ...children) => h("td", { "data-label": label, ...attributes }, ...children);
 const table = (heads, rows, kind) =>
@@ -82,28 +82,134 @@ const table = (heads, rows, kind) =>
 const workers = (row) =>
   row.workers.map((w) => h("div", null, w.who, h("small", null, [w.does, w.host && `on ${w.host}`].filter(Boolean).join(", "))));
 
-const taskRow = (row) =>
-  h("tr", null,
-    cell("", null, a(row.issue, row.title || row.name), h("small", null, row.title ? row.name : "", row.priority ? " priority" : "")),
-    cell("", null, badge(row.group, row.step), row.detail ? h("small", null, row.detail) : null),
-    cell("for", { class: "nowrap", title: clock(row.since) }, model.ago(row.since, now())),
-    cell("", null, workers(row)),
-    cell("review round", null, row.round ? String(row.round) : ""),
-    cell("pull request", null, row.pr ? a(row.pr.url, row.pr.name) : ""),
-    cell("", null, h("a", { href: `#task/${row.key}`, "aria-label": `Timeline of ${row.name}` }, "Timeline")));
+/** Text with what stands in backticks set as code. */
+const prose = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t) : t));
 
-const HEADS = ["Task", "Step", "For", "Who", "Rounds", "Pull request", ""];
+/** The parts of the way, those behind the task and the one it is on marked. */
+const way = (row) =>
+  h("span", { class: "way", role: "img", "aria-label": row.part === null ? "Its place on the way is not stated" : `Part ${row.part + 1} of ${model.WAY.length}: ${model.WAY[row.part]}` },
+    model.WAY.map((_, i) => h("i", { class: row.part === null || i > row.part ? null : i < row.part ? "done" : "on" })));
+
+const taskRow = (row) =>
+  h("li", { class: row.person ? "person" : null },
+    h("div", null, h("a", { href: `#task/${row.key}` }, prose(row.title)), " ", h("small", null, row.area || row.repo)),
+    h("div", null, way(row),
+      h("b", null, row.person ? "● " : "", row.step, row.says),
+      row.detail ? h("small", { title: row.detail }, row.detail) : null),
+    h("span", { title: clock(row.since) }, model.ago(row.since, now())));
+
+const activeList = (rows, kind) =>
+  rows.length
+    ? h("ol", { class: `card list tasks ${kind}` },
+      h("li", { class: "heads", "aria-hidden": "true" }, h("span"), h("span", { class: "way" }, model.WAY.map((w) => h("span", null, w))), h("span", null, "so far")),
+      rows.map(taskRow))
+    : h("p", { class: "empty card" }, "No task is in work.");
+
+/** No document says yet what a landing changed for its reader (hgl-ai#3881). */
+const landedNote = () => h("p", { class: "quiet" }, h("small", null, "Each line is the title of its issue: a fault that is mended now reads as the fault."));
+
+const landedList = (day, most = Infinity) =>
+  h("div", { class: "card landed" }, day.projects.map((p) =>
+    h("div", null, h("h3", null, p.repo, " ", h("small", null, String(p.rows.length))),
+      h("ul", null, p.rows.slice(0, most).map((r) => h("li", { title: `${r.name}, ${clock(r.since)}` }, a(r.pr?.url ?? r.issue, prose(r.title)))),
+        p.rows.length > most ? h("li", null, h("a", { href: "#landed" }, `${p.rows.length - most} more`)) : null))));
+
+/** `one` or `many` with their number: `1 task`, `2 tasks`. */
+const some = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const list = (parts) => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts.join(""));
+const links = (rows) => rows.map((r) => h("div", null, h("a", { href: `#task/${r.key}` }, prose(r.title))));
+
+/** What the landings of the day were about, the parts with the most of them first. */
+function landedSays(day, most = 5) {
+  const all = model.about(day.rows);
+  const rest = all.slice(most).reduce((n, [, m]) => n + m, 0);
+  const parts = all.slice(0, most).map(([what, n]) => `${what} (${n})`);
+  return `${some(day.rows.length, "change")} landed ${day.day}: ${list(rest ? [...parts, `${rest} more`] : parts)}.`;
+}
+
+/** The status, from the documents alone: what moves, what waits, what is next, and you. */
+function statusView({ active, queue }, day) {
+  const persons = active.filter((r) => r.person);
+  const waiting = active.filter((r) => !r.person && r.waits);
+  const working = active.length - persons.length - waiting.length;
+  const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
+  const fact = (name, ...value) => [h("dt", null, name), h("dd", null, value)];
+  return h("section", { id: "status" },
+    h("h2", null, working ? "Work is moving. " : "No task is being worked on. ",
+      persons.length ? `${some(persons.length, "task waits", "tasks wait")} for a person.` : "Nothing waits for a person."),
+    h("dl", null,
+      fact("Moving", `${some(working, "task")} in work, ${some(runs, "build or test run", "builds and test runs")} going. `, day ? landedSays(day) : "Nothing has landed lately."),
+      waiting.length ? fact("Waiting", `${some(waiting.length, "task")}: ${list(model.waits(waiting).map(([what, n]) => `${n} ${what}`))}.`) : null,
+      fact("Next", queue.length ? [links(queue.slice(0, 1)), queue.length > 1 ? `Then ${queue.length - 1} more in the queue.` : ""] : "The queue is empty."),
+      persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null));
+}
+
+const MOST = 5;
+
+/** A build or test run that is going: what it is for, its time against the usual one, its step. */
+const runItem = (r) => {
+  const ms = Math.max(0, now() - (model.time(r.since) ?? now()));
+  const what = r.title ? prose(r.title) : r.of;
+  const kind = `${r.kind === "Build" ? "Build" : "Tests"} ${r.why}`.trim();
+  return h("li", null,
+    h("div", { class: "ends" }, h("span", null, r.key ? h("a", { href: `#task/${r.key}` }, what) : h("b", null, what), " ", h("small", null, r.title ? r.area : "")),
+      h("span", { title: clock(r.since) }, model.length(ms))),
+    r.usualMs ? h("progress", { max: Math.max(r.usualMs, ms), value: ms, "aria-label": "Time so far against the usual time" }) : null,
+    h("div", { class: "ends" }, h("small", null, [kind, r.host, r.now.join(", ")].filter(Boolean).join(", ")),
+      r.usual ? h("small", null, ms > r.usualMs ? `▲ longer than its usual ${r.usual}` : `usually ${r.usual}`) : null));
+};
+
+function runsView() {
+  const runs = model.runs(state.docs, state.status);
+  const [going, waiting] = [runs.filter((r) => r.live), runs.filter((r) => !r.live)];
+  const says = [going.length && `${going.length} going`, waiting.length && `${waiting.length} waiting`].filter(Boolean);
+  return h("section", null, h("h2", null, "Builds and tests ", h("small", null, says.join(", "))),
+    runs.length ? h("ul", { class: "card list runs" }, going.map(runItem),
+      waiting.map((r) => h("li", null, r.key ? h("a", { href: `#task/${r.key}` }, prose(r.title || r.of)) : h("b", null, r.title ? prose(r.title) : r.of), " ",
+        h("small", null, [r.status.toLowerCase(), r.why, r.host, r.reason].filter(Boolean).join(", ")))))
+      : h("p", { class: "empty card" }, "No build and no test run is going."));
+}
 
 function tasksView() {
-  const { groups, unready } = model.tasks(state.docs, state.status, now());
+  const all = model.tasks(state.docs, state.status, now());
+  const [day] = model.days(all.landed, now());
+  const { active, queue, unready } = all;
   return [
-    h("ul", { class: "counts" }, groups.map((g) =>
-      h("li", null, h("a", { href: `#${g.id}`, class: g.id === "person" && g.rows.length ? "person" : null }, h("b", null, String(g.rows.length)), g.title)))),
-    groups.map((g) =>
-      h("section", { id: g.id }, h("h2", null, g.title),
-        g.rows.length ? table(HEADS, g.rows.map(taskRow), "tasks") : h("p", { class: "empty card" }, g.empty))),
-    unready ? h("p", { class: "quiet" }, `${unready} more open issues are not labelled ready, so they are not in the queue.`) : null,
+    statusView(all, day),
+    h("div", { class: "beside" },
+      h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
+        activeList(active, "short"),
+        active.length > MOST ? h("p", { class: "narrow" }, h("a", { href: "#active" }, `Show all ${active.length}`)) : null),
+      h("div", null, runsView(), h("section", null, h("h2", null, "Queue ", h("small", null, queue.length ? `${queue.length}, in the order of their turn` : "")),
+        queue.length
+          ? h("ol", { class: "card list queue" }, queue.slice(0, MOST).map((r) => h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ",
+            h("small", null, [r.area || r.repo, r.priority && "priority", r.waits && r.step.toLowerCase()].filter(Boolean).join(", ")))),
+          queue.length > MOST ? h("li", null, h("a", { href: "#queue" }, `Show all ${queue.length}`)) : null)
+          : h("p", { class: "empty card" }, "The queue is empty."),
+        unready ? h("p", { class: "quiet" }, `${some(unready, "more open issue is", "more open issues are")} not labelled ready.`) : null))),
+    h("section", null, h("h2", null, `Landed ${day?.day ?? ""} `, h("small", null, day ? `${day.rows.length}, the newest first` : "", " ", h("a", { href: "#landed" }, "all days"))),
+      day ? [landedList(day, MOST), landedNote()] : h("p", { class: "empty card" }, "Nothing has landed lately.")),
   ];
+}
+
+const back = () => h("p", null, h("a", { href: "#" }, "← Everything"));
+
+function activeView() {
+  const { active } = model.tasks(state.docs, state.status, now());
+  return [back(), h("h2", null, "Active tasks"), activeList(active, "")];
+}
+
+function queueView() {
+  const { queue } = model.tasks(state.docs, state.status, now());
+  return [back(), h("h2", null, "Queue"), h("ol", { class: "card list queue" }, queue.map((r) =>
+    h("li", null, h("a", { href: `#task/${r.key}` }, prose(r.title)), " ", h("small", null, [r.area || r.repo, r.priority && "priority"].filter(Boolean).join(", ")))))];
+}
+
+function landedView() {
+  const days = model.days(model.tasks(state.docs, state.status, now()).landed, now());
+  return [back(), days.length
+    ? days.map((d) => h("section", null, h("h2", null, `Landed ${d.day} `, h("small", null, String(d.rows.length))), landedList(d))).concat(landedNote())
+    : h("p", { class: "empty card" }, "Nothing has landed lately.")];
 }
 
 /** The timeline is read again when the task's document changes: state writes both. */
@@ -111,44 +217,91 @@ async function readTimeline(key) {
   const place = model.folded(state.docs, key);
   const held = state.timeline;
   if (held?.key === key && held.place === place && !(held.why && Date.now() > held.again)) return;
-  const before = state.timeline?.key === key ? state.timeline : { rows: null };
+  const before = state.timeline?.key === key ? state.timeline : { told: null };
   state.timeline = { ...before, key, place };
   const wanted = state.timeline;
   try {
     const answer = await fetch(`api/timeline/${encodeURIComponent(key)}`);
     const body = await answer.json();
     if (!answer.ok) throw new Error(body.why);
-    Object.assign(wanted, { rows: model.timeline(body.rows), why: null });
+    Object.assign(wanted, { told: body, why: null });
   } catch (e) {
     Object.assign(wanted, { why: String(e.message ?? e), again: Date.now() + 5_000 });
   }
   draw();
 }
 
+/** What is open stays so when the page is drawn again. */
+const unfolded = new Set();
+const fold = (key, label, ...inside) =>
+  h("details", { "data-key": key, open: unfolded.has(key) ? "" : null }, h("summary", null, label), ...inside);
+document.addEventListener("toggle", (e) => {
+  const key = e.target.dataset?.key;
+  if (key) unfolded[e.target.open ? "add" : "delete"](key);
+}, true);
+
+const findingView = (f) =>
+  h("li", { class: f.resolved ? "quiet" : null }, prose(f.says), f.where ? h("small", null, f.where, f.resolved ? ", resolved" : "") : null);
+
+const reviewView = (r) =>
+  r.findings.length
+    ? h("ul", { class: "findings" }, r.findings.map(findingView))
+    : h("p", { class: "findings" }, prose(r.body));
+
+const stepView = (s) => {
+  const waited = s.waits.map((w) => `${model.length(w.ms)} ${w.for}`);
+  const took = s.took === null ? "" : s.now ? `for ${model.length(s.took)}` : model.length(s.took);
+  return h("li", { class: s.now ? "now" : null },
+    h("time", null, model.clock(s.from, now())),
+    h("div", null, h("b", null, s.says, s.outcome ? `: ${s.outcome}` : ""),
+      h("small", null, [took, waited.length && `${took ? "after" : "After"} waiting ${list(waited)}`].filter(Boolean).join(", ")),
+      s.reviews.map(reviewView)));
+};
+
+const eventsTable = (rows) =>
+  table(["When", "Event", "What it says", "Step after it", "From"], model.timeline(rows).map((r) =>
+    h("tr", null,
+      cell("", { class: "nowrap" }, clock(r.at)),
+      cell("", { title: r.kind }, r.event),
+      cell("", null, r.says),
+      cell("", { class: "step" }, r.change ? r.change.to : ""),
+      cell("from", { class: "quiet" }, r.sender))));
+
+function storyView(key, { rows, reviews, no_reviews: without }) {
+  const { rounds, spent } = model.story(rows, reviews, now());
+  const most = Math.max(1, ...spent.map((s) => s.ms));
+  return [
+    without ? h("p", { class: "empty card" }, `What the reviews found cannot be shown: ${without}`) : null,
+    h("div", { class: "beside" },
+      h("section", null, rounds.length ? rounds.toReversed().map((r) => [
+        rounds.length > 1 ? h("h3", null, `Round ${r.n}`) : null,
+        h("ol", { class: "story" }, r.steps.toReversed().map(stepView)),
+      ]) : h("p", { class: "empty card" }, "Nothing has happened to it yet.")),
+      spent.length ? h("section", null, h("h2", null, "Where the time went"), h("div", { class: "card spent" }, spent.map((s) =>
+        h("div", null, h("span", null, s.what), h("span", { class: "quiet" }, model.length(s.ms)),
+          h("progress", { max: most, value: s.ms, "aria-label": s.what }))))) : null),
+    fold(`events ${key}`, `All ${some(rows.length, "event")}`, eventsTable(rows)),
+  ];
+}
+
 function taskView(key) {
-  const row = model.task(state.docs, key, state.status, now());
-  const { rows, why } = state.timeline?.key === key ? state.timeline : {};
+  const row = model.task(state.docs, key, state.status);
+  const { told, why } = state.timeline?.key === key ? state.timeline : {};
   const fact = (name, ...value) => h("div", null, h("dt", null, name), h("dd", null, ...value));
   return [
-    h("p", null, h("a", { href: "#" }, "← All tasks")),
+    back(),
     row ? [
-      h("h2", null, a(row.issue, row.title || row.name), " ", row.title ? h("small", { class: "quiet" }, row.name) : null),
+      h("h2", { class: "title" }, a(row.issue, prose(row.title)), " ", h("small", null, row.title === row.name ? "" : row.name)),
       h("dl", { class: "facts" },
-        fact("Step", badge(row.group, row.step), " ", row.detail),
+        fact("Step", way(row), h("b", null, row.step), row.detail ? h("small", null, row.detail) : null),
         fact("Since", clock(row.since)),
         row.workers.length ? fact("Who", workers(row)) : null,
         row.round ? fact("Rounds of review", String(row.round)) : null,
         row.pr ? fact("Pull request", a(row.pr.url, row.pr.name)) : null),
     ] : h("h2", null, key),
     why ? h("p", { class: "empty card" }, `The timeline cannot be shown: ${why}`) : null,
-    rows ? table(["When", "Event", "What it says", "Step after it", "From"], rows.map((r) =>
-      h("tr", null,
-        cell("", { class: "nowrap" }, clock(r.at)),
-        cell("", { title: r.kind }, r.event),
-        cell("", null, r.says),
-        cell("", { class: "step" }, r.change ? r.change.to : ""),
-        cell("from", { class: "quiet" }, r.sender)))) : null,
-    !rows && !why ? h("p", { class: "empty card" }, "Reading the timeline…") : null,
+    told ? storyView(key, told) : null,
+    !told && !why ? h("p", { class: "quiet" }, "Reading the timeline…") : null,
   ];
 }
 
@@ -204,6 +357,10 @@ function accountsView() {
         : h("p", { class: "empty card" }, "No window is stated.")));
 }
 
+const VIEWS = {
+  "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView,
+};
+
 /** The view that the address names. */
 function view(hash) {
   const key = /^#task\/(.+)$/.exec(hash)?.[1];
@@ -211,7 +368,7 @@ function view(hash) {
     readTimeline(decodeURIComponent(key));
     return taskView(decodeURIComponent(key));
   }
-  return { "#health": healthView, "#accounts": accountsView }[hash]?.() ?? tasksView();
+  return VIEWS[hash]?.() ?? tasksView();
 }
 
 // ---- Drawing --------------------------------------------------------------------------
@@ -237,12 +394,12 @@ function draw() {
     }
     if (!state.status || (reading() && !drawn)) return;
 
-    const page = ["#health", "#accounts"].includes(location.hash) ? location.hash : "#";
+    const page = ["#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
     for (const link of document.querySelectorAll("nav a")) {
       if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
     }
-    const next = h("main", { id: "main" }, view(location.hash).flat(2));
+    const next = h("main", { id: "main" }, view(location.hash));
     if (next.outerHTML === drawn) return;
     drawn = next.outerHTML;
     // The link that has the focus keeps it.
@@ -255,7 +412,7 @@ function draw() {
 
 window.addEventListener("hashchange", () => {
   draw();
-  if (/^(#(task\/.*|health|accounts))?$/.test(location.hash)) window.scrollTo(0, 0);
+  if ((!location.hash || VIEWS[location.hash] || location.hash.startsWith("#task/"))) window.scrollTo(0, 0);
 });
 setInterval(listen, 1000);
 connect();

@@ -429,26 +429,47 @@ fn over(task: &Value, old: Time) -> bool {
 
 /// Read when a page asks for one, and not followed.
 pub const TIMELINE: &str = "doc.state.timeline.v1";
+const THREAD: &str = "doc.state.thread.v2";
 
 /// The rows of a task's timeline, all its parts, in the hub's order. `key` is the task's
 /// key as in `doc.state.task.<key>`. `None`: there is none.
 pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, HubError> {
-    let part = async |name: String| -> Result<Option<Value>, HubError> {
-        let Some(doc) = hub.doc_get(&name).await? else {
+    parts(hub, TIMELINE, &format!("doc.state.timeline.{key}"), "rows").await
+}
+
+/// The reviews of a task's pull request with their findings, in the forge's order. Of the
+/// task's text the page is given these and the title, and no comment.
+pub async fn reviews(hub: &dyn Hub, key: &str) -> Result<Vec<Value>, HubError> {
+    let name = format!("doc.state.thread.{key}");
+    let reviews = parts(hub, THREAD, &name, "reviews").await?;
+    let shown = ["id", "at", "verdict", "body", "findings"];
+    Ok((reviews.iter().flatten())
+        .map(|r| pick(r, &shown))
+        .collect())
+}
+
+/// The list `field` of a document that can have several parts, over all of them.
+async fn parts(
+    hub: &dyn Hub,
+    contract: &str,
+    first: &str,
+    field: &str,
+) -> Result<Option<Vec<Value>>, HubError> {
+    let part = async |name: &str| -> Result<Option<Value>, HubError> {
+        let Some(doc) = hub.doc_get(name).await? else {
             return Ok(None);
         };
         if doc.value["withdrawn"] == true {
             return Ok(None);
         }
-        let read = read(TIMELINE, doc.value);
+        let read = read(contract, doc.value);
         read.map(Some)
             .map_err(|why| HubError::Invalid(format!("{name} is {why}")))
     };
-    let first = format!("doc.state.timeline.{key}");
-    let Some(mut head) = part(first.clone()).await? else {
+    let Some(mut head) = part(first).await? else {
         return Ok(None);
     };
-    let take = |v: &mut Value| match v["rows"].take() {
+    let take = |v: &mut Value| match v[field].take() {
         Value::Array(rows) => rows,
         _ => Vec::new(),
     };
@@ -456,9 +477,7 @@ pub async fn timeline(hub: &dyn Hub, key: &str) -> Result<Option<Vec<Value>>, Hu
     for n in 2..=head["parts"].as_u64().unwrap_or(1) {
         let name = format!("{first}.{n}");
         let missing = || HubError::Invalid(format!("{name} is missing"));
-        rows.append(&mut take(
-            &mut part(name.clone()).await?.ok_or_else(missing)?,
-        ));
+        rows.append(&mut take(&mut part(&name).await?.ok_or_else(missing)?));
     }
     Ok(Some(rows))
 }
