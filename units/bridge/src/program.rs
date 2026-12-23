@@ -44,12 +44,11 @@ impl command::Command for Program {
                 "stage the bridge again with install",
             ),
         });
-        checks.push(
-            match Contracts::open(std::slice::from_ref(&opts.contracts)) {
-                Ok(_) => Check::ok("contracts", "readable"),
-                Err(error) => Check::fail("contracts", error, "stage the contracts with install"),
-            },
-        );
+        let built = Contracts::built().and_then(|_| Senders::built());
+        checks.push(match built {
+            Ok(_) => Check::ok("contracts", "built into the program"),
+            Err(error) => Check::fail("contracts", error, "stage the bridge again with install"),
+        });
         checks.push(Programs::of(&opts).check());
         checks
     }
@@ -175,7 +174,7 @@ mod tests {
         let file = dir.join("host.toml");
         let text = format!(
             "[bridge]\nhost = 'one'\nroles = '{0}/roles'\ndata_dir = '{0}/data'\n\
-             contracts = '../../contracts'\n{more}",
+             contracts = '{0}/contracts'\n{more}",
             dir.display()
         );
         std::fs::write(&file, text).unwrap();

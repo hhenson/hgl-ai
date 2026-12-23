@@ -15,11 +15,8 @@ use std::{fs, path::Path};
 #[path = "support/examples.rs"]
 mod examples;
 
-fn lane(root: &Path, contracts: &Path) -> Lane {
-    let cfg = serde_json::from_value(
-        json!({"host":"test-a","root":root,"tree":"unused","contracts":contracts}),
-    )
-    .unwrap();
+fn lane(root: &Path) -> Lane {
+    let cfg = serde_json::from_value(json!({"host":"test-a","root":root,"tree":"unused"})).unwrap();
     Lane::with_method(cfg, hgl_ai_tester::cap::Method::Rlimit).unwrap()
 }
 fn builds_by_id() -> Fixtures {
@@ -79,7 +76,7 @@ fn asked_builds(c: &mut Contracts) -> Fixtures {
     all
 }
 async fn seed(h: &dyn Hub, root: &Path, c: &Contracts) -> Worker {
-    let lane = lane(root, &c.roots()[0]);
+    let lane = lane(root);
     let (docs, _) = c.examples("doc.tester.run.v1").unwrap();
     let gate = docs
         .iter()
@@ -169,7 +166,7 @@ async fn service() {
 async fn build_documents() {
     let e = examples::Examples::new();
     let dir = tempfile::tempdir().unwrap();
-    let lane = std::sync::Arc::new(lane(dir.path(), &e.roots()[0]));
+    let lane = std::sync::Arc::new(lane(dir.path()));
     contract::documents_with(
         &e.roots(),
         &e.manifest(),

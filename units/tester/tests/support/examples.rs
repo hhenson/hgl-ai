@@ -7,8 +7,8 @@ impl Examples {
         Self::write(dir.path());
         Self(dir)
     }
-    /// The contracts under `dir`, as a host's settings name them.
-    pub fn write(dir: &std::path::Path) {
+    /// The contracts under `dir`, for the player.
+    fn write(dir: &std::path::Path) {
         let files: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/examples.rs"));
         for (name, data) in files {
             let path = dir.join(name);

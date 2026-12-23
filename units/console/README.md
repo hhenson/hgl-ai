@@ -14,7 +14,8 @@ who signed in with a passkey.
 
 - **Now**, the first screen:
   - The status, from the documents alone: what moves and what landed on the last day with a
-    landing, by part; what waits and for what; what is next; what waits for a person.
+    landing, by part; what waits and for what; what is next; what waits for a person;
+    which services are silent.
   - The active tasks, each with its title, its place on the way (write, build, test, review,
     land), the step in words, the round from the second on, and since when. First those that
     wait for a person, then the nearest to landing. A hold or a question does not state the
@@ -45,7 +46,11 @@ who signed in with a passkey.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
   it usually takes, the step that runs and what was left out as not needed. Of the steps
   that it runs, how many are done (`total_steps`). One that waits has its place in the line
-  of its host and the reason. Then each service on each host, as it was last stated. Then
+  of its host and the reason. Then each service on each host: whether it runs, by its own
+  sign of life (`doc.<unit>.alive`), else as it was last stated. One whose sign is older
+  than three times its `every_s` is silent. The units are those with an identity in the
+  contracts that the console was built with. That a service runs does not say that its work
+  goes on. Then
   each machine: all figures of its last sample, and CPU, memory and disk use over the time
   that its document holds: of each named volume what is in use and how busy it was, else how
   busy the work root's was. A gap in a line is a time without a row. A machine whose last
@@ -76,10 +81,6 @@ Missing in the documents, asked for on hgl-ai#3825:
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
 - Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
-- How full the hub's store is. Doctor's `hub store` row has it (hgl-ai#3941), but no
-  document does, and doctor needs the hub's admin key.
-- `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
-  installed it, and `units` holds only that it started, without the time.
 
 ## Live
 

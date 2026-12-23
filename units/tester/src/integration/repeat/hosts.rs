@@ -61,8 +61,6 @@ impl Fleet {
     }
 
     fn worker(dir: &Path, host: &str, runs: &[(&str, Peer); 2]) -> Worker {
-        let contracts = dir.join("contracts");
-        Examples::write(&contracts);
         let peers: serde_json::Map<_, _> = runs
             .iter()
             .filter(|(name, _)| *name != host)
@@ -71,7 +69,7 @@ impl Fleet {
                 ((*name).to_owned(), row)
             })
             .collect();
-        let cfg = json!({"host":host,"root":dir,"contracts":contracts,"peers":peers});
+        let cfg = json!({"host":host,"root":dir,"peers":peers});
         let mut lane = Lane::new(serde_json::from_value(cfg).unwrap()).unwrap();
         lane.here = runs
             .iter()

@@ -13,6 +13,11 @@ use std::path::Path;
 pub(super) struct Senders(Option<Arc<Layout>>);
 
 impl Senders {
+    /// Of the hub.toml files that this program was built with.
+    pub fn built() -> std::result::Result<Self, String> {
+        Ok(Self(Some(Arc::new(Layout::built()?))))
+    }
+
     pub fn read(contracts: &Path) -> std::result::Result<Self, String> {
         Ok(Self(Some(Arc::new(Layout::read(contracts)?))))
     }
