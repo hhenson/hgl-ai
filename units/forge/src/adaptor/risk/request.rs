@@ -2,7 +2,7 @@
 //! holds who may send it. The answer is kept under the request's id
 //! until its `until`.
 use super::{Answered, Ask, HUB, Visit};
-use crate::adaptor::{Ingress, read::backoff, read::transient_lookup};
+use crate::adaptor::{Ingress, read::transient_lookup};
 use crate::fact::{digest, exact_commit};
 use hgl_ai_kit::{Hub, HubError, Message, Reply, Time};
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting
     let wanted = wanted(ingress, msg).map_err(Reply::refused)?;
     let key = format!("{REFRESHED}{}", msg.env.id);
     let own = bound(msg);
-    match saved(hub, &key, &own).await {
+    match saved(ingress, hub, &key, &own).await {
         Ok(None) => (),
         Ok(Some(reply)) => return Err(reply),
         Err(_) => return Err(Reply::refused(HUB)),
@@ -146,24 +146,29 @@ impl Waiting {
                     return reply;
                 }
                 Err(HubError::Conflict { .. }) => {
-                    return match saved(hub, &key, &own).await {
+                    return match saved(ingress, hub, &key, &own).await {
                         Ok(Some(first)) if first == reply.clone().repeated() => reply,
                         Ok(Some(first)) => first,
                         _ => Reply::refused(HUB),
                     };
                 }
-                Err(e) if transient_lookup(&e) => backoff(hub).await,
+                Err(e) if transient_lookup(&e) => ingress.risk.wait(hub).await,
                 Err(_) => return Reply::refused(HUB),
             }
         }
     }
 }
 
-async fn saved(hub: &dyn Hub, key: &str, own: &str) -> Result<Option<Reply>, HubError> {
+async fn saved(
+    ingress: &Ingress,
+    hub: &dyn Hub,
+    key: &str,
+    own: &str,
+) -> Result<Option<Reply>, HubError> {
     let doc = loop {
         match hub.doc_get(key).await {
             Ok(doc) => break doc,
-            Err(e) if transient_lookup(&e) => backoff(hub).await,
+            Err(e) if transient_lookup(&e) => ingress.risk.wait(hub).await,
             Err(e) => return Err(e),
         }
     };

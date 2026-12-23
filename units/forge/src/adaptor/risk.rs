@@ -2,14 +2,14 @@
 //! (contracts/forge/doc.forge.risk.v1). One worker makes every attempt: it
 //! writes `refreshing`, reads the forge, and commits what it read at that
 //! revision. The document is current only after that second write.
-use super::{ForgejoForge, Ingress, figures::Source, read::backoff, read::transient_lookup, ready};
+use super::{ForgejoForge, Ingress, figures::Source, read::pause, read::transient_lookup, ready};
 use crate::{MAX_JSON, invalid};
 use chrono::SecondsFormat;
 pub(super) use evidence::closes;
 use evidence::{Evidence, IssueRef, Seen, Visit};
 use hgl_ai_kit::hub::{nats::MAX_DOC_BYTES, new_id};
 use hgl_ai_kit::{Check, Hub, HubError, Revision, Time, key_token};
-use memory::{LIMIT, Memory, Sighting};
+use memory::{Memory, Sighting};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -25,7 +25,8 @@ pub(super) use request::{REFRESHED, REQUEST, Waiting, answer};
 const HUB: &str = "the hub could not be read or written";
 const PREFIX: &str = "doc.forge.risk.";
 // Both are the contract's: a result leaves this much for the next
-// `refreshing`, which names at most so many requests.
+// `refreshing`, which names at most so many requests. The figures can only be
+// smaller, so any document can still be marked `refreshing`.
 const ROOM: usize = 16 << 10;
 const MAX_ASKS: usize = 64;
 
@@ -74,6 +75,12 @@ struct Ask {
 }
 
 impl Ask {
+    /// Whether somebody still waits for the answer. An explicit `read` always counts.
+    fn waits(&self) -> bool {
+        let asker = self.asker.as_ref();
+        asker.is_none_or(|(_, _, reply)| !reply.is_closed())
+    }
+
     fn refuse(self, why: &'static str) {
         if let Some((_, _, reply)) = self.asker {
             // The asker may have stopped waiting.
@@ -100,6 +107,9 @@ struct Entry {
     /// The issues that the document names, or that the attempt found. An event
     /// that shows a label on one of them is remembered.
     known: BTreeSet<IssueRef>,
+    /// Labels that events showed during an attempt on issues that it had not
+    /// found. They stay until an attempt finds the issue or the whole set.
+    passed: BTreeSet<(IssueRef, String)>,
     trouble: Option<&'static str>,
 }
 
@@ -107,6 +117,24 @@ impl Entry {
     fn due(&self) -> bool {
         !self.causes.is_empty() || !self.asks.is_empty()
     }
+
+    // Drop the requests that nobody waits for. An attempt for one can have left
+    // the document `refreshing`, so another is made, with no priority.
+    fn expire(&mut self) {
+        let before = self.asks.len();
+        self.asks.retain(Ask::waits);
+        if self.asks.len() < before && !self.due() {
+            self.causes.insert(Cause::Reconcile);
+        }
+    }
+}
+
+/// A binding that is about to be saved, or whose save did not end well.
+struct Doubt {
+    /// The task before it.
+    old: Option<u64>,
+    /// Which try to save it this is.
+    turn: u64,
 }
 
 #[derive(Default)]
@@ -115,6 +143,9 @@ struct State {
     /// The issue of each pull request that has a verified binding, also of one
     /// that is closed and has no document.
     bound: BTreeMap<Target, u64>,
+    /// Those of `bound` that the hub may not have. Under no fence, the next
+    /// attempt asks the hub.
+    doubts: BTreeMap<Target, Doubt>,
     /// The issues that have an event on its way to the hub.
     coming: Vec<IssueRef>,
     order: u64,
@@ -172,6 +203,17 @@ impl Fence<'_> {
             keep(hub, target, sighting, Some(self.cause)).await?;
         }
         Ok(())
+    }
+
+    /// The hub has the binding that this fence is for. Without this, the next
+    /// attempt looks whether it has.
+    pub fn saved(self) {
+        let mut state = self.risk.state.lock().unwrap();
+        for target in &self.targets {
+            state.doubts.remove(target);
+        }
+        // The end of the fence takes the lock again.
+        drop(state);
     }
 }
 
@@ -352,6 +394,17 @@ impl Risk {
                     all.into_iter().collect()
                 }
             };
+            if !pull {
+                // An attempt that runs can still be about to find this issue.
+                let labels = names.iter().filter_map(Value::as_str);
+                let shown = labels.map(|label| (who.clone(), label.to_owned()));
+                let shown = shown.collect::<Vec<_>>();
+                for (target, entry) in &mut state.entries {
+                    if entry.running && !targets.contains(target) {
+                        entry.passed.extend(shown.iter().cloned());
+                    }
+                }
+            }
             let issue = (!pull).then_some(who);
             self.fence(&mut state, targets, issue, Cause::Event)
         };
@@ -370,32 +423,63 @@ impl Risk {
         issue: u64,
     ) -> Result<Option<Fence<'_>>, HubError> {
         let target = (repo.to_owned(), pr);
-        let (old, fence) = {
+        let fence = {
             let mut state = self.state.lock().unwrap();
             let old = state.bound.insert(target.clone(), issue);
-            if old == Some(issue) {
+            let earlier = state.doubts.remove(&target);
+            if old == Some(issue) && earlier.is_none() {
                 return Ok(None);
             }
-            let targets = vec![target.clone()];
-            (old, self.fence(&mut state, targets, None, Cause::Bound))
+            // After a try that did not end well, the next holds the document again.
+            let old = earlier.map_or(old, |doubt| doubt.old);
+            state.order += 1;
+            let turn = state.order;
+            state.doubts.insert(target.clone(), Doubt { old, turn });
+            self.fence(&mut state, vec![target], None, Cause::Bound)
         };
         let none = Sighting::shown(&IssueRef::new(repo, issue), &[]);
-        if let Err(e) = fence.write(hub, &none).await {
-            // It is not saved then, and the next try holds the document again.
-            let mut state = self.state.lock().unwrap();
-            match old {
-                Some(old) => _ = state.bound.insert(target, old),
-                None => _ = state.bound.remove(&target),
-            }
-            return Err(e);
-        }
+        fence.write(hub, &none).await?;
         Ok(Some(fence))
     }
 
-    /// The document names these issues, or the attempt that runs found them.
-    fn watch(&self, target: &Target, issues: &BTreeSet<IssueRef>) {
+    /// The issue of a binding that the hub may not have, and which try it is.
+    fn doubt(&self, target: &Target) -> Option<(u64, u64)> {
+        let state = self.state.lock().unwrap();
+        let doubt = state.doubts.get(target)?;
+        Some((*state.bound.get(target)?, doubt.turn))
+    }
+
+    /// What the hub says of that try. It says nothing of a later one.
+    fn reconcile(&self, target: &Target, turn: u64, saved: bool) {
         let mut state = self.state.lock().unwrap();
-        state.entry(target).known.extend(issues.iter().cloned());
+        let held = state.entries.get(target).is_some_and(|e| e.held > 0);
+        if held || state.doubts.get(target).is_none_or(|d| d.turn != turn) {
+            return;
+        }
+        let old = state.doubts.remove(target).and_then(|doubt| doubt.old);
+        if !saved {
+            match old {
+                Some(old) => _ = state.bound.insert(target.clone(), old),
+                None => _ = state.bound.remove(target),
+            }
+        }
+    }
+
+    /// The document names these issues, or the attempt that runs found them.
+    /// This gives the labels that events showed on them during the attempt.
+    fn watch(&self, target: &Target, issues: &BTreeSet<IssueRef>) -> BTreeSet<(IssueRef, String)> {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.entry(target);
+        entry.known.extend(issues.iter().cloned());
+        let passed = std::mem::take(&mut entry.passed).into_iter();
+        let (found, rest) = passed.partition(|(who, _)| issues.contains(who));
+        entry.passed = rest;
+        found
+    }
+
+    /// The wait before a call of the hub that failed is made again.
+    async fn wait(&self, hub: &dyn Hub) {
+        pause(hub, self.figures.now().0.hub_retry_s.into()).await;
     }
 
     /// Whether an event of it, or its binding, is on its way to the hub.
@@ -458,7 +542,8 @@ impl Risk {
 
     // A request does not wait for a retry, nor behind work nobody waits for.
     fn next(&self, now: Time) -> Next {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.entries.values_mut().for_each(Entry::expire);
         let first = |asked: bool| {
             state
                 .entries
@@ -495,13 +580,15 @@ impl Risk {
     }
 
     fn take(&self, target: &Target) -> Taken {
+        let most = self.figures.now().0.asks;
         let mut state = self.state.lock().unwrap();
         let task = state.bound.get(target).copied();
         let entry = state.entry(target);
         entry.running = true;
         entry.after = None;
         entry.touched.clear();
-        let count = entry.asks.len().min(MAX_ASKS);
+        entry.expire();
+        let count = entry.asks.len().min(most);
         let asks = entry.asks.drain(..count).collect::<Vec<_>>();
         let mut causes = std::mem::take(&mut entry.causes);
         causes.remove(&Cause::Asked);
@@ -579,10 +666,13 @@ impl Risk {
                 }
             }
             Outcome::Again => {
+                // Only a request that still waits is a cause of that kind.
+                causes.remove(&Cause::Asked);
                 entry.causes.extend(causes);
                 for ask in asks.into_iter().rev() {
                     entry.asks.push_front(ask);
                 }
+                entry.expire();
             }
             Outcome::Failed(why) => {
                 asks.into_iter().for_each(|ask| ask.refuse(why));
@@ -603,6 +693,7 @@ impl Risk {
         entry.subjects = subjects;
         if let Some(subjects) = &entry.subjects {
             entry.known.clone_from(subjects);
+            entry.passed.clear();
         }
         if old {
             entry.causes.insert(Cause::Event);
@@ -712,8 +803,8 @@ pub(super) async fn work(ingress: Arc<Ingress>) {
 }
 
 async fn run(ingress: &Ingress, target: &Target) {
-    let taken = ingress.risk.take(target);
-    let outcome = attempt(ingress, target, &taken).await;
+    let mut taken = ingress.risk.take(target);
+    let outcome = attempt(ingress, target, &mut taken).await;
     let now = ingress.hub.clock().now();
     ingress.risk.settle(target, taken, outcome, now);
 }
@@ -789,11 +880,22 @@ async fn begin(
     }
 }
 
-async fn attempt(ingress: &Ingress, target: &Target, taken: &Taken) -> Outcome {
+async fn attempt(ingress: &Ingress, target: &Target, taken: &mut Taken) -> Outcome {
     let hub = ingress.hub.as_ref();
     let Some(repo) = ingress.repos.values().find(|r| r.repo == target.0) else {
         return Outcome::Gone { waits_for: None };
     };
+    // The save of a binding failed, or its answer was lost. The hub knows.
+    while let Some((issue, turn)) = ingress.risk.doubt(target) {
+        if ingress.risk.held(target) {
+            return Outcome::Again;
+        }
+        let Ok(saved) = ready::is_bound(hub, repo, target.1, issue).await else {
+            return Outcome::Failed(HUB);
+        };
+        ingress.risk.reconcile(target, turn, saved);
+        taken.task = ingress.risk.task(&target.0, target.1);
+    }
     let Ok(mut begun) = begin(hub, target, &taken.causes, &taken.asks).await else {
         return Outcome::Failed(HUB);
     };
@@ -813,7 +915,7 @@ async fn attempt(ingress: &Ingress, target: &Target, taken: &Taken) -> Outcome {
         if !transient_lookup(&e) {
             return Outcome::Failed(HUB);
         }
-        backoff(hub).await;
+        ingress.risk.wait(hub).await;
     }
     outcome
 }
@@ -826,7 +928,8 @@ async fn result(
     begun: &mut Begun,
 ) -> Outcome {
     let hub = ingress.hub.as_ref();
-    let most = ingress.risk.figures.now().0.references;
+    let figures = ingress.risk.figures.now().0;
+    let most = figures.references;
     let read = evidence::read(ingress, repo, target, task, most, &mut begun.memory);
     let evidence = match read.await {
         Seen::Read(evidence) => evidence,
@@ -836,14 +939,27 @@ async fn result(
     };
     let mut read = evidence.value.clone();
     read["refresh"] = begun.refresh.clone();
-    let mut value = json!({"repo":target.0,"pr":target.1,"state":"read","read":read});
-    if !evidence.complete
-        && let Some(kept) = begun.complete.take()
-    {
-        value["kept"] = kept;
-    }
-    begun.memory.commit(&mut value);
-    if value.to_string().len() > LIMIT {
+    let value = loop {
+        let mut value = json!({"repo":target.0,"pr":target.1,"state":"read","read":read});
+        if read["complete"] != true
+            && let Some(kept) = &begun.complete
+        {
+            value["kept"] = kept.clone();
+        }
+        begun.memory.commit(&mut value, figures.result_bytes);
+        // A row that this write leaves out can be later than a removal that
+        // accounted for a label. Each turn makes one more history unknown.
+        let doubted = memory::doubted(&value);
+        if doubted.is_empty() {
+            break value;
+        }
+        for at in doubted {
+            read["subjects"][at]["transitions"] =
+                evidence::unknown("a removal can be older than a label that did not fit");
+        }
+        read["complete"] = json!(false);
+    };
+    if value.to_string().len() > figures.result_bytes {
         return Outcome::TooLarge(evidence);
     }
     // This attempt can have begun after the fence wrote its `refreshing`. A fence that
@@ -852,7 +968,7 @@ async fn result(
         return Outcome::Again;
     }
     // Where an event or a new task came meanwhile, the document has moved.
-    match commit(hub, &begun.name, value, begun.revision).await {
+    match commit(ingress, &begun.name, value, begun.revision).await {
         Ok(Some(revision)) => Outcome::Read {
             evidence,
             revision,
@@ -903,16 +1019,17 @@ async fn keep(
 // None: another write came first, so this result is discarded. A lost answer
 // can hide a commit, which the next write then finds.
 async fn commit(
-    hub: &dyn Hub,
+    ingress: &Ingress,
     name: &str,
     value: Value,
     revision: Revision,
 ) -> Result<Option<Revision>, HubError> {
+    let hub = ingress.hub.as_ref();
     loop {
         match hub.doc_update(name, value.clone(), revision).await {
             Ok(revision) => return Ok(Some(revision)),
             Err(HubError::Conflict { .. }) => break,
-            Err(e) if transient_lookup(&e) => backoff(hub).await,
+            Err(e) if transient_lookup(&e) => ingress.risk.wait(hub).await,
             Err(e) => return Err(e),
         }
     }

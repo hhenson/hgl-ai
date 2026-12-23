@@ -36,14 +36,15 @@ async fn timeline(repo: &ForgejoForge, api: &str, pr: u64) -> Result<Value, Stat
     .map_err(|_| UPSTREAM)
 }
 
-/// The last push record and the head that it names, if it names one. None:
-/// the timeline has no such record.
-pub(super) async fn latest_push(
-    repo: &ForgejoForge,
-    pr: u64,
-) -> Result<Option<(u64, Option<String>)>, StatusCode> {
+/// Every record that the forge shows of the pull request.
+pub(super) async fn records(repo: &ForgejoForge, pr: u64) -> Result<Value, StatusCode> {
     let api = repo.repo_api(&repo.repo).map_err(|_| UPSTREAM)?;
-    let rows = timeline(repo, &api, pr).await?;
+    timeline(repo, &api, pr).await
+}
+
+/// The last push of these records and the head that it names, if it names one.
+/// None: there is no such record.
+pub(super) fn latest_push(rows: &Value) -> Result<Option<(u64, Option<String>)>, StatusCode> {
     let mut latest = None;
     for row in rows.as_array().ok_or(UPSTREAM)? {
         if row["type"] != "pull_push" {

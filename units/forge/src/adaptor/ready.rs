@@ -1045,7 +1045,10 @@ async fn publish(
             .await
             .map_err(|_| hub_away())?;
     }
-    drop(binding);
+    // Where the save failed, the next attempt at the evidence asks the hub.
+    if let Some(binding) = binding {
+        binding.saved();
+    }
     let sync::Position {
         push: position,
         updates,
