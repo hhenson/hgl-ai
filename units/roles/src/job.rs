@@ -465,7 +465,8 @@ mod tests {
         let takes = |v: &Value| Job::parse(v).unwrap().takes_main();
         assert!(takes(&example("assign")));
         assert!(!takes(&example("round-end-alone")));
-        let failed = example("matched-build-failure");
+        let mut failed = example("matched-build-failure");
+        crate::service::sent(&mut failed["notes"][0]["note"]);
         assert!(takes(&failed));
         let mut news = failed.clone();
         news["notes"][0].as_object_mut().unwrap().remove("matched");
