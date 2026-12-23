@@ -26,7 +26,8 @@ type Names = Arc<BTreeSet<String>>;
 /// Read again at each use. A file that cannot be read leaves the last good names in force.
 #[derive(Default)]
 pub(super) struct Followed {
-    /// None: every repository is served.
+    /// Whether `landing_settings` is set. Without it every repository is served.
+    set: bool,
     file: Option<PathBuf>,
     last: Mutex<(Names, Option<String>)>,
 }
@@ -45,15 +46,18 @@ impl Followed {
         }
         let names = read(&file).map_err(wrong)?;
         Ok(Self {
+            set: true,
             file: Some(file),
             last: Mutex::new((names, None)),
         })
     }
 
+    /// As a file with these lines that does not change.
     #[cfg(test)]
     pub fn of(repos: &[&str]) -> Self {
         let names = repos.iter().map(|repo| (*repo).to_owned()).collect();
         Self {
+            set: true,
             file: None,
             last: Mutex::new((Arc::new(names), None)),
         }
@@ -80,7 +84,7 @@ impl Followed {
     }
 
     pub fn check(&self) -> Check {
-        if self.file.is_none() {
+        if !self.set {
             return Check::warn(
                 NAME,
                 "landing_settings is not set: every repository counts as served",

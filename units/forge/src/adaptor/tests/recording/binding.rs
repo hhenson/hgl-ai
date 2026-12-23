@@ -578,7 +578,9 @@ pub(super) fn following(repos: &[&str]) -> ready::Rows {
 fn table(rows: Vec<Value>) -> ready::Rows {
     let rows = rows.into_iter().map(serde_json::from_value);
     let rows = rows.collect::<std::result::Result<Vec<_>, _>>();
-    ready::Rows::new(Arc::new(rows.unwrap()), None)
+    // The landing settings are named, as an installed adaptor has them.
+    let served = followed::Followed::of(&[]);
+    ready::Rows::new(Arc::new(rows.unwrap()), None).following(served)
 }
 
 /// The bridge binds the task's worker on a host, unless it has a record.
