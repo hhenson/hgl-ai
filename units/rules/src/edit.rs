@@ -170,7 +170,7 @@ fn one_hold(doc: &mut Value, id: &str, value: &Value, deploy: bool) -> Result<()
 
 // Whole-section writes and reverts must never make a stale clear effective.
 fn restore(old: &Value, doc: &mut Value) -> Result<Vec<Value>> {
-    if old.get(KEY).is_none() && doc.get(KEY).is_none() {
+    if old.get(KEY) == doc.get(KEY) {
         return Ok(vec![]);
     }
     if let Some(v) = doc.get(KEY) {
@@ -224,6 +224,10 @@ fn write(doc: &mut Value, key: &str, value: &Value, deploy: bool) -> Result<()> 
         "use mix for worker assignments"
     );
     let Some(sub) = sub else {
+        // With no hold to clear, the section stays as it is, also in form.
+        if section == KEY && value.is_null() && holds(doc)?.holds.is_empty() {
+            return Ok(());
+        }
         replace(doc, section, value);
         return Ok(());
     };
