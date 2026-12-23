@@ -39,10 +39,11 @@ the command line.
    `receiver` has a key and a bucket but is no service. While v3 services run
    or are enabled, prepare, apply and verify pass only if the hub need not
    change.
-2. On macOS use the verified seat home and dormant launch jobs from #2663.
-   Supply only that host's private 0600 bridge credential. The Mac has no
-   operator key. Remote deploy agents are deferred until each agent has a
-   separately revocable issuance. Keep builder and tester on Linux alone.
+2. On macOS use the verified homes and dormant launch jobs from #2663. In
+   the seat home supply only that host's private 0600 bridge credential. The
+   Mac has no operator key. Remote deploy agents are deferred until each
+   agent has a separately revocable issuance. Builder and tester have a home
+   of their own, see "The build home of a Mac".
 3. Feed `install stage` a separate TOML table. Set `machine` to the result of
    `uname -n`, `user` to the service login, `host` to the assigned hub label
    and `endpoint` to the client URL. For each reviewed entry point supply
@@ -194,6 +195,49 @@ the command line.
    both installed settings. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
+
+## The build home of a Mac
+
+The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
+apart by their directories: `queue-builder` and `queue-tester` make a build
+home, `logins`, `queue-bridge` and `queue-deploy` a seat home. A home with
+directories of both is refused, and so is a host file of the other role.
+
+| | Seat home | Build home |
+| --- | --- | --- |
+| Services | `bridge.<host>` | `builder.<host>`, `tester.<host>` |
+| Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
+| Refused | builder, tester, `[contracts]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `tree.shared_places` |
+
+Run `install stage` and `doctor` as the build user, with its `HOME`.
+
+- **Not before #2680.** As long as the contracts give the builder and the tester
+  one identity for the whole fleet, stage refuses both here. They run on Linux.
+- Put `builder.<host>.cred` and `tester.<host>.cred` in `credentials/`, 0600.
+  No step of a build or a test can read them, nor `services/`.
+- Give both workers, their commands `cap`, `tree` and `checks`, `[tree]` and
+  `[contracts]` in one table. The tester also states its `includes`.
+- `[contracts]` has the absolute `path` of the contract tree of the workers'
+  build, and as `sha256` the digest of its list of files:
+
+  ```sh
+  cd contracts && find . -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
+  ```
+
+  Stage copies it to `contracts/<sha256>`, which the workers' settings name. A
+  newer build comes with its own tree and `replace = true`. The older tree
+  stays, and may be removed once no file in `services/` names it.
+- Stage makes the work roots `build` and `test`. It makes no other directory of
+  the bootstrap and changes no queue. A worker is not staged for the first time
+  or replaced while its queue holds a request, since launchd would start it.
+- The launchers take the Git directory from launchd's `PATH`. The toolchain
+  (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
+
+Doctor has a `toolchain` row and a `<worker> service` row. `inactive` with a
+warning is right after staging: the job is dormant and its queue is empty. Leave
+it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
+worker that runs also reports on its own settings. Its health on the hub is
+asked on the hub's host, where the operator's key is.
 
 ## First start beside v2
 

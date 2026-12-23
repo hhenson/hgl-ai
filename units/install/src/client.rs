@@ -1,10 +1,11 @@
 //! Adopt the account and paths prepared by the platform bootstrap. A
 //! reviewed entry point is an input, never a command line from the profile.
 mod launch;
+pub(crate) mod mac;
 use crate::{
     files,
     managed::Managed,
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, RealSystem, System, shell_quote},
 };
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
@@ -16,6 +17,7 @@ pub(crate) use launch::{
     INTERRUPT,
     fixtures::{install_workers, stage_workers},
 };
+pub(crate) use mac::Role;
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, openat, renameat_with, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -68,6 +70,8 @@ pub struct Stage {
     limits: Option<Limits>,
     /// The workers' forge user, from `install landing` alone.
     worker: Option<crate::worker::Worker>,
+    /// The contract tree of the workers' build, in a Mac's build home.
+    contracts: Option<Policy>,
 }
 /// Figures of the host that the owner can stage. Each command reads those in force.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -158,6 +162,9 @@ pub struct Settings {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<crate::worker::Worker>,
+    /// By worker, the digest of the contract tree that its settings name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    contracts: BTreeMap<String, String>,
     files: BTreeMap<String, launch::Pin>,
 }
 
@@ -219,6 +226,7 @@ pub struct Host {
     pub base: PathBuf,
     pub home: PathBuf,
     pub file: PathBuf,
+    pub role: Role,
     pub managed: Managed,
     _lock: files::DirectoryLock,
     previous: Option<String>,
@@ -326,6 +334,7 @@ pub fn verify_host(managed: &Managed, base: &Path, home: &Path, text: Option<&st
             .try_into()
             .map_err(|_| anyhow::anyhow!("invalid install record"))?;
         launch::verify(managed, base, home, &settings)?;
+        mac::verify_contracts(base, &settings)?;
     } else {
         let host = tables
             .get("bridge")
@@ -392,10 +401,14 @@ impl Host {
         };
         let root = managed.dir(&base)?;
         files::child_dir(&root, "bin", false)?;
-        files::child_dir(&root, "logins", false)?;
-        let (lock, file) = if mac {
+        let role = if mac {
             files::directory(&home, false)?;
-            files::child_dir(&root, "queue-bridge", false)?;
+            mac::adopt(&root)?
+        } else {
+            files::child_dir(&root, "logins", false)?;
+            Role::Hub
+        };
+        let (lock, file) = if mac {
             (root, home.join("host.toml"))
         } else {
             files::child_dir(&root, "bridge", false)?;
@@ -407,12 +420,16 @@ impl Host {
         let lock = files::DirectoryLock::acquire(lock).context("installation in progress")?;
         let previous = managed.read(&file)?;
         verify_host(&managed, &base, &home, previous.as_deref())?;
-        let tables = toml::from_str(previous.as_deref().unwrap_or_default())
+        let tables: toml::Table = toml::from_str(previous.as_deref().unwrap_or_default())
             .map_err(|_| anyhow::anyhow!("invalid host file"))?;
+        if let Some(settings) = tables.get("install") {
+            role.holds(&settings.clone().try_into()?)?;
+        }
         Ok(Self {
             base,
             home,
             file,
+            role,
             managed,
             _lock: lock,
             previous,
@@ -462,7 +479,7 @@ impl Host {
     /// A first admission rests on what the hub holds, so `stage` asks it
     /// before it changes anything. Every other profile needs no hub.
     pub async fn check_first(&self, s: &Stage) -> Result<()> {
-        if cfg!(target_os = "macos") {
+        if self.role != Role::Hub {
             return Ok(());
         }
         let settings = self.checked()?;
@@ -513,12 +530,14 @@ impl Host {
     // Kit readers see only their own table. Rebuild the bridge view on
     // every save, including logins installed before bridge staging.
     fn record(&self, tables: &mut toml::Table, settings: &Settings) -> Result<String> {
-        let bridge = tables
-            .entry("bridge".to_owned())
-            .or_insert_with(|| toml::Table::new().into())
-            .as_table_mut()
-            .context("invalid bridge settings")?;
-        bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
+        if self.role != Role::Build {
+            let bridge = tables
+                .entry("bridge".to_owned())
+                .or_insert_with(|| toml::Table::new().into())
+                .as_table_mut()
+                .context("invalid bridge settings")?;
+            bridge.insert("logins".into(), toml::Value::try_from(&settings.logins)?);
+        }
         tables.insert("install".into(), toml::Value::try_from(settings)?);
         let text = toml::to_string(tables)?;
         ensure!(
@@ -575,12 +594,25 @@ impl Host {
             &digest(&image(&path, true)?) == wanted,
             "program digest mismatch"
         );
-        Ok(Cmd::new(path.to_str().context("bad program path")?)
+        let mut cmd = Cmd::new(path.to_str().context("bad program path")?)
             .cwd(&self.home)
-            .env("PATH", service_path(&self.home))
+            .env("PATH", self.service_path())
             .env("HOME", self.home.display().to_string())
             .env("HGL_AI_HOST_FILE", self.file.display().to_string())
-            .bounded_output(1 << 20))
+            .bounded_output(1 << 20);
+        if self.role == Role::Build {
+            cmd = cmd.env("CARGO_HOME", self.home.join("cargo").display().to_string());
+        }
+        Ok(cmd)
+    }
+
+    /// Where the services of this home find their tools.
+    pub fn service_path(&self) -> String {
+        if self.role == Role::Build {
+            mac::service_path(&self.home)
+        } else {
+            service_path(&self.home)
+        }
     }
 
     pub fn credentials(&self) -> PathBuf {
@@ -712,7 +744,11 @@ impl Host {
 
     pub fn stage(&mut self, s: Stage) -> Result<()> {
         self.stage_with(s, |host, app| {
-            crate::components::stopped(&crate::components::read(host, &[app]), app)
+            if host.role == Role::Hub {
+                crate::components::stopped(&crate::components::read(host, &[app]), app)
+            } else {
+                mac::stopped(&RealSystem, host, app)
+            }
         })
     }
 
@@ -722,6 +758,17 @@ impl Host {
         s: Stage,
         stopped: impl Fn(&Host, &str) -> bool,
     ) -> Result<()> {
+        self.stage_on(&crate::hub::contracts()?, s, stopped)
+    }
+
+    /// `layout` says which services have an identity on each host.
+    pub(crate) fn stage_on(
+        &mut self,
+        layout: &hgl_ai_kit::testing::layout::Layout,
+        s: Stage,
+        stopped: impl Fn(&Host, &str) -> bool,
+    ) -> Result<()> {
+        self.role.inputs(&s)?;
         ensure!(
             is_host(&s.host)
                 && s.machine == identity("uname", "-n")?
@@ -754,7 +801,7 @@ impl Host {
         };
         let open = launch::settle(self, &mut settings)?;
         let prior = (self.tables.clone(), settings.clone());
-        if !cfg!(target_os = "macos") {
+        if self.role == Role::Hub {
             ensure!(
                 self.tables
                     .get("bridge")
@@ -786,7 +833,6 @@ impl Host {
             settings.worker = Some(worker);
         }
         self.managed.destination(&self.base.join("bin"))?;
-        let layout = crate::hub::contracts()?;
         let mut bundle = launch::Bundle::default();
         if let Some(tree) = &s.tree {
             if tree.shared_places {
@@ -809,13 +855,20 @@ impl Host {
                 "missing role tree settings"
             );
         }
+        let mut contracts = None;
+        if self.role == Role::Build {
+            mac::toolchain(self)?;
+            if let Some(given) = &s.contracts {
+                contracts = Some(mac::Contracts::check(self, given)?);
+            }
+        }
         for (name, policy) in &s.skills {
             bundle.skill(self, name, policy)?;
         }
         // Agents check these when their launchers are added below.
         bundle.manifests(self, &s.manifests)?;
         bundle.reconcile(self, &settings)?;
-        if !cfg!(target_os = "macos") {
+        if self.role == Role::Hub {
             bundle.operator(self, &s.endpoint)?;
         }
         for (role, input) in &s.program {
@@ -843,6 +896,7 @@ impl Host {
             );
             let service = account.is_some_and(|u| u.identity.is_some());
             let per_host = account.is_some_and(|u| u.per_host);
+            self.role.takes(name, service, per_host)?;
             let principal = if per_host {
                 format!("{name}.{}", s.host)
             } else {
@@ -852,12 +906,6 @@ impl Host {
                 *role == principal || (name == "deploy" && role == "deploy-agent"),
                 "role does not match manifest"
             );
-            if cfg!(target_os = "macos") && service {
-                ensure!(
-                    name == "bridge",
-                    "remote services including deploy agent need host-specific issuance"
-                );
-            }
             if crate::doctor::POLICY_READERS.contains(&name) {
                 // The lander owns this contract and provides it.
                 let reads = if name == "lander" {
@@ -883,7 +931,7 @@ impl Host {
                     crate::hub::APPLICATIONS.contains(&name),
                     "no staged launch definition"
                 );
-                if !cfg!(target_os = "macos") {
+                if self.role == Role::Hub {
                     let app = local_service(name, role);
                     crate::plan::check_app(
                         &self.home,
@@ -899,6 +947,14 @@ impl Host {
                     identity.clone()
                 };
                 self.credential(role, &identity)?;
+                if self.role == Role::Build {
+                    let tree = contracts.as_ref().context("missing contract tree")?;
+                    settings.contracts.insert(name.into(), tree.sha.clone());
+                    let work = self.base.join(launch::work_root(name));
+                    if !work.try_exists()? {
+                        self.managed.mkdir(&work)?;
+                    }
+                }
                 if name != "bridge" {
                     bundle.service(self, &s, role, name, input, &mut settings)?;
                 } else {
@@ -958,7 +1014,7 @@ impl Host {
             bundle.program(self.base.join("bin").join(role), input)?;
             settings.program.insert(role.clone(), input.sha256.clone());
         }
-        if cfg!(target_os = "macos") && settings.program.contains_key("bridge") {
+        if self.role == Role::Seat && settings.program.contains_key("bridge") {
             let bridge = self
                 .tables
                 .entry("bridge".to_string())
@@ -1002,13 +1058,30 @@ impl Host {
         // A restart half way would join the old program to the new settings.
         let [programs, tables] = ready.replaced(self);
         for app in &programs {
+            let how = if self.role == Role::Hub {
+                format!("systemctl --user stop hgl-v3-{app}.service")
+            } else {
+                format!("empty queue-{app} and stop the launchd job org.hgl-ai.v3.{app}")
+            };
             ensure!(
                 stopped(self, app),
-                "{app} is not seen stopped. Before its program is replaced: systemctl --user stop hgl-v3-{app}.service"
+                "{app} is not seen stopped. Before its program is replaced: {how}"
             );
+        }
+        // launchd starts a job that was asked for once its program is there.
+        if self.role == Role::Build {
+            for app in crate::requests::WORKERS {
+                ensure!(
+                    !ready.launches(self, app) || !mac::waits(self, app)?,
+                    "queue-{app} holds a request, so staging {app} would start it. Empty the queue first"
+                );
+            }
         }
         self.preflight(&settings)?;
         self.announce(prior, &ready)?;
+        if let Some(contracts) = contracts {
+            contracts.publish(self)?;
+        }
         ready.publish(self)?;
         self.save(&settings)?;
         for app in programs {

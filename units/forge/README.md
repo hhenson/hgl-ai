@@ -464,6 +464,18 @@ partial reads, discarded attempts and restarts:
   the set.
 - Labels are compared ignoring ASCII case only.
 
+Forgejo leaves a `null` row in a timeline where a comment that named the
+issue was deleted (#3455). It does so too for a record that it fails to load,
+also one of a label. A `null` row is passed over only if a second read has it
+in the same place, and `last` is then the greatest ID of the other rows, or a
+greater one read before. If the second read differs or fails, the history is
+unknown and gives no `last`. One lost label record clears nothing wrongly.
+Either the labels and the history disagree, and the transitions are unknown,
+or the label itself or its latest record still shows the truth. The risk that
+remains: a label can count as cleared by the owner when it is not, only where
+an addition and the later removal by somebody else are both lost, each in
+both reads.
+
 An incomplete result keeps the last complete one in `kept`. It is not
 repeated by itself: the next event, request or start reads again. If the
 PR or the hub cannot be read, the document stays `refreshing` and the
