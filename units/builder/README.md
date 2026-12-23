@@ -179,6 +179,11 @@ of the dependency fetch.
   its checkout, tree's shared clone, the pinned mirrors, the SDKs, a compiler
   cache seed, the lane's toolchains and the directories of `checks` and
   `sccache`. Unlike v2, a step cannot write its checkout.
+- On Linux the Cargo home is `cargo-home` in the checkout's build directory. The
+  builder makes it before the first step. The first build of a checkout downloads
+  its crates, and later ones reuse them. No two branches share it. A step cannot
+  read the account's Cargo home, except its `bin`, so the account's Cargo
+  settings and registry credentials do not apply.
 - The fetch of main runs in the shared clone and writes only that. It gets no
   grant of the checkout, but the account's settings for the checkout and its
   branch apply. A standalone repository is fetched in its checkout.
@@ -345,7 +350,7 @@ the same target kind go under `pack/variants/<index>/`.
 
 Run `sh ci/v3-gate.sh builder`. The integration feature uses real Git
 and child programs with the kit's hub in memory. The cap,
-checks and tree programs are fixtures. On Linux two tests build
+checks and tree programs are fixtures. On Linux some tests build
 `units/cap` from this tree and run under it. One test needs live JetStream.
 The two-instance tests use independent roots and simulated Linux and
 macOS execution platforms. They exercise both delivery orders, recovery

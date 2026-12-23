@@ -99,6 +99,20 @@ impl Lane {
         Ok(())
     }
 
+    /// The Cargo home of the steps in this checkout, in its own build directory. cap
+    /// grants no step the account's registry, and a home that two branches write
+    /// would carry one's sources into the other's build. A macOS step has the home
+    /// that its dependency fetch links.
+    pub(super) fn cargo_home(&self, ws: &Workspace) -> Result<Option<CargoPaths>> {
+        if self.exec.platform() != Platform::Linux {
+            return Ok(None);
+        }
+        let home = format!("{}/cargo-home", ws.build);
+        // cap opens each directory that it grants.
+        self.prepare_tree(&home, &ws.tmp)?;
+        Ok(Some(CargoPaths::Task { home: home.into() }))
+    }
+
     pub(super) fn checkout_dir(&self, result: &Value) -> Result<String> {
         let reported = field(result, "dir")?;
         if let Some(remote) = &self.cfg.remote {

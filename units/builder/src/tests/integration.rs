@@ -658,6 +658,7 @@ async fn tree_free_names_the_build_and_handles_replay_and_refusal() {
 pub(crate) struct LinkedFixture {
     _temp: tempfile::TempDir,
     pub root: std::path::PathBuf,
+    store: std::path::PathBuf,
     pub common: std::path::PathBuf,
     pub lane: Lane,
     pub head: String,
@@ -670,10 +671,15 @@ impl LinkedFixture {
     }
 
     pub async fn with_recipe(recipe: &str) -> Self {
+        Self::rooted("tree root: shared", recipe).await
+    }
+
+    /// `store` names tree's root.
+    async fn rooted(store: &str, recipe: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let origin = root.join("origin");
-        let store = root.join("tree root: shared");
+        let store = root.join(store);
         let common = store.join("clones/hgl-ai");
         fs::create_dir_all(origin.join("units/demo")).unwrap();
         fs::write(origin.join("units/demo/unit.toml"), "name='demo'\n").unwrap();
@@ -717,6 +723,7 @@ impl LinkedFixture {
         Self {
             _temp: temp,
             root,
+            store,
             common,
             lane,
             head,
@@ -728,7 +735,7 @@ impl LinkedFixture {
     // Git reads the backlinks and shares objects and remote-tracking refs.
     pub fn linked(&self, name: &str, dir: &str, head: &str) -> std::path::PathBuf {
         let common = &self.common;
-        let src = self.root.join("tree root: shared").join(dir).join("src");
+        let src = self.store.join(dir).join("src");
         let registration = common.join("worktrees").join(name);
         fs::create_dir_all(&registration).unwrap();
         fs::create_dir_all(&src).unwrap();
@@ -790,9 +797,19 @@ impl LinkedFixture {
     pub fn fetch_locks(&self) -> [std::path::PathBuf; 2] {
         [
             self.root.join("service/tree-fetch/hgl-ai.lock"),
-            self.root
-                .join("tree root: shared/clones/.locks/hgl-ai.lock"),
+            self.store.join("clones/.locks/hgl-ai.lock"),
         ]
+    }
+
+    /// Run every command under this tree's cap from here on. The upstream is a
+    /// directory, so a copy of it goes inside the fetch's one grant.
+    #[cfg(target_os = "linux")]
+    fn use_real_cap(&self) {
+        let (from, to) = (self.root.join("origin"), self.common.join("upstream"));
+        let [from, to] = [&from, &to].map(|p| p.to_str().unwrap());
+        git(&self.root, &["clone", "--quiet", "--bare", from, to]);
+        git(&self.common, &["remote", "set-url", "origin", to]);
+        fs::write(self.common.join("real-cap"), real_cap()).unwrap();
     }
 
     pub fn play(&self, command: &str, key: &str, src: &Path) {
@@ -1199,23 +1216,9 @@ denied 'cat "$common/../../../secret"'
         root, common, head, ..
     } = &fixture;
     fs::write(root.join("secret"), "private").unwrap();
-    // The upstream is a directory here, so keep it inside the fetch's one grant.
-    let upstream = common.join("upstream");
     let origin = root.join("origin");
     git(&origin, &["commit", "--allow-empty", "-m", "advance main"]);
-    git(
-        root,
-        &[
-            "clone",
-            "--quiet",
-            "--bare",
-            origin.to_str().unwrap(),
-            upstream.to_str().unwrap(),
-        ],
-    );
-    let url = upstream.to_str().unwrap();
-    git(common, &["remote", "set-url", "origin", url]);
-    fs::write(common.join("real-cap"), real_cap()).unwrap();
+    fixture.use_real_cap();
     let task = fixture.linked("task", ".tasks/hgl-ai#12", head);
     fixture.play("make", "host-a=hgl-ai=12", &task);
     let record = json!({"id":"20261218-163500-4c2a40","repo":"hgl-ai","issue":12,"head":head,
@@ -1249,6 +1252,125 @@ denied 'cat "$common/../../../secret"'
     let built = Path::new(&job.ws.build).join("out");
     assert_eq!(fs::read_to_string(built).unwrap(), "built\n");
     assert!(!task.join("units/demo/new").exists() && !common.join("new").exists());
+}
+
+/// A crate of a registry unpacks into the Cargo home. The account's is closed to a step,
+/// so each checkout has its own, for an ordinary build and for the lander's gate.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn real_cap_lets_a_step_build_a_registry_crate_in_its_own_cargo_home() {
+    // Cargo cannot build below a directory with a colon in its name.
+    let fixture = LinkedFixture::rooted(
+        "tree-root",
+        r#"repo='hgl-ai'
+unit='demo'
+[[step]]
+name='compile'
+run='cargo build --locked --offline'
+parser='cargo'
+"#,
+    )
+    .await;
+    let origin = fixture.root.join("origin");
+    let base = fixture.head.as_str();
+    git(&origin, &["switch", "--quiet", "-c", "candidate"]);
+    registry_crate(&origin.join("units/demo"));
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-m", "candidate"]);
+    let head = git(&origin, &["rev-parse", "HEAD"]);
+    git(&origin, &["switch", "--quiet", "main"]);
+    git(
+        &origin,
+        &["merge", "--quiet", "--no-ff", "-m", "gate", "candidate"],
+    );
+    let merged = git(&origin, &["rev-parse", "HEAD"]);
+    git(&fixture.common, &["fetch", "--quiet", "origin"]);
+    git(&origin, &["reset", "--quiet", "--hard", base]);
+    fixture.use_real_cap();
+    // As the service does before its first job: a lane can have a rustup home of its own.
+    fixture.lane.exec.take_over(&Default::default()).unwrap();
+
+    let mut homes = Vec::new();
+    for (purpose, issue, at) in [("iterate", 12, &head), ("gate", 13, &merged)] {
+        let src = fixture.linked(purpose, &format!(".tasks/hgl-ai#{issue}"), at);
+        fixture.play("make", &format!("host-a=hgl-ai={issue}"), &src);
+        let mut body = json!({"issue":issue,"repo":"hgl-ai","head":head,"unit":"demo",
+            "purpose":purpose});
+        if purpose == "gate" {
+            body["base"] = base.into();
+        }
+        let mut record = body.clone();
+        record["id"] = format!("20261223-070000-4c2a{issue}").into();
+        record["asked"] = json!({"request":{"env":{"about":{"issue":issue}},"body":body}});
+        let job = fixture
+            .lane
+            .prepare(&record, Value::Null, &Default::default())
+            .unwrap();
+        let summary = fixture
+            .lane
+            .execute_job(&job, &crate::exec::Cancel::default(), &mut |_| {})
+            .unwrap();
+        let log = Path::new(&summary.log_dir).join("compile.log");
+        assert_eq!(
+            summary.status,
+            crate::build::BuildStatus::Pass,
+            "{purpose}: {summary:?}\n{}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
+        let home = Path::new(&job.ws.build).join("cargo-home");
+        assert!(home.starts_with(src.parent().unwrap()));
+        assert!(home.join("registry/src").is_dir(), "{purpose}");
+        homes.push(home);
+    }
+    assert_ne!(homes[0], homes[1]);
+}
+
+/// Make `unit` a package with one dependency, from a registry in its own directory.
+#[cfg(target_os = "linux")]
+fn registry_crate(unit: &Path) {
+    use sha2::{Digest, Sha256};
+    let put = |path: &str, text: &str| {
+        let path = unit.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    let package = |name: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    };
+    put("dep-0.1.0/Cargo.toml", &package("dep"));
+    put("dep-0.1.0/src/lib.rs", "pub fn one() -> u8 { 1 }\n");
+    fs::create_dir(unit.join("registry")).unwrap();
+    let packed = Command::new("tar")
+        .args(["-czf", "registry/dep-0.1.0.crate", "dep-0.1.0"])
+        .current_dir(unit)
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    fs::remove_dir_all(unit.join("dep-0.1.0")).unwrap();
+    let sum = Sha256::digest(fs::read(unit.join("registry/dep-0.1.0.crate")).unwrap());
+    let sum = hex::encode(sum);
+    let row = json!({"name":"dep","vers":"0.1.0","deps":[],"features":{},"cksum":sum,
+        "yanked":false});
+    put("registry/index/3/d/dep", &format!("{row}\n"));
+    put(
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with = 'near'\n[source.near]\nlocal-registry = 'registry'\n",
+    );
+    put(
+        "Cargo.toml",
+        &format!("{}[dependencies]\ndep = \"0.1\"\n", package("demo")),
+    );
+    put("src/lib.rs", "pub fn two() -> u8 { dep::one() * 2 }\n");
+    put(
+        "Cargo.lock",
+        &format!(
+            "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"dep\",\n]\n\n[[package]]\nname = \"dep\"\n\
+             version = \"0.1.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+             checksum = \"{sum}\"\n"
+        ),
+    );
 }
 
 /// The account's configuration is in a home that cap grants no command. A fetch still
