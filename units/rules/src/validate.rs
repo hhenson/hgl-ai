@@ -112,6 +112,57 @@ async fn accounts(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Resul
     Ok(())
 }
 
+fn reserved(name: &Seat) -> bool {
+    name.is_reserved()
+        || ["builder-", "r-", "logs-"]
+            .iter()
+            .any(|p| name.as_str().starts_with(p))
+}
+
+/// The deputy's section (hgl-ai#3954), against the rows that it names. Without it there
+/// is no deputy. No row states a model's runtime, and a family does not tell it: so all
+/// accounts that the menu gives one model must be of one runtime.
+fn deputy(doc: &Value) -> Result<()> {
+    let Some(deputy) = doc.get("deputy") else {
+        return Ok(());
+    };
+    let name = deputy["name"].as_str().unwrap_or("deputy");
+    let seat = Seat::new(name).map_err(anyhow::Error::msg)?;
+    ensure!(!reserved(&seat), "deputy.name is reserved: {name}");
+    ensure!(
+        rows(&doc["seat"]).all(|row| row["name"] != name),
+        "deputy.name is another seat's: {name}"
+    );
+    let default = text(&deputy["default"]);
+    ensure!(
+        deputy["models"].get(default).is_some(),
+        "deputy.default is no row of deputy.models: {default}"
+    );
+    let mut runtimes = BTreeMap::new();
+    for (row, offer) in map(&deputy["models"]) {
+        let model = text(&offer["model"]);
+        ensure!(
+            doc["models"].get(model).is_some(),
+            "deputy.models.{row} names an unknown model: {model}"
+        );
+        for account in rows(&offer["accounts"]).map(text) {
+            let login = doc["accounts"].get(account).with_context(|| {
+                format!("deputy.models.{row} names an unknown account: {account}")
+            })?;
+            ensure!(
+                login["host"] == deputy["host"],
+                "deputy.models.{row} names an account that is not on the deputy's host: {account}"
+            );
+            let runtime = &login["runtime"];
+            ensure!(
+                *runtimes.entry(model).or_insert(runtime) == runtime,
+                "deputy.models.{row} names an account of another runtime for {model}: {account}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn bindings(doc: &Value) -> Result<()> {
     for (name, _) in map(&doc["models"]) {
         ensure!(hub::is_model(name), "invalid model name")
@@ -119,13 +170,7 @@ fn bindings(doc: &Value) -> Result<()> {
     let mut names = BTreeSet::new();
     for row in rows(&doc["seat"]) {
         let name = Seat::new(text(&row["name"])).map_err(anyhow::Error::msg)?;
-        ensure!(
-            !name.is_reserved()
-                && !["builder-", "r-", "logs-"]
-                    .iter()
-                    .any(|p| name.as_str().starts_with(p)),
-            "reserved seat"
-        );
+        ensure!(!reserved(&name), "reserved seat");
         ensure!(names.insert(name), "duplicate seat");
         ensure!(
             row["headless"] != true || row["role"] == "controller",
@@ -169,7 +214,7 @@ fn bindings(doc: &Value) -> Result<()> {
             }
         }
     }
-    Ok(())
+    deputy(doc)
 }
 
 /// A builder reads its figures by its host's name, so no builder uses another key.
