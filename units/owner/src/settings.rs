@@ -32,6 +32,9 @@ pub struct Tuning {
     pub quote_kib: u32,
     /// Seconds for which a command waits for the unit's answer.
     pub answer_wait_seconds: u32,
+    /// KiB of the terminal's words that the operator's machine keeps while they are not
+    /// recorded.
+    pub waiting_kib: u32,
 }
 
 impl Default for Tuning {
@@ -44,6 +47,7 @@ impl Default for Tuning {
             record_kib: 256,
             quote_kib: 256,
             answer_wait_seconds: 300,
+            waiting_kib: 4096,
         }
     }
 }
@@ -54,7 +58,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut u32,
 }
 
-const KEYS: [Key; 7] = [
+const KEYS: [Key; 8] = [
     Key {
         name: "messages_kept",
         range: 1..=500,
@@ -91,6 +95,12 @@ const KEYS: [Key; 7] = [
         name: "answer_wait_seconds",
         range: 5..=3600,
         slot: |t| &mut t.answer_wait_seconds,
+    },
+    Key {
+        name: "waiting_kib",
+        // One message is up to 1 MiB.
+        range: 1024..=65536,
+        slot: |t| &mut t.waiting_kib,
     },
 ];
 
@@ -154,6 +164,11 @@ impl Tuning {
 
     pub fn answer_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.answer_wait_seconds.into())
+    }
+
+    /// Bytes of the terminal's words that wait on the operator's machine at most.
+    pub fn waiting(&self) -> usize {
+        (self.waiting_kib as usize) << 10
     }
 
     fn shown(mut self) -> String {

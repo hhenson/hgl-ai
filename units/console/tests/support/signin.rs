@@ -16,7 +16,7 @@ use base64::Engine as _;
 use hgl_ai_console::{
     feed::Feed,
     settings::Live,
-    signin::{Auth, PAGE_KEY},
+    signin::{Auth, PAGE_KEY_HEADER},
     web::{self, App},
 };
 use hgl_ai_kit::{Hub, UtcClock, hub::memory::MemoryHub};
@@ -413,7 +413,7 @@ impl Browser {
     async fn ask(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
         let mut request = request.header("cookie", self.cookie_header());
         if let Some(key) = &self.key {
-            request = request.header(PAGE_KEY, key);
+            request = request.header(PAGE_KEY_HEADER, key);
         }
         self.keep(request.send().await.unwrap()).await
     }

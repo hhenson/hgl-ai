@@ -1807,6 +1807,84 @@ async fn loosening(player: &Player) -> Running {
         .unwrap()
 }
 
+/// A unit whose way `loosen` waits for `doc.sample.ready`, which says how it ends.
+struct Patient;
+
+#[async_trait::async_trait]
+impl Unit for Patient {
+    async fn way_or_later(
+        &self,
+        ctx: &Ctx,
+        _: &Message,
+        _: &hgl_ai_kit::Override,
+    ) -> Option<hgl_ai_kit::WayOutcome> {
+        let ready = ctx.hub.doc_get("doc.sample.ready").await.unwrap()?;
+        Some(match ready.value.as_str() {
+            Some(why) => hgl_ai_kit::WayOutcome::Refused(why.into()),
+            None => hgl_ai_kit::WayOutcome::Done(hgl_ai_kit::Changed::default()),
+        })
+    }
+}
+
+async fn patient(player: &Player) -> Running {
+    Service::new("sample", "v1", player.connect("sample"))
+        .boot(chrono::DateTime::UNIX_EPOCH, None)
+        .started(chrono::DateTime::UNIX_EPOCH)
+        .ways(&["loosen"])
+        .start(Patient)
+        .await
+        .unwrap()
+}
+
+/// PC-10: a unit's way that answers not yet has its claim, and no record and no reply; the
+/// requests after it are answered. It is asked again, also after a restart and once its
+/// `until` is over, until it is done or refused, which is recorded and answered once.
+#[tokio::test]
+async fn a_way_of_the_unit_that_answers_not_yet_is_asked_again() {
+    for refusal in [None, Some("too late now")] {
+        let mut player = Player::new(&contracts()).unwrap();
+        let hub = player.connect("sample");
+        let put_off = |s: &hgl_ai_kit::service::Status| s.deferred.iter().any(|d| d == "p1");
+        let body = json!({ "way": "loosen", "item": { "id": "m9" }, "reason": "r" });
+        let request = override_request("p1", "20261218T010000Z", body.clone());
+        let mut first = patient(&player).await;
+        player.hub.inject("req.sample.override", request);
+        first.wait(put_off).await;
+        let health = player.ask("sample", "health", json!({})).unwrap();
+        first.wait(|s| s.answered.contains(&health)).await;
+        let undecided = async |player: &Player| {
+            assert!(player.reply_last("p1").is_none());
+            assert!(records(player).is_empty());
+            let record = hub.doc_get("doc.sample.override.p1").await.unwrap();
+            assert!(record.is_none(), "{record:?}");
+            let claim = hub.doc_get("doc.sample.override-claim.p1").await.unwrap();
+            assert_eq!(claim.unwrap().value.get("refusal"), None);
+        };
+        undecided(&player).await;
+        first.stop().await.unwrap();
+        // Another process has it, two hours after its `until`: still not yet.
+        let mut second = patient(&player).await;
+        player.clock.advance(chrono::Duration::hours(3));
+        second.wait(put_off).await;
+        undecided(&player).await;
+        hub.doc_create("doc.sample.ready", json!(refusal))
+            .await
+            .unwrap();
+        player.clock.advance(chrono::Duration::seconds(31));
+        second.wait(|s| s.answered.iter().any(|a| a == "p1")).await;
+        let answer = refusal.map_or_else(Reply::done, Reply::refused);
+        assert_eq!(reply_of(&player.reply_last("p1").unwrap().body), answer);
+        let again = override_reply(&player, &mut second, "p1", body).await;
+        assert_eq!(again, answer.repeated());
+        let records = records(&player);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0].get("refusal"),
+            refusal.map(|r| json!(r)).as_ref()
+        );
+    }
+}
+
 /// PC-10: a run of an override that read no claim, held while another instance claims,
 /// does and records the same id, finds the record: it reads the claim again and answers
 /// what was done where the claim binds its request, and refuses it where the claim is of

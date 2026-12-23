@@ -161,6 +161,16 @@ pub trait Unit: Send + Sync + 'static {
     async fn way(&self, _ctx: &Ctx, _req: &Message, ov: &Override) -> WayOutcome {
         WayOutcome::Refused(format!("{} is not a way of this unit", ov.way))
     }
+
+    /// [`Self::way`], for a unit with a way that may have to wait: `None`, not yet. The
+    /// kit calls this one. After `None` it writes no record and sends no reply, and asks
+    /// again under the same request after [`Service::retry`], also once the request's
+    /// `until` is over and after a restart, until the way is done or refused. The
+    /// unit's other requests do not wait for it. Nothing else ends it: a way that
+    /// answers `None` says itself when it gives up.
+    async fn way_or_later(&self, ctx: &Ctx, req: &Message, ov: &Override) -> Option<WayOutcome> {
+        Some(self.way(ctx, req, ov).await)
+    }
 }
 
 /// What a running service has done, for a test to wait on. Each list keeps the last
@@ -180,7 +190,7 @@ pub struct Status {
     /// The place of each request settled: answered, passed on or unread.
     pub settled: Vec<Place>,
     /// The ids of the overrides asked again later: another instance or request took
-    /// them, or what they act on, first.
+    /// them, or what they act on, first; or the unit's own way answered not yet.
     pub deferred: Vec<String>,
 }
 
@@ -277,7 +287,7 @@ impl Service {
     }
 
     /// How long a stuck message waits before it is tried again, on the hub's clock; and
-    /// an override left for another instance.
+    /// an override left for another instance, or whose way answered not yet.
     pub fn retry(mut self, every: chrono::Duration) -> Self {
         self.retry = every;
         self
@@ -502,7 +512,7 @@ enum Begin {
     Term(Option<(Revision, Held)>),
 }
 
-/// Where a run of `skip` or `unskip` comes to.
+/// Where a run of a way comes to; a unit's own is `Out` or `Later`.
 enum Way {
     Out(WayOutcome),
     /// Refused on what the run read: written to the claim first.
@@ -1049,7 +1059,8 @@ impl<U: Unit> Runner<U> {
     /// the claim: each reads it before the item, and its first write to the item, or its
     /// refusal on what it read, goes through a put of the claim at that revision; one
     /// that finds the claim moved on starts over from it. `None`: not yet, as another
-    /// instance or request has what it acts on; it is asked again.
+    /// instance or request has what it acts on, or as the unit's way says; it is asked
+    /// again.
     async fn override_(&mut self, m: &Message, late: bool) -> Result<Option<Reply>> {
         // The envelope's id is checked as it is read: it is a key.
         let claim_name = self.claim_name(&m.env.id);
@@ -1140,7 +1151,8 @@ impl<U: Unit> Runner<U> {
                 (None, SKIP) => self.skip(&ov, &m.env.id, &at).await?,
                 (None, UNSKIP) => self.unskip(&ov, &m.env.id, &at).await?,
                 (None, w) if self.ways.iter().any(|own| own == w) => {
-                    Way::Out(self.unit.way(&self.ctx, m, &ov).await)
+                    let outcome = self.unit.way_or_later(&self.ctx, m, &ov).await;
+                    outcome.map_or(Way::Later, Way::Out)
                 }
                 (None, w) => Way::Out(WayOutcome::Refused(format!(
                     "{w} is not a way of {}",
