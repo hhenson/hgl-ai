@@ -109,12 +109,235 @@ fn a_path_is_judged_where_it_was_added_or_removed() {
 }
 
 #[test]
-fn the_change_that_adds_the_checks_unit_is_exempt() {
+fn a_change_that_adds_the_checks_manifest_again_is_not_exempt() {
     let repo = repo();
     repo.write("units/checks/Cargo.toml", "[package]\n");
     repo.write("contracts/checks/hub.toml", "x\n");
-    repo.write("ci/v3-gate.sh", "x\n");
+    assert_output(change(&repo, &["--base", "main"]), 3, &["one-area"]);
+}
+
+#[test]
+fn a_unit_with_the_name_of_another_target_is_refused() {
+    for name in ["kit", "contracts", "repository"] {
+        let repo = repo();
+        let file = format!("units/{name}/src/lib.rs");
+        repo.write(&file, "x\n");
+        assert_output(
+            change(&repo, &["--base", "main"]),
+            3,
+            &["unit-name", &file, "a reserved name"],
+        );
+    }
+}
+
+/// How a native caller reads a run (README.md, "The native selection"): the one target
+/// that it may run, or none. `units` are those that the caller's own policy serves.
+fn selected(run: &std::process::Output, units: &[&str]) -> Option<String> {
+    if run.status.code() != Some(0) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let areas: Vec<&str> = value["areas"]
+        .as_array()?
+        .iter()
+        .map(|area| area.as_str().unwrap())
+        .collect();
+    let served = |area: &&str| {
+        area.strip_prefix("units/")
+            .is_some_and(|unit| units.contains(&unit))
+    };
+    match areas.as_slice() {
+        [one] if ["kit", "contracts"].contains(one) || served(one) => Some((*one).to_owned()),
+        ["kit", locks @ ..] if !locks.is_empty() && locks.iter().all(served) => Some("kit".into()),
+        _ => None,
+    }
+}
+
+/// The tree of `head` as one commit on `onto`, which is what a native caller judges.
+fn project(repo: &Fixture, head: &str, onto: &str) {
+    let head = repo.rev(head);
+    repo.git(&["checkout", "-q", "--detach", onto]);
+    repo.git(&["read-tree", "-u", "--reset", &head]);
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "projected"]);
+}
+
+/// The selection of what is committed on `change`, projected onto `onto`.
+fn select(repo: &Fixture, onto: &str) -> Option<String> {
+    project(repo, "change", onto);
+    selected(
+        &repo.check("change", &["--json", "--base", onto]),
+        &["tree", "cap"],
+    )
+}
+
+#[test]
+fn a_native_caller_runs_one_served_target() {
+    // Each change by the files it writes, or removes where there is no text.
+    type Files<'a> = &'a [(&'a str, Option<&'a str>)];
+    let b = Some("b\n");
+    let cases: &[(Files, Option<&str>)] = &[
+        (&[("units/tree/src/lib.rs", b)], Some("units/tree")),
+        (&[("units/cap/src/lib.rs", None)], Some("units/cap")),
+        (&[("kit/src/lib.rs", b)], Some("kit")),
+        (&[("contracts/README.md", b)], Some("contracts")),
+        // An example alone is the contracts'.
+        (
+            &[(
+                "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
+                b,
+            )],
+            Some("contracts"),
+        ),
+        // The kit's dependencies with the units' locks, the one case of several areas.
+        (
+            &[
+                ("kit/Cargo.toml", b),
+                ("units/tree/Cargo.lock", b),
+                ("units/cap/Cargo.lock", b),
+            ],
+            Some("kit"),
+        ),
+        // No change, a path of the rest, and a unit that the caller does not serve.
+        (&[], None),
+        (&[("README.md", b)], None),
+        (&[("units/new/src/lib.rs", b)], None),
+        (&[("units/repository/src/lib.rs", b)], None),
+        // What does not go with the kit's dependencies.
+        (
+            &[
+                ("kit/Cargo.toml", b),
+                ("units/tree/Cargo.lock", b),
+                ("units/tree/src/lib.rs", b),
+            ],
+            None,
+        ),
+        (
+            &[("kit/Cargo.toml", b), ("units/ghost/Cargo.lock", b)],
+            None,
+        ),
+        (
+            &[("kit/Cargo.toml", b), ("units/cap/Cargo.lock", None)],
+            None,
+        ),
+        (
+            &[("kit/Cargo.toml", None), ("units/tree/Cargo.lock", b)],
+            None,
+        ),
+        // The recipe row passes and is no native work; one more file is refused.
+        (
+            &[
+                ("recipes/a.toml", b),
+                ("crates/build/tests/recipes.rs", b),
+                (
+                    "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
+                    b,
+                ),
+            ],
+            None,
+        ),
+        (&[("recipes/a.toml", b), ("units/tree/src/lib.rs", b)], None),
+        (
+            &[("units/checks/Cargo.toml", b), ("kit/src/lib.rs", b)],
+            None,
+        ),
+    ];
+    for (files, want) in cases {
+        let repo = repo();
+        for (path, text) in *files {
+            match text {
+                Some(text) => drop(repo.write(path, text)),
+                None => repo.git(&["rm", "-q", path]),
+            }
+        }
+        repo.commit();
+        assert_eq!(select(&repo, "main").as_deref(), *want, "{files:?}");
+    }
+}
+
+#[test]
+fn the_recipe_row_passes_and_one_more_file_does_not() {
+    let repo = repo();
+    repo.write("recipes/a.toml", "b\n");
+    repo.write("crates/build/tests/recipes.rs", "b\n");
+    repo.write(
+        "contracts/builder/file.builder.recipe.v1.examples/ok/x.json",
+        "b\n",
+    );
     assert_output(change(&repo, &["--base", "main"]), 0, &["change: pass"]);
+    repo.write("contracts/README.md", "b\n");
+    assert_output(change(&repo, &["--base", "main"]), 3, &["one-area"]);
+}
+
+#[test]
+fn a_rename_across_areas_selects_nothing_in_either_direction() {
+    for (old, new) in [
+        ("units/tree/src/lib.rs", "kit/src/moved.rs"),
+        ("kit/src/lib.rs", "units/tree/src/moved.rs"),
+    ] {
+        let repo = repo();
+        repo.git(&["mv", old, new]);
+        repo.commit();
+        assert_eq!(select(&repo, "main"), None, "{old} to {new}");
+        let run = repo.check("change", &["--json", "--base", "main"]);
+        let (stdout, _) = assert_output(run, 3, &["one-area"]);
+        let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(value["areas"], serde_json::json!(["kit", "units/tree"]));
+    }
+}
+
+/// Ready judges the head from where it left main, and the gate the merge tree on main as it
+/// is. A predecessor of another area is no part of either.
+#[test]
+fn the_base_that_is_given_decides_the_selection() {
+    let repo = repo();
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.commit();
+    repo.git(&["checkout", "-q", "main"]);
+    repo.write("kit/src/lib.rs", "main\n");
+    repo.commit();
+    let left = repo.rev("main~1");
+    assert_eq!(select(&repo, &left).as_deref(), Some("units/tree"));
+    // The head's own tree on the moved main takes main's change back.
+    assert_eq!(select(&repo, "main"), None);
+    repo.git(&["checkout", "-q", "change"]);
+    repo.git(&["merge", "-q", "-m", "Merge main", "main"]);
+    assert_eq!(select(&repo, "main").as_deref(), Some("units/tree"));
+
+    let repo = self::repo();
+    repo.pull_request(11, "main", &[("contracts/README.md", "b\n")]);
+    repo.git(&["checkout", "-q", "-B", "change", "pr-11"]);
+    repo.write("units/tree/src/lib.rs", "b\n");
+    repo.commit();
+    assert_eq!(select(&repo, "main"), None);
+    assert_eq!(select(&repo, "pr-11").as_deref(), Some("units/tree"));
+    // A base that cannot be read is no selection, and no other base takes its place.
+    let run = repo.check("change", &["--json", "--base", "missing"]);
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(selected(&run, &["tree"]), None);
+}
+
+/// The members of a batch may give the kit and a unit too, by commits that the head's
+/// author wrote. A caller that judges one commit of its own reads none of them.
+#[test]
+fn neither_a_commit_subject_nor_the_environment_replaces_the_diff() {
+    let repo = repo();
+    repo.pull_request(11, "main", &[("kit/src/lib.rs", "b\n")]);
+    repo.pull_request(12, "main", &[("units/tree/src/lib.rs", "b\n")]);
+    repo.merge_member(11);
+    repo.merge_member(12);
+    assert_output(
+        repo.check("change", &["--base", "main"]),
+        0,
+        &["change: pass"],
+    );
+    assert_eq!(select(&repo, "main"), None);
+    let run = repo
+        .command()
+        .args(["change", "--json", "--base", "main"])
+        .env("HGL_AI_CHANGED_ALL", "units/tree/src/lib.rs")
+        .output()
+        .unwrap();
+    assert_output(run, 3, &["one-area"]);
 }
 
 /// Three pull requests of one area each, merged on `change` as one batch.
@@ -303,7 +526,7 @@ fn a_member_that_does_not_merge_cleanly_is_refused() {
 }
 
 /// Each member keeps the rule even where the change as a whole does: another member may
-/// revert what it brought, or the whole may be exempt.
+/// revert what it brought. A member that adds the checks manifest exempts no other.
 #[test]
 fn a_member_that_crosses_areas_is_refused_where_the_whole_passes() {
     let repo = repo();

@@ -17,7 +17,36 @@ finding, 1 a run that could not judge. A finding may be advisory (`unprovided`,
 
 `one-area.tsv` lists paths that may change together across areas. A change under
 `recipes/` may include its pin tests and builder recipe examples. The `contracts`
-command still checks example compatibility.
+command still checks example compatibility. A change to `kit/Cargo.toml` or
+`kit/Cargo.lock` may refresh unit locks: each file is there before and after, and nothing
+else changes. No other change crosses areas, also not one that adds this unit's manifest.
+`unit-name` refuses the directories `units/kit`, `units/contracts` and
+`units/repository`: those names are targets that are no unit.
+
+## The native selection
+
+The builder and the lander take what to run from `checks change --json --base REV`: the
+exit and `result.areas` together (hgl-ai#2656). `areas` holds every area of the diff, a
+rename by both its paths and a deletion by its old one.
+
+| Exit | `areas` | Run |
+| --- | --- | --- |
+| 0 | one of `kit`, `contracts` or a served `units/<unit>` | that target |
+| 0 | `kit` and one or more served `units/<unit>` | `kit`: its dependencies with those units' locks |
+| 0 | none, any with `other`, or a unit that is not served | nothing |
+| 1, 3 or another | whatever it holds | nothing |
+
+- *Served* is the caller's own policy, read from trusted main. A unit that the change
+  removes, or that has no plan there, is not served. A unit or platform that a request
+  names must agree with the selection and never makes one.
+- Judge a checkout whose `HEAD` is one commit that the caller made: the exact tree, on the
+  exact base, with `--base` that base. For Ready it is the head's tree on its merge base
+  with main, for the gate the merge tree on main. The head's own commits may claim a batch
+  (below), which may also give `kit` with units. One commit of the caller's claims none.
+- A base that git cannot resolve is exit 1. Only a run with no `--base` looks for
+  `origin/main` and then `main`, so a native caller always gives one.
+
+## Batches
 
 A batch may cross areas where each member alone keeps `one-area` (`src/batch.rs`), and
 each member must keep it even where their sum does. Its commits prove it: from the tip to
