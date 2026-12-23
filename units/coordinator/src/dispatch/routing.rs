@@ -575,6 +575,7 @@ impl Dispatch {
             .filter(|_| !j.row.work.ended);
         let ready_at = candidate.as_ref().map(|c| c.ready_at);
         let visit = j.row.review.visit();
+        let reads = candidate.is_none() && j.row.review.awaits_read();
         let mut signoff = None;
         let mut review = None;
         let mut sendback = self.standing(hub, &j.row).await?;
@@ -783,6 +784,14 @@ impl Dispatch {
         ] {
             let reviewing = slot == Slot::Review;
             let old = j.row.routing.slot(slot).clone();
+            // What was asked for this head stands until the read is there. Else
+            // that read would ask the same again (#3738).
+            if reads
+                && slot != Slot::Sendback
+                && old.as_ref().is_some_and(|o| o.sent && j.row.visits(o))
+            {
+                continue;
+            }
             let same = match (&old, &want) {
                 (Some(o), Some(i)) => {
                     visit.as_ref().is_some_and(|v| v.holds(o.visit))

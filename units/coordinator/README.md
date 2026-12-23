@@ -160,6 +160,9 @@ Only the selected comparison keeps its paths. If a skipped push makes a
 supplement stale, the coordinator recovers the earlier comparison at its
 original EVT ID and place. If that event is unavailable, the review waits
 for a fresh comparison and the consumer continues.
+An edit drops the draft read until the next one. The comparison stands only if
+the edit states that the base did not change (`base_changed` false, #3738).
+Otherwise the review waits for a fresh comparison, which a new Ready brings.
 The coordinator publishes a wait as `not-acted`. It publishes a candidate as
 `applied` with its `tier`, and again when the tier at the head changes: the
 forge adaptor puts the tier label on the PR by it (#3382). `review_inputs` checks the saved facts against current rules
