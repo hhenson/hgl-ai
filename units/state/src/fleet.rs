@@ -30,6 +30,62 @@ fn own_tree(e: &Event) -> Option<String> {
 }
 
 type TreeKey = (String, Task, String, bool);
+type Login = (String, String);
+
+/// What a limited seat waits for. The arms of `waits` in doc.state.seat.v2
+/// refuse an `on` of `account`, so the detail names the account.
+/// The bridge can also stop a seat at a limit of the rules, below 100%, and its
+/// event does not say at which. So this states the reading's fullest window
+/// with its reset, and never that the wait ends there.
+fn account_wait(login: &Login, reading: Option<&Value>, model: &str, now: &str) -> String {
+    let name = match login.1.as_str() {
+        "" => "its account".to_owned(),
+        name => format!("account {name}"),
+    };
+    match reading.and_then(|v| fullest(v, model, now)) {
+        Some(window) => format!("{name}: {window}"),
+        None => name,
+    }
+}
+
+// Among equally full windows one with no known reset goes first, then the
+// latest reset. Stamps of one form order as text. A window whose reset has
+// passed is over.
+fn fullest(reading: &Value, model: &str, now: &str) -> Option<String> {
+    let open = |w: &&Value| {
+        (w["scope"] == "all" || w["scope"] == model)
+            && w["resets_at"].as_str().is_none_or(|at| at > now)
+    };
+    let spent: Vec<_> = rows(&reading["exhaustion"]).iter().filter(open).collect();
+    // A spent window outlives a newer figure of it.
+    let listed = |w: &&Value| {
+        spent
+            .iter()
+            .any(|e| e["scope"] == w["scope"] && e["window"] == w["window"])
+    };
+    let buckets = rows(&reading["buckets"]).iter().filter(open);
+    let (used, reset, w) = buckets
+        .filter(|w| !listed(w))
+        .map(|w| (w["used_pct"].as_f64().unwrap_or(100.0), w))
+        .chain(spent.iter().map(|&w| (100.0, w)))
+        .map(|(used, w)| (used, w["resets_at"].as_str(), w))
+        .max_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.is_none().cmp(&b.1.is_none()))
+                .then_with(|| a.1.cmp(&b.1))
+        })?;
+    let level = if used >= 100.0 {
+        "spent".to_owned()
+    } else {
+        format!("{used}% used")
+    };
+    let reset = match reset {
+        Some(at) => format!("resets at {at}"),
+        None => "reset not known".to_owned(),
+    };
+    let (scope, window) = (text(&w["scope"]), text(&w["window"]));
+    Some(format!("{scope} {window} is {level}, {reset}"))
+}
 
 pub(super) struct Binding {
     pub row: Value,
@@ -50,6 +106,10 @@ pub struct Fleet {
     tree_seats: BTreeMap<String, Value>,
     bindings: BTreeMap<String, Binding>,
     bridge_waits: BTreeMap<String, Value>,
+    // The last reading of each login, by host and login name.
+    logins: BTreeMap<Login, Value>,
+    // The seats that the bridge last called limited, with their login.
+    limited: BTreeMap<String, Login>,
     // Questions that the operator closed. A thread never opens again.
     pub(super) closed_asks: BTreeSet<String>,
     pub(super) requests: requests::Requests,
@@ -309,6 +369,7 @@ impl Fleet {
                     }
                 }
             }
+            "evt.bridge.account" => self.login(e, out),
             "evt.tester.run" if b["event"] == "started" => self.requests.started(e),
             "evt.builder.not_run"
             | "evt.tester.not_run"
@@ -419,6 +480,7 @@ impl Fleet {
             if b["phase"] == "started" {
                 remove(s, &["held"]);
                 self.bridge_waits.remove(&key);
+                self.limited.remove(&key);
                 self.active_turns.insert(key.clone(), text(&b["id"]).into());
                 s["turn"] = pick(b, &["started_at", "task", "runbook"]);
                 s["state"] = json!("busy");
@@ -444,8 +506,27 @@ impl Fleet {
             let wait = match state {
                 "held" => Some(json!({"on":"hold","since":e.at,"detail":b["held"]["reason"]})),
                 "waiting" => Some(json!({"on":"seat","since":e.at})),
+                "limited" => {
+                    let account = b["account"].as_str().or(b["binding"]["account"].as_str());
+                    let login = (
+                        text(&b["host"]).to_owned(),
+                        account.unwrap_or_default().to_owned(),
+                    );
+                    let reading = self.logins.get(&login);
+                    let detail = account_wait(&login, reading, text(&s["model"]), &e.stamp);
+                    // Each beat repeats the state. The wait began at the first.
+                    let since = self
+                        .limited
+                        .insert(key.clone(), login)
+                        .and_then(|_| self.bridge_waits.get(&key))
+                        .map_or_else(|| json!(e.at), |wait| wait["since"].clone());
+                    Some(json!({"on":"seat","since":since,"detail":detail}))
+                }
                 _ => None,
             };
+            if state != "limited" {
+                self.limited.remove(&key);
+            }
             if let Some(wait) = wait {
                 self.bridge_waits.insert(key.clone(), wait);
             } else {
@@ -481,6 +562,30 @@ impl Fleet {
                 emit(c, e, out);
             }
         }
+    }
+    // A reading can follow the seat's notice. It changes the wait's detail,
+    // never its start, and ends no wait: the bridge says when the seat may run.
+    fn login(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
+        // A login that is not signed in is stated without its host.
+        let host = e.b["host"]
+            .as_str()
+            .or_else(|| e.msg.env.sender.split_once('.').map(|(_, host)| host));
+        let Some(host) = host else { return };
+        let login = (host.to_owned(), text(&e.b["login"]).to_owned());
+        let reading = pick(e.b, &["buckets", "exhaustion"]);
+        for (key, _) in self.limited.iter().filter(|(_, l)| **l == login) {
+            let (Some(s), Some(wait)) = (self.seats.get_mut(key), self.bridge_waits.get_mut(key))
+            else {
+                continue;
+            };
+            let detail = account_wait(&login, Some(&reading), text(&s["model"]), &e.stamp);
+            if wait["detail"] != detail {
+                wait["detail"] = json!(detail);
+                project_wait(s, self.requests.visible(key), Some(&*wait));
+                emit(s, e, out);
+            }
+        }
+        self.logins.insert(login, reading);
     }
     fn result(&mut self, e: &Event, out: &mut BTreeMap<String, Value>) {
         let Ok(Some(request)) = &e.request else {
@@ -707,6 +812,15 @@ mod tests {
         assert!(!docs.contains_key(key));
         fold(&mut fleet, &mut docs, seat, 3);
         assert!(docs[key].get("waits").is_none());
+    }
+
+    // Its pattern alone would take any word. An arm of `waits` must match too.
+    #[test]
+    fn the_contract_refuses_a_wait_on_an_account() {
+        for (on, taken) in [("seat", true), ("account", false), ("allowance", false)] {
+            let wait = json!({"on":on,"since":"20261223T160100Z","detail":"account claude-b"});
+            assert_eq!(schema::field("doc.state.seat.v2", "waits", &wait), taken);
+        }
     }
 
     fn control_seat() -> Value {
