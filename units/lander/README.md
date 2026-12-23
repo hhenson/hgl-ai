@@ -64,14 +64,26 @@ or the older one for the same head that it joined. An ask that the hub delivers 
 a newer one keeps its place in the queue. If the newer one is for the same pull
 request, the older joins it, or is refused where it names another head or task.
 
+`doc.lander.dispatch.<repo>` holds the open asks. A request that no open entry needs
+moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
+it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
+`doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
+head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`. Each write moves at most 32 of
+each, so the document of an earlier lander gets smaller step by step (#3776).
+
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
-at its EVT place before the event is acknowledged. A place that was never
-delivered stays missing until `unskip` delivers it ([below](#a-loss)). An `unskip` of a
-message from an EVT that is gone is refused, and it stays aside. The copy
+at its EVT place before the event is acknowledged. No fact is
+dropped. The head names up to 16 pages. The next one moves them into the index, a tree of
+`doc.lander.evidence.index.<id>` with at most 256 rows each: the page of each fact under
+each subject, and what Forge told of each pull request. A start reads the head's pages, and
+a judgement the parts of the index and the pages with a fact of its change. A place that
+was never delivered stays missing until `unskip` delivers it ([below](#a-loss)). An
+`unskip` of a message from an EVT that is gone is refused, and it stays aside. The copy
 also keeps the time when the hub made `EVT`, saved before the first event is
 taken. It is compared at each start, before each event is taken, before each
-judgement and at each reading of the tail. A page or fact lost after it was saved
-stops the lander's start.
+judgement and at each reading of the tail. A page or fact lost after it was saved stops
+the lander's start while the head names its page. Later it is an error when it is read, as
+is a lost or changed part of the index: the changes that it concerns do not land.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
@@ -99,7 +111,7 @@ names the loss, and fails where point 3 does not hold: then nothing lands.
 
 **EVT made again.** The running lander takes none of the new events and ends with an
 error, for the host to start it again. The start keeps the old head whole as
-`doc.lander.evidence.before.<time>`, with its pages, and begins a new copy that names it.
+`doc.lander.evidence.before.<time>`, with its pages and index, and begins a new copy that names it.
 No old fact is judged and no old place is compared with a new one. A saved push is settled
 from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
 out too much: remove or renew the row. So does a drop that a lander from before #3257
@@ -281,7 +293,7 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 | `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
 | `figures.policy_id_bytes` | 80 | bytes of an id quoted from review rows that are refused, 16 to 16384 |
 | `figures.policy_error_bytes` | 512 | bytes of the decoder's error for review rows it cannot read, 16 to 16384 |
-| `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
+| `figures.page_bytes` | 131072 | size of an evidence page and of an index document, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
 health check `settings` shows the figures and hold labels in force and the length of each held
@@ -310,8 +322,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/land/queue.rs` supplies the fold, order and age of pending asks.
   The private dispatch document holds REQ order, the task binding, any
   active drop and the saved attempt under one kit lease (#2480). Only
-  fenced writes advance that state. Each accepted ID retains its fixed
-  envelope and body across settlement. A retry after acknowledgment can
+  fenced writes advance that state. Each accepted ID is kept across
+  settlement, with a digest of its fixed envelope and body. A retry after acknowledgment can
   have a new REQ place and still cannot renew or recreate the ask.
   Each save publishes the sorted queue without private state. A new
   holder replaces the public revision before serving, fencing delayed
@@ -467,8 +479,9 @@ both refs before the next holder reconciles the missed push.
   shows how long its branch has been at this visit.
 - A push that failed before a restart is counted as unknown, though its reason may
   have been shown.
-- Accepted IDs accumulate in the repository document. Bound its size
-  before live use without invalidating old request IDs.
+- The hub keeps the documents of each spent ask, pull request and dropped head, every
+  evidence page and the index. Their number grows, but no document does. An interrupted
+  write can leave parts of the index that nothing names.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
   show whether the approval was dismissed, superseded or deleted. Until
   #2960 and the forge publisher (#2392) supply the current decision on this
@@ -512,7 +525,7 @@ both refs before the next holder reconciles the missed push.
      set a place by hand.
 
   A range lost later stops only the changes that it can be about ([above](#a-loss)).
-  Lost evidence documents stop every landing, as the saved time of the bridge's stream is
-  lost with them. Evidence pages accumulate.
+  A lost evidence head stops every landing, as the saved time of the bridge's stream is
+  lost with it.
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

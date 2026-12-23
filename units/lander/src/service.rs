@@ -378,9 +378,10 @@ impl Lander {
             "no landing settings for this repository"
         );
         let (task, made) = {
-            let history = self.history.lock().await;
-            (history.task_of(repo, pr), history.made())
+            let mut history = self.history.lock().await;
+            (history.task_of(repo, pr).await, history.made())
         };
+        let task = task.context(NotNow("the lander cannot read its evidence"))?;
         if let Some(task) = task
             && task != about.issue.unwrap_or(pr)
         {
@@ -394,10 +395,10 @@ impl Lander {
             let journal = journal.context(NotNow("the lander cannot open its queue"))?;
             let result = async {
                 // Sent before its sender knew of the drop (#3384).
-                if msg.env.sender == "coordinator" && !journal.queue().accepted(msg) {
+                if msg.env.sender == "coordinator" && journal.taken(msg).await?.is_none() {
                     let head = about.head.as_deref().unwrap_or_default();
                     let task = about.issue.unwrap_or(pr);
-                    if let Some(after) = journal.dropped_at(pr, task, head, made) {
+                    if let Some(after) = journal.dropped_at(pr, task, head, made).await? {
                         let back = self.came_back((repo, pr, head), after).await?;
                         ensure!(back, DROPPED);
                     }
@@ -422,21 +423,23 @@ impl Lander {
             .await;
             // Saved, although its public view may be owed: the next round
             // publishes it. A refusal here would be about a queued ask.
-            if result.is_ok() || journal.queue().accepted(msg) {
-                // The public view can lag, so the reply names the entry (#3389).
-                let queue = journal.queue();
-                let entry = queue.entry_of(&msg.env.id).context("no accepted ask")?;
-                let mut value = json!({"request":entry});
-                if let Some(i) = queue.asks().iter().position(|a| a.request == entry) {
-                    value["place"] = json!(i + 1);
-                    value["of"] = json!(queue.asks().len());
+            let e = match (journal.taken(msg).await, result) {
+                (Ok(Some(entry)), _) => {
+                    // The public view can lag, so the reply names the entry (#3389).
+                    let queue = journal.queue();
+                    let mut value = json!({"request":entry});
+                    if let Some(i) = queue.asks().iter().position(|a| a.request == entry) {
+                        value["place"] = json!(i + 1);
+                        value["of"] = json!(queue.asks().len());
+                    }
+                    let mut reply = Reply::accepted();
+                    reply.value = Some(value);
+                    r.news.send_modify(|n| *n += 1);
+                    return Ok(reply);
                 }
-                let mut reply = Reply::accepted();
-                reply.value = Some(value);
-                r.news.send_modify(|n| *n += 1);
-                return Ok(reply);
-            }
-            let e = result.expect_err("not queued");
+                (Ok(None), Ok(())) => anyhow::bail!("no accepted ask"),
+                (_, Err(e)) | (Err(e), Ok(())) => e,
+            };
             if !lease_lost(&e) {
                 return Err(e);
             }
@@ -451,9 +454,10 @@ impl Lander {
     /// Whether the branch has left this head and come back since an EVT place.
     /// The asker can have read further than this lander has.
     async fn came_back(&self, change: (&str, u64, &str), after: u64) -> Result<bool> {
-        let (mut facts, through): (Vec<_>, _) = {
-            let history = self.history.lock().await;
-            (history.facts().cloned().collect(), history.through())
+        let (mut facts, through) = {
+            let mut history = self.history.lock().await;
+            let facts = history.of_pull(change.0, change.1).await?;
+            (facts, history.through())
         };
         let tail = self.hub.events_tail().await?;
         let pulls = ["evt.forge.pr".to_owned()];
@@ -748,7 +752,8 @@ impl Lander {
     /// Ask the receiver for the visit of each head that Forge has told of
     /// since the last look.
     async fn see(&self, seen: &mut Option<Visits>, repo: &str, remotes: &Remotes) -> Result<()> {
-        let pulls = visits::pulls(self.history.lock().await.facts(), repo);
+        let known = self.visits(seen, repo).await?.pulls();
+        let pulls = self.history.lock().await.told(repo, &known).await?;
         let known = self.visits(seen, repo).await?;
         if let Err(e) = known.forget(|pr| pulls.get(&pr) == Some(&None)).await {
             *seen = None;
@@ -849,9 +854,9 @@ impl Lander {
             None => None,
         };
         let (mut view, task) = {
-            let history = self.history.lock().await;
-            let view = history.view_past(target, issues, turns.as_ref());
-            (view, history.task_of(&ask.repo, ask.pr))
+            let mut history = self.history.lock().await;
+            let view = history.view_past(target, issues, turns.as_ref()).await?;
+            (view, history.task_of(&ask.repo, ask.pr).await?)
         };
         let mut judged = self.judge(lane, s, ask, asked, &view, task).await?;
         let body = judged.status(ask, place)?;
