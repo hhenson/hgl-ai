@@ -36,9 +36,9 @@ It only reads: no button, no route that writes, and no message sent for the page
   Of the task's thread the page is given the title and, for this, the reviews of the pull
   request; no comment and no issue text.
 - **Health**, `#health`. Each build and test run that has not ended: for how long, how long
-  it usually takes, the step that runs and what was left out as not needed. No count of
-  steps, since those left out are in it. Then each service on each host, as it was last
-  stated.
+  it usually takes, the step that runs and what was left out as not needed. Of the steps
+  that it runs, how many are done (`total_steps`). One that waits has its place in the line
+  of its host and the reason. Then each service on each host, as it was last stated.
 - **Accounts**, `#accounts`: each window of each account, how much is used, when it resets
   and when it is forecast to be spent.
 
@@ -61,8 +61,6 @@ Missing in the documents, asked for on hgl-ai#3825:
 - What a landing changed, in a sentence. Until then its issue's title (hgl-ai#3881).
   A fault without a priority in its title is not marked as fixed: no document of a landed
   task has the issue's labels, and no contract has a pull request's title.
-- `doc.builder.build` and `doc.tester.run`: the rows of `steps` while it runs. Until then
-  the step comes from the task's `progress`, and work without a task has none.
 - Whether the coordinator gives an account work now, and why not (hgl-ai#3904).
 - `doc.state.host`: whether a service runs now. Deploy looks at one once, after it has
   installed it, and `units` holds only that it started, without the time.
