@@ -288,7 +288,8 @@ A new session starts at `task-only`, with the task's thread in one text,
 read under the state's key tokens. Its parts must agree on task and fold. A
 worker or a topic waits while the text is not whole. A reviewer is given the
 thread and the notes before beside a saved session too: roles decides whether
-its round starts anew. A turn's
+its round starts anew. An author (`impl`) is given the thread beside a saved
+session, for the comments made since, and not the notes (#3795). A turn's
 family is the rules' `models.<model>.family`, and a model without a row takes
 no work. Only a topic binding that names no model takes its row's `family`. A
 binding that no turn could run under, such as a pin with a login, is neither
@@ -358,6 +359,15 @@ the note of a turn whose end a bind decided. A binding accepted at bind
 time is stated though the rules change; only a pin's host-alone rule is
 checked again. A restart drain answers stopped once each worker here is over, can
 run nothing, or has stated held.
+
+A bind with `again` for a cleared worker starts its next life, after its issue was
+opened again (#3785). A clearing not yet stated is stated first, and the notes
+here that came for the old life are dropped. The write takes away `cleared`,
+`cleared_by`, `ended`, `closing` and the old asks, and marks the new binding
+`again`; `bindings`, `voided` and `turns` stay. From that binding on is the life now
+(`bindings::life`): the first session is given no note, handoff or debt from
+before it, and a push pays none. Old copies of a session are still released, each
+by its host. Each life has a clearing event of its own.
 
 A clean end of a worker's turn on a note, so of no round end alone and no probe,
 carries `idle` where the worker has nothing open (#3641): the turn sent no role
