@@ -102,7 +102,8 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   v2's own code wrote and a passkey in software; not with the owner's.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
   refuses: not signed in, another page's request, or without the session's `csrf`. The page
-  has the token from `signedIn()` in `session.js`.
+  sends with `send(path, said)` of `session.js`, which adds the token, and hears by
+  `onSession(act)` when a sign-in is known or has ended.
 - **What is kept:** the passkeys and the cookie key in `dir`; the sessions on the hub as
   `doc.console.session.<hash>`, without what the cookie holds, so a restart keeps them.
 - **The login:** who can read or write `dir` as the service can sign in as anyone. So the

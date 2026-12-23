@@ -1,5 +1,5 @@
 import * as model from "./model.js";
-import { ask, canSignIn, signedIn } from "./session.js";
+import { ask, canSignIn, onSession, signedIn } from "./session.js";
 
 /** An element. Text goes in as text, so a document's content is never read as HTML. */
 function h(tag, attributes, ...children) {
@@ -586,7 +586,7 @@ document.addEventListener("click", (e) => {
   const id = e.target.dataset?.send;
   if (id) send(id);
 });
-document.addEventListener("session", draw);
+onSession(draw);
 for (const [name, on] of [["compositionstart", true], ["compositionend", false]]) {
   document.addEventListener(name, () => { composing = on; draw(); });
 }
