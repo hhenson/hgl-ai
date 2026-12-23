@@ -444,6 +444,7 @@ mod tests {
                 time: std::time::Duration::ZERO,
                 address_limit: false,
                 sockets: false,
+                sdks: vec![],
                 macos_debug: false,
             };
             self.states.attempt(&self.ws, &step, cancel)

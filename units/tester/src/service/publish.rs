@@ -102,6 +102,7 @@ pub(super) async fn settle(h: &dyn Hub, r: &Value) -> Result<()> {
         "asked",
         "about",
         "fingerprint",
+        "test_plan",
         "replacement",
         "replaced",
         "taking",

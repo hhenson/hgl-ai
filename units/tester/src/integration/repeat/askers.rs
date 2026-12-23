@@ -531,6 +531,65 @@ async fn an_event_for_another_task_starts_no_run() {
     server.abort();
 }
 
+/// Refused before there is a run, so the event's own id is free for a right one.
+#[tokio::test]
+async fn an_event_that_restates_its_build_wrongly_leaves_its_run_id_free() {
+    let e = Examples::new();
+    let mut p = Player::new(&e.roots()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (packed, server) = pack(&p).await;
+    let seat = worker_seat("impl", "demo");
+    let mut good = ready(&p, seat, "20261220-020100-ab0010", "ask-one", &packed).await;
+    let h = p.connect("builder");
+    let name = "doc.builder.build.20261220-020100-ab0010";
+    let mut doc = h.doc_get(name).await.unwrap().unwrap();
+    for v in [&mut good["body"], &mut doc.value] {
+        v["tree"] = "d".repeat(40).into();
+    }
+    h.doc_update(name, doc.value, doc.revision).await.unwrap();
+    let (w, mut service) = start(&p, &e, dir.path()).await;
+    let mut places = Vec::new();
+    for (at, v) in [
+        ("/body/tree", json!("c".repeat(40))),
+        ("/body/test_plan", json!([{"name":"unit"}])),
+        ("/env/about/head", json!("c".repeat(40))),
+    ] {
+        let mut wrong = good.clone();
+        let (parent, key) = at.rsplit_once('/').unwrap();
+        wrong.pointer_mut(parent).unwrap()[key] = v;
+        places.push(p.give_raw(BUILT, &wrong).unwrap());
+    }
+    places.push(p.give_raw(BUILT, &good).unwrap());
+    let last = places.last().unwrap();
+    let status = service
+        .wait(|s| s.handled.iter().any(|(at, _, _)| at == last) || s.stuck.is_some())
+        .await;
+    assert_eq!(status.stuck, None);
+    let of = |place: &Place| {
+        let mut all = status.handled.iter();
+        all.find(|(at, _, _)| at == place).unwrap().2.clone()
+    };
+    let refused = |why: &str| Handled::Refused(why.into());
+    assert_eq!(
+        places.iter().map(of).collect::<Vec<_>>(),
+        [
+            refused("build is of another tree"),
+            refused("build leaves out other steps than its event says"),
+            refused("build is for another commit of its task"),
+            Handled::Done
+        ]
+    );
+    w.drained().await;
+    assert!(events(&p, "evt.tester.not_run").is_empty());
+    let notes = events(&p, "note.test");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].body["status"], "pass");
+    assert_eq!(notes[0].body["tree"], good["body"]["tree"]);
+    service.stop().await.unwrap();
+    w.shutdown().await;
+    server.abort();
+}
+
 /// The first event is valid by its contract, and no try would ever take it.
 #[tokio::test]
 async fn an_event_with_a_seat_that_cannot_ask_holds_up_no_later_one() {

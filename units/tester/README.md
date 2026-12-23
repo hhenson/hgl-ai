@@ -193,6 +193,10 @@ A step has no named Unix socket on Linux. One with `sockets = true` in
 `tests.toml` gets them below its own `TMPDIR` and nowhere else: the tester
 passes that directory to cap as `--sockets` (hgl-ai#3463). It is for Linux;
 cap refuses the flag elsewhere, so such a step names its `platforms`.
+A step that needs `sdk:NAME` may read that SDK's directory from `[tester.sdk]` and
+not write it: the tester passes the directory to cap as `--readable`. `HGL_SDK_<NAME>`
+is set for every configured SDK. A step is not given one that it does not need, and can
+read it only where cap lets every step read, as below `/usr`.
 Packed runs use a directory per run under the tester root. Task runs
 share a parent keyed by repository and issue, separate from the rolling
 log store and from review and gate checkouts. Only the local log index
@@ -213,6 +217,8 @@ symlinks without following them.
 Run `cargo test --locked` for unit and contract tests. With
 `--features integration` the suite also runs the installed command and
 packed programs with the kit hub, a simulated builder and a cap double.
+On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
+profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
 including takeover. It uses no live JetStream.

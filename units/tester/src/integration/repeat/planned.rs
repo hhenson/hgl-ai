@@ -10,6 +10,7 @@ run='tests/check'
 parser='cargo'
 [[step]]
 name='docs'
+on=['main']
 run='tests/absent'
 [[step]]
 name='night'
@@ -91,6 +92,7 @@ async fn a_verdict_has_the_rows_of_its_builds_plan() {
         let verdict = &verdicts[0].body;
         assert_eq!(verdict["word"], "pass");
         assert_eq!(rows(verdict), plan);
+        assert!(verdict["test_plan"].is_null());
         assert_eq!(verdict["full"], full);
         assert_eq!(verdict["tests"]["passed"], passed);
         let errors = p.check_published(&manifest);
@@ -105,17 +107,36 @@ async fn a_verdict_has_the_rows_of_its_builds_plan() {
 async fn a_plan_that_cannot_be_followed_gives_a_reason_and_no_verdict() {
     let twice = json!([{"name":"unit"},{"name":"docs"},{"name":"night"},{"name":"unit"}]);
     let short = json!([{"name":"unit"},{"name":"docs"}]);
+    let whole = json!([{"name":"unit"},{"name":"docs"},{"name":"night"}]);
+    let night = json!([
+        {"name":"unit"},
+        {"name":"docs"},
+        {"name":"night","trigger_skip":"trigger-mismatch"},
+    ]);
+    let always = json!([
+        {"name":"unit","trigger_skip":"main-only"},
+        {"name":"docs"},
+        {"name":"night"},
+    ]);
     for (plan, recorded, why) in [
         (&twice, &twice, "names step unit twice"),
         (&short, &short, "has no row for step night"),
         // The event says that a path left out a step, and the record does not.
         (&by_path(), &short, "build leaves out other steps"),
+        // Nothing but the skip tells these apart: both runs would be full.
+        (&whole, &night, "build leaves out other steps"),
+        (&whole, &Value::Null, "build leaves out other steps"),
+        (&always, &always, "tests.toml gives it no `on`"),
     ] {
         let e = Examples::new();
         let mut p = Player::new(&e.roots()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let (built, server) = repository(&p, plan).await;
-        record(&p, &built, |doc| doc["test_plan"] = recorded.clone()).await;
+        record(&p, &built, |doc| match recorded {
+            Value::Null => drop(doc.as_object_mut().unwrap().remove("test_plan")),
+            plan => doc["test_plan"] = plan.clone(),
+        })
+        .await;
         let (w, mut service) = start(&p, &e, dir.path()).await;
         deliver(&mut p, &mut service, BUILT, &built).await;
         w.drained().await;
@@ -166,7 +187,7 @@ async fn a_plan_of_another_unit_or_without_its_comparison_is_not_run() {
     }
 }
 
-/// The run holds no copy of the plan, so each start reads the build's record.
+/// Each start reads the build's record again and checks it against the event's plan.
 #[tokio::test]
 async fn a_restart_and_a_retry_follow_the_same_plan() {
     for status in ["queued", "running"] {

@@ -258,22 +258,40 @@ fn a_plan_that_leaves_out_every_step_passes() {
     assert_eq!(s.status, BuildStatus::Pass);
     assert_eq!(statuses(&s), [StepStatus::Skipped; 3]);
 
-    // Also where only their `on` leaves them out, which fails a run by scope.
-    let s = run(&planned(json!([
-        {"name":"day","trigger_skip":"main-only"},
-        {"name":"night","trigger_skip":"trigger-mismatch"},
-        {"name":"last","trigger_skip":"main-only"},
-    ])));
+    // Also where only its `on` leaves out each, which fails a run by scope.
+    let mut build = planned(json!([{"name":"night","trigger_skip":"trigger-mismatch"}]));
+    build.recipe.steps.retain(|s| s.name == "night");
+    let s = run(&build);
     assert_eq!(s.status, BuildStatus::Pass);
+    assert_eq!(statuses(&s), [StepStatus::Skipped]);
+}
+
+#[test]
+fn a_plan_cannot_leave_out_a_step_without_triggers_by_its_trigger() {
+    let mut build = planned(json!([{"name":"day","trigger_skip":"main-only"}]));
+    build.recipe.steps.retain(|s| s.name == "day");
+    let s = run(&build);
+    assert_eq!(s.status, BuildStatus::NotRun);
+    assert!(s.steps.is_empty());
+    let reason = s.reason.unwrap();
+    assert!(
+        reason.contains("leaves out step day by its trigger"),
+        "{reason}"
+    );
 }
 
 #[test]
 fn a_step_that_needs_one_the_plan_left_out_is_not_run() {
-    for word in [
-        json!({"name":"day","selection":"unrelated"}),
-        json!({"name":"day","trigger_skip":"main-only"}),
+    for (word, on) in [
+        (json!({"name":"day","selection":"unrelated"}), None),
+        (
+            json!({"name":"day","trigger_skip":"main-only"}),
+            Some(vec![crate::recipe::StepTrigger::Main]),
+        ),
     ] {
-        let s = run(&planned(json!([word, {"name":"night"}, {"name":"last"}])));
+        let mut build = planned(json!([word, {"name":"night"}, {"name":"last"}]));
+        build.recipe.steps[0].on = on;
+        let s = run(&build);
         assert_eq!(s.status, BuildStatus::NotRun);
         assert_eq!(
             statuses(&s),

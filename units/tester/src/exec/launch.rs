@@ -20,13 +20,13 @@ impl Method {
             static METHOD: std::sync::OnceLock<Method> = std::sync::OnceLock::new();
             *METHOD.get_or_init(|| {
                 let out =
-                    Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
+                    cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()))
                         .args([
                             "1G",
                             "--time",
                             "10s",
                             "--profile",
-                            Profile::Test.name(),
+                            PROFILE,
                             "--",
                             "/usr/bin/true",
                         ])
@@ -149,28 +149,21 @@ type GateProbe = Box<dyn FnOnce(&std::process::Child) + Send>;
 #[cfg(all(test, feature = "integration"))]
 type ResultProbe = Arc<dyn Fn(&std::fs::File) + Send + Sync>;
 
-/// The profiles that this unit asks cap for. A launch takes only one of these, so the
-/// test that asks cap for each of them misses none (hgl-ai#3006).
-macro_rules! profiles {
-    ($($profile:ident = $name:literal),+) => {
-        #[derive(Clone, Copy)]
-        enum Profile {
-            $($profile),+
-        }
+/// The one profile that this unit asks cap for. `tests/cap.rs` asks the real cap for
+/// it (hgl-ai#3006).
+pub const PROFILE: &str = "test";
 
-        impl Profile {
-            #[cfg(all(test, feature = "integration", target_os = "linux"))]
-            const ALL: &[Profile] = &[$(Profile::$profile),+];
-
-            fn name(self) -> &'static str {
-                match self {
-                    $(Profile::$profile => $name),+
-                }
-            }
-        }
-    };
+/// The start of a cap command line. `program` is cap itself, or the `hgl-ai` that has it.
+fn cap_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    if Path::new(command.get_program())
+        .file_name()
+        .is_some_and(|p| p == "hgl-ai")
+    {
+        command.arg("cap");
+    }
+    command
 }
-profiles!(Test = "test", Fetch = "fetch", Source = "source");
 
 /// One command about to start, recorded or not.
 pub struct Launch {
@@ -185,9 +178,10 @@ pub struct Launch {
     fenced: Arc<std::sync::atomic::AtomicBool>,
     recorded: Option<(Held, Method)>,
     roots: Vec<PathBuf>,
+    /// Directories that the command may read and not write.
+    pub(super) readable: Vec<PathBuf>,
     /// The one directory below which the command may have named Unix sockets.
     pub(super) sockets: Option<PathBuf>,
-    profile: Profile,
     diagnostics: Option<PathBuf>,
     pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
@@ -277,14 +271,10 @@ impl Launcher {
             fenced: self.fenced.clone(),
             recorded,
             roots: writable.collect(),
+            readable: Vec::new(),
             sockets: None,
             diagnostics: None,
             registration: None,
-            profile: match what {
-                "fetch" | "toolchain" => Profile::Fetch,
-                "source" => Profile::Source,
-                _ => Profile::Test,
-            },
         })
     }
     /// A session around cap cannot prove anything about its inner command.
@@ -462,23 +452,17 @@ impl Launch {
         use std::io::Read;
         use std::os::unix::process::CommandExt;
         #[cfg(all(test, feature = "integration"))]
-        let mut command = Command::new(
+        let mut command = cap_command(
             std::env::var_os("HGL_AI_TEST_CAP")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new("tests/support/cap").canonicalize().unwrap()),
         );
         #[cfg(not(all(test, feature = "integration")))]
         let mut command =
-            Command::new(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
-        if Path::new(command.get_program())
-            .file_name()
-            .is_some_and(|p| p == "hgl-ai")
-        {
-            command.arg("cap");
-        }
+            cap_command(std::env::var_os("HGL_AI_CAP").unwrap_or_else(|| "cap".into()));
         command
             .arg(format!("{}B", spec.mem_bytes))
-            .args(["--profile", self.profile.name()]);
+            .args(["--profile", PROFILE]);
         if let Some(time) = spec.time {
             command
                 .arg("--time")
@@ -492,6 +476,9 @@ impl Launch {
         }
         for root in &self.roots {
             command.arg("--writable").arg(root);
+        }
+        for dir in &self.readable {
+            command.arg("--readable").arg(dir);
         }
         if let Some(dir) = &self.sockets {
             command.arg("--sockets").arg(dir);
@@ -1313,44 +1300,6 @@ mod tests {
         }
     }
 
-    /// hgl-ai#3006: this tree's cap, not the stand-in that takes any name.
-    #[cfg(all(feature = "integration", target_os = "linux"))]
-    #[test]
-    fn real_cap_accepts_every_profile_that_a_launch_can_name() {
-        // A build directory of its own, as the builder's test of this cap has: Cargo's
-        // settings for this test would rebuild shared dependencies (hgl-ai#3474), and
-        // `units/cli` also builds a program named `hgl-ai` (hgl-ai#3445).
-        let test = std::env::current_exe().unwrap();
-        let own = test.parent().unwrap().join("real-cap");
-        let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-            .args(["build", "--locked", "--bin", "hgl-ai"])
-            .args(["--manifest-path", "../cap/Cargo.toml"])
-            .env("CARGO_TARGET_DIR", &own)
-            .env("CARGO_BUILD_BUILD_DIR", &own)
-            .output()
-            .unwrap();
-        let why = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{why}");
-        let program = own.join("debug/hgl-ai");
-
-        let dir = tempfile::tempdir().unwrap();
-        let ask = |name: &str| {
-            Command::new(&program)
-                .args(["cap", "1G", "--profile", name, "--writable"])
-                .arg(dir.path())
-                .args(["--", "/usr/bin/true"])
-                .output()
-                .unwrap()
-        };
-        for profile in Profile::ALL {
-            let out = ask(profile.name());
-            let why = String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success(), "{}: {why}", profile.name());
-        }
-        // cap does judge the name: an unknown one is a usage error.
-        assert_eq!(ask("unknown").status.code(), Some(2));
-    }
-
     // Installed boundary probe. The ordinary gate plays cap from the unit fixture.
     #[cfg(feature = "integration")]
     #[test]
@@ -1365,17 +1314,11 @@ mod tests {
         let path = launch.recorded.as_ref().unwrap().0.evidence();
         let proof = std::fs::File::create_new(&path).unwrap();
         proof.lock().unwrap();
-        let mut command = Command::new(program);
-        if Path::new(command.get_program())
-            .file_name()
-            .is_some_and(|p| p == "hgl-ai")
-        {
-            command.arg("cap");
-        }
+        let mut command = cap_command(program);
         // The read holds the inner session until takeover. With no
         // nonce on the command, sweeping carriers cannot pass this.
         command
-            .args(["1G", "--profile", "test", "--writable"])
+            .args(["1G", "--profile", PROFILE, "--writable"])
             .arg(dir.path())
             .args([
                 "--",

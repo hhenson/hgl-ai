@@ -1,5 +1,6 @@
 //! Freeze selectors at admission. Result rows are never selectors for a retry.
 use crate::lane::{Lane, field};
+use crate::selection::PlanRow;
 use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{Hub, Message, clock::utc_stamp, hub::Seat};
 use serde_json::{Value, json};
@@ -63,6 +64,33 @@ pub fn check_plan(r: &Value, b: &Value) -> Result<()> {
         "the build's test plan leaves out a step by path, but the build names no compared commit"
     );
     Ok(())
+}
+
+/// The event and the record must leave out the same steps for the same reasons,
+/// or both have no plan. The run follows the record and holds the event's plan.
+pub fn same_plan(r: &Value, b: &Value) -> Result<()> {
+    let rows = |v| -> Result<Option<Vec<PlanRow>>> {
+        let Some(plan) = test_plan(r, v) else {
+            return Ok(None);
+        };
+        let mut rows: Vec<PlanRow> =
+            serde_json::from_value(plan.clone()).context("invalid test plan")?;
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Some(rows))
+    };
+    ensure!(
+        rows(r)? == rows(b)?,
+        "build leaves out other steps than its event says"
+    );
+    Ok(())
+}
+
+/// What a run takes from the plan of `b`, the build as its event states it.
+fn freeze_plan(r: &mut Value, b: &Value) {
+    r["full"] = full(r, b).into();
+    if let Some(plan) = test_plan(r, b) {
+        r["test_plan"] = plan.clone();
+    }
 }
 
 /// Whether nothing but its `on` leaves a step out of this run, as v2's
@@ -143,7 +171,7 @@ pub fn event(h: &dyn Hub, host: &str, id: &str, m: &Message, b: &Value) -> Resul
             r[k] = v.clone()
         }
     }
-    r["full"] = full(&r, b).into();
+    freeze_plan(&mut r, b);
     if let Some(a) = &m.env.about {
         r["about"] = json!(a)
     }
@@ -201,7 +229,7 @@ pub async fn request(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Value> {
             r[k] = v.clone()
         }
     }
-    r["full"] = full(&r, &b).into();
+    freeze_plan(&mut r, &b);
     selectors(&r)?;
     crate::asker::of(&r)?;
     Ok(r)
@@ -220,6 +248,7 @@ pub fn repeat(h: &dyn Hub, id: &str, old: &Value) -> Value {
         "build",
         "builder",
         "full",
+        "test_plan",
         "unit",
         "kind",
         "head",

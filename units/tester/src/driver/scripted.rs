@@ -668,6 +668,26 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
     );
 }
 
+#[test]
+fn a_step_may_read_the_sdks_that_it_needs_and_no_other() {
+    let build = Build::new(&[
+        ("plain", &[]),
+        ("one", &["sdk:hgraph-deps"]),
+        ("both", &["sdk:hgraph-deps", "sdk:hgraph-sdks"]),
+    ]);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        let want: &[&str] = match step.name.as_str() {
+            "plain" => &[],
+            "one" => &["hgraph-deps"],
+            _ => &["hgraph-deps", "hgraph-sdks"],
+        };
+        assert_eq!(step.sdks, want, "{}", step.name);
+        pass()
+    });
+    let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.status, BuildStatus::Pass);
+}
+
 thread_local! {
     static STOP_IN_PROBE: std::cell::Cell<Option<Cancel>> = const { std::cell::Cell::new(None) };
 }
