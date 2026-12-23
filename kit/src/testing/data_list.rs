@@ -30,3 +30,14 @@ pub fn list(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
     }
     Ok(files)
 }
+
+/// Whether a program carries this file of [`DATA`]: a schema, or a unit's `hub.toml`. The
+/// examples are for tests, which read them from the tree or a pack.
+#[allow(dead_code)] // `build.rs` alone asks.
+pub fn is_built_in(path: &str) -> bool {
+    path.strip_prefix("contracts/").is_some_and(|p| {
+        p.ends_with(".schema.json")
+            || p.strip_suffix("/hub.toml")
+                .is_some_and(|unit| !unit.contains('/'))
+    })
+}

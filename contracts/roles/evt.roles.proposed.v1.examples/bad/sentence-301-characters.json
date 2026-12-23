@@ -1,0 +1,31 @@
+{
+  "env": {
+    "id": "evt-3964-0013",
+    "kind": "evt.roles.proposed",
+    "v": 1,
+    "time": "20261223T160100Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "ask": "c-39640001"
+    },
+    "seat": "deputy",
+    "role": "deputy"
+  },
+  "body": {
+    "id": "prop-3964-sentence-301-characters",
+    "act": "task",
+    "request": {
+      "kind": "req.forge.write",
+      "body": {
+        "op": "create_issue",
+        "key": "deputy:prop-3964-task",
+        "first_attempt": "2026-12-23T16:01:00Z",
+        "repo": "demo",
+        "title": "The builder keeps its log after a restart",
+        "body": "The log of a build is gone after the builder restarts."
+      }
+    },
+    "sentence": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "note": "note-3964-0001"
+  }
+}

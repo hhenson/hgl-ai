@@ -19,6 +19,13 @@ pub(crate) struct History {
     pull: Option<Pull>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     others: BTreeMap<u64, Pull>,
+    // PRs of earlier lifetimes that were not opened again in this one, as far
+    // as is known. They count for nothing yet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    former: BTreeMap<u64, Pull>,
+    // Landings of those, by EVT place, until the PR's opening is known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    former_landings: BTreeMap<u64, Landing>,
     // Where a later PR that was followed before this one closed.
     #[serde(default)]
     followed_from: u64,
@@ -180,8 +187,8 @@ impl History {
         !self.landings.is_empty() || self.pulls().any(|p| p.merged.is_some())
     }
 
-    pub fn ready_after(&self) -> u64 {
-        self.pull.as_ref().map_or(0, |p| p.current().ready_after)
+    pub fn evidence_after(&self) -> u64 {
+        self.pull.as_ref().map_or(0, |p| p.current().evidence_after)
     }
 
     /// The open PR's current visit. Evidence and decisions for another one
@@ -193,7 +200,7 @@ impl History {
             pr: pull.number,
             head: current.head?.clone(),
             from: current.returned,
-            after: current.ready_after,
+            after: current.evidence_after,
         })
     }
 
@@ -230,6 +237,21 @@ impl History {
     pub fn first_before(&self, at: u64) -> impl Iterator<Item = u64> {
         let old = self.pulls().filter(move |p| p.first() < at);
         old.map(|p| p.number)
+    }
+
+    /// The PRs that merged, also those of earlier lifetimes.
+    pub fn merged(&self) -> impl Iterator<Item = u64> {
+        let all = self.pulls().chain(self.former.values());
+        all.filter(|p| p.merged.is_some()).map(|p| p.number)
+    }
+
+    /// These PRs, as the next lifetime starts with them.
+    pub fn retire<'a>(&mut self, old: &Self, numbers: impl Iterator<Item = &'a u64>) {
+        for &n in numbers {
+            let mut known = old.pulls().chain(old.former.values());
+            let known = known.find(|p| p.number == n);
+            self.former.insert(n, Pull::former(n, known));
+        }
     }
 
     pub fn knows(&self, pr: u64) -> bool {
@@ -295,6 +317,37 @@ impl History {
         pull.is_some_and(|p| p.after_close(o))
     }
 
+    /// Keep the landing of a PR of an earlier lifetime. Its opening in this
+    /// one can come later.
+    pub fn hold_former(&mut self, at: u64, l: Landing) {
+        self.former_landings.insert(at, l);
+    }
+
+    /// Take in an event of a PR of an earlier lifetime. Once it is known to
+    /// have opened again after `began`, the PR is the task's again, with all
+    /// that this lifetime has on it.
+    pub async fn returns(
+        &mut self,
+        hub: &dyn Hub,
+        o: &Observation,
+        began: u64,
+    ) -> anyhow::Result<Option<Pull>> {
+        let new = || Pull::former(o.number, None);
+        let pull = self.former.entry(o.number).or_insert_with(new);
+        pull.apply(hub, o).await?;
+        let Some(opened) = pull.returned(began) else {
+            return Ok(None);
+        };
+        for (at, l) in std::mem::take(&mut self.former_landings) {
+            if l.pr != Some(o.number) {
+                self.former_landings.insert(at, l);
+            } else if at > opened {
+                self.landings.insert(at, l);
+            }
+        }
+        Ok(self.former.remove(&o.number))
+    }
+
     // A closed PR that did not merge gives way to the task's next one.
     fn follow(&mut self) -> bool {
         if let Some(p) = &self.pull
@@ -324,7 +377,7 @@ impl History {
     fn unnamed_after(&self, pull: &Pull) -> u64 {
         self.others
             .range(..pull.number)
-            .filter_map(|(_, p)| p.gave_way(pull.first()))
+            .filter_map(|(_, p)| p.gave_way(pull.began()))
             .fold(self.followed_from, u64::max)
     }
 

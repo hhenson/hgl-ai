@@ -1,0 +1,19 @@
+{
+  "id": "evt-3983-0001",
+  "title": "The owner unit was rolled back on host-a",
+  "priority": "urgent",
+  "link": "https://console.example/deploy",
+  "source": {
+    "kind": "evt.deploy.rolled_back",
+    "id": "evt-3983-0001"
+  },
+  "state": "sent",
+  "channel": "ntfy",
+  "created_at": "20261223T160100Z",
+  "sent_at": "20261223T160800Z",
+  "wake": "note-3983-0002",
+  "said": {
+    "id": "evt-3983-0002",
+    "text": "The new version did not start; the old one runs. You need do nothing."
+  }
+}

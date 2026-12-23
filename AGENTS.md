@@ -13,8 +13,11 @@
   The recipe's `test-time` step holds the ratchet on real time and real processes
   in the unit tier (hgl-ai#1072): a new sleep, wall-clock read or process
   start in unit-tier tests needs a baseline entry, and a count never rises.
-- Tests wait on events: no new sleep, polling loop or time-out in any tier
-  (hgl-ai#1941). The `test-sleeps` step counts them; a count never rises.
+- Tests wait on events: no new sleep or polling loop in any tier, and no
+  time-out as the tested condition; a fixed time-out may only guard a hang
+  around an event wait (hgl-ai#1941, `docs/roles.md`). The `test-sleeps` step
+  (v3: the `test-sleeps` rule of `units/checks`) counts all three, hang guards
+  included; a count rises only by an `exception:` with its reason.
 - Farm code is Rust (hgl-ai#1444). Python, Ruby and Perl prototypes go in
   `scratch-prototypes/`; the `structure` recipe step refuses those files
   anywhere else, and any farm reference to that directory.

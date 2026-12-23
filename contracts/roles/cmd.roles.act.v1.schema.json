@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The arguments after the command's name."
+    },
+    "exit": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 255
+    }
+  },
+  "required": [
+    "args",
+    "exit"
+  ],
+  "description": "cmd.roles.act: `hgl-ai act ACT --thread ID --sentence TEXT [--replaces PROPOSAL] ... [--json]`, in the deputy's turn alone. New in v3 (hgl-ai#3964). It checks the act against the contract of the request that it would be, and sends evt.roles.proposed: a proposal, and nothing is done yet. `--sentence` is one plain sentence, which the owner's card shows. ACT and its arguments: `task --repo R --title T (--body TEXT | --body-file FILE)` files one, and `task --issue R#N (--body TEXT | --body-file FILE)` adds words to one; `pass --to SEAT --message ID`; `decision --line TEXT --message ID [--issue R#N] [--instead-of THREAD:ID]`; `priority --issue R#N [--off]`; `rule --key KEY (--value JSON | --value-file FILE | --remove)`; `way --id ID (--text TEXT --role ROLE... | --remove)`; `again (--build ID | --run ID)`; `end-run (--turn ID | --wait JSON)`; `land --pr R#N --head SHA`; `deploy --unit UNIT --version SHA`. `end-run` is the act `end_run`. A `--reason TEXT` goes into the request where that has one.",
+  "oneOf": [
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            0
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "description": "The proposal's id.",
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$"
+            },
+            "act": {
+              "description": "The act, as evt.roles.proposed has it.",
+              "type": "string",
+              "enum": [
+                "task",
+                "pass",
+                "decision",
+                "priority",
+                "rule",
+                "way",
+                "again",
+                "end_run",
+                "land",
+                "deploy"
+              ]
+            },
+            "state": {
+              "description": "It is a proposal: unit owner decides by the table.",
+              "const": "proposed"
+            },
+            "shows": {
+              "description": "What the owner's card would show under the sentence, from the request alone, as `shows` of a proposal in doc.owner.thread.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "id",
+            "act",
+            "state"
+          ]
+        }
+      },
+      "required": [
+        "result"
+      ]
+    },
+    {
+      "properties": {
+        "exit": {
+          "enum": [
+            1,
+            10
+          ]
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "error": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "minLength": 1,
+              "description": "A short stable reason, such as `in-use`."
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,160}$",
+              "description": "An id (v2 Event::check, as envelope.v1 id): one item, never a second."
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "description": "What went wrong, for a person and a reader."
+        }
+      }
+    }
+  ]
+}

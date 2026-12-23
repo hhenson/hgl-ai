@@ -336,3 +336,172 @@ async fn a_cut_offer_to_the_task_that_was_opened_again_records_its_refusal() {
     }
     assert!(late >= 1, "no cut between a refusal and its record");
 }
+
+/// The first lifetime's end, both openings, and a candidate of the same PR.
+fn same_pr(p: &Player, end: [Message; 2], issue_first: bool) -> [Message; 9] {
+    let [a, b] = end;
+    let mut labelled = event("forge/evt.forge.issue.v1.examples/ok/labelled", 135);
+    labelled.env.about.as_mut().unwrap().repo = Some("demo".into());
+    labelled.body["number"] = json!(12);
+    labelled.body["names"][2] = json!("risk:sensitive");
+    let mut wrote = writer(136);
+    wrote.body["family"] = json!("gpt");
+    let mut opened = [
+        issue(130, "issue-opened"),
+        pr(131, "opened-with-files", HEAD, Some(12)),
+    ];
+    if !issue_first {
+        opened.reverse();
+    }
+    let [c, d] = opened;
+    store(
+        p,
+        [
+            a,
+            b,
+            c,
+            d,
+            pr(132, "read", HEAD, Some(12)),
+            pr(133, "unlabelled", HEAD, None),
+            labelled,
+            wrote,
+            ready(137, HEAD, Some(40)),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn an_old_pr_opened_after_its_issue_is_the_tasks_again() {
+    // In order, or with the issue's opening, the PR's, its read or the Ready
+    // delivered last.
+    for late in [None, Some(2), Some(3), Some(4), Some(8)] {
+        let (mut p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let events = same_pr(&p, closure(), true);
+        fold(&p, &events[6]).await;
+        let order = late.map_or_else(|| events.iter().collect(), |n| delayed(&events, n));
+        for m in order {
+            play(&ctx, m).await;
+        }
+        for m in &events {
+            play(&ctx, m).await;
+        }
+        assert!(!ended(&ctx).await, "{late:?}");
+        let row = one(&ctx).await;
+        assert_eq!(row.pr, Some(40), "{late:?}");
+        let ready_at = row.choice.map(|c| c.ready_at);
+        assert_eq!(ready_at, Ok(events[8].place.seq), "{late:?}");
+        assert_eq!(decisions(&p, "closed").len(), 1, "{late:?}");
+        // Its landing ends this lifetime, too.
+        play(&ctx, &landed(200, Some(12), Some(40))).await;
+        assert!(ended(&ctx).await, "{late:?}");
+        assert_eq!(decisions(&p, "landed").len(), 1, "{late:?}");
+        assert!(answering.findings().is_empty());
+        assert_eq!(p.check_published(&unit), Vec::<String>::new());
+    }
+}
+
+/// EVT does not have these when the lifetime begins, so none is read again.
+#[tokio::test]
+async fn what_comes_before_an_old_prs_opening_is_kept_for_it() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+    play(&ctx, &issue(21, "issue-closed")).await;
+    play(&ctx, &issue(30, "issue-opened")).await;
+    labels(&p, &ctx, 31, "demo", 12, "sensitive").await;
+    let mut wrote = writer(36);
+    wrote.body["family"] = json!("gpt");
+    for m in [
+        wrote,
+        ready(35, HEAD, Some(40)),
+        pr(34, "unlabelled", HEAD, None),
+        pr(33, "read", HEAD, Some(12)),
+    ] {
+        play(&ctx, &m).await;
+    }
+    assert_eq!(one(&ctx).await.pr, None);
+    play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+    let row = one(&ctx).await;
+    assert_eq!(row.pr, Some(40));
+    assert_eq!(row.choice.map(|c| c.ready_at), Ok(35));
+    assert!(answering.findings().is_empty());
+}
+
+#[tokio::test]
+async fn an_old_pr_opened_before_its_issue_must_open_after_it() {
+    // In order, or with the PR's opening or the issue's delivered last.
+    for late in [None, Some(2), Some(3)] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        let events = same_pr(&p, closure(), false);
+        fold(&p, &events[6]).await;
+        let order = late.map_or_else(|| events.iter().collect(), |n| delayed(&events, n));
+        for m in order {
+            play(&ctx, m).await;
+        }
+        // The forge states a Ready's supplement as an opening. The PR was
+        // open already, so it is none.
+        play(&ctx, &pr(190, "opened-with-files", HEAD, Some(12))).await;
+        let row = one(&ctx).await;
+        assert_eq!(row.pr, None, "{late:?}");
+        assert!(row.choice.is_err(), "{late:?}");
+        play(&ctx, &pull(200, 40, "pull-request-closed")).await;
+        play(&ctx, &pr(201, "opened", HEAD, None)).await;
+        let row = one(&ctx).await;
+        assert_eq!(row.pr, Some(40), "{late:?}");
+        // The Ready came before this opening.
+        let why = row.choice.unwrap_err();
+        assert!(why.contains("waiting for Ready"), "{late:?}: {why}");
+        // The next one counts, though its supplement comes after it.
+        for m in [
+            ready(202, HEAD, Some(40)),
+            pr(203, "opened-with-files", HEAD, Some(12)),
+            pr(204, "read", HEAD, Some(12)),
+            pr(205, "unlabelled", HEAD, None),
+        ] {
+            play(&ctx, &m).await;
+        }
+        let ready_at = one(&ctx).await.choice.map(|c| c.ready_at);
+        assert_eq!(ready_at, Ok(202), "{late:?}");
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_landing_before_an_old_prs_opening_is_kept_for_it() {
+    for merge in [true, false] {
+        let (p, unit, ctx, _) = setup_route(19, true, false).await;
+        let answering = p.answer_requests(&unit).await;
+        play(&ctx, &pull(20, 40, "pull-request-closed")).await;
+        play(&ctx, &issue(21, "issue-closed")).await;
+        play(&ctx, &issue(30, "issue-opened")).await;
+        play(&ctx, &landed(40, Some(12), Some(40))).await;
+        if merge {
+            play(&ctx, &pull(39, 40, "pull-request-merged")).await;
+        }
+        assert!(!ended(&ctx).await, "{merge}");
+        assert!(told(&p, "note.landed").is_empty(), "{merge}");
+        play(&ctx, &pr(32, "opened-with-files", HEAD, Some(12))).await;
+        assert!(ended(&ctx).await, "{merge}");
+        let end = decisions(&p, "landed");
+        assert_eq!((end.len(), &end[0].body["trigger"]), (1, &json!(40)));
+        assert!(answering.findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_old_pr_that_landed_does_not_come_back() {
+    let (p, unit, ctx, _) = setup_route(19, true, false).await;
+    let answering = p.answer_requests(&unit).await;
+    let events = same_pr(&p, landing(), true);
+    fold(&p, &events[6]).await;
+    for m in &events {
+        play(&ctx, m).await;
+    }
+    assert!(!ended(&ctx).await);
+    let row = one(&ctx).await;
+    assert_eq!(row.pr, None);
+    assert!(row.choice.is_err());
+    assert!(answering.findings().is_empty());
+}

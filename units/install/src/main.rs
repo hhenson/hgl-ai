@@ -29,6 +29,7 @@ mod linux;
 mod login;
 mod managed;
 mod owner;
+mod pair;
 mod places;
 mod plan;
 mod reader;
@@ -347,6 +348,27 @@ async fn install(args: &[&str]) -> Result<()> {
             owner::stop_by_signals();
             return owner.console(file.as_ref());
         }
+        ["install", "pairs", file] => {
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            owner::stop_by_signals();
+            return whole(owner.pairs(file.as_ref()));
+        }
+        ["install", "pair", unit, rest @ ..]
+            if matches!(rest, [] | ["--back"] | ["--release", _]) =>
+        {
+            let mut host = client::Host::open()?;
+            let home = host.home.clone();
+            let (root, io) = (std::path::Path::new(pair::ROOT), pair::Real(&home));
+            if rest == ["--back"] {
+                return whole(pair::back(root, &mut host, unit, &io));
+            }
+            return whole(pair::switch(root, &host, unit, rest.get(1).copied(), &io));
+        }
         // The parts of `console`: two as its login, two as the hub's.
         ["install", "console-key"] => {
             let key = console::key(&home()?)?;
@@ -385,7 +407,8 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "first-event"] => {
             let home = home()?;
-            let service = ["is-enabled", "hgl-v3-lander.service"];
+            let service = pair::label(&home, "lander");
+            let service = ["is-enabled", &service];
             if linux::control(&home, &service).is_ok_and(|s| s == "enabled") {
                 return Ok(());
             }
@@ -453,7 +476,8 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "stop", name] => {
             anyhow::ensure!(hub::APPLICATIONS.contains(name), "{name} is no service");
-            linux::control(&home()?, &["stop", &format!("hgl-v3-{name}.service")])?;
+            let home = home()?;
+            linux::control(&home, &["stop", &pair::label(&home, name)])?;
             return Ok(());
         }
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
@@ -466,7 +490,8 @@ async fn install(args: &[&str]) -> Result<()> {
             let settings = host.settings()?;
             let staged = |name: &str| settings.program.contains_key(name);
             let control = |args: &[&str]| linux::control(&host.home, args);
-            for name in start::readers(verb, staged, control)? {
+            let label = |name: &str| pair::label(&host.home, name);
+            for name in start::readers(verb, staged, label, control)? {
                 report!("{name}");
             }
             return Ok(());
@@ -521,7 +546,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

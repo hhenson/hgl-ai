@@ -109,11 +109,16 @@ is loaded with the session and records nothing until it is switched on, which ho
 sessions too:
 
 ```
-claude --plugin-dir units/owner/terminal
+D=/path/to/hgl-ai/units/owner/terminal   # absolute, so that it holds in any directory
+test -f "$D/hooks/register.js" && claude --plugin-dir "$D"
 /terminal-words on       switches it on
 /terminal-words off      switches it off
 /terminal-words          says which, what it counted, and how the last message is recorded
 ```
+
+The first two lines start each session of the operator. The `test` is there because Claude Code
+(2.1.354) gives no warning where the directory has no mod: the session would start as usual and
+record nothing. With it, no session starts.
 
 **Before it is switched on for the first time,** the owner types a few words, pastes one and types
 on, in the terminal that will be used, and `/terminal-words` shows what it would record. If the

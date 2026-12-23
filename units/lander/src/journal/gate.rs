@@ -102,14 +102,31 @@ fn judged(policy: Result<&PolicyDoc, &str>, facts: &Checked<'_>, limits: &Limits
     judge_with(policy, &facts.change, &facts.receipts, limits)
 }
 
+/// The review that the landing asks for. `waived`: the tier at which the landing
+/// settings ask for none. Rules that cannot be read show no freeze either, so a
+/// waiver does not pass them.
+fn required(
+    policy: Result<&PolicyDoc, &str>,
+    facts: &Checked<'_>,
+    judged: Judgement,
+    waived: Option<u8>,
+    limits: &Limits,
+) -> Result<Judgement> {
+    match waived {
+        Some(tier) if !matches!(judged.outcome, Outcome::Unreadable(_)) => Ok(judged.waived(tier)),
+        _ => facts.require_review(policy, judged, limits),
+    }
+}
+
 async fn assess(
     hub: &dyn Hub,
     facts: &Checked<'_>,
+    waived: Option<u8>,
     limits: &Limits,
 ) -> Result<(Judgement, PolicyDoc)> {
     let policy = PolicyDoc::read(hub, limits).await;
     let rules = policy.as_ref().map_err(String::as_str);
-    let review = facts.require_review(rules, judged(rules, facts, limits), limits)?;
+    let review = required(rules, facts, judged(rules, facts, limits), waived, limits)?;
     let rules = policy.map_err(anyhow::Error::msg)?;
     require_unfrozen(&rules, facts.target.repo, hub.clock().now())?;
     Ok((review, rules))
@@ -209,7 +226,11 @@ impl Decision {
     }
 
     async fn verify_rules(&self, hub: &dyn Hub, facts: &Checked<'_>) -> Result<PolicyDoc> {
-        let (current, rules) = assess(hub, facts, &self.limits).await?;
+        let waived = match self.review.outcome {
+            Outcome::Waived { tier } => Some(tier),
+            _ => None,
+        };
+        let (current, rules) = assess(hub, facts, waived, &self.limits).await?;
         ensure!(
             current == self.review,
             "rules changed during gate ({})",
@@ -446,6 +467,20 @@ impl Gate<'_> {
                 none
             }
         };
+        // Taken below, in the order of the lines. The review needs it here.
+        let tier = match &risk {
+            Some((_, labels)) => Some(
+                remote
+                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope)
+                    .await,
+            ),
+            None => None,
+        };
+        // Where the tier is unknown, the review is required.
+        let waived = match &tier {
+            Some(Ok((tier, read))) if !tier.review_receipt && *read == settings => Some(tier.tier),
+            _ => None,
+        };
         let mut review = None;
         if let Some(facts) = &facts {
             let rules = policy.as_ref().map_err(String::as_str);
@@ -456,7 +491,10 @@ impl Gate<'_> {
             if let Some(judged) = judged {
                 let unread = matches!(judged.outcome, Outcome::Unreadable(_))
                     .then(|| format!("the review is not judged: {}", judged.shown(&self.limits)));
-                review = st.take(2, facts.require_review(rules, judged, &self.limits));
+                review = st.take(2, required(rules, facts, judged, waived, &self.limits));
+                if let Some(waiver) = review.as_ref().filter(|_| waived.is_some()) {
+                    st.says(2, &waiver.shown(&self.limits).to_string());
+                }
                 if let Some(why) = unread {
                     st.take::<()>(1, Err(anyhow::Error::msg(why)));
                 }
@@ -495,15 +533,7 @@ impl Gate<'_> {
             .passes(hub, remote, target, staged, &originals, after, &file)
             .await;
         let gate = st.take(5, gate);
-        let tier = match &risk {
-            Some((_, labels)) => {
-                let tier = remote
-                    .landing_tier_snapshot(target, mark, labels, self.settings, self.scope)
-                    .await;
-                st.take(1, tier)
-            }
-            None => None,
-        };
+        let tier = tier.and_then(|tier| st.take(1, tier));
         let current =
             async { crate::tier::require_current(self.events, self.passed, current_evt().await?) };
         st.take(1, current.await);
@@ -512,7 +542,8 @@ impl Gate<'_> {
                 st.take::<()>(1, Err(anyhow::anyhow!("landing settings changed")));
             }
             let bar = match tier.bar {
-                // The judgement above already requires the separate clean review.
+                // The judgement above already requires the separate clean review:
+                // under this bar the settings cannot waive it.
                 Some(crate::tier::Bar::Architect) => facts
                     .as_ref()
                     .context("the evidence for the architect bar is unread")
