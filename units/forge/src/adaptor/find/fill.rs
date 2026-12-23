@@ -204,8 +204,9 @@ impl Texts {
         }
     }
 
-    /// All comments of a list, by their IDs. One that changes in length meanwhile is begun
-    /// again, since a comment can have moved to a page that was read before.
+    /// All comments of a list, by their IDs. One that gets shorter meanwhile is begun again,
+    /// since a comment can have moved to a page that was read before. One that gets longer
+    /// only repeats some.
     async fn comments(
         &self,
         clock: &dyn Clock,
@@ -220,7 +221,7 @@ impl Texts {
                 for row in rows {
                     found.insert(id(&row, "id")?, row);
                 }
-                if total.replace(count).is_some_and(|t| t != count) {
+                if total.replace(count).is_some_and(|t| count < t) {
                     continue 'tries;
                 }
                 if found.len() >= count {

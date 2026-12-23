@@ -40,6 +40,8 @@ struct Forge {
     comments: BTreeMap<u64, Vec<Value>>,
     /// Someone deletes this comment once the first page of the edited ones is read.
     withdrawn: Option<u64>,
+    /// Someone writes a comment after each page of the edited ones.
+    busy: bool,
     /// It answers so many more requests.
     left: Option<usize>,
 }
@@ -85,7 +87,11 @@ impl Forge {
                 let since = asked("since").unwrap();
                 let all = self.comments.values().flatten();
                 let new = all.filter(|c| c["updated_at"].as_str().unwrap() >= since);
-                let new = new.cloned().collect();
+                let new: Vec<Value> = new.cloned().collect();
+                if self.busy {
+                    let id = 2000 + u64::try_from(new.len()).unwrap();
+                    self.comment(40, id, "one more", "2026-12-18T07:00:00Z");
+                }
                 if let Some(id) = self.withdrawn.take() {
                     for rows in self.comments.values_mut() {
                         rows.retain(|row| row["id"] != id);
@@ -627,6 +633,29 @@ async fn an_edited_comment_that_moves_between_two_pages_is_found() {
     rig.once().await;
     assert!(rig.forge().withdrawn.is_none());
     assert_eq!(rig.numbers("lighthouse").await, [40]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn comments_that_arrive_between_two_pages_do_not_hold_a_full_read() {
+    let rig = Rig::new();
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(40, id, "the same", "2026-12-11T10:00:00Z");
+    }
+    rig.once().await;
+    for id in 1000..1060 {
+        rig.forge()
+            .comment(40, id, "a lighthouse", "2026-12-18T00:30:00Z");
+    }
+    rig.forge().busy = true;
+    rig.clock.pass(7);
+    rig.once().await;
+    // Two pages, each read once.
+    assert_eq!(rig.asked("issues/comments"), 2);
+    assert_eq!(rig.numbers("lighthouse").await, [40]);
+    assert_eq!(rig.numbers("\"one more\"").await, [40]);
+    let detail = rig.texts.check().detail;
+    assert!(!detail.contains("not read"), "{detail}");
 }
 
 #[tokio::test(start_paused = true)]
