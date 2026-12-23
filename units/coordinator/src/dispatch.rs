@@ -188,6 +188,9 @@ struct Unassigned {
     offered: bool,
     /// The park is on record.
     told: bool,
+    /// No bind: a reviewer was to be asked again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    review: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -603,15 +606,20 @@ impl Dispatch {
             why: crate::redact::single_line(why, self.tuning.get().escalation_bytes),
             offered,
             told: false,
+            review: false,
         }
     }
 
-    /// Put a refused bind on record, once.
+    /// Put a refused bind, or a reviewer not asked again, on record, once.
     async fn park(&self, hub: &dyn Hub, j: &mut Journal, rev: Revision) -> Result<Revision> {
         let Some(owed) = j.row.unassigned.as_mut().filter(|u| !u.told) else {
             return Ok(rev);
         };
-        crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
+        if owed.review {
+            crate::wake::unasked(hub, &j.row.task, owed.at, &owed.why).await?;
+        } else {
+            crate::wake::unassigned(hub, &j.row.task, owed.at, &owed.why).await?;
+        }
         owed.told = true;
         j.save(hub, Some(rev)).await
     }

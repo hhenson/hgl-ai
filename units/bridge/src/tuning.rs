@@ -7,6 +7,10 @@ use tokio::sync::watch;
 
 const BEAT_S: u32 = 30;
 
+pub(super) fn beat() -> chrono::Duration {
+    chrono::Duration::seconds(BEAT_S.into())
+}
+
 /// Whole seconds, or beats of the bridge's 30 s. None may be 0.
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -46,6 +50,9 @@ pub struct Tuning {
     pub load_history_every_s: u32,
     /// How far back the history goes.
     pub load_history_s: u32,
+    /// How long after one event of this host's free room and trees the next is
+    /// made. Each walks every tree.
+    pub host_every_s: u32,
 }
 
 impl Default for Tuning {
@@ -65,12 +72,13 @@ impl Default for Tuning {
             load_every_s: 30,
             load_history_every_s: 600,
             load_history_s: 86400,
+            host_every_s: 600,
         }
     }
 }
 
 impl Tuning {
-    fn rows(&self) -> [(&'static str, u32); 14] {
+    fn rows(&self) -> [(&'static str, u32); 15] {
         [
             ("close_again_s", self.close_again_s),
             ("debt_retry_s", self.debt_retry_s),
@@ -86,6 +94,7 @@ impl Tuning {
             ("load_every_s", self.load_every_s),
             ("load_history_every_s", self.load_history_every_s),
             ("load_history_s", self.load_history_s),
+            ("host_every_s", self.host_every_s),
         ]
     }
 
@@ -124,6 +133,10 @@ impl Tuning {
 
     pub(super) fn hub_retry(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.hub_retry_s.into())
+    }
+
+    pub(super) fn host_every(&self) -> chrono::Duration {
+        chrono::Duration::seconds(self.host_every_s.into())
     }
 
     pub(super) fn late_note(&self) -> std::time::Duration {
@@ -251,6 +264,7 @@ mod tests {
             "load_every_s=601",
             "load_history_every_s=299",
             "load_history_s=172801",
+            "host_every_s=0",
         ] {
             assert!(read(&format!("[bridge.tuning]\n{bad}\n")).is_err(), "{bad}");
         }

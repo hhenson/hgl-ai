@@ -51,7 +51,7 @@ async fn standing(ctx: &Ctx) -> Value {
     pool.unwrap().value["row"].clone()
 }
 /// The lander's queue holds these asks.
-async fn queue(p: &Player, asks: impl IntoIterator<Item = &Message>) {
+pub(super) async fn queue(p: &Player, asks: impl IntoIterator<Item = &Message>) {
     let asks: Vec<_> = asks
         .into_iter()
         .map(|m| {
@@ -109,14 +109,14 @@ fn dropped(seq: u64) -> Message {
     m.body["item"] = json!({"repo":"demo","pr":40,"head":HEAD,"at":1,"id":"ask"});
     m
 }
-fn landed(seq: u64) -> Message {
+pub(super) fn landed(seq: u64) -> Message {
     let mut m = event("lander/evt.lander.landed.v1.examples/ok/by-rules", seq);
     m.env.about = status(seq, MAIN).env.about;
     m.env.about.as_mut().unwrap().issue = Some(12);
     m
 }
 /// Only the played controller's note has no contract, until #2947.
-fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
+pub(super) fn keeps_contracts(p: &mut Player, unit: &UnitToml) {
     let mut found = p.check_published(unit);
     found.retain(|f| !f.contains("note.escalate"));
     assert_eq!(found, Vec::<String>::new());

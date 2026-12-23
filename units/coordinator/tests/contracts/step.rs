@@ -298,7 +298,7 @@ async fn a_bridge_that_refuses_the_bind_refuses_the_step_and_the_task_waits_on()
 }
 
 /// The note does not go out, or goes out and the unit stops at once.
-struct CutNote(bool);
+pub(super) struct CutNote(pub(super) bool);
 #[async_trait::async_trait]
 impl Notes for CutNote {
     async fn send(
@@ -603,9 +603,22 @@ async fn the_command_asks_once_for_one_id_and_says_what_came_of_it() {
         said.contains("refused ov-2: state has no such task"),
         "{said}"
     );
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let review = format!("override step hgl-ai#999 review --pr 3 --head {head} --reason now");
+    let (code, said) = ask(&format!("{review} --id ov-3")).await;
+    assert_eq!(code, 1);
+    assert!(
+        said.contains("refused ov-3: state has no such task"),
+        "{said}"
+    );
 
     let before = p.hub.stored().len();
+    let on_an_account = format!("{review} --account codex-b");
     for args in [
+        on_an_account.as_str(),
+        "override step hgl-ai#66 review --reason r",
+        "override step hgl-ai#66 review --pr 3 --head abc --reason r",
+        "override step hgl-ai#66 assign --pr 3 --reason r",
         "override",
         "override unblock hgl-ai#66 --at 3 --reason r",
         "override step hgl-ai#66 debug --reason r",

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 
 use crate::Time;
-use crate::hub::{Message, Place};
+use crate::hub::{Message, Place, key_token};
 
 /// A field that may hold JSON `null`: absent is `None`, `null` is `Some(Value::Null)`.
 mod present {
@@ -509,6 +509,28 @@ pub struct Up {
     pub started_at: String,
     pub id: String,
     pub pid: u32,
+}
+
+/// `alive.v1`, the value of `doc.<unit>.alive.<host>`: that the process of an `up` runs. A
+/// service is silent where `at` is older than three times `every_s`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alive {
+    pub unit: String,
+    pub host: String,
+    pub version: String,
+    /// The `id` of its `up`.
+    pub id: String,
+    pub started_at: String,
+    /// When it was written, as a compact stamp.
+    pub at: String,
+    pub every_s: u64,
+}
+
+impl Alive {
+    /// The document of `unit` on `host`, whose name stands there as a key token.
+    pub fn name(unit: &str, host: &str) -> Result<String, String> {
+        Ok(format!("doc.{unit}.alive.{}", key_token(host)?))
+    }
 }
 
 impl Up {

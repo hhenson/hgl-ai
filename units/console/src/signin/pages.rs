@@ -411,11 +411,12 @@ pub async fn login_finish(
 /// The page of the user's passkeys. Its script asks for the list ([`own_passkeys`]) with the
 /// page key, and sends whoever has none to the sign-in.
 pub async fn passkeys() -> Response {
-    let body = "<p>Each device that can sign in as you. Remove a lost one: it is signed out at once.</p>\
+    let body = "<p>The passkeys that can sign in as you. Remove a lost device's: every device that signed in with it is signed out at once.</p>\
+         <p>One passkey can be on several devices, or have signed in another one. If the lost device has the one that you are signed in with, remove that one too.</p>\
          <ul class=\"passkeys\"></ul>\
          <p id=\"auth-status\" role=\"status\" aria-live=\"polite\"></p>\
          <noscript><p>The list needs JavaScript.</p></noscript>\
-         <p>Then sign the device out at GitHub, Apple and Google too, or it can register a new passkey through them.</p>";
+         <p>Then sign the device out at GitHub, Apple and Google too, before you add a passkey again. Else it can register one through them, or be given your new one.</p>";
     Html(page("Your passkeys", body)).into_response()
 }
 

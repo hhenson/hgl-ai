@@ -69,9 +69,7 @@ impl Here {
 
 impl Machine for Here {
     fn read(&self, work: Option<&Path>) -> Reading {
-        // A work root that is not made yet will be on the volume of the
-        // directory that holds it.
-        let work = work.and_then(|w| w.ancestors().find(|p| p.exists()));
+        let work = work.and_then(made);
         Reading {
             cpu: host::cpu(),
             cores: host::cores(),
@@ -83,6 +81,18 @@ impl Machine for Here {
             taken: self.0.elapsed(),
         }
     }
+}
+
+/// A work root that is not made yet will be on the volume of the directory that
+/// holds it.
+fn made(work: &Path) -> Option<&Path> {
+    work.ancestors().find(|p| p.exists())
+}
+
+/// The bytes of the work root's volume that a user who is not root can still fill.
+pub fn free(work: &Path) -> Option<u64> {
+    let fs = statfs(made(work)?)?;
+    fs.f_bavail.checked_mul(host::block(&fs))
 }
 
 fn load() -> Option<[f64; 3]> {
@@ -126,6 +136,7 @@ mod tests {
         for room in [read.memory.unwrap(), read.disk.unwrap()] {
             assert!(room.total > 0 && room.used <= room.total, "{read:?}");
         }
+        assert!(free(&work).unwrap() <= read.disk.unwrap().total, "{read:?}");
         // Linux names none for a volume that is not on a device of its own.
         #[cfg(target_os = "macos")]
         assert!(read.devices.values().any(|d| d.bytes > 0), "{read:?}");

@@ -178,6 +178,49 @@ async fn a_known_passkey_lets_a_new_device_in() {
     assert_eq!(r.status(), 401);
 }
 
+/// The passkeys of the user, and whether each is the one in use.
+async fn listed(b: &mut Browser) -> Vec<(String, bool)> {
+    let own: serde_json::Value = b.get("/api/passkeys").await.json().await.unwrap();
+    let row = |p: &serde_json::Value| {
+        let id = p["id"].as_str().unwrap().to_owned();
+        (id, p["in_use"].as_bool().unwrap())
+    };
+    own["passkeys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(row)
+        .collect()
+}
+
+/// A synced passkey, or the phone's that signed in another device: no kept device has a
+/// passkey that the lost one has not.
+#[tokio::test]
+async fn a_lost_device_with_the_passkey_in_use_is_taken_off_too() {
+    let (_p, _h, base) = setup().await;
+    let (mut kept, mut key) = signed_in(&base).await;
+    let mut lost = Browser::new(&base);
+    assert_eq!(sign_in(&mut lost, &mut key).await.status(), 200);
+    let own = listed(&mut kept).await;
+    assert_eq!(listed(&mut lost).await, own);
+    let [(id, true)] = &own[..] else {
+        panic!("{own:?}")
+    };
+
+    let good = serde_json::json!({ "id": id });
+    let r = kept.post_json("/auth/passkey/remove", &good).await;
+    assert_eq!(r.status(), 200);
+    for b in [&mut lost, &mut kept] {
+        assert_eq!(b.get("/api/session").await.status(), 401);
+    }
+    // The provider lets the user in again, for a new passkey; the lost device stays out.
+    assert_eq!(github(&mut kept, "good-hhenson").await.status(), 200);
+    let r = register(&mut kept, &mut SoftPasskey::new(true)).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(kept.get("/api/session").await.status(), 200);
+    assert_eq!(lost.get("/api/session").await.status(), 401);
+}
+
 #[tokio::test]
 async fn a_lost_device_is_taken_off_on_the_page() {
     let (_p, _h, base) = setup().await;
@@ -189,23 +232,11 @@ async fn a_lost_device_is_taken_off_on_the_page() {
     assert_eq!(r.status(), 200);
 
     // The own two, and which one is in use.
-    let of = |own: serde_json::Value| -> Vec<(String, bool)> {
-        let row = |p: &serde_json::Value| {
-            let id = p["id"].as_str().unwrap().to_owned();
-            (id, p["in_use"].as_bool().unwrap())
-        };
-        own["passkeys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(row)
-            .collect()
-    };
-    let own = of(b.get("/api/passkeys").await.json().await.unwrap());
+    let own = listed(&mut b).await;
     let [(id, false), (in_use, true)] = &own[..] else {
         panic!("{own:?}")
     };
-    let theirs = of(other.get("/api/passkeys").await.json().await.unwrap());
+    let theirs = listed(&mut other).await;
     assert!(matches!(&theirs[..], [(theirs, true)] if theirs != id && theirs != in_use));
 
     let remove = "/auth/passkey/remove";
@@ -215,8 +246,6 @@ async fn a_lost_device_is_taken_off_on_the_page() {
     let r = b.post_json_from(remove, &good, "https://evil.example.com");
     assert_eq!(r.await.status(), 403);
     assert_eq!(other.post_json(remove, &good).await.status(), 400);
-    // Nor the one in use: one that works is left.
-    assert_eq!(b.post_json(remove, &said(in_use)).await.status(), 400);
     assert_eq!(lost.get("/api/session").await.status(), 200);
 
     assert_eq!(b.post_json(remove, &good).await.status(), 200);

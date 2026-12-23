@@ -11,6 +11,7 @@ use system::{Here, Machine, Reading};
 use tokio::sync::watch;
 
 mod system;
+pub(super) use system::free;
 
 /// The most rows that the contract takes.
 pub(super) const MOST_ROWS: u32 = 288;
@@ -272,7 +273,7 @@ struct Tree {
     work_root: Option<String>,
 }
 
-fn work_root(file: &Path) -> kit::settings::Result<Option<PathBuf>> {
+pub(super) fn work_root(file: &Path) -> kit::settings::Result<Option<PathBuf>> {
     let tree: Tree = kit::settings::load_from(file, "tree")?;
     tree.work_root
         .as_deref()

@@ -1,0 +1,12 @@
+{
+  "issues": [
+    {
+      "repo": "demo",
+      "issue": 12,
+      "title": "A passkey for each device",
+      "state": "closed",
+      "updated_at": "20261223T160500Z"
+    }
+  ],
+  "as_of": "20261223T165900Z"
+}

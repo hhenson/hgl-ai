@@ -951,12 +951,14 @@ impl Auth {
         Ok(own)
     }
 
-    /// Take a passkey off the user of `s`: a lost device. Not the one that `s` began with,
-    /// so that one that works is left.
+    /// Take a passkey off the user of `s`: a lost device. It may be the one that `s` began
+    /// with, since a lost device can hold that one too; `s` then ends with it. But not the
+    /// user's last one while no provider could let them in again.
     pub fn remove_own(&self, s: &Session, id: &str) -> Result<(), AuthError> {
-        if id == s.passkey {
+        let provider = self.has_github() || self.has_apple() || self.has_google();
+        if !provider && self.own_passkeys(s)?.iter().all(|p| p.id == id) {
             return Err(bad(
-                "you are signed in with this passkey: remove it from another device",
+                "this is your only passkey, and no provider is set up to let you in again",
             ));
         }
         self.files()?.remove(id, |user| user == s.user)?;
@@ -1476,6 +1478,22 @@ mod tests {
         assert!(sign_in(&a, &mut kept).is_err());
         std::fs::write(&file, text).unwrap();
         assert!(session(&a, &here).is_some());
+    }
+
+    #[test]
+    fn the_last_passkey_stays_while_no_provider_lets_its_user_in() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, a) = console(d.path());
+        let (_, first) = device(&a);
+        let refused = a.remove_own(&first, &first.passkey).unwrap_err();
+        assert!(refused.to_string().contains("only passkey"), "{refused}");
+        assert!(session(&a, &first).is_some());
+
+        // Once there is another, the one in use can go, and the session with it.
+        let (_, second) = device(&a);
+        a.remove_own(&first, &first.passkey).unwrap();
+        assert_eq!(session(&a, &first), None);
+        assert!(session(&a, &second).is_some());
     }
 
     #[test]

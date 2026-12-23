@@ -1,0 +1,196 @@
+//! The review request that stands goes to its reviewer again (#3722): the same
+//! worker, binding, head and stamp, under IDs made from the request that asks
+//! for it. The note goes first, then the decision that names it. The new order
+//! takes the old one's place in the row once both are out.
+use super::*;
+use crate::events::AskedBy;
+
+/// Why an order is a repeat of the one that it supersedes.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Again {
+    by: AskedBy,
+    set_aside: Vec<String>,
+    /// The NOTE places of the request that it repeats, and of those that one
+    /// repeats in turn. A receipt for any of them answers it.
+    notes: Vec<u64>,
+    /// How many receipts these had when the operator asked. None earned credit.
+    answers: usize,
+}
+
+impl Again {
+    /// What the note says after the request's own text.
+    pub(super) fn text(&self) -> String {
+        format!(". Asked again, by the operator's word: {}", self.by.reason)
+    }
+
+    /// Turn the request's decision into this one's. It binds nobody.
+    pub(super) fn mark(&self, body: &mut Value) {
+        self.by.mark(body);
+        body["trigger"] = json!(0);
+        body.as_object_mut().expect("decision").remove("binding");
+        let mut reason = format!(
+            "the same reviewer again; {}",
+            body["reason"].as_str().unwrap_or_default()
+        );
+        if !self.set_aside.is_empty() {
+            reason += &format!("; set aside: {}", self.set_aside.join("; "));
+        }
+        body["reason"] = json!(format!("{reason}; the operator: {}", self.by.reason));
+    }
+}
+
+impl Order {
+    fn again(&self, again: Again) -> Self {
+        Self {
+            id: format!("review-{}", again.by.key()),
+            supersedes: Some(self.id.clone()),
+            bind: false,
+            sent: false,
+            again: Some(again),
+            ..self.clone()
+        }
+    }
+
+    pub(in crate::dispatch) fn set_aside(&self) -> &[String] {
+        self.again.as_ref().map_or(&[], |a| &a.set_aside)
+    }
+}
+
+impl Row {
+    /// Whether this is a review request for the change as it is now.
+    pub(super) fn reviews_now(&self, order: &Order) -> bool {
+        let newest = self.review.newest_ready();
+        order.intent.action == "review"
+            && self.visits(order)
+            && newest.is_some_and(|(_, head)| head == order.intent.head)
+    }
+
+    /// Whether a receipt of its reviewer answers this request, even one that
+    /// earns no credit and so leaves the request as it is.
+    pub(super) async fn answered(&self, hub: &dyn Hub, order: &Order) -> Result<bool> {
+        let Some(seat) = &order.intent.recipient else {
+            return Ok(false);
+        };
+        let note = hub.fetch(&order.note_id()).await?;
+        Ok(note.is_some_and(|n| self.proofs.answers(&[n.place.seq], seat) > 0))
+    }
+}
+
+impl Dispatch {
+    /// The order that asks the reviewer of this change again, or why there is
+    /// none. Nothing goes out here.
+    pub(in crate::dispatch) async fn again(
+        &self,
+        hub: &dyn Hub,
+        row: &Row,
+        s: &Snapshot,
+        (pr, head): (u64, &str),
+        by: AskedBy,
+    ) -> Result<Result<Order, String>> {
+        let refused = |why: String| Ok(Err(why));
+        let Some(now) = row.review.visit() else {
+            return refused("the task has no open pull request with a known head".into());
+        };
+        if now.pr != pr || now.head != head {
+            return refused(format!(
+                "the change is pull request {} at {} now",
+                now.pr, now.head
+            ));
+        }
+        if let Some((_, ready)) = row.review.newest_ready()
+            && ready != head
+        {
+            return refused(format!("the newest Ready is at another head: {ready}"));
+        }
+        let order = row.routing.review.as_ref();
+        let Some(order) = order.filter(|o| row.reviews_now(o)) else {
+            return refused("no review request stands for this change".into());
+        };
+        if !order.sent {
+            return refused("the review request that stands is not out yet".into());
+        }
+        let (worker, binding) = order.intent.reviewer.as_ref().context("missing reviewer")?;
+        let name = worker.seat().written();
+        let history = s.workers.get(worker);
+        if history.is_some_and(|h| h.cleared) {
+            return refused(format!("the bridge cleared {name}"));
+        }
+        if history.and_then(|h| h.current.as_ref()) != Some(binding) {
+            return refused(format!(
+                "the bridge does not show {name} in the binding that was asked"
+            ));
+        }
+        // Read the note before the turn: one that starts in between is then
+        // seen by either.
+        let note = order.note_id();
+        if crate::dispatch::step::note_open(hub, &note).await? {
+            return refused(format!("the last note of {name} is not over: {note}"));
+        }
+        let doc = closing::worker_doc(hub, worker).await?;
+        let doc = doc.context("the reviewer's document moved")?;
+        if doc["cleared"] == true || doc.get("ended").is_some() {
+            return refused("the task is over".into());
+        }
+        if let Some(id) = doc["turn"]["id"].as_str() {
+            return refused(format!("a turn of {name} runs: {id}"));
+        }
+        let mut notes = order.again.as_ref().map_or(Vec::new(), |a| a.notes.clone());
+        notes.extend(hub.fetch(&note).await?.map(|n| n.place.seq));
+        let held = crate::dispatch::step::held(hub, worker, binding).await?;
+        Ok(Ok(order.again(Again {
+            by,
+            set_aside: held.into_iter().collect(),
+            answers: row.proofs.answers(&notes, &worker.seat()),
+            notes,
+        })))
+    }
+
+    /// Send such an order, or finish one that was cut. One whose note is out
+    /// is always recorded. Before that, the request it repeats must still stand
+    /// with no answer since the operator asked.
+    pub(in crate::dispatch) async fn ask_again(
+        &self,
+        hub: &dyn Hub,
+        j: &mut Journal,
+        order: &Order,
+    ) -> Result<Handled> {
+        let i = &order.intent;
+        let row = &mut j.row;
+        let note = order
+            .note(&row.task, self.notes.as_ref())
+            .context("missing review note")?;
+        let old = row.routing.review.as_ref();
+        let stands = old.is_some_and(|o| order.supersedes.as_ref() == Some(&o.id));
+        if published(hub, &note, i.recipient.as_ref()).await?.is_none() {
+            if row.work.ended {
+                return Ok(Handled::Refused("the task is over".into()));
+            }
+            if !stands || !row.reviews_now(order) {
+                let why = "the review request that it repeats stands no longer";
+                return Ok(Handled::Refused(why.into()));
+            }
+            // The receipt is folded before the route that judges it.
+            if let (Some(a), Some(seat)) = (&order.again, &i.recipient)
+                && row.proofs.answers(&a.notes, seat) > a.answers
+            {
+                let why = "the reviewer has answered the request that it repeats";
+                return Ok(Handled::Refused(why.into()));
+            }
+        }
+        let seq = self.tell(hub, &row.task, order).await?;
+        if row.work.ended {
+            return Ok(Handled::Done);
+        }
+        // A receipt for either note answers a request on record.
+        let (w, b) = i.reviewer.as_ref().context("missing reviewer")?;
+        row.proofs
+            .sent(seq, order.trigger, &i.head, order.visit, w, b);
+        if stands {
+            row.routing.review = Some(Order {
+                sent: true,
+                ..order.clone()
+            });
+        }
+        Ok(Handled::Done)
+    }
+}

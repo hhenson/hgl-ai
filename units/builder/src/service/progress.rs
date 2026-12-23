@@ -95,6 +95,12 @@ impl Worker {
         let (worker, mut doc) = (self.clone(), d.clone());
         let run = move || {
             let mut row = Row::of(&mut doc);
+            let expect = |r: &mut Value| {
+                if let Some(ms) = usual {
+                    r["usual_ms"] = ms.into();
+                }
+            };
+            runtime.block_on(worker.state(h.as_ref(), &mut row, expect));
             let total = job.recipe.steps.len()
                 + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
             let mut running = BTreeSet::new();
@@ -128,6 +134,8 @@ impl Worker {
                     runtime.block_on(worker.state(h.as_ref(), &mut row, |r| {
                         r["steps"] = json!(shown.steps);
                         r["total_steps"] = json!(shown.total_steps);
+                        // Its own write may have failed.
+                        expect(r);
                     }));
                 }
                 for step in changes {
@@ -162,6 +170,7 @@ impl Worker {
         Ok(summary)
     }
 }
+/// The median time of the passes of this unit here, with the same recipe.
 async fn usual_ms(h: &dyn Hub, r: &Value) -> Result<Option<u64>> {
     let rows = records(h).await?;
     let mut times: Vec<_> = rows

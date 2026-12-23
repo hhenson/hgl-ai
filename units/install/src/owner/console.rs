@@ -1,6 +1,6 @@
 //! `install console FILE`: put the console under a login of its own (hgl-ai#3931). Root
 //! writes the program, the service and the login's home. The key is made by that login and
-//! never leaves it. The hub's login gets the public half and tells the hub by a reload.
+//! never leaves it. Root keeps the public half, and the hub's login tells the hub by a reload.
 use super::*;
 use crate::console::{Files, HOST_FILE, Handover, NAME, SERVICE};
 use std::os::unix::fs::{DirBuilderExt, chown};
@@ -13,6 +13,9 @@ const PRIVILEGED: &str = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
 fn console_login() -> String {
     "hgl-v3-console".into()
 }
+fn restart_wait() -> String {
+    "10s".into()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,10 +25,21 @@ struct Plan {
     /// The console's own.
     #[serde(default = "console_login")]
     login: String,
+    /// Further logins of this host under which agents run, such as v2's.
+    #[serde(default)]
+    agents: Vec<String>,
     #[serde(default = "health_wait")]
     health_wait: String,
     #[serde(default = "step_wait")]
     step_wait: String,
+    /// Before the host starts a console again that failed.
+    #[serde(default = "restart_wait")]
+    restart_wait: String,
+    /// The two waits of the hub's profile for its reload.
+    #[serde(default = "crate::reload_seconds")]
+    reload_seconds: u32,
+    #[serde(default = "crate::reload_check_ms")]
+    reload_check_ms: u32,
     program: Program,
     /// `[console]` of its host file.
     settings: toml::Table,
@@ -54,6 +68,14 @@ impl Plan {
         );
         wait(&plan.health_wait)?;
         wait(&plan.step_wait)?;
+        wait(&plan.restart_wait)?;
+        ensure!(
+            plan.agents
+                .iter()
+                .all(|a| account_ok(a) && *a != plan.login),
+            "agents must be users of this host, neither root nor {}",
+            plan.login
+        );
         Ok(plan)
     }
 
@@ -79,13 +101,14 @@ impl Plan {
     }
 }
 
-fn unit(login: &str, home: &str, program: &str) -> String {
+fn unit(login: &str, home: &str, program: &str, restart: Duration) -> String {
+    let restart = restart.as_secs_f64();
     format!(
         "{MARK}[Unit]\nDescription=HGL v3 console\nWants=network-online.target\n\
         After=network-online.target\n\n\
         [Service]\nType=exec\nUser={login}\nWorkingDirectory={home}\nUMask=0077\n\
         Environment=HOME={home}\nEnvironment=HGL_AI_HOST_FILE={home}/{HOST_FILE}\n\
-        ExecStart={program}\nRestart=on-failure\nRestartSec=10\n\
+        ExecStart={program}\nRestart=on-failure\nRestartSec={restart}\n\
         AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n\
         NoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={home}\nPrivateTmp=yes\n\
         PrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\n\
@@ -138,22 +161,14 @@ impl Owner<'_> {
             self.at(Path::new(&rule)).symlink_metadata().is_err(),
             "{rule} lets the bridge run agents as {login}"
         );
-        let ask = ["-n", "-l", "-U", &plan.account, "-u", login, "/bin/sh"];
-        let may = match self.sys.run(&Cmd::new("sudo").args(ask)) {
-            Ok(out) => out.ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(e).context("cannot ask sudo for its rules"),
-        };
-        ensure!(
-            !may,
-            "sudo lets {} run commands as {login}, so an agent could too",
-            plan.account
-        );
-        Ok(())
+        let mut agents = vec![plan.account.clone()];
+        agents.extend(plan.agents.iter().cloned());
+        self.no_rule_for(login, agents)
     }
 
     /// While the console is stopped, an agent of this host could take its port and stand in
-    /// for the page, behind the same proxy. It cannot take one of these.
+    /// for the page, behind the same proxy. It cannot take one of these. That says nothing of
+    /// the name's other ports, which get the session's cookie too (hgl-ai#4030).
     fn port(&self, settings: &toml::Table) -> Result<i64> {
         let port = settings.get("port").and_then(|v| v.as_integer());
         let port = port.context("settings.port is missing")?;
@@ -264,9 +279,12 @@ impl Owner<'_> {
             v3()?.arg(this).args(["install", "profile"]),
             "reading the running v3 hub's settings",
         )?;
-        let hub: Profile =
+        let mut hub: Profile =
             toml::from_str(&hub_text).map_err(|_| anyhow::anyhow!("invalid hub profile"))?;
+        hub.reload_seconds = plan.reload_seconds;
+        hub.reload_check_ms = plan.reload_check_ms;
         hub.validate()?;
+        let hub_text = toml::to_string(&hub)?;
         ensure!(hub.account == account, "the v3 hub belongs to another user");
         let given = Files {
             url: hub.url(),
@@ -286,6 +304,12 @@ impl Owner<'_> {
                 login: login.into(),
                 key: crate::hub::public_key(key)?,
             };
+            // Where only root writes: this file alone says which key is the console's.
+            let kept = Path::new(STATE).join(crate::hub::public_file(NAME));
+            let text_of_key = format!("{}\n", given_key.key);
+            if self.there(&kept)?.as_deref() != Some(text_of_key.as_bytes()) {
+                self.place(&kept, text_of_key.as_bytes(), 0o644, RenameFlags::empty())?;
+            }
             let input = serde_json::to_string(&given_key)?;
             self.install(v3()?.arg(this), &["console-handover"], input, limit)?;
             self.install(v3()?.arg(this), &["apply"], hub_text.clone(), limit)?;
@@ -296,7 +320,8 @@ impl Owner<'_> {
             let name = format!("{NAME}-{}", &plan.program.sha256[..12]);
             let installed = Path::new(LIBEXEC).join(&name);
             self.put(&installed, &program, 0o755)?;
-            let wanted = unit(login, text(&own.home)?, text(&installed)?);
+            let restart = wait(&plan.restart_wait)?;
+            let wanted = unit(login, text(&own.home)?, text(&installed)?, restart);
             if there.as_deref() != Some(wanted.as_bytes()) {
                 self.place(&place, wanted.as_bytes(), 0o644, RenameFlags::empty())?;
             }
@@ -334,9 +359,13 @@ impl Owner<'_> {
         })?;
         report!(
             "The console runs as {login} on 127.0.0.1:{port}. It sends no request yet. \
-             Waits: health_wait {}, step_wait {}",
+             Waits: health_wait {}, step_wait {}, restart_wait {}, reload_seconds {}, \
+             reload_check_ms {}",
             plan.health_wait,
-            plan.step_wait
+            plan.step_wait,
+            plan.restart_wait,
+            plan.reload_seconds,
+            plan.reload_check_ms
         );
         Ok(())
     }
@@ -354,7 +383,7 @@ mod tests {
         ran: RefCell<Vec<(String, String)>>,
         refuse: Cell<Option<&'static str>>,
         groups: Cell<&'static str>,
-        sudo: Cell<bool>,
+        sudo: Cell<&'static str>,
         home: Cell<&'static str>,
         key: String,
     }
@@ -381,9 +410,13 @@ mod tests {
                 let own = unsafe { libc::getegid() };
                 Output::success(format!("{own}{}\n", self.groups.get()))
             } else if line.starts_with("sudo ") {
-                Output {
-                    code: Some(if self.sudo.get() { 0 } else { 1 }),
-                    ..Output::default()
+                let user = line.rsplit(' ').next().unwrap();
+                let head = format!("User {user} may run the following commands on h:\n");
+                match self.sudo.get() {
+                    "" => {
+                        Output::success(format!("User {user} is not allowed to run sudo on h.\n"))
+                    }
+                    rule => Output::success(head + "    " + rule + "\n"),
                 }
             } else if line.ends_with(" install profile") {
                 Output::success(format!(
@@ -412,6 +445,7 @@ mod tests {
 
     const UNIT: &str = "base/etc/systemd/system/hgl-v3-console.service";
     const HOME: &str = "base/var/lib/page";
+    const USERS: &str = "[settings.sign_in]\nusers = [{ email = 'o@example.com' }]\n";
 
     impl Host {
         fn new() -> Self {
@@ -443,7 +477,7 @@ mod tests {
             let here = crate::client::platform();
             manifest.insert("platforms".into(), vec![here].into());
             fs::write(host.file("unit.toml"), manifest.to_string()).unwrap();
-            host.plan("port = 900\n[settings.sign_in]\nusers = []\n");
+            host.plan(&format!("port = 900\n{USERS}"));
             host
         }
 
@@ -540,6 +574,11 @@ mod tests {
         ] {
             assert!(unit.lines().any(|l| l == line), "{line}");
         }
+        // Root keeps the public half where no agent can put another.
+        let kept = host.file("base/etc/hgl-v3/console.pub");
+        assert_eq!(fs::read_to_string(&kept).unwrap().trim(), host.key);
+        assert_eq!(kept.metadata().unwrap().mode() & 0o7777, 0o644);
+        assert!(unit.contains("\nRestartSec=10\n"));
         // The hub's login is told the public half, and the console's login the settings.
         let ran = host.ran.borrow();
         let input = |word: &str| {
@@ -561,7 +600,7 @@ mod tests {
         fs::write(host.file(HOME).join("host.toml"), "x").unwrap();
         host.run().unwrap();
         fs::write(host.file("console"), "console 2").unwrap();
-        host.plan("port = 901\n");
+        host.plan(&format!("port = 901\n{USERS}"));
         host.run().unwrap();
         let names: Vec<_> = fs::read_dir(host.file(&format!("base{LIBEXEC}")))
             .unwrap()
@@ -582,7 +621,16 @@ mod tests {
             assert!(host.untouched(), "{why}");
         };
         refused(&|h| h.groups.set(" 27"), "further groups");
-        refused(&|h| h.sudo.set(true), "sudo lets svc");
+        refused(&|h| h.sudo.set("(page) /bin/true"), "sudo lets svc");
+        refused(&|h| h.sudo.set("nonsense"), "does not say clearly");
+        refused(
+            &|h| {
+                let file = h.file("plan.toml");
+                let plan = fs::read_to_string(&file).unwrap();
+                fs::write(&file, format!("agents = [\"page\"]\n{plan}")).unwrap();
+            },
+            "agents must be users",
+        );
         refused(
             &|h| fs::write(h.file("base/etc/sudoers.d/hgl-v3-page"), "").unwrap(),
             "lets the bridge run agents",
@@ -595,10 +643,19 @@ mod tests {
         }
         refused(&|h| h.plan("url = 'https://x'\n"), "port is missing");
         refused(
-            &|h| h.plan("port = 900\n[settings.sign_in]\ndir = '/home/svc'\n"),
+            &|h| h.plan(&format!("port = 900\n{USERS}dir = '/home/svc'\n")),
             "may not have dir",
         );
-        let secret = "port = 900\n[settings.sign_in.github]\nsecret_file = '~/github'\n";
+        // Where nobody signs in, whoever reaches the page would be who asks.
+        for none in [
+            "",
+            "[settings.sign_in]\n",
+            "[settings.sign_in]\nusers = []\n",
+        ] {
+            refused(&|h| h.plan(&format!("port = 900\n{none}")), "names no user");
+        }
+        let secret =
+            &format!("port = 900\n{USERS}[settings.sign_in.github]\nsecret_file = '~/github'\n");
         refused(
             &|h| {
                 h.plan(secret);

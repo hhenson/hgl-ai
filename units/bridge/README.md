@@ -29,8 +29,8 @@ the hub cannot be reached (exit 10).
 
 `hgl-ai-bridge health` checks what a start needs without the hub: `settings`,
 `credential`, `contracts` and `programs`. A running bridge answers
-`req.bridge.health` with `seats`, `settings`, `programs`, `load` and one check for each
-login. A missing `roles`
+`req.bridge.health` with `seats`, `settings`, `programs`, `load`, `host` and one check
+for each login. A missing `roles`
 fails; a missing adaptor is a warning, since only its runtime is out.
 
 `tests/integration.rs` runs the built program on a live hub with the contracts'
@@ -134,6 +134,28 @@ their bytes are added, and busy is that of the busiest. Another file system with
 no device of its own (btrfs, overlay, a network's) has neither figure. Windows
 has no bridge.
 
+## The free room and the trees of the host
+
+`src/host.rs` publishes `evt.bridge.host` at the start and then `host_every_s`
+after each one (#3893). It has a task of its own, with one listing at a time, so a
+slow one delays no turn.
+
+- `trees` is `hgl-ai tree list --local --json`, by the front on the PATH as `roles`
+  calls it, without the paths and what the event has no field for.
+- `work_root_free_gb` is what a user who is not root can still fill, in whole
+  decimal GB, on the volume of `[tree] work_root`. Where the system does not state
+  it, it is 0 with `free_measured` false, and health warns.
+- A listing that fails, is malformed or is of another host publishes nothing: an
+  empty list would say that the trees are gone. The next beat of 30 s tries again.
+  So does an event that the hub did not confirm, under its id and with no new
+  listing until it is `host_every_s` old. One that the contract or the hub refuses
+  waits for `host_every_s`.
+- A listing has no limit. Health's `host` warns once it takes longer than
+  `host_every_s`, and otherwise shows the last failure and when the hub last took
+  an event.
+- Not stated: `memcap_gb`, `min_free_gb` (`doc.rules` has it), `bridge`
+  (`evt.bridge.up`), power and accounts.
+
 ## The library
 
 `Bridge::start` takes the kit hub as `bridge.<host>`, the host boot and
@@ -147,8 +169,8 @@ of that program.
 `close_again_s` (30), `debt_retry_s` (3600), `quiet_beats` (10),
 `late_note_s` (30), `held_notes` (64), `return_after_s` (1), `hub_retry_s` (2, at most 30), `usage_every_s` (900),
 `usage_min_s` (60), `usage_limit_s` (300), `usage_age_s` (3600), `load_every_s` (30, at
-most `load_history_every_s`), `load_history_every_s` (600) and `load_history_s` (86400, at
-most 288 times `load_history_every_s`). The file is
+most `load_history_every_s`), `load_history_every_s` (600), `load_history_s` (86400, at
+most 288 times `load_history_every_s`) and `host_every_s` (600). The file is
 read again at each beat of 30 s, so a change
 needs no restart. A file that does not parse, or a value that is not valid,
 leaves the last good ones in force. The health check `settings` shows those,

@@ -106,21 +106,24 @@ function wire(id, fn) {
   });
 }
 
-/** One passkey of the list, with a way to take a lost device's off. */
+/** One passkey of the list, with a way to take a lost device's off. That can be the one in
+ *  use here too. */
 function row(p) {
   const li = document.createElement("li");
   li.append(`Added ${p.added_at}, last used ${p.last_used ?? "never"} `);
   if (p.in_use) {
     const mark = document.createElement("strong");
     mark.textContent = "You are signed in with this one.";
-    li.append(mark);
-    return li;
+    li.append(mark, " ");
   }
   const b = document.createElement("button");
   b.type = "button";
   b.textContent = "Remove";
   b.addEventListener("click", () => {
-    if (!window.confirm("Remove this passkey? The device is signed out at once.")) return;
+    const ask = p.in_use
+      ? "Remove the passkey that you are signed in with? This device is signed out too. To get in again you need another passkey, or GitHub, Apple or Google where it is set up."
+      : "Remove this passkey? Every device that signed in with it is signed out at once.";
+    if (!window.confirm(ask)) return;
     b.disabled = true;
     post("/auth/passkey/remove", { id: p.id })
       .then(() => window.location.reload())

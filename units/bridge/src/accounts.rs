@@ -44,8 +44,8 @@ const DECLARED: [&str; 5] = ["runtime", "version", "login_dir", "proven", "fork"
 /// Why a reading gave nothing: this file's words and an adaptor's short code,
 /// never its output.
 #[derive(Debug)]
-struct Fault {
-    why: String,
+pub(super) struct Fault {
+    pub why: String,
     /// The answer was malformed or not of this login: what was read before it
     /// does not stand either. A command that failed leaves that as it is.
     wrong: bool,
@@ -59,7 +59,7 @@ impl Fault {
         }
     }
 
-    fn of(self, command: &str) -> Self {
+    pub fn of(self, command: &str) -> Self {
         Self {
             why: format!("{command} {}", self.why),
             ..self
@@ -76,13 +76,13 @@ impl<T: Into<String>> From<T> for Fault {
     }
 }
 
-struct Said {
-    exit: i32,
-    result: Value,
+pub(super) struct Said {
+    pub exit: i32,
+    pub result: Value,
 }
 
 #[async_trait::async_trait]
-trait Adaptor: Send + Sync {
+pub(super) trait Adaptor: Send + Sync {
     async fn ask(&self, words: &[&str]) -> Result<Said, Fault>;
 }
 
@@ -98,7 +98,7 @@ impl Adaptor for Scripted {
 
 /// The words before an adaptor's own.
 #[derive(Debug, PartialEq)]
-struct Program(PathBuf, Vec<String>);
+pub(super) struct Program(pub PathBuf, pub Vec<String>);
 
 impl Program {
     fn of(opts: &Options, login: &Login, own: Option<&str>) -> Self {
@@ -808,14 +808,14 @@ impl Reader {
     }
 }
 
-fn picked(value: &Value, keys: &[&str]) -> Value {
+pub(super) fn picked(value: &Value, keys: &[&str]) -> Value {
     keys.iter()
         .filter_map(|key| Some(((*key).to_owned(), value.get(key)?.clone())))
         .collect()
 }
 
 /// A failure by its code, where that is a short word.
-fn refusal(command: &str, said: &Said) -> Fault {
+pub(super) fn refusal(command: &str, said: &Said) -> Fault {
     let word = |c: &&str| {
         !c.is_empty() && c.len() <= 24 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
     };

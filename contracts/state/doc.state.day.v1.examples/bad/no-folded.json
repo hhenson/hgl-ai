@@ -1,0 +1,39 @@
+{
+  "day": "2026-12-22",
+  "lines": [
+    {
+      "at": "20261222T090000Z",
+      "kind": "release",
+      "text": "demo v1.4.0",
+      "repo": "demo",
+      "version": "v1.4.0"
+    },
+    {
+      "at": "20261222T101500Z",
+      "kind": "landing",
+      "text": "A build that fails names its step.",
+      "repo": "demo",
+      "issue": 12,
+      "pr": 40
+    },
+    {
+      "at": "20261222T113000Z",
+      "kind": "deploy",
+      "text": "tester a1f03c5 rolled on two hosts.",
+      "unit": "tester",
+      "version": "a1f03c5b7d9e2f4a6b8c0d1e3f5a7b9c1d2e4f60",
+      "hosts": [
+        "host-a",
+        "host-b"
+      ]
+    },
+    {
+      "at": "20261222T160000Z",
+      "kind": "rule",
+      "text": "release.cadence: every two weeks.",
+      "key": "release.cadence",
+      "revision": 41,
+      "thread": "c-39470001"
+    }
+  ]
+}

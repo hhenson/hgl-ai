@@ -97,6 +97,8 @@ fn only_main_or_the_mark_needs_the_settings() {
     };
     assert!(guarded(MARK) && guarded("refs/heads/main"));
     assert!(!guarded("refs/heads/task") && !guarded("refs/pull/3/head"));
+    assert!(guarded("refs/lander") && guarded("refs/lander/mark/x"));
+    assert!(!guarded("refs/landers/x"));
     let unread = |name: &str, known: Option<String>| {
         concerns(&one(name), || bail!("unreadable"), || known).map(|cfg| cfg.is_some())
     };
@@ -107,6 +109,40 @@ fn only_main_or_the_mark_needs_the_settings() {
         assert!(!unread(name, known()).unwrap(), "{name}");
     }
     assert!(unread("refs/heads/task", None).is_err(), "any may be main");
+}
+
+#[test]
+fn a_pack_is_told_from_a_move() {
+    let (a, b, z) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+    let packed = |oid: &str| format!("# pack-refs with: peeled \n{oid} {MARK}\n^{oid}\n");
+    let stands = |old: &str, new: &str, now: &str, packed: &str, locked, committed| {
+        let refs = Refs {
+            now: listed(now),
+            packed: listed(packed),
+            locked,
+            committed,
+        };
+        refs.stands(&updates(&format!("{old} {new} {MARK}\n"))[0])
+    };
+    let now = format!("{a} {MARK}\n");
+    // Into `packed-refs`, over an older value, before and after the commit.
+    assert!(stands(&z, &a, &now, &packed(&b), true, false));
+    assert!(stands(&z, &a, &now, &packed(&a), true, true));
+    // Then the ref's own file goes.
+    assert!(stands(&a, &z, &now, &packed(&a), false, false));
+    assert!(stands(&a, &z, &now, &packed(&a), false, true));
+    // The first mark, and a forced one.
+    assert!(!stands(&z, &a, "", "", false, false));
+    assert!(!stands(&z, &a, &now, "", false, true));
+    // Another process packed the first mark before its `committed` hook.
+    assert!(!stands(&z, &a, &now, &packed(&a), false, true));
+    assert!(!stands(&z, &b, &now, &packed(&a), false, false));
+    // Deletions: of a packed ref, of one that is not packed or is out of date.
+    assert!(!stands(&a, &z, &now, &packed(&a), true, false));
+    assert!(!stands(&a, &z, &now, "", false, false));
+    assert!(!stands(&a, &z, &now, &packed(&b), false, false));
+    assert!(!stands(&a, &z, "", "", false, true));
+    assert!(!stands(&a, &b, &now, &packed(&a), false, false));
 }
 
 #[test]

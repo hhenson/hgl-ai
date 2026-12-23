@@ -1,0 +1,20 @@
+{
+  "env": {
+    "id": "req-3948-0025",
+    "kind": "req.owner.import",
+    "v": 1,
+    "time": "20261223T170000Z",
+    "sender": "operator",
+    "until": "20261223T170200Z"
+  },
+  "body": {
+    "decision": {
+      "id": "dec-3948-0001",
+      "at": "20261203T140000Z",
+      "line": "Drop the old log format.",
+      "by": "seat-a",
+      "issue": "demo#7",
+      "thread": "q-39480001"
+    }
+  }
+}

@@ -25,9 +25,10 @@ globalThis.document = {
   createElement: () => element(),
 };
 const gone = [];
+const confirmed = [];
 globalThis.window = {
   PublicKeyCredential: {},
-  confirm: () => true,
+  confirm: (ask) => { confirmed.push(ask); return true; },
   location: { assign: (to) => gone.push(to), replace: (to) => gone.push(to), reload: () => gone.push("again") },
 };
 
@@ -107,12 +108,17 @@ test("the list of passkeys is asked for with the key", async () => {
   const said = passkeys.parts.map((li) => li.parts.map((p) => p.textContent ?? p).join(""));
   assert.deepEqual(said, [
     "Added then, last used never Remove",
-    "Added then, last used never You are signed in with this one.",
+    "Added then, last used never You are signed in with this one. Remove",
   ]);
   answers.push([200, { removed: "a" }]);
   await press(passkeys.parts[0].parts[1]);
   assert.deepEqual(asked.at(-1), { path: "/auth/passkey/remove", key: "k3", body: { id: "a" } });
   assert.equal(gone.pop(), "again");
+  answers.push([200, { removed: "b" }]);
+  await press(passkeys.parts[1].parts.at(-1));
+  assert.deepEqual([asked.at(-1).body, gone.pop()], [{ id: "b" }, "again"]);
+  assert.match(confirmed[0], /Every device that signed in with it/);
+  assert.match(confirmed[1], /This device is signed out too/);
 
   answers.push([500, { error: "no" }]);
   await open({ passkeys, "auth-status": status });
