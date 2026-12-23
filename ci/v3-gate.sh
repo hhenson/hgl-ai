@@ -41,6 +41,8 @@
 # no limit) is stopped by ci/v3-silence.rs. That fails its unit, by the test that was
 # running; the other units still run. Doc tests have no such limit: rustdoc runs each merged
 # example in a process of its own only without a runner (hgl-ai#3583).
+# What the failed tests printed comes again at the end, where `hgl-ai build log` opens the log:
+# at most HGL_AI_V3_FAILED_BYTES bytes of each target (default 16384, 0 for none; hgl-ai#3753).
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -610,6 +612,29 @@ if [ "$release_opt" = 0 ]; then
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 fi
 
+# How much of what a target's failed tests printed is repeated at the end.
+failed_bytes=${HGL_AI_V3_FAILED_BYTES:-16384}
+case $failed_bytes in
+  *[!0-9]* | 0?* | ????????*)
+    say "HGL_AI_V3_FAILED_BYTES=$failed_bytes is not a number from 0 to 9999999: the default, 16384, is used"
+    failed_bytes=16384
+    ;;
+esac
+# `show_failed TARGET FILE`: from the test output in FILE. Indented, so that no line of a
+# test is read as the gate's own.
+show_failed() {
+  [ "$failed_bytes" != 0 ] && [ -f "$2" ] || return 0
+  LC_ALL=C awk '/^---- .* (stdout|stderr) ----$/ { on = 1 } /^test result: / { on = 0 } on' \
+    "$2" >"$scratch/shown" || die "$1: cannot read the test output"
+  [ -s "$scratch/shown" ] || return 0
+  size=$(($(wc -c <"$scratch/shown")))
+  cut=
+  [ "$size" -le "$failed_bytes" ] || cut=", the first $failed_bytes of $size bytes (HGL_AI_V3_FAILED_BYTES)"
+  say "$1: its failed tests printed$cut:"
+  head -c "$failed_bytes" "$scratch/shown" | LC_ALL=C sed 's/^/    /'
+  echo
+}
+
 # The limit on a test program's silence, held by Cargo's runner for the host.
 silence=
 silence_var=
@@ -714,6 +739,7 @@ report() {
     ended="$ended$goal "
     key=$(key_of "$goal")
     cat "$scratch/log-$key"
+    [ "$status" = 0 ] || echo "$goal" >>"$scratch/red"
     if [ "$status" = 0 ]; then
       say "$goal: ends"
     elif [ -s "$scratch/failed-$key" ]; then
@@ -726,6 +752,7 @@ report() {
     case $ended in *" $goal "*) continue ;; esac
     key=$(key_of "$goal")
     [ ! -f "$scratch/log-$key" ] || cat "$scratch/log-$key"
+    echo "$goal" >>"$scratch/red"
     echo "  $goal: did not end" >>"$scratch/failed"
   done
   : >"$scratch/reported"
@@ -752,6 +779,7 @@ if [ "$pack" = 1 ]; then
   cargo fetch --quiet --locked --manifest-path units/checks/Cargo.toml &&
     cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- \
       --pack "$programs/pack" "$scratch/pack" "$at_once" $gated || fail "the packs"
+  for unit in $gated; do show_failed "units/$unit" "$scratch/pack.$unit"; done
   [ ! -f "$scratch/pack" ] || while IFS= read -r red; do fail "$red"; done <"$scratch/pack"
   stop_on_failure
   say "pass:$targets"
@@ -764,6 +792,7 @@ fi
 lanes | report
 [ -f "$scratch/reported" ] || die "the targets' results were not read"
 if [ -s "$scratch/failed" ]; then
+  while IFS= read -r goal; do show_failed "$goal" "$scratch/log-$(key_of "$goal")"; done <"$scratch/red"
   failed="
 $(cat "$scratch/failed")"
 fi

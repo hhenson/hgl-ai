@@ -65,6 +65,8 @@ reject() {
   if gate "$@" >"$work/out" 2>&1; then cat "$work/out"; exit 1; fi
   grep -F "$expected" "$work/out" || { cat "$work/out"; exit 1; }
 }
+# What the last run repeats of the first unit's failed tests.
+said() { sed -n '/^v3-gate: units\/first: its failed tests printed/,$p' "$work/out" >"$work/said"; }
 
 recipe=units/first/recipe.toml
 gate first
@@ -497,6 +499,8 @@ for tier in '' --integration; do
     reject 'v3-gate: FAIL units/first: cargo test --locked' $tier first)
   grep -x 'test src/lib.rs - a_exits (line 1) ... ok' "$work/out"
   grep -x 'test src/lib.rs - b_fails (line 5) ... FAILED' "$work/out"
+  said
+  grep -x '    ---- src/lib.rs - b_fails (line 5) stdout ----' "$work/said"
 done
 unset REAL_TESTS
 git restore --source="$good" --staged --worktree .
@@ -537,6 +541,22 @@ for faulty in 'read("../../contracts/first/one.json").unwrap(); let _ = Path::ne
   (cd units/first && "$REAL_CARGO" test --quiet --locked --test reads)
   reject 'v3-gate: FAIL units/first: test reads' --pack first
 done
+# What a failed test printed is at the end too, below the units that ended after it (#3753).
+packed "$embedded"' println!("v3-gate: FAIL a test"); panic!("{}", "why ".repeat(9));' tests/reads
+reject 'v3-gate: FAIL units/first: test reads' --pack first
+said
+grep -x '    v3-gate: FAIL a test' "$work/said"
+grep -x '    why why why why why why why why why ' "$work/said"
+(HGL_AI_V3_FAILED_BYTES=9 && export HGL_AI_V3_FAILED_BYTES &&
+  reject 'v3-gate: FAIL units/first: test reads' --pack first)
+grep -E '^v3-gate: units/first: its failed tests printed, the first 9 of [0-9]+ bytes \(HGL_AI_V3_FAILED_BYTES\):$' "$work/out"
+grep -x '    ---- read' "$work/out"
+(HGL_AI_V3_FAILED_BYTES=0 && export HGL_AI_V3_FAILED_BYTES &&
+  reject 'v3-gate: FAIL units/first: test reads' --pack first)
+if grep 'its failed tests printed' "$work/out"; then exit 1; fi
+(HGL_AI_V3_FAILED_BYTES=x && export HGL_AI_V3_FAILED_BYTES &&
+  reject 'v3-gate: FAIL units/first: test reads' --pack first)
+grep -F 'HGL_AI_V3_FAILED_BYTES=x is not a number from 0 to 9999999: the default, 16384, is used' "$work/out"
 packed "$embedded" tests/unit
 reject 'v3-gate: FAIL units/first: tests.toml: reads: exit status: 127' --pack first
 packed "$embedded" 'tests/reads --format=json'
