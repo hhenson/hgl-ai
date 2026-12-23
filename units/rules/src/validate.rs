@@ -166,6 +166,21 @@ fn bindings(doc: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A builder reads its figures by its host's name, so no builder uses another key.
+/// A stored one stays until its removal and never blocks another edit. A figure that
+/// this version does not know is left alone.
+fn builder_hosts(doc: &Value, old: &Value) -> Result<()> {
+    for (figure, _) in map(&schema::sections()["builder"]["properties"]) {
+        for (host, v) in map(&doc["builder"][figure]) {
+            ensure!(
+                hub::is_host(host) || old["builder"][figure].get(host) == Some(v),
+                "builder.{figure} needs a host name: 1 to 32 of a-z, 0-9 and -, not - first"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn typed(doc: &Value) -> Result<()> {
     ensure!(
         schema::accepts("doc.rules.v2", doc),
@@ -266,6 +281,7 @@ pub fn typed(doc: &Value) -> Result<()> {
 }
 pub async fn document(h: &dyn Hub, doc: &Value, old: &Value, event: &Value) -> Result<()> {
     typed(doc)?;
+    builder_hosts(doc, old)?;
     for (id, v) in map(&doc["screen_rules"]) {
         let before = &old["screen_rules"][id];
         if v["mode"] == "act" && before != v && v.get("retired_at").is_none() {

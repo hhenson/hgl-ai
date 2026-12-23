@@ -1,5 +1,5 @@
 use super::*;
-use crate::review_judge::{Outcome, judge};
+use crate::review_judge::{Limits, Outcome, judge};
 use crate::review_policy::{DEC14, DEC19, PolicyDoc};
 use hgl_ai_kit::Place;
 
@@ -729,7 +729,8 @@ fn writer_conflict_projects_the_full_family_list_only_for_a_missing_review() {
         )
         .unwrap();
         let doc = policy(1, DEC14);
-        facts.require_review(Ok(&doc), judge(Ok(&doc), &facts.change, &facts.receipts))
+        let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
+        facts.require_review(Ok(&doc), judged, &Limits::default())
     };
     let error = assess(&events).unwrap_err();
     let conflict = error.downcast_ref::<WriterConflict>().unwrap();
@@ -821,7 +822,7 @@ fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding()
         let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
         let open = facts.unanswered_finding(Ok(&doc), Some(&judged));
         assert_eq!(open.map(|o| o.at), (!holds).then_some(41), "{judged}");
-        match facts.require_review(Ok(&doc), judged) {
+        match facts.require_review(Ok(&doc), judged, &Limits::default()) {
             Ok(j) => {
                 assert!(holds, "{j}");
                 let Outcome::Holds { stages, .. } = &j.outcome else {
@@ -844,7 +845,9 @@ fn the_policy_says_whether_a_writer_family_review_counts_and_answers_a_finding()
     let facts = check(&[writer(), stale], false);
     let doc = policy(1, &text("writer_family_counts = true"));
     let judged = judge(Ok(&doc), &facts.change, &facts.receipts);
-    let error = facts.require_review(Ok(&doc), judged).unwrap_err();
+    let error = facts
+        .require_review(Ok(&doc), judged, &Limits::default())
+        .unwrap_err();
     assert!(error.to_string().contains("needs current"), "{error}");
     assert!(error.downcast_ref::<WriterConflict>().is_none());
 }
@@ -965,7 +968,9 @@ async fn retained_complex_policy_never_accepts_sol_alone_on_ambiguous_or_mixed_c
         )
         .await
         .unwrap();
-    let policy = PolicyDoc::read(&hub.connect("lander")).await.unwrap();
+    let policy = PolicyDoc::read(&hub.connect("lander"), &Limits::default())
+        .await
+        .unwrap();
     let sol = sol_or_astra(41, false, "test-first");
     for (labels, class, risk) in [
         (

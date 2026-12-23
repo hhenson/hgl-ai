@@ -161,8 +161,8 @@ pre { white-space: pre-wrap; font: .875rem/1.5 ui-monospace, "SF Mono", Menlo, m
 .strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: .75rem; margin: 0; padding: 0; list-style: none; }
 .strip li { padding: .65rem .85rem; }
 .strip small { display: block; color: var(--ink-2); line-height: 1.45; }
-.strip .bad { color: var(--critical-text); }
-.strip .warn { color: var(--warning-text); }
+.strip .bad, td .bad { color: var(--critical-text); }
+.strip .warn, td .warn { color: var(--warning-text); }
 .strip .ends strong { font-size: 1.15rem; line-height: 1.3; }
 .bar { display: block; width: 100%; height: .75rem; margin: .3rem 0; }
 .bar .all { fill: var(--line); }
