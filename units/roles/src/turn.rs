@@ -718,9 +718,14 @@ async fn run_held(
             (Err(e), _) => fail(j, &mut result, &e.to_string(), None),
             // The branch that `check_ready` read on the forge.
             (Ok(()), Some(branch)) => {
-                let said = work::read_work(&ck.dir)?.ready.filter(|r| r.0 == start);
-                let said = said.as_ref().map(|r| r.1.as_str());
-                let ready = note_send::stamp_ready(j, pass, branch, &start, said);
+                let work = work::read_work(&ck.dir)?;
+                let here = |kept: Option<(String, String)>| {
+                    kept.filter(|(head, _)| *head == start)
+                        .map(|(_, text)| text)
+                };
+                let (said, headline) = (here(work.ready), here(work.headline));
+                let (said, headline) = (said.as_deref(), headline.as_deref());
+                let ready = note_send::stamp_ready(j, pass, branch, &start, said, headline);
                 result["messages"] = json!([ready]);
             }
             (Ok(()), None) => fail(j, &mut result, "the task has no branch", None),
@@ -853,7 +858,10 @@ async fn run_held(
             Some(checked.and_then(|()| {
                 let build = choice.at(&ck.trees, head).and_then(|build| {
                     // The Ready comes in a later turn, which runs no model.
-                    ck.journal(|rec| rec.ready = Some((head.to_owned(), said)))?;
+                    ck.journal(|rec| {
+                        rec.ready = Some((head.to_owned(), said.text));
+                        rec.headline = Some((head.to_owned(), said.headline));
+                    })?;
                     Ok(note_send::ready_build(j, head, build))
                 });
                 build.map_err(|e| e.to_string())

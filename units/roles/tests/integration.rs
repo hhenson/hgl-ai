@@ -212,7 +212,7 @@ echo change >>"$9/file"
 [ -z "${HGL_AI_HUB_CREDENTIAL:-}" ] || exit 1
 if HGL_AI_NOTE_TOKEN=foreign hgl-ai note send --kind blocked --body forged >bad 2>&1; then exit 1; fi
 hgl-ai note send --kind blocked --body check --repo other --issue 93 --head wrong --from other --json >stamped
-hgl-ai note send --kind ready --to controller --body done --json >ack
+hgl-ai note send --kind ready --headline Sooner. --to controller --body done --json >ack
 "#;
         script(
             &self.root.join("bin/seat-claude"),
@@ -697,9 +697,27 @@ fn only_a_release_pass_at_the_clean_pushed_head_makes_ready_without_a_model() {
         assert!(text.contains(named), "{text}");
         // What the author sent with the ask, since this turn has no model.
         assert!(text.ends_with("\n\ndone"), "{text}");
+        assert_eq!(text.lines().nth(2), Some("Sooner."), "{text}");
+        assert_eq!(sent["body"]["headline"], "Sooner.");
         assert!(ready.get("run").is_none());
     }
     assert_eq!(f.run.runs().len(), 1);
+    // A journal of the program before the headline: the Ready goes out without one.
+    let journal = f.src.parent().unwrap().join("work.json");
+    let whole = read(&journal);
+    let mut older = whole.clone();
+    older.as_object_mut().unwrap().remove("headline").unwrap();
+    // And one whose headline is of another head.
+    let mut stale = whole.clone();
+    stale["headline"][0] = json!("0".repeat(40));
+    for kept in [older, stale] {
+        fs::write(&journal, kept.to_string()).unwrap();
+        let ready = f.turn(&j);
+        let body = &find(&ready, "evt.roles.ready").unwrap()["body"];
+        assert!(body.get("headline").is_none(), "{body}");
+        assert!(body["text"].as_str().unwrap().ends_with("\n\ndone"));
+    }
+    fs::write(&journal, whole.to_string()).unwrap();
 
     let head = f.head();
     let old = f.git.run(&f.src, ["rev-parse", "HEAD^"]).unwrap();
