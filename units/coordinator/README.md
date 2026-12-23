@@ -49,14 +49,35 @@ A task that is refused, as for `tasks_in_hand` or the repository cap, has no
 later event of its own. Neither has one whose first bind the bridge refuses
 while no turn runs. So the end of any task, a helper's finished ask, a change of
 the rules and an allowance that is back offer the room to those that wait: by `queue_priority`, then by label place,
-until N is full (#3407). Only one that gets a worker, or that the bridge
-refuses, has a new decision. State slots and open pull requests count toward the repository
+until N is full (#3407). Other rules can change what a task waits for, so then
+each is tried, also with a full N. So it is at an `allowance-reset`, but with a full N
+no task is listed for one: a task that was refused for its allowance can keep that
+word until an end or other rules. Only one that
+gets a worker, that the bridge refuses, or that waits for something else than
+its last `park` says, has a new decision. State slots and open pull requests count toward the repository
 cap. A pull request that an end is known to have closed does not, even while
 state still shows it open: nothing offers the room again once state catches up.
 A bind that such an offer began holds its place, so a redelivery finishes it
 before it looks for more. A refusal is saved with the end of its step, and its
 `park` follows from there. The same event does not offer that task the room
 again: only a later one does.
+
+The `park` of a refusal states what the task waits for in `for` (#3886):
+
+| `for` | Cause |
+| --- | --- |
+| `room` | `tasks_in_hand`, the repository cap or a limit of `accounts` is full |
+| `allowance` | usage holds the account: at the rules' figure, spent, reserved, or no reading that says |
+| `hold` | a dispatch hold |
+| `family` | no account of a family that may review, whatever stands against one |
+| `owner` | something is wrong or missing, or no place ever comes free: a limit is 0, control seats hold all of it, or it is too small for the task's own author and reviews |
+
+One of several accounts is enough, so the first in this order counts. All that
+stands against one account must end, and the author and each review need a
+place, so there the last counts. An account that is out of the choice, such as
+one on another host than the one required, counts for nothing. A refusal without
+a word, as for a task that has ended, has no `for`. The word is made with the
+refusal (`src/cause.rs`) and never read from its text.
 
 An allowance comes back with no event of a task (#2994). A task that is refused
 while N and its repository have room is listed in `doc.coordinator.allowances`
@@ -159,6 +180,7 @@ failures (hgl-ai#3833).
 | `land_valid_seconds` | 1209600 | 86401 to 31536000 | Seconds for which the lander can take one land request, from each time it is sent. Longer than the day for which the hub takes a repeat for sent already, so that a later try is a new message |
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
+| `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |
@@ -496,7 +518,7 @@ Nothing starts a bound worker again after these events, so each gives one
 | --- | --- | --- |
 | `evt.bridge.turn` ended, with `idle`, not a reviewer's | `worker-stalled` | the task has no Ready in hand at the turn's `end_head` |
 | `evt.bridge.turn` ended, with `idle`, of `review` or `review-<stage>` | `worker-stalled` | the turn took in the review request that stands now, and no receipt answers it |
-| `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | always |
+| `evt.bridge.turn` failed, outcome not `quota` (#4135) | `turn-failed` | the turn is not run again (see "A turn that failed") |
 | `evt.roles.blocked` of a worker | `worker-blocked` | always |
 
 A Ready is in hand while it waits for review, signoff or landing. One that was
@@ -524,6 +546,29 @@ IDs come from the event's place. What to say is saved in the task's row with
 the event, and the task's end takes back what is not out. The note is kept
 back, as every escalation's is, until a live service sends `note.escalate`. It
 then goes out, unless the worker's next turn has started.
+
+### A turn that failed
+
+The bridge ends a turn's note when the turn fails, and nothing else retries it.
+So the coordinator sends the request once more, at once, to the binding that the
+worker has (#3645):
+
+- an implementor gets the coordinator's last note to it again under a new ID,
+  with the rule `failed-turn-again`;
+- a reviewer's request that stands and has no receipt is planned anew, as after
+  a spent allowance.
+
+After `failed_turn_tries` tries in a row the next failure gives the `turn-failed`
+escalation and no note. A clean turn that took in a note sets the worker's count
+back. A round end alone does not. An implementor's later note or next turn takes
+the place of a request that is not out yet.
+
+A failed turn is not run again, and is told at once, if it took in no note, if
+its binding is no longer in force, if the implementor's Ready is in hand or
+another turn has followed, if the reviewer owes no receipt, or if the worker is
+a helper (`debug`, `test`) or the pin updater. A spent allowance (`quota`) goes
+its own way and counts as no failure. A turn that the controller ended counts as
+one that failed.
 
 ### Work that was not run
 

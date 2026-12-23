@@ -5,6 +5,7 @@ use hgl_ai_kit::{EventStep, Hub, HubError, Message, Place, Revision, hub::EVENTS
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) struct Missed {
     kind: &'static str,
@@ -12,6 +13,10 @@ pub(super) struct Missed {
     through: &'static str,
     /// What it means that events were gone, for the log and the health check.
     risk: &'static str,
+    /// The first start leaves out what is there already.
+    from_now: bool,
+    /// The last event that the first start left out.
+    left_out: AtomicU64,
     gone: Mutex<Option<Gone>>,
 }
 
@@ -20,6 +25,9 @@ struct Through {
     /// When the stream was made: another one counts anew.
     stream: String,
     seq: u64,
+    /// The last event that the first start left out. 0: none.
+    #[serde(default)]
+    left_out: u64,
 }
 
 /// Places that the start could not read, since EVT no longer holds them.
@@ -36,8 +44,22 @@ impl Missed {
             kind,
             through,
             risk,
+            from_now: false,
+            left_out: AtomicU64::new(0),
             gone: Mutex::default(),
         }
+    }
+
+    /// The first start reads no event from before it.
+    pub fn starting_now(mut self) -> Self {
+        self.from_now = true;
+        self
+    }
+
+    /// Whether the first start left this one out. A new consumer still gives it, as does
+    /// one that waited while the program was changed.
+    pub fn leaves_out(&self, place: &Place) -> bool {
+        place.stream == EVENTS && place.seq <= self.left_out.load(Ordering::Relaxed)
     }
 
     fn lost(&self, first: u64, last: u64) {
@@ -95,16 +117,20 @@ impl Missed {
         let stream = state.created.to_rfc3339();
         let saved = hub.doc_get(self.through).await?;
         let revision = saved.as_ref().map(|doc| doc.revision);
-        let from = saved
-            .and_then(|doc| serde_json::from_value::<Through>(doc.value).ok())
-            .filter(|through| through.stream == stream)
-            .map_or(0, |through| through.seq);
+        let (from, left_out) = match saved {
+            None if self.from_now => (state.last, state.last),
+            saved => saved
+                .and_then(|doc| serde_json::from_value::<Through>(doc.value).ok())
+                .filter(|through| through.stream == stream)
+                .map_or((0, 0), |through| (through.seq, through.left_out)),
+        };
         Ok(Scan {
             missed: self,
             hub,
             kinds: [self.kind.to_owned()],
             stream,
             revision,
+            left_out,
             at: Place::new(EVENTS, from),
             tail: Place::new(EVENTS, state.last),
         })
@@ -117,6 +143,7 @@ pub(super) struct Scan<'a> {
     kinds: [String; 1],
     stream: String,
     revision: Option<Revision>,
+    left_out: u64,
     at: Place,
     tail: Place,
 }
@@ -149,12 +176,14 @@ impl Scan<'_> {
         let name = self.missed.through;
         let through = json!(Through {
             stream: self.stream,
-            seq: self.at.seq
+            seq: self.at.seq,
+            left_out: self.left_out,
         });
         match self.revision {
             Some(revision) => self.hub.doc_update(name, through, revision).await?,
             None => self.hub.doc_create(name, through).await?,
         };
+        self.missed.left_out.store(self.left_out, Ordering::Relaxed);
         Ok(())
     }
 }

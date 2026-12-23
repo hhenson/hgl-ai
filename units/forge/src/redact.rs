@@ -1,4 +1,4 @@
-//! Redaction of the text of others before it is written: a copy of the owner unit's.
+//! Redaction of what others say before it is written: a copy of the roles unit's.
 
 use regex::Regex;
 use std::collections::HashMap;

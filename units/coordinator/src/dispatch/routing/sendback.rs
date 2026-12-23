@@ -79,7 +79,8 @@ async fn take_over(
         snapshot: &snapshot,
         ..*pool
     };
-    Ok(pool.recommend(&worker, c.class.complexity, Request::Bind, None))
+    let pick = pool.recommend(&worker, c.class.complexity, Request::Bind, None);
+    Ok(pick.map_err(String::from))
 }
 
 fn bound(order: Option<&Order>) -> Option<&(Worker, Binding)> {

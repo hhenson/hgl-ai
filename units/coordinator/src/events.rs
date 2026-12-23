@@ -1,6 +1,6 @@
 //! Facts for admission. Unknown fields are ignored. Refuse an incomplete
 //! writer stamp before it can change review eligibility.
-use crate::{Complexity, Recommendation, Requirement, Task, Worker};
+use crate::{Complexity, Recommendation, Refusal, Requirement, Task, Worker};
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{
     About, Draft, Message, Seat,
@@ -697,11 +697,11 @@ pub(crate) struct Step {
     pub resent: Option<Box<Resent>>,
     pub worker: Worker,
     pub class: Complexity,
-    pub choice: Result<Recommendation, String>,
+    pub choice: Result<Recommendation, Refusal>,
 }
 
 /// What the implementor was asked when its turn ended on a spent allowance
-/// (#4135). Its IDs come from that end, so the request goes out again once.
+/// (#4135) or failed (#3645). Its IDs come from that end, so the request goes out again once.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Resent {
     /// The EVT place of the turn's end.
@@ -715,13 +715,25 @@ pub(crate) struct Resent {
     /// The decision that bound the worker before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
+    /// After a failed turn: which try in a row this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<usize>,
 }
 
 impl Resent {
-    pub const RULE: &str = "allowance-spent";
+    pub fn rule(&self) -> &'static str {
+        match self.again {
+            Some(_) => "failed-turn-again",
+            None => "allowance-spent",
+        }
+    }
 
     fn key(&self, task: &Task) -> String {
-        format!("quota-{}-{}", self.at, crate::review::scope(task))
+        let cause = match self.again {
+            Some(_) => "failed",
+            None => "quota",
+        };
+        format!("{cause}-{}-{}", self.at, crate::review::scope(task))
     }
 
     pub fn id(&self, task: &Task) -> String {
@@ -861,14 +873,17 @@ impl Step {
             }
             Err(why) => {
                 event["action"] = json!("park");
-                event["reason"] = json!(why);
+                event["reason"] = json!(why.why);
+                if let Some(word) = why.word() {
+                    event["for"] = json!(word);
+                }
             }
         }
         if let Some(asked) = &self.asked {
             asked.mark(&mut event);
         }
         if let Some(resent) = &self.resent {
-            event["rule"] = json!(Resent::RULE);
+            event["rule"] = json!(resent.rule());
             if let Some(old) = &resent.supersedes {
                 event["supersedes"] = json!(old);
             }
