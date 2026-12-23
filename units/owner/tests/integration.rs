@@ -201,6 +201,13 @@ async fn a_question_is_answered_once_and_its_seat_is_told() {
             && said.contains("Use the card's (note: keep it simple)"),
         "{said}"
     );
+    // The bridge says that a turn of the seat has the note, and the thread says so.
+    let ended = json!({ "note": first.env.id, "kind": "note.answer", "sender": "owner",
+        "seat": { "kind": "control", "name": "seat-a" }, "state": "ended", "end": "turn",
+        "turn": "20261218T000000Z-host-a-1" });
+    let ended = Draft::new("evt.bridge.note", ended).id("ended-1");
+    bridge.publish(ended).await.unwrap();
+    until(&mut record, |t| t["answer"]["taken_by"] == "seat-a").await;
     let late = ask(&console, words("answer-console", "answer-2")).await;
     assert_eq!(late.state, State::Refused);
 

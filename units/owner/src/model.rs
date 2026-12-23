@@ -54,6 +54,9 @@ word_enum!(
 pub struct QOption {
     pub label: String,
     pub line: String,
+    /// What follows if the owner takes it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub consequence: String,
 }
 
 impl QOption {
@@ -74,6 +77,7 @@ impl QOption {
         Ok(QOption {
             label: label.to_string(),
             line: line.to_string(),
+            consequence: String::new(),
         })
     }
 }
@@ -83,6 +87,34 @@ pub fn valid_label(l: &str) -> bool {
         && l.len() <= 16
         && l.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// What became of the note that carried the owner's words: nothing yet, or one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fate {
+    /// The seat whose turn took them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<String>,
+    /// Why no seat takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<String>,
+}
+
+impl Fate {
+    pub fn known(&self) -> bool {
+        self.taken_by.is_some() || self.dropped.is_some()
+    }
+
+    /// `taken by impl-demo#12, 27 Nov 14:05`
+    fn line(&self) -> Option<String> {
+        let taken = self.taken_by.as_deref();
+        let taken = taken.map(|by| signed(by, self.taken_at.as_deref().unwrap_or("-")));
+        taken
+            .map(|by| format!("taken by {by}"))
+            .or_else(|| Some(format!("not taken by any seat: {}", self.dropped.as_ref()?)))
+    }
 }
 
 /// The owner's answer to a question.
@@ -106,13 +138,14 @@ pub struct Answer {
     /// The operator relayed it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relayed: bool,
+    #[serde(flatten)]
+    pub fate: Fate,
 }
 
 /// One message of a thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
-    /// The id of the event or request that it came by, so that it is recorded once. A
-    /// field that the contract does not name.
+    /// The id of the event or request that it came by, so that it is recorded once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// A seat, `owner`, or `operator` for the way out `close`.
@@ -128,6 +161,12 @@ pub struct Message {
     /// The operator relayed the owner's words.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relayed: bool,
+    /// A seat's: it says what came of the owner's answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outcome: bool,
+    /// The owner's: whether a seat has them.
+    #[serde(flatten)]
+    pub fate: Fate,
 }
 
 impl Message {
@@ -183,6 +222,11 @@ pub struct Thread {
     pub options: Vec<QOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested: Option<String>,
+    /// Why it is suggested.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub example: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
     /// The newest messages; [`Thread::older`] more are in documents of their own.
@@ -216,7 +260,7 @@ pub struct Limits {
     pub quote: usize,
 }
 
-/// An option's line in a record, at most (bytes).
+/// An option's line, and its consequence, in a record, each at most (bytes).
 const LINE_MAX: usize = 1024;
 
 /// What a record leaves out, to be kept whole beside it.
@@ -271,8 +315,11 @@ impl Thread {
         let mut cut = false;
         cut |= shorten(&mut self.context, limits.text);
         cut |= shorten(&mut self.question, limits.text);
+        cut |= shorten(&mut self.reason, limits.text);
+        cut |= shorten(&mut self.example, limits.text);
         for o in &mut self.options {
             cut |= shorten(&mut o.line, LINE_MAX);
+            cut |= shorten(&mut o.consequence, LINE_MAX);
         }
         if let Some(a) = &mut self.answer {
             let whole = a.clone();
@@ -374,6 +421,15 @@ impl Thread {
                 ""
             };
             s.push_str(&format!("  {}: {}{mark}\n", o.label, o.line));
+            if !o.consequence.is_empty() {
+                s.push_str(&format!("     Then: {}\n", o.consequence.trim_end()));
+            }
+        }
+        if !self.reason.is_empty() {
+            s.push_str(&format!("Why: {}\n", self.reason.trim_end()));
+        }
+        if !self.example.is_empty() {
+            s.push_str(&format!("Example: {}\n", self.example.trim_end()));
         }
         if let Some(a) = &self.answer {
             s.push_str(&format!("\nAnswer: {}\n", self.answer_text(a, usize::MAX)));
@@ -386,10 +442,15 @@ impl Thread {
                     ""
                 };
                 format!("{} (owner{relayed})", m.signature())
+            } else if m.outcome {
+                format!("{} (outcome)", m.signature())
             } else {
                 m.signature()
             };
             s.push_str(&format!("\n{who}:\n{}\n", m.body.trim_end()));
+            if let Some(fate) = m.fate.line() {
+                s.push_str(&format!("({fate})\n"));
+            }
         }
         if self.partial() {
             s.push_str(&format!(
