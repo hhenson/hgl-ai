@@ -2,7 +2,7 @@
 use super::*;
 
 /// The implementor's refusal.
-fn refused(f: &Fixture) -> Refusal {
+pub(super) fn refused(f: &Fixture) -> Refusal {
     f.pool()
         .recommend(&task(1).worker("impl"), CLASS, Request::Bind, None)
         .unwrap_err()
@@ -15,7 +15,7 @@ fn says(f: &Fixture, word: For) {
 }
 
 /// The implementor alone, on these accounts. No review is due.
-fn alone(accounts: &[&str]) -> Fixture {
+pub(super) fn alone(accounts: &[&str]) -> Fixture {
     let mut f = fixtures();
     f.rules.mix =
         vec![serde_json::from_value(row("impl", json!([offer("balanced", accounts)]))).unwrap()];
@@ -32,13 +32,13 @@ fn reviewed() -> Fixture {
 
 impl Fixture {
     /// Another task's worker has the one place of the account.
-    fn full(&mut self, login: &str) {
+    pub(super) fn full(&mut self, login: &str) {
         let issue = 90 + u64::from(login.as_bytes()[0]);
         self.bound(issue, "review", login, "balanced");
         self.limit(login, 1);
     }
     /// A control seat has it, which no end of a task frees.
-    fn seated(&mut self, login: &str) {
+    pub(super) fn seated(&mut self, login: &str) {
         self.rules.seat.push(Control {
             name: format!("ctl-{login}"),
             account: Some(login.into()),
@@ -47,20 +47,20 @@ impl Fixture {
         });
         self.limit(login, 1);
     }
-    fn model_limit(&mut self, login: &str, workers: usize) {
+    pub(super) fn model_limit(&mut self, login: &str, workers: usize) {
         let account = self.rules.accounts.get_mut(login).unwrap();
         account.models.insert("balanced".into(), Limit { workers });
     }
-    fn hold(&mut self, covers: Value) {
+    pub(super) fn hold(&mut self, covers: Value) {
         self.rules
             .dispatch_hold
             .holds
             .push(json!({"covers":covers}));
     }
-    fn hold_account(&mut self, login: &str) {
+    pub(super) fn hold_account(&mut self, login: &str) {
         self.hold(json!({"kind":"account","account":login}));
     }
-    fn spend(&mut self, login: &str) {
+    pub(super) fn spend(&mut self, login: &str) {
         let own = |r: &&mut UsageRecord| r.login.as_deref() == Some(login);
         self.usage.iter_mut().find(own).unwrap().limit_reached = Some("primary".into());
     }

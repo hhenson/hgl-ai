@@ -18,8 +18,8 @@ use std::{
     sync::Arc,
 };
 
-const WAITS: &str = "doc.coordinator.allowances";
-const ACCOUNTS: &str = "doc.usage.account.";
+pub(crate) const WAITS: &str = "doc.coordinator.allowances";
+pub(crate) const ACCOUNTS: &str = "doc.usage.account.";
 const RULES: &str = "doc.rules.rules";
 pub(crate) const RULE: &str = "allowance-reset";
 

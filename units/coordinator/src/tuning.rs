@@ -56,6 +56,8 @@ pub struct Tuning {
     pub not_run_tries: usize,
     /// How often in a row a worker's failed turn is run again.
     pub failed_turn_tries: usize,
+    /// Seconds from one look at the accounts' state to the next, at least.
+    pub accounts_look_seconds: usize,
 }
 
 impl Default for Tuning {
@@ -80,6 +82,7 @@ impl Default for Tuning {
             step_reason_bytes: 4096,
             not_run_tries: 3,
             failed_turn_tries: 3,
+            accounts_look_seconds: 5,
         }
     }
 }
@@ -90,7 +93,7 @@ struct Key {
     slot: fn(&mut Tuning) -> &mut usize,
 }
 
-const KEYS: [Key; 19] = [
+const KEYS: [Key; 20] = [
     Key {
         name: "history_reads",
         range: 1..=1024,
@@ -190,6 +193,11 @@ const KEYS: [Key; 19] = [
         name: "failed_turn_tries",
         range: 0..=20,
         slot: |t| &mut t.failed_turn_tries,
+    },
+    Key {
+        name: "accounts_look_seconds",
+        range: 1..=3600,
+        slot: |t| &mut t.accounts_look_seconds,
     },
 ];
 
@@ -333,7 +341,8 @@ mod tests {
                     lander_text_bytes = 200\nland_ask_seconds = 45\n\
                     land_retry_seconds = 90\nland_valid_seconds = 172800\n\
                     step_tries = 5\nstep_retry_seconds = 70\nstep_reason_bytes = 500\n\
-                    not_run_tries = 1\nfailed_turn_tries = 2";
+                    not_run_tries = 1\nfailed_turn_tries = 2\n\
+                    accounts_look_seconds = 9";
         assert!(t.apply(Some(&table(good))).is_empty());
         let first = Tuning {
             history_reads: 8,
@@ -355,6 +364,7 @@ mod tests {
             step_reason_bytes: 500,
             not_run_tries: 1,
             failed_turn_tries: 2,
+            accounts_look_seconds: 9,
         };
         assert_eq!(t, first);
 
@@ -367,7 +377,8 @@ mod tests {
                      lander_text_bytes = 63\nland_ask_seconds = 0\n\
                      land_retry_seconds = 86401\nland_valid_seconds = 86400\n\
                      step_tries = 0\nstep_retry_seconds = 0\nstep_reason_bytes = 63\n\
-                     not_run_tries = 21\nfailed_turn_tries = 21\nother = 1";
+                     not_run_tries = 21\nfailed_turn_tries = 21\n\
+                     accounts_look_seconds = 0\nother = 1";
         let bad = t.apply(Some(&table(mixed)));
         assert_eq!(
             t,
@@ -397,6 +408,7 @@ mod tests {
                 "step_reason_bytes is 63, not an integer from 64 to 65536",
                 "not_run_tries is 21, not an integer from 0 to 20",
                 "failed_turn_tries is 21, not an integer from 0 to 20",
+                "accounts_look_seconds is 0, not an integer from 1 to 3600",
                 "unknown key other",
             ]
         );

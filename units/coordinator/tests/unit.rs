@@ -3,6 +3,8 @@ use hgl_ai_coordinator::*;
 use hgl_ai_kit::clock::parse_stamp;
 use serde_json::{Value, json};
 
+#[path = "unit/accounts.rs"]
+mod accounts;
 #[path = "unit/cause.rs"]
 mod cause;
 #[path = "unit/review_failover.rs"]
@@ -957,6 +959,7 @@ fn a_window_without_a_threshold_still_needs_unused_allowance() {
             scope: "all".into(),
             window: "session".into(),
             used_pct: 100.,
+            resets_at: None,
         });
         assert!(f.select(1, "impl").is_err());
         f.usage[0].buckets.last_mut().unwrap().used_pct = 99.;

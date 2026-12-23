@@ -179,6 +179,30 @@ The service in it is the release build. The tests are built in Cargo's test
 profile, as the gate builds them, so that v3's tester and the gate see the same
 failures (hgl-ai#3833).
 
+## The state of each account
+
+`doc.coordinator.accounts` says for each account of the rules, and each model
+that the mix offers on it, whether it gets work now, and if not why and until
+when (#3904). Its contract has the fields, the words and their order.
+`Pool::standing` (`src/standing.rs`) gives all that stands against a model on
+an account: the hold, the limits and the usage. The picker refuses where it
+gives anything, and the document states what ends last of it.
+
+A watcher (`src/accounts.rs`) writes the document beside the decisions, and only
+when it says something else. It looks when the rules, a reading, a seat's
+bindings, the pool or the list of spent turns (`ran_out`) change. It also looks
+when time alone does: a reset, the start or end of a reservation, a hold's end,
+or a reading that passes a guard's `max_age_s`. A look that fails is logged and
+tried again after `accounts_look_seconds`, and neither stops the unit nor holds
+up a decision.
+
+- A limit that the vendor names with no window (`limit_reached`) is the spent
+  window that the reading shows. If it shows none, no end is known.
+- A model without a family is `off`: the picker takes it for nothing.
+- A host whose bridge gives no answer to a bind is not in the document. The
+  health check `open-binds` names it.
+- `signed-out` is not written yet (#3917).
+
 ## Live figures
 
 `[coordinator.tuning]` of the host file. Every key is optional.
@@ -201,6 +225,7 @@ failures (hgl-ai#3833).
 | `land_retry_seconds` | 300 | 1 to 86400 | Seconds until a land request that waits for the lander is tried again. No other land request goes out while one has had no answer for less than this. A new value counts from the next wait |
 | `not_run_tries` | 3 | 0 to 20 | How often work that was not run is asked for again before the controller is told. The wait is the rules' (see "Work that was not run") |
 | `failed_turn_tries` | 3 | 0 to 20 | How often in a row a worker's failed turn is run again before the controller is told (see "A turn that failed") |
+| `accounts_look_seconds` | 5 | 1 to 3600 | Seconds from one look at the accounts' state to the next, at least (see "The state of each account") |
 | `step_tries` | 3 | 1 to 100 | Tries of one operator's step while its outcome is not known. Each can wait `bind_seconds` |
 | `step_retry_seconds` | 300 | 1 to 86400 | Seconds until an operator's step that is still open, or a bind that got no answer, is tried again |
 | `step_reason_bytes` | 4096 | 64 to 65536 | The operator's reason in the worker's note and the decision |

@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{cmp::Reverse, fmt};
 
 /// What stands against a choice. The words from `full` to `off` are those of
-/// an account in `doc.coordinator.accounts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// an account in `doc.coordinator.accounts`, in that contract's order: from
+/// what ends by itself to what needs a person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Cause {
     /// Every place of a limit is taken.
