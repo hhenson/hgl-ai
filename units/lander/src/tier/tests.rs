@@ -190,6 +190,39 @@ fn tier_paths_and_precedence() {
     }
 }
 
+/// The table is for the coordinator too (#3267): `for_routing` gives the same tier,
+/// receipt and bar. It raises a tier label that is `below` by itself. Here such a label
+/// leaves the tier unknown, and then the review is required.
+#[test]
+fn the_review_requirement_follows_the_shared_table() {
+    let table: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/review-receipt.json")).unwrap();
+    let cases = table["cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+    for case in cases {
+        let row = &table["gates"][case["gate"].as_str().unwrap()];
+        let file = json!({"github":{"gate":{"demo":row}},"landing":{"overriders":[]}});
+        let gate = Gate::read(&file, "demo").unwrap();
+        let names = |key: &str| serde_json::from_value::<Vec<String>>(case[key].clone()).unwrap();
+        let files = paths([case["path"].as_str().unwrap()]);
+        let found = gate.assess(&files, &labels(&names("issue"), &names("pr")));
+        if case["below"] == true {
+            let why = found.unwrap_err().to_string();
+            assert!(
+                why.contains(&format!("below minimum {}", case["tier"])),
+                "{case}: {why}"
+            );
+            continue;
+        }
+        let expected = Assessment {
+            tier: serde_json::from_value(case["tier"].clone()).unwrap(),
+            review_receipt: case["review_receipt"].as_bool().unwrap(),
+            bar: serde_json::from_value(case["bar"].clone()).unwrap(),
+        };
+        assert_eq!(found.unwrap(), expected, "{case}");
+    }
+}
+
 fn decode(bytes: &[u8], seq: u64) -> Message {
     Message::decode(bytes, Place::new("EVT", seq)).unwrap()
 }
@@ -820,7 +853,7 @@ mod visits {
 }
 
 #[test]
-fn task_scope_checks_exact_files_and_directory_boundaries() {
+fn a_units_scope_checks_exact_files_and_directory_boundaries() {
     let scope = ["units/demo/", "contracts/one.json"];
     assert!(
         check_scope(

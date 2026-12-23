@@ -424,8 +424,9 @@ impl<'a> Checked<'a> {
 
     /// The last finding at this head that no later clean review answers. A receipt that
     /// can earn no credit answers nothing: none of a seat that wrote the change, and none
-    /// that every stage of the rule in `judged` refuses. Without a rule no review holds
-    /// either, and only a receipt of a family that wrote the change is left out.
+    /// that every stage of the rule in `judged` refuses. Without a rule only a receipt of
+    /// a family that wrote the change is left out: no review holds then, unless the landing
+    /// settings waive it.
     pub(crate) fn unanswered_finding(
         &self,
         policy: Result<&PolicyDoc, &str>,

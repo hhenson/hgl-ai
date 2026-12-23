@@ -102,6 +102,22 @@ change cannot choose its own. The rows are read again at each check of an attemp
 - The unit `repository` has its `tests.toml` at the root. The status names it, and
   `evt.lander.landed` has empty `units`: nothing is deployed from it.
 
+### A review that the settings waive
+
+`review_receipt` of the landing settings says whether a tier needs a review (#3267). It is
+read for the tier after every raise, and the architect bar always needs one. The
+coordinator asks for reviews by the same value.
+
+- Where it is false, no receipt is needed. Line 2 `holds` and its record names the tier.
+  `evt.lander.landed` has no `review`.
+- Still needed: no open finding, no contradictory receipts, an unbroken chain of turns, no
+  freeze and the sign-off of a bar. The attempt still binds `doc.rules`, and rules that
+  cannot be read stop the landing.
+- An open finding needs a later clean review, as at any tier. If that review saw an older
+  `main`, line 2 is `missing` until there is one of the current `main`.
+- Where the tier is unknown, the review is required.
+- The saved attempt names the waiver. A lander from before #3267 does not start on it.
+
 ### A step left out
 
 For the unit `repository` alone (#3548, #3594). The gate is asked with `full: false`,
@@ -349,7 +365,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   signoffs, builds and verdicts after that push count. A new gate can
   restate verified work with its own build and run IDs. Check the union of paths
   from merge base to head and from current main to the verified staged tree.
-  Both names of a rename count for scope, tier and signoff. Scope matching
+  Both names of a rename count for scope, tier and signoff. The scope is the unit
+  that the gate was chosen for: no assignment names paths, and Forge checks at each
+  Ready what the task's labels allow. Matching
   follows `units/forge/src/adaptor/ready.rs`. Reopen the landing file on every
   check. The owner supplies
   `tier3_paths` explicitly, including an empty list. No small-fix discount.
@@ -443,7 +461,7 @@ both refs before the next holder reconciles the missed push.
   #2960 and the forge publisher (#2392) supply the current decision on this
   PR and head, refuse `bar = "owner"` and the exception for a new omission
   even when the builder reports `no-builder`.
-- Dispatch tests use one unit, explicit verdicts and a required review.
+- Dispatch tests use one unit and explicit verdicts.
   All platform omissions are refused pending checks of protected settings,
   recipes on main and the staged merge, the release list and builder capability.
   The builder's own statement supplies the build recipe revision. The

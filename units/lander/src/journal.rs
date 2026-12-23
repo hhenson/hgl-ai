@@ -49,13 +49,17 @@ enum State {
 impl Record {
     /// Check the persisted evidence without rerunning a newer policy.
     fn valid_success(&self) -> bool {
-        let Outcome::Holds { rule, path, stages } = &self.review.outcome else {
+        if self.review.revision.is_none_or(|n| n == 0) {
             return false;
+        }
+        let (rule, path, stages) = match &self.review.outcome {
+            Outcome::Holds { rule, path, stages } => (rule, path, stages),
+            Outcome::Waived { tier } => return (1..=3).contains(tier),
+            _ => return false,
         };
         let mut names = BTreeSet::new();
         let mut receipts = BTreeSet::new();
-        self.review.revision.is_some_and(|n| n > 0)
-            && is_id(rule)
+        is_id(rule)
             && is_id(path)
             && (1..=MAX_STAGES).contains(&stages.len())
             && stages.iter().all(|s| {
