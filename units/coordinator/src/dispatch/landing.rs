@@ -15,7 +15,7 @@ use crate::{
     review_policy::PolicyDoc,
     tuning::Tuning,
 };
-use hgl_ai_kit::{About, Draft, hub::new_id};
+use hgl_ai_kit::{About, Draft, Time, hub::new_id};
 use serde_json::json;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -57,7 +57,28 @@ pub(super) struct Land {
     // step. A newer one can be of the entry that its request joined.
     #[serde(default)]
     seen: u64,
+    // The lander's last answer was a fault of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fault: Option<Fault>,
     state: Standing,
+}
+
+/// Faults of the lander in a row, for one step.
+#[derive(Clone, Serialize, Deserialize)]
+struct Fault {
+    /// No try goes out before this, whatever event routes the task.
+    due: Time,
+    times: u64,
+}
+
+impl Fault {
+    /// One is no news: a push that is under way refuses an ask as well.
+    fn later(&self) -> Later {
+        Later::Fault {
+            at: self.due,
+            failing: self.times > 1,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -576,6 +597,7 @@ impl Dispatch {
             unsigned: None,
             signoff_after: same.map_or(0, |l| l.signoff_after),
             seen: last.map_or(0, |r| r.seq),
+            fault: None,
             state: Standing::Asking,
         })
     }
@@ -666,6 +688,9 @@ impl Dispatch {
         if entry.is_some() {
             return Ok(Asked::Later(Later::Record(due())));
         }
+        if let Some(fault) = land.fault.as_ref().filter(|f| f.due > clock.now()) {
+            return Ok(Asked::Later(fault.later()));
+        }
         if let Some(at) = crate::again::quiet(hub).await? {
             return Ok(Asked::Later(Later::Held(at)));
         }
@@ -677,7 +702,11 @@ impl Dispatch {
             answer = hub.request(land.ask(&task), sent + valid) => Some(answer?),
             () = clock.until(sent + wait) => None,
         };
+        let faults = land.fault.take().map_or(0, |f| f.times);
         let Some(Answer::Reply(answer)) = answer else {
+            if faults > 0 {
+                put(hub, j, &land, rev).await?;
+            }
             return Ok(Asked::Later(Later::Unanswered(due())));
         };
         let (reply_id, reply) = Reply::of(&answer.body).context("invalid lander reply")?;
@@ -707,14 +736,26 @@ impl Dispatch {
                 Ok(Asked::told(changed))
             }
             // It answers an earlier try. The one just sent can still be taken.
-            State::Refused if late(&reply) => Ok(Asked::Later(Later::Record(due()))),
+            State::Refused if late(&reply) => {
+                if faults > 0 {
+                    put(hub, j, &land, rev).await?;
+                }
+                Ok(Asked::Later(Later::Record(due())))
+            }
             // The fault is the lander's own, and it did not take the ask. It
             // keeps this answer to the id, so the next try has another (#3407).
-            // A drop meanwhile holds: the lander keeps it too (#3384).
+            // A drop meanwhile holds: the lander keeps it too (#3384). An
+            // earlier copy can still be taken, so `asked` knows every try.
             State::Refused if again(&reply) => {
-                land.request = new_id();
+                land.request = crate::refusal::next_try(&land.request);
+                let fault = Fault {
+                    due: due(),
+                    times: faults + 1,
+                };
+                let later = fault.later();
+                land.fault = Some(fault);
                 put(hub, j, &land, rev).await?;
-                Ok(Asked::Later(Later::Fault(due())))
+                Ok(Asked::Later(later))
             }
             State::Refused => {
                 let reason = reply.reason.unwrap_or_default();

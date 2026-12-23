@@ -176,12 +176,10 @@ impl Dispatch {
             && (j.row.pending.as_ref().is_some_and(|p| p.asked.is_some())
                 || j.row.stepped.as_ref().is_some_and(|s| !s.done));
         match rev.filter(|_| open) {
-            Some(rev) => match self.resume(hub, &mut j, rev).await {
-                Ok((Handled::Refused(why) | Handled::Stuck(why), _)) => {
-                    let why = single_line(&why, tuning.escalation_bytes);
-                    crate::wake::unassigned(hub, task, trigger, &why).await?;
+            Some(rev) => match self.resume(hub, &mut j, rev, Some(trigger)).await {
+                Ok((_, rev)) => {
+                    self.park(hub, &mut j, rev).await?;
                 }
-                Ok((Handled::Done, _)) => (),
                 Err(_) => {
                     let later = Later::Unanswered(self.step_due(hub));
                     return again::set(&STEP, hub, task, trigger, Some(later)).await;
@@ -219,8 +217,13 @@ impl Dispatch {
         // Finish what is open first: this step, or what stands before it.
         if j.row.pending.is_some() || j.row.stepped.as_ref().is_some_and(|s| !s.done) {
             let assigns = j.row.pending.as_ref().is_none_or(|p| p.choice.is_ok());
-            let (outcome, next) = self.resume(hub, &mut j, rev).await?;
-            rev = next;
+            // The answer tells of this step's own refusal, and of no other's.
+            let park = match &mine {
+                Some(_) => None,
+                None => Some(hub.events_tail().await?.seq),
+            };
+            let (outcome, next) = self.resume(hub, &mut j, rev, park).await?;
+            rev = self.park(hub, &mut j, next).await?;
             match (mine, outcome) {
                 (Some((_, set_aside)), Handled::Done) => return Ok(Ok(set_aside)),
                 (Some(_), Handled::Refused(why) | Handled::Stuck(why)) => return refused(why),
@@ -361,21 +364,23 @@ impl Dispatch {
         let later = Later::Record(self.step_due(hub));
         again::set(&STEP, hub, task, tail, Some(later)).await?;
         rev = j.save(hub, Some(rev)).await?;
-        let (outcome, _) = self.carry_out(hub, &mut j, rev, false).await?;
+        let (outcome, _) = self.carry_out(hub, &mut j, rev, false, None).await?;
         Ok(match outcome {
             Handled::Done => Ok(set_aside),
             Handled::Refused(why) | Handled::Stuck(why) => Err(why),
         })
     }
 
-    /// Take up the row's open step, whose bind or note may be out already.
+    /// Take up the row's open step, whose bind or note may be out already. With
+    /// `park`, an event's place, the row keeps a refusal until it is on record.
     pub(super) async fn resume(
         &self,
         hub: &dyn Hub,
         j: &mut Journal,
         rev: Revision,
+        park: Option<u64>,
     ) -> Result<(Handled, Revision)> {
-        self.carry_out(hub, j, rev, true).await
+        self.carry_out(hub, j, rev, true, park).await
     }
 
     async fn carry_out(
@@ -384,6 +389,7 @@ impl Dispatch {
         j: &mut Journal,
         mut rev: Revision,
         retry: bool,
+        park: Option<u64>,
     ) -> Result<(Handled, Revision)> {
         let outcome = if j.row.pending.is_some() {
             let outcome = self.resolve(hub, j, &mut rev, retry).await?;
@@ -406,6 +412,9 @@ impl Dispatch {
             } else {
                 j.row.stepped = None;
             }
+        }
+        if let (Some(at), Handled::Refused(why) | Handled::Stuck(why)) = (park, &outcome) {
+            j.row.unassigned = Some(self.unassigned(at, why, false));
         }
         rev = j.save(hub, Some(rev)).await?;
         again::set(&STEP, hub, &j.row.task, 0, None).await?;
