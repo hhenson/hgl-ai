@@ -139,7 +139,10 @@
             "required": ["hits", "misses", "uncacheable"]
           },
           "limit": {"enum": ["memory", "time"]},
-          "reason": {"type": "string"},
+          "reason": {
+            "description": "Why it did not run, or what stopped it. Of a `skipped` step that the landed recipe leaves out on this platform it is `left out by the landed recipe`, word for word, with neither `selection` nor `trigger_skip`: the row has no other mark, and a reader counts the build as whole by it (hgl-ai#3315).",
+            "type": "string"
+          },
           "selection": {
             "enum": [
               "unrelated",
