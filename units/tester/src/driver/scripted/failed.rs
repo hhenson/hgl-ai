@@ -21,8 +21,10 @@ fn exited(code: i32) -> StepRun {
     }
 }
 
+type Counts = (u64, u64, u64);
+
 /// The counts, and each failed test's name with what is shown of it.
-fn told(s: &Summary) -> ((u64, u64, u64), Vec<(&str, &str)>) {
+fn told(s: &Summary) -> (Counts, Vec<(&str, &str)>) {
     let t = &s.tests;
     let failures = t.failures.iter();
     (
