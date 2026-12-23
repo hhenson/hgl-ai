@@ -159,6 +159,16 @@ impl Rig {
         self.put("rules", "doc.rules.rules", rules).await;
     }
 
+    /// The rule names another issue now.
+    async fn new_rule(&self, issue: u64) {
+        let hub = self.bus.connect("rules");
+        let doc = hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
+        let rules = json!({"deputy":{"decisions_issue":{"repo":"demo","issue":issue}}});
+        hub.doc_update(&doc.name, rules, doc.revision)
+            .await
+            .unwrap();
+    }
+
     fn message(&mut self, draft: Draft) -> Message {
         self.events += 1;
         let (mut env, body) = draft.stamp("owner", &self.clock);
@@ -333,12 +343,7 @@ async fn a_rule_that_names_a_missing_issue_can_be_put_right() {
     rig.rule(31).await;
     rig.decide("e-1", decision("dec-1")).await;
     has(&rig.owed().unwrap(), &["demo#31 could not be read"]);
-    let hub = rig.bus.connect("rules");
-    let doc = hub.doc_get("doc.rules.rules").await.unwrap().unwrap();
-    let rules = json!({"deputy":{"decisions_issue":{"repo":"demo","issue":30}}});
-    hub.doc_update(&doc.name, rules, doc.revision)
-        .await
-        .unwrap();
+    rig.new_rule(30).await;
     rig.later().await;
     assert_eq!((rig.at(30).len(), rig.owed()), (1, None));
 }
@@ -386,6 +391,91 @@ async fn a_correction_that_gives_the_first_issue_is_also_where_the_rules_put_it(
     let other = json!({"what":"corrected","issue":"demo#13"});
     rig.decide("e-3", with(decision("dec-2"), other)).await;
     assert_eq!((rig.at(30).len(), rig.at(13).len()), (2, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_reaches_its_issue_though_the_wrong_one_cannot_be_written() {
+    // One that the forge does not have, and one in a repository with no row.
+    for wrong in ["demo#31", "other#12"] {
+        let mut rig = Rig::new();
+        rig.forge(|f| f.gone = 31);
+        let moved = json!({"what":"corrected","issue":"demo#13","was_issue":wrong});
+        rig.decide("e-1", with(decision("dec-1"), moved)).await;
+        assert_eq!((rig.at(13).len(), rig.all()), (1, 1), "{wrong}");
+        has(&rig.owed().unwrap(), &["event e-1", wrong]);
+        // The issue that has it is free for the next one, also after a restart.
+        let next = |id| with(decision(id), json!({"issue":"demo#13"}));
+        rig.decide("e-2", next("dec-2")).await;
+        assert_eq!(rig.at(13).len(), 2, "{wrong}");
+        rig.restart().await;
+        rig.decide("e-3", next("dec-3")).await;
+        rig.later().await;
+        assert_eq!((rig.at(13).len(), rig.all()), (3, 3), "{wrong}");
+        has(&rig.owed().unwrap(), &["event e-1", "0 more"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_is_corrected_and_struck_where_it_is() {
+    // What unit `owner` derives from the answer's message `m-1`.
+    const EVENT: &str = "cc9a4257b4dc5860c6017359f2a025ee";
+    const MADE: &str = "d-03613808ad97";
+    let corrected = json!({"what":"corrected","issue":"demo#13"});
+    for (more, there) in [(corrected, 13), (json!({"what":"struck"}), 31)] {
+        let mut rig = Rig::new();
+        rig.rule(30).await;
+        // Another decision rests on the same message.
+        let row = |id: &str, by: &str| json!({"id":id,"at":"20261223T155800Z","line":"Rejected.","by":by,"message":"m-1"});
+        let rows = [row("d-ffffffffffff", "deputy"), row(MADE, "owner")];
+        let thread = json!({"id":"q-0123abcd","title":"The cadence","decisions":rows});
+        rig.put("owner", "doc.owner.thread.q-0123abcd", thread)
+            .await;
+        let body = json!({"id":"q-0123abcd","type":"answer","choice":"reject"});
+        let m = rig.message(draft(decisions::ANSWER, EVENT, body, None));
+        assert_eq!(rig.give(&m).await, Handled::Done);
+        has(&rig.at(30)[0], &[&format!("It is the decision `{MADE}`.")]);
+        rig.new_rule(31).await;
+        let later = with(decision(MADE), json!({"thread":"q-0123abcd"}));
+        rig.decide("e-2", with(later, more)).await;
+        assert_eq!((rig.at(30).len(), rig.at(there).len()), (2, 1));
+        assert_eq!((rig.all(), rig.owed()), (3, None));
+        has(&rig.at(30)[1], &[&format!("decision `{MADE}`**")]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_correction_of_the_line_does_not_say_that_the_issue_changed() {
+    let mut rig = Rig::new();
+    rig.rule(30).await;
+    rig.decide("e-1", decision("dec-1")).await;
+    rig.new_rule(31).await;
+    let line = json!({"what":"corrected","line":"Every three weeks."});
+    rig.decide("e-2", with(decision("dec-1"), line)).await;
+    assert_eq!((rig.at(30).len(), rig.at(31).len()), (2, 1));
+    let text = rig.at(31).remove(0);
+    let now = "It states no issue, so it is now recorded on demo#31, as the rules say.";
+    has(&text, &["It was recorded on demo#30.", now]);
+    assert!(!text.contains("now about"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_one_does_not_pass_a_correction_on_the_old_issue() {
+    let mut rig = Rig::new();
+    rig.rule(30).await;
+    rig.decide("e-1", decision("dec-1")).await;
+    // The event does not say that the decision is on demo#30.
+    rig.forge(|f| f.gone = 30);
+    let given = json!({"what":"corrected","issue":"demo#13"});
+    rig.decide("e-2", with(decision("dec-1"), given)).await;
+    rig.forge(|f| f.gone = 0);
+    rig.decide("e-3", with(decision("dec-3"), json!({"issue":"demo#30"})))
+        .await;
+    assert_eq!((rig.at(30).len(), rig.at(13).len()), (1, 1));
+    rig.later().await;
+    let texts = rig.at(30);
+    assert_eq!((texts.len(), rig.owed()), (3, None));
+    has(&texts[1], &["Correction", "`dec-1`"]);
+    has(&texts[2], &["`dec-3`"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -631,5 +721,40 @@ async fn a_skip_ends_one_that_is_owed_and_an_unskip_writes_it() {
     has(&rig.at(30)[1], &["`dec-1`"]);
     rig.restart().await;
     assert_eq!(rig.at(30).len(), 2);
+    running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unskip_after_a_correction_says_that_the_later_one_holds() {
+    let mut rig = Rig::new();
+    rig.stop();
+    rig.bus.only("req.forge.*", &["operator"]);
+    let mut running = serve(&rig.ingress).await;
+    let owner = rig.bus.connect("owner");
+    let first = with(decision("dec-1"), json!({"issue":"demo#12"}));
+    let moved = json!({"what":"corrected","issue":"demo#13","was_issue":"demo#12"});
+    let moved = with(decision("dec-1"), moved);
+    for (event, body) in [("blocked", first), ("moved", moved)] {
+        let event = draft(decisions::DECIDED, event, body, None);
+        owner.publish(event).await.unwrap();
+    }
+    running.wait(|s| s.handled.len() == 2).await;
+    rig.forge(|f| f.answers = [Some(503)].into());
+    rig.go();
+    rig.idle().await;
+    assert_eq!(rig.all(), 0);
+    assert_eq!(ask(&rig.bus, "skip").await, "done");
+    rig.later().await;
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (1, 1));
+    assert_eq!(ask(&rig.bus, "unskip").await, "done");
+    assert_eq!((rig.at(12).len(), rig.at(13).len()), (2, 1));
+    let told = "not the newest word on this decision:** a later one is on demo#13";
+    has(&rig.at(12)[1], &[told, "**Decision of the owner `dec-1`**"]);
+    // A strike goes where the correction put it.
+    let hub = &rig.ingress.hub;
+    let names = hub.doc_keys("doc.forge.decided.").await.unwrap();
+    assert_eq!(names.len(), 1);
+    let placed = hub.doc_get(&names[0]).await.unwrap().unwrap();
+    assert_eq!(placed.value["on"], json!({"repo":"demo","issue":13}));
     running.stop().await.unwrap();
 }

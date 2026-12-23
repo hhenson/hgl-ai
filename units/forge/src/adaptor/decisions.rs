@@ -15,6 +15,7 @@ use crate::{fact::digest, http::Method};
 use hgl_ai_kit::{Check, Doc, Handled, Hub, HubError, Message, Place, Time, hub::is_repo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ mod text;
 pub(super) const DECIDED: &str = "evt.owner.decided";
 pub(super) const ANSWER: &str = "evt.owner.answer";
 const PREFIX: &str = "doc.forge.recorded.";
-/// The issue that has the newest comment of a decision, by its thread and id.
+/// Where the newest comment of a decision is, by its thread and id.
 const PLACED: &str = "doc.forge.decided.";
 /// How far the events of each kind are saved: a start reads on from there.
 const DECISIONS: &str = "doc.forge.decisions";
@@ -34,7 +35,7 @@ const ANSWERS: &str = "doc.forge.answers";
 const RULES: &str = "doc.rules.rules";
 const THREAD: &str = "doc.owner.thread.";
 const HUB: &str = "the hub could not be read or written";
-const BEHIND: &str = "it waits for an earlier one on the same issue";
+const BEHIND: &str = "it waits for an earlier one on the same issue or of the same decision";
 /// The most that `quoted` may be.
 const MOST_QUOTED: usize = 20_000;
 
@@ -122,9 +123,37 @@ struct Item {
     /// change of the rules in between makes no second one. Empty: not fixed yet.
     #[serde(default)]
     to: Vec<Issue>,
+    /// The id of the decision that an answer makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made: Option<String>,
     settled: bool,
     #[serde(default)]
     skipped: bool,
+}
+
+impl Item {
+    async fn new(hub: &dyn Hub, msg: &Message, skipped: bool) -> Result<Self, HubError> {
+        Ok(Self {
+            place: msg.place.clone(),
+            message: Some(msg.to_json()),
+            to: Vec::new(),
+            made: made(hub, msg).await?,
+            settled: false,
+            skipped,
+        })
+    }
+
+    fn entry(&self) -> Option<Entry> {
+        Entry::read(self.message.as_ref()?, self.made.as_deref())
+    }
+}
+
+/// The document of a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Placed {
+    on: Issue,
+    /// The place of the event that the comment is of.
+    seq: u64,
 }
 
 /// What is read of an event.
@@ -136,12 +165,14 @@ struct Entry {
     stated: Option<Issue>,
     /// The issue that a correction takes it from.
     was: Option<Issue>,
+    /// The id of the decision that an answer makes.
+    made: Option<String>,
     /// The decision that it makes, corrects or strikes, as a key.
     decision: Option<String>,
 }
 
 impl Entry {
-    fn read(message: &Value) -> Option<Self> {
+    fn read(message: &Value, made: Option<&str>) -> Option<Self> {
         let (env, body) = (&message["env"], &message["body"]);
         let kind = env["kind"].as_str()?;
         let decided = kind == DECIDED;
@@ -151,7 +182,11 @@ impl Entry {
             let about = &env["about"];
             Issue::new(about["repo"].as_str(), about["issue"].as_u64())
         };
-        let decision = decided.then(|| digest(&(&body["thread"], &body["id"])));
+        let (thread, id) = if decided {
+            (&body["thread"], body["id"].as_str())
+        } else {
+            (&body["id"], made)
+        };
         Some(Self {
             id: env["id"].as_str()?.to_owned(),
             kind: kind.to_owned(),
@@ -159,7 +194,8 @@ impl Entry {
             body: body.clone(),
             stated,
             was: Issue::read(&body["was_issue"]),
-            decision,
+            made: made.map(str::to_owned),
+            decision: id.map(|id| digest(&(thread, id))),
         })
     }
 
@@ -198,11 +234,37 @@ fn doc_name(id: &str) -> String {
     format!("{PREFIX}{}", digest(&id))
 }
 
+/// As unit `owner` derives an id from the message `of`.
+fn derived(what: &str, of: &str) -> String {
+    hex::encode(&Sha256::digest(format!("{what}:{of}"))[..16])
+}
+
+/// The decision that an answer makes. The event does not state it, and a later correction
+/// or strike names it. It is read when the event comes, as the thread's record is bounded.
+/// Another decision can rest on the same message, so its id must be the answer's too.
+async fn made(hub: &dyn Hub, msg: &Message) -> Result<Option<String>, HubError> {
+    if msg.env.kind != ANSWER {
+        return Ok(None);
+    }
+    let thread = msg.body["id"].as_str().unwrap_or_default();
+    let Some(doc) = hub.doc_get(&format!("{THREAD}{thread}")).await? else {
+        return Ok(None);
+    };
+    let rows = doc.value["decisions"].as_array().into_iter().flatten();
+    let mut ids = rows.filter_map(|row| {
+        let (id, message) = (row["id"].as_str()?, row["message"].as_str()?);
+        let own = derived("event", message) == msg.env.id
+            && id.strip_prefix("d-") == Some(&derived("decision", message)[..12]);
+        own.then(|| id.to_owned())
+    });
+    Ok(ids.next())
+}
+
 /// One that is not settled.
 struct Open {
     /// The name of its document.
     doc: String,
-    /// The issues that it is known to go to.
+    /// The issues that it is known to go to, without those that have it.
     to: BTreeSet<Issue>,
     /// It states no issue, and the rules' one is not fixed yet.
     unstated: bool,
@@ -271,22 +333,37 @@ impl Decisions {
         }
     }
 
-    /// Whether an earlier one goes to one of these issues too, or is of the same
-    /// decision. `rule`: where those go that state no issue.
-    fn behind(&self, key: &str, entry: &Entry, to: &[Issue], rule: Option<&Issue>) -> bool {
+    /// Whether an earlier one that is like this is not settled.
+    fn after(&self, key: &str, like: impl Fn(&Open) -> bool) -> bool {
         let open = self.open.lock().unwrap();
         let mut earlier = open.iter().take_while(|(other, _)| other.as_str() < key);
-        earlier.any(|(_, open)| {
-            to.iter().any(|issue| open.to.contains(issue))
-                || open.unstated && rule.is_some_and(|rule| to.contains(rule))
-                || open.decision.is_some() && open.decision == entry.decision
+        earlier.any(|(_, open)| like(open))
+    }
+
+    /// Whether an earlier one still goes to this issue. `rule`: where those go that state
+    /// no issue.
+    fn behind(&self, key: &str, issue: &Issue, rule: Option<&Issue>) -> bool {
+        self.after(key, |open| {
+            open.to.contains(issue) || open.unstated && rule == Some(issue)
         })
+    }
+
+    /// This issue has it, so those that waited for that are tried at once.
+    fn written(&self, key: &str, issue: &Issue, now: Time) {
+        self.change(key, |open| {
+            open.to.remove(issue);
+        });
+        self.wake(now);
     }
 
     /// It is over, so those that waited for it are tried at once.
     fn over(&self, key: &str, now: Time) {
+        self.open.lock().unwrap().remove(key);
+        self.wake(now);
+    }
+
+    fn wake(&self, now: Time) {
         let mut open = self.open.lock().unwrap();
-        open.remove(key);
         for (key, open) in open.iter_mut().filter(|(_, open)| open.behind) {
             open.behind = false;
             self.due.add(key.clone(), now);
@@ -355,11 +432,7 @@ pub(super) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> H
 
 // One that comes again changes nothing.
 async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), HubError> {
-    let message = msg.to_json();
-    let Some(entry) = Entry::read(&message) else {
-        return Ok(());
-    };
-    let name = doc_name(&entry.id);
+    let name = doc_name(&msg.env.id);
     let item = match hub.doc_get(&name).await? {
         Some(doc) => match serde_json::from_value::<Item>(doc.value) {
             Ok(item) if item.settled => return Ok(()),
@@ -368,18 +441,14 @@ async fn save(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<(), Hub
             Err(_) => return Ok(()),
         },
         None => {
-            let item = Item {
-                place: msg.place.clone(),
-                message: Some(message),
-                to: Vec::new(),
-                settled: false,
-                skipped: false,
-            };
+            let item = Item::new(hub, msg, false).await?;
             hub.doc_create(&name, json!(item)).await?;
             item
         }
     };
-    ingress.decisions.add(&item, &entry, hub.clock().now());
+    if let Some(entry) = item.entry() {
+        ingress.decisions.add(&item, &entry, hub.clock().now());
+    }
     Ok(())
 }
 
@@ -397,7 +466,7 @@ pub(super) async fn load(ingress: &Ingress) -> crate::Result<()> {
         if item.as_ref().is_some_and(|item| item.settled) {
             continue;
         }
-        let entry = |item: Item| Some((Entry::read(item.message.as_ref()?)?, item));
+        let entry = |item: Item| Some((item.entry()?, item));
         match item.and_then(entry) {
             Some((entry, item)) => decisions.add(&item, &entry, hub.clock().now()),
             None => {
@@ -461,7 +530,7 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
         return Ok(());
     }
     let message = item.message.clone().ok_or_else(broken)?;
-    let entry = Entry::read(&message).ok_or_else(broken)?;
+    let entry = item.entry().ok_or_else(broken)?;
     let trouble = |why: String| (entry.name(), why);
     let place = item.place.clone();
     let hold = || {
@@ -528,21 +597,13 @@ async fn attempt(ingress: &Ingress, key: &str) -> Result<(), Trouble> {
 /// is written here, whatever else waits.
 async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
     let away = || Handled::Stuck(HUB.into());
-    let message = msg.to_json();
-    let Some(entry) = Entry::read(&message) else {
-        return Handled::Refused("invalid decision or answer of the owner".into());
-    };
-    let name = doc_name(&entry.id);
-    let new = Item {
-        place: msg.place.clone(),
-        message: Some(message),
-        to: Vec::new(),
-        settled: false,
-        skipped: true,
-    };
+    let name = doc_name(&msg.env.id);
     let doc = match hub.doc_get(&name).await {
         Ok(Some(doc)) => doc,
         Ok(None) => {
+            let Ok(new) = Item::new(hub, msg, true).await else {
+                return away();
+            };
             if hub.doc_create(&name, json!(new)).await.is_err() {
                 return away();
             }
@@ -559,14 +620,18 @@ async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
     if item.settled && !item.skipped {
         return Handled::Done;
     }
+    let Some(entry) = Entry::read(&msg.to_json(), item.made.as_deref()) else {
+        return Handled::Refused("invalid decision or answer of the owner".into());
+    };
     match record(ingress, hub, &mut item, &entry, None, None, doc).await {
         Ok(()) => Handled::Done,
         Err(why) => Handled::Stuck(why),
     }
 }
 
-/// Write it on each of its issues that does not have it, and settle it. `key`: its place
-/// in the queue, if it is there.
+/// Write it on each of its issues that does not have it, and settle it. An issue that
+/// cannot be written keeps it owed, and holds back no other. `key`: its place in the
+/// queue, if it is there.
 async fn record(
     ingress: &Ingress,
     hub: &dyn Hub,
@@ -579,29 +644,61 @@ async fn record(
     let away = |_: HubError| HUB.to_owned();
     let decisions = &ingress.decisions;
     let rule = rule(hub).await?;
-    if item.to.is_empty() {
-        item.to = targets(hub, entry, rule.as_ref()).await?;
+    let last = match &entry.decision {
+        Some(decision) => hub.doc_get(&format!("{PLACED}{decision}")).await,
+        None => Ok(None),
+    };
+    let last = last.map_err(away)?;
+    let placed = last
+        .as_ref()
+        .and_then(|doc| serde_json::from_value::<Placed>(doc.value.clone()).ok());
+    // An unskip can write one after a later one of its decision.
+    let later = placed.as_ref().filter(|p| p.seq > item.place.seq);
+    let fixed = !item.to.is_empty();
+    if !fixed {
+        let before = placed.as_ref().filter(|_| later.is_none());
+        item.to = targets(entry, rule.as_ref(), before.map(|p| &p.on))?;
     }
-    let first = item.to.first().cloned().ok_or(HUB)?;
-    if key.is_some_and(|key| decisions.behind(key, entry, &item.to, rule.as_ref())) {
-        return Err(BEHIND.into());
+    let to = item.to.clone();
+    if let Some(key) = key {
+        // Before anything can fail, so that no later one comes first on any of them.
+        decisions.change(key, |open| open.to = to.iter().cloned().collect());
+        let same = |open: &Open| open.decision.is_some() && open.decision == entry.decision;
+        if decisions.after(key, same) {
+            return Err(BEHIND.into());
+        }
     }
-    let mut missing = Vec::new();
-    for issue in &item.to {
-        missing.extend(lacking(ingress, issue, entry).await?);
+    let mut owed = None;
+    let mut waits = false;
+    let mut free = Vec::new();
+    for issue in &to {
+        if key.is_some_and(|key| decisions.behind(key, issue, rule.as_ref())) {
+            waits = true;
+            continue;
+        }
+        match lacking(ingress, issue, entry).await {
+            Ok(lacks) => free.push((issue, lacks)),
+            Err(why) => {
+                owed.get_or_insert(why);
+            }
+        }
     }
-    // Only now: a rule that names an issue which is not there can still be put right.
-    let fixed = json!(item);
-    if doc.value != fixed {
-        let saved = hub.doc_update(&doc.name, fixed.clone(), doc.revision);
+    let left = |owed: Option<String>| owed.or_else(|| waits.then(|| BEHIND.to_owned()));
+    // A rule that names an issue which is not there can still be put right, so until that
+    // issue can be written nothing is fixed.
+    let first = free.first().map(|(issue, _)| *issue);
+    let sure = fixed || entry.stated.is_some() || first == to.first();
+    if free.is_empty() || !sure {
+        return Err(left(owed).unwrap_or_else(|| HUB.into()));
+    }
+    let value = json!(item);
+    if doc.value != value {
+        let saved = hub.doc_update(&doc.name, value.clone(), doc.revision);
         doc.revision = saved.await.map_err(away)?;
-        doc.value = fixed;
+        doc.value = value;
     }
     if let Some(key) = key {
-        decisions.change(key, |open| {
-            open.to.extend(item.to.iter().cloned());
-            open.unstated = false;
-        });
+        decisions.change(key, |open| open.unstated = false);
     }
     let thread = if entry.is_decision() {
         &entry.body["thread"]
@@ -612,19 +709,42 @@ async fn record(
     let thread = hub.doc_get(&thread).await.map_err(away)?;
     let thread = thread.map(|doc| doc.value);
     let (figures, _) = decisions.figures.now();
-    let text = text::comment(entry, thread.as_ref(), &item.to, &figures);
+    let text = text::comment(entry, thread.as_ref(), &to, later.map(|p| &p.on), &figures);
     let text = format!("{text}\n\n{}", entry.marker());
-    for lacks in missing {
-        post(&lacks, &text, held.as_deref_mut()).await?;
+    let mut noted = later.is_some();
+    for (issue, lacks) in free {
+        if let Some(lacks) = lacks {
+            match post(&lacks, &text, held.as_deref_mut()).await {
+                Ok(()) => (),
+                Err(Failed::Forge(why)) => {
+                    owed.get_or_insert(why);
+                    continue;
+                }
+                Err(Failed::Hub(why)) => return Err(why),
+            }
+        }
+        // At once, as a skip can end it before the others have it.
+        if !noted && let Some(decision) = &entry.decision {
+            let now = Placed {
+                on: issue.clone(),
+                seq: item.place.seq,
+            };
+            if placed.as_ref() != Some(&now) {
+                let name = format!("{PLACED}{decision}");
+                let saved = match &last {
+                    Some(doc) => hub.doc_update(&name, json!(now), doc.revision).await,
+                    None => hub.doc_create(&name, json!(now)).await,
+                };
+                saved.map_err(away)?;
+            }
+            noted = true;
+        }
+        if let Some(key) = key {
+            decisions.written(key, issue, hub.clock().now());
+        }
     }
-    if let Some(decision) = &entry.decision {
-        let name = format!("{PLACED}{decision}");
-        let saved = match hub.doc_get(&name).await.map_err(away)? {
-            Some(doc) if doc.value == json!(first) => Ok(doc.revision),
-            Some(doc) => hub.doc_update(&name, json!(first), doc.revision).await,
-            None => hub.doc_create(&name, json!(first)).await,
-        };
-        saved.map_err(away)?;
+    if let Some(why) = left(owed) {
+        return Err(why);
     }
     if let Some(held) = held {
         held.past().await.map_err(ready::Stop::why)?;
@@ -655,24 +775,20 @@ async fn rule(hub: &dyn Hub) -> Result<Option<Issue>, String> {
 }
 
 /// First the issue that it is about, then each other one that has the decision already.
-async fn targets(hub: &dyn Hub, entry: &Entry, rule: Option<&Issue>) -> Result<Vec<Issue>, String> {
+/// `placed`: where its last comment is. A correction can give an issue to one that had
+/// none, and the rule can have changed: the event does not say either.
+fn targets(
+    entry: &Entry,
+    rule: Option<&Issue>,
+    placed: Option<&Issue>,
+) -> Result<Vec<Issue>, String> {
     let own = entry.stated.as_ref().or(rule).cloned();
     let own =
         own.ok_or("it states no issue, and deputy.decisions_issue of the rules is not set")?;
     let mut to = vec![own];
-    // A correction can give an issue to one that had none, and the rule can have changed:
-    // the event does not say where the last comment is.
-    let placed = match &entry.decision {
-        Some(decision) => {
-            let doc = hub.doc_get(&format!("{PLACED}{decision}")).await;
-            let doc = doc.map_err(|_| HUB)?;
-            doc.and_then(|doc| serde_json::from_value(doc.value).ok())
-        }
-        None => None,
-    };
-    for other in [entry.was.clone(), placed].into_iter().flatten() {
-        if !to.contains(&other) {
-            to.push(other);
+    for other in [entry.was.as_ref(), placed].into_iter().flatten() {
+        if !to.contains(other) {
+            to.push(other.clone());
         }
     }
     Ok(to)
@@ -705,22 +821,30 @@ async fn lacking<'a>(
     Ok((!rows.iter().any(told)).then_some(lacks))
 }
 
+enum Failed {
+    /// Only this issue does not have it.
+    Forge(String),
+    /// The hub is away, or a skip came first.
+    Hub(String),
+}
+
 async fn post(
     lacks: &Lacks<'_>,
     text: &str,
     held: Option<&mut ready::Held<'_>>,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let Lacks { issue, repo, path } = lacks;
     let body = json!({"body":text});
     let what = format!("the comment on {issue}");
     let write = landings::write(repo, Method::Post, path, &body, &what);
     let Some(held) = held else {
-        return write.await;
+        return write.await.map_err(Failed::Forge);
     };
+    let away = |stop: ready::Stop| Failed::Hub(stop.why());
     // From here a skip waits. An error means that a skip came first.
-    held.writing().await.map_err(ready::Stop::why)?;
-    write.await?;
-    held.written().await.map_err(ready::Stop::why)
+    held.writing().await.map_err(away)?;
+    write.await.map_err(Failed::Forge)?;
+    held.written().await.map_err(away)
 }
 
 fn forge<'a>(ingress: &'a Ingress, issue: &Issue) -> Result<(&'a ForgejoForge, u64), String> {

@@ -13,6 +13,7 @@ pub(super) fn comment(
     entry: &Entry,
     thread: Option<&Value>,
     to: &[Issue],
+    later: Option<&Issue>,
     figures: &Figures,
 ) -> String {
     let id = if entry.is_decision() {
@@ -29,13 +30,24 @@ pub(super) fn comment(
         },
         quoted: figures.quoted,
     };
+    if let Some(later) = later {
+        page.say(format!(
+            "**This is not the newest word on this decision:** a later one is on {later}, and \
+             that one holds."
+        ));
+    }
     if entry.is_decision() {
         decision(&mut page, entry, thread, to);
     } else {
         answer(&mut page, entry, thread);
     }
     if entry.stated.is_none() {
-        page.say("It states no issue, so it is recorded here, as the rules say.");
+        page.say(match to {
+            [now, _, ..] => {
+                format!("It states no issue, so it is now recorded on {now}, as the rules say.")
+            }
+            _ => "It states no issue, so it is recorded here, as the rules say.".into(),
+        });
     }
     page.parts.join("\n\n")
 }
@@ -57,10 +69,12 @@ fn decision(page: &mut Page, entry: &Entry, thread: Option<&Value>, to: &[Issue]
         && !before.is_empty()
     {
         let before: Vec<_> = before.iter().map(Issue::to_string).collect();
-        page.say(format!(
-            "It was recorded on {}. It is now about {now}.",
-            before.join(" and ")
-        ));
+        let mut moved = format!("It was recorded on {}.", before.join(" and "));
+        // Else it is only recorded somewhere else, which is said at the end.
+        if entry.stated.is_some() {
+            moved += &format!(" It is now about {now}.");
+        }
+        page.say(moved);
     }
     if body["replaces"].is_object() {
         page.say(format!(
@@ -110,6 +124,12 @@ fn answer(page: &mut Page, entry: &Entry, thread: Option<&Value>) {
         date(&entry.time),
         page.whole
     ));
+    if let Some(made) = &entry.made {
+        page.say(format!(
+            "It is the decision `{}`.",
+            name(&Value::from(made.as_str()))
+        ));
+    }
     page.title(thread);
     let field = |name: &str| thread.map_or(&Value::Null, |thread| &thread[name]);
     if filled(field("question")) {
