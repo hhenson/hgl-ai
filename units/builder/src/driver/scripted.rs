@@ -783,7 +783,7 @@ fn a_fault_of_the_host_in_a_copy_does_not_fail_the_change() {
         build.recipe.steps[0].artifacts = artifacts.into_iter().map(String::from).collect();
         build.opts.gate = true;
         build.opts.artifact_limit.set(7);
-        build.opts.waits = crate::waits::Live::fixed(crate::waits::Waits {
+        build.opts.waits.set(crate::waits::Waits {
             artifact_copy: tries,
             artifact_retry: Duration::ZERO,
             ..Default::default()

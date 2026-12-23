@@ -59,6 +59,7 @@ the key and never its value.
 | `rules_retry` | `30s` | 1 s to 1 h | before the rules document is watched again after its watch ended, and between two tries to show the step figures in force |
 | `result_retry` | `15s` | 1 s to 1 h | between two tries to save the result of an ended build, to free a taken reply and to serve requests again, after the hub did not take a write, as with its storage full |
 | `reply_kept` | `30s` | 1 s to 1 h | how long a piece of an artifact that nobody said was taken stays on the hub after its asker's wait ended |
+| `look_retry` | `30s` | 1 s to 1 h | before the landings, the queue and the left checkouts are looked at again after a look that failed |
 | `artifact_copy` | `1m` | 0 s to 10 min | how long the copy of an artifact is tried again after a fault of the host, from its first fault; 0: one try |
 | `artifact_retry` | `5s` | 1 s to 60 s | between two of those tries |
 
@@ -129,7 +130,7 @@ the three times in milliseconds, which are never off.
 | `step_sdk_jobs` | 4 | The most jobs of an SDK installation. |
 | `step_max_parallel` | 8 | The steps that one build runs at a time. |
 | `step_cpu_sample_ms` | 2000, on macOS 1000 | The shortest interval of the average reading of idle cores. |
-| `step_cpu_burst_ms` | 250 | The same for the recent reading. |
+| `step_cpu_burst_ms` | 250 | The same for the recent reading. One longer than `step_poll_ms` makes a reading count for longer, until the next one. |
 | `step_poll_ms` | 1000 | How often a waiting build looks again for what another builder process released. |
 | `step_reprobe_heartbeats` | 32 | macOS: the longest wait between two probes of a serial pool. 0: no probe. |
 | `step_artifacts_mib` | 256 | What the artifacts of one step may take together, and each packed program or test file alone. 0: no limit. |
@@ -166,9 +167,15 @@ never that large since the builder started. Where a figure made the pool
 smaller, the step waits for a larger one and holds no other step back. Its
 build keeps its place among the builds at a time.
 
+After a restart with a bad set in the rules, the last good set is in force
+again: what it `set` goes over the host file's figures as they are now, if this
+host can have it (#3319).
+
 `builder resources [HOST]` shows `doc.builder.resources.<host>`: the figures
-in force, since when and from which revision of the rules, the pool's bytes,
-what was refused and why, and the `rules_retry` in force. The builder logs
+in force, since when and from which revision of the rules, what those `set`, the
+pool's bytes, what was refused and why, the `rules_retry` in force, and the
+`owner` epoch of the start that wrote it. A start writes the row once it has taken
+over, and a former builder writes it no more. The builder logs
 each change with the old and the new value. A row that the hub does not take
 is written again later, and the figures change all the same.
 

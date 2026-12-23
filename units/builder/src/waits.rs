@@ -53,6 +53,10 @@ pub struct Waits {
     /// its asker's wait ended. It covers the difference between two hosts' clocks.
     #[serde(with = "text")]
     pub reply_kept: Duration,
+    /// Before the landings, the queue and the left checkouts are looked at again after a
+    /// look that failed.
+    #[serde(with = "text")]
+    pub look_retry: Duration,
     /// How long the copy of an artifact is tried again after a fault of the host. 0: once.
     #[serde(with = "text")]
     pub artifact_copy: Duration,
@@ -77,6 +81,7 @@ impl Default for Waits {
             rules_retry: Duration::from_secs(30),
             result_retry: Duration::from_secs(15),
             reply_kept: Duration::from_secs(30),
+            look_retry: Duration::from_secs(30),
             artifact_copy: Duration::from_secs(60),
             artifact_retry: Duration::from_secs(5),
         }
@@ -102,6 +107,7 @@ impl Waits {
                 "rules_retry" => &mut waits.rules_retry,
                 "result_retry" => &mut waits.result_retry,
                 "reply_kept" => &mut waits.reply_kept,
+                "look_retry" => &mut waits.look_retry,
                 "artifact_copy" => &mut waits.artifact_copy,
                 "artifact_retry" => &mut waits.artifact_retry,
                 _ => return Err("waits has a key that is not known".into()),
@@ -136,6 +142,7 @@ impl Waits {
         within("rules_retry", self.rules_retry, 1, 3600)?;
         within("result_retry", self.result_retry, 1, 3600)?;
         within("reply_kept", self.reply_kept, 1, 3600)?;
+        within("look_retry", self.look_retry, 1, 3600)?;
         within("artifact_copy", self.artifact_copy, 0, 600)?;
         within("artifact_retry", self.artifact_retry, 1, 60)?;
         within("alive_every", self.alive_every, 1, 1800)?;
@@ -187,12 +194,10 @@ impl Live {
         live
     }
 
-    /// These waits and no file, also ones that a table may not have.
+    /// Also waits that a table may not have.
     #[cfg(test)]
-    pub(crate) fn fixed(in_force: Waits) -> Self {
-        let live = Self::default();
-        live.shown.send_modify(|shown| shown.in_force = in_force);
-        live
+    pub(crate) fn set(&self, in_force: Waits) {
+        self.shown.send_modify(|shown| shown.in_force = in_force);
     }
 
     pub fn get(&self) -> Waits {
@@ -323,6 +328,10 @@ mod tests {
             (
                 "[builder.waits]\ncap_grace = '20s'\n",
                 "waits.cap_grace is not from 21s to 300s",
+            ),
+            (
+                "[builder.waits]\nlook_retry = '0s'\n",
+                "waits.look_retry is not from 1s to 3600s",
             ),
             (
                 "[builder.waits]\nartifact_copy = '11m'\n",
