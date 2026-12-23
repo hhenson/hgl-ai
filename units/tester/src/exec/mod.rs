@@ -205,6 +205,9 @@ pub struct StepRun {
     pub unreachable: bool,
     /// It could not start.
     pub error: Option<String>,
+    /// It could not start because `run` names what the pack does not have. That is the
+    /// change's own fault, and the same on every host and at every try.
+    pub absent: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
