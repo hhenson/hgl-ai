@@ -306,5 +306,6 @@ From units: `redact.rs` and `schema.rs` from state; `build.rs`, `way.rs` and the
 Run `sh ci/v3-gate.sh --hub console` on Linux, and with `--integration` for the real program
 on a live hub and the page's own tests, which need `node`.
 
-How the page moves is tested in a real Chrome, by hand with `node --test tests/smooth.test.mjs`. It takes the
-first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`; a host without one leaves these tests out and says so.
+How the page moves is tested in a real Chrome, also by hand: `node --test tests/smooth.test.mjs`.
+It takes the first Chrome on `PATH`, or `HGL_AI_TEST_BROWSER`. A host without one leaves these
+tests out and says so.
