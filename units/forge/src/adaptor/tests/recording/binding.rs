@@ -129,6 +129,13 @@ struct Forge {
     labelled: Vec<String>,
     /// The answers to the next such writes. None: it is done, and the answer is lost.
     label_answers: Vec<Option<u16>>,
+    /// The timeline of the task's issue.
+    issue_timeline: Value,
+    /// Each comment and closure, as `METHOD path`, and the answers to the next ones.
+    written: Vec<String>,
+    write_answers: Vec<Option<u16>>,
+    /// So many of them are done first, each with its answer.
+    plain: usize,
     /// Before the n-th read from now of a path that starts so, this happens.
     change: Option<Change>,
 }
@@ -182,6 +189,10 @@ impl Default for Forge {
             defined: vec!["tier-1", "tier-2", "tier-3"],
             labelled: vec![],
             label_answers: vec![],
+            issue_timeline: json!([]),
+            written: vec![],
+            write_answers: vec![],
+            plain: 0,
             change: None,
         }
     }
@@ -210,6 +221,44 @@ impl Forge {
         match answer {
             Some(_) => Err(crate::resp("POST", "lost reply")),
             None => Ok(Reply::new(200, json!(labels).to_string())),
+        }
+    }
+
+    // A comment of the adaptor or a closure. An answer of None: it is done, and the
+    // answer is lost.
+    fn write(&mut self, method: Method, path: &str, input: &Value) -> crate::Result<Reply> {
+        self.written.push(format!("{} {path}", method.as_str()));
+        let answer = if self.plain > 0 {
+            self.plain -= 1;
+            None
+        } else {
+            (!self.write_answers.is_empty()).then(|| self.write_answers.remove(0))
+        };
+        if let Some(Some(status)) = answer {
+            return Ok(Reply::new(status, "{}"));
+        }
+        if method == Method::Post {
+            assert_eq!(path, "issues/40/comments");
+            let rows = self.comments.as_array_mut().unwrap();
+            rows.push(json!({"id":rows.len() + 1,"user":{"id":self.actor},"body":input["body"]}));
+        } else {
+            assert_eq!(*input, json!({"state":"closed"}));
+            let (row, number) = match path {
+                "issues/12" => (&mut self.issue, 12),
+                "pulls/40" => (
+                    self.pulls.iter_mut().find(|p| p["number"] == 40).unwrap(),
+                    40,
+                ),
+                _ => panic!("unexpected write {path}"),
+            };
+            row["state"] = json!("closed");
+            row["closed_at"] = json!(DATE);
+            let open = self.open_items.as_array_mut().unwrap();
+            open.retain(|row| row["number"] != number);
+        }
+        match answer {
+            Some(_) => Err(crate::resp("write", "lost reply")),
+            None => Ok(Reply::new(201, "{}")),
         }
     }
 
@@ -276,12 +325,19 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
         if path == "/user" {
             return Ok(Reply::new(200, json!({"id":f.actor}).to_string()));
         }
-        let path = path.strip_prefix(&format!("/repos/Owner/{name}/")).unwrap();
+        let own = [
+            format!("/repos/Owner/{name}/"),
+            format!("/repos/owner/{name}/"),
+        ];
+        let path = own.iter().find_map(|own| path.strip_prefix(own)).unwrap();
         let task = f.task;
         let path = task.path(path);
         let path = path.as_str();
         if req.method == Method::Post && path == "issues/40/labels" {
             return f.add_label(req.body.unwrap());
+        }
+        if req.method == Method::Patch || path == "issues/40/comments" {
+            return f.write(req.method, path, req.body.unwrap());
         }
         if req.method == Method::Post {
             assert_eq!(path, "pulls");
@@ -350,6 +406,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
                 );
             }
             "issues/12" => f.issue.clone(),
+            "issues/12/timeline?limit=50" => f.issue_timeline.clone(),
             "issues?state=open&limit=50" => f.open_items.clone(),
             "issues/41" => issue(41),
             "issues/40" => json!({"number":task.pr,"pull_request":{}}),
@@ -845,6 +902,7 @@ async fn unconfirmed_post_never_adopts_another_writers_pr() {
 
 mod claim;
 mod feed;
+mod landed;
 mod reads;
 mod recovery;
 mod refused;

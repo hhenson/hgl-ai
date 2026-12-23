@@ -5,6 +5,7 @@
 use super::{ForgejoForge, Ingress, figures::Source, read::backoff, read::transient_lookup, ready};
 use crate::{MAX_JSON, invalid};
 use chrono::SecondsFormat;
+pub(super) use evidence::closes;
 use evidence::{Evidence, IssueRef, Seen, Visit};
 use hgl_ai_kit::hub::{nats::MAX_DOC_BYTES, new_id};
 use hgl_ai_kit::{Check, Hub, HubError, Revision, Time, key_token};

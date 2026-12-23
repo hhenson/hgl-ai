@@ -18,7 +18,7 @@ const ROOT: &str = "/";
 #[serde(deny_unknown_fields)]
 pub struct Row {
     pub(super) repo: String,
-    pub(super) writer_id: u64,
+    pub(in crate::adaptor) writer_id: u64,
     #[serde(default)]
     scope: Vec<Scope>,
 }

@@ -619,6 +619,26 @@ fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Opt
     Ok(last.map(|(_, closes)| closes))
 }
 
+// The forge records a closing reference on the issue. One that is not there has none.
+async fn recorded(repo: &ForgejoForge, number: u64, issue: &IssueRef) -> Result<bool> {
+    let path = format!("{}/timeline", issue.api()?);
+    let Some(events) = repo.list_opt("issue timeline", &path).await? else {
+        return Ok(false);
+    };
+    let last = recorded_action(&events, &repo.full(&repo.repo), number)?;
+    Ok(last == Some(true))
+}
+
+/// Whether pull request `number` says that it closes this issue of its repository.
+pub(in crate::adaptor) async fn closes(
+    repo: &ForgejoForge,
+    number: u64,
+    issue: u64,
+) -> Result<bool> {
+    let issue = IssueRef::new(&repo.full(&repo.repo), issue);
+    recorded(repo, number, &issue).await
+}
+
 // v2's closing: the title, the description, the comments and the code
 // comments name the candidates.
 async fn closing(
@@ -654,19 +674,10 @@ async fn closing(
     }
     let mut out = BTreeSet::new();
     for issue in candidates {
-        let closes = async {
-            // The forge records a closing reference on the issue. One that is not
-            // there has none.
-            let path = format!("{}/timeline", issue.api()?);
-            match repo.list_opt("issue timeline", &path).await? {
-                Some(events) => recorded_action(&events, &full, number),
-                None => Ok(None),
-            }
-        };
-        let closes = closes
+        let closes = recorded(repo, number, &issue)
             .await
             .map_err(|_| "the record of a closing reference could not be read")?;
-        if closes == Some(true) {
+        if closes {
             out.insert(issue);
         }
     }

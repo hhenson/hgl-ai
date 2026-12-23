@@ -1,0 +1,367 @@
+//! What has landed is closed on the forge (#3695).
+use super::*;
+use hgl_ai_kit::Clock;
+use tokio::task::JoinHandle;
+
+const MERGE: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const COMMENT: &str = "POST issues/40/comments";
+const PULL: &str = "PATCH pulls/40";
+const ISSUE: &str = "PATCH issues/12";
+const QUIET: &str = "retry_s 30";
+
+struct Rig {
+    bus: MemoryHub,
+    clock: hgl_ai_kit::ScriptedClock,
+    state: Arc<StdMutex<Forge>>,
+    ingress: Arc<Ingress>,
+    work: Option<JoinHandle<()>>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn event(issue: Option<u64>) -> Draft {
+    Draft::new(
+        landings::SUBJECT,
+        json!({"merge":{"merge_commit":MERGE,"resulting_main":MERGE,"previous_main":BASE},
+            "units":[],"mark":"rules"}),
+    )
+    .id("merged-1")
+    .about(About {
+        repo: Some("demo".into()),
+        issue,
+        pr: Some(40),
+        head: Some(HEAD.into()),
+        ..Default::default()
+    })
+}
+
+fn message(clock: &dyn Clock, draft: Draft) -> Message {
+    let (env, body) = draft.stamp("lander", clock);
+    Message {
+        env,
+        body,
+        place: Place::new("EVT", 9),
+    }
+}
+
+/// The forge's record on the issue of what PR 40 says of it.
+fn says(id: u64, action: &str) -> Value {
+    json!({"id":id,"ref_action":action,
+        "ref_issue":{"number":40,"repository":{"full_name":REPO}}})
+}
+
+impl Rig {
+    /// Task 12 has PR 40, by a Ready, and the PR says that it closes the issue.
+    async fn bound() -> Self {
+        let (bus, clock) = MemoryHub::scripted();
+        let mut task = issue(12);
+        task["labels"] = json!([{"id":1,"name":"unit:demo"}]);
+        let state = Arc::new(StdMutex::new(Forge {
+            issue: task,
+            issue_timeline: json!([says(5, "closes")]),
+            open_items: json!([{"number":12},{"number":40}]),
+            ..Default::default()
+        }));
+        let ingress = start(&bus, &state);
+        let ready = ready_note(&ingress);
+        assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+        let mut rig = Self {
+            bus,
+            clock,
+            state,
+            ingress,
+            work: None,
+        };
+        rig.go();
+        rig
+    }
+
+    fn go(&mut self) {
+        self.work = Some(tokio::spawn(landings::work(self.ingress.clone())));
+    }
+
+    fn stop(&mut self) {
+        if let Some(work) = self.work.take() {
+            work.abort();
+        }
+    }
+
+    fn forge<T>(&self, f: impl FnOnce(&mut Forge) -> T) -> T {
+        f(&mut self.state.lock().unwrap())
+    }
+
+    fn pull(&self, change: impl FnOnce(&mut Value)) {
+        self.forge(|f| change(f.pulls.iter_mut().find(|p| p["number"] == 40).unwrap()));
+    }
+
+    async fn hear(&self, draft: Draft) -> Handled {
+        let m = message(&self.clock, draft);
+        let done = landings::handle(&self.ingress, self.ingress.hub.as_ref(), &m).await;
+        self.idle().await;
+        done
+    }
+
+    async fn idle(&self) {
+        self.ingress.landings.idle(self.clock.now()).await;
+    }
+
+    async fn later(&self) {
+        let wait = LandedFigures::default().retry_s.into();
+        self.clock.advance(chrono::Duration::seconds(wait));
+        self.idle().await;
+    }
+
+    /// As the program starts, up to the scan of the open items.
+    async fn restart(&mut self) {
+        self.stop();
+        self.ingress = start(&self.bus, &self.state);
+        landings::load(&self.ingress).await.unwrap();
+        landings::once(&self.ingress).await;
+        self.go();
+        self.idle().await;
+    }
+
+    fn written(&self) -> Vec<String> {
+        self.forge(|f| f.written.clone())
+    }
+
+    fn states(&self) -> [String; 2] {
+        self.forge(|f| {
+            let pull = f.pulls.iter().find(|p| p["number"] == 40).unwrap();
+            [pull, &f.issue].map(|row| row["state"].as_str().unwrap().to_owned())
+        })
+    }
+
+    fn comments(&self) -> Vec<String> {
+        self.forge(|f| {
+            let rows = f.comments.as_array().unwrap().iter();
+            rows.map(|row| row["body"].as_str().unwrap().to_owned())
+                .collect()
+        })
+    }
+
+    fn trouble(&self) -> String {
+        self.ingress.landings.check().detail
+    }
+
+    /// How often the hub was told that the issue is open.
+    fn openings(&self) -> usize {
+        let stored = self.bus.stored().into_iter().map(|m| m.decode().unwrap());
+        stored.filter(|m| m.body["kind"] == "issue-opened").count()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_closes_its_pull_request_and_issue_once() {
+    let mut rig = Rig::bound().await;
+    for _ in 0..2 {
+        assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+        rig.restart().await;
+    }
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    let text =
+        format!("Landed on `main` as {MERGE}, from head {HEAD}.\n\n<!-- forge-landed-{MERGE} -->");
+    assert_eq!(rig.comments(), [text]);
+    assert_eq!(rig.trouble(), QUIET);
+    // What a person opens again stays open.
+    rig.pull(|p| p["state"] = json!("open"));
+    rig.forge(|f| f.issue["state"] = json!("open"));
+    rig.hear(event(Some(12))).await;
+    rig.restart().await;
+    rig.later().await;
+    assert_eq!(rig.written().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_issue_stays_open_unless_the_pull_request_says_that_it_closes_it() {
+    let other = json!({"id":7,"ref_action":"closes",
+        "ref_issue":{"number":41,"repository":{"full_name":REPO}}});
+    for record in [
+        json!([]),
+        json!([{"id":6,"ref_action":"none","ref_issue":{"number":40,"repository":{"full_name":REPO}}}]),
+        json!([says(5, "closes"), says(6, "reopens")]),
+        json!([other]),
+    ] {
+        let rig = Rig::bound().await;
+        rig.forge(|f| f.issue_timeline = record);
+        rig.hear(event(Some(12))).await;
+        assert_eq!(rig.written(), [COMMENT, PULL]);
+        assert_eq!(rig.states(), ["closed", "open"]);
+        assert_eq!(rig.trouble(), QUIET);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_or_refused_write_is_told_and_done_once() {
+    for (at, what) in [
+        (0, "the comment"),
+        (1, "to close #40"),
+        (2, "to close issue #12"),
+    ] {
+        for answer in [None, Some(403)] {
+            let mut rig = Rig::bound().await;
+            rig.forge(|f| {
+                f.plain = at;
+                f.write_answers = vec![answer];
+            });
+            rig.hear(event(Some(12))).await;
+            let trouble = rig.trouble();
+            assert!(
+                trouble.contains("demo#40") && trouble.contains(what),
+                "{trouble}"
+            );
+            rig.restart().await;
+            assert_eq!(rig.states(), ["closed", "closed"], "{what} {answer:?}");
+            assert_eq!(rig.comments().len(), 1, "{what} {answer:?}");
+            assert_eq!(rig.trouble(), QUIET);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_at_any_write_to_the_hub_loses_and_repeats_nothing() {
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    // The landing is not saved: the kit gives it again.
+    let mut rig = Rig::bound().await;
+    rig.bus.cut(&format!("doc.forge.landed.{key}"), 0);
+    assert!(matches!(rig.hear(event(Some(12))).await, Handled::Stuck(_)));
+    assert_eq!(rig.written(), Vec::<String>::new());
+    assert_eq!(rig.hear(event(Some(12))).await, Handled::Done);
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    // It is all closed, and the note of that is not saved.
+    rig = Rig::bound().await;
+    rig.bus.cut(&format!("doc.forge.landed.{key}"), 1);
+    rig.hear(event(Some(12))).await;
+    assert!(rig.trouble().contains("the hub could not"));
+    rig.restart().await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_somebody_did_already_is_not_done_again() {
+    // The forge shows it as merged, as by the owner's own hand.
+    let rig = Rig::bound().await;
+    rig.pull(|p| {
+        p["state"] = json!("closed");
+        p["merged"] = json!(true);
+    });
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), [ISSUE]);
+    // Closed by hand: only the landed commit is missing.
+    let rig = Rig::bound().await;
+    rig.pull(|p| p["state"] = json!("closed"));
+    rig.forge(|f| f.issue["state"] = json!("closed"));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), [COMMENT]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_adaptors_own_comment_counts_and_a_moved_branch_is_told() {
+    let rig = Rig::bound().await;
+    let quoted = format!("> <!-- forge-landed-{MERGE} -->");
+    rig.forge(|f| f.comments = json!([{"id":1,"user":{"id":8},"body":quoted}]));
+    rig.pull(|p| p["head"]["sha"] = json!(NEXT));
+    rig.hear(event(Some(12))).await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    let text = rig.comments().pop().unwrap();
+    assert!(text.contains(&format!(
+        "from head {HEAD}. The branch has moved since: {NEXT}"
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_binding_names_the_task_where_the_lander_does_not() {
+    let rig = Rig::bound().await;
+    rig.hear(event(None)).await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_landers_word_on_a_repository_of_ours_closes_anything() {
+    let rig = Rig::bound().await;
+    let hub = rig.ingress.hub.as_ref();
+    let mut foreign = message(&rig.clock, event(Some(12)));
+    foreign.env.sender = "bridge.host-a".into();
+    let mut empty = message(&rig.clock, event(Some(12)));
+    empty.body["merge"]["merge_commit"] = json!("0".repeat(40));
+    let mut nameless = message(&rig.clock, event(Some(12)));
+    nameless.env.about.as_mut().unwrap().pr = None;
+    for m in [foreign, empty, nameless] {
+        let done = landings::handle(&rig.ingress, hub, &m).await;
+        assert!(matches!(done, Handled::Refused(_)), "{done:?}");
+    }
+    // One that v3 only follows has no row.
+    let mut followed = event(Some(12));
+    followed.about.as_mut().unwrap().repo = Some("other".into());
+    assert_eq!(rig.hear(followed).await, Handled::Done);
+    assert_eq!(rig.written(), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_from_while_the_adaptor_was_away_is_closed_before_the_scan() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    // No consumer gives this one, as if it had passed the place already (#3469).
+    let lander = rig.bus.connect("lander");
+    lander.publish(event(Some(12))).await.unwrap();
+    rig.restart().await;
+    assert_eq!(rig.written(), [COMMENT, PULL, ISSUE]);
+    rig.ingress.reconcile().await.unwrap();
+    assert_eq!(rig.openings(), 0);
+    // The next start goes on from there, also in a stream that was made again.
+    let through = async |rig: &Rig| {
+        let doc = rig.ingress.hub.doc_get("doc.forge.landings").await.unwrap();
+        doc.unwrap().value["seq"].as_u64().unwrap()
+    };
+    let first = through(&rig).await;
+    rig.restart().await;
+    assert!(through(&rig).await >= first);
+    rig.bus.remake_stream("EVT");
+    rig.restart().await;
+    assert_eq!(through(&rig).await, 0);
+    assert_eq!(rig.written().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_that_could_not_be_closed_yet_is_not_reported_as_open() {
+    let mut rig = Rig::bound().await;
+    rig.stop();
+    let lander = rig.bus.connect("lander");
+    lander.publish(event(Some(12))).await.unwrap();
+    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.restart().await;
+    assert_eq!(rig.states(), ["open", "open"]);
+    rig.ingress.reconcile().await.unwrap();
+    assert_eq!(rig.openings(), 0);
+    rig.later().await;
+    assert_eq!(rig.states(), ["closed", "closed"]);
+    // Both are read again now, whether or not a webhook comes.
+    let read: Vec<_> = rig.ingress.deferred.items().keys().cloned().collect();
+    assert_eq!(read, [("demo".into(), 12), ("demo".into(), 40)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pull_request_from_before_still_counts_as_the_tasks_own() {
+    let (bus, _) = MemoryHub::scripted();
+    let state = Arc::new(StdMutex::new(Forge {
+        lose_reply: true,
+        ..Default::default()
+    }));
+    let ingress = start(&bus, &state);
+    let ready = ready_note(&ingress);
+    assert!(matches!(apply(&ingress, &ready).await, Handled::Stuck(_)));
+    {
+        let mut f = state.lock().unwrap();
+        let body = f.pulls[1]["body"].as_str().unwrap().to_owned();
+        assert!(body.starts_with("Closes #12\n"), "{body}");
+        f.pulls[1]["body"] = json!(body.replace("Closes", "Refs"));
+    }
+    assert_eq!(apply(&ingress, &ready).await, Handled::Done);
+    assert_eq!(state.lock().unwrap().posts, 1);
+}
