@@ -317,7 +317,9 @@ If the new agent fails, systemd runs the way back before it starts the agent
 again: `ExecStopPost` of the agent's own service (hgl-ai#4069). It rolls the
 helper back, and the old agent then records a failed roll with its pin. If the
 way back is cut off or refused, the agent starts all the same, and its next
-failure repeats it. It acts only while the helper has the version in the file.
+failure repeats it. It acts only while the helper has the version in the file,
+and only if the run that failed began with the program that is there now. So a
+crash of the old agent after the install puts nothing back: the new one starts.
 The file is removed before the report says that the order is over, so a
 later crash puts nothing back. If it cannot be removed, the order stays open and
 the agent tries again in each round. A `broken` order is open too: what is
@@ -325,8 +327,8 @@ installed can be a version that does not start, so its way back stays until the
 order is ended. An agent that finds no such order at its start removes it too. An
 older version does not: roll back to one only with an operator watching.
 
-systemd does not say which agent failed. If the old one crashes after the install,
-or the hub is away as the new one starts, a good version also counts as failed.
+systemd does not say why the new agent failed. If the hub is away as it starts, a
+good version also counts as failed.
 To clear its pin is not enough, as its build stays in `failed_builds`. That
 version comes back only by `hgl-ai deploy override roll`, and a later landing
 rolls once the pin is gone.
