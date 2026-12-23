@@ -227,7 +227,7 @@ pub enum Saved {
     Unknown,
     No,
     /// The queue, and the entry that took the ask, even if it has left since.
-    Taken(Queue, String),
+    Taken(Box<Queue>, String),
 }
 
 /// What this lander knows of its own outstanding push.
@@ -338,7 +338,7 @@ impl Journal {
         // Read after the queue: a request is written there before it leaves.
         let entry = Self::entry(hub, repo, &queue, msg).await?;
         Ok(match entry {
-            Some(entry) => Saved::Taken(queue, entry),
+            Some(entry) => Saved::Taken(Box::new(queue), entry),
             None => Saved::No,
         })
     }
