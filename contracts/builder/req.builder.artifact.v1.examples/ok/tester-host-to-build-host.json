@@ -1,0 +1,17 @@
+{
+  "env": {
+    "id": "artifact-by-test-a-2680",
+    "kind": "req.builder.artifact",
+    "v": 1,
+    "time": "20261218T164107Z",
+    "sender": "tester.test-a",
+    "until": "20261218T164607Z",
+    "reply": "_INBOX.tester.test-a.2680",
+    "host": "lab1"
+  },
+  "body": {
+    "id": "20261127-083000-3fa9c1",
+    "step": "artifacts/pack/bin/hgl-ai-builder",
+    "bytes": "0-65536"
+  }
+}
