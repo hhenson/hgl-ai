@@ -87,7 +87,9 @@ same `--thread THREAD` if supplied. For a request file, retry with
 Run `test override` alone to list the available ways offline.
 
 For `run`, `again` and `log`, the request deadline stops both in-flight
-reads and retries, including reads after a definite binding conflict.
+reads and retries. A `run` or `again` whose submission was saved in time
+keeps its answer when it is delivered again after the deadline: the same
+run, and no second one. Without a saved submission it is refused as late.
 Before queuing work, `run` and `again` save the submission with the request
 ID in a private hub document. After a lost acknowledgement, an empty
 read can race a delayed write. At expiry the tester tries to write an
