@@ -402,7 +402,15 @@ async fn a_login_of_another_host_that_is_signed_out_changes_nothing() {
 /// The sign-in is on record before the room is offered.
 #[tokio::test]
 async fn a_cut_at_the_sign_in_still_offers_the_room() {
-    for point in ["doc.coordinator.pool", "req.bridge.bind", IMPL_INBOX] {
+    // Before and after the sign-in is kept, at the reservation, after the bind,
+    // at the note, and once the task has its worker.
+    for (point, after) in [
+        (WAITS, 0),
+        ("doc.coordinator.pool", 0),
+        ("evt.coordinator.decision", 0),
+        (IMPL_INBOX, 0),
+        (WAITS, 1),
+    ] {
         let (p, unit, ctx, m) = setup().await;
         roomy(&p, 1).await;
         let answering = p.answer_requests(&unit).await;
@@ -415,11 +423,21 @@ async fn a_cut_at_the_sign_in_still_offers_the_room() {
         // No family is left for the review.
         assert_eq!(assigned(&p), Vec::<u64>::new());
         let last = read_login(22, LOGINS[2].0, LOGINS[2].1, true);
-        p.hub.cut(point, 0);
-        let first = dispatch().handle(&ctx, &last).await;
-        assert!(matches!(first, Handled::Stuck(_)), "{point} {first:?}");
+        let mut d = dispatch();
+        if point == IMPL_INBOX {
+            // The hub in memory cuts no note.
+            d.notes = Arc::new(CutDelivery);
+        } else {
+            p.hub.cut(point, after);
+        }
+        let first = d.handle(&ctx, &last).await;
+        assert!(
+            matches!(first, Handled::Stuck(_)),
+            "{point} {after} {first:?}"
+        );
         assert_eq!(dispatch().handle(&ctx, &last).await, Handled::Done);
-        assert_eq!(assigned(&p), [2385], "{point}");
+        assert_eq!(assigned(&p), [2385], "{point} {after}");
+        assert_eq!(waiting(&ctx).await, Vec::<Value>::new());
         assert!(answering.findings().is_empty());
     }
 }
