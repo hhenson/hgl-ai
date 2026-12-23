@@ -23,6 +23,8 @@ pub(crate) struct Event {
     pub binding: Option<Binding>,
     /// The issue of the verified binding, on a read of the pull request.
     pub task: Option<u64>,
+    /// Whether an edit can have moved the base. `None`: the forge does not say.
+    pub base_changed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +214,7 @@ impl ForgeFact {
             close_id: None,
             binding: None,
             task: None,
+            base_changed: None,
         };
         event.forge.check_event(&event)?;
         Ok(event)

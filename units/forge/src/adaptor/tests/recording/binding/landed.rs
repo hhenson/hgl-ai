@@ -161,6 +161,12 @@ impl Rig {
         self.ingress.landings.check().detail
     }
 
+    /// How far the landings are saved.
+    async fn through(&self) -> u64 {
+        let doc = self.ingress.hub.doc_get("doc.forge.landings").await;
+        doc.unwrap().unwrap().value["seq"].as_u64().unwrap()
+    }
+
     /// How often the hub was told that the issue is open.
     fn openings(&self) -> usize {
         let stored = self.bus.stored().into_iter().map(|m| m.decode().unwrap());
@@ -232,8 +238,144 @@ async fn an_issue_that_a_landing_leaves_open_is_not_reported_as_opened_again() {
         assert_eq!(rig.written(), [COMMENT, PULL]);
         let read = rig.read_again().await;
         assert_eq!(rig.openings(), 1);
-        assert_eq!(read, if by_hand { vec![12, 40] } else { vec![40] });
+        assert_eq!(read, [12, 40]);
     }
+}
+
+/// A closure or reopening on the issue's timeline.
+fn turn(id: u64, kind: &str, at: &str) -> Value {
+    json!({"id":id,"type":kind,"created_at":at})
+}
+
+/// The landing is at the clock's start, on 2026-12-18.
+const BEFORE: &str = "2026-12-17T10:00:00Z";
+const AFTER: &str = "2026-12-19T10:00:00Z";
+
+#[tokio::test(start_paused = true)]
+async fn a_start_states_an_issue_left_open_only_if_it_was_opened_again_since() {
+    // Old: the landing's document is from before it had `left_open` and `at`.
+    for old in [false, true] {
+        for (at, stated) in [(None, 0), (Some(BEFORE), 0), (Some(AFTER), 1)] {
+            let mut rig = Rig::bound().await;
+            rig.ingress.reconcile().await.unwrap();
+            assert_eq!(rig.openings(), 1);
+            rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+            rig.hear(event(Some(12))).await;
+            assert_eq!(rig.states(), ["closed", "open"]);
+            rig.stop();
+            if old {
+                let key = crate::fact::digest(&("demo", 40, MERGE));
+                let key = format!("doc.forge.landed.{key}");
+                let hub = rig.ingress.hub.clone();
+                let mut doc = hub.doc_get(&key).await.unwrap().unwrap();
+                let fields = doc.value.as_object_mut().unwrap();
+                assert_eq!(fields.remove("left_open"), Some(json!(true)));
+                assert!(fields.remove("at").is_some());
+                hub.doc_update(&key, doc.value, doc.revision).await.unwrap();
+            }
+            rig.forge(|f| {
+                f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+                if let Some(at) = at {
+                    let rows = f.issue_timeline.as_array_mut().unwrap();
+                    rows.extend([turn(6, "close", at), turn(7, "reopen", at)]);
+                }
+            });
+            // The second start has nothing new to say.
+            for _ in 0..2 {
+                rig.restart().await;
+                rig.ingress.reconcile().await.unwrap();
+                assert_eq!(rig.openings(), 1 + stated, "old {old}, {at:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_start_that_settles_a_landing_tells_a_reopening_from_an_issue_left_open() {
+    for reopened in [false, true] {
+        let mut rig = Rig::bound().await;
+        rig.ingress.reconcile().await.unwrap();
+        rig.stop();
+        let lander = rig.bus.connect("lander");
+        lander.publish(event(Some(12))).await.unwrap();
+        rig.clock.advance(chrono::Duration::days(3));
+        rig.forge(|f| {
+            f.issue["updated_at"] = json!("2026-12-20T05:00:00Z");
+            f.issue_timeline = json!([says(5, "none")]);
+            if reopened {
+                let rows = f.issue_timeline.as_array_mut().unwrap();
+                rows.extend([turn(6, "close", AFTER), turn(7, "reopen", AFTER)]);
+            }
+        });
+        rig.restart().await;
+        assert_eq!(rig.states(), ["closed", "open"]);
+        rig.ingress.reconcile().await.unwrap();
+        assert_eq!(rig.openings(), 1 + usize::from(reopened));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_before_the_landing_is_settled_states_no_opening() {
+    for reopened in [false, true] {
+        let rig = Rig::bound().await;
+        rig.ingress.reconcile().await.unwrap();
+        rig.forge(|f| {
+            f.issue_timeline = json!([says(5, "none")]);
+            f.write_answers = vec![Some(503)];
+            let close = turn(82, "close", DATE);
+            f.timeline.as_array_mut().unwrap().push(close);
+        });
+        rig.hear(event(Some(12))).await;
+        assert!(rig.ingress.landings.holds("demo", 12));
+        rig.forge(|f| {
+            f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+            if reopened {
+                let rows = f.issue_timeline.as_array_mut().unwrap();
+                rows.extend([turn(6, "close", AFTER), turn(7, "reopen", AFTER)]);
+            }
+        });
+        // As a refresh does that the start left.
+        let repo = rig.ingress.repos.values().next().unwrap();
+        rig.ingress.defer(repo, 12);
+        assert_eq!(rig.read_again().await, [12]);
+        assert_eq!(rig.openings(), 1);
+        rig.later().await;
+        assert!(!rig.ingress.landings.holds("demo", 12));
+        assert_eq!(rig.read_again().await, [12, 40]);
+        assert_eq!(rig.openings(), 1 + usize::from(reopened));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_operators_read_states_an_issue_left_open() {
+    let rig = Rig::bound().await;
+    rig.ingress.reconcile().await.unwrap();
+    rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+    rig.hear(event(Some(12))).await;
+    rig.forge(|f| f.issue["updated_at"] = json!("2026-12-23T05:00:00Z"));
+    let hub = rig.ingress.hub.as_ref();
+    let repo = rig.ingress.repos.values().next().unwrap();
+    for (request, openings) in [(None, 1), (Some("read-1"), 2)] {
+        let read = rig.ingress.read(hub, repo, 12, request).await;
+        assert_eq!(read, Ok(()));
+        assert_eq!(rig.openings(), openings);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_left_open_waits_for_a_timeline_that_cannot_be_read() {
+    let mut rig = Rig::bound().await;
+    rig.ingress.reconcile().await.unwrap();
+    rig.forge(|f| f.issue_timeline = json!([says(5, "none")]));
+    rig.hear(event(Some(12))).await;
+    rig.restart().await;
+    rig.forge(|f| {
+        f.issue["updated_at"] = json!("2026-12-23T05:00:00Z");
+        f.issue_timeline = json!("not a list");
+    });
+    let later = rig.ingress.reconcile().await.unwrap();
+    assert!(later.iter().any(|(_, number)| *number == 12));
+    assert_eq!(rig.openings(), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -355,16 +497,12 @@ async fn a_landing_from_while_the_adaptor_was_away_is_closed_before_the_scan() {
     rig.ingress.reconcile().await.unwrap();
     assert_eq!(rig.openings(), 0);
     // The next start goes on from there, also in a stream that was made again.
-    let through = async |rig: &Rig| {
-        let doc = rig.ingress.hub.doc_get("doc.forge.landings").await.unwrap();
-        doc.unwrap().value["seq"].as_u64().unwrap()
-    };
-    let first = through(&rig).await;
+    let first = rig.through().await;
     rig.restart().await;
-    assert!(through(&rig).await >= first);
+    assert!(rig.through().await >= first);
     rig.bus.remake_stream("EVT");
     rig.restart().await;
-    assert_eq!(through(&rig).await, 0);
+    assert_eq!(rig.through().await, 0);
     assert_eq!(rig.written().len(), 3);
 }
 
@@ -404,4 +542,78 @@ async fn a_pull_request_from_before_still_counts_as_the_tasks_own() {
     }
     assert_eq!(apply(&ingress, &ready).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_start_reads_on_from_the_last_landing_that_was_handled() {
+    let mut rig = Rig::bound().await;
+    rig.restart().await;
+    let start = rig.through().await;
+    let lander = rig.bus.connect("lander");
+    let sent = lander.publish(event(Some(12))).await.unwrap();
+    assert!(sent.place.seq > start);
+    let mut m = message(&rig.clock, event(Some(12)));
+    m.place = sent.place.clone();
+    // One that is not saved is read again.
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    rig.bus.cut(&format!("doc.forge.landed.{key}"), 0);
+    let hub = rig.ingress.hub.clone();
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert!(matches!(done, Handled::Stuck(_)));
+    assert_eq!(rig.through().await, start);
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert_eq!(done, Handled::Done);
+    assert_eq!(rig.through().await, sent.place.seq);
+    // An older one that is given again takes nothing back.
+    m.place = Place::new("EVT", 1);
+    let done = landings::handle(&rig.ingress, hub.as_ref(), &m).await;
+    assert_eq!(done, Handled::Done);
+    assert_eq!(rig.through().await, sent.place.seq);
+}
+
+#[tokio::test(start_paused = true)]
+async fn events_that_were_gone_before_a_start_are_told_until_the_next() {
+    let mut rig = Rig::bound().await;
+    rig.restart().await;
+    assert_eq!(rig.trouble(), QUIET);
+    rig.stop();
+    let lander = rig.bus.connect("lander");
+    let sent = lander.publish(event(Some(12))).await.unwrap();
+    rig.bus.remove(&sent.place);
+    rig.restart().await;
+    let (trouble, seq) = (rig.trouble(), sent.place.seq);
+    let gone = format!("1 events from EVT/{seq} to EVT/{seq} were gone");
+    assert!(trouble.contains(&gone), "{trouble}");
+    assert_eq!(rig.written(), Vec::<String>::new());
+    // Also beside another trouble.
+    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.hear(event(Some(12))).await;
+    let trouble = rig.trouble();
+    assert!(trouble.contains("demo#40 has landed"), "{trouble}");
+    assert!(trouble.contains(&gone), "{trouble}");
+    rig.later().await;
+    rig.restart().await;
+    assert_eq!(rig.trouble(), QUIET);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_landing_whose_document_is_gone_holds_nothing_out_of_the_scan() {
+    let mut rig = Rig::bound().await;
+    rig.forge(|f| f.write_answers = vec![Some(503)]);
+    rig.restart().await;
+    rig.hear(event(Some(12))).await;
+    assert!(rig.ingress.landings.holds("demo", 40));
+    assert!(rig.ingress.landings.holds("demo", 12));
+    let key = crate::fact::digest(&("demo", 40, MERGE));
+    let key = format!("doc.forge.landed.{key}");
+    let hub = rig.ingress.hub.clone();
+    let doc = hub.doc_get(&key).await.unwrap().unwrap();
+    hub.doc_delete(&key, doc.revision).await.unwrap();
+    rig.later().await;
+    assert!(!rig.ingress.landings.holds("demo", 40));
+    assert!(!rig.ingress.landings.holds("demo", 12));
+    assert_eq!(rig.trouble(), QUIET);
+    assert_eq!(rig.states(), ["open", "open"]);
+    let read: Vec<_> = rig.ingress.deferred.items().keys().cloned().collect();
+    assert_eq!(read, [("demo".into(), 12), ("demo".into(), 40)]);
 }

@@ -118,12 +118,13 @@ fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdin = std::io::stdin().lock();
     let parsed = command::parse_process(&args, &mut stdin);
+    // As the kit's `main`, with no lock on an output: `serve` logs from other threads (hgl-ai#3740).
     let code = run(
         &args,
         parsed,
         &mut stdin,
-        &mut command::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        &mut command::stdout(),
+        &mut std::io::stderr(),
     );
     std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

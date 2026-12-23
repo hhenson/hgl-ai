@@ -87,6 +87,9 @@ pub struct Plan {
     pub orders: u64,
     pub flight: Option<Flight>,
     pub blocked: Option<String>,
+    // Units whose last order ended before the install. See `Cancelled`.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub cancelled: Map<String, Cancelled>,
     // Last admission failure for each unit, including while another rolls.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub stalled: Map<String, String>,
@@ -208,6 +211,10 @@ pub struct Roll {
     // When it was taken, or last gave an order. See `Requests::wait`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub since: String,
+    // The newest event when it was taken. A roll by an override or a signed
+    // order counts from there: a landing after it is still wanted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<u64>,
     // The place of an ordinary request's roll, once it has set the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_at: Option<u64>,
@@ -238,6 +245,16 @@ pub struct Closed {
     pub version: String,
     pub reason: String,
     pub at: String,
+}
+/// Nothing was installed and the build has not failed, so the unit can get
+/// another order. It waits until each other unit has had its turn: one that
+/// is cancelled each time would hold up all of them.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Cancelled {
+    pub build: String,
+    // The order's sequence. The unit cancelled longest ago goes first.
+    pub order: u64,
+    pub reason: String,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Flight {
@@ -2022,7 +2039,8 @@ pub struct Unprovided {
 }
 
 // The builder's words for a step its landed recipe leaves out on a target.
-// The step has no other mark (units/builder/src/driver/schedule.rs).
+// The step has no other mark. An example of `doc.builder.build.v2` has them,
+// and both units test against it.
 const LEFT_OUT: &str = "left out by the landed recipe";
 
 /// Every step of the full recipe ran whole, by the builder's own rule

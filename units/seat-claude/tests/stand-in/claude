@@ -111,6 +111,7 @@ resume=
 strict=
 denied=
 settings=
+agents=
 while [ $# -gt 0 ]; do
   case $1 in
     --model) model=$2; shift ;;
@@ -118,6 +119,7 @@ while [ $# -gt 0 ]; do
     --strict-mcp-config) strict=1 ;;
     --disallowedTools) denied=$2; shift ;;
     --settings) settings=$2; shift ;;
+    --agents) agents=$2; shift ;;
     --effort | --output-format | --permission-mode | --add-dir) shift ;;
   esac
   shift
@@ -129,6 +131,8 @@ done
 for tool in RemoteTrigger ListAgents Workflow; do
   case ,$denied, in *,$tool,*) ;; *) die "$tool is on" ;; esac
 done
+# hgl-ai#3728: without these a file of the checkout defines the agents of a run.
+[ -n "$agents" ] || die "no --agents"
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
 prompt=$(cat)
 # `hang`: the run never ends by itself, as one that cap ends from outside; its process

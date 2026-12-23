@@ -51,7 +51,9 @@ impl Delivery {
             && let Some(sender) = self.control_sender.as_deref()
         {
             match self.kind.as_deref() {
-                Some("test") if sender == "tester" => note["test_inbox"] = json!(self.seat),
+                Some("test") if requests::is_tester(sender) => {
+                    note["test_inbox"] = json!(self.seat);
+                }
                 Some("report")
                     if sender
                         .strip_prefix("bridge.")

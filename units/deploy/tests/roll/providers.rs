@@ -98,6 +98,46 @@ async fn an_installed_provider_serves_until_its_own_downgrade_is_held() {
     running.stop().await.unwrap();
 }
 
+// Two providers may each do a part, so the other one does not stand in.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_contract_waits_for_its_consumer_beside_another_provider() {
+    let (f, running) = memory().await;
+    f.seed().await;
+    declare(
+        &f,
+        &[
+            (OLD, "builder", "provides"),
+            (OLD, "deploy", "provides"),
+            (MAIN, "deploy", "provides"),
+        ],
+    );
+    for (version, consumes) in [(OLD, NEED), (MAIN, "health.v1")] {
+        let dir = f.dir.path().join(version).join("tester");
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "name = 'tester'\njob = 'demo'\nplatforms = ['linux-x86_64']\n";
+        let text = format!("{text}consumes = ['{consumes}']\n");
+        std::fs::write(dir.join("unit.toml"), text).unwrap();
+    }
+    f.pin(&["deploy"]).await;
+    // The consumer is installed, then only kept for a roll-back, then gone.
+    for (installed, prior) in [(OLD, None), (MAIN, Some(OLD)), (MAIN, Some(MAIN))] {
+        change(&f, |host| {
+            let mut tester = host["units"]["deploy"].clone();
+            tester["installed"] = json!(installed);
+            tester["prior"] = json!(prior);
+            host["units"]["tester"] = tester;
+        })
+        .await;
+        let p = f.tick().await;
+        if installed == OLD || prior == Some(OLD) {
+            held(&p, &format!("tester still consumes {NEED}"));
+        } else {
+            assert_eq!(p.flight.unwrap().op().unit, "builder");
+        }
+    }
+    running.stop().await.unwrap();
+}
+
 // A reader can land before its provider. A contract that only the unit itself
 // provided has no other provider either.
 #[tokio::test(start_paused = true)]

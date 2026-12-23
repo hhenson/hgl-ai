@@ -1,7 +1,7 @@
 //! The tools that the test steps need and the services' `PATH` does not have
 //! (#3648). The tester would end such a step as not run, in the middle of a task.
 use crate::{
-    client::{Host, Settings, service_path},
+    client::{Host, Settings},
     sys::{Cmd, System},
 };
 use anyhow::{Context, Result, ensure};
@@ -137,7 +137,7 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
     let work = host.tables.get("tree").and_then(|t| t.get("work_root"));
     let work = Path::new(work.and_then(|v| v.as_str()).unwrap_or_default());
     let link = host.home.join(".local/bin");
-    let path = service_path(&host.home);
+    let path = host.service_path();
     found(sys, work, &path, Path::new(OWNERS), &link)
 }
 

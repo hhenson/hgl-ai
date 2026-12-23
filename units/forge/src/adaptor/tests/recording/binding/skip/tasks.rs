@@ -275,3 +275,43 @@ async fn an_unskip_passes_a_refusal_that_the_hub_did_not_take() {
         drop(workers);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn health_says_what_ends_a_wait_before_the_attempt() {
+    let (bus, clock) = MemoryHub::scripted();
+    let state = unavailable(&bus);
+    let ingress = start(&bus, &state);
+    let running = deferred(&bus, &ingress, &["blocked"]).await;
+    running.stop().await.unwrap();
+
+    let mut restarted = start(&bus, &state);
+    let faults = Arc::new(fault::FailReads::new(restarted.hub.clone()));
+    let original = "doc.forge.deferred.blocked".to_owned();
+    faults.reads.lock().unwrap().push_back(original);
+    Arc::get_mut(&mut restarted).unwrap().hub = faults.clone();
+    let running = serve(&restarted).await;
+    let mut held = faults.doc_watch("doc.forge.stuck.blocked").await.unwrap();
+    let workers = ready::workers(&restarted);
+    faults.failed.notified().await;
+    let detail = async || {
+        let checks = ready_checks(&ask(&bus, "health").await);
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        checks[0]["detail"].as_str().unwrap().to_owned()
+    };
+    let hub = "a record on the hub could not be read or written";
+    let early = detail().await;
+    assert!(early.contains(hub), "{early}");
+
+    // The next attempt gets as far as the forge, and its reason takes over.
+    clock.advance(chrono::Duration::seconds(1));
+    let why = loop {
+        let doc = held.next().await.unwrap().unwrap();
+        let why = doc.value["why"].as_str().unwrap().to_owned();
+        if why.contains("the forge gave no usable answer") {
+            break why;
+        }
+    };
+    assert_eq!(detail().await, format!("Ready blocked is pending: {why}"));
+    running.stop().await.unwrap();
+    drop(workers);
+}

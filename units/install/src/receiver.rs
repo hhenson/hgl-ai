@@ -42,6 +42,8 @@ pub struct Request {
     /// `owner/name` of each repository to protect.
     pub repositories: Vec<String>,
     pub lander: String,
+    /// The v3 workers' own, whose pushes to main nothing may allow.
+    pub worker: String,
     pub url: String,
     pub landing: PathBuf,
     /// Further `[receiver]` settings, such as its waits.
@@ -62,6 +64,8 @@ struct Repository {
 
 struct Facts {
     lander: u64,
+    /// Once it is made.
+    worker: Option<u64>,
     tables: i64,
     repositories: Vec<Repository>,
 }
@@ -77,13 +81,13 @@ pub fn valid_repository(name: &str) -> bool {
         .is_some_and(|(owner, repo)| part(owner) && part(repo))
 }
 
-fn sql(database: &Path, query: &str) -> Result<Vec<Vec<String>>> {
+pub fn sql(sys: &dyn System, database: &Path, query: &str) -> Result<Vec<Vec<String>>> {
     ensure!(
         database.is_file(),
         "the forge's database is not at {}",
         database.display()
     );
-    let out = RealSystem.run(
+    let out = sys.run(
         &Cmd::new("sqlite3")
             .args(["-batch", "-readonly", "-init", "/dev/null", "-separator"])
             .arg("\t")
@@ -181,6 +185,21 @@ impl Request {
                 new_id()
             );
             let to_main = format!("{head} {head} {main}");
+            if let Some(worker) = facts.worker {
+                ensure!(
+                    !repo.allowed.contains(&worker),
+                    "the forge lets the v3 workers' user push {} of {}",
+                    self.main(),
+                    repo.name
+                );
+                for phase in ["pre-receive", "prepared", "aborted"] {
+                    ensure!(
+                        ask(worker, &branch, phase)?,
+                        "the receiver would stop the v3 workers' push to a branch of {}",
+                        repo.name
+                    );
+                }
+            }
             for user in &repo.allowed {
                 for (push, what) in [(&branch, "a branch"), (&to_main, "main")] {
                     for phase in ["pre-receive", "prepared", "aborted"] {
@@ -246,19 +265,25 @@ impl Request {
             digest(&bytes) == self.sha256,
             "the receiver program is not the reviewed one"
         );
-        ensure!(
-            !self.lander.is_empty()
-                && self
-                    .lander
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-            "invalid lander user name"
-        );
+        for name in [&self.lander, &self.worker] {
+            ensure!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                "invalid lander or worker user name"
+            );
+        }
         let one = |rows: Vec<Vec<String>>| rows.into_iter().next();
-        let tables = one(sql(&self.database, "select version from version")?)
-            .and_then(|r| r.first()?.parse().ok())
-            .context("the forge's tables have no version")?;
+        let tables = one(sql(
+            &RealSystem,
+            &self.database,
+            "select version from version",
+        )?)
+        .and_then(|r| r.first()?.parse().ok())
+        .context("the forge's tables have no version")?;
         let user = one(sql(
+            &RealSystem,
             &self.database,
             &format!(
                 "select id, is_active, prohibit_login from user where lower_name = '{}'",
@@ -278,12 +303,19 @@ impl Request {
             None if self.credential.is_none() => u64::from(u32::MAX),
             None => bail!("the forge has no user {}", self.lander),
         };
+        let query = format!(
+            "select id from user where lower_name = '{}'",
+            self.worker.to_lowercase()
+        );
+        let worker = one(sql(&RealSystem, &self.database, &query)?);
+        let worker = worker.map(|row| row[0].parse()).transpose()?;
         let mut repositories = Vec::new();
         for name in &self.repositories {
             ensure!(valid_repository(name), "invalid repository name {name:?}");
             let lower = name.to_lowercase();
             let (owner, repo) = lower.split_once('/').unwrap();
             let id: u64 = one(sql(
+                &RealSystem,
                 &self.database,
                 &format!(
                     "select r.id from repository r join user u on u.id = r.owner_id \
@@ -313,6 +345,7 @@ impl Request {
             // refuses from the user that it takes for the v3 lander.
             if !self.state.join(format!("{id}.id")).exists() {
                 let pushed = sql(
+                    &RealSystem,
                     &self.database,
                     &format!(
                         "select 1 from action where act_user_id = {lander} and repo_id = {id} \
@@ -333,6 +366,7 @@ impl Request {
                 "invalid main branch"
             );
             let allowed = one(sql(
+                &RealSystem,
                 &self.database,
                 &format!(
                     "select whitelist_user_i_ds from protected_branch where repo_id = {id} \
@@ -356,6 +390,7 @@ impl Request {
         }
         Ok(Facts {
             lander,
+            worker,
             tables,
             repositories,
         })
@@ -619,6 +654,7 @@ esac
                 state: at("state"),
                 repositories: vec!["o/One".into(), "o/two".into()],
                 lander: "V3".into(),
+                worker: "Work".into(),
                 url: url.into(),
                 landing: "/etc/hgl-v3/landing.toml".into(),
                 settings: toml::from_str("hub_wait = \"5s\"").unwrap(),
@@ -751,6 +787,20 @@ esac
         // Before the user is made, only the check may pass.
         let mut early = forge.request.clone();
         (early.lander, early.credential) = ("nobody".into(), None);
+        run(&early).await.unwrap();
+        // The workers' user, once it is made: its branches pass, and it may
+        // never be one of those who push main.
+        database(
+            &forge.request.database,
+            "insert into user values (7, 'work', 1, 0)",
+        );
+        let stops =
+            |id: i64| move |r: &mut Request| drop(r.settings.insert("stops".into(), id.into()));
+        let why = forge.refused(stops(7)).await;
+        assert!(why.contains("would stop the v3 workers' push"), "{why}");
+        let why = forge.refused(|r| r.worker = "v2".into()).await;
+        assert!(why.contains("lets the v3 workers' user push main"), "{why}");
+        early.worker = "work".into();
         run(&early).await.unwrap();
         // A receiver that would stop v2's own pushes, tried before it is on.
         let why = forge

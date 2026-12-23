@@ -165,6 +165,20 @@ fn override_args(args: &[String], request: Option<Value>) -> Result<(Value, Opti
     );
     Ok((b, request_id))
 }
+/// The host of the run that `end` or `fresh` names. The kit passes no override
+/// on, so it goes to the owner at once. The other ways are of a message.
+async fn override_host(h: &dyn Hub, body: &Value) -> Result<Option<String>> {
+    if !matches!(body["way"].as_str(), Some("end" | "fresh")) {
+        return Ok(None);
+    }
+    let id = body["item"]["id"].as_str().context("missing run id")?;
+    check_build_id(id)?;
+    let run = h.doc_get(&format!("doc.tester.run.{id}")).await?;
+    let run = run.context("unknown run")?.value;
+    let host = run["host"].as_str().context("run names no host")?;
+    ensure!(hgl_ai_kit::hub::is_host(host), "run names no valid host");
+    Ok(Some(host.to_owned()))
+}
 pub(crate) async fn client(
     h: &dyn Hub,
     cmd: &str,
@@ -245,6 +259,11 @@ pub(crate) async fn client(
             let mut draft = Draft::new(format!("req.tester.{cmd}"), b).v(version);
             if let Some(id) = request_id {
                 draft = draft.id(id);
+            }
+            if cmd == "override"
+                && let Some(host) = override_host(h, &draft.body).await?
+            {
+                draft = draft.host(host);
             }
             let (id, reply) = match h
                 .request(draft, h.clock().now() + chrono::Duration::minutes(5))

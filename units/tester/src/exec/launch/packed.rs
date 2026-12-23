@@ -445,6 +445,42 @@ mod tests {
         assert!(p.root.join("units/demo/ran").is_file());
     }
 
+    /// `spawn` can return before the exec has closed the child's files (hgl-ai#3753).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_holds_no_written_program_when_it_execs() {
+        use super::super::{let_go_of_writers, start_child};
+        use std::{io::Read, os::unix::process::CommandExt};
+        let p = Pack::new();
+        let program = p.root.join("units/demo/tests/check");
+        let writer = fs::OpenOptions::new().append(true).open(&program);
+        let (mut forked, tell) = io::pipe().unwrap();
+        let (wait, go) = io::pipe().unwrap();
+        let mut child = Command::new("/bin/sh");
+        child.args(["-c", ":"]);
+        let_go_of_writers(&mut child);
+        // SAFETY: read and write are async signal safe.
+        unsafe {
+            child.pre_exec(move || {
+                rustix::io::write(&tell, b"f")?;
+                rustix::io::read(&wait, &mut [0])?;
+                Ok(())
+            });
+        }
+        std::thread::scope(|s| {
+            // It stays between its last step and its exec until told.
+            let held = s.spawn(move || child.spawn().unwrap().wait().unwrap());
+            forked.read_exact(&mut [0]).unwrap();
+            drop(writer);
+            let mut run = Command::new(&program);
+            let started = start_child(run.current_dir(&p.outside)).and_then(|mut c| c.wait());
+            // The child holds its own end of `go`: tell it before any assertion.
+            rustix::io::write(&go, b"g").unwrap();
+            assert!(held.join().unwrap().success());
+            assert!(started.unwrap().success());
+        });
+    }
+
     #[test]
     fn a_dangling_link_counts_by_where_its_target_would_be() {
         let p = Pack::new();

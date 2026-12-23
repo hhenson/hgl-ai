@@ -64,14 +64,27 @@ They are not MCP servers, so the switches above leave them (hgl-ai#3684).
 - `crossSessionInbound: refuse` in the same settings drops what another session sends to
   the run by its name. The run's own subagents still reach it.
 - All of this is in one `--settings`: of two, the CLI takes the last alone.
-- No run starts an agent in the vendor's cloud. A hook on `Agent` refuses
-  `isolation: "remote"`, from a subagent too. `Workflow` is denied for this: its
-  script's `agent()` takes the same option, and the hook does not see those agents. CLI
-  2.1.354 started no remote agent for the login tried, but names a feature gate as a cause,
-  which the vendor can open without a new version. An agent file of the checkout
-  (`.claude/agents/`) with `isolation: remote` passes the hook; that CLI ran it here.
+- No run starts an agent in the vendor's cloud, whatever an agent file of the checkout
+  (`.claude/agents/`) says (hgl-ai#3728). Such a file can hold `isolation: remote`, also
+  under the name of one of the CLI's own agents, and a call of `Agent` does not show it.
+  - `--agents` defines `general-purpose` and `Explore`. The CLI takes these before a file.
+  - A hook on `Agent` lets through a call that names one of the two, or that asks for
+    `isolation: "worktree"`, which the CLI takes before the file's. It refuses the rest: a
+    call with no `subagent_type`, and the CLI's other agents (`Plan`) without a worktree.
+  - `isolation: "remote"` in the call is refused by the hook, and by a deny rule, which
+    also sees a call that a hook of the checkout has rewritten.
+  - `Workflow` is denied: its script's `agent()` takes the same option, and the hook does
+    not see those agents.
+  - Not closed: a hook of the checkout can rewrite a call to name another of its agents. It
+    can run any command as well, and so can the run's `Bash`: a `claude` started there has
+    none of these switches.
 
-The stand-in refuses a run without the denied tools. `tests/seat.rs` runs the hooks.
+The stand-in refuses a run without the denied tools or `--agents`. `tests/seat.rs` runs the
+hooks. `tests/real/` starts the real `claude` of `PATH` with an API of its own in the
+model's place, so it needs no account and reaches no other host. It reads the CLI's debug
+log, which names each remote agent that the CLI wants (2.1.354). The builders have no CLI,
+so the nightly leaves these tests out. Run them by hand, at least for each new CLI version:
+`cargo test --locked --features integration --test seat -- --ignored real::`
 
 ## Frame for the next adaptors
 
@@ -107,7 +120,7 @@ The eleven examples in #2500 each start with their own login and session state.
 test checks the actual absolute directory and compares its login-relative
 display name. The stand-in supports both login methods on both platforms.
 `describe` omits `proven` and `fork` from the comparison until #2450. These
-tests need no real CLI or account.
+tests need no real CLI or account; `tests/real/` needs the CLI and is run by hand.
 
 ## Release tests
 

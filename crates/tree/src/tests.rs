@@ -38,6 +38,99 @@ fn env() -> Env {
     }
 }
 
+/// hgl-ai#3756: a shared clone stores the forge's own address, so a fetch in a task tree
+/// with no global Git configuration reads the forge and never the `[github]` address.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn a_fetch_without_global_git_configuration_reads_the_forge() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let git = git(&root);
+    let (forge_dir, mirror_dir) = (root.join("forge"), root.join("mirror"));
+    let (forge_bare, forge_seed) = remote(&git, &forge_dir, "demo");
+    let (mirror_bare, mirror_seed) = remote(&git, &mirror_dir, "demo");
+    let mut cfg = Config::new("build-1");
+    cfg.github.clone_url = format!("{}/{{repo}}.git", mirror_dir.display());
+    cfg.forge = Some(Forge {
+        default_profile: Some("main".into()),
+        profiles: BTreeMap::from([(
+            "main".into(),
+            hgl_ai_config::ForgeProfile {
+                provider: hgl_ai_config::ForgeProvider::Forgejo,
+                owner: "acme".into(),
+                web_base: "https://forge.example.test".into(),
+                api_base: "https://forge.example.test/api/v1".into(),
+                clone_url: format!("{}/{{repo}}.git", forge_dir.display()),
+            },
+        )]),
+        ..Forge::default()
+    });
+    let trees = Trees::configured(Layout::new(root.join("work")).unwrap(), &cfg, git.clone());
+    let bare_shell = Git::isolated(Path::new("/dev/null"));
+    let clone = root.join("work/clones/demo");
+    let stored = || {
+        bare_shell
+            .run(&clone, ["config", "--local", "--get", "remote.origin.url"])
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+
+    let first = trees
+        .create(&seat("w1"), &task(1), &implement("One"))
+        .unwrap();
+    assert_eq!(stored(), forge_bare.display().to_string());
+
+    // A clone that already holds the other address is put right by the next prepare.
+    git.run(
+        &clone,
+        ["remote", "set-url", "origin", mirror_bare.to_str().unwrap()],
+    )
+    .unwrap();
+    trees
+        .create(&seat("w2"), &task(2), &implement("Two"))
+        .unwrap();
+    assert_eq!(stored(), forge_bare.display().to_string());
+
+    let on_forge = commit(&git, &forge_seed, "forge.txt", "forge", "forge");
+    git.run(&forge_seed, ["push", "--quiet", "origin", "main"])
+        .unwrap();
+    let on_mirror = commit(&git, &mirror_seed, "mirror.txt", "mirror", "mirror");
+    git.run(&mirror_seed, ["push", "--quiet", "origin", "main"])
+        .unwrap();
+    assert_ne!(on_forge, on_mirror);
+    let src = first.dir.join("src");
+    bare_shell
+        .run(&src, ["fetch", "--quiet", "origin"])
+        .unwrap();
+    assert_eq!(
+        bare_shell
+            .run(&src, ["rev-parse", "refs/remotes/origin/main"])
+            .unwrap()
+            .trim(),
+        on_forge
+    );
+}
+
+/// hgl-ai#3756: with `[forge]`, a repository no profile serves is refused, never cloned
+/// from the `[github]` address.
+#[test]
+fn a_forge_without_a_profile_for_the_repository_gives_no_address() {
+    let mut cfg = Config::new("build-1");
+    let trees = |cfg: &Config| {
+        let layout = Layout::new(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        Trees::configured(layout, cfg, Git::default())
+    };
+    assert_eq!(
+        trees(&cfg).clone_url("demo").unwrap(),
+        cfg.github.clone_url_for("demo")
+    );
+    cfg.forge = Some(Forge::default());
+    let trees = trees(&cfg);
+    let refused = trees.clone_url("demo").unwrap_err();
+    assert!(matches!(&refused, TreeError::Invalid(why) if why.contains("demo")));
+}
+
 #[cfg(feature = "integration-tests")]
 fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()

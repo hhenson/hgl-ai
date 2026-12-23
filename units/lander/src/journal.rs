@@ -307,6 +307,10 @@ impl Journal {
     pub async fn release(self) -> Result<bool> {
         Ok(self.lease.release().await?)
     }
+    /// When the lease ends, unless it is refreshed.
+    pub fn until(&self) -> Time {
+        self.lease.record().until
+    }
     pub async fn refresh(&mut self) -> Result<()> {
         self.lease.refresh().await?;
         if !self.published {
@@ -690,5 +694,15 @@ impl Journal {
         record.state = State::Finished;
         kept.attempt = Some(record);
         self.save(kept).await
+    }
+
+    /// After [Self::finish], also where only the public view is still owed. The ref
+    /// just takes room on the second host, and a host that hangs can outlast the lease.
+    pub async fn unstage(&self, remote: &Remotes) {
+        if let Some(Record { staged, .. }) = self.record().filter(|r| r.state == State::Finished)
+            && let Err(e) = remote.unstage(staged).await
+        {
+            tracing::warn!(pr = staged.pr, why = %e, "staged ref not deleted");
+        }
     }
 }

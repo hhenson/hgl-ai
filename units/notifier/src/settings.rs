@@ -1,0 +1,507 @@
+//! The unit's settings: `[notifier]` of the host file. The file is read again before each
+//! message, each pass of the sender and each health check, so a change needs no restart.
+//! A bad value keeps the last good one of its own key, and the health check names both.
+//! After the coordinator's `tuning.rs`.
+
+use std::{
+    ops::RangeInclusive,
+    path::PathBuf,
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use hgl_ai_kit::{Check, hub::About, settings};
+use toml::{Table, Value};
+
+use crate::{channel::Notify, notify::shown_url, redact};
+
+const FIX: &str = "correct [notifier] in the host file, no restart is needed";
+
+/// `[notifier.tuning]`, each figure with a default and a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tuning {
+    /// Seconds for one channel's attempt, the secret read included.
+    pub attempt_seconds: u32,
+    /// Seconds until an item that no channel took is tried again. The wait doubles.
+    pub retry_min_seconds: u32,
+    /// Seconds up to which that wait doubles.
+    pub retry_max_seconds: u32,
+    /// Characters kept of a notification's title.
+    pub title_chars: u32,
+    /// Days for which the record of an item that is over is kept.
+    pub keep_days: u32,
+    /// The first start on a hub: minutes back from it whose urgent events are still sent.
+    pub first_start_minutes: u32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            attempt_seconds: 10,
+            retry_min_seconds: 30,
+            retry_max_seconds: 1800,
+            title_chars: 200,
+            keep_days: 30,
+            first_start_minutes: 60,
+        }
+    }
+}
+
+struct Key {
+    name: &'static str,
+    range: RangeInclusive<u32>,
+    slot: fn(&mut Tuning) -> &mut u32,
+}
+
+const KEYS: [Key; 6] = [
+    Key {
+        name: "attempt_seconds",
+        range: 1..=120,
+        slot: |t| &mut t.attempt_seconds,
+    },
+    Key {
+        name: "retry_min_seconds",
+        range: 1..=3600,
+        slot: |t| &mut t.retry_min_seconds,
+    },
+    Key {
+        name: "retry_max_seconds",
+        range: 1..=86_400,
+        slot: |t| &mut t.retry_max_seconds,
+    },
+    Key {
+        name: "title_chars",
+        range: 20..=1000,
+        slot: |t| &mut t.title_chars,
+    },
+    Key {
+        name: "keep_days",
+        // The hub holds an event for 14 days. Its item outlasts it, so that no event
+        // which comes again is sent twice.
+        range: 15..=3650,
+        slot: |t| &mut t.keep_days,
+    },
+    Key {
+        name: "first_start_minutes",
+        range: 0..=20_160,
+        slot: |t| &mut t.first_start_minutes,
+    },
+];
+
+impl Tuning {
+    /// Take each good value of the table, and the default of each key it leaves out.
+    fn apply(&mut self, table: Option<&Value>, bad: &mut Vec<String>) {
+        let empty = Table::new();
+        let table = match table {
+            None => &empty,
+            Some(Value::Table(t)) => t,
+            Some(_) => return bad.push("tuning is not a table".into()),
+        };
+        for Key { name, range, slot } in &KEYS {
+            let given = match table.get(*name) {
+                None => {
+                    *slot(self) = *slot(&mut Self::default());
+                    continue;
+                }
+                Some(Value::Integer(n)) => {
+                    if let Some(n) = u32::try_from(*n).ok().filter(|n| range.contains(n)) {
+                        *slot(self) = n;
+                        continue;
+                    }
+                    n.to_string()
+                }
+                Some(other) => format!("a {}", other.type_str()),
+            };
+            bad.push(format!(
+                "{name} is {given}, not an integer from {} to {}",
+                range.start(),
+                range.end()
+            ));
+        }
+        unknown(table, |name| KEYS.iter().any(|k| k.name == name), bad);
+    }
+
+    /// The wait after the attempt number `tried`, from 1 (v2's `p1_backoff`).
+    pub fn backoff(&self, tried: u32) -> chrono::Duration {
+        let (min, max) = (
+            u64::from(self.retry_min_seconds),
+            u64::from(self.retry_max_seconds),
+        );
+        let doubled = min.saturating_mul(1 << tried.saturating_sub(1).min(32));
+        chrono::Duration::seconds(doubled.min(max.max(min)) as i64)
+    }
+
+    pub fn attempt(&self) -> Duration {
+        Duration::from_secs(self.attempt_seconds.into())
+    }
+
+    fn shown(mut self) -> String {
+        let mut default = Self::default();
+        KEYS.iter()
+            .map(|k| {
+                let (now, default) = (*(k.slot)(&mut self), *(k.slot)(&mut default));
+                format!("{} {now} (default {default})", k.name)
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn unknown(table: &Table, known: impl Fn(&str) -> bool, bad: &mut Vec<String>) {
+    for name in table.keys().filter(|name| !known(name)) {
+        bad.push(format!("unknown key {}", redact::line(name)));
+    }
+}
+
+/// The values in force.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    /// Tried in this order; the first that accepts is used.
+    pub notify: Vec<Notify>,
+    /// The console's origin, without a trailing slash.
+    pub console_url: Option<String>,
+    /// Where an issue or a pull request is read, with `{repo}` and `{n}`.
+    pub issue_url: Option<String>,
+    pub tuning: Tuning,
+}
+
+fn channels(v: &Value) -> Result<Vec<Notify>, String> {
+    let list = v.as_array().ok_or("notify is not a list of tables")?;
+    let read = |(i, v): (usize, &Value)| {
+        // The parser's error can quote the value, which can be a secret: not shown.
+        let channel: Notify = v.clone().try_into().map_err(|_| {
+            format!(
+                "notify entry {} is not a channel: see units/notifier/README.md",
+                i + 1
+            )
+        })?;
+        channel
+            .check()
+            .map_err(|why| format!("notify entry {}: {why}", i + 1))?;
+        Ok(channel)
+    };
+    list.iter().enumerate().map(read).collect()
+}
+
+fn link(name: &str, v: &Value, holds: &[&str]) -> Result<String, String> {
+    v.as_str()
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .filter(|s| holds.iter().all(|part| s.contains(part)))
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .ok_or_else(|| {
+            let holds: String = holds.iter().map(|part| format!(" with {part}")).collect();
+            format!("{name} is not an http(s) address{holds}")
+        })
+}
+
+impl Settings {
+    fn apply(&mut self, table: &Table) -> Vec<String> {
+        let mut bad = Vec::new();
+        match table.get("notify").map(channels) {
+            None => self.notify.clear(),
+            Some(Ok(channels)) => self.notify = channels,
+            Some(Err(why)) => bad.push(why),
+        }
+        for (name, holds, slot) in [
+            ("console_url", &[][..], &mut self.console_url),
+            ("issue_url", &["{repo}", "{n}"][..], &mut self.issue_url),
+        ] {
+            match table.get(name).map(|v| link(name, v, holds)) {
+                None => *slot = None,
+                Some(Ok(url)) => *slot = Some(url),
+                Some(Err(why)) => bad.push(why),
+            }
+        }
+        self.tuning.apply(table.get("tuning"), &mut bad);
+        let known = ["hub", "notify", "console_url", "issue_url", "tuning"];
+        unknown(table, |name| known.contains(&name), &mut bad);
+        bad
+    }
+
+    /// Where the owner reads of it: the thread on the console, or else the issue or pull
+    /// request, or else the console's front page (v2's `thread_link` and `on_status_from`).
+    pub fn link(&self, about: Option<&About>) -> String {
+        let console = self.console_url.as_deref();
+        let Some(about) = about else {
+            return console.map(|url| format!("{url}/")).unwrap_or_default();
+        };
+        if let (Some(url), Some(ask)) = (console, &about.ask) {
+            return format!("{url}/t/{ask}");
+        }
+        if let (Some(url), Some(repo), Some(n)) =
+            (&self.issue_url, &about.repo, about.pr.or(about.issue))
+        {
+            return url.replace("{repo}", repo).replace("{n}", &n.to_string());
+        }
+        console.map(|url| format!("{url}/")).unwrap_or_default()
+    }
+
+    fn shown(&self) -> String {
+        let channels: Vec<_> = self
+            .notify
+            .iter()
+            .map(|c| match c {
+                Notify::Ntfy { url, .. } => format!("ntfy {}", shown_url(url)),
+                Notify::Slack { .. } => "slack".into(),
+                Notify::Email { smtp, .. } => format!("email {smtp}"),
+            })
+            .collect();
+        let url = |v: &Option<String>| v.as_deref().map_or("none".into(), shown_url);
+        format!(
+            "channels: {}; console_url {}, issue_url {}, {}",
+            match channels.is_empty() {
+                true => "none".into(),
+                false => channels.join(", "),
+            },
+            url(&self.console_url),
+            self.issue_url.as_deref().unwrap_or("none"),
+            self.tuning.shown()
+        )
+    }
+}
+
+/// The settings in force, kept with the file that they come from.
+#[derive(Default)]
+pub struct Live {
+    path: Option<PathBuf>,
+    state: Mutex<InForce>,
+}
+
+#[derive(Default)]
+struct InForce {
+    settings: Settings,
+    bad: Vec<String>,
+}
+
+impl Live {
+    pub fn at(path: PathBuf) -> Self {
+        let live = Self {
+            path: Some(path),
+            ..Self::default()
+        };
+        live.refresh();
+        live
+    }
+
+    /// Without a file: for a test.
+    pub fn fixed(settings: Settings) -> Self {
+        let state = InForce {
+            settings,
+            bad: Vec::new(),
+        };
+        Self {
+            path: None,
+            state: Mutex::new(state),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, InForce> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Read the file again. One that cannot be read whole, such as one half written,
+    /// changes nothing.
+    pub fn refresh(&self) -> Settings {
+        let read = self
+            .path
+            .as_ref()
+            .map(|path| settings::load_from::<Table>(path, "notifier"));
+        let mut state = self.state();
+        match read {
+            None => {}
+            Some(Ok(table)) => state.bad = state.settings.apply(&table),
+            // The parser's error can quote the file, so it is not shown.
+            Some(Err(_)) => {
+                state.bad = vec!["the host file does not hold a readable [notifier]".into()];
+            }
+        }
+        state.settings.clone()
+    }
+
+    /// The values in force, and what the file asks for in vain.
+    pub fn checks(&self) -> Vec<Check> {
+        let settings = self.refresh();
+        let shown = settings.shown();
+        let mut checks = vec![match &self.state().bad[..] {
+            [] => Check::ok("settings", shown),
+            bad => Check::warn(
+                "settings",
+                format!("{}; in force: {shown}", bad.join("; ")),
+                FIX,
+            ),
+        }];
+        if settings.notify.is_empty() {
+            checks.push(Check::warn(
+                "channels",
+                "no channel is set, so nothing reaches the owner",
+                "add [[notifier.notify]] to the host file, no restart is needed",
+            ));
+        }
+        checks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(text: &str) -> Table {
+        toml::from_str(text).unwrap()
+    }
+
+    /// v2's `crates/config/src/console.rs`: the channels parse, and an unknown field of
+    /// one is refused.
+    #[test]
+    fn the_channels_of_v2_parse() {
+        let mut s = Settings::default();
+        let text = r#"
+            [[notify]]
+            kind = "ntfy"
+            url = "https://ntfy.example.com/topic"
+            token_file = "~/ntfy.token"
+            [[notify]]
+            kind = "slack"
+            webhook_file = "~/slack.url"
+            [[notify]]
+            kind = "email"
+            smtp = "smtp.example.com:587"
+            from = "console@example.com"
+            to = ["owner@example.com"]
+        "#;
+        assert!(s.apply(&table(text)).is_empty());
+        let kinds: Vec<_> = s.notify.iter().map(Notify::kind).collect();
+        assert_eq!(kinds, ["ntfy", "slack", "email"]);
+        assert!(matches!(
+            s.notify[2],
+            Notify::Email {
+                tls: crate::channel::SmtpTls::Starttls,
+                ..
+            }
+        ));
+        // A bad channel keeps the ones in force, and no value of it is shown.
+        for bad in [
+            "kind = \"ntfy\"\nurl = \"SECRET\"",
+            "kind = \"ntfy\"\nurl = \"https://x\"\nextra = \"SECRET\"",
+            "kind = \"SECRET\"",
+            "kind = \"email\"\nsmtp = \"SECRET\"\nfrom = \"a@example.com\"\nto = [\"SECRET\"]",
+            "kind = \"email\"\nsmtp = \"a:25\"\nfrom = \"SECRET\"\nto = []",
+        ] {
+            let found = s.apply(&table(&format!("[[notify]]\n{bad}")));
+            assert_eq!((found.len(), s.notify.len()), (1, 3), "{bad}: {found:?}");
+            assert!(!found[0].contains("SECRET"), "{found:?}");
+        }
+        // Taken out of the file, they are gone.
+        assert!(s.apply(&Table::new()).is_empty());
+        assert_eq!(s, Settings::default());
+    }
+
+    #[test]
+    fn a_bad_value_keeps_the_last_good_one_of_its_key() {
+        let mut s = Settings::default();
+        let good = "console_url = \"https://console.example/\"\n\
+                    issue_url = \"https://forge.example/o/{repo}/issues/{n}\"\n\
+                    [tuning]\nattempt_seconds = 5\nretry_min_seconds = 10\n\
+                    retry_max_seconds = 100\ntitle_chars = 50\nkeep_days = 20\n\
+                    first_start_minutes = 0";
+        assert!(s.apply(&table(good)).is_empty());
+        assert_eq!(s.console_url.as_deref(), Some("https://console.example"));
+        let first = s.clone();
+        let bad = "console_url = \"console\"\nissue_url = \"https://forge.example/{n}\"\n\
+                   other = 1\n[tuning]\nattempt_seconds = 0\nretry_min_seconds = 3601\n\
+                   retry_max_seconds = -1\ntitle_chars = 60\nkeep_days = 14\n\
+                   first_start_minutes = \"1h\"\nmore = 1";
+        let found = s.apply(&table(bad));
+        assert_eq!(
+            found,
+            [
+                "console_url is not an http(s) address",
+                "issue_url is not an http(s) address with {repo} with {n}",
+                "attempt_seconds is 0, not an integer from 1 to 120",
+                "retry_min_seconds is 3601, not an integer from 1 to 3600",
+                "retry_max_seconds is -1, not an integer from 1 to 86400",
+                "keep_days is 14, not an integer from 15 to 3650",
+                "first_start_minutes is a string, not an integer from 0 to 20160",
+                "unknown key more",
+                "unknown key other",
+            ]
+        );
+        let mut want = first;
+        want.tuning.title_chars = 60;
+        assert_eq!(s, want);
+        for k in &KEYS {
+            for n in [*k.range.start(), *k.range.end()] {
+                let mut t = Tuning::default();
+                let mut bad = Vec::new();
+                let one = table(&format!("{} = {n}", k.name));
+                t.apply(Some(&Value::Table(one)), &mut bad);
+                assert_eq!((*(k.slot)(&mut t), bad.len()), (n, 0), "{}", k.name);
+            }
+            assert!(k.range.contains((k.slot)(&mut Tuning::default())));
+        }
+    }
+
+    /// v2's `p1_backoff`: it doubles after a failure, up to the maximum.
+    #[test]
+    fn the_wait_doubles_up_to_its_maximum() {
+        let t = Tuning::default();
+        let waits: Vec<_> = [1, 2, 3, 6, 7, 8, u32::MAX]
+            .map(|tried| t.backoff(tried).num_seconds())
+            .into();
+        assert_eq!(waits, [30, 60, 120, 960, 1800, 1800, 1800]);
+        let low = Tuning {
+            retry_max_seconds: 1,
+            ..t
+        };
+        assert_eq!(low.backoff(5).num_seconds(), 30);
+    }
+
+    #[test]
+    fn a_file_changed_or_broken_while_the_unit_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        let write = |text: &str| std::fs::write(&path, text).unwrap();
+        write("[notifier]\n[notifier.tuning]\ntitle_chars = 40\n[other]\nx = 1");
+        let live = Live::at(path.clone());
+        assert_eq!(live.refresh().tuning.title_chars, 40);
+        write("[notifier]\n[notifier.tuning]\ntitle_chars = 41");
+        assert_eq!(live.refresh().tuning.title_chars, 41);
+        write("[notifier\ntoken = \"SECRET\"");
+        assert_eq!(live.refresh().tuning.title_chars, 41);
+        let checks = live.checks();
+        assert_eq!(checks[0].level, hgl_ai_kit::Level::Warn);
+        assert!(checks[0].detail.contains("title_chars 41 (default 200)"));
+        assert!(!checks[0].detail.contains("SECRET"));
+        assert_eq!(checks[1].name, "channels");
+    }
+
+    #[test]
+    fn the_link_is_where_the_owner_reads_it() {
+        let mut s = Settings {
+            console_url: Some("https://console.example".into()),
+            issue_url: Some("https://forge.example/o/{repo}/issues/{n}".into()),
+            ..Settings::default()
+        };
+        let mut about = About {
+            repo: Some("demo".into()),
+            issue: Some(12),
+            ask: Some("q-0123abcd".into()),
+            ..About::default()
+        };
+        assert_eq!(s.link(Some(&about)), "https://console.example/t/q-0123abcd");
+        about.ask = None;
+        assert_eq!(
+            s.link(Some(&about)),
+            "https://forge.example/o/demo/issues/12"
+        );
+        about.pr = Some(40);
+        assert_eq!(
+            s.link(Some(&about)),
+            "https://forge.example/o/demo/issues/40"
+        );
+        assert_eq!(s.link(None), "https://console.example/");
+        s.issue_url = None;
+        assert_eq!(s.link(Some(&about)), "https://console.example/");
+        s.console_url = None;
+        assert_eq!(s.link(Some(&about)), "");
+    }
+}

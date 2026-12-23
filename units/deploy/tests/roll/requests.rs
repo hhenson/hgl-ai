@@ -3,7 +3,7 @@ use super::*;
 
 const LONG_AGO: &str = "20200101T000000Z";
 
-async fn ask(f: &Fleet, body: Value) -> Reply {
+pub(super) async fn ask(f: &Fleet, body: Value) -> Reply {
     let h = f.hub("deploy");
     let until = h.clock().now() + chrono::Duration::seconds(30);
     let request = Draft::new("req.deploy.roll", body).id("ask");
@@ -14,7 +14,7 @@ async fn ask(f: &Fleet, body: Value) -> Reply {
     Reply::of(&reply.body).unwrap().1
 }
 
-async fn change(f: &Fleet, name: &str, change: impl FnOnce(&mut Value)) {
+pub(super) async fn change(f: &Fleet, name: &str, change: impl FnOnce(&mut Value)) {
     let h = f.hub("deploy");
     let mut d = h.doc_get(name).await.unwrap().unwrap();
     change(&mut d.value);
@@ -22,7 +22,7 @@ async fn change(f: &Fleet, name: &str, change: impl FnOnce(&mut Value)) {
 }
 
 // As after a roll by request to builder@OLD.
-fn want_old(set: &mut Value) {
+pub(super) fn want_old(set: &mut Value) {
     let at = set["seq"].clone();
     set["wanted"]["builder"] = json!(OLD);
     set["places"]["wanted"]["builder"] = at.clone();
@@ -155,7 +155,7 @@ async fn order_main(f: &Fleet) -> Plan {
     p
 }
 
-fn refusing() -> Fake {
+pub(super) fn refusing() -> Fake {
     let mut local = Fake::new(false);
     local.refuse = true;
     local
@@ -174,6 +174,40 @@ async fn a_request_cancelled_at_the_host_is_not_ordered_again() {
     assert_eq!(p.wanted["builder"], OLD);
     assert!(f.tick().await.flight.is_none());
     running.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_request_is_kept_and_ordered_again() {
+    for restart in [true, false] {
+        let (f, running) = memory().await;
+        f.seed().await;
+        let p = order_main(&f).await;
+        if restart {
+            overrides::stop_in_checking(&f, &p).await;
+        } else {
+            let path = f.dir.path().join(MAIN).join("builder/unit.toml");
+            let text = std::fs::read(&path).unwrap();
+            let mut local = Fake::new(false);
+            local.remove_manifest = Some(path.clone());
+            f.apply(&p, &local).await.unwrap();
+            assert_eq!(*local.calls.lock().unwrap(), ["check"]);
+            std::fs::write(&path, text).unwrap();
+        }
+        let p = f.tick().await;
+        assert!(p.flight.is_none() && p.closed.is_empty(), "{:?}", p.closed);
+        assert_eq!(
+            (p.asks["ask"].interrupted, &*p.wanted["builder"]),
+            (1, MAIN)
+        );
+        let p = f.tick().await;
+        assert_eq!(p.flight.as_ref().unwrap().request.as_deref(), Some("ask"));
+        f.apply(&p, &Fake::new(false)).await.unwrap();
+        let p = f.tick().await;
+        assert!(p.asks.is_empty() && p.closed.is_empty(), "{:?}", p.closed);
+        assert_eq!(p.wanted["builder"], MAIN);
+        assert_eq!(f.report().await["units"]["builder"]["build"], BUILD);
+        running.stop().await.unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -324,7 +358,23 @@ async fn a_bad_setting_keeps_the_last_good_ones_and_deploy_status_says_why() {
         let error = p.settings_error.unwrap();
         assert!(error.contains(why) && !error.contains('\n'), "{error}");
     }
-    std::fs::remove_file(f.dir.path().join("host.toml")).unwrap();
+    let path = f.dir.path().join("host.toml");
+    // Cut short during a rewrite in place, and no table at all.
+    for (bad, why) in [
+        ("", "missing field `host`"),
+        ("[deploy]\n", "missing field `host`"),
+        ("deploy = 1\n", "[deploy] is not a table"),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let p = f.tick().await;
+        assert_eq!(p.requests, good, "{bad}");
+        let error = p.settings_error.unwrap();
+        assert!(
+            error.contains(why) && !error.contains("host.toml"),
+            "{error}"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
     assert_eq!(f.tick().await.requests, good);
     let args = ["deploy", "status"].map(String::from);
     let status = hgl_ai_deploy::command(f.hub("deploy"), &args).await;

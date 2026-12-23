@@ -13,6 +13,9 @@
 #   sh ci/v3-gate.sh --integration --hub landing
 #                                    the real lander with the real receiver (hgl-ai#3358)
 #   sh ci/v3-gate.sh --hub landing   format and clippy of that test, which no unit holds
+#   sh ci/v3-gate.sh --pack [NAME]   the release tests of every unit, or of one, from its pack
+#                                    and with no checkout, as v3's tester runs them
+#                                    (ci/v3-pack.rs, hgl-ai#3712). It judges no change.
 #   sh ci/v3-gate-test.sh            fixture proof for unit recipes
 #
 # --hub keeps to the units of ci/v3-hub-units.txt; without it they are left out.
@@ -38,6 +41,8 @@
 # no limit) is stopped by ci/v3-silence.rs. That fails its unit, by the test that was
 # running; the other units still run. Doc tests have no such limit: rustdoc runs each merged
 # example in a process of its own only without a runner (hgl-ai#3583).
+# What the failed tests printed comes again at the end, where `hgl-ai build log` opens the log:
+# at most HGL_AI_V3_FAILED_BYTES bytes of each target (default 16384, 0 for none; hgl-ai#3753).
 # Exit 0: passed. 1: a check failed or the change is refused. 2: a usage error.
 set -u
 
@@ -49,11 +54,13 @@ usage() {
 
 hub=0
 integration=0
+pack=0
 name=
 for arg in "$@"; do
   case $arg in
     --hub) hub=1 ;;
     --integration) integration=1 ;;
+    --pack) pack=1 ;;
     -*) usage "unknown option $arg" ;;
     *)
       [ -z "$name" ] || usage "name one target at most"
@@ -61,6 +68,10 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+[ "$pack$hub$integration" != 110 ] && [ "$pack$integration" != 11 ] ||
+  usage "--pack takes the units of both steps, and no other option"
+case $pack$name in 1contracts | 1kit | 1landing) usage "$name has no pack" ;; esac
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || usage "not in a git checkout"
 cd "$root" || exit 2
@@ -120,6 +131,7 @@ matches -v '^#' "$list" >"$scratch/hub" || : # A list of comments only is empty.
 listed() { matches -qxF "$1" "$scratch/hub"; }
 # Whether this run gates a unit: --hub gates the listed units, no flag the rest.
 in_run() {
+  [ "$pack" = 0 ] || return 0
   if listed "$1"; then [ "$hub" = 1 ]; else [ "$hub" = 0 ]; fi
 }
 tier=
@@ -173,7 +185,7 @@ base=
 : >"$scratch/selected"
 # Once units/checks exists, it holds the change and lock rules, for every run.
 checked=
-[ "$integration" = 1 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
+[ "$integration$pack" != 00 ] || [ ! -f units/checks/Cargo.toml ] || checked=1
 
 # integration/landing: the test of two units together. A run of the integration tier leaves
 # it to its own step; the gate lints it where it or what it builds against changed.
@@ -204,6 +216,9 @@ if [ -n "$name" ]; then
       ;;
   esac
   say "target $name; the change rule is not judged for a named target"
+elif [ "$pack" = 1 ]; then
+  say "the release tests of every unit, from its pack; no change is judged"
+  tree_units >"$scratch/selected" || die "cannot read the units"
 elif [ "$integration" = 1 ]; then
   say "the integration tier of every target; no change is judged"
   [ "$hub" = 1 ] || kit=1
@@ -365,7 +380,7 @@ verify_recipe() {
     die "$path: recipe changed"
 }
 for unit in $gated; do
-  if [ "$integration" = 1 ] || stub_unit "$unit"; then continue; fi
+  if [ "$integration$pack" != 00 ] || stub_unit "$unit"; then continue; fi
   recipes="$recipes $unit"
   if [ -n "$name" ]; then
     path=units/$unit/recipe.toml
@@ -389,7 +404,7 @@ if [ -n "$checked" ]; then
   fi
   checks units
   checks literals
-elif [ "$integration" = 0 ]; then
+elif [ "$integration$pack" = 00 ]; then
   locks=
   [ "$kit" = 0 ] || locks=" kit/Cargo.lock"
   for unit in $gated; do locks="$locks units/$unit/Cargo.lock"; done
@@ -597,6 +612,29 @@ if [ "$release_opt" = 0 ]; then
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 fi
 
+# How much of what a target's failed tests printed is repeated at the end.
+failed_bytes=${HGL_AI_V3_FAILED_BYTES:-16384}
+case $failed_bytes in
+  *[!0-9]* | 0?* | ????????*)
+    say "HGL_AI_V3_FAILED_BYTES=$failed_bytes is not a number from 0 to 9999999: the default, 16384, is used"
+    failed_bytes=16384
+    ;;
+esac
+# `show_failed TARGET FILE`: from the test output in FILE. Indented, so that no line of a
+# test is read as the gate's own.
+show_failed() {
+  [ "$failed_bytes" != 0 ] && [ -f "$2" ] || return 0
+  LC_ALL=C awk '/^---- .* (stdout|stderr) ----$/ { on = 1 } /^test result: / { on = 0 } on' \
+    "$2" >"$scratch/shown" || die "$1: cannot read the test output"
+  [ -s "$scratch/shown" ] || return 0
+  size=$(($(wc -c <"$scratch/shown")))
+  cut=
+  [ "$size" -le "$failed_bytes" ] || cut=", the first $failed_bytes of $size bytes (HGL_AI_V3_FAILED_BYTES)"
+  say "$1: its failed tests printed$cut:"
+  head -c "$failed_bytes" "$scratch/shown" | LC_ALL=C sed 's/^/    /'
+  echo
+}
+
 # The limit on a test program's silence, held by Cargo's runner for the host.
 silence=
 silence_var=
@@ -701,6 +739,7 @@ report() {
     ended="$ended$goal "
     key=$(key_of "$goal")
     cat "$scratch/log-$key"
+    [ "$status" = 0 ] || echo "$goal" >>"$scratch/red"
     if [ "$status" = 0 ]; then
       say "$goal: ends"
     elif [ -s "$scratch/failed-$key" ]; then
@@ -713,6 +752,7 @@ report() {
     case $ended in *" $goal "*) continue ;; esac
     key=$(key_of "$goal")
     [ ! -f "$scratch/log-$key" ] || cat "$scratch/log-$key"
+    echo "$goal" >>"$scratch/red"
     echo "  $goal: did not end" >>"$scratch/failed"
   done
   : >"$scratch/reported"
@@ -730,7 +770,21 @@ export CARGO_BUILD_BUILD_DIR
 programs=$programs/v3-targets
 
 runner=
-[ -z "$recipes" ] || prepare_runner
+[ -z "$recipes" ] && [ "$pack" = 0 ] || prepare_runner
+if [ "$pack" = 1 ]; then
+  say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
+  say "tests $at_once units at once (HGL_AI_V3_AT_ONCE)$threads"
+  # No file check has run, which would have fetched the runner's packages.
+  # shellcheck disable=SC2086 # The names of units hold no spaces.
+  cargo fetch --quiet --locked --manifest-path units/checks/Cargo.toml &&
+    cargo run --quiet --offline --locked --manifest-path "$runner/Cargo.toml" --bin v3-recipe -- \
+      --pack "$programs/pack" "$scratch/pack" "$at_once" $gated || fail "the packs"
+  for unit in $gated; do show_failed "units/$unit" "$scratch/pack.$unit"; done
+  [ ! -f "$scratch/pack" ] || while IFS= read -r red; do fail "$red"; done <"$scratch/pack"
+  stop_on_failure
+  say "pass:$targets"
+  exit 0
+fi
 [ -z "$recipes" ] || say "release builds at optimisation level $release_opt (HGL_AI_V3_RELEASE_OPT)"
 [ -z "$targets" ] || say "runs $at_once at once (HGL_AI_V3_AT_ONCE)$threads"
 [ -z "$targets" ] || say "$silence_note"
@@ -738,6 +792,7 @@ runner=
 lanes | report
 [ -f "$scratch/reported" ] || die "the targets' results were not read"
 if [ -s "$scratch/failed" ]; then
+  while IFS= read -r goal; do show_failed "$goal" "$scratch/log-$(key_of "$goal")"; done <"$scratch/red"
   failed="
 $(cat "$scratch/failed")"
 fi

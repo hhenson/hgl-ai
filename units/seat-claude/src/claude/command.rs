@@ -21,9 +21,18 @@ pub const DENIED_TOOLS: [&str; 3] = ["RemoteTrigger", "ListAgents", "Workflow"];
 /// inside a text is escaped, so no message can pass for an address. A checkout's settings
 /// could turn hooks off; these come before them. `crossSessionInbound` refuses what other
 /// sessions send to the run; its own subagents still reach it (hgl-ai#3686).
-/// The hook on `Agent` refuses an agent in the vendor's cloud, and any call that it cannot
-/// read; an agent on this host stays.
-const SETTINGS: &str = r#"{"crossSessionInbound":"refuse","disableAllHooks":false,"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]},{"matcher":"Agent","hooks":[{"type":"command","command":"grep -E '\"isolation\" *: *\"remote\"' >/dev/null; [ $? = 1 ] || { echo 'A run starts no remote agent.' >&2; exit 2; }"}]}]}}"#;
+/// The hook on `Agent` lets through a call that names one of `AGENTS` or asks for a git
+/// worktree, and no other: an agent file of the checkout can ask for the vendor's cloud
+/// (`isolation: remote`), also under the name of a built-in agent, and the call does not
+/// show it (hgl-ai#3728). The CLI (2.1.354) takes a call's `isolation` before the file's.
+/// The hook and the deny rule refuse a call that asks for the cloud itself; the rule also
+/// sees a call that a checkout's own hook has rewritten.
+const SETTINGS: &str = r#"{"crossSessionInbound":"refuse","disableAllHooks":false,"permissions":{"deny":["Agent(isolation:remote)"]},"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]},{"matcher":"Agent","hooks":[{"type":"command","command":"call=$(cat); printf '%s' \"$call\" | grep -E '\"isolation\" *: *\"remote\"' >/dev/null; [ $? = 1 ] && printf '%s' \"$call\" | grep -E '\"subagent_type\":\"(general-purpose|Explore)\"|\"isolation\":\"worktree\"' >/dev/null || { echo 'A run starts no remote agent. Name subagent_type general-purpose or Explore; any other type needs isolation worktree.' >&2; exit 2; }"}]}]}}"#;
+
+/// The agents that a run may start in its own tree (`--agents`). The CLI takes these
+/// before a checkout's agent files of the same names (2.1.354), so no file can send one to
+/// the vendor's cloud (hgl-ai#3728). They stand in for the CLI's own two of these names.
+const AGENTS: &str = r#"{"general-purpose":{"description":"Research and multi-step work: searches the code, edits files and runs commands. Use it for a task that needs more than a few searches or its own context.","prompt":"You are a subagent of a Claude Code run. Do the task you are given in full, and nothing beyond it. Search widely when you do not know where something is, and read a file when you do. Prefer editing an existing file to making a new one. End with a short report of what you did and found, with absolute file paths: your caller sees nothing else."},"Explore":{"description":"Read-only search over many files. Use it when you need the answer and not the files themselves; say how thorough it should be.","prompt":"You are a read-only search subagent of a Claude Code run. Find what you are asked for and change nothing: no edits, no new files, no command that alters the system. Run independent searches side by side. End with a short report that answers the question, with absolute file paths and line numbers: your caller sees nothing else.","disallowedTools":["Agent","Edit","Write","NotebookEdit"]}}"#;
 
 /// What one run needs: v2's `TurnInput`, with the model and effort that the request
 /// names in place of a seat's resolved binding.
@@ -63,6 +72,7 @@ pub fn command(program: &Path, t: &TurnInput, inherited: &[(OsString, OsString)]
     s(&mut a, &["--strict-mcp-config"]);
     s(&mut a, &["--disallowedTools", &DENIED_TOOLS.join(",")]);
     s(&mut a, &["--settings", SETTINGS]);
+    s(&mut a, &["--agents", AGENTS]);
     for d in t.writable {
         a.push("--add-dir".into());
         a.push(d.into());
@@ -160,6 +170,8 @@ mod tests {
                 "RemoteTrigger,ListAgents,Workflow",
                 "--settings",
                 SETTINGS,
+                "--agents",
+                AGENTS,
                 "--add-dir",
                 "/w/w1/r-1",
                 "--add-dir",
@@ -183,8 +195,31 @@ mod tests {
         assert!(fresh.contains(&"--strict-mcp-config".to_string()));
         assert!(fresh.contains(&DENIED_TOOLS.join(",")));
         assert!(fresh.contains(&SETTINGS.to_string()));
+        assert!(fresh.contains(&AGENTS.to_string()));
         // The prompt is never an argument.
         assert!(!fresh.iter().any(|a| a.contains("PROMPT")));
+    }
+
+    /// hgl-ai#3728: a type that the hook lets through and `--agents` does not define would
+    /// be the checkout's to define.
+    #[test]
+    fn the_hook_names_the_agents_that_a_run_defines() {
+        let agents: serde_json::Value = serde_json::from_str(AGENTS).unwrap();
+        let names: Vec<_> = agents.as_object().unwrap().keys().cloned().collect();
+        let mut named: Vec<_> = SETTINGS
+            .split_once(r#"\"subagent_type\":\"("#)
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(types, _)| types.split('|').map(String::from).collect())
+            .unwrap();
+        named.sort();
+        assert_eq!(named, names);
+        assert!(
+            agents
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|a| a.get("isolation").is_none())
+        );
     }
 
     #[test]

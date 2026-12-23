@@ -227,6 +227,11 @@ async fn draft(
         PullRequestOpened | PullRequestSynchronized { .. } => {
             mergeable(&mut body, &about, pull);
         }
+        PullRequestEdited { .. } => {
+            if let Some(changed) = event.base_changed {
+                body["base_changed"] = json!(changed);
+            }
+        }
         Push { .. } => return Err(BAD),
         _ => {}
     }

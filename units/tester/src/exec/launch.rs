@@ -57,13 +57,57 @@ static STARTING: RwLock<()> = RwLock::new(());
 /// Start a child of the service. From its fork to its exec a child holds every
 /// file the service has open. A program that the service is writing at that
 /// moment stays open for writing, and running it fails with "text file busy".
-/// `spawn` returns after the exec, so waiting here for the starts in flight
-/// means that no program written before this start is still held.
+/// `spawn` returns only after the child has let go of those files, so waiting
+/// here for the starts in flight means that no program written before this
+/// start is still held.
 pub(crate) fn start_child(cmd: &mut Command) -> io::Result<Child> {
+    let_go_of_writers(cmd);
     drop(STARTING.write().unwrap_or_else(PoisonError::into_inner));
     let _starting = STARTING.read().unwrap_or_else(PoisonError::into_inner);
     cmd.spawn()
 }
+
+/// Have the child close the files it inherited open for writing before its exec.
+/// The exec closes them too, but Linux can let `spawn` return a moment before
+/// that (hgl-ai#3753). Only files that the exec would close are closed.
+#[cfg(target_os = "linux")]
+fn let_go_of_writers(cmd: &mut Command) {
+    use rustix::fs::{FileType, Mode, OFlags, RawDir, fcntl_getfl, fstat, open};
+    use rustix::io::{FdFlags, close, fcntl_getfd};
+    use std::os::{fd::BorrowedFd, unix::process::CommandExt};
+    fn close_writers() -> io::Result<()> {
+        let dir = open(
+            c"/proc/self/fd",
+            OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let mut names = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut names = RawDir::new(&dir, &mut names);
+        while let Some(entry) = names.next() {
+            let entry = entry?;
+            let name = entry.file_name().to_str().ok();
+            let Some(raw) = name.and_then(|n| n.parse::<i32>().ok()) else {
+                continue; // `.` and `..`
+            };
+            // SAFETY: the directory lists the open descriptors of this process, and its
+            // only thread closes each one after its last use here.
+            let fd = unsafe { BorrowedFd::borrow_raw(raw) };
+            if fcntl_getfd(fd)?.contains(FdFlags::CLOEXEC)
+                && fcntl_getfl(fd)?.intersects(OFlags::WRONLY | OFlags::RDWR)
+                && FileType::from_raw_mode(fstat(fd)?.st_mode) == FileType::RegularFile
+            {
+                // SAFETY: as above. The exec that follows would close it.
+                unsafe { close(raw) };
+            }
+        }
+        Ok(())
+    }
+    // SAFETY: only system calls, on the stack: async signal safe.
+    unsafe { cmd.pre_exec(close_writers) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn let_go_of_writers(_: &mut Command) {}
 
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);

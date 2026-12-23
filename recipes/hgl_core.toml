@@ -2,8 +2,8 @@
 # Linux runs the audits, conformance and native tests. Both platforms
 # run the script and body-checker regressions selected below.
 #
-# Compiler pin: hgl-compiler main at 6e9657ea0f435fcc34cc0e3ed8b9b2c935305595
-# (2026.12.22, HGRAPH_TAG 0.9.36), so Core pull requests are gated against the
+# Compiler pin: hgl-compiler main at 3a9cdf1827a748a2eefb5dacd7b457383686f46b
+# (release 2026.12.9, HGRAPH_TAG 0.9.39), so Core pull requests are gated against the
 # current compiler. Its Core spec gitlink is the core pin below.
 #
 # The compiler step builds hgl with --release (hgl-ai#1723): the rejection
@@ -17,7 +17,7 @@
 # Doc-only changes to spec/ run rule-heads and conformance-map. Root README or
 # explanations/ skip all steps.
 repo = "hgl_core"
-env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "ff5803561f0a1b7b485855e93be8fc3de83b41a2", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "c577143d20f36a6673ff261e6657c228d1dda87a", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
 # Linux steps may overlap once their dependencies pass.
 # Caps round up twice the measured peak, with a 2 GiB floor for small checks.
@@ -33,14 +33,14 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "6e9657ea0f435fcc34cc0e3ed8b9b2c935305595"
+rev = "3a9cdf1827a748a2eefb5dacd7b457383686f46b"
 cargo = true
 
 [[git]]
 name = "core"
 repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
-rev = "430dc5c79c143451b3dd2216fa28a41beb422776"
+rev = "c4c4a48aef5a6e1f2171c5f59b54f5165ed48ff7"
 
 # hgl-ai#1750: the generated rule-to-case map and the step whose --check fails when it is
 # stale. A clean review carries over a change in these files alone when that step passed

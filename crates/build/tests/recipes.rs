@@ -1630,13 +1630,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "6e9657ea0f435fcc34cc0e3ed8b9b2c935305595",
+                "3a9cdf1827a748a2eefb5dacd7b457383686f46b",
                 true
             ),
             (
                 "core",
                 "hgl_core",
-                "430dc5c79c143451b3dd2216fa28a41beb422776",
+                "c4c4a48aef5a6e1f2171c5f59b54f5165ed48ff7",
                 false
             ),
         ]
@@ -2482,6 +2482,11 @@ fn hgl_ai_v3_steps_gate_a_v3_change_alone() {
             format!("{tier} --hub landing"),
             &[Platform::Linux],
         ),
+        (
+            "v3-pack",
+            "sh ci/v3-gate.sh --pack".to_owned(),
+            &[Platform::Linux],
+        ),
         ("v3-gate-integration", proof.to_owned(), &[Platform::Linux]),
     ] {
         let step = step_of(&r, name);
@@ -2970,8 +2975,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        79,
-        "79 Linux steps in recipes/hgl-ai.toml"
+        80,
+        "80 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()

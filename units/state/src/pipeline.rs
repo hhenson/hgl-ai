@@ -63,6 +63,15 @@ struct Row {
     items: Vec<Value>,
     active: Option<Value>,
     wait: Option<Value>,
+    // The wait is a failed `holds` line: it goes before `items`.
+    held: bool,
+}
+// The lander's `holds` line that fails: a label holds the landing. A missing
+// line can mean "not judged", so it is no hold.
+pub(super) fn landing_hold(b: &Value) -> Option<&Value> {
+    rows(&b["lines"])
+        .iter()
+        .find(|l| l["name"] == "holds" && l["status"] == "fails")
 }
 fn forge_action<'a>(e: &Event<'a>) -> &'a str {
     if e.kind == "evt.forge.pr" {
@@ -707,10 +716,12 @@ impl Row {
             self.items.clear();
         }
         self.wait = None;
+        let hold = landing_hold(b);
+        self.held = hold.is_some();
         if b["outcome"] == "ready" {
             return;
         }
-        let line = rows(&b["lines"]).iter().find(|x| x["status"] != "holds");
+        let line = hold.or_else(|| rows(&b["lines"]).iter().find(|x| x["status"] != "holds"));
         let on = match line.map(|l| text(&l["name"])) {
             Some("receipt") => "review",
             Some("sign-off") => "signoff",
@@ -791,7 +802,9 @@ impl Row {
         list(d, "gate_held", held);
         list(d, "gate_replaced", replaced.to_vec());
         remove(d, &["waits"]);
-        if let Some(first) = current.first() {
+        if let Some(wait) = self.wait.as_ref().filter(|_| self.held) {
+            d["waits"] = wait.clone();
+        } else if let Some(first) = current.first() {
             let platforms: Vec<_> = current
                 .iter()
                 .map(|i| pick(i, &["work", "platform", "id", "reason", "cause", "build"]))

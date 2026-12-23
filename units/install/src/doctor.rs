@@ -1,7 +1,7 @@
 //! v2 Check, Level, line and any_fail moved to the kit. Unit-specific
 //! checks come from health.v1, never from another unit's private state.
 use crate::{
-    client::{Host, Policy, Settings, digest},
+    client::{Host, Policy, Role, Settings, digest, mac},
     components::{self, Local, Units},
     hub, plan, requests,
     sys::{Cmd, RealSystem, System},
@@ -515,7 +515,7 @@ fn tool_check(host: &Host, s: &Settings, unit: &str, cmd: &Cmd) -> Check {
     }
 }
 
-fn command_summary(unit: &str, output: &crate::sys::Output) -> Result<Vec<Check>> {
+pub(crate) fn command_summary(unit: &str, output: &crate::sys::Output) -> Result<Vec<Check>> {
     let mut result = summary(unit, &serde_json::from_str(&output.stdout)?)?;
     if !output.ok() && !hgl_ai_kit::way::any_fail(&result) {
         result.push(Check::fail(
@@ -527,7 +527,7 @@ fn command_summary(unit: &str, output: &crate::sys::Output) -> Result<Vec<Check>
     Ok(result)
 }
 
-fn unavailable(unit: &str) -> Check {
+pub(crate) fn unavailable(unit: &str) -> Check {
     Check::fail(
         unit,
         "health unavailable or invalid",
@@ -558,7 +558,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             "check service limits",
         ));
     }
-    if !cfg!(target_os = "macos") {
+    if host.role == Role::Hub {
         let units = components::read(host, hub::APPLICATIONS);
         checks.extend(components::rows(&s, &units));
         match hub_checks(host, &s, &units).await {
@@ -569,6 +569,9 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
             }
         }
     } else {
+        if host.role == Role::Build {
+            checks.extend(mac::rows(&RealSystem, host, &s));
+        }
         checks.push(Check::warn(
             "services",
             "operator key stays on the hub",
@@ -603,6 +606,7 @@ pub async fn run(host: &Host) -> Result<(Vec<Check>, bool)> {
     checks.extend(crate::tools::checks(&RealSystem, host, &s));
     if s.program.contains_key("forge") {
         checks.extend(main_rules(&RealSystem, host));
+        checks.extend(crate::worker::checks(&RealSystem, host, &s));
     }
     checks.push(Check::ok(
         "adaptor limit",

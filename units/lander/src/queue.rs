@@ -402,17 +402,34 @@ impl Queue {
             );
             return Ok(());
         }
-        ensure!(m.place.seq > self.through, "invalid REQ position");
+        let seq = m.place.seq;
+        ensure!(
+            !self.accepted.values().any(|other| other.seq == seq),
+            "conflicting REQ delivery"
+        );
         // Before the ask is judged: the push can end the entry it would meet.
         ensure!(!self.asks.iter().any(|a| a.under_way), PENDING);
         if let Some(current) = self.asks.iter().find(|a| a.pr == pr) {
             ensure!(current.issue == issue, "task binding changed");
         }
+        // One that the lander stopped over comes again behind newer ones. The
+        // newest ask for a pull request says which head is wanted.
+        let newer = self.accepted.iter();
+        let newer = newer.filter(|(_, a)| a.seq > seq && a.fixed["about"]["pr"] == pr);
         let mut joined = None;
+        if let Some((id, a)) = newer.max_by_key(|(_, a)| a.seq) {
+            let of = &a.fixed["about"];
+            ensure!(
+                of["head"] == *head && of["issue"].as_u64().filter(|i| *i != pr) == issue,
+                "a newer ask for this pull request was taken: {id}"
+            );
+            // Its entry can have left since.
+            joined = self.entry_of(id).map(str::to_owned);
+        }
         if let Some(current) = self.asks.iter_mut().find(|a| a.pr == pr && a.head == *head) {
             current.bump()?;
             joined = Some(current.request.clone());
-        } else {
+        } else if joined.is_none() {
             self.asks.retain(|ask| ask.pr != pr);
             self.asks.push(LandAsk {
                 repo: self.repo.clone(),
@@ -426,17 +443,19 @@ impl Queue {
                 under_way: false,
             });
         }
-        self.through = m.place.seq;
+        self.through = self.through.max(seq);
         self.accepted.insert(
             env.id.clone(),
             Accepted {
-                seq: m.place.seq,
+                seq,
                 intake,
                 fixed,
                 body: m.body.clone(),
                 joined,
             },
         );
+        let accepted = &self.accepted;
+        self.asks.sort_by_key(|a| accepted[&a.request].seq);
         Ok(())
     }
 

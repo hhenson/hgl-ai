@@ -39,10 +39,11 @@ the command line.
    `receiver` has a key and a bucket but is no service. While v3 services run
    or are enabled, prepare, apply and verify pass only if the hub need not
    change.
-2. On macOS use the verified seat home and dormant launch jobs from #2663.
-   Supply only that host's private 0600 bridge credential. The Mac has no
-   operator key. Remote deploy agents are deferred until each agent has a
-   separately revocable issuance. Keep builder and tester on Linux alone.
+2. On macOS use the verified homes and dormant launch jobs from #2663. In
+   the seat home supply only that host's private 0600 bridge credential. The
+   Mac has no operator key. Remote deploy agents are deferred until each
+   agent has a separately revocable issuance. Builder and tester have a home
+   of their own, see "The build home of a Mac".
 3. Feed `install stage` a separate TOML table. Set `machine` to the result of
    `uname -n`, `user` to the service login, `host` to the assigned hub label
    and `endpoint` to the client URL. For each reviewed entry point supply
@@ -194,6 +195,49 @@ the command line.
    both installed settings. Check remote login, hook and Git rights through their health
    reports. Enable each reviewed service separately. Automatic rolls need
    the protected helper and compatible service manager (#2667, #2681, #2682).
+
+## The build home of a Mac
+
+The bootstrap (`packaging/v3-macos`) makes two homes. `install` tells them
+apart by their directories: `queue-builder` and `queue-tester` make a build
+home, `logins`, `queue-bridge` and `queue-deploy` a seat home. A home with
+directories of both is refused, and so is a host file of the other role.
+
+| | Seat home | Build home |
+| --- | --- | --- |
+| Services | `bridge.<host>` | `builder.<host>`, `tester.<host>` |
+| Others | roles, seat adaptors, commands | `cap`, `tree`, `checks`, `cli`, `install` |
+| Refused | builder, tester, `[contracts]` | logins, `[landing]`, `[skills]`, `[manifests]`, `[limits]`, `tree.shared_places` |
+
+Run `install stage` and `doctor` as the build user, with its `HOME`.
+
+- **Not before #2680.** As long as the contracts give the builder and the tester
+  one identity for the whole fleet, stage refuses both here. They run on Linux.
+- Put `builder.<host>.cred` and `tester.<host>.cred` in `credentials/`, 0600.
+  No step of a build or a test can read them, nor `services/`.
+- Give both workers, their commands `cap`, `tree` and `checks`, `[tree]` and
+  `[contracts]` in one table. The tester also states its `includes`.
+- `[contracts]` has the absolute `path` of the contract tree of the workers'
+  build, and as `sha256` the digest of its list of files:
+
+  ```sh
+  cd contracts && find . -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
+  ```
+
+  Stage copies it to `contracts/<sha256>`, which the workers' settings name. A
+  newer build comes with its own tree and `replace = true`. The older tree
+  stays, and may be removed once no file in `services/` names it.
+- Stage makes the work roots `build` and `test`. It makes no other directory of
+  the bootstrap and changes no queue. A worker is not staged for the first time
+  or replaced while its queue holds a request, since launchd would start it.
+- The launchers take the Git directory from launchd's `PATH`. The toolchain
+  (`toolchain/bin`) and `CARGO_HOME` (`cargo`) are always the home's own.
+
+Doctor has a `toolchain` row and a `<worker> service` row. `inactive` with a
+warning is right after staging: the job is dormant and its queue is empty. Leave
+it so until the operator's switch, after the proofs of #2677, #2678 and #2680. A
+worker that runs also reports on its own settings. Its health on the hub is
+asked on the hub's host, where the operator's key is.
 
 ## First start beside v2
 
@@ -506,13 +550,14 @@ sandbox. It requires available buckets and observations no older than five
 minutes. Other confined login profiles and further-user bindings report
 unsupported. The bridge owns admission for each real binding (#2684).
 
-Two more rows name what would stop or harm a task later:
+More rows name what would stop or harm a task later:
 
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
   launchers do not look in `/usr/local/bin`: if the tool is there, link it in
   `.local/bin` of the service login's home (#3648). Before the first clone it warns.
+- `worker ...`, see "The workers' user".
 - `main rule OWNER/NAME`, where the forge adaptor is staged, for each repository that
   it watches. It fails if `main` is not protected, or if the forge lets the adaptor's
   user merge there: the rule has no merge whitelist, or one that names that user
@@ -547,8 +592,9 @@ Then, in this order:
    copy to `/etc/hgl-v3/app.ini.before`. Then one restart, once the forge runs
    no push or merge. The forge must answer, take a push, and still let everyone
    write who may push `main`. If not, the earlier settings come back.
-4. On the forge: a user for the lander and one for the adaptor, what each may do
-   in the named repositories, their tokens, the webhook and its secret.
+4. On the forge: a user for the lander, one for the adaptor and one for the
+   workers, what each may do in the named repositories, their tokens, the webhook
+   and its secret. The workers' earlier token of v2's user goes, see "The workers' user".
 5. The services are staged.
 6. The receiver's key, settings and two Git hooks (#3248, #3255). Before that the
    receiver is asked, in a trial, about a push to a branch and one to `main` by
@@ -584,6 +630,9 @@ dir = "/var/backups/hgl-v3"         # the default
 
 [forge]
 adaptor = "v3-forge"                # the default: the adaptor's user
+worker = "v3-worker"                # the default: the workers' user
+worker_file = "~/example/worker.git" # its login for Git, by default beside token_file
+worker_reads = ["owner/compiler"]   # what builds fetch besides, default none
 feed_rows = 500                     # the default, see "Pushes that the adaptor cannot see"
 
 [program.lander]                    # as for `install stage`
@@ -622,14 +671,15 @@ service = "forgejo.service"         # the default
   `.hgl-v3-admin-token` beside the forge's database, until then. A run that was
   killed leaves both to the next one, which deletes them first. The last line says
   that they are gone, or names what is left.
-- **Rights.** Both users are restricted: they see only the repositories they are
-  given. The lander's token may only write repositories. The adaptor's may only
+- **Rights.** All three users are restricted: they see only the repositories they are
+  given. The lander's token and the workers' may only write repositories. The adaptor's may only
   read, unless `[[forge.ready]]` has rows. Then it may also write issues and
   repositories (`write:issue,write:repository`), since it sets the labels and opens
   the pull request, and its user may write in the repositories that the rows name.
   It is never one of those who may push `main` or merge into it. Forgejo lets everyone
   who may write merge, unless the rule of `main` has a merge whitelist. So the command
-  refuses a rule without one, or one that names the adaptor's user (#3689).
+  refuses a rule without one, or one that names the adaptor's user (#3689) or the
+  workers'.
 - **A stored token that lacks a right.** Each run asks the forge what the adaptor's
   token may do. If it lacks a scope, or the forge no longer knows it, the run stops
   the adaptor, makes a new token, replaces the file and starts the adaptor. The old
@@ -659,6 +709,29 @@ service = "forgejo.service"         # the default
   judgement (#2410, comment 122886, item 1). `includes` is the reviewer's
   statement of that: without it the command refuses before its first change, but
   it cannot see it in the build. `--undo` does not ask for it.
+
+### The workers' user
+
+The task branches are pushed by a forge user of the workers alone (#3560). Every Git
+of the v3 user signs in as it: the workers', and the fetches of tree, builder and
+tester.
+
+- **It may** write in each repository of `receiver.repositories` and of a
+  `[[forge.ready]]` row, and read those of `forge.worker_reads`. It never pushes
+  `main` or merges into it: a rule of `main` that names it is refused.
+- **`worker_reads`** names what a recipe fetches from the forge (`[[git]]`) and v3 does
+  not serve. Without it those builds end as not run.
+- **Its login** is in `worker_file`, which the v3 user's Git settings include. The
+  command replaces an earlier login for the same forge there and no other file. It
+  refuses if Git has a second login for the forge from elsewhere, for Git would send both.
+- **The token of the go-live**, `hgl-v3-worker-...` of v2's user, is removed on the
+  forge, once the new login is in place and the forge has taken its token. The forge
+  removes another user's token only for a password. So in a run that finds such a
+  token, the file of the temporary administrator also holds its password until the end.
+- **A new repository** gets the right at the next run with it in the file. One that
+  leaves the file keeps its right: doctor names it, take the user off there.
+- **Doctor** has a `worker login` row, one `worker OWNER/NAME` row for each repository,
+  and `worker elsewhere`, which fails for any other repository that the user sees.
 
 ### Other landing rules
 

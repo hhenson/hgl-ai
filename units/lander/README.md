@@ -24,17 +24,21 @@ One loop for each repository of the landing settings, beside the kit's service:
    and a digest of the forge's own facts.
 3. **Judge.** One judge gives the nine lines of `evt.lander.status`, published
    when they change, and the decision to land. An ask that waits for
-   evidence holds up no other.
+   evidence holds up no other. Where line 1 is unmet too, a later line that says
+   `missing` may only be one that was not judged.
 4. **Gate.** The first ask that lacks only its gate, and whose gate can be
    planned, gets a `req.builder.run` for each platform of its unit. The
    request ID follows from the ask, head, visit to that head, `main`, unit,
    platform and any replaced build, so a restart repeats the request instead
    of adding one. Work is replaced when its own record or that of the work it
    reuses says so. The entry and the lease are checked again before a request. A standing pass at the same head and `main`
-   is used again. A failed or refused gate ends the ask.
+   is used again. A failed gate ends the ask, and so does one that the builder
+   refuses twice. The hub keeps the first answer to an ID, so after a late answer or
+   one refusal the request goes again under a new ID, not before `retry_seconds` are over.
 5. **Land.** Have the forge read the risk again (below), check the evidence,
    save the attempt, check again, push `main`
-   and the mark together, mirror, publish `evt.lander.landed`, clear the entry.
+   and the mark together, mirror, publish `evt.lander.landed`, clear the entry, delete
+   the staged ref on the second host.
    The mark commit states the attempt (`landing-attempt.v1`), and the receiver
    refuses both refs if any of it has changed.
    An attempt needs an unused mark on the forge. Without one a ready ask waits
@@ -48,10 +52,14 @@ One loop for each repository of the landing settings, beside the kit's service:
 before it is stated. After an interruption that same refusal is stated, even
 if its reason has gone, and the ask cannot land. What can still change
 (a missing review, a freeze, a hold label, an open question) is a status and the
-ask waits. Where the gate's work was not run, `ids` names the build or test run.
+ask waits. Blocking review threads and an open finding end the ask, as in v2, though
+both can be answered at the same head: ask again then. Where the gate's work was not
+run, `ids` names the build or test run.
 
 The reply to an accepted ask names the entry that took it, `request`: its own,
-or the older one for the same head that it joined.
+or the older one for the same head that it joined. An ask that the hub delivers after
+a newer one keeps its place in the queue. If the newer one is for the same pull
+request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
@@ -185,6 +193,14 @@ the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
   v2 let through. The lander does not know the forge's public address, so a URL of
   any host counts.
 
+### Hygiene
+
+v2's `hygiene_files` and `hygiene_lines` with their defaults (`src/hygiene.rs`), on
+what the staged merge changes on `main`: generated files by name, and added lines
+with a path under a home directory or an agent's temporary directory. Line 1 `fails`
+and names them, and the ask ends `blocked`. There is no setting and no override: v2's
+`--hygiene-read` is not carried.
+
 ### Attempt
 
 - **Places.** The attempt binds every event kind that the judge reads, the rules,
@@ -215,7 +231,7 @@ the ask `blocked` with `retry` false, at line 1, before a gate is asked for.
 | `hub` | | URL and credential |
 | `landing` | | path of the landing file, read again at each use |
 | `full_name` | | `OWNER/{repo}`: the full name on the forge, which the risk evidence must match |
-| `forge`, `mirror` | | URL with `{repo}`; `credential`: a 0600 file with the Authorization value |
+| `forge`, `mirror` | | URL with `{repo}`, refused with a password or an HTTP user in it; `credential`: a 0600 file with the Authorization value |
 | `hold_labels` | `["hold", "freeze"]` | labels that keep a pull request from landing, in every repository. An empty list is a bad value |
 | `figures.lease_seconds` | 120 | repository lease. A change takes a new lease at the next look |
 | `figures.lease_refreshes` | 3 | looks within one lease, at least 2 |
@@ -314,6 +330,7 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/tier.rs` supplies label precedence and prefix matching. Pair
   the task-bound comparison with a non-draft read for the same visit to the
   head. A later opening with no comparison replaces none (#3377).
+  An edit that states `base_changed` as false keeps it, and needs a new read (#3738).
   A return requires a newer push (#2791). Only original reviews,
   signoffs, builds and verdicts after that push count. A new gate can
   restate verified work with its own build and run IDs. Check the union of paths
@@ -418,6 +435,13 @@ both refs before the next holder reconciles the missed push.
   The builder's own statement supplies the build recipe revision. The
   test recipe revision is the digest of the staged merge's `tests.toml`.
 - A path under `kit/` or `contracts/` has no gate yet (#2695).
+- A change to `units/release/` has no gate: its packed inputs are not planned yet. The
+  ask waits with `no packed inputs for the release unit`.
+- v2 refuses the ordinary landing of a pull request that the owner's account wrote
+  (`holds_status`). `evt.forge.pr.v1` and `doc.forge.risk.v1` name no author, so the
+  lander lands it like any other. #2410 asks for v2's prerequisites.
+- The staged ref of a change that was refused or closed stays on the second host. So
+  does that of a landed one if its delete fails or the lander stops before it.
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
 - Not done: `land check`, `evt.lander.landed` for a merge made by hand

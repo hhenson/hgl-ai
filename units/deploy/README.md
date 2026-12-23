@@ -25,7 +25,9 @@ rolls independently. A unit needs a complete artifact and full release-test
 pass for every platform in its landing. A package also needs a full
 release pass for each exact artifact it packs on that platform, including
 older versions. Deploy status keeps the last admission failure per unit
-in `stalled` while other units roll.
+in `stalled` while other units roll. A unit whose order ended before the
+install, such as one whose builder is offline, is there too. It gets its next
+order after every other unit that can roll. A new build of it does not wait.
 
 An event can come again, and `unskip` gives it at its first place, after
 later ones. The set keeps the place behind each version, build and run, and
@@ -99,6 +101,12 @@ hold a roll, as a reader can land before its provider. Deploy status names it
 in `unprovided`, with the unit and version that consume it, while that unit
 rolls.
 
+A version that stops providing a contract waits until no installed or kept
+version of another unit consumes it. Another installed provider does not count
+here, as two providers may each do a part: `roles` forms `evt.roles.ready` and
+the bridge publishes it. To move a contract to another unit, use
+`hgl-ai deploy override roll`.
+
 Use `hgl-ai deploy status`, `hgl-ai deploy rollback UNIT` and
 `hgl-ai restart HOST`. Restart waits for the agent's decision, which
 waits for a roll under way on that host but not for a broken unit. The operator
@@ -107,9 +115,18 @@ marked artifact, give `--build BUILD` for each platform on which a host runs
 the unit. Other platforms of the gate need no build. An override can
 set aside release tests. Each target platform must still be in the landing
 and the version's installation manifest. An override stays queued until each
-host has the build. A restart or a failed read before the install does not
-end it, unless `interruptions` orders in a row end so. A refusal or a roll-back
-does, and so does a host that joins on a platform that it has no build for.
+host has the build. It ends when a host joins on a platform that it has no
+build for.
+
+A restart or a failed read before the install does not end an override or a
+rollback, unless `interruptions` orders in a row end so. A refusal or a
+roll-back does.
+
+What an override rolled is then wanted, until a landing that comes after the
+override was taken, or a later roll. So is what a signed order rolled, once
+each host with the unit has that version. A signed order is for one host: while
+another one has a different version and that is wanted, it ends with a reason
+in `closed`, unless the rules pin the unit at the order's version.
 
 ## Limits
 
@@ -204,7 +221,7 @@ service reads them again on each tick:
 | `closed` | `32` | How many ended requests deploy status lists. The oldest go sooner if the set comes to `pressure`. |
 
 `requests` in deploy status shows the values in force. If the file or a value
-is bad, both last good values stay and `settings_error` says why. They stay
+is bad, or the file has no `host` in `[deploy]`, both last good values stay and `settings_error` says why. They stay
 over a restart, too, if the rest of the host file still loads: the service
 does not start with a missing or broken file. A setting that is left out has
 its default.

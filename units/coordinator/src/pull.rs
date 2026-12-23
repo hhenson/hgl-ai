@@ -9,6 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use hgl_ai_kit::{Hub, Message, hub::is_repo};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Observation {
@@ -20,6 +21,7 @@ pub(crate) struct Observation {
     head: Option<String>,
     seq: u64,
     change: Change,
+    text_only: bool,
     files: Option<Vec<String>>,
 }
 
@@ -124,7 +126,12 @@ impl Observation {
                 );
                 Change::Close { merged: true }
             }
-            Some("pull-request-edited") if crate::events::revision(&b["revision"]) => Change::Edit,
+            Some("pull-request-edited")
+                if crate::events::revision(&b["revision"])
+                    && b.get("base_changed").is_none_or(Value::is_boolean) =>
+            {
+                Change::Edit
+            }
             _ => bail!("invalid PR event"),
         };
         Ok(Self {
@@ -135,6 +142,7 @@ impl Observation {
             issue: a.issue,
             head,
             seq: m.place.seq,
+            text_only: matches!(change, Change::Edit) && b["base_changed"] == false,
             change,
             files,
         })
@@ -290,6 +298,10 @@ struct Stamp {
     head: Option<String>,
     issue: Option<u64>,
     change: Change,
+    // An edit that left the base as it was. Beside `Edit`, so that an earlier
+    // version still reads the row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    text_only: bool,
     // Only a whole comparison found on EVT can be fetched again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
@@ -343,6 +355,12 @@ impl Current<'_> {
         .all(|n| n == issue)
     }
 
+    /// Only the read is missing, as after an edit of the text. The adaptor
+    /// states one after it.
+    pub fn awaits_read(&self) -> bool {
+        self.comparison.is_some() && self.read.is_none()
+    }
+
     pub fn draft(&self) -> Option<bool> {
         match self.read?.change {
             Change::Read(draft) => Some(draft),
@@ -381,6 +399,7 @@ impl Pull {
                 head: o.head.clone(),
                 issue: o.issue,
                 change: o.change.clone(),
+                text_only: o.text_only,
                 source: (o.indexed && o.files.is_some()).then(|| o.id.clone()),
             },
         );
@@ -580,7 +599,11 @@ impl Pull {
                 Change::Labels(names) => c.labels = Some(names),
                 Change::Edit => {
                     pending_read = None;
-                    c.comparison = None;
+                    // The paths are against the base. A title can make a
+                    // draft, so each edit needs a new read (#3738).
+                    if !stamp.text_only {
+                        c.comparison = None;
+                    }
                     c.read = None;
                 }
                 _ => (),

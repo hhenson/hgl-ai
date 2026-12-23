@@ -17,7 +17,7 @@
 # the pin's HGRAPH_TAG, under the builder's sdk table); HGL_HGRAPH_DEPS comes
 # from the same table.
 repo = "hgl_std"
-env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "ff5803561f0a1b7b485855e93be8fc3de83b41a2", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "c577143d20f36a6673ff261e6657c228d1dda87a", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 # Files no step reads. Any other path no step names runs every step (hgl-ai#1742).
 inert = [".github/**", "AGENTS.md", "LICENSE", "README.md", "spec/**"]
 
@@ -30,14 +30,14 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "6e9657ea0f435fcc34cc0e3ed8b9b2c935305595"
+rev = "3a9cdf1827a748a2eefb5dacd7b457383686f46b"
 cargo = true
 
 [[git]]
 name = "core"
 repo = "hgl_core"
 # The spec/hgl_core gitlink at the compiler pin above.
-rev = "430dc5c79c143451b3dd2216fa28a41beb422776"
+rev = "c4c4a48aef5a6e1f2171c5f59b54f5165ed48ff7"
 
 [[step]]
 name = "compiler"

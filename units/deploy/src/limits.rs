@@ -14,6 +14,20 @@ const REQUEST_BYTES: f64 = 192.0;
 const SIGNED_BYTES: f64 = 164.0;
 const ROLL_BYTES: f64 = 1024.0;
 
+/// `[deploy]` of the host file. `T` requires `host`, which is in every host
+/// file: one cut short then does not count as one that asks for the defaults.
+/// The fleet sees the refusal, so it leaves out the path and the line of the
+/// file that a parser quotes.
+pub(crate) fn load_table<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    load_from(path, "deploy").map_err(|e| match e {
+        ConfigError::Read { source, .. } => anyhow::anyhow!("cannot read: {}", source.kind()),
+        ConfigError::Parse { source, .. } | ConfigError::Table { source, .. } => {
+            anyhow::anyhow!("cannot parse: {}", source.message().replace('\n', ", "))
+        }
+        _ => anyhow::anyhow!("[deploy] is not a table"),
+    })
+}
+
 /// Shares are of the largest document that the hub takes.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(default)]
@@ -126,8 +140,6 @@ impl Limits {
     }
 
     fn read(path: &Path) -> Result<Self> {
-        // `host` is in every host file, so a file cut short does not count
-        // as one that asks for the defaults.
         #[derive(Deserialize)]
         struct Table {
             #[serde(rename = "host")]
@@ -135,15 +147,7 @@ impl Limits {
             #[serde(default)]
             limits: toml::Table,
         }
-        // The refusal is shown to the fleet. Leave out the path and the
-        // line of the file that a parser quotes.
-        let table: Table = load_from(path, "deploy").map_err(|e| match e {
-            ConfigError::Read { source, .. } => anyhow::anyhow!("cannot read: {}", source.kind()),
-            ConfigError::Parse { source, .. } | ConfigError::Table { source, .. } => {
-                anyhow::anyhow!("cannot parse: {}", source.message())
-            }
-            _ => anyhow::anyhow!("[deploy] is not a table"),
-        })?;
+        let table: Table = load_table(path)?;
         let mut all = json!(Self::default());
         let mut limits = Self::default();
         for (key, value) in table.limits {

@@ -160,6 +160,9 @@ Only the selected comparison keeps its paths. If a skipped push makes a
 supplement stale, the coordinator recovers the earlier comparison at its
 original EVT ID and place. If that event is unavailable, the review waits
 for a fresh comparison and the consumer continues.
+An edit drops the draft read until the next one. The comparison stands only if
+the edit states that the base did not change (`base_changed` false, #3738).
+Otherwise the review waits for a fresh comparison, which a new Ready brings.
 The coordinator publishes a wait as `not-acted`. It publishes a candidate as
 `applied` with its `tier`, and again when the tier at the head changes: the
 forge adaptor puts the tier label on the PR by it (#3382). `review_inputs` checks the saved facts against current rules
@@ -242,6 +245,8 @@ for runtime evidence that receipt readers can authenticate.
 A landing closes its task only when its body holds against
 `evt.lander.landed.v1`. Review evidence belongs to a landing by the rules
 alone and names each original receipt's EVT place.
+The mark `followed` is read in the shape of `owner`. The line `followed` of
+a repository in the landing settings is read, and changes nothing until #3110.
 
 Lander status and landing events supply the observed main. The lander names
 `main` only for an ask, so the first ask cannot wait for one (#3386). While

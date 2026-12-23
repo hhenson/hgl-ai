@@ -80,6 +80,10 @@
             "updated_at",
             "fingerprint"
           ]
+        },
+        "base_changed": {
+          "type": "boolean",
+          "description": "Added (hgl-ai#3738): whether the edit can have moved the base. False: the forge says that only the title or the text changed, and the base is the main branch. A comparison at about.head then still holds. True, or absent where the forge does not say: a reader drops the comparison. The read is dropped in every case, since a title can make a draft; a pull-request-read follows."
         }
       },
       "required": [

@@ -1,0 +1,1091 @@
+//! The two homes of a Mac, as `packaging/v3-macos/bootstrap.sh` prepares them
+//! (#2663). The seat role runs the bridge. The build role runs the builder and
+//! the tester, and has no logins and no bridge (#2775). A home is adopted as it
+//! is: nothing here makes an account or a directory of the bootstrap, asks for
+//! a job or starts one.
+use super::*;
+use crate::{components::Local, requests::WORKERS};
+use hgl_ai_kit::Check;
+use rustix::{
+    fs::{Dir, statat},
+    io::Errno,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    /// The Linux host of the hub.
+    Hub,
+    Seat,
+    Build,
+}
+
+const SEAT: [&str; 3] = ["logins", "queue-bridge", "queue-deploy"];
+const BUILD: [&str; 2] = ["queue-builder", "queue-tester"];
+/// The rest of what the bootstrap makes in a build home.
+const PRIVATE: [&str; 6] = ["work", "logs", "cache", "credentials", "cargo", "toolchain"];
+/// What a build home may hold besides the workers.
+const TOOLS: [&str; 5] = ["cap", "tree", "checks", "cli", "install"];
+
+fn private(root: &File, name: &str) -> Result<File> {
+    files::child_dir(root, name, false).with_context(|| format!("{name} of this home"))
+}
+
+/// Which role the home at `root` has. The other role's directories refuse it.
+pub(super) fn adopt(root: &File) -> Result<Role> {
+    let any = |names: &[&str]| -> Result<bool> {
+        for name in names {
+            match statat(root, *name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(_) => return Ok(true),
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    };
+    match (any(&SEAT)?, any(&BUILD)?) {
+        (true, true) => anyhow::bail!("this home has directories of both the seat and build roles"),
+        (false, true) => {
+            for name in PRIVATE {
+                private(root, name)?;
+            }
+            for job in WORKERS {
+                requested(root, job)?;
+            }
+            Ok(Role::Build)
+        }
+        _ => {
+            files::child_dir(root, "logins", false)?;
+            files::child_dir(root, "queue-bridge", false)?;
+            Ok(Role::Seat)
+        }
+    }
+}
+
+/// Whether the queue of `job` holds the request that lets launchd start it.
+fn requested(root: &File, job: &str) -> Result<bool> {
+    let name = format!("queue-{job}");
+    let queue = private(root, &name)?;
+    let mut found = false;
+    for entry in Dir::read_from(&queue)? {
+        let entry = entry?;
+        match entry.file_name().to_bytes() {
+            b"." | b".." => continue,
+            b"ready" => {}
+            _ => anyhow::bail!("unexpected entry in {name}"),
+        }
+        let m = File::from(openat(
+            &queue,
+            "ready",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+        .metadata()?;
+        ensure!(
+            m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o022 == 0,
+            "unsafe request in {name}"
+        );
+        found = true;
+    }
+    Ok(found)
+}
+
+impl Role {
+    /// Whether this home takes the program of `unit`.
+    pub(super) fn takes(self, unit: &str, service: bool, per_host: bool) -> Result<()> {
+        let worker = WORKERS.contains(&unit);
+        match self {
+            Role::Hub => {}
+            Role::Seat => {
+                ensure!(!worker, "{unit} belongs in the home of the build role");
+                ensure!(
+                    !service || unit == "bridge",
+                    "remote services including deploy agent need host-specific issuance"
+                );
+            }
+            Role::Build => {
+                ensure!(
+                    worker || TOOLS.contains(&unit),
+                    "{unit} does not belong in the home of the build role"
+                );
+                ensure!(
+                    !worker || per_host,
+                    "{unit} has one identity for the whole fleet, and it runs on Linux. A second one needs a host identity (hgl-ai#2680)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse the settings of the other role's home.
+    pub(super) fn holds(self, s: &Settings) -> Result<()> {
+        let worker = |name: &String| WORKERS.contains(&name.as_str());
+        let foreign = match self {
+            Role::Hub => false,
+            Role::Seat => s.program.keys().any(worker),
+            Role::Build => {
+                let tool = |name: &String| name == "hgl-ai" || TOOLS.contains(&name.as_str());
+                !s.logins.is_empty()
+                    || s.landing.is_some()
+                    || !s.program.keys().all(|name| worker(name) || tool(name))
+            }
+        };
+        ensure!(!foreign, "the host file is of another role's home");
+        Ok(())
+    }
+
+    /// Refuse the inputs of the other role, before anything is read or made.
+    pub(super) fn inputs(self, s: &Stage) -> Result<()> {
+        if self != Role::Build {
+            ensure!(
+                s.contracts.is_none(),
+                "[contracts] is for the home of the build role"
+            );
+            return Ok(());
+        }
+        ensure!(
+            s.landing.is_none()
+                && s.skills.is_empty()
+                && s.manifests.is_empty()
+                && s.limits.is_none()
+                && s.worker.is_none()
+                && s.tree.as_ref().is_none_or(|t| !t.shared_places),
+            "landing, the workers' login, skills, manifests, limits and shared places do not belong in the home of the build role"
+        );
+        let mut units = s.program.keys().filter_map(|role| role.split('.').next());
+        ensure!(
+            s.contracts.is_none() || units.any(|unit| WORKERS.contains(&unit)),
+            "give [contracts] together with the builder or the tester"
+        );
+        Ok(())
+    }
+}
+
+/// The offline Rust that the build user staged for the bootstrap.
+pub(super) fn toolchain(host: &Host) -> Result<()> {
+    let bin = host.home.join("toolchain/bin");
+    host.managed.dir(&bin)?;
+    for dir in [bin.parent().unwrap(), &bin] {
+        files::directory(dir, false)?;
+    }
+    for tool in ["cargo", "rustc"] {
+        let m = bin.join(tool).symlink_metadata();
+        let m = m.with_context(|| format!("no {tool} in toolchain/bin"))?;
+        ensure!(
+            m.is_file()
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o100 != 0
+                && m.mode() & 0o022 == 0,
+            "unsafe {tool} in toolchain/bin"
+        );
+    }
+    Ok(())
+}
+
+/// The end of a launcher's search for the bootstrap's Git directory: only a
+/// directory with a `git` in it counts, and the system's own needs no entry.
+pub(super) const GIT_CHECK: &str = r#"case "$gitdir" in
+    *[!a-zA-Z0-9_./@+-]*|/usr/bin) gitdir= ;;
+    /*) [ -x "$gitdir/git" ] || gitdir= ;;
+    *) gitdir= ;;
+esac"#;
+
+/// The environment of a worker's launcher. launchd gives it the toolchain, the
+/// audited Git directory and the system path, in that order. The toolchain and
+/// the Cargo home are this home's own, whatever the caller has.
+pub(super) fn environment(host: &Host) -> Result<String> {
+    let quoted = |path: &str| -> Result<String> {
+        let path = host.home.join(path);
+        Ok(shell_quote(path.to_str().context("bad launch path")?))
+    };
+    Ok(format!(
+        r#"bin={bin}
+toolchain={toolchain}
+gitdir=
+case "${{PATH-}}" in
+    "$toolchain":/*:{SYSTEM_PATH}) gitdir=${{PATH#"$toolchain":}}; gitdir=${{gitdir%:{SYSTEM_PATH}}} ;;
+esac
+{GIT_CHECK}
+export CARGO_HOME={cargo}
+export PATH="$bin:$toolchain:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{tools}"#,
+        bin = quoted(".local/bin/v3/bin")?,
+        toolchain = quoted("toolchain/bin")?,
+        cargo = quoted("cargo")?,
+        local = quoted(".local/bin")?,
+        tools = quoted("cargo/bin")?,
+    ))
+}
+
+/// The same path without the Git directory, which only launchd knows.
+pub(super) fn service_path(home: &Path) -> String {
+    let h = home.display();
+    format!("{h}/.local/bin/v3/bin:{h}/toolchain/bin:{SYSTEM_PATH}:{h}/.local/bin:{h}/cargo/bin")
+}
+
+/// The files of a contract tree by their path in it. An installed one is
+/// private. The reviewed digest covers the bytes read here, and only those are
+/// published, so the modes of a source do not matter.
+fn tree(root: &Path, installed: bool) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        ensure!(dir.symlink_metadata()?.is_dir(), "unsafe contract tree");
+        if installed {
+            files::directory(&dir, false)?;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.symlink_metadata()?.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let mut file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)?;
+            let m = file.metadata()?;
+            ensure!(
+                m.is_file()
+                    && (!installed
+                        || m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o777 == 0o600),
+                "unsafe contract file"
+            );
+            let name = path.strip_prefix(root)?.to_str();
+            let name = name.filter(|n| !n.contains(char::is_control));
+            let mut bytes = vec![];
+            file.read_to_end(&mut bytes)?;
+            files.insert(name.context("bad contract file name")?.to_owned(), bytes);
+        }
+    }
+    Ok(files)
+}
+
+/// The digest of what `find . -type f | LC_ALL=C sort | xargs shasum -a 256`
+/// prints in the tree.
+fn tree_digest(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let lines = files
+        .iter()
+        .map(|(name, bytes)| format!("{}  ./{name}\n", digest(bytes)));
+    digest(lines.collect::<String>().as_bytes())
+}
+
+/// A tree has its digest for a name, so a worker's settings say which it reads
+/// and a later one takes no staged tree's place.
+pub(super) fn contracts_at(base: &Path, sha: &str) -> PathBuf {
+    base.join("contracts").join(sha)
+}
+
+pub(super) fn verify_contracts(base: &Path, s: &Settings) -> Result<()> {
+    for sha in s.contracts.values().collect::<BTreeSet<_>>() {
+        ensure!(
+            sha.len() == 64
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && &tree_digest(&tree(&contracts_at(base, sha), true)?) == sha,
+            "staged contract tree drift"
+        );
+    }
+    Ok(())
+}
+
+/// A reviewed contract tree, checked and not yet in its place.
+pub(super) struct Contracts {
+    pub sha: String,
+    /// None where the same tree is there already.
+    files: Option<BTreeMap<String, Vec<u8>>>,
+}
+
+impl Contracts {
+    pub(super) fn check(host: &Host, given: &Policy) -> Result<Self> {
+        ensure!(given.path.is_absolute(), "absolute path required");
+        let files = tree(&given.path, false)?;
+        ensure!(
+            !files.is_empty() && tree_digest(&files) == given.sha256,
+            "contract tree digest mismatch"
+        );
+        let place = contracts_at(&host.base, &given.sha256);
+        let there = match place.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            found => {
+                found?;
+                ensure!(
+                    tree_digest(&tree(&place, true)?) == given.sha256,
+                    "staged contract tree drift"
+                );
+                true
+            }
+        };
+        Ok(Self {
+            sha: given.sha256.clone(),
+            files: (!there).then_some(files),
+        })
+    }
+
+    /// The tree appears whole. What an interrupted run left is made again.
+    pub(super) fn publish(self, host: &Host) -> Result<()> {
+        let Some(files) = self.files else {
+            return Ok(());
+        };
+        let place = contracts_at(&host.base, &self.sha);
+        let parent = place.parent().unwrap();
+        if !parent.try_exists()? {
+            host.managed.mkdir(parent)?;
+        }
+        let dir = host.managed.destination(parent)?;
+        files::directory(parent, false)?;
+        let stage = parent.join(".new");
+        match fs::remove_dir_all(&stage) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let mut made = BTreeSet::new();
+        let mut mkdir = |path: &Path| -> Result<()> {
+            use std::os::unix::fs::DirBuilderExt;
+            if made.insert(path.to_owned()) {
+                fs::DirBuilder::new().mode(0o700).create(path)?;
+            }
+            Ok(())
+        };
+        mkdir(&stage)?;
+        for (name, bytes) in files {
+            let path = stage.join(&name);
+            let above: Vec<_> = path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != stage)
+                .collect();
+            for dir in above.into_iter().rev() {
+                mkdir(dir)?;
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        for path in &made {
+            File::open(path)?.sync_all()?;
+        }
+        renameat_with(&dir, ".new", &dir, &self.sha, RenameFlags::NOREPLACE)?;
+        dir.sync_all()?;
+        Ok(())
+    }
+}
+
+/// What launchd says of a job of the bootstrap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Job {
+    Unregistered,
+    Dormant,
+    Active,
+    Unknown,
+}
+
+/// The bootstrap's own reading of `launchctl print` (`loaded` there).
+fn printed(text: &str, program: &Path, user: &str) -> Job {
+    let field = |key: &str| {
+        let mut rows = text.lines().filter_map(|l| l.trim().split_once(" = "));
+        rows.find(|(k, _)| *k == key).map(|(_, v)| v.trim())
+    };
+    let Some(state) = field("state") else {
+        return Job::Unknown;
+    };
+    if field("program") != program.to_str() || field("username") != Some(user) {
+        return Job::Unknown;
+    }
+    let pid = field("pid").is_some_and(|v| v != "0");
+    if state == "not running" && !pid {
+        Job::Dormant
+    } else {
+        Job::Active
+    }
+}
+
+fn job(sys: &dyn System, host: &Host, user: &str, name: &str) -> Job {
+    let Some(parent) = host.home.parent() else {
+        return Job::Unknown;
+    };
+    let cmd = Cmd::new("/bin/launchctl")
+        .args(["print", &format!("system/org.hgl-ai.v3.{name}")])
+        .bounded_output(1 << 20);
+    match sys.run(&cmd) {
+        Ok(o) if o.ok() && !o.stdout_invalid => {
+            printed(&o.stdout, &parent.join(format!("launch-{name}")), user)
+        }
+        Ok(o) if matches!(o.code, Some(3 | 113 | 125)) => Job::Unregistered,
+        _ => Job::Unknown,
+    }
+}
+
+/// Whether launchd will start `app` as soon as its program is there.
+pub(super) fn waits(host: &Host, app: &str) -> Result<bool> {
+    requested(&host.managed.dir(&host.base)?, app)
+}
+
+/// Whether `app` runs on this Mac. A job that runs on after its request was
+/// removed is not stopped, nor is one whose request is still there.
+fn local(sys: &dyn System, host: &Host, user: &str, app: &str) -> (Job, Option<bool>, Local) {
+    let job = job(sys, host, user, app);
+    let asked = waits(host, app).ok();
+    let state = match (job, asked) {
+        (Job::Active, Some(true)) => Local::Running,
+        (Job::Dormant | Job::Unregistered, Some(false)) => Local::Stopped,
+        _ => Local::Unsure,
+    };
+    (job, asked, state)
+}
+
+pub(super) fn stopped(sys: &dyn System, host: &Host, app: &str) -> bool {
+    identity("id", "-un").is_ok_and(|user| local(sys, host, &user, app).2 == Local::Stopped)
+}
+
+/// Doctor's rows of the build role. The hub's own checks need the operator's
+/// key, which stays on the hub.
+pub(crate) fn rows(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
+    let mut out = vec![match toolchain(host) {
+        Ok(()) => Check::ok("toolchain", "cargo and rustc of the build home"),
+        Err(e) => Check::fail(
+            "toolchain",
+            format!("{e:#}"),
+            "stage the offline toolchain again, see packaging/v3-macos",
+        ),
+    }];
+    for app in WORKERS {
+        let (job, asked, state) = local(sys, host, &s.user, app);
+        let name = format!("{app} service");
+        let staged = s.program.contains_key(app);
+        out.push(match (state, staged) {
+            (Local::Stopped, _) if job == Job::Unregistered => Check::fail(
+                name,
+                "inactive, its launchd job is not registered",
+                "finish the Mac bootstrap, see packaging/v3-macos",
+            ),
+            (Local::Stopped, false) => Check::ok(name, "inactive, no program staged"),
+            (Local::Stopped, true) => Check::warn(
+                name,
+                "inactive: staged, its launchd job is dormant and its queue is empty",
+                "leave it so until the operator's switch to two hosts (hgl-ai#2680)",
+            ),
+            (Local::Running, true) => Check::ok(name, "running"),
+            (Local::Running, false) => Check::fail(
+                name,
+                "running without a staged program",
+                "stop its launchd job",
+            ),
+            (Local::Unsure, _) => {
+                let why = match (job, asked) {
+                    (_, None) => "its queue cannot be read",
+                    (Job::Active, _) => "running without a request in its queue",
+                    (Job::Dormant, _) => "requested, but not running",
+                    (Job::Unregistered, _) => "requested, but its launchd job is not registered",
+                    (Job::Unknown, _) => "launchd does not say, or has another job of that name",
+                };
+                Check::fail(
+                    name,
+                    format!("state unsure: {why}"),
+                    format!("inspect it: launchctl print system/org.hgl-ai.v3.{app}"),
+                )
+            }
+        });
+        if state == Local::Running && staged {
+            out.extend(health(sys, host, app));
+        }
+    }
+    out
+}
+
+/// The worker's report on its own settings, asked of its program and not of
+/// the hub.
+fn health(sys: &dyn System, host: &Host, app: &str) -> Vec<Check> {
+    let group = if app == "tester" { "test" } else { app };
+    let run = || -> Result<Vec<Check>> {
+        let exe = host.base.join("services/bin").join(app);
+        let file = host.base.join("services").join(format!("{app}.toml"));
+        let cmd = Cmd::new(exe.to_str().context("bad program path")?)
+            .args([group, "health", "--json"])
+            .cwd(&host.home)
+            .env("HOME", host.home.display().to_string())
+            .env("PATH", host.service_path())
+            .env("CARGO_HOME", host.home.join("cargo").display().to_string())
+            .env("HGL_AI_HOST_FILE", file.display().to_string())
+            .bounded_output(1 << 20);
+        let out = sys.run(&cmd)?;
+        ensure!(
+            matches!(out.code, Some(0 | 1)) && !out.stdout_invalid,
+            "no report"
+        );
+        crate::doctor::command_summary(app, &out)
+    };
+    run().unwrap_or_else(|_| vec![crate::doctor::unavailable(app)])
+}
+
+#[cfg(test)]
+mod home {
+    use super::*;
+    use hgl_ai_kit::testing::hub_process::OwnedDir;
+
+    /// The directories that the bootstrap makes for each role, and the build
+    /// user's own toolchain.
+    pub const SEAT_DIRS: &str = "work logs cache credentials bin logins queue-bridge queue-deploy";
+    pub const BUILD_DIRS: &str =
+        "work logs cache credentials bin cargo queue-builder queue-tester toolchain toolchain/bin";
+
+    pub struct Home {
+        pub dir: OwnedDir,
+        pub path: PathBuf,
+    }
+
+    pub fn put(path: &Path, text: &str, mode: u32) -> Result<()> {
+        fs::write(path, text)?;
+        Ok(fs::set_permissions(path, fs::Permissions::from_mode(mode))?)
+    }
+
+    impl Home {
+        pub fn new(dirs: &str) -> Result<Self> {
+            let dir = OwnedDir::new("mac")?;
+            let path = dir.path().canonicalize()?.join("role");
+            files::directory(&path, true)?;
+            for name in dirs.split(' ') {
+                files::directory(&path.join(name), true)?;
+            }
+            if dirs == BUILD_DIRS {
+                for tool in ["cargo", "rustc"] {
+                    put(&path.join("toolchain/bin").join(tool), "#!/bin/sh\n", 0o755)?;
+                }
+            }
+            Ok(Self { dir, path })
+        }
+
+        pub fn open(&self) -> Result<Host> {
+            Host::open_at(self.path.clone(), true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::home::*;
+    use super::*;
+    use crate::sys::Output;
+    use hgl_ai_kit::Level;
+
+    #[test]
+    fn a_home_has_the_one_role_whose_directories_it_has() -> Result<()> {
+        assert_eq!(Home::new(SEAT_DIRS)?.open()?.role, Role::Seat);
+        let build = Home::new(BUILD_DIRS)?;
+        assert_eq!(build.open()?.role, Role::Build);
+        for (role, dirs, other) in [
+            ("seat", SEAT_DIRS, "queue-tester"),
+            ("build", BUILD_DIRS, "logins"),
+            ("build", BUILD_DIRS, "queue-deploy"),
+        ] {
+            let home = Home::new(&format!("{dirs} {other}"))?;
+            let e = home.open().err().context(role)?.to_string();
+            assert!(e.contains("both the seat and build roles"), "{e}");
+        }
+        // Each directory of the bootstrap is there and private.
+        for name in BUILD_DIRS.split(' ').filter(|n| *n != "toolchain/bin") {
+            let home = Home::new(BUILD_DIRS)?;
+            let dir = home.path.join(name);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+            assert!(home.open().is_err(), "{name}");
+            fs::remove_dir_all(&dir)?;
+            assert!(home.open().is_err(), "{name}");
+        }
+        // A queue holds the bootstrap's request and nothing else.
+        let queue = build.path.join("queue-builder");
+        put(&queue.join("ready"), "", 0o600)?;
+        assert!(waits(&build.open()?, "builder")?);
+        assert!(!waits(&build.open()?, "tester")?);
+        put(&queue.join("other"), "", 0o600)?;
+        assert!(build.open().is_err());
+        fs::remove_file(queue.join("other"))?;
+        fs::remove_file(queue.join("ready"))?;
+        std::os::unix::fs::symlink("/dev/null", queue.join("ready"))?;
+        assert!(build.open().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_contract_tree_has_the_digest_that_a_shell_prints() -> Result<()> {
+        let home = Home::new(BUILD_DIRS)?;
+        let root = home.dir.path().join("tree");
+        fs::create_dir_all(root.join("a"))?;
+        put(&root.join("a/b"), "one\n", 0o644)?;
+        put(&root.join("a.c"), "two\n", 0o644)?;
+        // find . -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
+        let sha = "8252ebb8baccc2d91edabed2c1a56034ba4f0d9d6253943af1d0b73a5639aed5";
+        assert_eq!(tree_digest(&tree(&root, false)?), sha);
+
+        let host = home.open()?;
+        let given = Policy {
+            path: root.clone(),
+            sha256: sha.into(),
+        };
+        // A run that was cut off left a part behind.
+        files::directory(&home.path.join("contracts"), true)?;
+        files::directory(&home.path.join("contracts/.new"), true)?;
+        put(&home.path.join("contracts/.new/half"), "", 0o600)?;
+        Contracts::check(&host, &given)?.publish(&host)?;
+        let mut s = Settings::default();
+        s.contracts.insert("builder".into(), sha.into());
+        verify_contracts(&host.base, &s)?;
+        assert!(!home.path.join("contracts/.new").exists());
+        // The same tree again is taken as it is.
+        assert!(Contracts::check(&host, &given)?.files.is_none());
+        let staged = contracts_at(&host.base, sha);
+        assert_eq!(staged.join("a/b").metadata()?.mode() & 0o777, 0o600);
+        put(&staged.join("a/b"), "other\n", 0o600)?;
+        assert!(verify_contracts(&host.base, &s).is_err());
+        assert!(Contracts::check(&host, &given).is_err());
+        put(&root.join("a/b"), "other\n", 0o644)?;
+        assert!(Contracts::check(&host, &given).is_err());
+        std::os::unix::fs::symlink("b", root.join("a/link"))?;
+        assert!(tree(&root, false).is_err());
+        Ok(())
+    }
+
+    /// launchd with these answers for the workers, and their programs.
+    struct Mac<'a>(BTreeMap<&'a str, Output>);
+    impl System for Mac<'_> {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Output> {
+            if cmd.program == "/bin/launchctl" {
+                assert_eq!(cmd.args[0], "print");
+                let job = cmd.args[1].strip_prefix("system/org.hgl-ai.v3.").unwrap();
+                return Ok(self.0[job].clone());
+            }
+            let app = Path::new(&cmd.program).file_name().unwrap();
+            assert_eq!(app, "tester");
+            assert_eq!(cmd.args, ["test", "health", "--json"]);
+            let file = cmd.env.iter().find(|(k, _)| k == "HGL_AI_HOST_FILE");
+            assert!(file.unwrap().1.ends_with("/services/tester.toml"));
+            Ok(Output::success(
+                r#"{"version":"7","checks":[{"level":"ok","name":"root"}]}"#,
+            ))
+        }
+    }
+
+    #[test]
+    fn doctor_says_which_worker_is_dormant_and_asks_one_that_runs() -> Result<()> {
+        let home = Home::new(BUILD_DIRS)?;
+        let host = home.open()?;
+        let parent = home.path.parent().unwrap().display().to_string();
+        let said = |job: &str, state: &str| {
+            Output::success(format!(
+                "system/org.hgl-ai.v3.{job} = {{\n\tactive count = 0\n\tstate = {state}\n\tprogram = {parent}/launch-{job}\n\tusername = _v3b\n\tendpoints = {{\n\t\tstate = other\n\t}}\n}}\n"
+            ))
+        };
+        let mut s = Settings::bootstrap("one", "_v3b", "nats://127.0.0.1:0");
+        let look = |s: &Settings, builder: Output, tester: Output| {
+            rows(
+                &Mac([("builder", builder), ("tester", tester)].into()),
+                &host,
+                s,
+            )
+        };
+        let dormant = |job: &str| said(job, "not running");
+        let running = |job: &str| said(job, "running\n\tpid = 41");
+        let levels = |rows: &[Check]| rows.iter().map(|r| r.level).collect::<Vec<_>>();
+
+        let out = look(&s, dormant("builder"), Output::failure(113, ""));
+        assert_eq!(levels(&out), [Level::Ok, Level::Ok, Level::Fail]);
+        assert!(out[2].detail.contains("not registered"), "{out:?}");
+        for app in WORKERS {
+            s.program.insert(app.into(), "0".into());
+        }
+        let out = look(&s, dormant("builder"), dormant("tester"));
+        assert_eq!(levels(&out), [Level::Ok, Level::Warn, Level::Warn]);
+        assert!(out[1].detail.starts_with("inactive"), "{out:?}");
+
+        // It runs with a request, and then answers for itself.
+        put(&home.path.join("queue-tester/ready"), "", 0o600)?;
+        let out = look(&s, dormant("builder"), running("tester"));
+        let lines: Vec<_> = out[2..].iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(lines, ["tester service", "tester", "tester root"]);
+        assert!(!hgl_ai_kit::way::any_fail(&out), "{out:?}");
+
+        // No other state passes for either, and none is taken for stopped.
+        let foreign = said("builder", "not running")
+            .stdout
+            .replace("_v3b", "_v3s");
+        for (builder, tester) in [
+            (running("builder"), dormant("tester")),
+            (Output::success(foreign), Output::failure(113, "")),
+            (Output::failure(1, ""), Output::failure(1, "")),
+            (Output::success(""), said("builder", "running")),
+        ] {
+            let out = look(&s, builder.clone(), tester.clone());
+            assert_eq!(
+                levels(&out),
+                [Level::Ok, Level::Fail, Level::Fail],
+                "{out:?}"
+            );
+            let mac = Mac([("builder", builder), ("tester", tester)].into());
+            for app in WORKERS {
+                assert_eq!(local(&mac, &host, "_v3b", app).2, Local::Unsure);
+            }
+        }
+        fs::remove_file(home.path.join("toolchain/bin/rustc"))?;
+        let out = look(&s, dormant("builder"), running("tester"));
+        assert_eq!(out[0].level, Level::Fail);
+        assert!(out[0].detail.contains("no rustc"), "{out:?}");
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "integration"))]
+mod fixtures {
+    use super::home::*;
+    use super::*;
+    use crate::client::launch::{INTERRUPT, fixtures::Run};
+    use hgl_ai_kit::testing::layout::Layout;
+    use std::process::Command;
+
+    /// The contracts of #2680, where each worker has an identity on each host.
+    fn per_host() -> Result<Layout> {
+        let mut layout = crate::hub::contracts()?;
+        for unit in &mut layout.units {
+            unit.per_host |= WORKERS.contains(&unit.unit.as_str());
+        }
+        Ok(layout)
+    }
+
+    const BUILDER: &str = r#"#!/bin/sh
+set -eu
+[ "$*" = "builder serve" ]
+[ "$HGL_AI_HOST_FILE" = "$HOME/services/builder.toml" ]
+"$HGL_AI_CAP" 2G -- true
+tree list --json
+checks change
+"#;
+    const TESTER: &str = r#"#!/bin/sh
+set -eu
+[ "$*" = "test serve" ]
+[ "$HGL_AI_HOST_FILE" = "$HOME/services/tester.toml" ]
+"$HGL_AI_CAP" 2G -- true
+tree list --json
+"#;
+    // What a launcher's program finds, for the test to compare.
+    const FOUND: &str =
+        "echo \"$(command -v git) $(command -v cargo) $(command -v rustc) $CARGO_HOME\"\n";
+    const CAP: &str = r#"#!/bin/sh
+set -eu
+if [ "$*" = "cap 2G -- true" ]; then exit 0; fi
+[ "$5" = --profile ] && [ "$7" = --writable ] && [ -d "$8" ] && [ "$9" = -- ]
+shift 13
+[ -f "$1" ] && [ -f "$2" ]
+echo confined
+"#;
+
+    struct Fixture {
+        home: Home,
+        contracts: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(dirs: &str) -> Result<Self> {
+            let home = Home::new(dirs)?;
+            for role in [
+                "builder.one",
+                "tester.one",
+                "builder",
+                "tester",
+                "bridge.one",
+            ] {
+                let key = Credential::generate(role)?.render();
+                put(
+                    &home.path.join(format!("credentials/{role}.cred")),
+                    &key,
+                    0o600,
+                )?;
+            }
+            let contracts = home.dir.path().canonicalize()?.join("contracts");
+            fs::create_dir_all(contracts.join("common"))?;
+            put(&contracts.join("common/a.json"), "{}\n", 0o644)?;
+            Ok(Self { home, contracts })
+        }
+
+        fn table(&self, role: &str, code: &str, more: &str) -> Result<String> {
+            let unit = role.split('.').next().unwrap();
+            let at = |name: String| self.home.dir.path().join(name);
+            let (sha, manifest) = (digest(code.as_bytes()), at(format!("{unit}.toml")));
+            let path = at(format!("{unit}-{}", &sha[..12]));
+            put(&path, code, 0o600)?;
+            let commands = match unit {
+                "cap" | "tree" | "checks" => format!("commands=['{unit}']\n"),
+                _ => String::new(),
+            };
+            let platforms = "platforms=['linux-x86_64','linux-arm64','macos-arm64']";
+            put(
+                &manifest,
+                &format!("name='{unit}'\njob='x'\n{platforms}\n{commands}"),
+                0o600,
+            )?;
+            Ok(format!(
+                "[program.'{role}']\npath='{}'\nsha256='{sha}'\nmanifest='{}'\n{more}",
+                path.display(),
+                manifest.display()
+            ))
+        }
+
+        fn tools(&self) -> Result<String> {
+            let tree = "#!/bin/sh\n[ \"$*\" = 'tree list --json' ]\n";
+            Ok(self.table("cap", CAP, "")?
+                + &self.table("tree", tree, "")?
+                + &self.table("checks", "#!/bin/sh\n[ \"$*\" = change ]\n", "")?)
+        }
+
+        fn workers(&self, end: &str, replace: &str) -> Result<String> {
+            let builder = format!("{replace}[program.'builder.one'.settings]\ntoolchain='rust'\n");
+            let tester = format!("includes=['hgl-ai#3193']\n{replace}");
+            Ok(
+                self.table("builder.one", &format!("{BUILDER}{end}"), &builder)?
+                    + &self.table("tester.one", &format!("{TESTER}{end}"), &tester)?
+                    + &self.shared()?,
+            )
+        }
+
+        fn shared(&self) -> Result<String> {
+            Ok(format!(
+                "[tree]\nclone_url='https://example.invalid/{{repo}}'\n[contracts]\npath='{}'\nsha256='{}'\n",
+                self.contracts.display(),
+                tree_digest(&tree(&self.contracts, false)?)
+            ))
+        }
+
+        fn stage(&self, layout: &Layout, tables: &str, stopped: bool) -> Result<()> {
+            let s = toml::from_str(&format!(
+                "host='one'\nmachine='{}'\nuser='{}'\nendpoint='nats://127.0.0.1:0'\n{tables}",
+                identity("uname", "-n")?,
+                identity("id", "-un")?
+            ))?;
+            self.home.open()?.stage_on(layout, s, |_, _| stopped)
+        }
+
+        fn refused(&self, layout: &Layout, tables: &str, why: &str) -> Result<()> {
+            let e = self.stage(layout, tables, true).err();
+            let e = format!("{:#}", e.with_context(|| format!("not refused: {why}"))?);
+            assert!(e.contains(why), "{why}: {e}");
+            Ok(())
+        }
+
+        /// Each file of the home, with its content and inode.
+        fn state(&self) -> Result<BTreeMap<PathBuf, (u64, Vec<u8>)>> {
+            let (mut out, mut dirs) = (BTreeMap::new(), vec![self.home.path.clone()]);
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(dir)? {
+                    let path = entry?.path();
+                    let m = path.symlink_metadata()?;
+                    if m.is_dir() {
+                        dirs.push(path);
+                    } else {
+                        out.insert(path.clone(), (m.ino(), fs::read(path)?));
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn launch(&self, app: &str, path: &str) -> Result<String> {
+            let mut cmd = Command::new(self.home.path.join("bin").join(app));
+            let out = self.home.dir.path().join("out");
+            cmd.env_clear()
+                .env("HOME", &self.home.path)
+                .env("PATH", path)
+                .stdout(File::create(&out)?);
+            ensure!(cmd.run()?.success(), "{app} failed");
+            ensure!(!cmd.arg("extra").run()?.success(), "{app} took a word");
+            Ok(fs::read_to_string(out)?)
+        }
+    }
+
+    #[test]
+    fn both_workers_are_staged_in_the_bootstrap_home_and_find_their_tools() -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let layout = per_host()?;
+        let home = &f.home.path;
+        let all = f.tools()? + &f.workers(FOUND, "")?;
+        f.refused(&crate::hub::contracts()?, &all, "hgl-ai#2680")?;
+        assert!(!home.join("host.toml").exists() && !home.join("services").exists());
+        f.stage(&layout, &all, false)?;
+        let first = f.state()?;
+        f.stage(&layout, &all, false)?;
+        assert_eq!(f.state()?, first);
+
+        // Nothing of a seat, no request, and no secret in what a step may read.
+        for name in ["logins", "queue-bridge", "queue-deploy", "bridge"] {
+            assert!(!home.join(name).exists(), "{name}");
+        }
+        for app in WORKERS {
+            assert_eq!(fs::read_dir(home.join(format!("queue-{app}")))?.count(), 0);
+        }
+        let text = fs::read_to_string(home.join("host.toml"))?;
+        assert!(
+            !text.contains("[bridge") && !text.contains(".cred"),
+            "{text}"
+        );
+        for (app, root) in [("builder", "build"), ("tester", "test")] {
+            let file = fs::read_to_string(home.join(format!("services/{app}.toml")))?;
+            let cfg: toml::Table = toml::from_str(&file)?;
+            let at = |table: &str, key: &str| PathBuf::from(cfg[table][key].as_str().unwrap());
+            let key = format!("credentials/{app}.one.cred");
+            assert_eq!(at("hub", "credential"), home.join(key));
+            assert_eq!(at(app, "root"), home.join(root));
+            assert_eq!(home.join(root).metadata()?.mode() & 0o777, 0o700);
+            assert!(at(app, "contracts").join("common/a.json").is_file());
+            assert_eq!(at("tree", "work_root"), home.join("work"));
+        }
+
+        // The bootstrap's launchd job gives this path.
+        let git = f.home.dir.path().canonicalize()?.join("git-tools");
+        let v2 = f.home.dir.path().canonicalize()?.join("v2");
+        for (dir, tool) in [(&git, "git"), (&v2, "git"), (&v2, "cargo")] {
+            fs::create_dir_all(dir)?;
+            put(&dir.join(tool), "#!/bin/sh\nexit 1\n", 0o755)?;
+        }
+        let own = home.join("toolchain/bin");
+        let [own, git, v2] = [&own, &git, &v2].map(|p| p.display().to_string());
+        let tools = format!("{own}/cargo {own}/rustc {}/cargo\n", home.display());
+        for app in WORKERS {
+            let found = f.launch(app, &format!("{own}:{git}:{SYSTEM_PATH}"))?;
+            assert_eq!(found, format!("{git}/git {tools}"));
+            // A caller's own path brings in neither its Git nor its Cargo.
+            let found = f.launch(app, &format!("{v2}:{SYSTEM_PATH}"))?;
+            assert!(found.ends_with(&tools) && !found.contains(&v2), "{found}");
+        }
+
+        // Doctor's runner does not retry a program that a sibling test's fork
+        // still holds open for writing (hgl-ai#3306). Once it ran, none does.
+        let mut cap = Command::new(home.join("bin/cap"));
+        assert!(cap.args(["cap", "2G", "--", "true"]).run()?.success());
+        let host = f.home.open()?;
+        let checks = crate::isolation::worker_checks(&host, &host.settings()?);
+        assert_eq!(checks.len(), 2);
+        assert!(!hgl_ai_kit::way::any_fail(&checks), "{checks:?}");
+        drop(host);
+        // Only the credential of this host counts.
+        fs::rename(home.join("credentials/builder.one.cred"), home.join("kept"))?;
+        let host = f.home.open()?;
+        let checks = crate::isolation::worker_checks(&host, &host.settings()?);
+        assert!(hgl_ai_kit::way::any_fail(&checks), "{checks:?}");
+        drop(host);
+        fs::rename(home.join("kept"), home.join("credentials/builder.one.cred"))?;
+
+        let tree = home
+            .join("contracts")
+            .join(tree_digest(&tree(&f.contracts, false)?));
+        for path in [
+            home.join("bin/builder"),
+            home.join("services/bin/tester"),
+            home.join("services/tester.toml"),
+            tree.join("common/a.json"),
+        ] {
+            let (text, mode) = (fs::read_to_string(&path)?, path.metadata()?.mode());
+            put(&path, "changed\n", mode)?;
+            assert!(f.home.open().is_err(), "{path:?}");
+            put(&path, &text, mode)?;
+            f.home.open()?;
+        }
+        fs::remove_file(home.join("toolchain/bin/cargo"))?;
+        f.refused(&layout, &all, "no cargo in toolchain/bin")
+    }
+
+    #[test]
+    fn neither_home_takes_what_belongs_to_the_other() -> Result<()> {
+        let (build, seat) = (Fixture::new(BUILD_DIRS)?, Fixture::new(SEAT_DIRS)?);
+        let layout = per_host()?;
+        let code = "#!/bin/sh\nexit 0\n";
+        for unit in ["bridge.one", "roles", "seat-claude", "deploy", "rules"] {
+            let table = build.table(unit, code, "")? + "[tree]\nclone_url='https://e/{repo}'\n";
+            build.refused(&layout, &table, "not belong in the home of the build role")?;
+        }
+        let tools = build.tools()?;
+        for more in [
+            "[limits]\nadaptor_seconds=600\n",
+            "[worker]\nuser='w'\nfile='/w'\napi='a'\nmain='m'\nwrites=[]\nreads=[]\n",
+            "[landing]\npath='/p'\nsha256='0'\n",
+            "[skills.a]\npath='/p'\nsha256='0'\n",
+            "[tree]\nclone_url='https://e/{repo}'\nshared_places=true\n",
+        ] {
+            build.refused(&layout, &format!("{tools}{more}"), "do not belong")?;
+        }
+        build.refused(
+            &layout,
+            &(tools.clone() + &build.shared()?),
+            "together with",
+        )?;
+        // The workers need their commands, and one identity is not another's.
+        let workers = build.workers("", "")?;
+        build.refused(&layout, &workers, "missing worker command cap")?;
+        let other = workers.replace("builder.one", "builder.two");
+        build.refused(&layout, &(tools.clone() + &other), "role does not match")?;
+        assert!(!build.home.path.join("host.toml").exists());
+
+        for role in ["builder.one", "tester.one"] {
+            let table = seat.table(role, code, "includes=['hgl-ai#3193']\n")?;
+            seat.refused(&layout, &table, "belongs in the home of the build role")?;
+        }
+        let shared = seat.tools()? + &seat.shared()?;
+        seat.refused(&layout, &shared, "is for the home of the build role")?;
+
+        // A staged home does not change its role.
+        build.stage(&layout, &(tools + &workers), true)?;
+        let home = &build.home.path;
+        for app in WORKERS {
+            fs::remove_dir(home.join(format!("queue-{app}")))?;
+        }
+        for dir in ["logins", "queue-bridge"] {
+            files::directory(&home.join(dir), true)?;
+        }
+        let e = build.home.open().err().context("another role")?;
+        assert!(e.to_string().contains("another role"), "{e}");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_starts_no_worker_and_replaces_only_a_stopped_one() -> Result<()> {
+        let f = Fixture::new(BUILD_DIRS)?;
+        let layout = per_host()?;
+        let ready = f.home.path.join("queue-tester/ready");
+        let first = f.tools()? + &f.workers("", "")?;
+        put(&ready, "", 0o600)?;
+        f.refused(&layout, &first, "queue-tester holds a request")?;
+        assert!(!f.home.path.join("bin/tester").exists());
+        fs::remove_file(&ready)?;
+        f.stage(&layout, &first, false)?;
+        // The same table does not disturb a tester that was started since.
+        put(&ready, "", 0o600)?;
+        f.stage(&layout, &first, false)?;
+        fs::remove_file(&ready)?;
+
+        // A newer build comes with its contracts. The older tree stays, so a
+        // cut-off replacement leaves each settings file with the tree it names.
+        put(&f.contracts.join("common/a.json"), "{\"v\":2}\n", 0o644)?;
+        let next = f.workers("exit 0\n", "replace=true\n")?;
+        f.refused(&layout, &f.workers("exit 0\n", "")?, "say replace = true")?;
+        let e = f.stage(&layout, &next, false).unwrap_err().to_string();
+        assert!(
+            e.contains("builder is not seen stopped") && e.contains("queue-builder"),
+            "{e}"
+        );
+        INTERRUPT.set(Some("services/tester.toml"));
+        let cut = f.stage(&layout, &next, true);
+        INTERRUPT.set(None);
+        assert!(cut.is_err());
+        f.refused(&layout, &f.tools()?, "Repeat its stage first")?;
+        f.stage(&layout, &next, true)?;
+        let state = f.state()?;
+        f.stage(&layout, &next, false)?;
+        assert_eq!(f.state()?, state);
+        assert_eq!(fs::read_dir(f.home.path.join("contracts"))?.count(), 2);
+        for app in WORKERS {
+            let file = fs::read_to_string(f.home.path.join(format!("services/{app}.toml")))?;
+            assert!(
+                file.contains(&tree_digest(&tree(&f.contracts, false)?)),
+                "{file}"
+            );
+            f.launch(app, SYSTEM_PATH)?;
+        }
+        Ok(())
+    }
+}

@@ -145,8 +145,9 @@ issue and branch, to a per-task FIFO in `doc.forge.retry.*` before
 acknowledgement. Each queue that holds a Ready has one worker, found from
 the slots at the start, which ends when the queue is empty. Health reports
 the ID at the front of each such queue and what its last attempt waited for: the
-read of the forge that failed, the hub, or a state that is not there yet. The log
-has each new reason. Other tasks continue independently.
+read of the forge that failed, the hub, or a state that is not there yet. This
+includes a wait that ends before the attempt, as while the hub has not yet settled
+the delivery. The log has each new reason. Other tasks continue independently.
 
 A queued Ready keeps its branch, writer, main branch and forge: if one of them
 changes in the settings, it is refused. Its worker's record and the scopes are read
@@ -339,6 +340,13 @@ PR in `doc.forge.tier.*`, and one worker adds `tier-N` to the PR on the forge if
 no tier label as high is there. It removes none: the highest governs. A decision
 that comes again writes nothing.
 
+At the start it reads the decisions that EVT got since the last one that it saved or
+the last start, whichever is later (`doc.forge.tiers` has the place): the consumer does
+not give one that it passed before it had this filter (#3469). The first start reads
+all of EVT, one call for each event. If EVT no longer holds some of those events, the
+log and the health check `tier` name the places until the next start, as for a landing
+below: set by hand a tier label that the lander waits for.
+
 Nothing is written where the repository has no `[[forge.ready]]` row or the task's verified
 binding is with another PR, so nothing in a repository that v3 only follows, or
 where the PR is closed or its live head is no longer the decision's.
@@ -364,6 +372,10 @@ issue about this pull request is a closing reference. The pull request that the
 adaptor makes says `Closes #N`. To keep the issue open, edit that before the landing.
 No other issue is closed.
 
+An edit of the title or the text needs no new Ready: `pull-request-edited` then
+states `base_changed` as false, and the comparison stands. After a change of the base
+the task waits for a new Ready.
+
 - The pull request ends as closed, not as merged: the adaptor's user may not merge.
   One that the forge already shows as merged gets no comment.
 - The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.
@@ -371,13 +383,28 @@ No other issue is closed.
   open. Once all is done nothing is closed again, so what a person opens later stays
   open.
 - At the start, before the scan of the open items, it reads the landings that EVT got
-  since the last start (`doc.forge.landings` has the place) and closes them. Else the
+  since the last one that it saved or the last start, whichever is later
+  (`doc.forge.landings` has the place), and closes them. Else the
   scan would report a landed task's issue as opened, and the coordinator would take
   it as a new task. What cannot be closed yet is left out of the scan, and is read
   once it is settled. The first start reads all of EVT, one call for each event.
-- An issue that the landing leaves open is not read again then: the read could report
-  it as opened, and the coordinator would queue the landed task again. The scan of a
-  later start still can, so close it by hand before that.
+- An issue that the landing leaves open is not stated as opened by a later start or
+  repeated read, whatever else changes on it: the coordinator would queue the landed task
+  again. It is stated once the issue's timeline has a reopening since the landing, also
+  one from while the adaptor was away. Until the landing is settled such a read states no
+  opening at all, and the issue is read again after that. The times are the lander's and
+  the forge's, so their clocks must agree. A document from before #3716 has no time of the
+  landing: the time of its last write counts. The override `read` states the issue in any
+  case.
+- If EVT no longer holds some of the events that the start has to read, a landing among
+  them may never be closed. The log names the places, and the health check `landed` does
+  until the next start: close by hand what landed then and is still open. The place moves
+  only with a landing or a start. So after a run without a landing for longer than EVT
+  keeps events, the start names some although the adaptor missed nothing.
+- If the document of a landing is deleted before it is settled, nothing more is closed
+  for it, and its pull request and issue are read again. If the issue is still open, the
+  read can report it as opened, and the coordinator would queue the landed task again. So
+  close the issue by hand before you delete the document.
 - Nothing is written where the repository has no `[[forge.ready]]` row.
 
 While something could not be done, the health check `landed` names the pull request
@@ -448,6 +475,18 @@ partial reads, discarded attempts and restarts:
   elsewhere later, the row follows it, also after the reference was out of
   the set.
 - Labels are compared ignoring ASCII case only.
+
+Forgejo leaves a `null` row in a timeline where a comment that named the
+issue was deleted (#3455). It does so too for a record that it fails to load,
+also one of a label. A `null` row is passed over only if a second read has it
+in the same place, and `last` is then the greatest ID of the other rows, or a
+greater one read before. If the second read differs or fails, the history is
+unknown and gives no `last`. One lost label record clears nothing wrongly.
+Either the labels and the history disagree, and the transitions are unknown,
+or the label itself or its latest record still shows the truth. The risk that
+remains: a label can count as cleared by the owner when it is not, only where
+an addition and the later removal by somebody else are both lost, each in
+both reads.
 
 An incomplete result keeps the last complete one in `kept`. It is not
 repeated by itself: the next event, request or start reads again. If the

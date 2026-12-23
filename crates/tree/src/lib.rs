@@ -20,7 +20,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use hgl_ai_config::{Config, Github};
+use hgl_ai_config::{Config, Forge, Github};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
 
@@ -142,6 +142,8 @@ pub struct Trees {
     layout: Layout,
     host: String,
     github: Github,
+    /// The working forge, which names every clone's address when it is configured.
+    forge: Option<Forge>,
     git: git::TreeGit,
     author: hgl_ai_config::CommitIdentity,
 }
@@ -156,7 +158,7 @@ struct ReviewOf<'a> {
 
 impl Trees {
     pub fn new(cfg: &Config, git: Git) -> Result<Self> {
-        let mut trees = Self::with(Layout::new(cfg.work_root()?)?, &cfg.host, &cfg.github, git);
+        let mut trees = Self::configured(Layout::new(cfg.work_root()?)?, cfg, git);
         trees.author = hgl_ai_config::install::InstallProfile::load()?.bridge_git;
         Ok(trees)
     }
@@ -167,10 +169,31 @@ impl Trees {
             layout,
             host: host.to_string(),
             github: github.clone(),
+            forge: None,
             git: git::TreeGit { git, clones },
             author: hgl_ai_config::install::InstallProfile::legacy()
                 .bridge_git
                 .clone(),
+        }
+    }
+
+    /// [`Trees::with`] and the clone addresses of `[forge]` (hgl-ai#3756).
+    fn configured(layout: Layout, cfg: &Config, git: Git) -> Self {
+        let mut trees = Self::with(layout, &cfg.host, &cfg.github, git);
+        trees.forge = cfg.forge.clone();
+        trees
+    }
+
+    /// The address a clone of `repo` stores and fetches. With `[forge]` it is the
+    /// repository's profile's, or an error: the `[github]` default names the public mirror,
+    /// which only a rewrite in the account's Git configuration would redirect.
+    fn clone_url(&self, repo: &str) -> Result<String> {
+        match &self.forge {
+            Some(forge) => forge
+                .resolve_repo(repo)
+                .map(|resolved| resolved.clone_url)
+                .map_err(TreeError::Invalid),
+            None => Ok(self.github.clone_url_for(repo)),
         }
     }
 
@@ -1648,7 +1671,7 @@ impl Trees {
     /// `<work_root>/clones/<repo>`: a bare repository with `origin`, fetched now.
     fn ensure_clone(&self, repo: &str) -> Result<PathBuf> {
         let clone = self.layout.clone_dir(repo)?;
-        let url = self.github.clone_url_for(repo);
+        let url = self.clone_url(repo)?;
         if !clone.join("HEAD").is_file() {
             mkdir(&clone)?;
             self.git.run(&clone, ["init", "--quiet", "--bare"])?;
