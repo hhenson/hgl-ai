@@ -4,8 +4,8 @@
 //! worker advances its cursor after publication, refusal or a kit skip.
 //! It runs while the queue holds a Ready, whatever the settings say now.
 use super::{
-    Attempt, Handled, Hub, Ingress, Message, Result, Work, apply, checked, digest, lookup,
-    refusals, refuse, resume_unskip, retry, task_of,
+    Attempt, Handled, Hub, Ingress, Message, Result, Stop, Work, about_of, apply, checked, digest,
+    lookup, refusals, refused, reject, resume_unskip, retry, task_of,
 };
 use crate::adaptor::read::{backoff, pause, transient_lookup};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -138,11 +138,20 @@ impl Cursor {
 }
 
 pub(in crate::adaptor) async fn handle(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Handled {
-    let outcome = receive(ingress, hub, msg).await;
-    if let Err(Handled::Refused(why)) = &outcome {
+    let mut outcome = receive(ingress, hub, msg).await;
+    if let Err(Stop::Refused(refusal)) = outcome {
+        outcome = Err(match about_of(msg) {
+            Some(about) => refused::publish(hub, &msg.env.id, about, refusal)
+                .await
+                .map_or_else(|stop| stop, Stop::Refused),
+            None => Stop::Unpublished(refusal.line),
+        });
+    }
+    let handled = outcome.err().map_or(Handled::Done, Handled::from);
+    if let Handled::Refused(why) = &handled {
         ingress.refusals.add(hub, task_of(msg), why);
     }
-    outcome.err().unwrap_or(Handled::Done)
+    handled
 }
 
 async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
@@ -167,7 +176,7 @@ async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     let Some(doc) = aside else {
         return Ok(false);
     };
-    let other = || refuse("the Ready that was set aside under this id is another one");
+    let other = || reject("the Ready that was set aside under this id is another one");
     let aside: Aside = serde_json::from_value(doc.value).map_err(|_| other())?;
     if aside.place != msg.place || aside.unskip.is_none() {
         return Err(other());
@@ -175,24 +184,29 @@ async fn leased(hub: &dyn Hub, msg: &Message) -> Result<bool> {
     Ok(true)
 }
 
+async fn unskip(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
+    if resume_unskip(ingress, hub, msg).await? {
+        return Ok(());
+    }
+    let work = checked(ingress, hub, msg, Attempt::Unskip).await?;
+    // The kit can skip before deferral. Its aside alone cannot
+    // prove which branch and writer the original delivery came for.
+    let saved = lookup(hub, &source(&work.id)).await?;
+    let unproved = || reject("the Ready was skipped before it was saved: send a new Ready");
+    if saved.ok_or_else(unproved)?.value != original(&work, msg) {
+        return Err(reject(
+            "the writer, the branch or the forge changed after the Ready came: send a new Ready",
+        ));
+    }
+    apply(ingress, hub, &work, Attempt::Unskip, None).await
+}
+
 async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> {
     // A kit unskip must finish inline under its fenced hub. Reconcile
     // a prior commit before asking whether new work is still authorized.
     if leased(hub, msg).await? {
-        if resume_unskip(ingress, hub, msg).await? {
-            return Ok(());
-        }
-        let work = checked(ingress, hub, msg, Attempt::Unskip).await?;
-        // The kit can skip before deferral. Its aside alone cannot
-        // prove which branch and writer the original delivery came for.
-        let saved = lookup(hub, &source(&work.id)).await?;
-        let unproved = || refuse("the Ready was skipped before it was saved: send a new Ready");
-        if saved.ok_or_else(unproved)?.value != original(&work, msg) {
-            return Err(refuse(
-                "the writer, the branch or the forge changed after the Ready came: send a new Ready",
-            ));
-        }
-        return apply(ingress, hub, &work, Attempt::Unskip, None).await;
+        // The operator has the answer, and can put it right and ask again.
+        return unskip(ingress, hub, msg).await.map_err(Stop::unpublished);
     }
     let work = checked(ingress, hub, msg, Attempt::Delivery).await?;
     let key = format!("{RETRY}{}", digest(&(&work.repo, work.issue)));
@@ -206,7 +220,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let mut pending = cursor.slot(hub).await?;
     if pending.is_none() {
         match apply(ingress, hub, &work, Attempt::Delivery, None).await {
-            Err(Handled::Stuck(_)) => (),
+            Err(Stop::Stuck(_)) => (),
             outcome => return outcome,
         }
     }
@@ -225,7 +239,7 @@ async fn receive(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<()> 
     let original = original(&work, msg);
     match hub.doc_get(&name).await.map_err(|_| retry())? {
         Some(saved) if saved.value != original => {
-            return Err(refuse(
+            return Err(reject(
                 "another Ready is saved under this id: send a new Ready",
             ));
         }
@@ -377,7 +391,7 @@ async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Fron
         done = &mut termed => return done,
         outcome = apply(ingress, hub, work, Attempt::Delivery, Some(&mut held)) => outcome,
     };
-    if let Err(Handled::Stuck(why)) = outcome {
+    if let Err(Stop::Stuck(why)) = outcome {
         if held.record["hold"] != "stuck" || held.record["why"] != json!(why) {
             held.record["why"] = json!(why);
             // On a conflict a skip has it. Its next step is `termed`.
@@ -388,7 +402,9 @@ async fn run_front(ingress: &Ingress, work: &Work, failures: u32) -> Result<Fron
             () = pause(hub, delay(failures)) => Ok(Front::Retry),
         };
     }
-    if let Err(Handled::Refused(reason)) = outcome {
+    if let Err(Stop::Refused(refusal)) = outcome {
+        let refusal = refused::publish(hub, &work.id, work.about(), refusal).await?;
+        let reason = refusal.line;
         tracing::warn!(repo=%work.repo,issue=work.issue,%reason,"deferred Ready refused");
         ingress.refusals.add(hub, work.task(), &reason);
     }

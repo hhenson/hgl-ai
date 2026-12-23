@@ -27,7 +27,12 @@ async fn only_matching_structured_implementor_may_write() {
             assert_eq!(state.lock().unwrap().posts, 1);
         } else {
             assert!(matches!(outcome, Handled::Refused(_)));
-            assert!(ingress.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+            let saved = ingress.hub.doc_keys("doc.forge.").await.unwrap();
+            assert!(
+                saved
+                    .iter()
+                    .all(|key| key.starts_with("doc.forge.refused."))
+            );
             assert_eq!(state.lock().unwrap().posts, 0);
         }
     }
@@ -202,7 +207,12 @@ async fn whole_comparison_must_fit_after_escaping_before_claim() {
     let outcome = ready::handle(&service, service.hub.as_ref(), &ready_note(&service)).await;
     assert!(matches!(outcome,Handled::Refused(reason) if reason.contains("event limit")));
     assert_eq!(state.lock().unwrap().posts, 0);
-    assert!(service.hub.doc_keys("doc.forge.").await.unwrap().is_empty());
+    let saved = service.hub.doc_keys("doc.forge.").await.unwrap();
+    assert!(
+        saved
+            .iter()
+            .all(|key| key.starts_with("doc.forge.refused."))
+    );
 }
 
 #[tokio::test(start_paused = true)]

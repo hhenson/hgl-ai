@@ -1,6 +1,8 @@
 //! The tasks in hand: each saved create claim. A claim is followed also after
 //! its worker was cleared or its repository's row has left the settings.
-use super::{BINDINGS, ForgejoForge, Hub, Ingress, Intent, Result, provider, refuse, retry, shown};
+use super::{
+    BINDINGS, Cause, ForgejoForge, Hub, Ingress, Intent, Result, provider, refuse, retry, shown,
+};
 use crate::invalid;
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -81,16 +83,19 @@ impl Claim {
                 && claim.branch == self.branch
         });
         other.map_or(Ok(()), |other| {
-            Err(refuse(format!(
-                "branch {} is task #{}'s: push this task's work to a branch of its own",
-                shown(&self.branch),
-                other.issue
-            )))
+            Err(refuse(
+                Cause::Branch,
+                format!(
+                    "branch {} is task #{}'s: push this task's work to a branch of its own",
+                    shown(&self.branch),
+                    other.issue
+                ),
+            ))
         })
     }
 
     pub(in crate::adaptor) async fn branch_tip(&self, repo: &ForgejoForge) -> Result<String> {
-        provider::tip(repo, &self.branch).await
+        provider::tip(repo, &self.branch, Cause::Moved).await
     }
 
     async fn read(&self, hub: &dyn Hub) -> Result<Option<Intent>> {

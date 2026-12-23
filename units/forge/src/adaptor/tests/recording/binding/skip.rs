@@ -69,6 +69,7 @@ async fn refused_ready_survives_a_failed_fifo_advance_and_restart() {
     drop(workers);
     assert_eq!(hub.doc_get(&cursor).await.unwrap().unwrap().value, 0);
     assert_eq!(state.lock().unwrap().posts, 2);
+    assert_eq!(super::refused::events(&bus).len(), 1);
 
     let restarted = start(&bus, &state);
     let advanced = bus.gate(&format!("wrote:{cursor}"));
@@ -77,6 +78,7 @@ async fn refused_ready_survives_a_failed_fifo_advance_and_restart() {
     assert_eq!(hub.doc_get(&cursor).await.unwrap().unwrap().value, 1);
     assert_eq!(state.lock().unwrap().posts, 2);
     assert!(!bus.stored().iter().any(|m| m.subject == "evt.forge.pr"));
+    assert_eq!(super::refused::events(&bus).len(), 1);
     advanced.open();
     let fresh = ready_note(&restarted);
     assert_eq!(
@@ -365,6 +367,8 @@ async fn skip_before_deferral_cannot_authorize_work_under_a_wider_assignment() {
     running.stop().await.unwrap();
     assert_eq!(state.lock().unwrap().posts, 0);
     assert_eq!(reply["state"], "refused", "{reply}");
+    // The operator has the answer, and can ask again.
+    assert!(super::refused::events(&bus).is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -7,7 +7,7 @@ use hgl_ai_kit::{Level, hub::Seat};
 const WORKER: &str = "doc.bridge.seat.worker.impl.demo.12";
 
 /// A Ready of a task of `demo`, by its worker on this host.
-fn ready(ingress: &Ingress, id: &str, issue: u64, branch: &str, host: &str) -> Message {
+pub(super) fn ready(ingress: &Ingress, id: &str, issue: u64, branch: &str, host: &str) -> Message {
     let (env, body) = Draft::new(ready::SUBJECT, json!({"text":"Ready","branch":branch}))
         .id(id)
         .about(About {
@@ -84,36 +84,116 @@ async fn two_tasks_in_two_units_each_get_their_pull_request_by_one_row() {
 
 #[tokio::test(start_paused = true)]
 async fn each_refusal_says_its_own_reason_and_health_shows_it() {
-    for (case, reason) in [
-        ("no document", "impl-demo#12 has no binding"),
+    for (case, cause, to, reason) in [
+        (
+            "no document",
+            "unbound",
+            "operator",
+            "impl-demo#12 has no binding",
+        ),
         (
             "another host",
+            "unbound",
+            "operator",
             "was never bound on host-c, which sent the Ready: it is bound on host-a",
         ),
         (
             "void",
+            "unbound",
+            "operator",
             "has only a void binding on host-a, which sent the Ready: it is bound on host-b",
         ),
         (
             "voided",
+            "unbound",
+            "operator",
             "has only a void binding on host-a, which sent the Ready: it is bound on no host",
         ),
-        ("cleared", "was cleared with its task"),
+        (
+            "cleared",
+            "unbound",
+            "operator",
+            "was cleared with its task",
+        ),
         (
             "no label",
+            "no-scope",
+            "operator",
             "no label of demo#12 (ready, unit) has a scope in [[forge.ready]]",
         ),
-        ("outside", "units/other/x is outside units/demo/"),
-        ("other task", "branch tasks/demo-13 is task #13's"),
-        ("main", "branch main is the main branch"),
-        ("no branch", "names no branch, and the task has none yet"),
-        ("no worker", "seat_parts do not name impl-demo#12"),
-        ("reviewer", "seat_parts do not name impl-demo#12"),
-        ("no row", "elsewhere has no [[forge.ready]] row"),
-        ("closed", "demo#12 is not open"),
+        (
+            "outside",
+            "outside",
+            "worker",
+            "units/other/x is outside units/demo/",
+        ),
+        (
+            "other task",
+            "branch",
+            "operator",
+            "branch tasks/demo-13 is task #13's",
+        ),
+        (
+            "main",
+            "branch",
+            "operator",
+            "branch main is the main branch",
+        ),
+        (
+            "no branch",
+            "branch",
+            "operator",
+            "names no branch, and the task has none yet",
+        ),
+        (
+            "no worker",
+            "unbound",
+            "operator",
+            "seat_parts do not name impl-demo#12",
+        ),
+        (
+            "reviewer",
+            "unbound",
+            "operator",
+            "seat_parts do not name impl-demo#12",
+        ),
+        (
+            "no row",
+            "not-served",
+            "operator",
+            "elsewhere has no [[forge.ready]] row",
+        ),
+        ("closed", "closed", "operator", "demo#12 is not open"),
         (
             "moved",
+            "moved",
+            "worker",
             "is at cccccccccccccccccccccccccccccccccccccccc, not at",
+        ),
+        ("empty", "comparison", "worker", "nothing differs between"),
+        (
+            "not whole",
+            "comparison",
+            "operator",
+            "cannot prove a whole Ready comparison",
+        ),
+        (
+            "rejected",
+            "forge",
+            "operator",
+            "forge rejected PR creation (HTTP 422)",
+        ),
+        (
+            "other writer",
+            "forge",
+            "operator",
+            "token is not of the writer 7",
+        ),
+        (
+            "foreign",
+            "branch",
+            "operator",
+            "which the adaptor did not make",
         ),
     ] {
         let (bus, _) = MemoryHub::scripted();
@@ -162,6 +242,14 @@ async fn each_refusal_says_its_own_reason_and_health_shows_it() {
             }
             "no row" => msg.env.about.as_mut().unwrap().repo = Some("elsewhere".into()),
             "closed" => state.lock().unwrap().issue["state"] = json!("closed"),
+            "empty" => state.lock().unwrap().path = "",
+            "not whole" => state.lock().unwrap().criss_cross = true,
+            "rejected" => {
+                state.lock().unwrap().rejected = Some(Ok(Reply::new(422, "")));
+                posts = 1;
+            }
+            "other writer" => state.lock().unwrap().actor = 8,
+            "foreign" => state.lock().unwrap().pulls.push(pull(40, BRANCH)),
             _ => state.lock().unwrap().head = NEXT,
         }
         let why = refused(ready::handle(&ingress, hub, &msg).await);
@@ -171,6 +259,14 @@ async fn each_refusal_says_its_own_reason_and_health_shows_it() {
         assert!(shown.detail.contains(reason), "{case}: {}", shown.detail);
         assert_eq!(state.lock().unwrap().posts, posts, "{case}");
         assert!(hub.doc_keys("doc.forge.retry.").await.unwrap().is_empty());
+        let events = refused::events(&bus);
+        assert_eq!(events.len(), 1, "{case}");
+        let mut body = json!({"ready":"blocked","cause":cause,"to":to,"line":why});
+        if case == "outside" {
+            body["paths"] = json!(["units/other/x"]);
+        }
+        assert_eq!(events[0].body, body, "{case}");
+        assert_eq!(events[0].env.about, msg.env.about, "{case}");
     }
 }
 
@@ -289,11 +385,12 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
 
     // A file that is not valid leaves the last good rows in force, and health
     // says so.
-    for bad in [
-        "[[forge.ready]]\nrepo='demo'\nissue=12\n",
-        "[[forge.ready]]\nrepo='demo'\nwriter_id=0\n",
+    for (id, bad) in [
+        ("second", "[[forge.ready]]\nrepo='demo'\nissue=12\n"),
+        ("third", "[[forge.ready]]\nrepo='demo'\nwriter_id=0\n"),
     ] {
         write(bad);
+        let msg = ready(&ingress, id, 12, BRANCH, "host-a");
         let why = refused(ready::handle(&ingress, hub, &msg).await);
         assert!(why.contains("(unit:demo) has a scope"), "{why}");
         let shown = health(&ingress);
@@ -302,6 +399,7 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
     }
 
     write(&format!("{kit}{demo}[forge.refused]\nshown=1\n"));
+    let msg = ready(&ingress, "fourth", 12, BRANCH, "host-a");
     assert_eq!(ready::handle(&ingress, hub, &msg).await, Handled::Done);
     assert_eq!(state.lock().unwrap().posts, 1);
     // The refusal went with the Ready that was taken.
@@ -309,7 +407,7 @@ async fn a_scope_added_to_the_file_is_used_with_no_restart() {
     assert_eq!(shown.level, Level::Ok);
     assert_eq!(shown.detail, "1 repositories, shown 1");
     for issue in [21, 22] {
-        let other = ready(&ingress, "other", issue, BRANCH, "host-a");
+        let other = ready(&ingress, &format!("other-{issue}"), issue, BRANCH, "host-a");
         refused(ready::handle(&ingress, hub, &other).await);
     }
     let detail = health(&ingress).detail;

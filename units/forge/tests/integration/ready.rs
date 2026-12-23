@@ -261,6 +261,16 @@ pub(super) async fn tier(
     while saved.next().await.unwrap().unwrap().value["settled"] != true {}
 }
 
+/// A Ready from a host where the worker was never bound.
+pub(super) async fn refused(stranger: &dyn Hub, events: &mut Deliveries) {
+    stranger.publish(ready().id("stranger")).await.unwrap();
+    let event = next(events, "refused").await;
+    assert_eq!(event.env.about, ready().about);
+    assert_eq!(event.body["ready"], "stranger");
+    assert_eq!(event.body["cause"], "unbound");
+    assert_eq!(event.body["to"], "operator");
+}
+
 // Exercise the real consumer settlement check and kit skip protocol.
 pub(super) async fn repair(
     bridge: &dyn Hub,

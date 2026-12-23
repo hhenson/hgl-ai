@@ -439,7 +439,7 @@ fn start_repo(bus: &MemoryHub, state: &Arc<StdMutex<Forge>>, name: &'static str)
             }
             _ if path.starts_with("git/trees/") => {
                 let sha = path.split('/').nth(2).unwrap().split('?').next().unwrap();
-                let entries = if sha == BASE {
+                let entries = if sha == BASE || f.path.is_empty() {
                     json!([])
                 } else {
                     assert_eq!(sha, head);
@@ -843,6 +843,7 @@ mod claim;
 mod feed;
 mod reads;
 mod recovery;
+mod refused;
 mod taken;
 mod tier_label;
 
