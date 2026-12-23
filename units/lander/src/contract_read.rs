@@ -149,8 +149,9 @@ pub(crate) fn check(
         let all = originals.iter().copied();
         all.filter(move |m| m.place.seq > after)
     };
-    let asked = present().filter_map(|m| request(m, t));
-    let asked = asked.filter(|asked| asked.trigger > after).next_back();
+    let asked = present()
+        .filter_map(|m| request(m, t))
+        .rfind(|asked| asked.trigger > after);
     let asked = asked.context(
         "missing: the coordinator's request for the designer's read of the contract at this head",
     )?;
