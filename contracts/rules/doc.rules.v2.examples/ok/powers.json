@@ -1,0 +1,44 @@
+{
+  "powers": {
+    "task": {
+      "asked": "at_once",
+      "alone": "tap"
+    },
+    "pass": {
+      "asked": "at_once",
+      "alone": "at_once"
+    },
+    "decision": {
+      "asked": "at_once",
+      "alone": "never"
+    },
+    "priority": {
+      "asked": "tap",
+      "alone": "tap"
+    },
+    "rule": {
+      "asked": "tap",
+      "alone": "tap"
+    },
+    "way": {
+      "asked": "tap",
+      "alone": "tap"
+    },
+    "again": {
+      "asked": "tap",
+      "alone": "tap"
+    },
+    "end_run": {
+      "asked": "tap",
+      "alone": "tap"
+    },
+    "land": {
+      "asked": "tap",
+      "alone": "tap"
+    },
+    "deploy": {
+      "asked": "tap",
+      "alone": "tap"
+    }
+  }
+}

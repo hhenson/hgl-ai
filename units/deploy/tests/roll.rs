@@ -44,6 +44,9 @@ mod overrides;
 mod platforms;
 #[path = "roll/providers.rs"]
 mod providers;
+#[path = "roll/ready.rs"]
+#[cfg(all(feature = "integration", target_os = "linux"))]
+mod ready;
 #[path = "roll/refusals.rs"]
 mod refusals;
 #[path = "roll/replay.rs"]
@@ -56,6 +59,8 @@ mod restarts;
 mod restores;
 #[path = "roll/retries.rs"]
 mod retries;
+#[path = "roll/units.rs"]
+mod units;
 #[path = "roll/versions.rs"]
 mod versions;
 
@@ -129,6 +134,20 @@ impl Fleet {
             opts,
             schemas: Schemas::open(root).unwrap(),
             dir,
+        }
+    }
+    fn opts(&self) -> Options {
+        Options {
+            contracts: self.opts.contracts.clone(),
+            repo: self.opts.repo.clone(),
+            host: self.opts.host.clone(),
+            keys: self.opts.keys.clone(),
+            manifests: self.opts.manifests.clone(),
+            hub: String::new(),
+            credential: PathBuf::new(),
+            agent: None,
+            signer: None,
+            file: self.opts.file.clone(),
         }
     }
     fn hub(&self, name: &str) -> &dyn Hub {
@@ -680,18 +699,7 @@ async fn signed_memory(key: &Credential) -> (Fleet, hgl_ai_kit::Running) {
         key.public_key(),
     );
     f.memory = Some((hub, clock));
-    let opts = Options {
-        contracts: f.opts.contracts.clone(),
-        repo: f.opts.repo.clone(),
-        host: f.opts.host.clone(),
-        keys: f.opts.keys.clone(),
-        manifests: f.opts.manifests.clone(),
-        hub: String::new(),
-        credential: PathBuf::new(),
-        agent: None,
-        signer: None,
-        file: f.opts.file.clone(),
-    };
+    let opts = f.opts();
     let running = Deploy::new(opts, key.keypair())
         .unwrap()
         .start(
@@ -953,6 +961,14 @@ async fn dependent_recovery_on_jetstream() {
 }
 
 #[cfg(feature = "integration")]
+fn program() -> &'static str {
+    match std::path::Path::new("./hgl-ai-deploy").is_file() {
+        true => "./hgl-ai-deploy",
+        false => env!("CARGO_BIN_EXE_hgl-ai-deploy"),
+    }
+}
+
+#[cfg(feature = "integration")]
 async fn jetstream(story: impl AsyncFnOnce(&Fleet)) {
     jetstream_from(None, story).await;
 }
@@ -979,15 +995,10 @@ async fn jetstream_from(set: Option<Value>, story: impl AsyncFnOnce(&Fleet)) {
     let settings = json!({"deploy":{"repo":"hgl-ai","host":"demo","keys":f.opts.keys,"contracts":f.opts.contracts,"manifests":dir,"credential":dir.join("conn"),"signer":dir.join("sign"),"hub":hub.url()}});
     let path = dir.join("host.toml");
     std::fs::write(&path, toml::to_string(&settings).unwrap()).unwrap();
-    let program = if std::path::Path::new("./hgl-ai-deploy").is_file() {
-        "./hgl-ai-deploy"
-    } else {
-        env!("CARGO_BIN_EXE_hgl-ai-deploy")
-    };
     if let Some(set) = set {
         f.hub("deploy").doc_create(SET, set).await.unwrap();
     }
-    let mut service = tokio::process::Command::new(program)
+    let mut service = tokio::process::Command::new(program())
         .arg("serve")
         .env("HGL_AI_HOST_FILE", path)
         .kill_on_drop(true)

@@ -740,6 +740,7 @@ fn limits(role: Role, limits: &Limits, expired: &[String]) -> Vec<Check> {
             limits.health_seconds,
             "s (limits.health_seconds)",
         ));
+        out.push(Check::ok("pair limits", limits.pair.shown()));
     }
     out
 }

@@ -17,6 +17,7 @@ use axum::{
 };
 
 pub use auth::{Auth, Session};
+pub(crate) use pages::only_own_cookies;
 pub use pages::{PAGE_KEY_HEADER, Refused, poster, session};
 pub(crate) use store::guarded;
 pub use store::{Known, passkeys, remove_passkey};

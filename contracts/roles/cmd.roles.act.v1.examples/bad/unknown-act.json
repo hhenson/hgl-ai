@@ -1,0 +1,16 @@
+{
+  "args": [
+    "release",
+    "--thread",
+    "c-39640001",
+    "--sentence",
+    "Release demo.",
+    "--json"
+  ],
+  "exit": 0,
+  "result": {
+    "id": "prop-3964-release",
+    "act": "release",
+    "state": "proposed"
+  }
+}

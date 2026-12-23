@@ -1,0 +1,13 @@
+{
+  "ways": {
+    "short-first": {
+      "text": "Short.\nThe decision first.",
+      "roles": [
+        "deputy",
+        "architect"
+      ],
+      "thread": "c-39830001",
+      "at": "20261223T160000Z"
+    }
+  }
+}
