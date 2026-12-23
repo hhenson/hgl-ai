@@ -55,6 +55,8 @@ leave their effective values unchanged. Review rows compare in full because
 even an empty selector can name a group. Elsewhere absent, null and empty
 maps are equal at any depth, screen rules compare with their defaults,
 bridge seats are sets, and an absent `owner_only` is the default list.
+A controller's change, and each hold it adds or restores, is recorded under
+its seat's name, whatever `by` the request gives. Holds in force keep theirs.
 Deploy can set a roll-back pin and manage its own restart holds. A bridge
 stamps the controller role. Holds expire on scheduler ticks.
 
