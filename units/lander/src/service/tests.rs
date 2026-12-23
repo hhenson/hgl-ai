@@ -36,3 +36,31 @@ async fn evidence_is_ok_only_where_it_is_known_to_reach_the_newest_place() -> Re
     assert!(remade.contains("\"fail\"") && remade.contains("made again"));
     Ok(())
 }
+
+/// The schema's own `bad` examples do not show it (hgl-ai#3543).
+#[test]
+fn an_empty_prefix_in_the_paths_of_the_repository_is_refused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let landing = dir.path().join("landing.toml");
+    let host = dir.path().join("host.toml");
+    let text = format!(
+        "[lander]\nlanding='{}'\nfull_name='acme/{{repo}}'\n\
+         hub={{url='nats://hub',credential='seed'}}\n\
+         forge={{url='https://forge/{{repo}}'}}\nmirror={{url='https://second/{{repo}}'}}\n",
+        landing.display()
+    );
+    std::fs::write(&host, text)?;
+    let s = Live::open(&host)?.current();
+    let read = |paths: &str| {
+        let row = "[landing]\noverriders=['operator']\n[github.gate.demo.units.repository]\n\
+                   verdicts=['linux-x86_64']\n";
+        std::fs::write(&landing, format!("{row}paths={paths}\n"))?;
+        landing_file(&s)
+    };
+    assert!(read("['docs/', 'ci/v3-']").is_ok());
+    for bad in ["['']", "['docs/', '']", "'docs/'"] {
+        let e = read(bad).unwrap_err().to_string();
+        assert_eq!(e, "invalid landing settings", "{bad}");
+    }
+    Ok(())
+}

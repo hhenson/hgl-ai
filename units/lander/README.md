@@ -59,6 +59,29 @@ event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
 until the kit reads it (#2649).
 
+### Which gate
+
+`units` of the repository in the landing settings chooses the gate of each path. A
+change cannot choose its own. The rows are read again at each check of an attempt.
+
+| The rows | A path | Its gate |
+| --- | --- | --- |
+| only `repository` | any | `repository` |
+| units, with or without `repository` | `units/<unit>/…` | that unit |
+| the same | `kit/…`, `contracts/…` | refused, until #2695 |
+| the same | any other that the row `repository` covers | `repository` |
+| the same | any other | refused: `no gate covers PATH` |
+
+- The row covers the prefixes in its `paths`, or every path if it has no `paths`. That
+  also holds where it is the only row. An empty prefix makes the file invalid.
+- A path of `units/repository/`, `units/kit/` or `units/contracts/` is refused: the names
+  are reserved (`contracts/README.md`). A change that needs two gates is refused.
+- **Settings that do not fit** end no ask. Line 1 `fails` and names the setting, and the
+  ask goes on once the owner has set it. That is a repository with no row, and one with
+  only `repository` whose `main` or merge has a `units/*/unit.toml`.
+- The unit `repository` has its `tests.toml` at the root. The status names it, and
+  `evt.lander.landed` has empty `units`: nothing is deployed from it.
+
 ### Risk
 
 The labels, the task and the closing issues come from `doc.forge.risk` alone
@@ -361,8 +384,7 @@ both refs before the next holder reconciles the missed push.
   recipes on main and the staged merge, the release list and builder capability.
   The builder's own statement supplies the build recipe revision. The
   test recipe revision is the digest of the staged merge's `tests.toml`.
-- A change must lie in one `units/<unit>/`. One that also touches `contracts/`,
-  `kit/` or another path waits: its gate is not chosen yet.
+- A path under `kit/` or `contracts/` has no gate yet (#2695).
 - Revocations come from `landing.revoked`. A revoked signoff's effect on a
   landing already judged is #2972.
 - Not done: `land check`, `evt.lander.landed` for a merge made by hand

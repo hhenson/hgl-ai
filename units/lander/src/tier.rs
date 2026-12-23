@@ -163,23 +163,30 @@ fn clean_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// The scope of the unit `repository`, alone in its list. The owner's rows
+/// have chosen the gate of each path by then (`plan::unit_of`).
+pub const WHOLE: &str = "/";
+
 fn check_scope(scope: &[&str], files: &BTreeSet<String>) -> Result<()> {
+    let whole = scope == [WHOLE];
     ensure!(
-        !scope.is_empty()
-            && scope
-                .iter()
-                .all(|p| clean_path(p.strip_suffix('/').unwrap_or(p))),
+        whole
+            || !scope.is_empty()
+                && scope
+                    .iter()
+                    .all(|p| clean_path(p.strip_suffix('/').unwrap_or(p))),
         "invalid landing path scope"
     );
     ensure!(
         files.iter().all(|path| clean_path(path)
-            && scope.iter().any(|p| {
-                if p.ends_with('/') {
-                    path.starts_with(p)
-                } else {
-                    path == p
-                }
-            })),
+            && (whole
+                || scope.iter().any(|p| {
+                    if p.ends_with('/') {
+                        path.starts_with(p)
+                    } else {
+                        path == p
+                    }
+                }))),
         "Git comparison outside landing path scope"
     );
     Ok(())

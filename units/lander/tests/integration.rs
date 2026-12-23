@@ -339,6 +339,7 @@ impl Peers {
             risk_wait: chrono::Duration::seconds(30),
             hold_labels: &*HOLD_LABELS,
             unit: "demo",
+            rows: None,
             work: &self.work,
             revoked: &|_, _| false,
             news: &|| false,
