@@ -1,8 +1,8 @@
-//! `hgl-ai coordinator override step TASK assign|review`: the request of an
+//! `hgl-ai coordinator override step TASK assign` and `land`: the request of an
 //! operator's step (override.coordinator.v2), as v2's and the other units'
 //! override commands send theirs. The service decides it (dispatch/step.rs).
 use crate::{redact::single_line, why::named};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use hgl_ai_kit::{
     Answer, Draft, Hub, Reply, State,
     command::{self, Done, Usage, WithValue},
@@ -10,15 +10,17 @@ use hgl_ai_kit::{
 use serde_json::json;
 
 pub const USAGE: &str = "usage: hgl-ai coordinator override step REPO#N assign --reason TEXT \
-    [--account ACCOUNT [--model MODEL]] [--thread ID] [--id ID] [--wait SECONDS (default 300)]\n   \
-    or: hgl-ai coordinator override step REPO#N review --pr N --head HEAD --reason TEXT \
-    [--thread ID] [--id ID] [--wait SECONDS (default 300)]";
+    [--account ACCOUNT [--model MODEL]] [--thread ID] [--id ID] [--wait SECONDS (default 300)] \
+    | hgl-ai coordinator override step REPO#N land --reason TEXT [--thread ID] [--id ID] \
+    [--wait SECONDS (default 300)]";
 const WAIT: u32 = 300;
 
 /// A step to ask for, and the seconds to wait for its answer.
 pub struct Asked {
     request: Draft,
     wait: u32,
+    /// The document of the task whose change is to land.
+    change: Option<String>,
 }
 
 /// The override that the arguments ask for, or none where they ask something
@@ -35,12 +37,12 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     let ["step", task, step, options @ ..] = rest else {
         return Err(usage("the one way served is `step`".into()));
     };
-    let review = match *step {
-        "assign" => false,
-        "review" => true,
-        _ => return Err(usage(format!("the step {step:?} is not served yet"))),
-    };
+    if !matches!(*step, "assign" | "land") {
+        return Err(usage(format!("the step {step:?} is not served yet")));
+    }
+    let lands = *step == "land";
     let task = named(task).map_err(|e| usage(e.to_string()))?;
+    let change = lands.then(|| format!("doc.state.task.{}", task.key()));
     let mut value = json!({"step":step});
     let mut body = json!({"way":"step","item":task});
     let (mut id, mut wait) = (None, None);
@@ -60,31 +62,11 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
                 .as_object_mut()
                 .unwrap()
                 .insert("thread".into(), json!(text)),
-            "--pr" if review => {
-                let number = text.parse::<u64>().ok().filter(|n| *n > 0);
-                let number = number.ok_or_else(|| usage(format!("--pr {text:?}")))?;
-                body["item"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("pr".into(), json!(number))
-            }
-            "--head" if review => {
-                if !hgl_ai_kit::hub::is_head(text) {
-                    return Err(usage(format!("--head {text:?} is no full commit")));
-                }
-                body["item"]
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("head".into(), json!(text))
-            }
-            "--account" | "--model" if review => {
-                return Err(usage(format!("a review with {option} is not served yet")));
-            }
-            "--account" => value
+            "--account" if !lands => value
                 .as_object_mut()
                 .unwrap()
                 .insert("account".into(), json!(text)),
-            "--model" => value
+            "--model" if !lands => value
                 .as_object_mut()
                 .unwrap()
                 .insert("model".into(), json!(text)),
@@ -103,11 +85,9 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
     if body["reason"].as_str().is_none_or(|s| s.trim().is_empty()) {
         return Err(usage("a step needs --reason TEXT".into()));
     }
-    if review && (body["item"].get("pr").is_none() || body["item"].get("head").is_none()) {
-        return Err(usage("a review needs --pr N and --head HEAD".into()));
-    }
     body["value"] = value;
-    if !crate::schema::accepts("override.coordinator.v2", &body) {
+    // A landing names its change once that is read.
+    if !lands && !crate::schema::accepts("override.coordinator.v2", &body) {
         return Err(usage(
             "--model needs --account, and each must be a name".into(),
         ));
@@ -119,12 +99,30 @@ pub fn asked(ctx: &command::Ctx) -> Result<Option<Asked>> {
             None => request,
         },
         wait: wait.unwrap_or(WAIT),
+        change,
     }))
 }
 
 /// Send the step and wait for its answer. The hub takes it from the
 /// operator's identity alone.
-pub async fn send(hub: &dyn Hub, asked: Asked) -> Result<Done> {
+pub async fn send(hub: &dyn Hub, mut asked: Asked) -> Result<Done> {
+    if let Some(task) = &asked.change {
+        // The step is for the head that the operator reads now. The service
+        // refuses it if the change has moved since.
+        let doc = hub.doc_get(task).await?.context("state has no such task")?;
+        let pr = &doc.value["pr"];
+        ensure!(
+            pr["number"].is_u64() && pr["head"].is_string(),
+            "the task has no pull request with a known head"
+        );
+        let item = &mut asked.request.body["item"];
+        item["pr"] = pr["number"].clone();
+        item["head"] = pr["head"].clone();
+        ensure!(
+            crate::schema::accepts("override.coordinator.v2", &asked.request.body),
+            "the task's pull request in state is not valid"
+        );
+    }
     let until = hub.clock().now() + chrono::Duration::seconds(asked.wait.into());
     let mut reply = match hub.request(asked.request, until).await? {
         Answer::Reply(m) => m.body,

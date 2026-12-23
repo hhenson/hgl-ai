@@ -24,6 +24,10 @@ pub(super) struct Closing {
     // The event whose delivery finished that.
     #[serde(default)]
     pub(super) replayed: u64,
+    // The newest end's place, and the PRs that were over by it. Another PR
+    // that is retired can still be open.
+    #[serde(default)]
+    gone: (u64, BTreeSet<u64>),
     end: Option<End>,
 }
 
@@ -42,9 +46,11 @@ struct End {
     recipients: Vec<Recipient>,
     // Binds asked before the end, with no known outcome.
     binds: Vec<Asked>,
-    // A send-back or a repeated review request whose note may be out with no
-    // decision that names it.
+    // A send-back whose note may be out with no decision that names it.
     told: Option<routing::Order>,
+    // The same of a contract read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read: Option<Box<routing::Order>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +226,12 @@ impl Closing {
         pr.is_some_and(|n| self.retired.contains(&n))
     }
 
+    /// Whether this PR is over by an end that state, folded through this
+    /// place, does not show yet. A PR opened again since has a later place.
+    pub(super) fn released(&self, pr: u64, folded: u64) -> bool {
+        folded < self.gone.0 && self.gone.1.contains(&pr)
+    }
+
     /// Ended with no landing, which the lander's record can still correct.
     pub(super) fn unlanded(&self) -> bool {
         self.end.as_ref().is_some_and(|e| e.landing.is_none())
@@ -288,6 +300,7 @@ impl Row {
         }
         next.review.issue_state = self.review.issue_state;
         next.closing.retired = std::mem::take(&mut self.closing.retired);
+        next.closing.gone = std::mem::take(&mut self.closing.gone);
         next.closing.started = next.review.issue_state.opened;
         next.closing.replay = Some(next.closing.started);
         *self = next;
@@ -357,6 +370,7 @@ impl Journal {
             binds.push(Asked::new((step.request(), step.decision_event())));
         }
         binds.extend(row.routing.asked(&task).map(Asked::new));
+        let landed = landing.is_some();
         let pr = landing.as_ref().and_then(|l| l.pr);
         // The land step stays, marked with how its change ended.
         let mut land = row.routing.land.take();
@@ -371,11 +385,8 @@ impl Journal {
             decided: false,
             recipients: Vec::new(),
             binds,
-            told: row
-                .routing
-                .told()
-                .or_else(|| row.stepped.as_ref()?.open_review())
-                .cloned(),
+            told: row.routing.told().cloned(),
+            read: row.routing.untold_read().cloned().map(Box::new),
         };
         for (key, doc) in keyed(hub, SEATS).await? {
             if let Some(seat) = in_force(&key, &doc, &task)? {
@@ -390,21 +401,29 @@ impl Journal {
         }
         self.reservations.retain(|(w, _)| w.task != task);
         self.reserved_asks.retain(|r| r.worker.task != task);
-        row.closing.retired.extend(pr);
-        // Opened again after a landing that came late: a PR from after that
-        // is of the next lifetime.
-        let opened = Some(row.review.issue_state.opened).filter(|&at| at > trigger);
-        let old = row.review.first_before(opened.unwrap_or(u64::MAX));
+        // A landing can be folded late. A PR from after it is of the next
+        // lifetime, as if the landing had come first. A closure waits until
+        // every PR is over.
+        let before = if landed { trigger } else { u64::MAX };
+        let old: BTreeSet<_> = row.review.first_before(before).chain(pr).collect();
+        let gone = if landed {
+            pr.into_iter().collect()
+        } else {
+            old.clone()
+        };
+        row.closing.gone = (trigger.max(by), gone);
         row.closing.retired.extend(old);
         row.closing.end = Some(end);
         row.review.close(by);
-        row.routing = Default::default();
+        *row.routing = Default::default();
         row.routing.land = land;
         row.refusals = Default::default();
         row.proofs = Default::default();
         row.ended_asks.clear();
         row.pending = None;
         row.deferred = None;
+        row.awaits = None;
+        row.short = None;
         row.work = Work {
             ended: true,
             prior: std::mem::take(&mut row.work.prior),
@@ -437,6 +456,7 @@ impl Journal {
             land.ended(trigger, Some(&landing));
         }
         (end.trigger, end.by) = (trigger, by);
+        row.closing.gone = (trigger.max(by), landing.pr.into_iter().collect());
         end.landing = Some(landing);
         end.decided = false;
         Ok(())
@@ -456,6 +476,10 @@ impl Dispatch {
         self.hand_back(hub, j, rev).await?;
         if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.told.take()) {
             self.record_told(hub, &j.row.task, &order).await?;
+            *rev = j.save(hub, Some(*rev)).await?;
+        }
+        if let Some(order) = j.row.closing.end.as_mut().and_then(|e| e.read.take()) {
+            Box::pin(self.record_told(hub, &j.row.task, &order)).await?;
             *rev = j.save(hub, Some(*rev)).await?;
         }
         self.notify(hub, j, rev).await?;
