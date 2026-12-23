@@ -6,6 +6,9 @@ drawn [below](#seats-and-workers), with the two levels of a task's state, the ha
 and the layers of context. The fleet seen by task: asked by the owner, 2026-12-19
 (hgl-ai#2449), and drawn [there](#the-fleet-seen-by-task) too. What the decisions left open is read on the
 [README](README.md#workers-in-place-of-standing-seats).
+**Proposed, 2026-12-23:** what this page says of the **deputy**, the role that answers the
+owner in the chat, and of unit **owner** carrying out an act ([page 9](9-chat.md),
+hgl-ai#3857).
 
 v3 starts from [`design/`](../README.md). The picture below is the system diagram of
 `design/3-architecture.md` drawn again. Its thirteen boxes of ours are all here, each as a
@@ -166,7 +169,7 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **scheduler** | Says when each timed job is due, by a tick. It does none of the work. | Ticks. | Hub host. |
 | **watcher** | Looks for what is stuck and says so. | Stalls. | Hub host. |
 | **usage** | Counts what each account has left and what work costs, by task, model, account and host. | The usage record. | Hub host. |
-| **owner** | Holds the owner's words: questions, answers and threads. | Threads and answers. | Hub host. |
+| **owner** | Holds the owner's words: questions, answers and threads. Has done what they allow, by one table (proposed). | Threads and answers. Decisions, and what became of each proposal (proposed). | Hub host. |
 | **notifier** | Tells the owner what happened: what is urgent at once, the rest in a digest and a report. | What was sent, and whether it arrived. | Hub host. |
 | **console** | Shows the fleet to the owner and takes the owner's input, on the web. | Nothing: it reads documents and sends requests. | Hub host. |
 | **slack** | The same, in Slack. | Nothing. | Hub host. |
@@ -182,8 +185,8 @@ That is the whole build-time graph. Its depth is two, for every unit.
 | **release** | Keeps the public face on GitHub: a release goes out, and what the public opens there comes in. | The public face. The release list. | Hub host. |
 | **cli** | Is the one command, `hgl-ai`. It hands each command group to the unit that owns it. | Nothing. | Every host. |
 
-The controller, triage, architect, designer, implementor, reviewer, debugger and test
-writer are roles that **roles** runs in a seat. They are not units. The coordinator is a
+The controller, triage, architect, designer, deputy, implementor, reviewer, debugger and
+test writer are roles that **roles** runs in a seat. They are not units. The coordinator is a
 unit and uses no model. The pin updater of `design/` is a role as well, one that runs no
 model: its change goes through the gate like any other.
 
@@ -202,16 +205,23 @@ two kinds of seat.
 
 | | A control seat | A worker |
 | --- | --- | --- |
-| Its role | Controller, triage, architect or designer. | Implementor, reviewer, debugger or test writer. |
+| Its role | Controller, triage, architect, designer or deputy. | Implementor, reviewer, debugger or test writer. |
 | It is there | Always. | From the step that first needs it until its task is over. |
-| Its name | Its own, which it keeps: the controller, triage, the architect, the designer. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
-| Its account, model and host | A row of the rules document names the account and the model. The host is the account's. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
-| Its state | A session for each topic that it works on, and for a topic that changes files that task's tree ([below](#context-in-layers)). | Of two levels: the task's, which the tree is, and the model's, which the session is ([below](#the-two-levels-of-state)). Both stay in place while the task is open, and both are cleared with it. |
+| Its name | Its own, which it keeps: the controller, triage, the architect, the designer, the deputy. | Its role and its task: `impl-hgl-ai#2734`, `review-hgl-ai#2734`, `review-final-hgl-ai#2734`. |
+| Its account, model and host | A row of the rules document names the account and the model. The host is the account's. The deputy's row is a menu of models, each with its accounts in order: the owner picks the model, for a message or a thread. | Chosen by the coordinator for that task, from the rules and from what each account has left. |
+| Its state | A session for each topic that it works on, and for a topic that changes files that task's tree ([below](#context-in-layers)). The deputy keeps none. | Of two levels: the task's, which the tree is, and the model's, which the session is ([below](#the-two-levels-of-state)). Both stay in place while the task is open, and both are cleared with it. |
 
 The designer is a control role of its own, with a layer of its own
 ([below](#context-in-layers)). It states no sign-off: that is the architect's, so no seat
 signs off its own change. The operator keeps its name as well. It is not a seat: it is the
 owner's local session, which types `hgl-ai` and is served by no bridge.
+
+The **deputy** is the operator's peer, and a seat: it answers the owner in the chat, with the
+operator's view of the whole. It reads much and changes nothing itself. What it wants done it
+proposes, and unit **owner** has it done at once, on the owner's tap or never, as a table in
+the rules says. It has a section of its own in the rules and no row among the control seats,
+and a hold on all seats leaves it out unless the hold names it, as with the controller
+([page 9](9-chat.md#the-deputy)).
 
 1. **A worker is named by its task.** `impl-`, `review-` and `review-final-` are the
    owner's names, and so are `debug-<repo>#N` for a debugger and `test-<repo>#N` for a
@@ -463,6 +473,17 @@ task has less to find out again.
 8. **A layer is kept fresh.** A line names the record that it rests on, by rule id or by
    issue. A ruling that changes is followed by a change to the lines that name it. A
    session that started under an older version is given the change with its next turn.
+9. **The deputy keeps no session.** A chat has no work in progress: its state is its thread.
+   So each turn of the deputy starts from the base, as the turn of a `distil` note does, then
+   takes the thread's record from the turn request, and its session is forgotten when the turn
+   ends. It has no topic, no handoff record and no handover. So the owner can pick another
+   model for any message, and a restart loses nothing.
+
+**Open with the owner** (hgl-ai#3857, comment 142802). The core holds the owner's preferences,
+and a role's layer those for that role (decision 13). The chat proposes that both move to
+`ways`, lines in the rules document that the owner sees on one page and corrects himself. They
+would load after the three base layers and before the topic, at a named revision, and the layers
+would point to them. Until the owner has answered, the table above holds.
 
 **In the pool.** A base layer is bound to no task, no worker, no account and no model.
 It needs no place on a host and counts against nothing: the role reads it from its
@@ -605,7 +626,8 @@ until it is back.
 - The established tools: NATS JetStream, Forgejo, git, systemd and launchd, the vendors'
   agent CLIs.
 - The roles, and the commands the agents and the operator type. `hgl-ai note send` stays
-  `hgl-ai note send`. The control seats keep their names.
+  `hgl-ai note send`. The control seats keep their names. One role is added, the deputy
+  (proposed).
 
 ## What changes, against today's code
 

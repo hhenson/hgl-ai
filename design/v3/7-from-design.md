@@ -2,6 +2,8 @@
 
 Status: agreed by the owner, 2026-12-18. The owner's decision of 2026-12-19 on workers
 (hgl-ai#2445) is written in: one more matter, and nine more features drawn again in part.
+What the chat would change is proposed, and stands [apart](#the-chat-proposed): no count on
+this page has it.
 
 The owner, 2026-12-18: "the existing design is a good starting point, though we still have
 not converged on that". So v3 starts from `design/`, not from the code. This page reads
@@ -381,6 +383,34 @@ Why: a hold or a cap must change in one step, also when the forge is slow or dow
 up: for that moment the hub holds a rule that the forge does not. The rest of owner
 channel 6 holds: an owner's answer is recorded once, in the owner's words, and is not
 asked again.
+
+## The chat, proposed
+
+[Page 9](9-chat.md) adds the deputy, a role that answers the owner, and the gate in unit
+**owner** that has done what the owner allows (hgl-ai#3857). It would be the tenth matter, and
+draws again two more features, each in part. With it 101 of the 133 are kept and 32 are drawn
+again.
+
+| `design/` | With the chat | Why |
+| --- | --- | --- |
+| Owner channel 4: "Slack equals the console." | The owner still answers, talks and closes a thread in either, and both show the same threads. A proposal that changes something is accepted on the page only. | Slack has no passkey, so a tap there does not prove who tapped. |
+| Owner channel 8: "Any other reaches the controller." | Any other conversation reaches the deputy. One about design still reaches the architect or a designer, and is answered in the same thread. | The owner's choice of 2026-12-23: a peer of the operator answers. |
+
+What holds, and how:
+
+- **Only the owner channel carries the owner's words.** A tap is a word of the owner. An act
+  that the table lets through at once is marked as the deputy's, never as the owner's.
+- **A decision reaches the record** (owner channel 6). It is written once on its issue, in the
+  owner's own words. The line that the deputy made of them stands apart, marked.
+- **Relays, does not decide** (owner channel 12). The deputy answers no question that is the
+  owner's.
+- **An agent holds no credential** and nothing that can move `main`. The deputy cannot even
+  ask for a landing: **owner** asks for it, after the tap, and the lander's gate is the same.
+- **Nothing that decides a matter lives only on the hub.** A decision with no issue goes to the
+  one issue that a row of the rules names.
+- **What is urgent goes out at once** (owner channel 3 and 16), until the owner sets an event to
+  the stage `instead`. That event then waits some minutes for the deputy. A question that
+  blocks work never waits.
 
 ## What this pass changed in v3
 

@@ -55,7 +55,7 @@ The owner asked for this on 2026-12-18:
 1. [The current structure, measured](1-baseline.md). The baseline.
 2. [The target architecture](2-architecture.md). The rules of v3, the diagram, the units.
 3. [The boundary contracts](3-contracts.md). One card for each unit.
-4. [The key workflows](4-workflows.md). Fourteen sequence diagrams.
+4. [The key workflows](4-workflows.md). Fifteen sequence diagrams, the last one proposed.
 5. [The build and change unit](5-build-and-change.md). How a unit builds alone and how a
    feature is split.
 6. [The implementation language](6-language.md). Rust, decided.
@@ -65,7 +65,8 @@ The owner asked for this on 2026-12-18:
    agreement. The owner decided its four choices on 2026-12-18 (hgl-ai#2413), and the
    architect read the rest (hgl-ai#2417).
 9. [The chat with the system](9-chat.md). Proposed: the owner has answered its choices but
-   one, and the architect has agreed its four (hgl-ai#3857).
+   one, and the architect has agreed the page (hgl-ai#3857). What it changes on pages 2, 3, 4
+   and 7 is marked as proposed there.
 
 ## Against the owner's standing priorities
 

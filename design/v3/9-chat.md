@@ -2,10 +2,10 @@
 
 **Status: proposed, 2026-12-23.** The owner has answered five choices, set the goal and
 settled the two questions on search (hgl-ai#3857, comments 142553, 142555 and 142653). The
-architect has agreed the four choices that this page put to him (hgl-ai#3900, comment
-142659), and his corrections are in. One point waits for the owner: that his preferences
-move out of the core layer ([below](#what-it-remembers)). Pages 2 to 4 and 7 are not changed
-yet ([below](#what-this-changes-on-the-other-pages)).
+architect has agreed the page (hgl-ai#3900, comments 142659 and 142861), and the corrections
+are in. One point waits for the owner: that his preferences move out of the core layer
+([below](#what-it-remembers)). What changes on pages 2, 3, 4 and 7 is written there and
+marked as proposed ([below](#on-the-other-pages)).
 
 The owner, 2026-12-23: "ultimately a clean interface to chat with the system", and "If we
 could get the interface to a high enough quality it would become the operator."
@@ -78,9 +78,11 @@ sequenceDiagram
   with the controller.
 - **Its name** is `deputy`, since `operator` is the terminal's identity on the hub and stays
   so while both exist. On the page it is "System".
-- **It reads** every document that the console reads, the threads (`req.owner.find`), the
-  logs of builds and tests, the text of the issues (`req.forge.find`, new), and the
-  repositories at `main`, without write.
+- **It reads** every document that the console reads, the threads with their older messages
+  (`req.owner.find`), the logs of builds and tests, the text of the issues
+  (`req.forge.find`, new), and the repositories at `main`, without write. A bridge gives a
+  role fewer documents than the console reads, so its list grows for the deputy
+  ([page 3](3-contracts.md#bridge)).
 - **It writes** a message in a thread, a proposal, and a note to the architect or a
   designer. It holds no credential. The bridge lets every role write to the forge and ask for
   a build or a test (`note_send.rs`): for the deputy it refuses all three, and the run gets no
@@ -96,7 +98,7 @@ sequenceDiagram
 **No session is kept.** Each message starts a turn from the base layers, as a `distil` note
 does today (page 2, context in layers). The turn request carries the thread's record: its
 newest messages (at most 50, and 256 KiB in all), what is left out, and all its decisions.
-The deputy fetches older messages when it needs them.
+The deputy fetches older messages with `req.owner.find` when it needs them.
 
 - Facts are read again for each answer, so an old "two builds are running" is not repeated.
 - A model can change with each message, with no handover.
@@ -125,9 +127,10 @@ The deputy's command `hgl-ai act ...` checks the act in its turn and publishes
 | --- | --- | --- | --- |
 | File a task, or add words to one | `req.forge.write` | at once, 20 a day | tap |
 | Pass a question to the architect or a designer | a note | at once | at once |
-| Record a decision of the owner in one line | none: the thread | at once, shown for correction | never |
+| Record a decision of the owner in one line | none: the thread, then its issue | at once, shown for correction | never |
 | Set a priority | `req.forge.write` | tap | tap |
-| Change a rule or a hold, keep a way of working | `req.rules.set` | tap | tap |
+| Change a rule or a hold | `req.rules.set` | tap | tap |
+| Keep a way of working, or change one | `req.rules.set` | tap, always | tap, always |
 | Build or test again, end a run | `req.builder.again`, `req.tester.again`, `req.bridge.run` | tap | tap |
 | Land | `req.lander.land` | tap | tap |
 | Deploy | `req.deploy.roll` | tap | tap |
@@ -137,19 +140,27 @@ The figures are settings.
 
 **A filed task does not start by itself.** It carries neither `ready` nor `priority`, and no
 label that lowers its risk. Its text says that the deputy wrote it, and links the thread. The
-forge adaptor checks that unit **owner** asks for no other kind of write.
+forge adaptor checks what unit **owner** asks for. It takes a new issue without such a label,
+a comment, and `priority` set on an issue or taken off. It refuses everything else, `ready`
+and each label that lowers a risk among them.
 
 **Which column holds is never the model's word.** Unit **owner** takes a proposal only from
-the bridge of the deputy's host, sent for that role. It finds the note that started the turn
-in its own record. If that note carries the owner's words, "the owner asked" holds; in every
-other case, "on its own".
+the bridge of the deputy's host, sent for that role. The bridge writes into the proposal the
+id of the note that started the turn, and refuses a proposal in which the role wrote one
+itself. Unit **owner** looks the note up in its own record. If the note carries the owner's
+words, "the owner asked" holds; in every other case, "on its own".
 
 **Fixed in code, and in no table:**
 - An act with no row is never done.
 - A change of the table itself always waits for a tap, with a new touch of the passkey.
+- Some keys always wait for a tap, also when the owner lets the deputy change rules at once:
+  `deputy`, `ways`, `wakes`, and every key that the rules keep from the controller today, such
+  as `review` or the host of an account. Without this the deputy could raise its own limit for
+  a day, or write a line that every later turn loads.
 - `powers`, `deputy`, `ways` and `wakes` are set by unit **owner** and the operator only. Each
   gets its row in the rules' list of who may set what, in the change that adds it. Without
-  one, the controller could set it.
+  one, the controller could set it. The same change has **rules** know the sender `owner` as
+  the owner's channel, as it knows `console` and `slack` today.
 - The root-owned landing settings stay out of reach, as for every unit.
 
 **How a proposal is carried out**
@@ -206,8 +217,13 @@ them, since most cannot be found out later.
 | `links`, `unknown`, `model`, on a message | The deputy's turn. | Links; which model said it |
 
 - **A decision is also written on its issue,** by the forge adaptor from unit **owner**'s
-  event, as page 3 has it. That is not built yet (hgl-ai#2397). One without an issue goes to
-  the one issue that a row of the rules names. So no decision is only on the hub.
+  event (`evt.owner.decided`, new). No answer is written there yet either (hgl-ai#2397).
+  One without an issue goes to the one issue that a row of the rules names. So no decision is
+  only on the hub.
+- **The comment shows whose words it holds.** It quotes the owner's own message with its link.
+  The line that the deputy made of it stands apart, marked as the deputy's, since agents act
+  on what an issue says and the owner may not have read the line yet. When he corrects or
+  strikes it, that is written there too.
 - **`doc.state.day.<date>`** keeps one line for each release, landing, deploy and changed
   rule. Unit **state** writes it, since it reads those events already. They are gone after 14
   days, and a task's timeline goes too. So `rebuild` leaves an older day as it is. A
@@ -230,7 +246,10 @@ the newest first.
 
 **One request, `req.owner.find`,** and the command `hgl-ai thread find`. It takes words,
 from, to, around, projects, changes, decided and via. It gives threads with the places of
-their hits, and lines of the day, which unit **owner** reads from **state**'s documents.
+their hits, and lines of the day, which unit **owner** reads from **state**'s documents. A
+second form takes a thread and a place in it, and gives the messages around that place, whole
+and also the older ones, which the thread's record leaves out. The page opens a hit with it,
+and the deputy reads back with it.
 
 **No search engine.** Unit **owner** holds the texts in memory, reads them at its start and
 follows its own writes. v2 has 300 threads since 28 November, under 1 MB. A plain scan of
@@ -247,7 +266,8 @@ owner decided (comment 142653):
    without the operator's progress updates ([below](#the-owners-words-in-the-terminal)).
 2. **The old decisions come in once:** v2's threads as they are, under their ids, and one
    pass of a model over the comments that quote the owner, each decision with its link. He
-   can strike out a wrong one.
+   can strike out a wrong one. They stay in the threads: each is on its issue already, and is
+   not written there again.
 
 **The issues** are searched by `req.forge.find`. The forge's own search does not serve: for
 "passkey" it gave a full page of 50 issues, and the first of them does not have the word.
@@ -276,30 +296,35 @@ message in it sends no note, so it starts no turn.
 | In the terminal | In the thread of the day |
 | --- | --- |
 | The owner types a message | His words |
-| He types around a long paste | The typed words, with "pasted text, left out" in its place |
-| A message with a short paste, or one that may not be typed | One line: a message was left out, and when |
+| He types around a paste, short or long | The typed words, with "pasted text, left out" in its place |
+| A message in which nothing is known to be typed | One line: a message was left out, and when |
 | He answers a question that the session asks in a form | The question and his choice |
 | The operator's last text, in a turn that his words began | The text |
 | Its text between two steps, and a turn that something else began, such as a finished build | Nothing: these are the progress updates |
 | An answer, a question or a decision in such a turn | The operator enters it by command |
 
 **How pasted text is told from typed text.** Tried on 23 December with Claude Code 2.1.354,
-in a scratch session.
+in scratch sessions.
 - **A hook cannot do it.** The program marks a paste only above 800 characters or three
   lines. A pasted sign-in code reaches the hook exactly as if it was typed.
-- **A mod can,** an extension that runs inside the session. It sees each key, and a paste
-  comes without keys. So a message goes in only if each of its characters came as a key, in
-  the order of the text. A marked paste is cut out first.
-- **Where it erred, words were left out:** a message corrected in its middle, or taken again
-  from the history. Dictated words should be left out too, since no key brings them. One
-  paste did pass: the same characters had been typed and deleted just before.
+- **A mod can,** an extension that runs inside the session. The event `prompt.edit` gives it
+  each edit of the input box: the place, the text, and the key, if one key made the edit. A
+  paste has none. So the mod knows of each character whether a key brought it, and only those
+  go in.
+- **14 cases, all as expected.** Kept: a message corrected in its middle, an undo, a line
+  break, an accented letter. Cut out: a short and a long paste, one inside a word, one whose
+  characters had been typed and deleted just before, and one from a terminal that does not
+  mark a paste.
+- **Where it errs, words are left out:** keys that arrive in one bundle, as over a slow line;
+  a text taken again from the history, or cut and put back. Dictated words too, by the types
+  of the program: not tried. The mod counts these, so that we see if it is too much.
 
 **What limits it**
-- The keys of a message stay in memory until it is sent, and are written nowhere.
+- What the mod knows of a message stays in memory until it is sent, and is written nowhere.
 - What goes in passes the redaction that **roles** has. That is the second guard.
 - It works in a terminal only. In another app every message is left out.
-- The owner's own terminal has not been tried, and one that sends a paste as single keys
-  would defeat it. So it is checked there first, and records nothing before that.
+- The owner's own terminal has not been tried, and one that sends a paste slowly, as single
+  keys, would defeat it. So it is checked there first, and records nothing before that.
 
 ## What wakes it, later
 
@@ -358,7 +383,8 @@ deputy must be able to.
 
 - **An act with a card measures itself.** When the last 20 cards of an act were all taken
   unchanged, and none was undone within a week, the page offers beside that row: "Let it do
-  this by itself?" The owner taps, or not. One bad act, and a tap takes it back.
+  this by itself?" The owner taps, or not. One bad act, and a tap takes it back. What always
+  waits for a tap is never offered.
 - **What has no card,** answers and escalations, runs side by side for two weeks. The deputy
   gets the words and events that the terminal gets, and writes what it would have said or
   done, marked as a trial. The owner sees only where the two differ, once a week, and taps
@@ -386,9 +412,10 @@ All these figures are settings, and are proposals until there are real ones.
 | --- | --- |
 | `owner/doc.owner.thread.v1` | The fields above, each optional |
 | `state/doc.state.day.v1` | New |
-| `owner/req.owner.find.v1` | New. Asked by console, slack, the operator's command line and a bridge for its roles |
+| `owner/req.owner.find.v1` | New, in two forms: a search; and a thread with a place in it, for the messages around it. Asked by console, slack, the operator's command line and a bridge for its roles |
+| `owner/evt.owner.decided.v1` | New: a decision, with the owner's message, the line and who wrote it, and what it replaces; or its correction. **forge adaptor** records it. An answer to a question keeps `evt.owner.answer` |
 | `owner/req.owner.answer.v1` | `model`, `via`; the passkey session and a new touch, from the page only; accept or decline a proposal; an act by a plain button; correct or strike a decision; a message for the record only, the owner's or the operator's, which sends no note |
-| `roles/evt.roles.proposed.v1` | New: the act, its request, its sentence |
+| `roles/evt.roles.proposed.v1` | New: the act, its request, its sentence, and the note that started the turn, which only the bridge writes |
 | `roles/evt.roles.question.v1` | On a message: `links`, `unknown`; a message may name a `c-` thread (hgl-ai#3867) |
 | `roles/note.said.v1`, `roles/note.wake.v1` | `model`; new |
 | `rules/doc.rules.v2` | New sections, each optional: `deputy` (its name, its models, its limits), `powers`, `ways`, `wakes` |
@@ -401,29 +428,34 @@ All these figures are settings, and are proposals until there are real ones.
 Each line is one or more changes of one unit, and `main` works after each. The sign-in and
 the question cards are under way (hgl-ai#3825, point 8) and come first.
 
-1. **contracts, owner, state:** the new fields of a thread, the lines of a day, `find`.
+1. **contracts, owner, state:** the new fields of a thread with its event for a decision, the
+   lines of a day, `find`.
    Before the list of threads is built.
 2. **console:** the list of threads with its search.
-3. **contracts, bridge, roles:** the deputy in the lists of roles, and the three requests
-   that the bridge refuses it. Then its turn for a thread, with the model of the message
-   (with hgl-ai#3867).
+3. **contracts, bridge, roles:** the deputy in the lists of roles, the three requests that
+   the bridge refuses it, and the further documents that the bridge reads for it. Then its
+   turn for a thread, with the model of the message (with hgl-ai#3867).
 4. **console:** the chat, with the menu of models. It answers, and changes nothing yet.
-5. **contracts, rules, forge adaptor, owner, roles:** the table and the gate.
+5. **contracts, rules, forge adaptor, owner, bridge, roles:** the table and the gate, with
+   the note's id in a proposal, and **owner** as a sender that **rules** knows.
 6. **console:** the card with its tap. **This is the first version.**
 7. The terminal's words, first checked in the owner's terminal, and the old decisions. Both
    need step 1 only, so they can come earlier. Then `req.forge.find`.
 8. `ways` and their page, if the owner agrees. Then `wakes`, stage by stage. Then the acts,
    one at a time.
 
-## What this changes on the other pages
+## On the other pages
 
-- **Page 2:** the deputy among the control seats; a rule that its turns keep no session,
-  beside the one for `distil`; and, if the owner agrees, the owner's preferences move from
-  the core and the role layer to `ways`.
-- **Page 3:** the cards **owner** (the gate, `find`), **state** (the days), **console and
-  slack**, **roles**, **bridge** (picks the account of a deputy's turn from its row, and what
-  it refuses the deputy), **notifier** (`wake`), **forge adaptor** (`find`, and the writes
-  that unit **owner** may ask for), and "Who may ask what".
-- **Page 4:** the workflow drawn above.
-- **Page 7:** "Only the owner channel carries the owner's words" stays. A tap is a word of
-  the owner, and an act by table is marked as the deputy's, never as his.
+Each of them says at its top that this part is proposed. A card of page 3 has it in a row of
+its own, "With the chat".
+
+- **[Page 2](2-architecture.md#seats-and-workers):** the deputy among the control seats; the
+  rule that its turns keep no session; where **owner**'s job grows. The move of the owner's
+  preferences to `ways` is marked there as open.
+- **[Page 3](3-contracts.md#owner):** the cards **rules**, **state**, **forge adaptor**,
+  **owner**, **notifier**, **console and slack**, **bridge** and **roles**, and "Who may ask
+  what".
+- **[Page 4](4-workflows.md#15-the-owner-asks-in-the-chat):** workflow 15, and the owner's way
+  into workflow 8.
+- **[Page 7](7-from-design.md#the-chat-proposed):** the two features of `design/` that the chat
+  draws again, and the lines that hold.
