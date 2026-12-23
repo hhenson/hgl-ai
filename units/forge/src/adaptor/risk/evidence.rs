@@ -106,8 +106,7 @@ fn last_of(rows: &[Value]) -> Option<u64> {
 /// over only where a second read has it in the same places. If not, the rows of
 /// both reads come back.
 async fn timeline_opt(repo: &ForgejoForge, api: &str) -> Result<Option<(Vec<Value>, Doubt)>> {
-    let path = format!("{api}/timeline");
-    let list = async || repo.list_opt("issue timeline", &path).await;
+    let list = async || repo.timeline_opt(api).await;
     let nulls = |rows: &[Value]| {
         let rows = rows.iter().enumerate();
         rows.filter(|(_, row)| row.is_null())

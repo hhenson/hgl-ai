@@ -465,16 +465,9 @@ impl Target<'_> {
         Err(Error::PageLimit(WHAT.into()))
     }
 
-    // Page zero asks for the whole timeline, as in `sync.rs`.
     async fn timeline(&self, number: u64) -> std::result::Result<Vec<Value>, Stop> {
-        const WHAT: &str = "issue timeline";
-        let path = format!("{}/issues/{number}/timeline?page=0", self.api()?);
-        let rows = self.repo.get(WHAT, &path, MAX_LIST).await;
-        match rows.map_err(unread)? {
-            Value::Array(rows) => Ok(rows),
-            Value::Null => Ok(Vec::new()),
-            _ => Err(unread(resp(WHAT, "not a list"))),
-        }
+        let issue = format!("{}/issues/{number}", self.api()?);
+        self.repo.timeline(&issue).await.map_err(unread)
     }
 
     /// The last record in the issue's timeline, and whether it has this account's own of

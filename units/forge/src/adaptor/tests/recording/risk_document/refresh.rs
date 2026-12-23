@@ -171,8 +171,7 @@ async fn the_last_complete_result_outlives_failures_and_restarts() {
     let mut rig = Rig::new().await;
     let whole = rig.read().await;
     assert_eq!(whole["complete"], true);
-    rig.world(|w| w.down = vec!["issues/41/timeline?limit=50&page=2"]);
-    rig.world(|w| w.item(41).timeline.extend([closes(1), closes(2)]));
+    rig.world(|w| w.down = vec!["issues/41/timeline?page=0"]);
     rig.world(|w| w.edit("closes #12", LATER));
     // The history of 12 is short: break the labels of the task in its place.
     rig.world(|w| w.down.push("issues/12/labels"));

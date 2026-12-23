@@ -410,8 +410,8 @@ pub(super) async fn left_open(
     let Some(landed) = ingress.landings.last(&repo.repo, issue) else {
         return Ok(false);
     };
-    let path = format!("{}/issues/{issue}/timeline", repo.repo_api(&repo.repo)?);
-    for row in repo.list("issue timeline", &path).await? {
+    let path = format!("{}/issues/{issue}", repo.repo_api(&repo.repo)?);
+    for row in repo.timeline(&path).await? {
         if row["type"] == "reopen" {
             let at = sync::date(&row["created_at"]);
             let at = at.ok_or_else(|| crate::invalid("a reopening has no time"))?;

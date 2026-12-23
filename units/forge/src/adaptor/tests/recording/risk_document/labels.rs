@@ -98,7 +98,7 @@ async fn a_set_that_is_empty_is_told_from_one_that_is_not_known() {
     assert_eq!(empty["read"]["complete"], true);
     for (path, body) in [
         ("issues/40/comments?limit=50", ""),
-        ("issues/41/timeline?limit=50", "closes #41"),
+        ("issues/41/timeline?page=0", "closes #41"),
     ] {
         rig.world(|w| {
             w.down = vec![path];
@@ -261,12 +261,36 @@ async fn a_label_added_again_is_the_latest_transition() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_label_change_after_many_records_is_seen() {
+    // With the reference and the change: one page, one more, and more than two.
+    for before in [48, 49, 110] {
+        let mut world = World::new();
+        let item = world.item(41);
+        item.labels = vec!["risk-high".into()];
+        item.timeline.extend(remarks(401..401 + before));
+        item.timeline
+            .push(event(900, true, "risk-high", DATE, dev()));
+        let rig = Rig::unbound(world).await.restarted().await;
+        let read = rig.read().await;
+        let transitions = &subject(&read, HERE, 41)["transitions"];
+        assert_eq!(transitions["state"], "known", "{before}: {read:#}");
+        assert_eq!(transitions["last"], 900, "{before}");
+        let last = &transitions["latest"][0];
+        assert_eq!(
+            (&last["label"], &last["action"], &last["id"]),
+            (&json!("risk-high"), &json!("added"), &json!(900)),
+            "{before}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_history_that_is_not_whole_is_unknown_and_never_empty() {
     type Break = fn(&mut World);
     let cases: [(&str, Break); 7] = [
-        ("a page is missing", |w| {
-            w.item(12).timeline.extend([closes(1), closes(2)]);
-            w.down = vec!["issues/12/timeline?limit=50&page=2"];
+        ("the forge cuts it", |w| {
+            w.item(12).timeline.extend(remarks(401..461));
+            w.cut = Some(50);
         }),
         ("a label that was deleted", |w| {
             let mut row = event(301, false, "x", DATE, owner());
@@ -417,7 +441,7 @@ async fn a_null_row_from_the_first_read_on_does_not_count_for_the_last_id() {
 
 #[tokio::test(start_paused = true)]
 async fn a_null_row_that_a_second_read_does_not_confirm_makes_the_history_unknown() {
-    const PAGE: &str = "issues/12/timeline?limit=50";
+    const PAGE: &str = "issues/12/timeline?page=0";
     // The second read shows a record of a label there, or fails.
     for shows in [true, false] {
         let mut world = World::new();
@@ -471,7 +495,7 @@ async fn a_null_row_in_both_reads_leaves_the_closing_references_known() {
 
 #[tokio::test(start_paused = true)]
 async fn a_closing_reference_that_fails_to_load_once_makes_the_set_unknown() {
-    const PAGE: &str = "issues/41/timeline?limit=50";
+    const PAGE: &str = "issues/41/timeline?page=0";
     // The second read shows the reference, or fails.
     for shows in [true, false] {
         let mut world = World::new();
