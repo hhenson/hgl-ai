@@ -181,12 +181,73 @@ async fn an_agent_that_never_ends_for_the_new_one_rolls_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_roll_that_ends_broken_leaves_no_marker() {
-    let (f, running, p, mut local) = own().await;
+async fn a_broken_roll_keeps_its_way_back_until_the_order_is_ended() {
+    let (f, mut running, p, mut local) = own().await;
+    let flight = p.flight.as_ref().unwrap().id().to_owned();
+    // The new program fails its check, and the helper cannot roll back.
     (local.fail, local.broken) = (true, true);
     f.apply(&p, &local).await.unwrap();
     assert_eq!(unit(&f).await["state"], "broken");
+    assert_eq!(noted(&f).as_deref(), Some(STAMP));
+    // The old agent ends for the new program, which does not start.
+    assert!(back(&f, &local));
+    assert!(!back(&f, &local), "once");
+    f.apply(&p, &local).await.unwrap();
+    assert_eq!(unit(&f).await["state"], "broken");
+
+    ends::asked(&f, &mut running, "e1", &flight).await;
+    let p = f.tick().await;
+    // While the marker cannot go, the request has no answer.
+    std::fs::remove_file(path(&f)).unwrap();
+    std::fs::create_dir(path(&f)).unwrap();
+    f.apply(&p, &local).await.unwrap();
+    let open = unit(&f).await;
+    assert_eq!(
+        (&open["state"], &open["repair"]),
+        (&json!("broken"), &Value::Null)
+    );
+    std::fs::remove_dir(path(&f)).unwrap();
+    std::fs::write(path(&f), STAMP).unwrap();
+    let ((), _) = tokio::join!(
+        async { f.apply(&p, &local).await.unwrap() },
+        f.answer("rules", "req.rules.set", json!({"changed":1}))
+    );
+    let ended = unit(&f).await;
+    assert_eq!(
+        (&ended["state"], &ended["installed"]),
+        (&json!("idle"), &json!(OLD))
+    );
+    assert_eq!(ended["failed_builds"], json!([DEPLOY_BUILD]));
     assert!(noted(&f).is_none());
+    running.stop().await.unwrap();
+}
+
+/// A report that says the roll is over, with the marker there: the next crash would
+/// put the version before back under it.
+#[tokio::test(start_paused = true)]
+async fn the_order_is_not_over_while_the_marker_cannot_go() {
+    let (f, running, p, mut local) = own().await;
+    f.apply(&p, &local).await.unwrap();
+    local.replaced = false;
+    // An unlink fails on a directory.
+    std::fs::remove_file(path(&f)).unwrap();
+    std::fs::create_dir(path(&f)).unwrap();
+    for _ in 0..2 {
+        f.apply(&p, &local).await.unwrap();
+        let open = unit(&f).await;
+        assert_eq!(
+            (&open["state"], &open["pending"]),
+            (&json!("verifying"), &Value::Null)
+        );
+        assert_ne!(open["completed"], json!(p.flight.as_ref().unwrap().id()));
+    }
+    std::fs::remove_dir(path(&f)).unwrap();
+    f.apply(&p, &local).await.unwrap();
+    let over = unit(&f).await;
+    assert_eq!(
+        (&over["state"], &over["installed"]),
+        (&json!("idle"), &json!(MAIN))
+    );
     running.stop().await.unwrap();
 }
 
@@ -231,7 +292,7 @@ async fn another_unit_has_no_marker_and_does_not_wait() {
 #[cfg(feature = "integration")]
 #[tokio::test(start_paused = true)]
 async fn an_agent_that_starts_keeps_the_marker_of_its_own_order_alone() {
-    for (state, kept) in [("idle", false), ("broken", false), ("verifying", true)] {
+    for (state, kept) in [("idle", false), ("broken", true), ("verifying", true)] {
         let (f, running, _, _) = own().await;
         let h = f.hub("deploy");
         let mut doc = h.doc_get(HOST).await.unwrap().unwrap();
