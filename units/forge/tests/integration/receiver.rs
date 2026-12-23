@@ -84,7 +84,15 @@ async fn start_hub() -> LaidOut {
     let layout = Layout::from_files(&files).unwrap();
     let hub = LaidOut::start(
         &layout,
-        &["receiver", "rules", "builder", "owner", "bridge.host-a"],
+        &[
+            "receiver",
+            "rules",
+            "builder",
+            "owner",
+            "bridge.host-a",
+            "forge",
+            "lander",
+        ],
     )
     .await;
     for (who, doc) in [("rules", RULES), ("builder", BUILD)] {

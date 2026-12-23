@@ -451,8 +451,8 @@ names another base repository, is not readable.
 A subject is one issue by its full repository name in lower case. The
 issue of the verified binding is the task. Closing issues are those whose
 timeline records this PR as closing them. A candidate that the forge
-answers with 404 is a mention. A comment with no `body` field makes the
-set unknown. `owner` is true only for the login and the verified account
+answers with 404 is a mention. A `PENDING` draft review names none. A
+comment with no `body` field makes the set unknown. `owner` is true only for the login and the verified account
 ID of the configured repository's owner, on every subject.
 
 The label history is `unknown`, never empty, if a page or a record of it
@@ -502,7 +502,10 @@ row of `seen` that does not fit is left out. `whole` is then false, and
 `seen.from` is the greatest `from` left out.
 
 `req.forge.refresh-risk` asks for a fresh attempt. It publishes no event.
-Answers are kept in `doc.forge.refreshed.*`. The document is deleted once
+The service goes on while the forge is read, and one attempt can answer
+several requests. Each answer is kept in `doc.forge.refreshed.<id>` until
+the request's `until`, and then removed. One that has no `until` is removed
+at the next start. The risk document is deleted once
 the PR is closed and the task's issue is closed or no task is bound.
 
 ```toml

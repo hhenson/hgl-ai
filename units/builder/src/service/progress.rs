@@ -3,14 +3,86 @@
 use super::*;
 use crate::build::StepStatus;
 
+/// The record of a pending build, while the build changes only what it states there.
+pub(super) struct Row<'a> {
+    pub(super) doc: &'a mut Doc,
+    /// The last write failed, so the hub may have it or not.
+    unsure: bool,
+}
+
+impl<'a> Row<'a> {
+    pub(super) fn of(doc: &'a mut Doc) -> Self {
+        Self { doc, unsure: false }
+    }
+}
+
+/// The build has left the queue, or ended there.
+pub(super) fn waits_no_more(r: &mut Value) {
+    let r = r.as_object_mut().unwrap();
+    r.remove("queue_position");
+    r.remove("reason");
+}
+
+/// A build stopped with no summary of its own. The steps that ran then did not end, and
+/// the count was of a plan that it did not finish.
+pub(super) fn cut_short(r: &mut Value) {
+    waits_no_more(r);
+    r.as_object_mut().unwrap().remove("total_steps");
+    let steps = r.get_mut("steps").and_then(Value::as_array_mut);
+    for step in steps.into_iter().flatten() {
+        if step["status"] == "running" {
+            step["status"] = "stopped".into();
+        }
+    }
+}
+
 impl Worker {
+    /// After a write that failed, read what the hub has. A successor's record is not ours.
+    pub(super) async fn settle(&self, h: &dyn Hub, row: &mut Row<'_>) -> Result<()> {
+        if row.unsure {
+            let now = h.doc_get(&row.doc.name).await?;
+            let now = now.context("lost build record")?;
+            self.check_owner(&now.value)?;
+            ensure!(pending(&now.value), "the build has ended");
+            *row.doc = now;
+            row.unsure = false;
+        }
+        Ok(())
+    }
+    /// State `change` in the record. Nothing acts on it, so a failed write ends no build:
+    /// `false`, and the next one says it.
+    pub(super) async fn state(
+        &self,
+        h: &dyn Hub,
+        row: &mut Row<'_>,
+        change: impl FnOnce(&mut Value),
+    ) -> bool {
+        let wrote = async {
+            self.settle(h, row).await?;
+            let mut next = row.doc.clone();
+            change(&mut next.value);
+            if next.value != row.doc.value {
+                row.unsure = true;
+                self.save(h, &mut next).await?;
+                *row.doc = next;
+                row.unsure = false;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = wrote.await {
+            tracing::warn!(name = %row.doc.name, %error, "could not state a build's progress");
+            return false;
+        }
+        true
+    }
     pub(super) async fn execute(
         &self,
         h: Bus,
-        r: &Value,
+        d: &mut Doc,
         job: Prepared,
         cancel: Cancel,
     ) -> Result<Summary> {
+        let r = &d.value;
         let lane = self.lane.clone();
         let usual = usual_ms(h.as_ref(), r).await?;
         let id = field(r, "id")?.to_owned();
@@ -20,7 +92,9 @@ impl Worker {
             .map(|issue| json!({"repo":r["repo"],"issue":issue}));
         let about = change(r);
         lane.remember_log(&id, &job.opts.log_dir)?;
+        let (worker, mut doc) = (self.clone(), d.clone());
         let run = move || {
+            let mut row = Row::of(&mut doc);
             let total = job.recipe.steps.len()
                 + usize::from(!job.recipe.steps.iter().any(|s| s.name == "pack"));
             let mut running = BTreeSet::new();
@@ -49,6 +123,13 @@ impl Worker {
                 }
                 running = now;
                 last_done = Some(done);
+                if !changes.is_empty() && !s.steps.is_empty() {
+                    let shown = crate::summary::portable(s);
+                    runtime.block_on(worker.state(h.as_ref(), &mut row, |r| {
+                        r["steps"] = json!(shown.steps);
+                        r["total_steps"] = json!(shown.total_steps);
+                    }));
+                }
                 for step in changes {
                     let mut fields = vec![json!({"name":"steps","value":done,"total":total})];
                     if let Some(step) = step {
@@ -72,9 +153,13 @@ impl Worker {
                     }
                 }
             };
-            lane.execute_job(&job, &cancel, &mut progress)
+            let result = lane.execute_job(&job, &cancel, &mut progress);
+            let settled = runtime.block_on(worker.settle(h.as_ref(), &mut row));
+            result.and_then(|s| settled.map(|()| (s, doc)))
         };
-        tokio::task::spawn_blocking(run).await?
+        let (summary, doc) = tokio::task::spawn_blocking(run).await??;
+        *d = doc;
+        Ok(summary)
     }
 }
 async fn usual_ms(h: &dyn Hub, r: &Value) -> Result<Option<u64>> {

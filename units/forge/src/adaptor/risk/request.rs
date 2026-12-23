@@ -1,13 +1,17 @@
 //! `req.forge.refresh-risk`: a fresh read for the coordinator or the lander. The hub
-//! holds who may send it. The answer is kept under the request's id.
+//! holds who may send it. The answer is kept under the request's id
+//! until its `until`.
 use super::{Answered, Ask, HUB, Visit};
 use crate::adaptor::{Ingress, read::backoff, read::transient_lookup};
 use crate::fact::{digest, exact_commit};
-use hgl_ai_kit::{Hub, HubError, Message, Reply};
+use hgl_ai_kit::{Hub, HubError, Message, Reply, Time};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 pub(in crate::adaptor) const REQUEST: &str = "req.forge.refresh-risk";
+/// The kept answers, by the request's id.
+pub(in crate::adaptor) const REFRESHED: &str = "doc.forge.refreshed.";
+const LATE: &str = "the forge was not read in time";
 
 // A changed request under the same id is another request.
 fn bound(msg: &Message) -> String {
@@ -48,17 +52,44 @@ fn wanted(ingress: &Ingress, msg: &Message) -> Result<Wanted, &'static str> {
     })
 }
 
+/// A request that the next attempt answers.
+pub(in crate::adaptor) struct Waiting {
+    key: String,
+    own: String,
+    until: Option<Time>,
+    receive: oneshot::Receiver<Answered>,
+}
+
+/// The answer. Where `Later` sends it, this is only what the kit is told: nobody
+/// gets that.
 pub(in crate::adaptor) async fn answer(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Reply {
-    let wanted = match wanted(ingress, msg) {
-        Ok(wanted) => wanted,
-        Err(why) => return Reply::refused(why),
+    if ingress.later.join(msg) {
+        return Reply::accepted();
+    }
+    let waiting = match take(ingress, hub, msg).await {
+        Ok(waiting) => waiting,
+        Err(reply) => return reply,
     };
-    let key = format!("doc.forge.refreshed.{}", msg.env.id);
+    match ingress.later.hold(msg, waiting) {
+        None => Reply::accepted(),
+        Some(waiting) => waiting.reply(ingress, hub).await,
+    }
+}
+
+// Ask for the attempt, or give the answer that is there already.
+async fn take(ingress: &Ingress, hub: &dyn Hub, msg: &Message) -> Result<Waiting, Reply> {
+    let wanted = wanted(ingress, msg).map_err(Reply::refused)?;
+    let key = format!("{REFRESHED}{}", msg.env.id);
     let own = bound(msg);
     match saved(hub, &key, &own).await {
         Ok(None) => (),
-        Ok(Some(reply)) => return reply,
-        Err(_) => return Reply::refused(HUB),
+        Ok(Some(reply)) => return Err(reply),
+        Err(_) => return Err(Reply::refused(HUB)),
+    }
+    let until = msg.env.until;
+    // Given again after its answer was removed, or after a stop.
+    if until.is_some_and(|until| until <= hub.clock().now()) {
+        return Err(Reply::refused(LATE));
     }
     let (send, receive) = oneshot::channel();
     ingress.risk.ask(
@@ -68,38 +99,62 @@ pub(in crate::adaptor) async fn answer(ingress: &Ingress, hub: &dyn Hub, msg: &M
             asker: Some((wanted.head, wanted.visit, send)),
         },
     );
-    let clock = hub.clock();
-    let late = async {
-        match msg.env.until {
-            Some(until) => clock.until(until).await,
-            None => std::future::pending().await,
-        }
-    };
-    let answered = tokio::select! {
-        biased;
-        answer = receive => answer.unwrap_or(Answered::Refused("the read was given up")),
-        () = late => Answered::Refused("the forge was not read in time"),
-    };
-    let reply = match answered {
-        Answered::Done { revision, refresh } => {
-            Reply::value(json!({"revision":revision.0,"refresh":refresh}))
-        }
-        Answered::Refused(why) => Reply::refused(why),
-    };
-    // The answer is given only once a repeat can find it.
-    loop {
-        let value = json!({"bound":own,"reply":reply});
-        match hub.doc_create(&key, value).await {
-            Ok(_) => return reply,
-            Err(HubError::Conflict { .. }) => {
-                return match saved(hub, &key, &own).await {
-                    Ok(Some(first)) if first == reply.clone().repeated() => reply,
-                    Ok(Some(first)) => first,
-                    _ => Reply::refused(HUB),
-                };
+    Ok(Waiting {
+        key,
+        own,
+        until,
+        receive,
+    })
+}
+
+impl Waiting {
+    /// Once the attempt has settled, or at the request's `until`.
+    pub async fn reply(self, ingress: &Ingress, hub: &dyn Hub) -> Reply {
+        let Self {
+            key,
+            own,
+            until,
+            receive,
+        } = self;
+        let clock = hub.clock();
+        let late = async {
+            match until {
+                Some(until) => clock.until(until).await,
+                None => std::future::pending().await,
             }
-            Err(e) if transient_lookup(&e) => backoff(hub).await,
-            Err(_) => return Reply::refused(HUB),
+        };
+        let answered = tokio::select! {
+            biased;
+            answer = receive => answer.unwrap_or(Answered::Refused("the read was given up")),
+            // Not kept: a repeat is late too.
+            () = late => return Reply::refused(LATE),
+        };
+        let reply = match answered {
+            Answered::Done { revision, refresh } => {
+                Reply::value(json!({"revision":revision.0,"refresh":refresh}))
+            }
+            Answered::Refused(why) => Reply::refused(why),
+        };
+        // The answer is given only once a repeat can find it.
+        loop {
+            let value = json!({"bound":own,"reply":reply,"until":until});
+            match hub.doc_create(&key, value).await {
+                Ok(_) => {
+                    if let Some(until) = until {
+                        ingress.later.forget(key, until);
+                    }
+                    return reply;
+                }
+                Err(HubError::Conflict { .. }) => {
+                    return match saved(hub, &key, &own).await {
+                        Ok(Some(first)) if first == reply.clone().repeated() => reply,
+                        Ok(Some(first)) => first,
+                        _ => Reply::refused(HUB),
+                    };
+                }
+                Err(e) if transient_lookup(&e) => backoff(hub).await,
+                Err(_) => return Reply::refused(HUB),
+            }
         }
     }
 }
