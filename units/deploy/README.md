@@ -241,8 +241,8 @@ helpers and narrow sudo grants. The agent never takes a path from an order.
 The exported root helper is Linux-specific. Each unit has its own protected
 directory with `hgl-ai-deploy`, `common.sh`, `private` and a `profile` of
 `deploy_user`, `binary`, `stage` and optionally `manager`, one key and value
-per line. `systemd-pair` expects a protected `labels` file with the two
-notify service names. The service manager must drain on stop. A drain can be
+per line. A service names its pair program as `manager`, see Service pairs.
+The service manager must drain on stop. A drain can be
 cut off after it chose the new slot. A later roll-back then finishes that
 switch and starts the new slot on the version put back. If the helper cannot
 do so within 300 seconds, the unit is broken, with the reason. A macOS
@@ -260,12 +260,61 @@ event. A version that is rolled out must name its commit. Command checks
 receive the agent's selected host file and only the lookup variables `HOME`,
 `XDG_CONFIG_HOME` and `PATH`.
 
+### Service pairs
+
+A pair is two services that start one `binary`, of which one runs. Its manager
+is fixed at installation, and nothing looks a label up in another one:
+
+| `manager` in `profile` | Services of | More files |
+| --- | --- | --- |
+| `systemd-pair` | the system manager | `labels` |
+| `systemd-user-pair` | one login's user manager | `labels`, `service-user`, optionally `manager_seconds` |
+
+What install supplies for each unit, all owned by root and with no write
+permission for others. This holds for every parent directory, so a login's home
+cannot hold them:
+
+| Path | Mode | Holds |
+| --- | --- | --- |
+| `DIR/hgl-ai-deploy`, `DIR/systemd-pair` or `DIR/systemd-user-pair` | 0755 | copies from `helper/` |
+| `DIR/common.sh`, `DIR/pair.sh` | 0644 | copies from `helper/` |
+| `DIR/profile` | 0644 | the keys above, each path absolute |
+| `DIR/labels` | 0644 | `A.service B.service`, slot `a` first |
+| `DIR/service-user` | 0644 | `LOGIN UID` of the user pair. It is refused beside `systemd-pair`. |
+| `DIR/manager_seconds` | 0644 | seconds that one step can take in the user manager, 1 to 99999, default 540 |
+| `DIR/private` | 0700 | `a/new/BINARY` (0755) and `a/new/digests`, `a/journal` with `bootstrap COMMIT.BUILD over none`, `a/phase` with `complete`, `live` as a link to `a`, `slot` with `a` |
+| `binary` | 0755 | the initial image, the same bytes as `private/a/new/BINARY` |
+
+`a/new/digests` has the `sha256sum` line of `profile`, then `HASH  BINARY`.
+`stage` is the one directory of the deploy login: mode 0700, its parents root's.
+
+Both services must be `Type=notify`, start `binary` itself in `ExecStart`, and
+be loaded in that manager. Slot `a` is enabled and runs, `b` is disabled and
+idle. A user pair also needs a login that lingers. The program must report
+`READY=1` once it serves, and drain when it is stopped. A service that does not
+is not supported: each start and install refuses it and says why.
+
+`sudo DIR/hgl-ai-deploy verify` checks all of this, changes no service, and ends
+with `ready to roll` or the reason. It shows the manager, the limit in force and
+which service runs. It takes the helper's lock, so not during a roll.
+
+A user pair's `systemctl` and `busctl` run as the login itself, with no
+capability, group, environment, terminal or open file of root's. Root reads only
+their exit status. The system manager says whether the login's manager runs. The
+login can still change or stop its own services, as before, but no other login's
+and no system service. `manager_seconds` is read at each use. A bad value leaves
+the last good one in force, and `verify` and each time-out show both.
+
+A failed service is set back to idle after it is retired or abandoned, so that
+the next roll can use its slot. Its log stays.
+
 ## Verification
 
 Run `sh ci/v3-gate.sh deploy` at the repository root. Paused-time tests
 exercise interruption, replacement, pins and reboot decisions. Integration
 starts the real service on JetStream with played peers and an in-process
 host helper. Linux also runs the privileged helper under mapped Podman
-users. This helper test is independent of release selection.
+users, with a real user manager that sees only the test's own units, and with
+scripted managers. This helper test is independent of release selection.
 Fleet health exposes durable conditions for the coordinator and notifier
 (#2399, #2400).
