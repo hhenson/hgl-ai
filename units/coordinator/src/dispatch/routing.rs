@@ -580,7 +580,7 @@ impl Dispatch {
             rev = j.save(hub, Some(rev)).await?;
         }
         self.settle(hub, &mut j, &mut rev).await?;
-        self.settle_read(hub, &mut j, &mut rev).await?;
+        Box::pin(self.settle_read(hub, &mut j, &mut rev)).await?;
         self.hand_back(hub, &mut j, &mut rev).await?;
         self.tell_controller(hub, &mut j, &mut rev).await?;
         // Only a new head goes on after a send-back. Say so once for each
@@ -982,9 +982,9 @@ impl Dispatch {
                 j.row.routing.blocked = None;
             }
             rev = j.save(hub, Some(rev)).await?;
-            let done = self
-                .deliver(hub, &mut j, &order, &mut rev, rules_doc.revision, same)
-                .await?;
+            let revision = rules_doc.revision;
+            let done =
+                Box::pin(self.deliver(hub, &mut j, &order, &mut rev, revision, same)).await?;
             match done {
                 Delivery::Sent => {
                     j.row.routing.slot(slot).as_mut().unwrap().sent = true;

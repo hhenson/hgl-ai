@@ -258,7 +258,7 @@ impl Dispatch {
         let Some(order) = j.row.routing.untold_read().cloned() else {
             return Ok(());
         };
-        if self.record_told(hub, &j.row.task, &order).await?
+        if Box::pin(self.record_told(hub, &j.row.task, &order)).await?
             && let Some(read) = &mut j.row.routing.read
         {
             read.order.sent = true;
@@ -307,7 +307,7 @@ impl Dispatch {
             };
             j.row.routing.read = Some(Read::new(order.clone()));
             *rev = j.save(hub, Some(*rev)).await?;
-            self.deliver(hub, j, &order, rev, at, false).await?;
+            Box::pin(self.deliver(hub, j, &order, rev, at, false)).await?;
             let read = j.row.routing.read.as_mut().context("missing read")?;
             read.order.sent = true;
             *rev = j.save(hub, Some(*rev)).await?;

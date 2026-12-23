@@ -128,7 +128,9 @@ struct Row {
     #[serde(default)]
     proofs: crate::proof::Proofs,
     #[serde(default)]
-    routing: routing::Routing,
+    // On the heap: its orders are large, and a debug build copies the row in
+    // the frame of each step that takes it.
+    routing: Box<routing::Routing>,
     #[serde(default)]
     refusals: crate::refusal::Refusals,
     #[serde(default)]
