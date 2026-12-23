@@ -12,6 +12,8 @@ pub(super) struct Missed {
     through: &'static str,
     /// What it means that events were gone, for the log and the health check.
     risk: &'static str,
+    /// The first start leaves out what is there already.
+    from_now: bool,
     gone: Mutex<Option<Gone>>,
 }
 
@@ -36,8 +38,15 @@ impl Missed {
             kind,
             through,
             risk,
+            from_now: false,
             gone: Mutex::default(),
         }
+    }
+
+    /// The first start reads no event from before it.
+    pub fn from_now(mut self) -> Self {
+        self.from_now = true;
+        self
     }
 
     fn lost(&self, first: u64, last: u64) {
@@ -95,10 +104,13 @@ impl Missed {
         let stream = state.created.to_rfc3339();
         let saved = hub.doc_get(self.through).await?;
         let revision = saved.as_ref().map(|doc| doc.revision);
-        let from = saved
-            .and_then(|doc| serde_json::from_value::<Through>(doc.value).ok())
-            .filter(|through| through.stream == stream)
-            .map_or(0, |through| through.seq);
+        let from = match saved {
+            None if self.from_now => state.last,
+            saved => saved
+                .and_then(|doc| serde_json::from_value::<Through>(doc.value).ok())
+                .filter(|through| through.stream == stream)
+                .map_or(0, |through| through.seq),
+        };
         Ok(Scan {
             missed: self,
             hub,
