@@ -58,3 +58,10 @@ the contracts (`build.rs`), `unit.toml` and the Git wrapper, so they need no
 checkout or compiler. Library cases that start a process belong in a module named
 `integration`, and those that need podman in `integration::podman`: the steps
 select them by these names.
+
+`tests.toml` leaves out `integration::podman`. Rootless Podman cannot start in
+the profile that the tester gives each step (hgl-ai#3921). These cases run from
+a checkout on Linux, by `sh ci/v3-gate.sh --integration tree`, or for one head
+by `hgl-ai build run --platform linux --steps v3-integration --head SHA`. A pull
+request that changes the removal of storage owned by subordinate UIDs gives that
+command's result.
