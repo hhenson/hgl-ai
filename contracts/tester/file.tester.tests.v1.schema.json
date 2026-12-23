@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "file.tester.tests.v1: `units/<unit>/tests.toml`, read as JSON: the unit's release test recipe, run whole on a build's artifacts (tester card). v2's `Recipe`, each step `step.v1`, as a line of `recipe.toml` is. Left out: `inert`, `generated`, `source` and `git`, which name what a checkout and a build read; the tester compiles nothing. Added: `unit`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`). The reserved unit `repository` (contracts/README.md) has its file at the root, `tests.toml`, which names `unit = \"repository\"`.",
+  "description": "file.tester.tests.v1: `units/<unit>/tests.toml`, read as JSON: the unit's release test recipe, run whole on a build's artifacts (tester card), but for a gate or Ready build of the unit `repository` with a `test_plan` (`doc.builder.build`), which says which steps run. v2's `Recipe`, each step `step.v1`, as a line of `recipe.toml` is. Left out: `inert`, `generated`, `source` and `git`, which name what a checkout and a build read; the tester compiles nothing (`inert` of `recipe.toml` counts for these steps too). Added: `unit`. A reader keeps the rest of v2's `Recipe::validate`, which these words cannot say: at least one step, no step name twice, and each step's own checks (`step.v1`). The reserved unit `repository` (contracts/README.md) has its file at the root, `tests.toml`, which names `unit = \"repository\"`.",
   "type": "object",
   "properties": {
     "repo": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"},
@@ -18,6 +18,23 @@
       }
     },
     "env": {"type": "object", "additionalProperties": {"type": "string"}},
+    "release": {
+      "description": "v2 `Release`, the table `[release]`: a change to one of `paths`, or under one, is a release cut, and its gate and Ready builds run the night's steps too. Read only for the unit `repository` (hgl-ai#3548). The reader keeps v2's checks: neither list empty, no pattern in `paths`, each of `steps` a step of this file that runs at night, and one of them on each platform that has steps.",
+      "type": "object",
+      "properties": {
+        "paths": {
+          "description": "Files or directories, relative to the root.",
+          "type": "array",
+          "items": {"type": "string", "minLength": 1}
+        },
+        "steps": {
+          "description": "The steps that a release cut must have passed, each on the platforms it runs on.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,39}$"}
+        }
+      },
+      "required": ["paths", "steps"]
+    },
     "step": {"type": "array", "items": {"$ref": "../builder/step.v1.schema.json"}}
   },
   "required": ["repo", "step"]

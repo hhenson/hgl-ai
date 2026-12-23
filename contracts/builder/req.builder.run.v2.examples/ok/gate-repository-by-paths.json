@@ -1,0 +1,30 @@
+{
+  "env": {
+    "id": "ask-gate-by-paths",
+    "kind": "req.builder.run",
+    "v": 2,
+    "time": "20261223T101955Z",
+    "sender": "lander",
+    "about": {
+      "repo": "hgl_core",
+      "issue": 31,
+      "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+      "pr": 32
+    },
+    "until": "20261223T102455Z",
+    "reply": "_INBOX.lander.3593"
+  },
+  "body": {
+    "id": "20261223-102000-ab3593",
+    "repo": "hgl_core",
+    "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+    "base": "5a7c9e1f3b5d7f90a2c4e6f8b0d2f4a6c8e0f1b3",
+    "issue": 32,
+    "full": false,
+    "requester": "lander",
+    "purpose": "gate",
+    "unit": "repository",
+    "platform": "linux",
+    "arch": "x86_64"
+  }
+}

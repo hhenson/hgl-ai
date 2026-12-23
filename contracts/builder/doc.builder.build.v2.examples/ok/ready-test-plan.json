@@ -1,0 +1,90 @@
+{
+  "v": 1,
+  "id": "20261223-090000-cd3592",
+  "repo": "hgl_core",
+  "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+  "host": "build-a",
+  "platform": "linux",
+  "arch": "x86_64",
+  "executor": "local",
+  "started_at": "20261223T090000Z",
+  "log_dir": "",
+  "purpose": "ready",
+  "unit": "repository",
+  "notify_parts": {
+    "kind": "worker",
+    "role": "impl",
+    "repo": "hgl_core",
+    "issue": 31
+  },
+  "recipe_rev": 3,
+  "status": "pass",
+  "steps": [
+    {
+      "name": "compile",
+      "status": "pass"
+    },
+    {
+      "name": "docs",
+      "status": "skipped",
+      "selection": "unrelated"
+    }
+  ],
+  "test": {
+    "release": true
+  },
+  "compared": "2b4d6f8091a3b5c7d9e1f3a5b7c9d0e2f4a6b8ca",
+  "test_plan": [
+    {
+      "name": "test"
+    },
+    {
+      "name": "docs-links",
+      "selection": "unrelated"
+    },
+    {
+      "name": "test-full",
+      "trigger_skip": "trigger-mismatch"
+    }
+  ],
+  "asked": {
+    "request": {
+      "env": {
+        "id": "ask-ready-test-plan",
+        "kind": "req.builder.run",
+        "v": 2,
+        "time": "20261223T085955Z",
+        "sender": "bridge.host-a",
+        "about": {
+          "repo": "hgl_core",
+          "issue": 31,
+          "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9"
+        },
+        "seat_parts": {
+          "kind": "worker",
+          "role": "impl",
+          "repo": "hgl_core",
+          "issue": 31
+        },
+        "role": "implementor",
+        "account": "worker-a",
+        "model": "vendor/model-1",
+        "until": "20261223T090455Z",
+        "reply": "_INBOX.bridge.host-a.3592"
+      },
+      "body": {
+        "id": "20261223-090000-cd3592",
+        "repo": "hgl_core",
+        "issue": 31,
+        "head": "7d2e4f60a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9",
+        "purpose": "ready",
+        "unit": "repository",
+        "platform": "linux",
+        "arch": "x86_64",
+        "test": {
+          "release": true
+        }
+      }
+    }
+  }
+}
