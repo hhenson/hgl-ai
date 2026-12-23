@@ -13,6 +13,7 @@ use hgl_ai_owner::{
     command, service,
     settings::Live,
     store::{self, RULES},
+    terminal::{Outbox, Words, check_caller},
 };
 use serde_json::{Value, json};
 
@@ -248,6 +249,13 @@ impl Fleet {
         let draft = Draft::new("evt.rules.changed", body).id(id);
         self.bus.connect("rules").publish(draft).await.unwrap();
         assert_eq!(handled(up, id).await, Handled::Done);
+    }
+
+    /// The owner's words as they were asked, in order.
+    fn sent_requests(&self) -> Vec<hgl_ai_kit::Message> {
+        let all = self.bus.stored().into_iter();
+        let all = all.filter(|m| m.subject.starts_with("req.owner.answer"));
+        all.map(|m| m.decode().unwrap()).collect()
     }
 
     async fn pending(&self) -> Vec<String> {
@@ -1353,4 +1361,342 @@ async fn a_decision_quotes_the_whole_message() {
         "{}",
         text.len()
     );
+}
+
+// ---- The words of the terminal ----
+
+fn record(day: &str, of: &str, body: &str) -> Value {
+    json!({ "type": "record", "day": day, "of": of, "body": body, "user": "owner",
+        "relayed": true })
+}
+
+/// The arguments of `thread record` with these words in a file.
+fn words(args: &[&str], text: &str) -> Words {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), text).unwrap();
+    let path = file.path().to_str().unwrap();
+    let args = [&["thread", "record", "--body-file", path], args].concat();
+    match command::parse(&args).unwrap() {
+        command::Cmd::Record(words) => words,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn local(at: &str) -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(at).unwrap()
+}
+
+const MOST: usize = 1 << 20;
+
+impl Fleet {
+    /// The operator's `record`, done: its thread.
+    async fn recorded(&self, id: &str, body: Value) -> String {
+        let reply = self.owner_says("operator", id, body).await;
+        assert_eq!(reply.state, State::Done, "{reply:?}");
+        reply.value.unwrap()["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn sends(&self, outbox: &Outbox, id: &str) -> anyhow::Result<String> {
+        let hub = self.bus.connect("operator");
+        let done = outbox.send(&hub, Duration::hours(1), id).await?;
+        Ok(done.text)
+    }
+}
+
+fn waiting(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir).map_or(0, |d| d.count())
+}
+
+/// The first words of a day make its thread, and the others go into it. They start nothing.
+#[tokio::test]
+async fn the_terminals_words_are_a_record_of_their_day() {
+    let fleet = Fleet::new().await;
+    let up = fleet.start().await;
+    let day = "2026-12-23";
+    let mut first = record(day, "owner", "Land it.");
+    first["handle"] = json!("HPH");
+    let c = fleet.recorded("w-1", first.clone()).await;
+    let second = record(day, "operator", "Both builds passed.");
+    assert_eq!(fleet.recorded("w-2", second.clone()).await, c);
+    let t = fleet.thread(&c).await;
+    let at = &t["created_at"];
+    assert_eq!(
+        t,
+        json!({ "id": c, "kind": "conversation", "title": "The terminal, 23 December 2026",
+        "state": "open", "seat": "operator", "created_at": at, "updated_at": at, "seq": 0,
+        "day": day, "messages": [
+            { "id": "w-1", "sender": "owner", "user": "owner", "handle": "HPH", "at": at,
+                "body": "Land it.", "relayed": true, "via": "terminal" },
+            { "id": "w-2", "sender": "operator", "at": at, "body": "Both builds passed.",
+                "via": "terminal" },
+        ]})
+    );
+
+    // The same ids again, also after a restart, are recorded once.
+    fleet.recorded("w-1", first.clone()).await;
+    up.stop().await.unwrap();
+    let up = fleet.start().await;
+    let limits = Live::default().refresh().limits();
+    for stored in fleet.sent_requests() {
+        store::take(fleet.owner().as_ref(), &stored, &limits)
+            .await
+            .unwrap();
+    }
+    assert_eq!(fleet.thread(&c).await, t);
+
+    // A decision links the owner's message, and not the operator's.
+    let mut decision = relayed(decide(&c, "It lands today."));
+    decision["message"] = json!("w-2");
+    let refused = fleet.owner_says("operator", "d-1", decision.clone()).await;
+    assert!(refusal(&refused).contains("is not the owner's"));
+    decision["message"] = json!("w-1");
+    fleet.recorded("d-2", decision).await;
+    let t = fleet.thread(&c).await;
+    assert_eq!(t["decisions"][0]["message"], "w-1");
+
+    fleet.check("h-1", "inputs").await;
+    up.stop().await.unwrap();
+    assert!(fleet.events().is_empty() && fleet.sent("note.").is_empty());
+    assert!(fleet.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn only_the_operator_records() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let day = "2026-12-23";
+    let mut plain = record(day, "owner", "Land it.");
+    plain.as_object_mut().unwrap().remove("relayed");
+    for (who, id) in [("console", "w-1"), ("slack", "w-2")] {
+        let refused = fleet.owner_says(who, id, plain.clone()).await;
+        assert!(refusal(&refused).contains("only the operator records"));
+        let again = format!("{id}-relayed");
+        let refused = fleet
+            .owner_says(who, &again, record(day, "owner", "Land it."))
+            .await;
+        assert!(refusal(&refused).contains("only the operator relays"));
+    }
+    let refused = fleet.owner_says("operator", "w-3", plain).await;
+    assert!(refusal(&refused).contains("not marked as relayed"));
+    for (id, body) in [
+        ("w-4", record("2026-02-30", "owner", "Land it.")),
+        ("w-5", record(day, "operator", " \n")),
+    ] {
+        let reply = fleet.owner_says("operator", id, body).await;
+        assert_eq!(reply.state, State::Refused, "{reply:?}");
+    }
+    for prefix in ["thread", "opened", "pending"] {
+        let prefix = format!("doc.owner.{prefix}.");
+        let there = fleet.owner().doc_keys(&prefix).await.unwrap();
+        assert!(there.is_empty(), "{there:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_is_left_out_has_its_place() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let day = "2026-12-23";
+    let mut c = String::new();
+    for (n, text) in ["Use [pasted text, left out] here", "Use this:\n", ""]
+        .iter()
+        .enumerate()
+    {
+        let mut body = record(day, "owner", text);
+        body["left_out"] = json!(true);
+        c = fleet.recorded(&format!("w-{n}"), body).await;
+    }
+    fleet.recorded("w-3", record(day, "owner", "All.")).await;
+    assert_eq!(
+        fleet.texts(&c).await,
+        [
+            "Use [pasted text, left out] here",
+            "Use this: [pasted text, left out]",
+            "[pasted text, left out]",
+            "All."
+        ]
+    );
+    let t = fleet.thread(&c).await;
+    let marked = |n: usize| t["messages"][n]["left_out"] == true;
+    assert!(marked(0) && marked(1) && marked(2) && !marked(3));
+}
+
+/// A key and a token are in no document of the unit, and by the command in no request either.
+#[tokio::test]
+async fn secrets_are_masked_before_anything_is_written() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let token = format!("ghp_{}", "a1B2".repeat(9));
+    let key = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----";
+    let text = format!("Use {token} and\n{key}\nnow, password=hunter2");
+    let secret = |s: &str| {
+        ["a1B2", "c2VjcmV0", "hunter2"]
+            .iter()
+            .any(|w| s.contains(w))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = Outbox::at(dir.path().join("terminal"));
+    let now = local("2026-12-23T12:00:00+04:00");
+    let id = outbox
+        .keep(words(&["--of", "owner"], &text), now, MOST)
+        .unwrap();
+    for file in std::fs::read_dir(dir.path().join("terminal")).unwrap() {
+        assert!(!secret(
+            &std::fs::read_to_string(file.unwrap().path()).unwrap()
+        ));
+    }
+    let shown = fleet.sends(&outbox, &id).await.unwrap();
+    let c = &shown[..10];
+    let masked = "Use [redacted] and\n[redacted]\nnow, [redacted]";
+    assert_eq!(fleet.texts(c).await, [masked]);
+    let stored = fleet.bus.stored();
+    let mut stored = stored.iter().map(|m| String::from_utf8_lossy(&m.bytes));
+    assert!(!stored.any(|m| secret(&m)));
+
+    // One that comes with its secrets.
+    fleet
+        .recorded("w-2", record("2026-12-23", "operator", &text))
+        .await;
+    assert_eq!(fleet.texts(c).await, [masked, masked]);
+    let writes = fleet.bus.writes();
+    assert!(writes.iter().all(|w| !secret(&w.value.to_string())));
+}
+
+#[tokio::test]
+async fn a_lost_hub_leaves_no_words_half_recorded() {
+    let day = "2026-12-23";
+    let probe = Fleet::new().await;
+    let _up = probe.start().await;
+    let c = probe.recorded("w-1", record(day, "owner", "One.")).await;
+    let thread = format!("doc.owner.thread.{c}");
+    let opened = format!("doc.owner.opened.{c}");
+    let pending = "doc.owner.pending.w-1";
+    for (name, after) in [(opened.as_str(), 0), (thread.as_str(), 0), (pending, 1)] {
+        let fleet = Fleet::new().await;
+        fleet.bus.cut(name, after);
+        let up = fleet.start().await;
+        let reply = fleet
+            .owner_says("operator", "w-1", record(day, "owner", "One."))
+            .await;
+        assert_eq!(reply.state, State::Accepted, "{name}: {reply:?}");
+        up.stop().await.unwrap();
+        let _up = fleet.start().await;
+        assert_eq!(fleet.texts(&c).await, ["One."], "{name}");
+        assert!(fleet.pending().await.is_empty(), "{name}");
+    }
+}
+
+/// The day is the machine's, on either side of its midnight, whatever UTC has.
+#[tokio::test]
+async fn words_on_either_side_of_midnight_have_two_threads() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = Outbox::at(dir.path().join("terminal"));
+    let said = |args: &[&str], text: &str, at: &str| {
+        let args = [&["--of", "owner"], args].concat();
+        outbox.keep(words(&args, text), local(at), MOST).unwrap()
+    };
+    let before = said(&[], "Good night.", "2026-12-23T23:59:59+04:00");
+    let night = fleet.sends(&outbox, &before).await.unwrap();
+    let after = said(&[], "Still here.", "2026-12-24T00:00:01+04:00");
+    let morning = fleet.sends(&outbox, &after).await.unwrap();
+    let named = said(
+        &["--day", "2026-12-23"],
+        "Of yesterday.",
+        "2026-12-24T00:00:02+04:00",
+    );
+    let yesterday = fleet.sends(&outbox, &named).await.unwrap();
+    assert!(night.contains(&format!("record owner 2026-12-23 done ({before})")));
+    assert_eq!(night[..10], yesterday[..10]);
+    let day = async |shown: &str| fleet.thread(&shown[..10]).await["day"].clone();
+    assert_eq!(day(&night).await, "2026-12-23");
+    assert_eq!(day(&morning).await, "2026-12-24");
+    let texts = fleet.texts(&night[..10]).await;
+    assert_eq!(texts, ["Good night.", "Of yesterday."]);
+}
+
+/// Words that are said while the unit does not answer wait in a file of the caller's own, and
+/// the next call sends them first, once, under their own day.
+#[tokio::test]
+async fn words_wait_until_the_hub_is_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fleet = Fleet::new().await;
+    let home = tempfile::tempdir().unwrap();
+    let env = [("HOME".into(), home.path().into())].into();
+    let outbox = Outbox::of(&env).unwrap();
+    let dir = home.path().join(".local/state/hgl-ai/owner/terminal");
+    assert_eq!(outbox.check().level, Level::Ok);
+    let keep = |text: &str, at: &str| {
+        let words = words(&["--of", "owner"], text);
+        outbox.keep(words, local(at), MOST).unwrap()
+    };
+
+    let first = keep("One.", "2026-12-23T23:59:00+04:00");
+    let hub = fleet.bus.connect("operator");
+    let wait = Duration::seconds(30);
+    let (sent, ()) = tokio::join!(outbox.send(&hub, wait, &first), async {
+        fleet.bus.until(|h| !h.stored().is_empty()).await;
+        fleet.clock.advance(Duration::seconds(31));
+    });
+    let why = format!("{:#}", sent.unwrap_err());
+    assert!(why.contains("not recorded yet, kept in") && why.contains("no answer to"));
+    assert!(!why.contains('\n'), "{why}");
+    let (level, detail) = (outbox.check().level, outbox.check().detail);
+    assert!(
+        level == Level::Warn && detail.contains("not recorded yet: 1,"),
+        "{detail}"
+    );
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    assert_eq!((mode(&dir), mode(&file.path())), (0o700, 0o600));
+
+    // The unit is back, and refuses the request of then as late: it is asked again.
+    let _up = fleet.start().await;
+    fleet.bus.until(|h| !h.replies().is_empty()).await;
+    let second = keep("Two.", "2026-12-24T00:01:00+04:00");
+    let shown = fleet.sends(&outbox, &second).await.unwrap();
+    assert_eq!(fleet.texts(&shown[..10]).await, ["Two."]);
+    assert_eq!(waiting(&dir), 0);
+    let threads = fleet.owner().doc_keys("doc.owner.thread.").await.unwrap();
+    assert_eq!(threads.len(), 2);
+    let whole = fleet.show(&["list"]).await.unwrap().value;
+    assert_eq!(whole.to_string().matches("\"One.\"").count(), 1);
+}
+
+/// What cannot be sent holds up nothing else, and no other caller leaves words behind.
+#[tokio::test]
+async fn words_that_do_not_go_are_named() {
+    let fleet = Fleet::new().await;
+    let _up = fleet.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = Outbox::at(dir.path().join("terminal"));
+    let at = |n: u32| local(&format!("2026-12-23T12:00:{n:02}+04:00"));
+    let keep = |n: u32, text: &str| {
+        let words = words(&["--of", "operator"], text);
+        outbox.keep(words, at(n), MOST)
+    };
+    // A seat has no right to ask, and its words do not go with the operator's.
+    let foreign = keep(1, "Not the terminal's.").unwrap();
+    let bridge = fleet.bus.connect("bridge.host-a");
+    let denied = outbox.send(&bridge, Duration::hours(1), &foreign).await;
+    assert!(denied.unwrap_err().is::<HubError>());
+    assert_eq!(waiting(&dir.path().join("terminal")), 0);
+    let relay = [("HGL_AI_RELAY".into(), "127.0.0.1:1".into())].into();
+    assert!(check_caller(&relay).is_err() && check_caller(&Default::default()).is_ok());
+
+    // A file that is no message stays, and the words after it go.
+    let broken = dir.path().join("terminal/20260101T000000000000000Z-x.json");
+    std::fs::write(&broken, "{").unwrap();
+    let id = keep(2, "Done.").unwrap();
+    fleet.sends(&outbox, &id).await.unwrap();
+    assert_eq!(waiting(&dir.path().join("terminal")), 1);
+
+    // At the bound the new words are refused, and the ones that wait stay.
+    let full = outbox.keep(words(&["--of", "owner"], "More."), at(3), 20);
+    assert!(format!("{:#}", full.unwrap_err()).contains("waiting_kib"));
+    assert_eq!(waiting(&dir.path().join("terminal")), 1);
+    let long = "\"".repeat(MAX_MESSAGE_BYTES / 2);
+    assert!(keep(4, &long).unwrap_err().to_string().contains("too long"));
 }

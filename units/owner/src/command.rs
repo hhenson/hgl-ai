@@ -8,13 +8,15 @@ use anyhow::{Context, Result, anyhow};
 use hgl_ai_kit::{
     Hub,
     command::{Done, MAX_REQUEST_BYTES, Usage, WithValue},
+    hub::is_id,
 };
 use serde_json::{Value, json};
 
 use crate::{
     event::check_handle,
-    model::{ThreadKind, check_id},
+    model::{ThreadKind, check_id, day_title},
     schema, store,
+    terminal::Words,
     way::{self, Order},
 };
 
@@ -27,10 +29,12 @@ const TEXT: &str = "usage: hgl-ai thread list [--open] [--kind question|conversa
        hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE] [RELAY]
        hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N] [RELAY]
        hgl-ai thread strike ID DECISION [RELAY]
+       hgl-ai thread record --of owner|operator --body-file FILE [--day YYYY-MM-DD] [--left-out] [RELAY]
        hgl-ai thread override [WAY ITEM --reason REASON ...]
        hgl-ai thread serve | health
 The operator relays the owner's words with answer, say, start, close, decide,
 correct and strike. `show` has the ids of decisions, and with --json those of messages.
+`record` keeps words of the operator's terminal in the thread of their day, and tells no seat.
 RELAY: [--user NAME] [--handle HANDLE] [--id ID]";
 
 fn usage(why: impl std::fmt::Display) -> anyhow::Error {
@@ -45,6 +49,8 @@ pub enum Cmd {
     Ways,
     /// Asked of the unit, by the operator.
     Order(Order),
+    /// Words of the terminal, asked too, and kept on this machine until they are recorded.
+    Record(Words),
     List {
         open: bool,
         kind: Option<ThreadKind>,
@@ -150,6 +156,15 @@ pub fn parse(args: &[&str]) -> Result<Cmd> {
             verb @ ("answer" | "say" | "start" | "close" | "decide" | "correct" | "strike"),
             rest @ ..,
         ] => relay(verb, rest),
+        ["record", rest @ ..] => {
+            let left_out = rest.contains(&"--left-out");
+            let rest: Vec<_> = rest
+                .iter()
+                .copied()
+                .filter(|a| *a != "--left-out")
+                .collect();
+            record(&rest, left_out)
+        }
         ["reply" | "withdraw", ..] => Err(usage(
             "a reply or a withdrawal is the asking seat's, from its turn: `hgl-ai ask reply ID` or \
              `hgl-ai ask withdraw ID`",
@@ -260,6 +275,47 @@ fn relay(verb: &str, args: &[&str]) -> Result<Cmd> {
         body,
     };
     Ok(Cmd::Order(order.checked()?))
+}
+
+/// The words of the terminal. They are in a file, never on the command line, which every
+/// process of the machine can read.
+fn record(args: &[&str], left_out: bool) -> Result<Cmd> {
+    let known = ["--of", "--day", "--body-file", "--user", "--handle", "--id"];
+    let flags = Flags::read(args, &known)?;
+    if let [word, ..] = flags.words[..] {
+        return Err(usage(format!("unexpected argument {word:?}")));
+    }
+    let of = flags
+        .get("--of")
+        .ok_or_else(|| usage("record needs --of owner or --of operator"))?;
+    let of = of.parse().map_err(usage)?;
+    let day = flags.get("--day");
+    if let Some(day) = day.filter(|d| d.len() != 10 || day_title(d).is_none()) {
+        return Err(usage(format!("--day {day:?} is no day, YYYY-MM-DD")));
+    }
+    let handle = flags.get("--handle");
+    if let Some(handle) = handle {
+        check_handle(handle).map_err(usage)?;
+    }
+    let id = flags.get("--id");
+    if let Some(id) = id.filter(|id| !is_id(id)) {
+        return Err(usage(format!("--id {id:?} is not a request id")));
+    }
+    let body = flags
+        .body()?
+        .ok_or_else(|| usage("record needs --body-file"))?;
+    if body.trim().is_empty() && !left_out {
+        return Err(usage("there are no words, and no --left-out"));
+    }
+    Ok(Cmd::Record(Words {
+        of,
+        day: day.map(str::to_owned),
+        body,
+        left_out,
+        user: flags.get("--user").unwrap_or("owner").to_owned(),
+        handle: handle.map(str::to_owned),
+        id: id.map(str::to_owned),
+    }))
 }
 
 /// `list` and `show`.

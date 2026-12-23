@@ -1,7 +1,7 @@
 #!/usr/bin/env -S -i /bin/sh
 case $# in
 2) case "$1 $2" in "--supervised status"|"--supervised check"|"--reserved install") ;; *) exit 2 ;; esac ;;
-1) case $1 in check|rollback|status|selection|start-a|start-b|drain|abandon) ;; *) exit 2 ;; esac ;;
+1) case $1 in check|rollback|status|verify|selection|start-a|start-b|drain|abandon) ;; *) exit 2 ;; esac ;;
 *) exit 2 ;;
 esac
 case $0 in /*/hgl-ai-deploy) base=${0%/*} ;; *) exit 2 ;; esac
@@ -163,6 +163,21 @@ rollback() {
     verify_installed "$live" "$live/old"
 }
 
+# For the person who installs. Read what the first roll will need.
+verify() {
+    [ "$phase" = complete ] || die "incomplete $phase"
+    match_set '' "$active"
+    private_dir "$stage"
+    printf 'installed %s\nbinary %s\nstage %s of %s\n' "$installed" "$binary" "$stage" "$deploy_user"
+    if [ -n "$manager" ]; then
+        case $(/usr/bin/cat "$state/slot") in
+            a) "$manager" describe a b ;;
+            b) "$manager" describe b a ;;
+            *) die 'standby busy' ;;
+        esac
+    fi
+    echo 'ready to roll'
+}
 
 case $1 in
     check|rollback) /usr/bin/rm -f "$state/checked"; fsync "$state" ;;
@@ -176,6 +191,7 @@ case $1 in
             install|rollback) /usr/bin/tail -n 1 "$live/journal" ;;
             *) die 'invalid phase' ;;
         esac ;;
+    verify) verify ;;
     install) deploy ;;
     rollback) rollback ;;
     *) pair "$1" ;;

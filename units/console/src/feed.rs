@@ -299,6 +299,8 @@ impl Feed {
                 "pr_url": s.pr_url,
                 "landed_hours": s.tuning.landed_hours,
                 "beat_seconds": s.tuning.beat_seconds,
+                "draw_ms": s.tuning.draw_ms,
+                "glide_ms": s.tuning.glide_ms,
             });
         }
         let old = now - chrono::Duration::hours(state.shown.tuning.landed_hours.into());
