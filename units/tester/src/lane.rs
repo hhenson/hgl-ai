@@ -353,6 +353,10 @@ impl Lane {
             ),
         }
     }
+    /// After how long the hub gives a request again that a standby returned.
+    pub(crate) fn standby_return(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.figures().standby_return_seconds.into())
+    }
     fn artifact_wait(&self) -> chrono::Duration {
         chrono::Duration::seconds(self.figures().artifact_wait_seconds.into())
     }
