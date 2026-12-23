@@ -2,6 +2,8 @@
 
 The Linux service owns `doc.rules.rules`. Start it with `serve` and its
 `[rules.hub]` settings. Commands use the caller's identity.
+In a control seat's turn a command goes by the turn's relay and reads no
+settings. `serve` never uses the relay: it always reads `[rules.hub]`.
 
 ```text
 hgl-ai rules show [--revision N]
@@ -45,10 +47,11 @@ reverts may not add or change a row that breaks one of these. A stored one can
 be corrected or removed and blocks no other edit, hold expiry or recovery.
 
 `SETTERS` in `src/edit.rs` is the one table of who may set which key. A key
-without a row is open to the owner, the operator and the controller. The rows for the owner and the operator alone are `runbook`,
-`seat`, `context`, `screen_rules`, `review`, `deputy`, `powers`, `builder`
-(the builder's figures), an account's host, user or runtime, `fleet.bridge_hosts` and
-`fleet.owner_only`. To widen one, add the asker to its row. The controller
+without a row is open to the owner, the operator and the controller. The rows
+for the owner and the operator alone are `runbook`, `seat`, `context`,
+`screen_rules`, `review`, `deputy`, `powers`, `ways`, `wakes`, `builder` (the
+builder's figures), an account's host, user or runtime, `fleet.bridge_hosts`
+and `fleet.owner_only`. To widen one, add the asker to its row. The controller
 may not name those keys. Its field edits, replacements and reverts must
 leave their effective values unchanged. Review rows compare in full because
 even an empty selector can name a group. Elsewhere absent, null and empty

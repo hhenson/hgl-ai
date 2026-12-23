@@ -4,19 +4,22 @@ use super::*;
 fn untapped(m: Message) -> Message {
     from("owner", m)
 }
+/// A section of a good example of the document.
+macro_rules! example {
+    ($file:literal, $section:literal) => {{
+        let example: Value = serde_json::from_str(include_str!(concat!(
+            "../../../../contracts/rules/doc.rules.v2.examples/ok/",
+            $file
+        )))
+        .unwrap();
+        example[$section].clone()
+    }};
+}
 fn powers() -> Value {
-    let example: Value = serde_json::from_str(include_str!(
-        "../../../../contracts/rules/doc.rules.v2.examples/ok/powers.json"
-    ))
-    .unwrap();
-    example["powers"].clone()
+    example!("powers.json", "powers")
 }
 fn review() -> Value {
-    let example: Value = serde_json::from_str(include_str!(
-        "../../../../contracts/rules/doc.rules.v2.examples/ok/review-2026-12-14.json"
-    ))
-    .unwrap();
-    example["review"].clone()
+    example!("review-2026-12-14.json", "review")
 }
 /// Account `a` is signed in there, and its row says so.
 async fn placed(ctx: &Ctx, seq: u64, host: &str, user: &str, runtime: &str) -> Value {
@@ -81,6 +84,8 @@ async fn each_row_of_setters_needs_the_tap() {
             }),
         ),
         ("powers", "powers", powers()),
+        ("ways", "ways", example!("ways.json", "ways")),
+        ("wakes", "wakes", example!("wakes.json", "wakes")),
         ("builder", "builder.step_pool_gib.build-1", json!(96)),
         (
             "fleet.bridge_hosts",

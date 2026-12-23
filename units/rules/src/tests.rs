@@ -3,6 +3,7 @@ mod deputy;
 #[path = "../tests/support/fault.rs"]
 mod fault;
 mod lifecycle;
+mod relay;
 mod review;
 mod tap;
 
