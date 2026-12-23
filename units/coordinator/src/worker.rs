@@ -870,6 +870,7 @@ impl Pool<'_> {
         active: &BTreeSet<Task>,
         filter: impl FnOnce(Vec<Binding>) -> Result<Vec<Binding>, Refusal>,
     ) -> Result<Recommendation, Refusal> {
+        let s = self.snapshot;
         let start = w.role == "impl" && request == Request::Bind;
         let counts = self.counts(w, &BTreeSet::new());
         let writers = if review(&w.role) {
