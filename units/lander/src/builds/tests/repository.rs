@@ -57,6 +57,9 @@ impl Gate {
         g.builds("compared", g.build["base_sha"].clone());
         g.runs("steps", ran(&plan));
         g.runs("full", json!(full));
+        // The tester's record holds the plan of its build event, its verdict does not.
+        g.run["test_plan"] = plan.clone();
+        g.tested["test_plan"] = plan.clone();
         g.builds("test_plan", plan);
         g
     }
@@ -226,6 +229,27 @@ async fn the_event_cannot_name_another_plan_than_its_record() {
         g.build[key] = value;
         g.refused("event differs from record").await;
     }
+}
+
+#[tokio::test]
+async fn a_record_of_tests_holds_the_plan_of_its_build_or_none() {
+    let plan = json!([{"name":"unit"}, by_on("full")]);
+    let mut g = Gate::planned(plan.clone());
+    g.pass().await.unwrap();
+    for d in [&mut g.run, &mut g.tested] {
+        d.as_object_mut().unwrap().remove("test_plan");
+    }
+    g.pass().await.unwrap();
+    let other = json!([{"name":"unit"}]);
+    let mut g = Gate::planned(plan.clone());
+    g.run["test_plan"] = other.clone();
+    g.refused("the plan of another build").await;
+    let mut g = Gate::planned(plan.clone());
+    g.tested["test_plan"] = other;
+    g.refused("the plan of another build").await;
+    let mut g = Gate::planned(plan.clone());
+    g.verdict.body["test_plan"] = plan;
+    g.refused("event differs from record").await;
 }
 
 #[tokio::test]
