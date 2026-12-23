@@ -92,6 +92,9 @@ struct Gate {
     owner_bar: bool,
     bar: Bar,
     signoff_paths: Vec<String>,
+    // Read only: a followed repository is still served as any other.
+    #[serde(rename = "followed")]
+    _followed: bool,
     #[serde(rename = "gpt_review_waiver")]
     _waiver: Option<Disabled>,
     #[serde(rename = "train_wait_minutes")]
@@ -302,6 +305,44 @@ mod tests {
                 "{paths}"
             );
         }
+    }
+
+    #[test]
+    fn followed_is_an_optional_boolean() {
+        use serde_json::json;
+        let read = |followed: Option<serde_json::Value>| {
+            let mut row = json!({"tier3_paths":[]});
+            if let Some(followed) = followed {
+                row["followed"] = followed;
+            }
+            serde_json::from_value::<LandingSettings>(json!({
+                "github":{"gate":{"demo":row}},
+                "landing":{"overriders":[]}
+            }))
+        };
+        for (followed, is) in [
+            (None, false),
+            (Some(json!(false)), false),
+            (Some(json!(true)), true),
+        ] {
+            assert_eq!(read(followed).unwrap().github.gate["demo"]._followed, is);
+        }
+        for bad in [
+            json!(null),
+            json!("true"),
+            json!(1),
+            json!([true]),
+            json!({}),
+        ] {
+            assert!(read(Some(bad.clone())).is_err(), "{bad}");
+        }
+        let toml = |followed: &str| {
+            toml::from_str::<LandingSettings>(&format!(
+                "[github.gate.demo]\nfollowed = {followed}\n[landing]\noverriders = []"
+            ))
+        };
+        assert!(toml("true").unwrap().github.gate["demo"]._followed);
+        assert!(toml("\"true\"").is_err());
     }
 
     fn revoked(rows: &str) -> Result<LandingSettings, toml::de::Error> {

@@ -49,6 +49,32 @@ async fn a_landing_with_or_without_review_evidence_closes_its_task() {
     assert_eq!(close_with(&m).await, (Handled::Done, true));
 }
 
+/// The mark `followed` has the owner's shape, with or without the main before it.
+#[tokio::test]
+async fn a_followed_landing_closes_its_task_without_override_or_review() {
+    let mut m = landed("by-owner");
+    m.body["mark"] = json!("followed");
+    assert_eq!(close_with(&m).await, (Handled::Done, true));
+    m.body["merge"]["previous_main"] = json!("a".repeat(40));
+    assert_eq!(close_with(&m).await, (Handled::Done, true));
+    for (field, value) in [
+        ("override", landed("by-override").body["override"].clone()),
+        ("review", landed("review-two-stages").body["review"].clone()),
+        ("override", Value::Null),
+        ("review", Value::Null),
+        ("merge", json!({})),
+    ] {
+        let mut m = m.clone();
+        m.body[field] = value;
+        let (outcome, ended) = close_with(&m).await;
+        assert!(
+            matches!(outcome, Handled::Refused(_)),
+            "{field}: {outcome:?}"
+        );
+        assert!(!ended, "{field}");
+    }
+}
+
 #[tokio::test]
 async fn invalid_review_evidence_never_closes_a_task() {
     let review = landed("review-two-stages").body["review"].clone();
