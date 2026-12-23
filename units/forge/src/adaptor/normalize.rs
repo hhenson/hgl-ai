@@ -272,8 +272,24 @@ impl Delivery {
         {
             observed.close_id = Some(sync::close_id(repo, pr.ok_or(BAD)?, pull).await?);
         }
+        if matches!(observed.forge, ForgeFact::PullRequestEdited { .. }) {
+            observed.base_changed = base_changed(payload, main_branch);
+        }
         Ok(Normalized::events(vec![observed]))
     }
+}
+
+/// Whether an edit can have moved the base. Forgejo names each field that it
+/// changed in `changes`: `title`, `body`, and `ref` for the base. Its `from`
+/// there can be the new base, so only the name counts. The pull request is the
+/// live one: another base than main shows a change whose own hook is yet to come.
+fn base_changed(payload: &Value, main_branch: &str) -> Option<bool> {
+    let changes = payload["changes"].as_object()?;
+    if changes.contains_key("ref") || payload["pull_request"]["base"]["ref"] != main_branch {
+        return Some(true);
+    }
+    let text = |field: &String| matches!(field.as_str(), "title" | "body");
+    (!changes.is_empty() && changes.keys().all(text)).then_some(false)
 }
 
 fn event(

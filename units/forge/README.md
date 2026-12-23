@@ -364,6 +364,10 @@ issue about this pull request is a closing reference. The pull request that the
 adaptor makes says `Closes #N`. To keep the issue open, edit that before the landing.
 No other issue is closed.
 
+An edit of the title or the text needs no new Ready: `pull-request-edited` then
+states `base_changed` as false, and the comparison stands. After a change of the base
+the task waits for a new Ready.
+
 - The pull request ends as closed, not as merged: the adaptor's user may not merge.
   One that the forge already shows as merged gets no comment.
 - The landing is saved in `doc.forge.landed.*` first, and one worker does the rest.

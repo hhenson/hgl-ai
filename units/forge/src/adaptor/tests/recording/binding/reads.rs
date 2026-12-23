@@ -79,9 +79,21 @@ impl Rig {
     }
 
     async fn hook(&self, action: &str) {
+        self.send(action, None).await;
+    }
+
+    /// Forgejo names what an edit changed.
+    async fn edited(&self, changes: Value) {
+        self.send("edited", Some(changes)).await;
+    }
+
+    async fn send(&self, action: &str, changes: Option<Value>) {
         let pull = self.forge(|f| f.pulls.iter().find(|p| p["number"] == 40).unwrap().clone());
-        let payload = json!({"repository":{"full_name":REPO},"action":action,
+        let mut payload = json!({"repository":{"full_name":REPO},"action":action,
             "sender":{"id":8},"pull_request":pull});
+        if let Some(changes) = changes {
+            payload["changes"] = changes;
+        }
         delivery(&self.ingress, signed("pull_request", payload))
             .await
             .unwrap();
@@ -266,6 +278,69 @@ async fn an_edit_that_changes_no_field_of_the_read_is_followed_by_one() {
     let events = rig.events();
     assert_eq!(kinds(&events), ["opened", "read", "edited", "read"]);
     assert_eq!(events[1].body, events[3].body);
+}
+
+// The shapes are those of Forgejo 15.0.12: one hook for each changed field, and
+// for the base a `from` that is the new one.
+#[tokio::test(start_paused = true)]
+async fn an_edit_states_whether_it_can_have_moved_the_base() {
+    let from = |field: &str| json!({field: {"from": "next"}});
+    for (changes, base, stated) in [
+        (Some(from("body")), "main", json!(false)),
+        (Some(from("title")), "main", json!(false)),
+        (Some(from("ref")), "next", json!(true)),
+        // It left and came back.
+        (Some(from("ref")), "main", json!(true)),
+        // The base's own hook is yet to come.
+        (Some(from("body")), "next", json!(true)),
+        // A field that is not known here, and a forge that names none.
+        (Some(from("other")), "main", Value::Null),
+        (Some(json!({})), "main", Value::Null),
+        (None, "main", Value::Null),
+    ] {
+        let rig = Rig::bound().await;
+        rig.pull(|p| {
+            p["title"] = json!("Task");
+            p["body"] = json!("Refs #12");
+            p["base"]["ref"] = json!(base);
+            p["updated_at"] = json!(LATER);
+        });
+        match &changes {
+            Some(changes) => rig.edited(changes.clone()).await,
+            None => rig.hook("edited").await,
+        }
+        let events = rig.events();
+        assert_eq!(kinds(&events), ["opened", "read", "edited", "read"]);
+        let body = &events[2].body;
+        assert_eq!(body["base_changed"], stated, "{changes:?} on {base}");
+        assert_eq!(body.get("base_changed").is_some(), !stated.is_null());
+        let errors = contract::check(
+            &[contracts().path().to_owned()],
+            "evt.forge.pr.v1",
+            &events[2].to_json(),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+/// A hook of the text reads the live pull request, which can show the state
+/// that a change of the base in the same second left. That one is still stated.
+#[tokio::test(start_paused = true)]
+async fn a_base_changed_in_the_second_of_a_text_edit_is_stated_too() {
+    let rig = Rig::bound().await;
+    rig.pull(|p| {
+        p["title"] = json!("Task");
+        p["body"] = json!("Refs #12");
+        p["updated_at"] = json!(LATER);
+    });
+    for field in ["body", "ref"] {
+        rig.edited(json!({field: {"from": "x"}})).await;
+    }
+    let mut edits = rig.events();
+    edits.retain(|m| m.body["kind"] == "pull-request-edited");
+    let stated: Vec<_> = edits.iter().map(|m| &m.body["base_changed"]).collect();
+    assert_eq!(stated, [&json!(false), &json!(true)]);
+    assert_eq!(edits[0].body["revision"], edits[1].body["revision"]);
 }
 
 #[tokio::test(start_paused = true)]
