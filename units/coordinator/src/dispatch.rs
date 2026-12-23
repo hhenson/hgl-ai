@@ -191,6 +191,10 @@ struct Row {
     // The implementor's last refused commit (#4243).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refused_commit: Option<routing::RefusedCommit>,
+    // The settings only follow its repository, so what is due is held back.
+    // Once they serve it, the next route takes it up (#3110).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    followed: bool,
 }
 
 /// Saved with the end of its step, before its park goes out.
@@ -261,6 +265,7 @@ impl Row {
             spent: None,
             failures: BTreeMap::new(),
             refused_commit: None,
+            followed: false,
         }
     }
 
@@ -1250,7 +1255,9 @@ impl Dispatch {
         };
         // Work in hand goes before a new task.
         let held = again::held(&BIND, hub).await?;
-        let stopped = all.iter().filter(|r| r.stopped());
+        let served = |r: &Row| !self.landing.followed(&r.task.repo);
+        let resumes = |r: &Row| r.followed && !r.work.ended && served(r);
+        let stopped = all.iter().filter(|r| r.stopped() || resumes(r));
         let stopped = stopped.filter(|r| !held.contains(&r.task));
         let stopped: Vec<_> = stopped.map(|r| r.task.clone()).collect();
         if !stopped.is_empty() {
@@ -1265,6 +1272,7 @@ impl Dispatch {
         // These need no place, so a full N does not take them off the list.
         let kept = rows
             .iter()
+            .filter(|r| served(r))
             .filter_map(|r| Some((r.task.clone(), r.stopped_for_usage()?.clone())));
         let kept: Vec<_> = kept.collect();
         let rules = rules(hub).await?;
@@ -1294,7 +1302,7 @@ impl Dispatch {
                     let refused = r.unassigned.as_ref();
                     !refused.is_some_and(|u| u.offered && u.at >= trigger)
                         && r.wants_room
-                        && !self.landing.followed(&r.task.repo)
+                        && served(r)
                         && rules.starts(&r.task.repo, r.review.labels())
                 }
             })

@@ -115,7 +115,7 @@ pub struct ReviewDecision {
     // Each task then needs its own decision ID, and so does a new lifetime
     // whose trigger the one before can have used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    scope: Option<String>,
+    pub(crate) scope: Option<String>,
 }
 
 /// A stable ID fragment for one task, for IDs shared by a trigger.

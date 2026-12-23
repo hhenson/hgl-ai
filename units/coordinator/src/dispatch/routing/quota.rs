@@ -251,6 +251,10 @@ impl Dispatch {
             *rev = j.save(hub, Some(*rev)).await?;
             return Ok(());
         }
+        if self.landing.followed(&j.row.task.repo) {
+            // Kept in the row until the repository is served.
+            return Ok(());
+        }
         let Some(mut spent) = j.row.spent.clone().filter(|s| s.tried != trigger) else {
             return Ok(());
         };

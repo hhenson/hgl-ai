@@ -1,6 +1,7 @@
 //! A worker's own build or test run that was not run is asked for again
 //! (#3729).
 use super::*;
+use crate::review::routing::followed::{follows, offer};
 use hgl_ai_kit::Level;
 use std::collections::BTreeSet;
 
@@ -468,5 +469,23 @@ async fn the_end_of_the_task_and_others_work_ask_for_nothing() {
         m.env.sender = "forge".into();
         let outcome = played(false).handle(&ctx, &m).await;
         assert!(matches!(outcome, Handled::Refused(_)), "{outcome:?}");
+    }
+}
+
+/// The settings only follow the repository (#3110).
+#[tokio::test]
+async fn work_that_was_not_run_waits_while_its_repository_is_followed() {
+    for work in WORKS {
+        let (p, _, ctx, a) = answered(&work, runs(&work, 1)).await;
+        let m = work.ends(&p, 0, |_| ()).await;
+        assert_eq!(follows().handle(&ctx, &m).await, Handled::Done);
+        p.clock.advance(chrono::Duration::seconds(60));
+        let changed = offer(&p, "rules-1");
+        assert_eq!(follows().handle(&ctx, &changed).await, Handled::Done);
+        assert!(work.asked(&p).is_empty());
+
+        play(&ctx, &offer(&p, "rules-2")).await;
+        assert_eq!(work.asked(&p).len(), 1);
+        assert!(a.findings().is_empty(), "{:?}", a.findings());
     }
 }

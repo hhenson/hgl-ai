@@ -148,11 +148,19 @@ ends its task, but no task starts, no review, signoff or landing is asked for,
 no review input is published and an operator's step is refused. Without the line
 it is served. The health check `followed` names each repository of the settings
 as `followed` or `served`, so a mistyped line shows as `served`. The settings are
-read at the start of the service. Once they serve the repository, its waiting
-tasks are offered with the next room or change of the rules, and a change that
-is open is taken up at its next event. If they stop serving one, a bind that is
-open is still settled and a worker in hand keeps its binding until its task
-ends.
+read at the start of the service.
+
+If they stop serving a repository, a bind, a note or an operator's step that is
+already under way is still finished, and a worker in hand keeps its binding until
+its task ends. What else is due is held in the task's row: a request that a spent
+or failed turn left, a Ready that the forge refused, and a build or test run that
+was not run. The controller is still told of a worker in hand that stalls or is
+blocked, and the seats of a task are still told of its end.
+
+Once the settings serve the repository, the next offer of room or change of the
+rules takes up all of it: the waiting tasks, what was held, and each open change,
+also one that was first seen while followed. An event of the task does so for that
+task.
 
 Bridge bindings and live reservations supply the pool counts.
 

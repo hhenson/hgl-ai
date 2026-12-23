@@ -3,7 +3,7 @@ use super::landing::{asked, give, lands};
 use super::*;
 
 /// As `lands`, but demo is followed.
-fn follows() -> Dispatch {
+pub(super) fn follows() -> Dispatch {
     let landing = json!({
         "github":{"gate":{"demo":{"followed":true,"tier3_paths":["sensitive/"],
             "review_receipt":false,"units":{"repository":{"verdicts":["linux-x86_64"]}}}}},
@@ -42,6 +42,11 @@ async fn a_change_that_is_ready_is_landed_only_where_the_repository_is_served() 
             assert_eq!(sent(&p), Vec::<String>::new());
             assert!(!all(&p, "evt.coordinator.decision").iter().any(on_inputs));
             assert!(inputs.is_empty());
+            // It is Ready and quiet. Once it is served, any offer takes it up.
+            give(&ctx, &changed(8)).await;
+            assert_eq!(sent(&p), ["req.lander.land"]);
+            let all = all(&p, "evt.coordinator.decision");
+            assert_eq!(all.iter().filter(|m| on_inputs(m)).count(), 1);
         } else {
             assert_eq!(sent(&p), ["req.lander.land"]);
             assert_eq!(inputs.len(), 1);
@@ -67,4 +72,12 @@ async fn a_change_under_review_is_not_landed_while_its_repository_is_followed() 
     give(&ctx, &changed(43)).await;
     assert_eq!(asked(&p).len(), 1);
     assert!(answering.findings().is_empty());
+}
+
+/// Other rules, which offer every held task again.
+pub(super) fn offer(p: &Player, id: &str) -> Message {
+    let mut m = changed(0);
+    m.env.id = id.into();
+    inject(p, &mut m);
+    m
 }

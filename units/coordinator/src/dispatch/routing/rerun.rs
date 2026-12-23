@@ -198,6 +198,10 @@ impl Dispatch {
             }
             return Ok(());
         }
+        if self.landing.followed(&task.repo) {
+            // Kept in the row until the repository is served.
+            return again::set(&RUN, hub, &task, trigger, None).await;
+        }
         for i in 0..j.row.reruns.len() {
             if let Some(later) = Box::pin(self.rerun(hub, j, rev, i)).await?
                 && next.is_none_or(|n| later.at() < n.at())
