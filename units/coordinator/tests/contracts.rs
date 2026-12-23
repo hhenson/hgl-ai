@@ -362,6 +362,7 @@ async fn no_independent_final_review_parks_the_task_and_names_the_reason() {
         why.contains("review-final") && why.contains("only"),
         "{why}"
     );
+    assert_eq!(decision.body["for"], "family");
     assert_eq!(p.check_published(&unit), Vec::<String>::new());
 }
 

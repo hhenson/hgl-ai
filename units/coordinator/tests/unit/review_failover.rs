@@ -73,6 +73,7 @@ fn move_reviewer(f: &Fixture) -> Result<Binding, String> {
     f.pool()
         .recommend(&task(1).worker("review"), CLASS, Request::Failover, None)
         .map(|pick| pick.binding)
+        .map_err(|refusal| refusal.why)
 }
 
 fn handover(f: &mut Fixture, host: &str) {
@@ -571,7 +572,8 @@ fn idle_helpers_hold_no_room_until_a_repeat_ask_or_host_change() {
         // Both b and c are needed. Reusing c would take the only order,
         // just as a build that requires b would.
         assert!(f.select(1, role).unwrap_err().contains("no landing order"));
-        assert!(ask(&f, "b").unwrap_err().contains("no landing order"));
+        let why = ask(&f, "b").unwrap_err().why;
+        assert!(why.contains("no landing order"), "{why}");
         assert_eq!(ask(&f, "d").unwrap().binding.host, "d");
         assert_eq!(f.select(1, "review").unwrap().host, "c");
     }

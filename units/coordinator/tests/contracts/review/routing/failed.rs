@@ -1,0 +1,172 @@
+//! A failed turn is run again, up to a number of tries (#3645).
+use super::*;
+
+fn notes(p: &Player) -> Vec<Message> {
+    all(p, "note.assign")
+}
+
+/// The implementor's turn on its newest note crashed.
+fn crashed(p: &Player, id: &str) -> Message {
+    let last = notes(p).pop();
+    failed(p, id, |m| {
+        if let Some(note) = last {
+            m.body["notes"] = json!([{"id":note.env.id,"kind":"assign"}]);
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_crash_gives_one_new_note_and_the_try_after_the_last_one_escalation() {
+    let (mut p, unit, ctx) = coding().await;
+    let mut ends = Vec::new();
+    for n in 1..=3 {
+        let end = crashed(&p, &format!("crash-{n}"));
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (n, 0));
+        }
+        ends.push(end);
+    }
+    let sent = notes(&p);
+    let ids: std::collections::BTreeSet<_> = sent.iter().map(|m| &m.env.id).collect();
+    assert_eq!(ids.len(), 3);
+    let steps = decisions(&p, "assign");
+    assert_eq!(steps.len(), 3);
+    for ((note, step), end) in sent.iter().zip(&steps).zip(&ends) {
+        assert_eq!(json!(note.env.recipient()), worker().unwrap());
+        assert_eq!(note.body, sent[0].body);
+        assert_eq!(step.body["rule"], "failed-turn-again");
+        assert_eq!(step.body["trigger"], end.place.seq);
+        assert_eq!(step.body["worker"], worker().unwrap());
+        assert_eq!(step.body["note"]["id"], note.env.id);
+        let about = note.env.about.as_ref().unwrap();
+        assert_eq!(about.step.as_ref(), Some(&step.env.id));
+    }
+
+    // A round end alone has no note, and does not set the count back.
+    let alone = turn(&p, "ended", "alone", |m| m.body["notes"] = json!([]));
+    play(&ctx, &alone).await;
+    let last = crashed(&p, "crash-4");
+    for m in [&last, &last, &ends[0], &ends[2]] {
+        play(&ctx, m).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (3, 1));
+    }
+    let said = told(&p).remove(0);
+    assert_eq!(said.body["rule"], "turn-failed");
+    assert_eq!(said.body["to"], "controller");
+    assert!(reason(&said).contains("crash-4"));
+    assert!(reason(&said).contains("after 3 new tries"));
+
+    // A clean turn does.
+    let clean = turn(&p, "ended", "clean-1", |_| ());
+    play(&ctx, &clean).await;
+    let next = crashed(&p, "crash-5");
+    for m in [&next, &next, &last] {
+        play(&ctx, m).await;
+        assert_eq!((notes(&p).len(), told(&p).len()), (4, 1));
+    }
+    assert!(all(&p, "req.bridge.bind").is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_reviewers_crash_repeats_its_request_until_the_last_try() {
+    let (mut p, unit, ctx, first) = under_review().await;
+    let answering = p.answer_requests(&unit).await;
+    let mut ask = first.clone();
+    for n in 1..=3 {
+        let end = reviewer_failed(&p, &format!("crash-{n}"), &ask);
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert_eq!((asks(&p).len(), told(&p).len()), (n + 1, 0));
+        }
+        let next = asks(&p).pop().unwrap();
+        assert_ne!(next.env.id, ask.env.id);
+        assert_eq!(next.env.recipient(), first.env.recipient());
+        assert_eq!(next.body["review"], first.body["review"]);
+        ask = next;
+    }
+    // The same binding all along.
+    assert_eq!(all(&p, "req.bridge.bind").len(), 1);
+    let last = reviewer_failed(&p, "crash-4", &ask);
+    for _ in 0..2 {
+        play(&ctx, &last).await;
+        assert_eq!((asks(&p).len(), told(&p).len()), (4, 1));
+    }
+    assert_eq!(told(&p)[0].body["rule"], "turn-failed");
+    assert!(notes(&p).is_empty());
+    assert!(answering.findings().is_empty());
+    assert_eq!(p.check_published(&unit), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_number_of_tries_is_a_setting() {
+    let file = HostFile::new("failed-turns");
+    for tries in [0, 1] {
+        file.set(&format!("failed_turn_tries = {tries}"));
+        let (p, _, ctx) = coding().await;
+        let d = file.start(service());
+        for n in 1..=2 {
+            let end = crashed(&p, &format!("crash-{n}"));
+            assert_eq!(d.handle(&ctx, &end).await, Handled::Done);
+        }
+        assert_eq!((notes(&p).len(), told(&p).len()), (tries, 2 - tries));
+    }
+}
+
+#[tokio::test]
+async fn a_cut_at_any_write_gives_one_note_and_one_decision() {
+    for (point, after) in [
+        ("doc.coordinator.pool", 0),
+        ("doc.coordinator.pool", 1),
+        ("assign-inbox", 0),
+        ("assign-inbox-ack", 0),
+        ("evt.coordinator.decision", 0),
+    ] {
+        let (p, _, ctx) = coding().await;
+        let end = crashed(&p, "crash-1");
+        stopped(&p, &ctx, &end, point, after).await;
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+        }
+        let out = (notes(&p).len(), decisions(&p, "assign").len());
+        assert_eq!(out, (1, 1), "{point} {after}");
+        assert!(told(&p).is_empty(), "{point} {after}");
+    }
+}
+
+/// Its work is done, or another binding has it.
+#[tokio::test]
+async fn a_turn_with_nothing_to_repeat_is_told_at_once() {
+    for how in ["ready", "rebound", "no-note"] {
+        let (p, unit, ctx) = coding().await;
+        let answering = p.answer_requests(&unit).await;
+        match how {
+            "ready" => {
+                let mut m = ready(0, HEAD, None);
+                m.env.id = "ready-1".into();
+                inject(&p, &mut m);
+                play(&ctx, &m).await;
+            }
+            "rebound" => {
+                revise(&p, "bridge.host-a", IMPL, |d| {
+                    let next = json!({"number":2,"host":"host-a","account":"claude-b",
+                        "model":"model-a"});
+                    d["bindings"].as_array_mut().unwrap().push(next);
+                })
+                .await;
+            }
+            _ => (),
+        }
+        let end = failed(&p, "crash-1", |m| {
+            if how == "no-note" {
+                m.body["notes"] = json!([]);
+            }
+        });
+        for _ in 0..2 {
+            play(&ctx, &end).await;
+            assert_eq!((notes(&p).len(), told(&p).len()), (0, 1), "{how}");
+        }
+        assert!(answering.findings().is_empty());
+    }
+}
