@@ -1,0 +1,18 @@
+{
+  "request": {
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prepared": {
+      "turn_id": "20261219T083000Z-host-a-impl-demo-12-1-1",
+      "binding": 1,
+      "writes": true,
+      "start_head": "4f1c0b9a7e2d5c3b8a6f0e1d2c3b4a5968778695",
+      "session": "new"
+    },
+    "list": {
+      "prefix": "doc.state.task."
+    }
+  },
+  "reply": {
+    "error": "mixed operations"
+  }
+}

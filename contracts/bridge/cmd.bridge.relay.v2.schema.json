@@ -223,13 +223,27 @@
           "required": [
             "doc"
           ],
-          "description": "Added (card): a document to read."
+          "description": "Added (card): a document to read. One that is not there is answered `missing`, not `error`."
+        },
+        "list": {
+          "type": "object",
+          "properties": {
+            "prefix": {
+              "type": "string",
+              "pattern": "^doc\\.[a-z][a-z0-9-]*\\.([A-Za-z0-9_=-]+\\.)*$",
+              "description": "What the names start with: `doc.state.task.`. It ends with a dot, so it never reaches the siblings of a name."
+            }
+          },
+          "required": [
+            "prefix"
+          ],
+          "description": "Added (#3668): the names of the documents under a prefix."
         }
       },
       "required": [
         "token"
       ],
-      "description": "One request line: the token and exactly one command (v2 Command). Added (#2964): the endpoint also takes `prepared`, from roles only (cmd.bridge.prepared.v1). Count the presence of `prepared`, `draft`, `resolve_thread`, `review_recipe`, `pr_review`, `send` and `read`, null included: exactly one may be present, checked against its own schema before its first effect. A mixed line is answered `error` with no effect, in either field order. This schema ignores `prepared`, as it ignores any unknown field, so the count belongs to the handler; cmd.bridge.prepared.v1 refuses the relay keys beside it.",
+      "description": "One request line: the token and exactly one command (v2 Command). Added (#2964): the endpoint also takes `prepared`, from roles only (cmd.bridge.prepared.v1). Count the presence of `prepared`, `draft`, `resolve_thread`, `review_recipe`, `pr_review`, `send`, `read` and `list`, null included: exactly one may be present, checked against its own schema before its first effect. A mixed line is answered `error` with no effect, in either field order. Beside any operation but `list` this schema ignores `prepared`, as it ignores any unknown field, so the count belongs to the handler; cmd.bridge.prepared.v1 refuses the relay keys beside it, but for `list`, whose branch here refuses `prepared`.",
       "oneOf": [
         {
           "required": [
@@ -260,6 +274,11 @@
           "required": [
             "read"
           ]
+        },
+        {
+          "required": [
+            "list"
+          ]
         }
       ]
     },
@@ -271,7 +290,13 @@
         },
         "error": {
           "type": "string",
-          "maxLength": 1024
+          "maxLength": 1024,
+          "description": "Why there is no result: the bridge's refusal, or, with `unknown`, a request that has no answer."
+        },
+        "unknown": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$",
+          "description": "Added (#3668), beside `error` only: the envelope id of a request (`send` of a `req.`) that was sent and has no answer, so its unit may have acted on it. An `error` without it: no request was sent. A reply line that never comes says neither."
         }
       },
       "description": "One reply line.",
@@ -279,7 +304,13 @@
         {
           "required": [
             "ok"
-          ]
+          ],
+          "properties": {
+            "unknown": {
+              "enum": [],
+              "description": "Absent: a result is an answer."
+            }
+          }
         },
         {
           "required": [
@@ -293,7 +324,7 @@
     "request",
     "reply"
   ],
-  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send` and `read` are added. The bridge checks that the seat's role may send the kind, and stamps the envelope. Each command's `ok` is its own (the branches); `error` is the bridge's refusal, as v2's `refusal` line. A request's refusal by its unit is a reply.v1 `refused` in `ok`. Seat references: `draft` is v2's and its `to` and `from` are seat-ref.v1 (a bare string is legacy only); `send` names its seat by parts; the envelope's `to` and `seat` in a reply are envelope.v1's written names, legacy only (hgl-ai#2465).",
+  "description": "cmd.bridge.relay: how a command that an agent types reaches the hub through its role and its bridge, one shape for every unit. From v2's per-turn note endpoint (crates/bridge/src/note_send.rs): loopback TCP at HGL_AI_NOTE_ENDPOINT, one JSON request line and one reply line. v2's four commands stay; `send`, `read` and `list` are added. HGL_AI_RELAY (#3654, point 2) tells a unit's command that it runs in such a turn: roles sets it to the address of the turn's endpoint, and the command then uses this relay, with HGL_AI_NOTE_TOKEN, in place of a hub connection. HGL_AI_NOTE_ENDPOINT does not tell it, since v2 sets that in its turns too. The bridge checks that the seat's role may send the kind, and stamps the envelope. Each command's `ok` is its own (the branches); `error` is the bridge's refusal, as v2's `refusal` line, or, with `unknown`, a request that was sent and has no answer. A request's refusal by its unit is a reply.v1 `refused` in `ok`. Seat references: `draft` is v2's and its `to` and `from` are seat-ref.v1 (a bare string is legacy only); `send` names its seat by parts; the envelope's `to` and `seat` in a reply are envelope.v1's written names, legacy only (hgl-ai#2465).",
   "oneOf": [
     {
       "properties": {
@@ -959,6 +990,10 @@
                   "type": "integer",
                   "minimum": 1,
                   "description": "A document's revision on the hub."
+                },
+                "missing": {
+                  "enum": [],
+                  "description": "Absent: the document is there."
                 }
               },
               "required": [
@@ -969,7 +1004,80 @@
           }
         }
       },
-      "description": "read: the document and its revision."
+      "description": "read: the document and its revision, or an error."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "read"
+          ]
+        },
+        "reply": {
+          "required": [
+            "ok"
+          ],
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "missing": {
+                  "const": true,
+                  "description": "There is no such document, or not at that revision."
+                },
+                "value": {
+                  "enum": [],
+                  "description": "Absent."
+                },
+                "revision": {
+                  "enum": [],
+                  "description": "Absent."
+                }
+              },
+              "required": [
+                "missing"
+              ]
+            }
+          }
+        }
+      },
+      "description": "read of a document that is not there (#3668)."
+    },
+    {
+      "properties": {
+        "request": {
+          "required": [
+            "list"
+          ],
+          "properties": {
+            "prepared": {
+              "enum": [],
+              "description": "Absent: `prepared` beside `list` is a mixed line."
+            }
+          }
+        },
+        "reply": {
+          "properties": {
+            "ok": {
+              "type": "object",
+              "properties": {
+                "names": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^doc\\.[a-z][a-z0-9-]*(\\.[A-Za-z0-9_=-]+)*$"
+                  },
+                  "description": "The whole names of the documents under the prefix, in order; empty where there is none. Reader check: each starts with the prefix."
+                }
+              },
+              "required": [
+                "names"
+              ]
+            }
+          }
+        }
+      },
+      "description": "list: the names (#3668)."
     }
   ]
 }
