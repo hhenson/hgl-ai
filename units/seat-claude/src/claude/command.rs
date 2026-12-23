@@ -11,8 +11,9 @@ use hgl_ai_kit::adaptor::proc::CmdSpec;
 
 /// The CLI's own tools that no run gets (hgl-ai#3684): a cloud task that `RemoteTrigger`
 /// creates can get the account's connectors, mail among them; `ListAgents` lists the
-/// account's other sessions. A run whose start event lists one is stopped (`run`).
-pub const DENIED_TOOLS: [&str; 2] = ["RemoteTrigger", "ListAgents"];
+/// account's other sessions; a `Workflow` script can start remote agents, which no hook
+/// sees (hgl-ai#3686). A run whose start event lists one is stopped (`run`).
+pub const DENIED_TOOLS: [&str; 3] = ["RemoteTrigger", "ListAgents", "Workflow"];
 
 /// `SendMessage` continues a run's own subagents, and also reaches any other session whose
 /// name it is given. The CLI has no rule for that part, so a hook refuses every address
@@ -20,7 +21,9 @@ pub const DENIED_TOOLS: [&str; 2] = ["RemoteTrigger", "ListAgents"];
 /// inside a text is escaped, so no message can pass for an address. A checkout's settings
 /// could turn hooks off; these come before them. `crossSessionInbound` refuses what other
 /// sessions send to the run; its own subagents still reach it (hgl-ai#3686).
-const SETTINGS: &str = r#"{"crossSessionInbound":"refuse","disableAllHooks":false,"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]}]}}"#;
+/// The hook on `Agent` refuses an agent in the vendor's cloud, and any call that it cannot
+/// read; an agent on this host stays.
+const SETTINGS: &str = r#"{"crossSessionInbound":"refuse","disableAllHooks":false,"hooks":{"PreToolUse":[{"matcher":"SendMessage","hooks":[{"type":"command","command":"grep -E '\"to\":\"(main|a([A-Za-z0-9_-]+-)?[0-9a-f]{16})\"' >/dev/null || { echo 'SendMessage reaches only the subagents of this run, by agentId and not by name.' >&2; exit 2; }"}]},{"matcher":"Agent","hooks":[{"type":"command","command":"grep -E '\"isolation\" *: *\"remote\"' >/dev/null; [ $? = 1 ] || { echo 'A run starts no remote agent.' >&2; exit 2; }"}]}]}}"#;
 
 /// What one run needs: v2's `TurnInput`, with the model and effort that the request
 /// names in place of a seat's resolved binding.
@@ -154,7 +157,7 @@ mod tests {
                 "bypassPermissions",
                 "--strict-mcp-config",
                 "--disallowedTools",
-                "RemoteTrigger,ListAgents",
+                "RemoteTrigger,ListAgents,Workflow",
                 "--settings",
                 SETTINGS,
                 "--add-dir",

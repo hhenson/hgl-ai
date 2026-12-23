@@ -126,7 +126,7 @@ done
 # Nor may a run load the MCP servers of the user or the project.
 [ -n "$strict" ] || die "MCP servers of other scopes are on"
 # hgl-ai#3684: nor may it start with a tool that reaches the account's other sessions.
-for tool in RemoteTrigger ListAgents; do
+for tool in RemoteTrigger ListAgents Workflow; do
   case ,$denied, in *,$tool,*) ;; *) die "$tool is on" ;; esac
 done
 [ -n "${CLAUDE_CONFIG_DIR:-}" ] || die "no CLAUDE_CONFIG_DIR"
