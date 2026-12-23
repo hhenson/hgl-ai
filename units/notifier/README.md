@@ -1,0 +1,124 @@
+# Notifier
+
+First slice of hgl-ai#2400: what is urgent goes to the owner **at once**, by push or email,
+and is tried again until a channel takes it. The digest, the report and stalls follow
+("Left", below).
+
+- Provides `doc.notifier.item.v1` (`doc.notifier.item.<event id>`), the kit's `health`, and
+  `override` with `skip` and `unskip`.
+- Consumes `evt.coordinator.decision.v2`, `evt.roles.question.v1`,
+  `evt.deploy.rolled_back.v1`, `evt.receiver.report.v1`, every `evt.<unit>.override`
+  (`override-record.v1`) and `doc.rules.v2`.
+- Commands: `hgl-ai notifier serve`, `health`, `override skip|unskip MESSAGE --reason ...`.
+
+## What is sent
+
+A row of `urgent` in the rules decides, and nothing in this unit. An event that matches no
+row sends nothing. The rows are read again for each event. For v3's escalations the rules
+need this row, which the first rules document does not have yet:
+
+```json
+{ "event": "evt.coordinator.decision", "when": { "action": ["escalate"], "state": ["applied"] } }
+```
+
+`{ "event": "evt.deploy.rolled_back" }` and `{ "event": "evt.receiver.report" }` do the same
+for a roll-back and for a landing that a person must look at. `rules set` replaces the whole
+list, so send every row.
+
+The health check `urgent` lists the events of the rows, and those that this version does not
+read.
+
+A title is one line, bounded, with known secrets and home paths masked, since it leaves the
+fleet. No context is sent. The link is the question's thread on the console, or else the
+issue or pull request, or else the console.
+
+## Delivery
+
+1. The item is written as `unsent` before the event is acknowledged.
+2. The channels are tried in their order. The first that takes it is used, and the item is
+   `sent`.
+3. Where none does, the item keeps each channel's reason and `next_at`. The wait doubles.
+   A new item goes before those that failed.
+4. Where only the record of a delivery fails, the record is written again and the message is
+   not sent again. A process killed between the two sends it once more after its restart.
+5. A question that is withdrawn before a channel took it is `dropped`.
+
+With no channel set, items stay `unsent`. The health check `delivery` says how many wait and
+why the oldest does. Both are warnings, so a dead channel does not roll the unit back.
+
+The **first** start on a hub sends urgent events of the last `first_start_minutes` only: the
+hub gives a new reader 14 days of them. `doc.notifier.begun` holds that time. Later starts
+send all that came while the unit was down.
+
+## Settings
+
+`[notifier]` of the host file. It is read again before each message, each attempt and each
+health check, so no change needs a restart. A bad value keeps the last good one of its key.
+The health check `settings` shows the values in force and what is wrong. `hgl-ai notifier
+health` after a change tries waiting items on new channels at once.
+
+```toml
+[notifier]
+console_url = "https://console.example"                       # optional
+issue_url = "https://forge.example/owner/{repo}/issues/{n}"   # optional
+
+[notifier.hub]
+url = "nats://hub.example"
+credential = "/path/to/notifier.nk"
+
+[[notifier.notify]]                     # tried in this order
+kind = "ntfy"
+url = "https://ntfy.example/topic"
+token_file = "/path/to/ntfy.token"          # optional, mode 0600
+
+[[notifier.notify]]
+kind = "slack"
+webhook_file = "/path/to/slack.url"         # mode 0600
+
+[[notifier.notify]]
+kind = "email"
+smtp = "smtp.example:587"
+tls = "starttls"                        # or "tls", or "none" to a loopback relay
+from = "fleet@example.com"
+to = ["owner@example.com"]
+user = "fleet"                          # optional, with password_file
+password_file = "/path/to/smtp.password"    # mode 0600
+```
+
+One channel takes each item. For two readers, such as the owner and the operator, let both
+follow one ntfy topic or Slack channel, or name both in `to`.
+
+| `[notifier.tuning]` | Default | Range | |
+| --- | --- | --- | --- |
+| `attempt_seconds` | 10 | 1 to 120 | One channel's attempt |
+| `retry_min_seconds` | 30 | 1 to 3600 | The first wait after a failure |
+| `retry_max_seconds` | 1800 | 1 to 86400 | Up to which the wait doubles |
+| `title_chars` | 200 | 20 to 1000 | Characters of a title |
+| `keep_days` | 30 | 15 to 3650 | Records of items that are over; deleted at a start |
+| `first_start_minutes` | 60 | 0 to 20160 | See "Delivery" |
+
+## Source in v2
+
+Copied at `fae84b3177ab514c1e0b390b6f6fa8a98cfec344`.
+
+| From | To | Changed |
+| --- | --- | --- |
+| `crates/notify/src/{lib,http,email,secret,tests}.rs` | `src/notify/` | The attempt's time-out is a setting |
+| `Notify`, `SmtpTls` and the channel checks of `crates/config/src/console.rs` | `src/channel.rs` | `to` is required: there are no console users here |
+| `on_new_question`, `on_status_from`, `tell_status`, `send_disk`, `p1_retry`, `disk_retry`, `p1_backoff`, `p1_loop`, `restore`, `restore_disk`, `undelivered` of `crates/console/src/service.rs` | `src/item.rs`, `src/sender.rs`, `src/service.rs` | The lists under `P1_KEY` and `DISK_KEY` are one document for each item, each with its own wait. The rules' rows replace the alert markers |
+
+From units: `redact.rs` with its cases and the shape of `settings.rs` from the coordinator,
+`schema.rs`, `build.rs` and `way.rs` from usage.
+
+## Left of hgl-ai#2400
+
+- Stalls (`evt.watcher.stall`), pushed when still there on a later tick. No unit sends one yet.
+- The digest at `evt.scheduler.tick`, with the hourly `p2` batch, `evt.lander.landed`, the
+  overrides and what is set aside. It can read the events by place, so nothing that is
+  passed over now is lost to it while the hub holds it.
+- `doc.notifier.report`, `hgl-ai report post` and `list`, and the gate-speed report with its
+  page.
+- A question that was answered, not withdrawn, before a channel took it is still sent.
+
+Run `sh ci/v3-gate.sh --hub notifier` on Linux, and with `--integration` for the real program
+on a live hub.
