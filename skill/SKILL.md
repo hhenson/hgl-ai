@@ -417,9 +417,10 @@ figures are starting values to tune.
   hold the rest.
 - Label each member `bundled` and never assign it alone. The bundle takes the highest
   priority and risk of its members.
-- Do not bundle P1, wrong results a user meets today, design questions, anything waiting
-  for the owner, or work of a stage that is running. In hgl-ai and the HGL
-  standard library keep a bundle inside one unit.
+- Keep P1s and wrong results a user meets today out of bundles of small faults. A group
+  of them with the same cause does make one bundle, at P1 or P2.
+- Do not bundle design questions, anything waiting for the owner, or work of a stage that
+  is running. In hgl-ai and the HGL standard library keep a bundle inside one unit.
 - Put a new small review finding into the open bundle of its area while that has no
   author yet, not into an issue of its own.
 - Order first the bundle whose cause removes the most members.

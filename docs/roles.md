@@ -726,9 +726,11 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
      without the `bundled` label; it does not hold the rest.
   6. **Labels.** A member gets the label `bundled` and is not assigned alone. The bundle
      takes the highest priority and risk of its members.
-  7. **Not bundled.** P1, wrong results a user meets today, design questions, anything
-     waiting for the owner, and work of a stage that is running. In hgl-ai and the HGL
-     standard library a bundle stays inside one unit.
+  7. **Kept apart.** P1s and wrong results a user meets today do not go into a bundle of
+     small faults. A group of them with the same cause does make one bundle, at P1 or P2
+     (operator note 172601). Not bundled at all: design questions, anything waiting for
+     the owner, and work of a stage that is running. In hgl-ai and the HGL standard
+     library a bundle stays inside one unit.
   8. **Review findings.** A new small finding goes into the open bundle of its area while
      that has no author yet, not into an issue of its own.
   9. **Order.** First the bundle whose cause removes the most members. The controller
