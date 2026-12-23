@@ -66,7 +66,8 @@ request, the older joins it, or is refused where it names another head or task.
 
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
 at its EVT place before the event is acknowledged. A place that was never
-delivered stays missing until `unskip` delivers it ([below](#a-loss)). The copy
+delivered stays missing until `unskip` delivers it ([below](#a-loss)). An `unskip` of a
+message from an EVT that is gone is refused, and it stays aside. The copy
 also keeps the time when the hub made `EVT`, saved before the first event is
 taken. It is compared at each start, before each event is taken, before each
 judgement and at each reading of the tail. A page or fact lost after it was saved
@@ -85,10 +86,12 @@ places. No setting and no command declares it empty. A change lands past it only
 1. Each turn that could write, ended or running, in the `doc.bridge.seat.*` documents of
    the task's workers and topics has its `started` event in the copy, after the last lost
    place. A turn that does not say that it could not write counts.
-2. The writer chain is unbroken from `main` to the head, as always.
+2. The writer chain is unbroken from `main` to the head. A task that started from a
+   `carried` head waits: that head can be older than the loss.
 3. The bridge's stream is the one from before the loss. The copy keeps the time when the
    hub made it, and how far EVT had come then. A loss that begins earlier is never got
-   past, nor is any if the time differs or was not saved.
+   past, nor is any if the time differs or was not saved. A time that could not be
+   saved at the start is tried again every `recheck_seconds`.
 
 Any other change waits. Line 1 is `missing` and names the loss and the oldest turn that
 is not proved. The way out is a new task and pull request. `evidence` is a warning that
@@ -99,7 +102,10 @@ error, for the host to start it again. The start keeps the old head whole as
 `doc.lander.evidence.before.<time>`, with its pages, and begins a new copy that names it.
 No old fact is judged and no old place is compared with a new one. A saved push is settled
 from Git first. A `through_seq` in `landing.revoked` is a place of the old EVT, so it shuts
-out too much: remove or renew the row. Do not reset the copy by hand.
+out too much: remove or renew the row. So does a drop that a lander from before #3257
+saved, which does not say of which EVT its place is: the coordinator's asks for that head
+stay refused until the new EVT is past that place. An ask from the console, Slack or the
+operator admits the head. Do not reset the copy by hand.
 
 ### Which gate
 

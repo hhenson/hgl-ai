@@ -287,3 +287,75 @@ async fn a_dropped_head_comes_back_by_a_push_in_an_evt_made_again() -> Result<()
     running.stop().await?;
     Ok(())
 }
+
+async fn set_aside(fleet: &Fleet, way: &str, message: &str) -> Result<Reply> {
+    let body = json!({"way":way,"item":{"id":message},"reason":"a test"});
+    let request = Draft::new("req.lander.override", body).id(format!("{way}-1"));
+    fleet.ask("operator", request).await
+}
+
+#[tokio::test]
+async fn a_message_set_aside_before_evt_was_made_again_takes_no_place_in_it() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    let forge = fleet.hub("forge");
+    let comment = || Draft::new("evt.forge.comment", json!({}));
+    for _ in 0..20 {
+        forge.publish(comment()).await?;
+    }
+    let (lander, mut running) = fleet.start(fleet.site()).await?;
+    let tail = fleet.hub("lander").events_tail().await?.seq;
+    let read = |s: &hgl_ai_kit::Status| s.handled.iter().any(|(at, ..)| at.seq == tail);
+    running.wait(read).await;
+    // Neither try of it can be saved.
+    for _ in 0..2 {
+        hub.cut(EVIDENCE, 0);
+    }
+    let place = forge.publish(comment().id("aside-1")).await?.place.seq;
+    let stuck = running.wait(|s| s.stuck.is_some()).await.stuck;
+    assert_eq!(stuck.unwrap().0, "aside-1");
+    let reply = set_aside(&fleet, "skip", "aside-1").await?;
+    assert_eq!(reply.state, Said::Done, "{reply:?}");
+    running.stop().await?;
+    drop(lander);
+
+    hub.remake_stream("EVT");
+    fleet.clock.advance(seconds(600));
+    let (_lander, running) = fleet.start(fleet.site()).await?;
+    let reply = set_aside(&fleet, "unskip", "aside-1").await?;
+    assert_eq!(reply.state, Said::Refused, "{reply:?}");
+    let why = reply.reason.unwrap();
+    assert!(why.contains("not shown to be of the EVT"), "{why}");
+    let copy = evidence(&fleet).await?;
+    assert!(copy["through"].as_u64().unwrap() < place, "{copy}");
+    // The new EVT's own event at that place is taken, as is each before it.
+    let count = place + 2;
+    for _ in 0..count {
+        forge.publish(comment()).await?;
+    }
+    hub.until(|hub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == EVIDENCE);
+        last.is_some_and(|w| w.value["facts"] == count)
+    })
+    .await;
+    let copy = evidence(&fleet).await?;
+    assert!(copy["through"].as_u64().unwrap() > place, "{copy}");
+    assert_eq!(copy["missing"], json!([]));
+    running.stop().await?;
+    Ok(())
+}
+
+/// Until it is saved, a range lost meanwhile is never got past.
+#[tokio::test]
+async fn the_time_of_the_seat_documents_is_saved_later_if_a_start_cannot_read_it() -> Result<()> {
+    let (fleet, hub) = Fleet::on_memory(Work::Silent).await?;
+    hub.cut("stream:KV_doc_bridge", 0);
+    let (lander, running) = fleet.start(fleet.site()).await?;
+    assert!(evidence(&fleet).await?.get("seats").is_none());
+    until(&lander, &hub, |hub| {
+        let last = hub.writes().into_iter().rfind(|w| w.name == EVIDENCE);
+        last.is_some_and(|w| w.value["seats"].is_object())
+    })
+    .await;
+    running.stop().await?;
+    Ok(())
+}

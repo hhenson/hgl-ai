@@ -87,7 +87,7 @@ pub fn concerns(m: &Message, repo: &str, issue: u64, pr: u64) -> bool {
 
 /// When the hub made the stream of the bridge's documents.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-struct Seats {
+pub(crate) struct Seats {
     made: Time,
     /// The EVT tail, read after that time. It says nothing of a loss that
     /// begins earlier: the bridge's stream can have been another one then.
@@ -138,6 +138,11 @@ impl Head {
 
     fn read(value: Value) -> Result<Self> {
         serde_json::from_value(value).context("invalid evidence head")
+    }
+
+    /// One that follows another has what was saved before the loss.
+    fn lacks_seats(&self) -> bool {
+        self.seats.is_none() && self.before.is_none()
     }
 
     /// When the bridge's stream was made, if that was saved before every loss.
@@ -215,7 +220,7 @@ pub async fn same_evt(hub: &dyn Hub, saved: Time) -> Result<()> {
 }
 
 /// `None`: it cannot be read now. Until it is saved, no loss is got past.
-async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
+pub(crate) async fn seats(hub: &dyn Hub, made: Time) -> Option<Seats> {
     let read = async {
         let seats = hub.stream_state(loss::SEATS).await?;
         // Read second: what comes after it was published beside that stream.
@@ -280,8 +285,7 @@ impl History {
                         keep(hub.as_ref(), old.made, saved.value).await?;
                         Some(old.follow(made))
                     }
-                    // One that follows another has what was saved before the loss.
-                    Ok(made) if old.seats.is_none() && old.before.is_none() => {
+                    Ok(made) if old.lacks_seats() => {
                         let seats = seats(hub.as_ref(), made).await;
                         seats.map(|s| Head {
                             seats: Some(s),
@@ -374,6 +378,41 @@ impl History {
         })
     }
 
+    /// The EVT for which [seats] is still to be read and saved.
+    pub(crate) fn lacks_seats(&self) -> Option<Time> {
+        self.head.lacks_seats().then_some(self.head.made)
+    }
+
+    pub(crate) async fn save_seats(&mut self, seats: Seats) -> Result<()> {
+        // Another instance can have saved it, and this one read that since.
+        if !self.head.lacks_seats() {
+            return Ok(());
+        }
+        let head = Head {
+            seats: Some(seats),
+            ..self.head.clone()
+        };
+        self.save_head(head).await
+    }
+
+    /// The kit keeps a message set aside with its place, also when EVT is made
+    /// again. There that place is another event's (`unskip`).
+    async fn of_this_evt(&self, m: &Message) -> Result<()> {
+        let made = self.head.made;
+        if m.accepted_at().is_some_and(|at| at > made) {
+            return Ok(());
+        }
+        // An older kit kept no time. What the hub has at the place decides.
+        let there = self.hub.read_at(&m.place).await?;
+        ensure!(
+            there.is_some_and(|there| there == *m),
+            "{} is not shown to be of the EVT made at {made:?}: its place {} counts for nothing",
+            m.env.id,
+            m.place.seq
+        );
+        Ok(())
+    }
+
     /// Save one delivery at its place. `true`: a new fact. A copy delivered
     /// again changes nothing. A revision another instance wrote is a
     /// [HubError::Conflict]: load again, then take the message again.
@@ -382,6 +421,7 @@ impl History {
             m.place.stream == hub::EVENTS && m.place.seq > 0,
             "not an EVT delivery"
         );
+        self.of_this_evt(m).await?;
         let seq = m.place.seq;
         if !self.head.lacks(seq) {
             return Ok(false);

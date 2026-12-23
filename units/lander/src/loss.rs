@@ -1,7 +1,8 @@
 //! What a landing can rest on where a part of EVT is gone for good (#3257).
 //! The bridge's seat documents keep every turn of a task. Where each turn
 //! that could write began after the loss, so did the head, and nothing lost
-//! can be about it. What is lost stays missing in the copy (`history.rs`).
+//! can be about it. A carried head can be older, so a task that starts from one
+//! waits. What is lost stays missing in the copy (`history.rs`).
 use crate::{evidence::bridge, schema};
 use anyhow::Result;
 use hgl_ai_kit::{
@@ -52,9 +53,11 @@ pub(crate) struct Turn {
 
 impl Turn {
     fn began(&self, m: &Message, last: u64) -> bool {
-        m.place.seq > last
-            && bridge(m, "evt.bridge.turn")
-            && m.body["phase"] == "started"
+        m.place.seq > last && m.body["phase"] == "started" && self.is_of(m)
+    }
+
+    fn is_of(&self, m: &Message) -> bool {
+        bridge(m, "evt.bridge.turn")
             && m.body["id"] == *self.id
             && serde_json::from_value::<Seat>(m.body["seat"].clone())
                 .is_ok_and(|seat| seat == self.seat)
@@ -134,12 +137,24 @@ pub(crate) fn unproved(lost: &Lost, turns: &Turns, events: &[Message]) -> Option
         Err(why) => return Some(format!("{lost} is lost, and {why}: nothing lands")),
     };
     let began = |t: &&Turn| events.iter().any(|m| t.began(m, lost.last()));
-    let turn = turns.iter().find(|t| !began(t))?;
-    let seat = turn.seat.key().unwrap_or_default();
+    if let Some(turn) = turns.iter().find(|t| !began(t)) {
+        let seat = turn.seat.key().unwrap_or_default();
+        return Some(format!(
+            "{lost} is lost, and turn {} of {seat} is not shown to have begun after that: \
+             land the change by a new task and pull request",
+            turn.id
+        ));
+    }
+    // The writer chain then ends at that head, not on `main`.
+    let carried = |m: &&Message| {
+        let stamped = ["carried", "wrote"].iter().any(|k| m.body.get(k).is_some());
+        stamped && turns.iter().any(|t| t.is_of(m))
+    };
+    let turn = events.iter().find(carried)?.body["id"].as_str();
     Some(format!(
-        "{lost} is lost, and turn {} of {seat} is not shown to have begun after that: \
-         land the change by a new task and pull request",
-        turn.id
+        "{lost} is lost, and turn {} started from a carried head, which can be older: \
+         land the change by a new task and pull request that start from main",
+        turn.unwrap_or_default()
     ))
 }
 

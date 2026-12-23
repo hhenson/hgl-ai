@@ -166,3 +166,27 @@ fn the_contracts_own_end_is_a_turn_that_could_write() {
     assert_eq!(found.len(), 1);
     assert_eq!(json!(found[0].id), ended["body"]["id"]);
 }
+
+/// Its head can be older than the loss, also where the turn is not.
+#[tokio::test]
+async fn a_task_that_started_from_a_carried_head_waits() {
+    let hub = hub();
+    let first = started(&hub, NEW, "worker").await;
+    let rows = vec![end(NEW, "worker", true)];
+    save(&hub, "worker.impl.demo.12", doc("worker", rows)).await;
+    let lost = Lost {
+        remade: Some(Time::UNIX_EPOCH),
+        ..lost(&hub, &[]).await
+    };
+    let turns = read(&hub, &lost).await;
+    assert_eq!(unproved(&lost, &turns, std::slice::from_ref(&first)), None);
+    let mut stamped = first.clone();
+    stamped.body["carried"] = json!("c34185852cc04766a30e52305d53a19a0049484e");
+    stamped.body["wrote"] = json!(["claude"]);
+    let mut ended = stamped.clone();
+    ended.body["phase"] = json!("ended");
+    for events in [vec![stamped], vec![first, ended]] {
+        let why = unproved(&lost, &turns, &events).unwrap();
+        assert!(why.contains(NEW) && why.contains("carried head"), "{why}");
+    }
+}

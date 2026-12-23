@@ -538,17 +538,54 @@ impl Lander {
         Ok(names)
     }
 
-    /// One loop for each repository. It ends only with an error, as where EVT
-    /// was made again: this run holds places of the old one in many hands.
+    /// It ends only with an error, as where EVT was made again: this run holds
+    /// places of the old one in many hands. The two are polled side by side: a
+    /// loop can be next in line for the history that the watch waits for.
     pub async fn work(&self) -> Result<()> {
-        let mut loops = FuturesUnordered::new();
-        let mut known = BTreeSet::new();
+        tokio::select! {
+            biased;
+            ended = self.watch_evt() => ended,
+            ended = self.serve() => ended,
+        }
+    }
+
+    /// Ends once EVT was made again. What a start could not save of the
+    /// bridge's stream is tried again here, before there is a loss.
+    async fn watch_evt(&self) -> Result<()> {
         loop {
             if let Err(e) = self.same_evt().await
                 && e.is::<Remade>()
             {
                 return Err(e);
             }
+            self.save_seats().await;
+            let figures = self.settings.current().figures;
+            let again = self.now() + seconds(figures.recheck_seconds);
+            let clock = self.hub.clock();
+            tokio::select! {
+                () = self.remade.notified() => {}
+                () = clock.until(again) => {}
+            }
+        }
+    }
+
+    async fn save_seats(&self) {
+        let lacks = self.history.lock().await.lacks_seats();
+        let Some(made) = lacks else { return };
+        let Some(seats) = crate::history::seats(self.hub.as_ref(), made).await else {
+            return;
+        };
+        if let Err(e) = self.history.lock().await.save_seats(seats).await {
+            let why = redact(&e.to_string());
+            tracing::warn!(%why, "the time of the seat documents is not saved");
+        }
+    }
+
+    /// One loop for each repository.
+    async fn serve(&self) -> Result<()> {
+        let mut loops = FuturesUnordered::new();
+        let mut known = BTreeSet::new();
+        loop {
             let s = self.settings.current();
             match self.served(&s).await {
                 Ok(names) => {
@@ -565,7 +602,6 @@ impl Lander {
             let clock = self.hub.clock();
             tokio::select! {
                 Some(()) = loops.next() => anyhow::bail!("a landing loop ended"),
-                () = self.remade.notified() => {}
                 () = clock.until(again) => {}
             }
         }
@@ -1389,6 +1425,11 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64)
         };
     }
     let through = format!("read through EVT {read}");
+    // One set aside in an EVT that is gone is refused, so do not send for it.
+    let unskip = match lost.as_ref().is_some_and(|l| !l.ranges.is_empty()) {
+        true => "unskip the message if one is set aside there. Else ",
+        false => "",
+    };
     // A change can land past it, by the rule of `loss.rs`.
     let without = match &lost {
         None => None,
@@ -1400,7 +1441,7 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64)
                 return Check::fail(
                     "evidence",
                     format!("{through}. {lost} is lost, and {why}: nothing lands"),
-                    "unskip the message if one is set aside there, else ask the architect",
+                    format!("{unskip}ask the architect"),
                 );
             }
             Err(e) => Some(format!(
@@ -1424,8 +1465,7 @@ async fn caught_up(hub: &dyn Hub, history: (Time, u64, Option<Lost>), tail: u64)
             Check::warn(
                 "evidence",
                 redact(&format!("{line}. {without}")),
-                "unskip the message if one is set aside there. Else a change from before that \
-                 needs a new task and pull request",
+                format!("{unskip}a change from before that needs a new task and pull request"),
             )
         }
         (Some(line), None) => Check::warn(

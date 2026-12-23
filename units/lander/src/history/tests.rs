@@ -349,3 +349,46 @@ async fn a_head_from_before_the_seat_time_gets_it_at_the_next_start() {
     hub.remake_stream("KV_doc_bridge");
     assert_eq!(load(&hub).await.head.seats, h.head.seats);
 }
+
+/// The kit gives a message set aside again at the place it had (`unskip`).
+#[tokio::test]
+async fn a_message_of_an_evt_that_is_gone_is_not_taken() {
+    let (hub, _) = MemoryHub::scripted();
+    let mut old = Vec::new();
+    for _ in 0..3 {
+        old.push(event(&hub, "evt.forge.pr", 1).await);
+    }
+    let mut h = load(&hub).await;
+    h.take(&old[0], BIG).await.unwrap();
+    let bare = |m: &Message| Message {
+        place: Place::new(hub::EVENTS, m.place.seq),
+        ..m.clone()
+    };
+    // Of this EVT it counts at its place, also where no time was kept.
+    assert!(h.take(&bare(&old[1]), BIG).await.unwrap());
+
+    hub.remake_stream("EVT");
+    let mut h = load(&hub).await;
+    let refused = async |h: &mut History, m: &Message| {
+        let e = h.take(m, BIG).await.unwrap_err().to_string();
+        assert!(e.contains("not shown to be of the EVT"), "{e}");
+    };
+    // Its place is empty yet, and then another event's.
+    let mut new = Vec::new();
+    for _ in 0..4 {
+        for m in [&old[2], &bare(&old[2])] {
+            refused(&mut h, m).await;
+        }
+        new.push(event(&hub, "evt.forge.pr", 2).await);
+    }
+    assert_eq!((h.through(), h.missing()), (0, &[][..]));
+    for m in &new {
+        assert!(h.take(m, BIG).await.unwrap());
+        refused(&mut h, &old[2]).await;
+    }
+    for h in [&h, &load(&hub).await] {
+        assert_eq!((h.through(), h.missing()), (4, &[][..]));
+        assert_eq!(seen(h, 1).0, Vec::<u64>::new());
+        assert_eq!(seen(h, 2).0, vec![1, 2, 3, 4]);
+    }
+}
