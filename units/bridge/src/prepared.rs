@@ -6,7 +6,7 @@ use note_send::Handler;
 
 const CONTRACT: &str = "cmd.bridge.prepared.v1";
 
-const OPERATIONS: [&str; 7] = [
+const OPERATIONS: [&str; 8] = [
     "prepared",
     "draft",
     "resolve_thread",
@@ -14,6 +14,7 @@ const OPERATIONS: [&str; 7] = [
     "pr_review",
     "send",
     "read",
+    "list",
 ];
 
 pub(super) enum Operation {
