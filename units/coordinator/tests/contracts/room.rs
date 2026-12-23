@@ -139,7 +139,7 @@ async fn an_end_admits_the_task_that_has_waited_longest() {
 /// that is not what it waits for, it must say so (#3886).
 #[tokio::test]
 async fn a_waiting_task_says_once_that_it_needs_the_owner_now() {
-    let (p, unit, ctx, _) = full().await;
+    let (mut p, unit, ctx, _) = full().await;
     revise(&p, "rules", "doc.rules.rules", |r| {
         r["tasks_in_hand"] = json!(3);
         for a in r["accounts"].as_object_mut().unwrap().values_mut() {
