@@ -5,7 +5,7 @@ use hgl_ai_builder::{
     build::Platform,
     container::nonce_carriers,
     exec::{
-        ArtifactTarget, Cancel, Executor, HostError, Spent, StepRun, StepSpec, Workspace,
+        Again, ArtifactTarget, Cancel, Executor, HostError, Spent, StepRun, StepSpec, Workspace,
         ssh::{Conn, Dialect, Ssh, set_helper_source},
     },
     lane::Lane,
@@ -685,6 +685,70 @@ async fn a_displaced_builder_leaves_its_checkout_to_the_new_owner_of_the_root() 
     worker.shutdown_remote().await;
 }
 
+/// Before the second try, and only then, the file is removed.
+struct Repair(Option<PathBuf>);
+impl Again for Repair {
+    fn again(&mut self, _: &Cancel) -> bool {
+        self.0.take().is_some_and(|fault| {
+            fs::remove_file(fault).unwrap();
+            true
+        })
+    }
+}
+
+/// hgl-ai#4038: the connection fails while the files are listed or copied.
+#[test]
+fn a_copy_that_the_connection_fails_is_tried_again() {
+    let remote = Remote::new();
+    let ssh = remote.unowned();
+    let src = remote.place.join("src");
+    fs::write(src.join("a.txt"), "whole").unwrap();
+    let closed = src.join("closed.log");
+    fs::write(&closed, "secret").unwrap();
+    fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o0)).unwrap();
+    let dir = remote.root.join("collected");
+    let collect = |pattern: &str, again: &mut Repair| {
+        let target = ArtifactTarget {
+            dir: &dir,
+            kept: &[],
+            spent: &mut Default::default(),
+            seen: &mut Default::default(),
+            limit: 256,
+            again,
+        };
+        let cancel = Cancel::default();
+        ssh.collect(
+            &remote.workspace(),
+            ".",
+            &[pattern.into()],
+            &[],
+            target,
+            &cancel,
+        )
+    };
+    for (marker, part) in [
+        ("down", "could not be listed"),
+        ("copy-fails", "the remote copy"),
+    ] {
+        let marker = remote.root.join(marker);
+        fs::write(&marker, "").unwrap();
+        let got = collect("a.*", &mut Repair(None));
+        assert_eq!((got.files.len(), got.left_out.len()), (0, 0));
+        let why = got.fault().unwrap().to_string();
+        assert!(why.contains(part), "{why}");
+        let got = collect("a.*", &mut Repair(Some(marker)));
+        assert_eq!(got.files, [dir.join("a.txt")]);
+        assert_eq!(fs::read(&got.files[0]).unwrap(), b"whole");
+        assert!(got.fault().is_none() && got.left_out.is_empty());
+    }
+    // The step made this one so. Root can read it.
+    if fs::File::open(&closed).is_err() {
+        let got = collect("closed.*", &mut Repair(None));
+        assert_eq!(got.left_out, ["closed.log could not be opened"]);
+        assert!(got.fault().is_none());
+    }
+}
+
 /// hgl-ai#3009: a copy that a later one replaced was still charged once, and at its size.
 #[test]
 fn a_replaced_copy_is_charged_once_over_both_passes() {
@@ -706,6 +770,7 @@ fn a_replaced_copy_is_charged_once_over_both_passes() {
             spent: &mut spent,
             seen: &mut Default::default(),
             limit: 256,
+            again: &mut Repair(None),
         };
         ssh.collect(
             &remote.workspace(),

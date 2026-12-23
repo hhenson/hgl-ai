@@ -140,9 +140,10 @@
               "test-writer",
               "pin-updater",
               "screen",
-              "designer"
+              "designer",
+              "deputy"
             ],
-            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), and designer, a control role of its own (#2445, hgl-ai#2840), as doc.state.seat.v2 has it."
+            "description": "v2 Role; debugger, test-writer and pin-updater are added (page 2), screen (#2407, #2408), and designer, a control role of its own (#2445, hgl-ai#2840), as doc.state.seat.v2 has it. deputy is added (hgl-ai#3953): the control seat that answers the owner."
           },
           "runtime": {
             "type": "string",
@@ -318,7 +319,8 @@
                   "debugger",
                   "test-writer",
                   "screen",
-                  "designer"
+                  "designer",
+                  "deputy"
                 ]
               }
             },

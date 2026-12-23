@@ -4,11 +4,11 @@ First slice of hgl-ai#2397: an agent's question becomes one thread, the owner's 
 recorded on it once, and its seat gets the answer as a note. Conversations too.
 
 - Provides `doc.owner.thread.v1`, `evt.owner.answer.v1`, `evt.owner.said.v1`,
-  `evt.owner.decided.v1`, `req.owner.answer.v1` (all but its type `record`, hgl-ai#3977), the notes `note.answer.v1` and `note.said.v1`, the kit's `health`,
-  and `override.owner.v1` with the way `close`.
+  `evt.owner.decided.v1`, `req.owner.answer.v1`, `req.owner.find.v1` with its result
+  `find-result.v1`, `req.owner.import.v1`, the notes `note.answer.v1` and `note.said.v1`, the kit's `health`, and `override.owner.v1` with the way `close`.
 - Consumes `evt.roles.question.v1`, `evt.bridge.note.v1` (what became of its notes),
   `evt.rules.changed.v1` (one that names a thread), `doc.rules.v2` (the controller's and the
-  architect's seat) and its own first two events.
+  architect's seat), `doc.state.day.v1` (the lines of the day, for the search) and its own first two events.
 - Commands: the group `thread` (below).
 
 ## From an answer to its note
@@ -54,6 +54,124 @@ message, request, health check or start. The health check `inputs` names what is
 note. What the event says is fixed in the pending document before the record is written. An
 answer has its own event and none of these.
 
+## Search
+
+`req.owner.find` is answered from memory (`src/index.rs`, `src/find.rs`). The unit reads every
+thread whole at its start, and reads a thread again before the next search where it has written it
+since. It follows the days that unit state writes. A plain scan, no search engine.
+
+- **Words:** each one is in the thread, in any order, also inside a longer word; a phrase in
+  quotes. Case, accents and line breaks do not count. Searched are the title, the question with its
+  options, the issue, the id, every message (also those that the record left out), the decisions and
+  the answer. Hits show messages and decisions; words found elsewhere give a row with no hit.
+- **Time:** a thread is found by each time at which something was said, decided or changed in it, and
+  stands at the newest of them inside `from` and `to`. With `around` the rows nearest to that time
+  are chosen, and go by time too.
+- **`decided`:** one row for each decision that is not struck, so a thread can come more than once.
+  The words are in its line, or in the title, the question or the answer of its thread.
+- **Lines of the day** count as rows. `projects` takes those of its repositories. `decided`, `changes`
+  and `via` give none.
+- **`next`:** a thread that changes between two pages keeps its place in them, so none comes twice or
+  is passed over. After a restart of the unit a search begins anew, and the refusal says so.
+- **A place** gives the messages around it whole, the nearest first, as many as one answer holds. A
+  message with no id in the record gets one made from its thread and its number.
+
+## The words of the terminal
+
+`hgl-ai thread record`, for the operator's session, keeps what is said in the terminal: the
+owner's words (`--of owner`) and the operator's (`--of operator`). They go into the conversation
+of their day, which is made with the first of them, with `via: terminal`. It is a record only:
+no event, no note, so no turn. The owner's message to it from the page or Slack is refused, as
+nobody would be told of it: a new conversation is the way on. Decisions are made, corrected and
+struck in it as in any thread.
+
+- **The day** is that of the operator's machine, unless `--day` names it.
+- **`--left-out`** says that pasted text is missing. The words have "pasted text, left out" in
+  its place; where they have it nowhere, it is put at their end. With no words at all it stands
+  alone.
+- **Secrets** are masked as the roles unit masks them (`src/redact.rs`), by the command before it
+  writes or sends anything, and by the unit again.
+- **Only the operator:** the unit refuses `record` from a face, and the command refuses a seat's
+  turn.
+- **A decision** in the terminal is entered by `thread decide`, with the thread and the message id
+  that `record` prints.
+
+Each message is a file of the caller's own (mode 0600) in `hgl-ai/owner/terminal` of
+`$XDG_STATE_HOME`, else of `.local/state` at home, from before it is sent until the unit has it. So with
+no hub the words wait, the command says so in one line and fails (10 where the hub is not
+reached), and the next `record` sends them first, under their id and day. The time on a message is
+when the hub got it, and after such a gap the order can differ. `thread health` says how many wait.
+
+### The mod of the operator's session
+
+`terminal/` is a mod for Claude Code, 2.1.333 or newer, that hands the words to `thread record`. It
+is loaded with the session and records nothing until it is switched on, which holds for the next
+sessions too:
+
+```
+D=/path/to/hgl-ai/units/owner/terminal   # absolute, so that it holds in any directory
+test -f "$D/hooks/register.js" && claude --plugin-dir "$D"
+/terminal-words on       switches it on
+/terminal-words off      switches it off
+/terminal-words          says which, what it counted, and how the last message is recorded
+```
+
+The first two lines start each session of the operator. The `test` is there because Claude Code
+(2.1.354) gives no warning where the directory has no mod: the session would start as usual and
+record nothing. With it, no session starts.
+
+**Before it is switched on for the first time,** the owner types a few words, pastes one and types
+on, in the terminal that will be used, and `/terminal-words` shows what it would record. If the
+paste shows as typed there, it stays off, and the operator enters decisions by command
+(hgl-ai#3978).
+
+| In the terminal | Handed over |
+| --- | --- |
+| The owner types a message | The words that one key each brought; the mark in place of all else |
+| Nothing in it is known to be typed, or it comes from another app | One message with the mark alone |
+| A choice in a form of the session | The question and the options chosen; the mark for any other text |
+| The operator's last text, in a turn that the owner's words began | The text |
+| Text between two steps, a turn that something else began, an interrupted turn, a slash command | Nothing |
+
+- **Where it is not sure it leaves out,** and counts: a text from the history, one cut and put back,
+  a completion, keys that come in one bundle.
+- **It holds up nothing.** A failure is one line. What the command could not even keep stays in the
+  session's memory and goes with the next words; it is lost where the session ends before.
+- **Options** in the settings of Claude Code, `pluginConfigs` under `owner-terminal`: `command`
+  (`hgl-ai`), and `undo_steps` (5000), the texts of one message for which an undo keeps the words.
+- **Tests:** `tests/terminal.mjs` plays a session, with 22 cases of the box, in the integration tier
+  (node). The program itself is not run there. Tried by hand in 2.1.354 with a stand-in for the
+  model and for `hgl-ai`: typed words, a short and a long paste, a line break, the history, a
+  message that waits for a running turn, a form.
+
+## What is old comes in once
+
+`hgl-ai thread import FILE`, the operator's, brings in v2's threads and the old decisions
+(`src/import.rs`, `src/old.rs`). One request for each row, no note and no event, since each is on its
+issue already. `--dry-run` runs the same import over a hub that keeps the writes to itself
+(`src/dry.rs`), so it says of each row what the import would, and writes nothing.
+
+```
+hgl-ai thread list --json > FILE        in v2
+hgl-ai thread import FILE --dry-run
+hgl-ai thread import FILE
+```
+
+- **A row** is one JSON value: a thread as v2's `thread list --json` or `thread show --json` prints it,
+  or a decision: `{"line", "at", "by", "link", "thread" or "day"}`, and where they are known `issue`,
+  `replaces` (`{"thread", "id"}`) and `id`. With no `id` it gets one made from its thread or day, its
+  link and its line. A row that is bad is named and holds up no other; the command then exits with 1.
+- **A thread** keeps its id, times, senders and answer. Its messages get ids, the owner's a `via` (a
+  user `slack:...` is Slack, any other the page), an answer its decision, and the thread its projects.
+  A record that v2 has shortened is refused: `thread show ID --json` has it whole.
+- **An open thread stays v2's.** A message in it says so, and v3 takes no words for it. Once v2 has the
+  answer, a new file brings it in, as it does the later words of an answered thread. What was put into
+  a thread here stays. After v2 is retired, `override close` ends one that is left.
+- **A decision** goes into its thread, or into the conversation of its day, with a message that has the
+  link. The threads of a file go first, then the decisions by their time.
+- **Once:** the same row again changes nothing, also where the owner has struck the decision since. An
+  id that another thread or decision has is refused. After a stop, run the same again.
+
 ## Documents of its own
 
 A record is bounded. What it shortens or drops is kept whole beside it, since the hub holds
@@ -61,7 +179,7 @@ events for 14 days only, and `thread show` puts it together again.
 
 | Document | Holds |
 | --- | --- |
-| `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole |
+| `doc.owner.opened.<thread>` | The seat by its parts, the task, and the question whole; of a thread of v2 the digest of what came in |
 | `doc.owner.whole.<thread>.<message id>` | A message that the record shortened or dropped |
 | `doc.owner.answered.<thread>` | An answer that the record shortened |
 | `doc.owner.decision.<thread>.<decision>` | A decision that the record dropped, and the revision that had it |
@@ -77,7 +195,9 @@ in the thread is kept as a plain message. Only the seat that asked withdraws a q
 
 ```
 hgl-ai thread list [--open] [--kind question|conversation] [--search TEXT]
-hgl-ai thread show ID
+hgl-ai thread show ID [--at MESSAGE [--before N] [--after N]]
+hgl-ai thread find [WORDS...] [--from D] [--to D] [--around D] [--project REPO] [--changed KIND]
+                   [--decided] [--via page|slack|terminal] [--limit N] [--after NEXT]
 hgl-ai thread answer ID accept|reject|option LABEL|other [--body TEXT | --body-file FILE] [--note TEXT]
 hgl-ai thread say ID --body TEXT
 hgl-ai thread start --title TEXT --body TEXT [--seat SEAT] [--issue REPO#N]
@@ -85,6 +205,8 @@ hgl-ai thread close ID
 hgl-ai thread decide ID --line TEXT [--issue REPO#N] [--replaces THREAD/DECISION] [--message MESSAGE]
 hgl-ai thread correct ID DECISION [--line TEXT] [--issue REPO#N]
 hgl-ai thread strike ID DECISION
+hgl-ai thread record --of owner|operator --body-file FILE [--day YYYY-MM-DD] [--left-out]
+hgl-ai thread import FILE [--dry-run]
 hgl-ai thread override close THREAD --reason REASON
 hgl-ai thread override skip|unskip MESSAGE --reason REASON
 hgl-ai thread serve | health
@@ -95,8 +217,13 @@ operator relays them, with `--user` (default `owner`), `--handle` and `--id`. Th
 the host file, and `serve` with `[owner.hub]`. With no answer in time the outcome is not known:
 ask again with the `--id` that the command prints.
 
+`find` and `show --at` ask the unit. D is a day of the machine's own zone, `YYYY-MM-DD`, or a time,
+`YYYYMMDDTHHMMSSZ`; `--to` a day has that day too, and `--around` a day is its noon. `--project` and
+`--changed` can be given more than once. An argument of several words is a phrase.
+
 In a control seat's turn a command goes by the turn's relay. The bridge may read
-`doc.owner.thread` alone, so there `show` has a long thread as its record does, and says so.
+`doc.owner.thread` alone, so there `show` has a long thread as its record does, and says so. `find`
+and `show --at` need the bridge to let the role send `req.owner.find` (hgl-ai#3960).
 
 `override close` closes any open thread, a question too, and states no word of the owner.
 `thread health` shows the settings. The service's own checks are in `req.owner.health`.
@@ -116,6 +243,13 @@ shows the values in force.
 | `record_kib` | 256 | 64 to 384 | A whole record |
 | `quote_kib` | 256 | 1 to 384 | The question, and the option, as a note quotes them |
 | `answer_wait_seconds` | 300 | 5 to 3600 | A command's wait for the unit |
+| `waiting_kib` | 4096 | 1024 to 65536 | All words of the terminal that wait on a machine; more are refused |
+| `find_rows` | 50 | 1 to 1000 | The rows of one answer to a search, where it names no `limit`, and at most |
+| `find_hits` | 10 | 1 to 100 | The hits of one thread: those in the time asked for, then those with the most words, then the newest |
+| `find_side_chars` | 200 | 1 to 2000 | A hit's sentence on each side of it |
+| `find_messages` | 20 | 1 to 1000 | The messages on each side of a place, where it names no number, and at most |
+| `find_slow_ms` | 500 | 1 to 60000 | The health check `search` warns from here; it gives the slowest search since the last check |
+| `days_again_seconds` | 30 | 1 to 3600 | Until the lines of the day are followed again, where the hub ended that |
 
 ## Source in v2
 
@@ -129,8 +263,8 @@ Copied at `96f595fd1f04a002f9e6fa3b825232375ef8ba10`.
 | `fold_batch` of `crates/console/src/service.rs` | `src/service.rs` | The kit's service loop |
 | `thread list` and `show` of `crates/hgl-ai/src/cmd/owner.rs` | `src/command.rs` | Times are UTC |
 
-From units: `schema.rs`, `build.rs` and the shape of `settings.rs` from the notifier, `way.rs`
-from usage.
+From units: `redact.rs` and its cases from roles, `schema.rs`, `build.rs` and the shape of
+`settings.rs` from the notifier, `way.rs` from usage.
 
 ## Left of hgl-ai#2397
 

@@ -2199,7 +2199,8 @@ mod tests {
         out.read_exact(&mut [0]).unwrap();
         let hidden = container::nonce_carriers(&nonce).len() == 1;
         // To a step that started later than all of them, a hidden process is another's.
-        let readings = (live_rss(&nonce, launched), live_rss(&nonce, Duration::MAX));
+        let read = |at| live_rss(&[("no nonce", at), (&nonce, at)])[1];
+        let readings = (read(launched), read(Duration::MAX));
         drop(std::fs::OpenOptions::new().write(true).open(&end).unwrap());
         out.read_to_end(&mut Vec::new()).unwrap();
         drop(step.stdin.take());
@@ -2241,7 +2242,7 @@ mod tests {
             let record = left(dir.path(), &nonce, cap.id(), Some(leader));
             assert!(!container::nonce_carriers(&nonce).is_empty());
             // hgl-ai#3008: the real read finds the step.
-            let resident = crate::driver::admission::live_rss(&nonce, Duration::MAX);
+            let resident = crate::driver::admission::live_rss(&[(&nonce, Duration::MAX)])[0];
             assert_eq!(
                 resident.is_some_and(|bytes| bytes > 0),
                 cfg!(target_os = "linux")

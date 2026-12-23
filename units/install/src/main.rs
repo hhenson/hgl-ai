@@ -13,6 +13,7 @@ macro_rules! report {
 }
 
 mod access;
+mod change;
 mod client;
 mod components;
 mod conf;
@@ -23,10 +24,12 @@ pub mod forge;
 mod further;
 mod hub;
 mod isolation;
+mod limits;
 mod linux;
 mod login;
 mod managed;
 mod owner;
+mod pair;
 mod places;
 mod plan;
 mod reader;
@@ -331,9 +334,9 @@ async fn install(args: &[&str]) -> Result<()> {
             };
             owner::stop_by_signals();
             if rest == ["--policy"] {
-                return owner.replace_policy(file.as_ref());
+                return whole(owner.replace_policy(file.as_ref()));
             }
-            return owner.landing(file.as_ref(), !rest.is_empty());
+            return whole(owner.landing(file.as_ref(), !rest.is_empty()));
         }
         ["install", "console", file] => {
             let owner = owner::Owner {
@@ -344,6 +347,27 @@ async fn install(args: &[&str]) -> Result<()> {
             };
             owner::stop_by_signals();
             return owner.console(file.as_ref());
+        }
+        ["install", "pairs", file] => {
+            let owner = owner::Owner {
+                sys: &sys::RealSystem,
+                uid: 0,
+                base: "/".into(),
+                installer: std::env::current_exe()?,
+            };
+            owner::stop_by_signals();
+            return whole(owner.pairs(file.as_ref()));
+        }
+        ["install", "pair", unit, rest @ ..]
+            if matches!(rest, [] | ["--back"] | ["--release", _]) =>
+        {
+            let mut host = client::Host::open()?;
+            let home = host.home.clone();
+            let (root, io) = (std::path::Path::new(pair::ROOT), pair::Real(&home));
+            if rest == ["--back"] {
+                return whole(pair::back(root, &mut host, unit, &io));
+            }
+            return whole(pair::switch(root, &host, unit, rest.get(1).copied(), &io));
         }
         // The parts of `console`: two as its login, two as the hub's.
         ["install", "console-key"] => {
@@ -367,7 +391,13 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "profile"] => {
             let home = home()?;
             let (generation, profile) = plan::profile(&home)?;
-            print!("# {generation}\n{}", toml::to_string(&profile)?);
+            println!("# {generation}");
+            // A reload changes what the hub has, and not its name.
+            let now = plan::text_generation(&home)?;
+            if now != generation {
+                println!("# now {now}");
+            }
+            print!("{}", toml::to_string(&profile)?);
             return Ok(());
         }
         ["install", "buckets"] => {
@@ -377,7 +407,8 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "first-event"] => {
             let home = home()?;
-            let service = ["is-enabled", "hgl-v3-lander.service"];
+            let service = pair::label(&home, "lander");
+            let service = ["is-enabled", &service];
             if linux::control(&home, &service).is_ok_and(|s| s == "enabled") {
                 return Ok(());
             }
@@ -399,17 +430,17 @@ async fn install(args: &[&str]) -> Result<()> {
         ["install", "receiver"] => return whole(receiver::run(&request()?).await),
         ["install", "access"] => {
             let request: access::Request = request()?;
-            return whole(request.run(&sys::RealSystem));
+            return whole(request.run(&request.limits.system()));
         }
         ["install", "token", user, label] => {
             let request: access::Request = request()?;
-            print!("{}", request.issue(&sys::RealSystem, user, label)?);
-            return Ok(());
+            let made = request.issue(&request.limits.system(), user, label);
+            return whole(made.map(|token| print!("{token}")));
         }
         ["install", "token-lacks", path] => {
             let request: access::Request = request()?;
             let token = client::secret(&home()?, path.as_ref())?;
-            for scope in request.lacks(&sys::RealSystem, &request.adaptor, &token)? {
+            for scope in request.lacks(&request.limits.system(), &request.adaptor, &token)? {
                 report!("{scope}");
             }
             return Ok(());
@@ -418,7 +449,7 @@ async fn install(args: &[&str]) -> Result<()> {
             let request: access::Request = request()?;
             let user = &request.worker;
             let token = worker::token(&home()?, path.as_ref(), &request.api, &user.name)?;
-            for scope in request.lacks(&sys::RealSystem, user, &token)? {
+            for scope in request.lacks(&request.limits.system(), user, &token)? {
                 report!("{scope}");
             }
             return Ok(());
@@ -445,7 +476,8 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["install", "stop", name] => {
             anyhow::ensure!(hub::APPLICATIONS.contains(name), "{name} is no service");
-            linux::control(&home()?, &["stop", &format!("hgl-v3-{name}.service")])?;
+            let home = home()?;
+            linux::control(&home, &["stop", &pair::label(&home, name)])?;
             return Ok(());
         }
         ["install", "hub", verb @ ("free" | "stop" | "start")] => {
@@ -458,7 +490,8 @@ async fn install(args: &[&str]) -> Result<()> {
             let settings = host.settings()?;
             let staged = |name: &str| settings.program.contains_key(name);
             let control = |args: &[&str]| linux::control(&host.home, args);
-            for name in start::readers(verb, staged, control)? {
+            let label = |name: &str| pair::label(&host.home, name);
+            for name in start::readers(verb, staged, label, control)? {
                 report!("{name}");
             }
             return Ok(());
@@ -513,7 +546,7 @@ async fn install(args: &[&str]) -> Result<()> {
         }
         ["help", "install"] | ["install", "--help"] | ["help", "doctor"] => {
             report!(
-                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
+                "install prepare|apply|verify|stage < profile\ninstall login ACCOUNT --runtime RUNTIME --user USER [--pasted] [--reauth]\ninstall root BRIDGE USER\ninstall landing FILE [--undo|--policy] (as root)\ninstall console FILE (as root)\ninstall pairs FILE (as root)\ninstall pair UNIT [--release COMMIT.BUILD|--back]\ninstall recover-removal --quiesced --effects-settled < profile\ninstall migrate-workers [--quiesced --effects-settled]\ninstall switch --quiesced --effects-settled < profile\ninstall check-forge DIR < profile\ninstall check-rights < report\ninstall backup SRC DEST\ninstall restore SRC DEST MANIFEST_SHA256\ndoctor [--json]\ndoctor backup SRC MANIFEST_SHA256 [--max-age-secs SECS] [--json]"
             );
             return Ok(());
         }

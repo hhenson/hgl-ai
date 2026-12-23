@@ -19,7 +19,7 @@ use serde_json::Value;
 mod inputs;
 use inputs::CONTRACTS;
 
-const UNITS: [&str; 3] = ["common", "bridge", "usage"];
+const UNITS: [&str; 4] = ["common", "bridge", "roles", "usage"];
 
 /// The kit's player reads a directory: the contracts of `UNITS` and the unit's manifest in one.
 fn staged() -> OwnedDir {

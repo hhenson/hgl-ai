@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "doc.notifier.item.<id>: one notification to the owner, what was sent and whether it arrived. Extracted from v2's `Notification` (`title`, `priority`, `link`), `Priority`, `Failure` and `send` (crates/notify/src/lib.rs), and from the console's kept unsent notices (`on_new_question`, `p2_batch`, `p1_retry`, `disk_retry` in crates/console/src/service.rs). v2 stores no record per item: `send` returns the channel that took it or the failures. Added: `id`, `source`, `state`, `channel`, `failures`, `created_at`, `sent_at`, `next_at`. Key: the item id.",
+  "description": "doc.notifier.item.<id>: one notification to the owner, what was sent and whether it arrived. Extracted from v2's `Notification` (`title`, `priority`, `link`), `Priority`, `Failure` and `send` (crates/notify/src/lib.rs), and from the console's kept unsent notices (`on_new_question`, `p2_batch`, `p1_retry`, `disk_retry` in crates/console/src/service.rs). v2 stores no record per item: `send` returns the channel that took it or the failures. Added: `id`, `source`, `state`, `channel`, `failures`, `created_at`, `sent_at`, `next_at`; (hgl-ai#3983) `wake` and `said`. Key: the item id.",
   "type": "object",
   "required": ["id", "title", "priority", "link", "state"],
   "properties": {
@@ -42,6 +42,24 @@
     },
     "created_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
     "sent_at": { "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
-    "next_at": { "description": "When an unsent item is tried again.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" }
+    "next_at": { "description": "When an unsent item is tried again.", "type": "string", "pattern": "^[0-9]{8}T[0-9]{6}Z$" },
+    "wake": {
+      "description": "Added (hgl-ai#3983): the id of the `wake` note that was sent for it.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "said": {
+      "description": "Added (hgl-ai#3983): the deputy's message that went out above the title and the link. Absent where none had come in time, or it had nothing to say.",
+      "type": "object",
+      "required": ["id", "text"],
+      "properties": {
+        "id": {
+          "description": "The id of its evt.roles.question.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        },
+        "text": { "type": "string", "minLength": 1 }
+      }
+    }
   }
 }

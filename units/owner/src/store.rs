@@ -11,6 +11,9 @@
 //! A decision goes the same way to `evt.owner.decided`, which sends no note. What that event
 //! says is fixed in the pending document before the record is written, since the record then
 //! no longer shows what a correction changed.
+//!
+//! Words of the terminal are recorded on the thread of their day, and that is all: they have
+//! no event and no note.
 
 use hgl_ai_kit::{
     About, Doc, Draft, Hub, HubError, Message, Place, Revision, Seat,
@@ -24,17 +27,19 @@ use crate::{
     event::{Ask, Body, Event, Refused, Sender, Signed, fold, note_text, refuse},
     model::{
         self, Answer, Change, ChangeKind, Choice, Decision, DecisionRef, Fate, Leave, Left, Limits,
-        OPERATOR, OWNER, Priority, Thread, Via, check_id, conversation_id, derived, parse_issue,
+        OPERATOR, OWNER, Priority, Speaker, Thread, Via, check_id, conversation_id, derived,
+        parse_issue,
     },
+    redact::redact,
 };
 
 pub const RULES: &str = "doc.rules.rules";
 pub const ANSWER: &str = "evt.owner.answer";
 pub const SAID: &str = "evt.owner.said";
 const DECIDED: &str = "evt.owner.decided";
-const THREAD: &str = "doc.owner.thread.";
+pub const THREAD: &str = "doc.owner.thread.";
 /// How a thread was opened ([`Opened`]). This one and the seven below are the unit's own.
-const OPENED: &str = "doc.owner.opened.";
+pub const OPENED: &str = "doc.owner.opened.";
 /// `<thread>.<message id>`: a message that the record has shortened or dropped ([`Whole`]).
 const WHOLE: &str = "doc.owner.whole.";
 /// An answer that the record has shortened.
@@ -47,7 +52,7 @@ const PENDING: &str = "doc.owner.pending.";
 /// `<note>`: whose words a note of the unit carries ([`Carried`]).
 const NOTE: &str = "doc.owner.note.";
 /// Room in the hub's largest message for the envelope and the body's other fields.
-const ENVELOPE_ROOM: usize = 4096;
+pub const ENVELOPE_ROOM: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,6 +77,9 @@ pub struct Opened {
     /// The question, whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
+    /// A thread of v2: the digest of what came in ([`crate::import`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,7 +145,7 @@ fn task(about: Option<&About>) -> Option<About> {
 
 // ---- The record ----
 
-async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread, Revision)>> {
+pub(crate) async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread, Revision)>> {
     let Some(doc) = hub.doc_get(&format!("{THREAD}{id}")).await? else {
         return Ok(None);
     };
@@ -146,7 +154,30 @@ async fn thread_doc(hub: &dyn Hub, id: &str) -> Result<Option<(Thread, Revision)
 }
 
 async fn opened(hub: &dyn Hub, id: &str) -> Result<Option<Opened>> {
-    read(hub, &format!("{OPENED}{id}")).await
+    Ok(opened_at(hub, id).await?.map(|(how, _)| how))
+}
+
+/// How a thread was opened, and the revision that says it.
+pub(crate) async fn opened_at(hub: &dyn Hub, id: &str) -> Result<Option<(Opened, Revision)>> {
+    let Some(doc) = hub.doc_get(&format!("{OPENED}{id}")).await? else {
+        return Ok(None);
+    };
+    let revision = doc.revision;
+    Ok(Some((decode(doc)?, revision)))
+}
+
+/// Write `value` over `revision`, or where nothing is yet.
+pub(crate) async fn put<T: Serialize>(
+    hub: &dyn Hub,
+    name: &str,
+    value: &T,
+    revision: Option<Revision>,
+) -> Result<()> {
+    match revision {
+        Some(r) => hub.doc_update(name, encode(value), r).await?,
+        None => hub.doc_create(name, encode(value)).await?,
+    };
+    Ok(())
 }
 
 /// The record with the question whole: an answer's note and message quote it and the
@@ -163,7 +194,7 @@ fn with_question(mut t: Thread, opened: Option<&Opened>) -> Thread {
 }
 
 /// Keep beside the record what it leaves out, before it is written over `of`.
-async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revision>) -> Result<()> {
+pub(crate) async fn keep(hub: &dyn Hub, id: &str, left: &Left, of: Option<Revision>) -> Result<()> {
     for c in &left.changes {
         create(hub, &format!("{CHANGE}{id}.{}", c.id), c).await?;
     }
@@ -326,7 +357,7 @@ pub async fn record(hub: &dyn Hub, ev: &Event, limits: &Limits) -> Result<Record
 // ---- Decisions and changes ----
 
 /// The message `id` of `t`, whole, also where the record has dropped it.
-async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Option<model::Message>> {
+pub(crate) async fn message(hub: &dyn Hub, t: &Thread, id: &str) -> Result<Option<model::Message>> {
     let kept = t.messages.iter().find(|m| m.id.as_deref() == Some(id));
     let whole = match t.partial() {
         true => read::<Whole>(hub, &format!("{WHOLE}{}.{id}", t.id)).await?,
@@ -402,7 +433,7 @@ async fn decided(
 }
 
 /// Refused where `older` is not there, or another decision has replaced it.
-async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()> {
+pub(crate) async fn replaceable(hub: &dyn Hub, older: &DecisionRef) -> Result<()> {
     let there = match thread_doc(hub, &older.thread).await? {
         Some((t, _)) => with_decision(hub, t, &older.id).await?,
         None => return Err(refuse(format!("no thread {}", older.thread)).into()),
@@ -433,7 +464,7 @@ async fn plan(hub: &dyn Hub, request: &str, event: &Value, of: Revision) -> Resu
 }
 
 /// Mark the decision `older` as replaced by `newer` in its own thread, once.
-async fn replace(
+pub(crate) async fn replace(
     hub: &dyn Hub,
     older: &DecisionRef,
     newer: &DecisionRef,
@@ -602,6 +633,7 @@ pub async fn question(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<(
             seat,
             about: task(about),
             ask: Some(ask.clone()),
+            import: None,
         };
         if !create(hub, &format!("{OPENED}{}", ev.thread), &how).await?
             && opened(hub, &ev.thread).await?.map(|o| o.by).as_ref() != Some(&ev.id)
@@ -635,6 +667,19 @@ pub async fn conversation_seat(hub: &dyn Hub, wanted: Option<&str>) -> Result<Se
     }
 }
 
+/// The id of the conversation that `by` opens, and whether it is opened.
+pub(crate) async fn conversation(hub: &dyn Hub, by: &str) -> Result<(String, bool)> {
+    let mut salt = 0;
+    loop {
+        let thread = conversation_id(by, salt);
+        match opened(hub, &thread).await? {
+            Some(o) if o.by == by => return Ok((thread, true)),
+            Some(_) => salt += 1,
+            None => return Ok((thread, false)),
+        }
+    }
+}
+
 /// An input read from `req.owner.answer`, whose body its contract accepts.
 struct Input {
     ev: Event,
@@ -663,30 +708,46 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
         _ => {}
     }
     let id = &msg.env.id;
+    let mut sender = Sender::Owner(signed.clone());
     let (thread, opening) = match &body {
-        Body::Start { seat, issue, .. } => {
-            let mut salt = 0;
-            loop {
-                let thread = conversation_id(id, salt);
-                match opened(hub, &thread).await? {
-                    Some(o) if o.by == *id => break (thread, None),
-                    Some(_) => salt += 1,
-                    None => {
-                        let about = issue.as_deref().and_then(parse_issue);
-                        let how = Opened {
-                            by: id.clone(),
-                            seat: conversation_seat(hub, seat.as_deref()).await?,
-                            about: about.map(|(repo, issue)| About {
-                                repo: Some(repo),
-                                issue: Some(issue),
-                                ..About::default()
-                            }),
-                            ask: None,
-                        };
-                        break (thread, Some(how));
-                    }
-                }
+        Body::Start { seat, issue, .. } => match conversation(hub, id).await? {
+            (thread, true) => (thread, None),
+            (thread, false) => {
+                let about = issue.as_deref().and_then(parse_issue);
+                let how = Opened {
+                    by: id.clone(),
+                    seat: conversation_seat(hub, seat.as_deref()).await?,
+                    about: about.map(|(repo, issue)| About {
+                        repo: Some(repo),
+                        issue: Some(issue),
+                        ..About::default()
+                    }),
+                    ask: None,
+                    import: None,
+                };
+                (thread, Some(how))
             }
+        },
+        Body::Record { day, of, .. } => {
+            if msg.env.sender != OPERATOR {
+                return Err(refuse("only the operator records the terminal's words").into());
+            }
+            if *of == Speaker::Operator {
+                sender = Sender::Operator;
+            }
+            // No request has such an id.
+            let by = format!("day:{day}");
+            let (thread, there) = conversation(hub, &by).await?;
+            let how = Opened {
+                by,
+                seat: Seat::Control {
+                    name: OPERATOR.into(),
+                },
+                about: None,
+                ask: None,
+                import: None,
+            };
+            (thread, (!there).then_some(how))
         }
         _ => {
             let thread = msg.body["id"].as_str().unwrap_or_default();
@@ -697,7 +758,7 @@ async fn input(hub: &dyn Hub, msg: &Message) -> Result<Input> {
     let ev = Event {
         thread,
         id: id.clone(),
-        sender: Sender::Owner(signed.clone()),
+        sender,
         at: utc_stamp(msg.env.time),
         seq: None,
         body,
@@ -787,8 +848,29 @@ pub enum Outcome {
     Unfinished(HubError),
 }
 
+/// The body of a `record` with its secrets masked, and refused where the hub's largest
+/// message does not hold it with what stands around it.
+pub fn masked(mut body: Value) -> std::result::Result<Value, Refused> {
+    if let Some(text) = body["body"].as_str() {
+        body["body"] = json!(redact(text));
+    }
+    let size = body.to_string().len() + ENVELOPE_ROOM;
+    if size > MAX_MESSAGE_BYTES {
+        return Err(refuse(format!(
+            "too long to record: shorten it by {} bytes or more",
+            size - MAX_MESSAGE_BYTES
+        )));
+    }
+    Ok(body)
+}
+
 /// Take one `req.owner.answer`. An `Err` of the hub: nothing is known to be written.
 pub async fn take(hub: &dyn Hub, msg: &Message, limits: &Limits) -> Result<Outcome> {
+    let mut msg = msg.clone();
+    if msg.body["type"] == "record" {
+        msg.body = masked(msg.body)?;
+    }
+    let msg = &msg;
     let i = input(hub, msg).await?;
     check(hub, &i, limits).await?;
     let pending = json!({ "message": msg.to_json(), "place": msg.place });
@@ -1173,7 +1255,12 @@ async fn whole(hub: &dyn Hub, t: Thread) -> Result<Thread> {
         let Some(whole) = read::<Whole>(hub, &name).await? else {
             continue;
         };
-        let kept = t.messages.iter_mut().find(|m| m.id == whole.message.id);
+        // One with no id is beside the record only once it is dropped.
+        let id = whole.message.id.as_ref();
+        let kept = t
+            .messages
+            .iter_mut()
+            .find(|m| id.is_some() && m.id.as_ref() == id);
         match (kept, whole.n) {
             (Some(m), _) => m.body = whole.message.body,
             (None, Some(n)) if n < t.older => dropped.push((n, whole.message)),

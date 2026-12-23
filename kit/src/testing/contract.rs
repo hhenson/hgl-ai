@@ -528,7 +528,9 @@ async fn play(
 /// envelope, acknowledged with no reply. Each reply names the request. Of a unit's ways
 /// out (`override.<unit>.v<N>`), an `ok` example of the kit's `skip` or `unskip` acts on
 /// what is set aside, which no example gives: it is answered either way, and the kit's
-/// own tests hold what it does.
+/// own tests hold what it does. An `ok` one that the unit puts off
+/// ([`Unit::way_or_later`](crate::Unit::way_or_later)) is taken, and the unit's own tests
+/// hold how it ends; a `bad` one put off is a finding.
 async fn ask_examples(
     player: &mut Player,
     running: &mut Running,
@@ -553,6 +555,7 @@ async fn ask_examples(
                 }
             }
             let kit_way = ways && matches!(ex.value["body"]["way"].as_str(), Some(SKIP | UNSKIP));
+            let earlier = running.status().deferred;
             let given = match player.give_example(id, &ex.value, good) {
                 Ok(given) => given,
                 Err(e) => {
@@ -569,12 +572,26 @@ async fn ask_examples(
                     .find(|(from, _)| *from == given.place)
                     .map_or_else(|| given.place.clone(), |(_, to)| to.clone())
             };
-            let Some(status) =
-                wait(running, answering, |s| s.settled.contains(&destination(s))).await
+            // Not yet is no answer, and none follows while the player's clock stands.
+            let times = |deferred: &[String]| {
+                let id = given.id.as_ref();
+                deferred.iter().filter(|d| Some(*d) == id).count()
+            };
+            let put_off = |s: &Status| times(&s.deferred) > times(&earlier);
+            let Some(status) = wait(running, answering, |s| {
+                s.settled.contains(&destination(s)) || put_off(s)
+            })
+            .await
             else {
                 return;
             };
             r.played.push(ex.file.display().to_string());
+            if put_off(&status) && !status.settled.contains(&destination(&status)) {
+                if !good {
+                    r.findings.push(format!("{file}: not refused, but put off"));
+                }
+                continue;
+            }
             if status.unread.contains(&destination(&status)) {
                 if good {
                     r.findings.push(format!("{file}: the kit cannot read it"));

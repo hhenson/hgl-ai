@@ -130,8 +130,8 @@ fn agent_units(settings: &toml::Table) -> Result<Vec<String>> {
     Ok(units.keys().cloned().collect())
 }
 
-fn reviewed(policy: &Policy, what: &str) -> Result<String> {
-    let bytes = image(&policy.path, false)?;
+fn reviewed(host: &Host, policy: &Policy, what: &str) -> Result<String> {
+    let bytes = image(&policy.path, Some(host.limits().program_mib))?;
     ensure!(
         bytes.len() <= 1 << 20 && digest(&bytes) == policy.sha256,
         "{what} digest mismatch"
@@ -293,6 +293,11 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         self.add(dest, Input::Program(p.path.clone(), p.sha256.clone()))
     }
 
+    /// The program that a pair had, from where root keeps it.
+    pub(super) fn adopted(&mut self, dest: PathBuf, from: &Path, sha256: &str) -> Result<()> {
+        self.add(dest, Input::Program(from.into(), sha256.into()))
+    }
+
     pub(super) fn cli(&mut self, host: &Host, program: &Program) -> Result<String> {
         let cli = host.commands().join("bin/hgl-ai");
         self.program(cli.clone(), program)?;
@@ -346,7 +351,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
         ensure!(is_host(name), "invalid skill name");
         self.add(
             host.commands().join("skills").join(name).join("SKILL.md"),
-            Input::Text(reviewed(policy, "skill")?),
+            Input::Text(reviewed(host, policy, "skill")?),
         )
     }
 
@@ -367,7 +372,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                 "stage the release manifest and list together"
             );
             for (name, policy) in files {
-                let text = reviewed(policy, "manifest")?;
+                let text = reviewed(host, policy, "manifest")?;
                 if name == RELEASE_LIST {
                     let list: toml::Table = toml::from_str(&text)
                         .map_err(|_| anyhow::anyhow!("invalid release list"))?;
@@ -541,7 +546,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             Ok(())
         };
         let mut env = String::new();
-        let args = match name {
+        let args = crate::pair::arguments(app);
+        match name {
             "builder" | "tester" => {
                 let tree = s.tree.as_ref().context("missing tree settings")?;
                 cfg.insert("tree".into(), tree.settings(host, &s.host)?);
@@ -569,9 +575,6 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                             && !p.settings.contains_key("remote"),
                         "local toolchain required"
                     );
-                    " builder serve"
-                } else {
-                    " test serve"
                 }
             }
             "deploy" => {
@@ -589,11 +592,9 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                 if role == "deploy-agent" {
                     ensure!(!p.settings.contains_key("signer"), "agent cannot sign");
                     self.check_agent(host, settings, &p.settings)?;
-                    " agent"
                 } else {
                     check_deploy(&p.settings)?;
                     setting(&p.settings, "signer")?;
-                    " serve"
                 }
             }
             _ => {
@@ -605,9 +606,8 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
                         .context("missing reviewed landing policy")?;
                     set("landing", policy.path.display().to_string().into())?;
                 }
-                ""
             }
-        };
+        }
         cfg.insert(name.into(), table.into());
         self.add(config.clone(), Input::Text(toml::to_string(&cfg)?))?;
         self.program(exe.clone(), p)?;
@@ -655,7 +655,7 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             let sha = match &input {
                 Input::Program(src, sha) => {
                     ensure!(
-                        digest(&image(src, false)?) == *sha,
+                        digest(&image(src, Some(s.limits.program_mib))?) == *sha,
                         "reviewed digest mismatch"
                     );
                     sha.clone()
@@ -703,7 +703,11 @@ export PATH="$bin:${{gitdir:+$gitdir:}}{SYSTEM_PATH}":{local}:{cargo}"#,
             }
             host.managed.release_below(&archive);
         }
-        Ok(Ready { pending, moved })
+        Ok(Ready {
+            pending,
+            moved,
+            program_mib: s.limits.program_mib,
+        })
     }
 }
 
@@ -737,6 +741,8 @@ thread_local! {
 pub(super) struct Ready {
     pending: Vec<(PathBuf, Input)>,
     moved: BTreeMap<String, String>,
+    /// The largest program that the stage takes.
+    program_mib: u32,
 }
 
 impl Ready {
@@ -799,7 +805,7 @@ impl Ready {
                     continue;
                 }
                 Input::Program(src, sha) => {
-                    let bytes = image(&src, false)?;
+                    let bytes = image(&src, Some(self.program_mib))?;
                     ensure!(digest(&bytes) == sha, "input changed during staging");
                     bytes
                 }
@@ -837,7 +843,7 @@ impl Pin {
     fn current(&self, managed: &Managed, path: &Path) -> Result<String> {
         managed.dir(path.parent().context("missing parent")?)?;
         Ok(if self.executable {
-            digest(&image(path, true)?)
+            digest(&image(path, None)?)
         } else {
             digest(
                 managed
@@ -1448,6 +1454,7 @@ pub(crate) mod fixtures {
             previous: None,
             tables: toml::Table::new(),
             record_limit: crate::managed::READ_LIMIT,
+            expired: Default::default(),
         };
         let settings = install_workers(host, layout)?;
         let file = base.join("host.toml");

@@ -16,7 +16,7 @@ use base64::Engine as _;
 use hgl_ai_console::{
     feed::Feed,
     settings::Live,
-    signin::{Auth, PAGE_KEY},
+    signin::{Auth, PAGE_KEY_HEADER},
     web::{self, App},
 };
 use hgl_ai_kit::{Hub, UtcClock, hub::memory::MemoryHub};
@@ -46,6 +46,8 @@ pub struct Providers {
     pub apple_key: p256::ecdsa::VerifyingKey,
     /// How often each provider's keys were fetched.
     pub jwks_fetches: Arc<Mutex<BTreeMap<String, u32>>>,
+    /// The address and the headers of each request that a provider got.
+    pub asked: Arc<Mutex<Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -226,6 +228,8 @@ impl Providers {
             stranger: Arc::new(ec_key()),
             jwks_fetches: Arc::default(),
         };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let kept = asked.clone();
         let app = Router::new()
             .route("/login/oauth/access_token", post(gh_token))
             .route("/user", get(gh_user))
@@ -233,6 +237,13 @@ impl Providers {
             .route("/auth/token", post(apple_token))
             .route("/google/token", post(google_token))
             .route("/keys/{who}", get(jwks))
+            .layer(axum::middleware::map_request(
+                move |r: axum::extract::Request| {
+                    let line = format!("{} {:?}", r.uri(), r.headers());
+                    kept.lock().unwrap().push(line);
+                    std::future::ready(r)
+                },
+            ))
             .with_state(m.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -242,6 +253,7 @@ impl Providers {
             apple_secrets: m.apple_secrets,
             apple_key,
             jwks_fetches: m.jwks_fetches,
+            asked,
         }
     }
 }
@@ -383,6 +395,8 @@ pub struct Browser {
     pub key: Option<String>,
     /// The ticket to register a passkey with.
     pub ticket: String,
+    /// Cookies of other services of the host name, sent before the console's.
+    pub others: &'static [u8],
 }
 
 impl Browser {
@@ -397,6 +411,7 @@ impl Browser {
             jar: BTreeMap::new(),
             key: None,
             ticket: String::new(),
+            others: b"",
         }
     }
 
@@ -411,9 +426,11 @@ impl Browser {
 
     /// `request` with the cookies and the page key, and the answer once it is kept.
     async fn ask(&mut self, request: reqwest::RequestBuilder) -> reqwest::Response {
-        let mut request = request.header("cookie", self.cookie_header());
+        let mut cookies = self.others.to_vec();
+        cookies.extend(self.cookie_header().bytes());
+        let mut request = request.header("cookie", cookies);
         if let Some(key) = &self.key {
-            request = request.header(PAGE_KEY, key);
+            request = request.header(PAGE_KEY_HEADER, key);
         }
         self.keep(request.send().await.unwrap()).await
     }

@@ -27,8 +27,8 @@ pub(crate) fn monotonic() -> Duration {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 type Sample = Box<dyn Fn(&Rules) -> std::io::Result<Capacity> + Send + Sync>;
-/// The resident bytes of the step with this nonce, launched at this [`monotonic`] time.
-type Residency = fn(&str, Duration) -> Option<u64>;
+/// The resident bytes of each step, by its nonce and the [`monotonic`] time of its launch.
+type Residency = Box<dyn Fn(&[(&str, Duration)]) -> Vec<Option<u64>> + Send + Sync>;
 type Probe = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
 #[cfg(test)]
@@ -387,13 +387,6 @@ impl Running {
                 && self.launched.is_none())
     }
 
-    fn rss(&self, read: Residency) -> Option<u64> {
-        let launched = self.launched.unwrap_or_default();
-        self.slice
-            .as_deref()
-            .and_then(|nonce| read(nonce, launched))
-    }
-
     fn starting_jobs(&self, since: Option<Duration>) -> usize {
         if self
             .launched
@@ -478,42 +471,51 @@ pub struct Host {
 
 // The cap command owns the cgroup name. The private record nonce
 // identifies the processes of one reservation across launcher restarts.
-pub(crate) fn live_rss(nonce: &str, launched: Duration) -> Option<u64> {
-    if !cfg!(target_os = "linux") || !crate::container::valid_nonce(nonce) {
-        return None;
+/// One pass over the host's processes for all `steps`: a step costs no pass of its own
+/// (hgl-ai#3319).
+pub(crate) fn live_rss(steps: &[(&str, Duration)]) -> Vec<Option<u64>> {
+    let mut sums = vec![None; steps.len()];
+    let known = |(nonce, _): &(&str, Duration)| crate::container::valid_nonce(nonce);
+    let valid: Vec<_> = (0..steps.len()).filter(|i| known(&steps[*i])).collect();
+    if !cfg!(target_os = "linux") || valid.is_empty() {
+        return sums;
     }
-    let own = crate::procs::cgroup(std::process::id()).ok()?;
+    let Ok(own) = crate::procs::cgroup(std::process::id()) else {
+        return sums;
+    };
+    let nonces: Vec<_> = valid.iter().map(|i| steps[*i].0).collect();
     let read = |pid| {
         let process = crate::procs::Process::open(pid)?;
-        let carries = match process.carries(crate::container::NONCE_ENV, nonce) {
+        let step = match process.carried(crate::container::NONCE_ENV, &nonces) {
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 let cgroup = crate::procs::cgroup(pid)?;
                 let start = process.start_token()?;
-                return Ok(if may_be_the_steps(&own, &cgroup, start, launched) {
-                    Reading::Hidden
-                } else {
-                    Reading::Other
-                });
+                let may_be = |i: &usize| may_be_the_steps(&own, &cgroup, start, steps[*i].1);
+                return Ok(Reading::Hidden(valid.iter().map(may_be).collect()));
             }
-            carries => carries?,
+            step => step?,
         };
-        if !carries {
+        let Some(step) = step else {
             return Ok(Reading::Other);
-        }
+        };
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
         // The pid is still this process, so the file was its own.
         process.signal(0)?;
         let Some(line) = status.lines().find_map(|l| l.strip_prefix("RssAnon:")) else {
             // It has given back its memory: it exits.
-            return Ok(Reading::Step(0));
+            return Ok(Reading::Step(step, 0));
         };
         let kib = line.split_whitespace().next().map(str::parse::<u64>);
         let kib = kib
             .and_then(Result::ok)
             .ok_or(std::io::ErrorKind::InvalidData)?;
-        Ok(Reading::Step(kib.saturating_mul(1024)))
+        Ok(Reading::Step(step, kib.saturating_mul(1024)))
     };
-    residency(crate::procs::table(), read)
+    let found = residency(crate::procs::table(), nonces.len(), read);
+    for (i, sum) in valid.iter().zip(found) {
+        sums[*i] = sum;
+    }
+    sums
 }
 
 /// Whether a process that may not be read can be of a step launched at `launched`. It is
@@ -537,33 +539,43 @@ fn may_be_the_steps(own: &str, cgroup: &str, start: u64, launched: Duration) -> 
     !older && manager.is_none_or(|(end, _)| cgroup.starts_with(&own[..end]))
 }
 
-/// What one process is to a step.
+/// What one process is to the steps of a pass.
 enum Reading {
-    /// The step's, with its resident bytes.
-    Step(u64),
+    /// That step's, with its resident bytes.
+    Step(usize, u64),
     Other,
-    /// It may be the step's, and what it holds is not known.
-    Hidden,
+    /// What it holds is not known, and whether it may be each step's.
+    Hidden(Vec<bool>),
 }
 
-/// The sum of what `read` finds in the processes of `table` that are the step's. `None`
-/// where it can be too low: a read failed, a process that may be the step's is hidden, or
-/// no process was found, though a step that was started has one. Its charge then stays
-/// whole. A process that has gone holds nothing.
+/// For each of the `steps`, the sum of what `read` finds in the processes of `table` that
+/// are its own. `None` where it can be too low: a read failed, a process that may be the
+/// step's is hidden, or no process was found, though a step that was started has one. Its
+/// charge then stays whole. A process that has gone holds nothing.
 fn residency(
     table: std::io::Result<Vec<crate::procs::Proc>>,
+    steps: usize,
     read: impl Fn(u32) -> std::io::Result<Reading>,
-) -> Option<u64> {
-    let mut sum = None;
-    for p in table.ok()?.into_iter().filter(|p| !p.zombie) {
+) -> Vec<Option<u64>> {
+    let mut sums = vec![None; steps];
+    let mut hidden = vec![false; steps];
+    let Ok(table) = table else { return sums };
+    for p in table.into_iter().filter(|p| !p.zombie) {
         match read(p.pid) {
-            Ok(Reading::Step(bytes)) => sum = Some(bytes.saturating_add(sum.unwrap_or(0))),
+            Ok(Reading::Step(step, bytes)) => {
+                sums[step] = Some(bytes.saturating_add(sums[step].unwrap_or(0)));
+            }
             Ok(Reading::Other) => {}
+            Ok(Reading::Hidden(may_be)) => {
+                hidden.iter_mut().zip(may_be).for_each(|(h, m)| *h |= m);
+            }
             Err(e) if crate::procs::is_gone(&e) => {}
-            Ok(Reading::Hidden) | Err(_) => return None,
+            // It may be any step's.
+            Err(_) => return vec![None; steps],
         }
     }
-    sum
+    let sums = sums.into_iter().zip(hidden);
+    sums.map(|(sum, hidden)| sum.filter(|_| !hidden)).collect()
 }
 
 impl Host {
@@ -627,7 +639,7 @@ impl Host {
         let scopes = crate::cap::Method::detect() == crate::cap::Method::Scope;
         let mut pool = Self::with_rules(rules, sample, scopes, Some(Ledger::open(ledger)?));
         let host = Arc::get_mut(&mut pool).expect("new pool");
-        host.rss = live_rss;
+        host.rss = Box::new(live_rss);
         host.profiles = profiles;
         host.measures = Measures {
             mem_available: session.is_none() && !(cfg!(target_os = "macos") && profiles),
@@ -756,7 +768,7 @@ impl Host {
             },
             #[cfg(test)]
             clock: None,
-            rss: |_, _| None,
+            rss: Box::new(|steps| vec![None; steps.len()]),
             allows_slices,
             state: Mutex::default(),
             ledger,
@@ -1048,6 +1060,18 @@ impl Host {
         (self.sample)(&self.rules())
     }
 
+    /// The resident bytes of each of `running`, all from one pass.
+    fn residents(&self, running: &[Running]) -> Vec<Option<u64>> {
+        let launched = |r: &Running| r.launched.unwrap_or_default();
+        let steps: Vec<_> = running
+            .iter()
+            .filter_map(|r| Some((r.slice.as_deref()?, launched(r))))
+            .collect();
+        let mut read = (self.rss)(&steps).into_iter();
+        let of = |r: &Running| r.slice.as_ref().and_then(|_| read.next().flatten());
+        running.iter().map(of).collect()
+    }
+
     /// The gate covers both ledger generations and the live memory sample.
     /// Also returns what this check saw, and the peers' waiting steps that joined
     /// before `since`.
@@ -1070,7 +1094,7 @@ impl Host {
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
-        let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
+        let before = self.residents(&running);
         let mut free = self.capacity().inspect_err(|_| {
             // A failed sample ends this check, but the next one still owes any
             // peak observed before the failure.
@@ -1081,6 +1105,7 @@ impl Host {
                 }
             }
         })?;
+        let after = self.residents(&running);
         // Without step details the durable charge gets no RSS credit.
         let unitemized = Hold::new(peers.unitemized, 0, None, None);
         free.deduct(&mut pool, unitemized, 0);
@@ -1100,10 +1125,10 @@ impl Host {
         // that ended drops out.
         let mut reached = BTreeMap::new();
         let (mut growth, mut regrowth) = (Growth::default(), Growth::default());
-        for (r, first) in running.iter().zip(before) {
+        for (r, (first, last)) in running.iter().zip(before.into_iter().zip(after)) {
             let peak = r.slice.as_ref().and_then(|s| state.reached.get(s));
             let peak = peak.copied().unwrap_or(0);
-            let hold = Hold::new(r.bytes, peak, first, r.rss(self.rss));
+            let hold = Hold::new(r.bytes, peak, first, last);
             if let Some(slice) = &r.slice {
                 reached.insert(slice.clone(), peak.max(hold.seen));
             }
@@ -2603,7 +2628,8 @@ mod tests {
             true,
             Some(Ledger::open(dir.path()).unwrap()),
         );
-        Arc::get_mut(&mut incoming).unwrap().rss = |name, _| (name == "resident").then_some(60);
+        Arc::get_mut(&mut incoming).unwrap().rss =
+            each(|name, _| (name == "resident").then_some(60));
         let old = outgoing.build().client(|| {});
         let new = incoming.build().client(|| {});
         let held = old.take(60, false).unwrap();
@@ -2633,6 +2659,10 @@ mod tests {
         RESIDENT.with(|r| r.borrow().get(slice).copied())
     }
 
+    fn each(read: fn(&str, Duration) -> Option<u64>) -> Residency {
+        Box::new(move |steps| steps.iter().map(|(nonce, at)| read(nonce, *at)).collect())
+    }
+
     fn script(reads: &[bool]) {
         SCRIPT.with(|s| *s.borrow_mut() = reads.iter().copied().collect());
     }
@@ -2660,7 +2690,7 @@ mod tests {
             })
         };
         let mut host = Host::with_ledger(total, sample, true, ledger);
-        Arc::get_mut(&mut host).unwrap().rss = resident;
+        Arc::get_mut(&mut host).unwrap().rss = each(resident);
         host
     }
 
@@ -3009,7 +3039,7 @@ mod tests {
             };
             let ledger = peer.then(|| Ledger::open(dir.path()).unwrap());
             let mut host = Host::with_ledger(100, sample, true, ledger);
-            Arc::get_mut(&mut host).unwrap().rss = resident;
+            Arc::get_mut(&mut host).unwrap().rss = each(resident);
             let owner = if peer {
                 shared_pool(dir.path())
             } else {
@@ -3051,7 +3081,7 @@ mod tests {
                 true,
                 Some(Ledger::open(dir.path()).unwrap()),
             );
-            Arc::get_mut(&mut incoming).unwrap().rss = resident;
+            Arc::get_mut(&mut incoming).unwrap().rss = each(resident);
             let old = outgoing.build().client(|| {});
             let new = incoming.build().client(|| {});
             let held = old.take(8, false).unwrap();
@@ -3164,7 +3194,7 @@ mod tests {
             true,
             None,
         );
-        Arc::get_mut(&mut host).unwrap().rss = resident;
+        Arc::get_mut(&mut host).unwrap().rss = each(resident);
         let a = host.build().client(|| {});
         let b = host.build().client(|| {});
         let held = a.take(60, false).unwrap();
@@ -4470,29 +4500,39 @@ mod tests {
             zombie: false,
             rss: 0,
         };
-        let table = || Ok(vec![proc(10, 1), proc(11, 10), proc(20, 1)]);
+        let table = || Ok(vec![proc(10, 1), proc(11, 10), proc(20, 1), proc(30, 1)]);
         let sum = |third: fn() -> std::io::Result<Reading>, at: u32| {
-            residency(table(), move |pid| match pid {
+            residency(table(), 2, move |pid| match pid {
                 pid if pid == at => third(),
-                10 => Ok(Reading::Step(40)),
-                11 => Ok(Reading::Step(15)),
+                10 => Ok(Reading::Step(0, 40)),
+                11 => Ok(Reading::Step(0, 15)),
+                30 => Ok(Reading::Step(1, 7)),
                 _ => Ok(Reading::Other),
             })
         };
         let gone = || Err(Error::from_raw_os_error(libc::ESRCH));
         let denied = || Err(ErrorKind::PermissionDenied.into());
         let no_descriptor = || Err(Error::from_raw_os_error(libc::EMFILE));
-        assert_eq!(sum(|| Ok(Reading::Other), 20), Some(55));
-        assert_eq!(sum(gone, 11), Some(40));
-        assert_eq!(sum(|| Err(ErrorKind::NotFound.into()), 11), Some(40));
+        assert_eq!(sum(|| Ok(Reading::Other), 20), [Some(55), Some(7)]);
+        assert_eq!(sum(gone, 11), [Some(40), Some(7)]);
+        assert_eq!(
+            sum(|| Err(ErrorKind::NotFound.into()), 11),
+            [Some(40), Some(7)]
+        );
         for pid in [10, 11, 20] {
-            assert_eq!(sum(|| Ok(Reading::Hidden), pid), None);
-            assert_eq!(sum(denied, pid), None);
-            assert_eq!(sum(no_descriptor, pid), None);
+            // It may be of the first step alone: the other keeps its reading.
+            let hidden = || Ok(Reading::Hidden(vec![true, false]));
+            assert_eq!(sum(hidden, pid), [None, Some(7)]);
+            assert_eq!(sum(denied, pid), [None, None]);
+            assert_eq!(sum(no_descriptor, pid), [None, None]);
         }
         let none = |_| Ok(Reading::Other);
-        assert_eq!(residency(table(), none), None, "no process of the step");
-        assert_eq!(residency(Err(ErrorKind::Other.into()), none), None);
+        assert_eq!(
+            residency(table(), 1, none),
+            [None],
+            "no process of the step"
+        );
+        assert_eq!(residency(Err(ErrorKind::Other.into()), 1, none), [None]);
         let hold = Hold::new(60, 55, None, None);
         assert_eq!((hold.charged, hold.growth), (60, 0), "whole, no share");
     }
@@ -4543,7 +4583,7 @@ mod tests {
                 true,
                 Some(Ledger::open(dir.path()).unwrap()),
             );
-            Arc::get_mut(&mut h).unwrap().rss = |_, _| Some(RSS.load(Ordering::SeqCst));
+            Arc::get_mut(&mut h).unwrap().rss = each(|_, _| Some(RSS.load(Ordering::SeqCst)));
             h
         };
         let (a, b) = (pool(), pool());

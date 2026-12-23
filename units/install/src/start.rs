@@ -25,10 +25,13 @@ pub async fn first_event_is_there(js: &async_nats::jetstream::Context) -> Result
 pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()> {
     if verb != "start" {
         for name in hub::APPLICATIONS {
-            let service = format!("hgl-v3-{name}.service");
-            let is = |ask: &str, yes: &str| control(&[ask, &service]).is_ok_and(|s| s == yes);
+            let slots = crate::pair::SLOTS.map(|s| crate::pair::slot(name, s));
+            let uses = |service: &String| {
+                let is = |ask: &str, yes: &str| control(&[ask, service]).is_ok_and(|s| s == yes);
+                is("is-active", "active") || is("is-enabled", "enabled")
+            };
             ensure!(
-                !is("is-active", "active") && !is("is-enabled", "enabled"),
+                !uses(&crate::pair::single(name)) && !slots.iter().any(uses),
                 "{name} uses the hub. Stop and disable the v3 services first"
             );
         }
@@ -45,6 +48,7 @@ pub fn hub(verb: &str, control: impl Fn(&[&str]) -> Result<String>) -> Result<()
 pub fn readers(
     verb: &str,
     staged: impl Fn(&str) -> bool,
+    label: impl Fn(&str) -> String,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<Vec<&'static str>> {
     let staged = crate::doctor::POLICY_READERS
@@ -53,7 +57,7 @@ pub fn readers(
     let state = |service: &str| control(&["show", "-p", "ActiveState", "--value", service]);
     let mut running = vec![];
     for name in staged {
-        let service = format!("hgl-v3-{name}.service");
+        let service = label(name);
         if verb == "stop" {
             control(&["stop", &service]).with_context(|| format!("cannot stop {name}"))?;
         }
@@ -87,7 +91,20 @@ pub async fn run(
     }
     let layout = hub::contracts()?;
     let (js, client) = operator(host, &settings).await?;
-    each(&js, &client, &layout, &settings.host, names, wait, control).await
+    let services = names
+        .iter()
+        .map(|name| Ok((*name, crate::pair::to_start(&host.home, name)?)))
+        .collect::<Result<Vec<_>>>()?;
+    each(
+        &js,
+        &client,
+        &layout,
+        &settings.host,
+        &services,
+        wait,
+        control,
+    )
+    .await
 }
 
 /// The connections of the administrator and of the operator to this host's hub.
@@ -131,19 +148,18 @@ async fn each(
     client: &dyn Hub,
     layout: &Layout,
     host: &str,
-    names: &[&str],
+    services: &[(&str, String)],
     wait: Duration,
     control: impl Fn(&[&str]) -> Result<String>,
 ) -> Result<()> {
-    for name in names {
-        let service = format!("hgl-v3-{name}.service");
-        let enabled = control(&["is-enabled", &service]).is_ok_and(|s| s == "enabled");
-        let runs = enabled && control(&["is-active", &service]).is_ok_and(|s| s == "active");
+    for (name, service) in services {
+        let enabled = control(&["is-enabled", service]).is_ok_and(|s| s == "enabled");
+        let runs = enabled && control(&["is-active", service]).is_ok_and(|s| s == "active");
         if *name == "lander" && !enabled {
             first_event_is_there(js).await?;
         }
         if !runs {
-            control(&["enable", "--now", &service])
+            control(&["enable", "--now", service])
                 .with_context(|| format!("cannot start {name}"))?;
         }
         let unit = layout.units.iter().find(|u| u.unit == *name);
@@ -191,6 +207,7 @@ mod tests {
             let found = readers(
                 verb,
                 |_| true,
+                crate::pair::single,
                 |args| {
                     let service = args.last().unwrap().to_string();
                     let state = match service.as_str() {
@@ -225,7 +242,12 @@ mod tests {
         let none = Ok(vec![]);
         assert_eq!(go("stop", "active", "activating", true, true), (none, 2));
         assert!(go("stop", "active", "active", true, false).0.is_err());
-        let none = readers("stop", |_| false, |_| panic!("nothing is staged"));
+        let none = readers(
+            "stop",
+            |_| false,
+            crate::pair::single,
+            |_| panic!("nothing is staged"),
+        );
         assert_eq!(none.unwrap(), Vec::<&str>::new());
     }
 }
@@ -271,7 +293,12 @@ mod fixtures {
         }
         let wait = Duration::from_secs(60);
         let go = |names: &'static [&'static str], wait| {
-            each(js, &client, &layout, "one", names, wait, control)
+            let services: Vec<_> = names
+                .iter()
+                .map(|name| (*name, crate::pair::single(name)))
+                .collect();
+            let (client, layout) = (&client, &layout);
+            async move { each(js, client, layout, "one", &services, wait, control).await }
         };
         let starts = || {
             let calls = calls.take();

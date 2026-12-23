@@ -1,0 +1,12 @@
+{
+  "args": [
+    "c-39470001",
+    "--body",
+    "Nothing broke: no build has failed since.",
+    "--link",
+    "=The release plan",
+    "--json"
+  ],
+  "exit": 1,
+  "result": {}
+}

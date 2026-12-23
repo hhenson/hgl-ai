@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     Answer, Choice, Decision, DecisionRef, Fate, Message, OPERATOR, OWNER, Priority, QOption,
-    Thread, ThreadKind, ThreadState, Via, check_id, clipped, decision_id, decision_line, issue_ref,
-    quote_date, valid_label,
+    Speaker, Thread, ThreadKind, ThreadState, Via, check_id, clipped, day_title, decision_id,
+    decision_line, issue_ref, quote_date, valid_label,
 };
 
 /// Characters of a title at most, as `evt.roles.question.v1` has it.
@@ -66,7 +66,8 @@ fn check_title(title: &str) -> Result<(), String> {
 }
 
 /// The words of one message. An agent's: `ask`, `message`, `withdraw`. The owner's:
-/// `answer`, `owner_message`, `start`, `close`, `decide`, `correct`, `strike`. The operator's way out: `Closed`.
+/// `answer`, `owner_message`, `start`, `close`, `decide`, `correct`, `strike`. The operator's way
+/// out: `Closed`. `record` has the words of either.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Body {
@@ -126,6 +127,15 @@ pub enum Body {
     Strike {
         decision: String,
     },
+    /// Words of the terminal, for the record of their day only.
+    Record {
+        day: String,
+        of: Speaker,
+        body: String,
+        /// Pasted text was left out of them.
+        #[serde(default)]
+        left_out: bool,
+    },
     /// Never read from a message: the operator closes the thread and states nothing.
     #[serde(skip)]
     Closed {
@@ -154,7 +164,11 @@ impl Body {
     pub fn origin(&self) -> Origin {
         match self {
             Body::Ask(_) | Body::Message { .. } | Body::Withdraw { .. } => Origin::Agent,
-            Body::Closed { .. } => Origin::Operator,
+            Body::Closed { .. }
+            | Body::Record {
+                of: Speaker::Operator,
+                ..
+            } => Origin::Operator,
             _ => Origin::Owner,
         }
     }
@@ -279,7 +293,7 @@ pub fn fold(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refu
 
 /// The line of the decision that an answer makes: the question's title with the option
 /// taken, or with the owner's own words.
-fn answer_line(t: &Thread, a: &Answer) -> String {
+pub(crate) fn answer_line(t: &Thread, a: &Answer) -> String {
     let taken = match (a.choice, a.option.as_deref()) {
         (Choice::Accept | Choice::Option, Some(l)) => t.option(l).map_or(l, |o| o.line.as_str()),
         (Choice::Other, _) => a.text.as_str(),
@@ -288,6 +302,20 @@ fn answer_line(t: &Thread, a: &Answer) -> String {
     let title = t.title.trim();
     let mark = if title.ends_with('?') { "" } else { ":" };
     decision_line(&format!("{title}{mark} {taken}"))
+}
+
+/// Stands in the place of what is missing of a message of the terminal.
+const LEFT_OUT: &str = "pasted text, left out";
+
+/// The words of the terminal as the record has them: they say where something is missing.
+fn recorded(body: &str, left_out: bool) -> Result<String, Refused> {
+    let body = body.trim_end();
+    match (body.trim().is_empty(), left_out) {
+        (true, false) => Err(refuse("an empty message")),
+        (true, true) => Ok(format!("[{LEFT_OUT}]")),
+        (false, true) if !body.contains(LEFT_OUT) => Ok(format!("{body} [{LEFT_OUT}]")),
+        _ => Ok(body.to_owned()),
+    }
 }
 
 fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refused> {
@@ -385,10 +413,25 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
                     ..opened(ThreadKind::Conversation, seat, title, issue)
                 })
             }
+            (Body::Record { day, .. }, _) => {
+                let title = day_title(day).ok_or_else(|| refuse(format!("no day {day:?}")))?;
+                let new = Thread {
+                    day: Some(day.clone()),
+                    ..opened(ThreadKind::Conversation, seat, &title, &None)
+                };
+                folded(Some(&new), ev, seat)
+            }
             _ => Err(refuse(format!("no thread {}", ev.thread))),
         };
     };
 
+    if old.is_v2s() && !matches!(ev.body, Body::Closed { .. }) {
+        return Err(refuse(format!(
+            "{} is v2's until v2 is retired: answer it there, and what is said there comes in \
+             with the next import",
+            old.id
+        )));
+    }
     let mut t = old.clone();
     // An event that an `unskip` gives comes after later ones, and sets nothing back.
     t.seq = t.seq.max(ev.seq.unwrap_or(0));
@@ -489,6 +532,14 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             t.messages.push(message(format!("Answer: {said}")));
         }
         Body::OwnerMessage { body } => {
+            // Its seat is the operator's, which no bridge serves: a note would wait for ever.
+            if let Some(day) = &t.day {
+                return Err(refuse(format!(
+                    "{} is a record of the terminal on {day}, and nobody is told of a message in \
+                     it: start a new conversation",
+                    t.id
+                )));
+            }
             if body.trim().is_empty() {
                 return Err(refuse("an empty message"));
             }
@@ -561,6 +612,13 @@ fn folded(rec: Option<&Thread>, ev: &Event, seat: &str) -> Result<Thread, Refuse
             d.struck_at = Some(ev.at.clone());
             let said = format!("Decision {decision} struck: {}", d.line);
             t.messages.push(message(said));
+        }
+        Body::Record { body, left_out, .. } => {
+            t.messages.push(Message {
+                via: Some(Via::Terminal),
+                left_out: *left_out,
+                ..message(recorded(body, *left_out)?)
+            });
         }
         Body::Closed { reason } => {
             if !t.is_open() {

@@ -390,8 +390,10 @@ fn health(cmd: &dyn Command, ctx: &Ctx) -> anyhow::Result<Done> {
 }
 
 /// The program's `main`: the log set-up, the process's arguments, standard input and
-/// output.
+/// output. Call it before the program starts a thread: it takes `NOTIFY_SOCKET` out of the
+/// environment, so that only this process's service speaks to systemd.
 pub fn main(cmd: &dyn Command) -> std::process::ExitCode {
+    crate::service::take_socket();
     crate::log::init("warn");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdin = io::stdin().lock();

@@ -350,7 +350,12 @@ async fn what_becomes_of_an_earlier_pr_takes_no_ready_back() {
         open_second(&ctx).await;
         play(&ctx, &ready(24, HEAD, None)).await;
         for i in order {
-            play(&ctx, &events[i]).await;
+            // Until its close is known, two PRs of the task are open.
+            if order == [0, 1] && i == 0 {
+                refused(&ctx, &events[i]).await;
+            } else {
+                play(&ctx, &events[i]).await;
+            }
             assert_eq!(one(&ctx).await.choice.unwrap().ready_at, 24);
         }
         assert!(answering.findings().is_empty());

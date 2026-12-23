@@ -434,3 +434,28 @@ async fn a_contract_lands_only_after_the_designers_read_and_a_later_review() -> 
     running.stop().await?;
     Ok(())
 }
+
+/// The settings can waive the review of a contract, and not the designer's read.
+#[tokio::test]
+async fn a_waived_review_waives_no_designers_read() -> Result<()> {
+    let rig = rig(&["contracts/b.json"]).await?;
+    let units = "tiers.2.review_receipt=false\n".to_owned() + &rows("");
+    let (fleet, hub) = set_up(rig, &units, Work::Pass).await?;
+    install_checks(&fleet)?;
+    let (lander, running) = begin(&fleet).await?;
+    until(&lander, &hub, |hub| {
+        landed(hub)
+            || ended(hub)
+            || says(hub, 1, "the coordinator's request for the designer's read")
+    })
+    .await;
+    assert!(!landed(&hub) && !ended(&hub) && asked(&fleet).is_empty());
+    assert!(says(
+        &hub,
+        2,
+        "waived: the landing settings ask for no review"
+    ));
+    assert_eq!(fleet.on(MAIN).await?, fleet.rig.staged.main);
+    running.stop().await?;
+    Ok(())
+}

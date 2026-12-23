@@ -63,7 +63,8 @@ fn names_us(headers: &HeaderMap, address: SocketAddr, url: Option<&str>) -> bool
     ours || host == address.to_string() || host == format!("localhost:{port}")
 }
 
-async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+async fn guard(State(app): State<Arc<App>>, mut request: Request, next: Next) -> Response {
+    signin::only_own_cookies(request.headers_mut());
     let url = app.live.now().url;
     let mut response = if names_us(request.headers(), app.address, url.as_deref()) {
         next.run(request).await
@@ -140,6 +141,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/app.css", file(css, include_str!("../web/app.css")))
         .route("/app.js", file(js, include_str!("../web/app.js")))
         .route("/model.js", file(js, include_str!("../web/model.js")))
+        .route("/smooth.js", file(js, include_str!("../web/smooth.js")))
         .route("/api/live", get(live))
         .route("/api/timeline/{key}", get(timeline))
         .route("/api/threads/{id}/answer", post(answer::answer))

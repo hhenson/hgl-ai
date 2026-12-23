@@ -1,7 +1,7 @@
 #!/usr/bin/env -S -i /bin/sh
 case $# in
-2) case "$1 $2" in "--supervised status"|"--supervised check"|"--reserved install") ;; *) exit 2 ;; esac ;;
-1) case $1 in check|rollback|status|selection|start-a|start-b|drain|abandon) ;; *) exit 2 ;; esac ;;
+2) case "$1 $2" in "--supervised status"|"--supervised check"|"--reserved install"|"--reserved install-idle") ;; *) exit 2 ;; esac ;;
+1) case $1 in check|rollback|status|verify|selection|start-a|start-b|drain|abandon) ;; *) exit 2 ;; esac ;;
 *) exit 2 ;;
 esac
 case $0 in /*/hgl-ai-deploy) base=${0%/*} ;; *) exit 2 ;; esac
@@ -114,16 +114,20 @@ verify_installed() {
 
 # The live pointer commits the journal and both complete sets together
 # before any destination changes. Until completion only rollback can repair it.
+# The one argument is what the manager must find first: `settled` for a roll, or
+# `unused` for `install-idle`, before a service of the pair starts.
 deploy() {
     [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
     /usr/bin/rm "$state/checked"
     fsync "$state"
     [ "$phase" = complete ] || die "incomplete $phase"
     match_set '' "$active"
+    # Before `settled`: what runs then and started earlier has the old version.
+    note_uptime "$next/from"
     if [ -n "$manager" ]; then
         case $(/usr/bin/cat "$state/slot") in
-            a) "$manager" settled a b ;;
-            b) "$manager" settled b a ;;
+            a) "$manager" "$1" a b ;;
+            b) "$manager" "$1" b a ;;
             *) die 'standby busy' ;;
         esac
     fi
@@ -155,6 +159,7 @@ rollback() {
     match_set "$live/old" "$live/old"
     publish_phase "$live" rollback
     replace "$live/old"
+    note_uptime "$live/until"
     /usr/bin/cp "$live/journal" "$live/restored"
     printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
     fsync "$live/restored"
@@ -163,6 +168,21 @@ rollback() {
     verify_installed "$live" "$live/old"
 }
 
+# For the person who installs. Read what the first roll will need.
+verify() {
+    [ "$phase" = complete ] || die "incomplete $phase"
+    match_set '' "$active"
+    private_dir "$stage"
+    printf 'installed %s\nbinary %s\nstage %s of %s\n' "$installed" "$binary" "$stage" "$deploy_user"
+    if [ -n "$manager" ]; then
+        case $(/usr/bin/cat "$state/slot") in
+            a) "$manager" describe a b ;;
+            b) "$manager" describe b a ;;
+            *) die 'standby busy' ;;
+        esac
+    fi
+    echo 'ready to roll'
+}
 
 case $1 in
     check|rollback) /usr/bin/rm -f "$state/checked"; fsync "$state" ;;
@@ -176,7 +196,9 @@ case $1 in
             install|rollback) /usr/bin/tail -n 1 "$live/journal" ;;
             *) die 'invalid phase' ;;
         esac ;;
-    install) deploy ;;
+    verify) verify ;;
+    install) deploy settled ;;
+    install-idle) [ -n "$manager" ] || die 'not a service'; deploy unused ;;
     rollback) rollback ;;
     *) pair "$1" ;;
 esac

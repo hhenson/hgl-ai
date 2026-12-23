@@ -1,0 +1,19 @@
+{
+  "ways": {
+    "short-first": {
+      "text": "Short: the decision first, then the reason.",
+      "roles": [
+        "deputy",
+        "architect"
+      ],
+      "thread": "c-39830001",
+      "at": "20261223T160000Z"
+    },
+    "plain-words": {
+      "text": "Plain words, no jargon.",
+      "roles": [
+        "all"
+      ]
+    }
+  }
+}

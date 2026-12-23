@@ -37,7 +37,13 @@ pub enum Cmd {
     /// Clear holds by id, by their exact --host and --seat scope, or all of them. The
     /// notes they kept are delivered.
     Clear {
-        #[arg(long, default_value = "operator")]
+        /// Who clears it.
+        #[arg(
+            long,
+            value_name = "NAME",
+            env = "HGL_AI_SEAT",
+            default_value = "operator"
+        )]
         by: String,
         #[arg(long, default_value = "hold cleared")]
         reason: String,
@@ -62,6 +68,22 @@ enum Pick {
     Scope(Option<String>, Vec<Seat>),
 }
 
+/// The reason and the actor of a change, each on one bounded line.
+fn attribution(reason: &str, by: &str) -> anyhow::Result<(String, String)> {
+    let reason = reason.trim();
+    if reason.is_empty() {
+        bail!("--reason is empty");
+    }
+    let by = by.trim();
+    if by.is_empty() {
+        bail!("--by is empty");
+    }
+    Ok((
+        single_line(reason, dispatch_hold::MAX_REASON),
+        single_line(by, dispatch_hold::MAX_BY),
+    ))
+}
+
 fn hold_of(
     host: Option<String>,
     seats: Vec<Seat>,
@@ -75,14 +97,7 @@ fn hold_of(
     if let Some(h) = &host {
         check_host(h).map_err(anyhow::Error::msg)?;
     }
-    let reason = reason.trim();
-    if reason.is_empty() {
-        bail!("--reason is empty");
-    }
-    let by = by.trim();
-    if by.is_empty() {
-        bail!("--by is empty");
-    }
+    let (reason, by) = attribution(reason, by)?;
     let mut seats = seats;
     seats.sort();
     seats.dedup();
@@ -90,8 +105,8 @@ fn hold_of(
         id: 0,
         host,
         seats,
-        reason: single_line(reason, dispatch_hold::MAX_REASON),
-        by: single_line(by, dispatch_hold::MAX_BY),
+        reason,
+        by,
         at: String::new(),
         until: None,
         restart: None,
@@ -121,10 +136,13 @@ fn pick_of(
     Ok(Pick::Scope(host, seats))
 }
 
-/// Remove what `pick` names from `holds`; an id or scope that matches nothing is an error.
-fn clear(holds: &mut Holds, pick: &Pick) -> anyhow::Result<Vec<Hold>> {
-    let gone = match pick {
-        Pick::All => holds.remove(|_| true),
+/// The holds that `pick` names; an id or scope that matches nothing is an error.
+fn select(holds: &Holds, pick: &Pick) -> anyhow::Result<Vec<Hold>> {
+    let of = |want: &dyn Fn(&Hold) -> bool| -> Vec<Hold> {
+        holds.holds.iter().filter(|h| want(h)).cloned().collect()
+    };
+    Ok(match pick {
+        Pick::All => holds.holds.clone(),
         Pick::Ids(ids) => {
             if let Some(id) = ids
                 .iter()
@@ -132,96 +150,174 @@ fn clear(holds: &mut Holds, pick: &Pick) -> anyhow::Result<Vec<Hold>> {
             {
                 bail!("no hold #{id}");
             }
-            holds.remove(|h| ids.contains(&h.id))
+            of(&|h| ids.contains(&h.id))
         }
         Pick::Scope(host, seats) => {
-            let gone = holds.remove(|h| h.scoped(host.as_deref(), seats));
-            if gone.is_empty() {
+            let found = of(&|h| h.scoped(host.as_deref(), seats));
+            if found.is_empty() {
                 bail!("no hold has exactly that --host and --seat scope; clear it by id");
             }
-            gone
+            found
         }
-    };
-    Ok(gone)
+    })
 }
 
 use crate::{ATTEMPTS, RULES, command::ask, edit};
-use hgl_ai_kit::{Hub, clock::utc_stamp, command::Done};
-use serde_json::json;
+use anyhow::Context;
+use hgl_ai_kit::{Doc, Hub, clock::utc_stamp, command::Done, hub::Revision};
+use serde_json::{Value, json};
 
-pub async fn run(h: &dyn Hub, cmd: Cmd) -> anyhow::Result<Done> {
+const BUSY: &str = "rules kept changing, run the command again";
+
+async fn rules(h: &dyn Hub) -> anyhow::Result<Doc> {
+    h.doc_get(RULES).await?.context("missing rules")
+}
+
+/// The hold `id` as rules recorded it at `revision`: its author can differ from the
+/// request's.
+async fn stored(h: &dyn Hub, id: u64, revision: &Value) -> anyhow::Result<Hold> {
+    let revision = Revision(revision.as_u64().context("missing revision")?);
+    let doc = h.doc_get_at(RULES, revision).await?;
+    let held = edit::holds(&doc.context("missing rules revision")?.value)?.holds;
+    let hold = held.into_iter().find(|h| h.id == id);
+    hold.with_context(|| format!("no hold #{id}"))
+}
+
+/// Unset `key`. The result names the revision after it, changed or not.
+async fn unset(
+    h: &dyn Hub,
+    key: &str,
+    revision: &Value,
+    (reason, by): &(String, String),
+) -> anyhow::Result<Value> {
+    ask(
+        h,
+        json!({"key":key,"value":null,"if_revision":revision,"by":by,"reason":reason}),
+    )
+    .await
+}
+
+/// Unset one hold; false where another change had already removed it. An id is never
+/// given to another hold, so a stale answer needs only its newer revision.
+async fn clear_one(
+    h: &dyn Hub,
+    id: u64,
+    revision: &mut Value,
+    said: &(String, String),
+) -> anyhow::Result<bool> {
+    let key = format!("{}.{id}", dispatch_hold::KEY);
     for _ in 0..ATTEMPTS {
-        let doc = h
-            .doc_get(RULES)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing rules"))?;
-        let mut hs = edit::holds(&doc.value)?;
-        let (mut body, out) = match &cmd {
-            Cmd::Set {
-                host,
-                seats,
-                all,
-                by,
-                reason,
-                until,
-                covers,
-            } => {
-                let mut hold = hold_of(
-                    host.clone(),
-                    seats.clone(),
-                    *all || covers.is_some(),
-                    reason,
-                    by,
-                )?;
-                hold.covers = covers.as_deref().map(serde_json::from_str).transpose()?;
-                hold.at = utc_stamp(h.clock().now());
-                hold.until = until.clone();
-                let id = hs.add(hold).map_err(anyhow::Error::msg)?;
-                let set = hs.holds.last().unwrap();
-                let body = json!({"key":format!("dispatch_hold.{id}"),"value":set,"by":set.by,"reason":set.reason});
-                (
-                    body,
-                    Done::new(json!(set), format!("held {}", set.describe())),
-                )
+        let result = unset(h, &key, revision, said).await?;
+        if let Some(stale) = result.get("stale") {
+            *revision = stale["current"].clone();
+            continue;
+        }
+        *revision = result["revision"].clone();
+        return Ok(result["state"] == "changed");
+    }
+    bail!(BUSY)
+}
+
+/// Clear what `pick` names; returns the holds that this removed. Each named hold has its
+/// own unset and so its own event. All of them are one unset of the section.
+async fn clear(h: &dyn Hub, pick: &Pick, said: &(String, String)) -> anyhow::Result<Vec<Hold>> {
+    if *pick == Pick::All {
+        for _ in 0..ATTEMPTS {
+            let doc = rules(h).await?;
+            let held = select(&edit::holds(&doc.value)?, pick)?;
+            let result = unset(h, dispatch_hold::KEY, &json!(doc.revision), said).await?;
+            if result.get("stale").is_none() {
+                let changed = result["state"] == "changed";
+                return Ok(if changed { held } else { vec![] });
             }
-            Cmd::Clear {
-                ids,
-                host,
-                seats,
-                all,
-                by,
-                reason,
-            } => {
-                let pick = pick_of(ids.clone(), host.clone(), seats.clone(), *all)?;
-                let gone = clear(&mut hs, &pick)?;
-                let body = json!({"key":"dispatch_hold","value":hs,"by":by,"reason":reason});
-                let lines = gone
-                    .iter()
-                    .map(|x| format!("cleared {}", x.describe()))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (body, Done::new(json!(gone), lines))
-            }
-            Cmd::List => {
-                let lines = if hs.holds.is_empty() {
-                    "no dispatch hold".to_string()
+        }
+        bail!(BUSY)
+    }
+    let doc = rules(h).await?;
+    let mut revision = json!(doc.revision);
+    let mut gone: Vec<Hold> = Vec::new();
+    for hold in select(&edit::holds(&doc.value)?, pick)? {
+        let cleared = clear_one(h, hold.id, &mut revision, said)
+            .await
+            .with_context(|| {
+                let done: Vec<_> = gone.iter().map(|h| format!("#{}", h.id)).collect();
+                let done = if done.is_empty() {
+                    "none".to_string()
                 } else {
-                    hs.holds
-                        .iter()
-                        .map(Hold::describe)
-                        .collect::<Vec<_>>()
-                        .join("\n")
+                    done.join(" ")
                 };
-                return Ok(Done::new(json!({"holds":hs.holds}), lines));
-            }
-        };
-        body["if_revision"] = json!(doc.revision);
-        if ask(h, body).await?.get("stale").is_none() {
-            return Ok(out);
+                format!("clearing hold #{} (cleared before it: {done})", hold.id)
+            })?;
+        if cleared {
+            gone.push(hold);
         }
     }
-    bail!("rules kept changing, run the command again")
+    Ok(gone)
 }
+
+fn lines(holds: &[Hold], say: impl Fn(&Hold) -> String, none: &str) -> String {
+    if holds.is_empty() {
+        return none.into();
+    }
+    holds.iter().map(say).collect::<Vec<_>>().join("\n")
+}
+
+pub async fn run(h: &dyn Hub, cmd: Cmd) -> anyhow::Result<Done> {
+    match cmd {
+        Cmd::Set {
+            host,
+            seats,
+            all,
+            by,
+            reason,
+            until,
+            covers,
+        } => {
+            let mut hold = hold_of(host, seats, all || covers.is_some(), &reason, &by)?;
+            hold.covers = covers.as_deref().map(serde_json::from_str).transpose()?;
+            hold.until = until;
+            for _ in 0..ATTEMPTS {
+                let doc = rules(h).await?;
+                let mut hs = edit::holds(&doc.value)?;
+                hold.at = utc_stamp(h.clock().now());
+                hold.id = hs.add(hold.clone()).map_err(anyhow::Error::msg)?;
+                let body = json!({"key":format!("{}.{}", dispatch_hold::KEY, hold.id),"value":hold,
+                    "if_revision":doc.revision,"by":hold.by,"reason":hold.reason});
+                let result = ask(h, body).await?;
+                if result.get("stale").is_none() {
+                    let hold = stored(h, hold.id, &result["revision"])
+                        .await
+                        .with_context(|| format!("hold #{} is set, but not read back", hold.id))?;
+                    return Ok(Done::new(json!(hold), format!("held {}", hold.describe())));
+                }
+            }
+            bail!(BUSY)
+        }
+        Cmd::Clear {
+            ids,
+            host,
+            seats,
+            all,
+            by,
+            reason,
+        } => {
+            let pick = pick_of(ids, host, seats, all)?;
+            let gone = clear(h, &pick, &attribution(&reason, &by)?).await?;
+            let text = lines(
+                &gone,
+                |x| format!("cleared {}", x.describe()),
+                "unchanged: no hold to clear",
+            );
+            Ok(Done::new(json!(gone), text))
+        }
+        Cmd::List => {
+            let hs = edit::holds(&rules(h).await?.value)?;
+            let text = lines(&hs.holds, Hold::describe, "no dispatch hold");
+            Ok(Done::new(json!({"holds":hs.holds}), text))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,7 +351,29 @@ mod tests {
     }
 
     #[test]
-    fn clears_by_id_scope_or_all() {
+    fn a_clear_has_the_actor_and_reason_of_a_set() {
+        assert!(attribution(" ", "op").is_err());
+        assert!(attribution("r", " ").is_err());
+        let (reason, by) = attribution(" done\nnow ", &"y".repeat(99)).unwrap();
+        assert!(!reason.contains('\n') && reason.starts_with("done"));
+        assert!(by.len() <= dispatch_hold::MAX_BY);
+        // The same default and variable. The test does not touch the process's own.
+        use clap::Subcommand;
+        let cli = Cmd::augment_subcommands(clap::Command::new("hold"));
+        let by = |name: &str| {
+            let cmd = cli.find_subcommand(name).unwrap();
+            let arg = cmd.get_arguments().find(|a| a.get_id() == "by").unwrap();
+            (
+                arg.get_env().map(|s| s.to_owned()),
+                arg.get_default_values().to_vec(),
+            )
+        };
+        assert_eq!(by("set"), by("clear"));
+        assert_eq!(by("clear").0, Some("HGL_AI_SEAT".into()));
+    }
+
+    #[test]
+    fn selects_by_id_scope_or_all() {
         let mut hs = Holds::default();
         for (host, seats) in [(Some("h1"), vec![]), (None, vec![seat("w1"), seat("w2")])] {
             hs.add(hold_of(host.map(String::from), seats, false, "r", "op").unwrap())
@@ -263,17 +381,15 @@ mod tests {
         }
         hs.add(hold_of(None, vec![], true, "r", "op").unwrap())
             .unwrap();
-        assert!(clear(&mut hs, &Pick::Ids(vec![9])).is_err());
-        assert_eq!(hs.holds.len(), 3, "nothing removed on an unknown id");
+        let ids =
+            |pick: &Pick| -> Vec<u64> { select(&hs, pick).unwrap().iter().map(|h| h.id).collect() };
+        assert!(select(&hs, &Pick::Ids(vec![1, 9])).is_err());
         let scope = pick_of(vec![], None, vec![seat("w2"), seat("w1")], false).unwrap();
-        assert_eq!(clear(&mut hs, &scope).unwrap()[0].id, 2);
-        assert!(
-            clear(&mut hs, &scope).is_err(),
-            "nothing left in that scope"
-        );
-        assert_eq!(clear(&mut hs, &Pick::Ids(vec![1])).unwrap()[0].id, 1);
-        assert_eq!(clear(&mut hs, &Pick::All).unwrap().len(), 1);
-        assert!(hs.holds.is_empty());
+        assert_eq!(ids(&scope), [2]);
+        assert_eq!(ids(&Pick::Ids(vec![3, 1, 3])), [1, 3]);
+        assert_eq!(ids(&Pick::All), [1, 2, 3]);
+        assert!(select(&Holds::default(), &scope).is_err());
+        assert!(select(&Holds::default(), &Pick::All).unwrap().is_empty());
         assert!(pick_of(vec![], None, vec![], false).is_err());
         assert_eq!(pick_of(vec![], None, vec![], true).unwrap(), Pick::All);
     }

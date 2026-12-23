@@ -1,0 +1,381 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "evt.roles.proposed: an act that the deputy wants done (page 9, one gate). New in v3 (hgl-ai#3964). The deputy does nothing itself: unit owner records the proposal on its thread, reads the act's row in `powers` of doc.rules, and does it at once, on the owner's tap or never. The thread is env.about.ask. Checks that the schema cannot state: the sender is the bridge of the deputy's host, for that role; `message` is one of the owner's in that thread; the request's body holds to its contract.",
+  "type": "object",
+  "required": [
+    "id",
+    "act",
+    "sentence"
+  ],
+  "properties": {
+    "id": {
+      "description": "The proposal's id. A proposal is never changed: a better one has an id of its own.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "act": {
+      "description": "The act, as a row of `powers` in doc.rules names it.",
+      "type": "string",
+      "enum": [
+        "task",
+        "pass",
+        "decision",
+        "priority",
+        "rule",
+        "way",
+        "again",
+        "end_run",
+        "land",
+        "deploy"
+      ]
+    },
+    "request": {
+      "description": "The request that the act would be; none for `pass` and `decision`.",
+      "$ref": "act-request.v1.schema.json"
+    },
+    "sentence": {
+      "description": "What it is, in one plain sentence, which the owner's card shows above what unit owner read itself.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+    },
+    "replaces": {
+      "description": "The id of the older proposal in this thread that this one replaces.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "note": {
+      "description": "The id of the note that started the turn. Only the bridge writes it, and it refuses a proposal in which the role wrote one. By it unit owner knows whether the owner asked.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "to": {
+      "description": "pass: the seat that the question goes to, by its name in the rules.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "message": {
+      "description": "pass, decision: the id of the owner's message in that thread that the act rests on. It is named, since one turn can answer several.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$"
+    },
+    "line": {
+      "description": "decision: the owner's decision in one line.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 300,
+      "pattern": "^[^\\n\\r]*[^\\s][^\\n\\r]*$"
+    },
+    "issue": {
+      "description": "decision: the issue it is about, `repo#n`.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}#[1-9][0-9]{0,18}$"
+    },
+    "instead_of": {
+      "description": "decision: the older decision that this one replaces, with its thread.",
+      "type": "object",
+      "required": [
+        "thread",
+        "id"
+      ],
+      "properties": {
+        "thread": {
+          "type": "string",
+          "pattern": "^[qc]-[0-9a-f]{8}$"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,160}$"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "act": {
+          "enum": [
+            "task",
+            "priority"
+          ]
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "req.forge.write"
+            }
+          }
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "message": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "act": {
+          "enum": [
+            "rule",
+            "way"
+          ]
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "req.rules.set"
+            }
+          }
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "message": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "act": {
+          "const": "again"
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "enum": [
+                "req.builder.again",
+                "req.tester.again"
+              ]
+            }
+          }
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "message": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "act": {
+          "const": "end_run"
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "req.bridge.run"
+            }
+          }
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "message": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "act": {
+          "const": "land"
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "req.lander.land"
+            },
+            "about": {
+              "required": [
+                "repo",
+                "pr",
+                "head"
+              ]
+            }
+          },
+          "required": [
+            "about"
+          ]
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "message": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "properties": {
+        "act": {
+          "const": "deploy"
+        },
+        "request": {
+          "properties": {
+            "kind": {
+              "const": "req.deploy.roll"
+            }
+          }
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "message": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "issue": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    {
+      "description": "A question passed on: a note and no request.",
+      "properties": {
+        "act": {
+          "const": "pass"
+        },
+        "request": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "line": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "instead_of": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "to",
+        "message"
+      ]
+    },
+    {
+      "description": "A decision of the owner in one line: no request.",
+      "properties": {
+        "act": {
+          "const": "decision"
+        },
+        "request": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        },
+        "to": {
+          "enum": [],
+          "description": "Absent: no value passes an empty enum."
+        }
+      },
+      "required": [
+        "line",
+        "message"
+      ]
+    }
+  ]
+}

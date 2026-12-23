@@ -6,10 +6,13 @@
 //! `additionalProperties: false`, since a reader ignores what it does not know. No
 //! third-party validator.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
+
+use super::built;
 
 /// The words a schema may use.
 pub const WORDS: &[&str] = &[
@@ -35,10 +38,11 @@ const TYPES: &[&str] = &[
     "object", "array", "string", "integer", "number", "boolean", "null",
 ];
 
-/// The schemas under the `contracts/` directories given, read once each. A `$ref`
-/// stays under them.
+/// The schemas under the `contracts/` directories given, or those that this program was
+/// built with, read once each. A `$ref` stays under them.
 pub struct Schemas {
-    roots: Vec<PathBuf>,
+    /// `None`: the program's own.
+    roots: Option<Vec<PathBuf>>,
     files: HashMap<PathBuf, Value>,
     patterns: HashMap<String, Result<regex::Regex, String>>,
 }
@@ -46,26 +50,47 @@ pub struct Schemas {
 impl Schemas {
     pub fn new(roots: &[PathBuf]) -> Self {
         Self {
-            roots: roots.to_vec(),
+            roots: Some(roots.to_vec()),
             files: HashMap::new(),
             patterns: HashMap::new(),
         }
     }
 
+    /// Those that this program was built with, each under its path in the tree,
+    /// `contracts/<unit>/<id>.schema.json`. No file of this host is read.
+    pub fn built() -> Self {
+        Self {
+            roots: None,
+            ..Self::new(&[])
+        }
+    }
+
+    /// The one path of a file, however it is named.
+    fn canonical(&self, path: &Path) -> Result<PathBuf, String> {
+        match self.roots {
+            Some(_) => std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display())),
+            None => built::resolve(path),
+        }
+    }
+
     fn load(&mut self, path: &Path) -> Result<Value, String> {
-        let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let under = self
-            .roots
-            .iter()
-            .any(|r| std::fs::canonicalize(r).is_ok_and(|r| path.starts_with(r)));
+        let path = self.canonical(path)?;
+        let under = self.roots.as_ref().is_none_or(|roots| {
+            let mut roots = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok());
+            roots.any(|r| path.starts_with(r))
+        });
         if !under {
             return Err(format!("{} is not under the contracts", path.display()));
         }
         if let Some(v) = self.files.get(&path) {
             return Ok(v.clone());
         }
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = match self.roots {
+            Some(_) => std::fs::read_to_string(&path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .into(),
+            None => Cow::Borrowed(built::text(&path)?),
+        };
         let v: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.files.insert(path, v.clone());
@@ -82,9 +107,9 @@ impl Schemas {
 
     fn words_of_file(&mut self, file: &Path, problems: &mut Vec<String>, seen: &mut Vec<PathBuf>) {
         // By its canonical path, so that files that refer to each other end.
-        let file = match std::fs::canonicalize(file) {
+        let file = match self.canonical(file) {
             Ok(f) => f,
-            Err(e) => return problems.push(format!("{}: {e}", file.display())),
+            Err(e) => return problems.push(e),
         };
         if seen.contains(&file) {
             return;
@@ -216,8 +241,7 @@ impl Schemas {
             "" => file.to_owned(),
             p => file.parent().unwrap_or(Path::new(".")).join(p),
         };
-        let target =
-            std::fs::canonicalize(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        let target = self.canonical(&target)?;
         self.load(&target)?;
         Ok((target, pointer.to_owned()))
     }

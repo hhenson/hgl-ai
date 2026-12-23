@@ -2,7 +2,7 @@
 use super::{Outcome, Record};
 use anyhow::{Result, ensure};
 use hgl_ai_kit::{Draft, hub::Seat};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 impl Record {
@@ -13,23 +13,7 @@ impl Record {
     }
 
     pub(super) fn landed(&self) -> Result<Draft> {
-        let Outcome::Holds { rule, path, stages } = &self.review.outcome else {
-            anyhow::bail!("missing saved judgement")
-        };
-        let mut taken = Vec::with_capacity(stages.len());
-        for t in stages {
-            let seat = Seat::from_key(&t.seat).map_err(anyhow::Error::msg)?;
-            ensure!(
-                matches!(&seat,Seat::Worker{role,repo,issue} if
-                    (role=="review" || role.starts_with("review-")) &&
-                    *repo==self.ask.repo && *issue==self.ask.task())
-                    && t.proof == crate::review_facts::Proof::Bridge,
-                "invalid saved reviewer"
-            );
-            let mut stage = serde_json::to_value(t)?;
-            stage["seat"] = json!(seat);
-            taken.push(stage);
-        }
+        let review = self.landed_review()?;
         let platforms = &self.unit.platforms;
         ensure!(
             !platforms.is_empty()
@@ -47,21 +31,18 @@ impl Record {
             .filter(|u| crate::plan::is_unit(&u.unit))
             .collect();
         let s = &self.staged;
-        let body = json!({
+        let mut body = json!({
             "merge": {
                 "merge_commit":s.merge,
                 "resulting_main":s.merge,
                 "previous_main":s.main
             },
             "units":deployed,
-            "mark":"rules",
-            "review":{
-                "revision":self.review.revision,
-                "rule":rule,
-                "path":path,
-                "stages":taken
-            }
+            "mark":"rules"
         });
+        if let Some(review) = review {
+            body["review"] = review;
+        }
         ensure!(
             crate::schema::accepts("evt.lander.landed.v1", &body),
             "invalid landed event"
@@ -69,6 +50,35 @@ impl Record {
         Ok(Draft::new("evt.lander.landed", body)
             .id(self.landed_id())
             .about(self.ask.about()))
+    }
+
+    /// `None`: the landing settings waived it, so the event has none.
+    fn landed_review(&self) -> Result<Option<Value>> {
+        let (rule, path, stages) = match &self.review.outcome {
+            Outcome::Holds { rule, path, stages } => (rule, path, stages),
+            Outcome::Waived { .. } => return Ok(None),
+            _ => anyhow::bail!("missing saved judgement"),
+        };
+        let mut taken = Vec::with_capacity(stages.len());
+        for t in stages {
+            let seat = Seat::from_key(&t.seat).map_err(anyhow::Error::msg)?;
+            ensure!(
+                matches!(&seat,Seat::Worker{role,repo,issue} if
+                    (role=="review" || role.starts_with("review-")) &&
+                    *repo==self.ask.repo && *issue==self.ask.task())
+                    && t.proof == crate::review_facts::Proof::Bridge,
+                "invalid saved reviewer"
+            );
+            let mut stage = serde_json::to_value(t)?;
+            stage["seat"] = json!(seat);
+            taken.push(stage);
+        }
+        Ok(Some(json!({
+            "revision":self.review.revision,
+            "rule":rule,
+            "path":path,
+            "stages":taken
+        })))
     }
 }
 
@@ -187,6 +197,27 @@ mod tests {
         record.proofs = whole.clone();
         record.proofs.push(whole[2].clone());
         assert!(record.validate("demo").is_err());
+        record.proofs = whole;
+
+        // A review that the settings waive leaves the event without one.
+        let judged = record.review.clone();
+        record.review = judged.clone().waived(2);
+        let saved = serde_json::to_value(&record)?;
+        assert_eq!(
+            saved["review"],
+            json!({"revision":17,"outcome":{"waived":{"tier":2}}})
+        );
+        let restored: Record = serde_json::from_value(saved)?;
+        assert_eq!(restored, record);
+        restored.validate("demo")?;
+        assert!(restored.landed()?.body.get("review").is_none());
+        record.review = judged.clone().waived(0);
+        assert!(record.validate("demo").is_err());
+        for revision in [None, Some(0)] {
+            record.review = judged.clone().waived(2);
+            record.review.revision = revision;
+            assert!(record.validate("demo").is_err());
+        }
         Ok(())
     }
 }

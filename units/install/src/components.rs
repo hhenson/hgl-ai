@@ -4,7 +4,7 @@
 use crate::{
     client::{Host, Settings},
     hub::{APART, APPLICATIONS},
-    sys::{Cmd, RealSystem, System},
+    sys::{Cmd, System},
 };
 use anyhow::{Context as _, Result, ensure};
 use async_nats::jetstream::{Context, stream::State as Stream};
@@ -125,7 +125,10 @@ enum File {
 pub struct Unit {
     active: bool,
     stopped: bool,
+    failed: bool,
     file: File,
+    /// The slot of a pair that this is, by its own name.
+    slot: Option<String>,
 }
 
 /// Whether a service of this host may be asked for its health.
@@ -133,6 +136,8 @@ pub struct Unit {
 pub enum Local {
     Running,
     Stopped,
+    /// It ended with an error, and nothing starts it again.
+    Failed,
     /// Unknown, between two states, or changed since it was first read.
     Unsure,
 }
@@ -150,11 +155,13 @@ pub fn units(text: &str) -> Units {
                 Unit {
                     active: *state == "active",
                     stopped: *state == "inactive",
+                    failed: *state == "failed",
                     file: match *fields.get("UnitFileState")? {
                         "enabled" => File::Enabled,
                         "" | "disabled" => File::Disabled,
                         other => File::Other(other.into()),
                     },
+                    slot: None,
                 },
             ))
         })
@@ -180,7 +187,8 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
         read_user(host, &user)
     };
     if !system.is_empty() {
-        all.extend(show(Cmd::new("/usr/bin/systemctl"), &system));
+        let services = system.iter().map(|app| service(app));
+        all.extend(show(host, Cmd::new("/usr/bin/systemctl"), services));
     }
     all
 }
@@ -195,16 +203,28 @@ fn read_user(host: &Host, apps: &[&str]) -> Units {
             format!("unix:path={runtime}/bus"),
         )
         .arg("--user");
-    show(cmd, apps)
+    let labels: Vec<_> = apps
+        .iter()
+        .map(|app| (crate::pair::label(&host.home, app), service(app)))
+        .collect();
+    let mut units = show(host, cmd, labels.iter().map(|(label, _)| label.clone()));
+    // Each is known by its component, whatever service it runs in.
+    for (label, name) in labels.into_iter().filter(|(label, name)| label != name) {
+        if let Some(unit) = units.remove(&label) {
+            let slot = Some(label);
+            units.insert(name, Unit { slot, ..unit });
+        }
+    }
+    units
 }
 
-fn show(cmd: Cmd, apps: &[&str]) -> Units {
+fn show(host: &Host, cmd: Cmd, services: impl Iterator<Item = String>) -> Units {
     let cmd = cmd
         .args(["--no-pager", "--no-ask-password"])
         .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
-        .args(apps.iter().map(|app| service(app)))
+        .args(services)
         .bounded_output(1 << 16);
-    RealSystem
+    host.system()
         .run(&cmd)
         .ok()
         .filter(|o| o.ok() && !o.stdout_invalid)
@@ -246,9 +266,10 @@ pub fn watch<'a>(
 fn local(app: &str, before: &Units, now: &Units) -> Local {
     let name = service(app);
     match (before.get(&name), now.get(&name)) {
-        (Some(a), Some(b)) if a.file != b.file => Local::Unsure,
+        (Some(a), Some(b)) if a.file != b.file || a.slot != b.slot => Local::Unsure,
         (Some(a), Some(b)) if a.active && b.active => Local::Running,
         (Some(a), Some(b)) if a.stopped && b.stopped => Local::Stopped,
+        (Some(a), Some(b)) if a.failed && b.failed => Local::Failed,
         _ => Local::Unsure,
     }
 }
@@ -299,7 +320,9 @@ fn own_login(app: &str, unit: Option<&Unit>) -> Check {
 
 fn component(app: &str, staged: bool, unit: Option<&Unit>, lacking: &[Need]) -> Check {
     let name = format!("{app} service");
-    let service = service(app);
+    let service = unit.and_then(|u| u.slot.clone());
+    let service = service.unwrap_or_else(|| self::service(app));
+    let pair = crate::pair::shown(&service, app);
     let Some(unit) = unit else {
         return Check::fail(
             name,
@@ -336,11 +359,19 @@ fn component(app: &str, staged: bool, unit: Option<&Unit>, lacking: &[Need]) -> 
         };
     }
     match (unit.active, enabled) {
-        (true, true) => Check::ok(name, "running"),
+        (true, true) => Check::ok(
+            name,
+            pair.map_or("running".into(), |pair| format!("running, {pair}")),
+        ),
         (true, false) => Check::warn(
             name,
             "running, but a restart of the host leaves it stopped",
             format!("systemctl --user enable {service}"),
+        ),
+        (false, false) if unit.stopped && pair.is_some() => Check::warn(
+            name,
+            "its pair is down",
+            format!("install pair {}", crate::pair::unit_of(app)),
         ),
         (false, false) if unit.stopped => Check::warn(
             name,
@@ -440,12 +471,16 @@ mod tests {
     const ON: Unit = Unit {
         active: true,
         stopped: false,
+        failed: false,
         file: File::Enabled,
+        slot: None,
     };
     const OFF: Unit = Unit {
         active: false,
         stopped: true,
+        failed: false,
         file: File::Disabled,
+        slot: None,
     };
 
     #[test]
@@ -552,6 +587,7 @@ mod tests {
         let local = |a, b| super::local("rules", a, b);
         assert_eq!(local(&on, &on), Local::Running);
         assert_eq!(local(&off, &off), Local::Stopped);
+        assert_eq!(local(&failed, &failed), Local::Failed);
         let none = Units::new();
         // Enabled or disabled since, with the same ActiveState.
         let disabled = |units: &Units| {
@@ -568,7 +604,7 @@ mod tests {
             (&on, &off),
             (&off, &on),
             (&on, &failed),
-            (&failed, &failed),
+            (&failed, &off),
             (&on, &none),
             (&none, &none),
         ] {

@@ -1588,7 +1588,15 @@ impl Dispatch {
             }
             Fact::Pull(o) => {
                 let staged = initial.context("missing staged PR")?;
-                let pull = if row.review.knows(o.number) {
+                let pull = if row.closing.retires(Some(o.number)) {
+                    let began = row.closing.started;
+                    let Some(pull) = row.review.returns(hub, &o, began).await? else {
+                        journal.save(hub, revision).await?;
+                        return Ok(Handled::Done);
+                    };
+                    row.closing.retired.remove(&o.number);
+                    pull
+                } else if row.review.knows(o.number) {
                     staged.pull
                 } else {
                     row.absorb(staged)
@@ -1653,6 +1661,10 @@ impl Dispatch {
                 row.refusals.dropped(&a, now.as_ref());
                 row.refusals.hear(&a, now.as_ref());
                 row.routing.answered(&a);
+                false
+            }
+            Fact::Closed(_, Some(landing)) if row.closing.retires(landing.pr) => {
+                row.review.hold_former(trigger, landing);
                 false
             }
             Fact::Closed(_, Some(landing)) => {

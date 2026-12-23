@@ -65,14 +65,27 @@ or the older one for the same head that it joined. An ask that the hub delivers 
 a newer one keeps its place in the queue. If the newer one is for the same pull
 request, the older joins it, or is refused where it names another head or task.
 
+`doc.lander.dispatch.<repo>` holds the open asks. A request that no open entry needs
+moves to `doc.lander.spent.<repo>.<id>`: its place, its intake time, the entry that took
+it and a digest. `doc.lander.place.<repo>.<seq>` has the ID that came from a REQ place, and
+`doc.lander.newest.<repo>.<pr>` the newest one of a pull request. The fence of a dropped
+head moves to `doc.lander.fence.<repo>.<pr>.<task>.<head>`. Each write moves at most 32 of
+each, so the document of an earlier lander gets smaller step by step (#3776).
+
 `doc.lander.evidence` and its pages keep every fact the judge can use, saved
-at its EVT place before the event is acknowledged. A place that was never
+at its EVT place before the event is acknowledged. No fact is
+dropped. The head names up to 16 pages. The next one moves them into the index, a tree of
+`doc.lander.evidence.index.<id>` with at most 256 rows each: the page of each fact under
+each subject, and what Forge told of each pull request. A start reads the head's pages, and
+a judgement the parts of the index and the pages with a fact of its change. A place that was never
 delivered stops every landing and fails the health check until `unskip`
 delivers it. The copy also keeps the time when the hub made `EVT`, saved before
 the first event is taken. It is compared at each start, before each judgement
 and at each reading of the tail. If `EVT` was made again, nothing lands and
 `evidence` fails until the way out of #3257 exists: do not reset the copy by
-hand. A page or fact lost after it was saved stops the lander's start.
+hand. A page or fact lost after it was saved stops
+the lander's start while the head names its page. Later it is an error when it is read, as
+is a lost or changed part of the index: the changes that it concerns do not land.
 The health check `evidence` is ok only when the next place is empty and an own
 event of this run is within what was read; otherwise it says what is unproven.
 The place of the lander's own status event stands for the EVT tail
@@ -147,14 +160,33 @@ No ask, label or result adds to it or takes from it.
 coordinator asks for it at this visit of the head: its newest `forward` decision with the
 rule `contract-read` for the PR and head names the designer and the note. That designer's
 topic of the task sent `evt.roles.done` with the PR, the head and the decision's ID as
-`step`, and its turn that took that note in ended clean later on the same bridge. A later `evt.roles.blocked` or a turn of the designer that could write undoes it.
-Until it holds, line 1 is `missing` and no gate is asked for. A review whose turn did not
-start after that end cannot take the last stage. An attempt binds these event
-kinds too then.
+`step`, and its turn that took that note in ended clean later on the same bridge. A
+later `evt.roles.blocked` or a turn of the designer that could write undoes it. Until it
+holds, line 1 is `missing` and no gate is asked for. A review whose turn did not start
+after that end cannot take the last stage. Where the settings waive the review, the read
+is needed all the same. An attempt binds these event kinds too then.
 
 **Do not add the rows `kit` and `contracts` yet.** The builder answers both as not run
 until it can pack them (#2689), and no role can send the designer's read
 (`units/coordinator/README.md`). With a row, an ask would end or wait for good.
+
+### A review that the settings waive
+
+`review_receipt` of the landing settings says whether a tier needs a review (#3267). It is
+read for the tier after every raise, and the architect bar always needs one. The
+coordinator asks for reviews by the same value.
+
+- Where it is false, no receipt is needed. Line 2 `holds` and its record names the tier.
+  `evt.lander.landed` has no `review`.
+- Still needed: no open finding, no contradictory receipts, an unbroken chain of turns, no
+  freeze and the sign-off of a bar. The attempt still binds `doc.rules`, and rules that
+  cannot be read stop the landing.
+- An open finding needs a later clean review that the matched rule takes. Where no rule
+  is matched, it is one of a family that did not write the change, of the current `main`
+  or of one that is proved disjoint. If only the `main` it saw is too old, line 2 is
+  `missing` until there is one of the current `main`.
+- Where the tier is unknown, the review is required.
+- The saved attempt names the waiver. A lander from before #3267 does not start on it.
 
 ### A step left out
 
@@ -306,7 +338,7 @@ and names them, and the ask ends `blocked`. There is no setting and no override:
 | `figures.review_reason_bytes` | 256 | bytes of one reason in the judge's text, 16 to 16384 |
 | `figures.policy_id_bytes` | 80 | bytes of an id quoted from review rows that are refused, 16 to 16384 |
 | `figures.policy_error_bytes` | 512 | bytes of the decoder's error for review rows it cannot read, 16 to 16384 |
-| `figures.page_bytes` | 131072 | size of an evidence page, up to the hub's limit for a document |
+| `figures.page_bytes` | 131072 | size of an evidence page and of an index document, up to the hub's limit for a document |
 
 A change acts on the running service. A bad value keeps the last good one. The
 health check `settings` shows the figures and hold labels in force and the length of each held
@@ -335,8 +367,8 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
 - `crates/gh/src/land/queue.rs` supplies the fold, order and age of pending asks.
   The private dispatch document holds REQ order, the task binding, any
   active drop and the saved attempt under one kit lease (#2480). Only
-  fenced writes advance that state. Each accepted ID retains its fixed
-  envelope and body across settlement. A retry after acknowledgment can
+  fenced writes advance that state. Each accepted ID is kept across
+  settlement, with a digest of its fixed envelope and body. A retry after acknowledgment can
   have a new REQ place and still cannot renew or recreate the ask.
   Each save publishes the sorted queue without private state. A new
   holder replaces the public revision before serving, fencing delayed
@@ -404,7 +436,9 @@ Source at `d58c72843033e429dcbab7c916090f981c475408` includes #2592 and #2630.
   signoffs, builds and verdicts after that push count. A new gate can
   restate verified work with its own build and run IDs. Check the union of paths
   from merge base to head and from current main to the verified staged tree.
-  Both names of a rename count for scope, tier and signoff. Scope matching
+  Both names of a rename count for scope, tier and signoff. The scope is the unit
+  that the gate was chosen for: no assignment names paths, and Forge checks at each
+  Ready what the task's labels allow. Matching
   follows `units/forge/src/adaptor/ready.rs`. Reopen the landing file on every
   check. The owner supplies
   `tier3_paths` explicitly, including an empty list. No small-fix discount.
@@ -498,14 +532,15 @@ both refs before the next holder reconciles the missed push.
   shows how long its branch has been at this visit.
 - A push that failed before a restart is counted as unknown, though its reason may
   have been shown.
-- Accepted IDs accumulate in the repository document. Bound its size
-  before live use without invalidating old request IDs.
+- The hub keeps the documents of each spent ask, pull request and dropped head, every
+  evidence page and the index. Their number grows, but no document does. An interrupted
+  write can leave parts of the index that nothing names.
 - A forge v1 review with `owner = true` identifies the reviewer. It cannot
   show whether the approval was dismissed, superseded or deleted. Until
   #2960 and the forge publisher (#2392) supply the current decision on this
   PR and head, refuse `bar = "owner"` and the exception for a new omission
   even when the builder reports `no-builder`.
-- Dispatch tests use one unit, explicit verdicts and a required review.
+- Dispatch tests use one unit and explicit verdicts.
   All platform omissions are refused pending checks of protected settings,
   recipes on main and the staged merge, the release list and builder capability.
   The builder's own statement supplies the build recipe revision. The
@@ -547,6 +582,6 @@ both refs before the next holder reconciles the missed push.
   3. If place 1 is gone by then, nothing lands. Ask the architect. Do not
      set a place by hand.
 
-  A range lost later stops every landing (#3257). Evidence pages accumulate.
+  A range lost later stops every landing (#3257).
 - Nothing writes the risk document yet (#3275). Until then every ask waits at
   line 1.

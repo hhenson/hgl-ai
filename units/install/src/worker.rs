@@ -3,6 +3,7 @@
 use crate::{
     access::{self, Api},
     client::{Host, Settings, keep_secret},
+    limits::Limits,
     managed::Managed,
     sys::{Cmd, System},
 };
@@ -194,13 +195,16 @@ pub fn checks(sys: &dyn System, host: &Host, s: &Settings) -> Vec<Check> {
         token(&host.home, &worker.file, &worker.api, &worker.user)
     });
     match token {
-        Ok(token) => rights(sys, worker, &token),
+        Ok(token) => {
+            let limits = Limits::of_doctor(s.limits.command_seconds);
+            rights(sys, worker, &token, limits)
+        }
         Err(e) => vec![Check::fail(LOGIN, format!("{e:#}"), again)],
     }
 }
 
 /// What the workers' user may do, as the forge answers its own token.
-fn rights(sys: &dyn System, worker: &Worker, token: &str) -> Vec<Check> {
+fn rights(sys: &dyn System, worker: &Worker, token: &str, limits: Limits) -> Vec<Check> {
     let user = &worker.user;
     let unknown = |name: String, e: anyhow::Error| {
         Check::warn(
@@ -209,7 +213,7 @@ fn rights(sys: &dyn System, worker: &Worker, token: &str) -> Vec<Check> {
             "check the forge, then run doctor again",
         )
     };
-    let api = Api::of(sys, &worker.api, token);
+    let api = Api::of(sys, &worker.api, token, limits);
     let mut all = match api.visible() {
         Ok(Some(all)) => all,
         Ok(None) => {
@@ -424,7 +428,7 @@ mod tests {
             reads: reads.iter().map(|r| r.to_string()).collect(),
         };
         let rows = |forge: Forge, worker: Worker| -> Vec<(String, Level)> {
-            let rows = rights(&forge, &worker, "tok9");
+            let rows = rights(&forge, &worker, "tok9", Default::default());
             rows.into_iter().map(|c| (c.name, c.level)).collect()
         };
         let row = |name: &str, level| (name.to_owned(), level);
@@ -598,7 +602,7 @@ mod fixtures {
         forge.user("hgl-bot", &[]);
         let base = forge.api();
         let owner_token = forge.token("own", "t", "all");
-        let owner = Api::of(&RealSystem, &base, &owner_token);
+        let owner = Api::of(&RealSystem, &base, &owner_token, Default::default());
         let send = |method: &str, path: &str, body: serde_json::Value| {
             owner.send(method, path, &body).unwrap();
         };
@@ -676,6 +680,8 @@ mod fixtures {
             worker: user("v3-worker", &["own/std", "own/core"], &["own/std"]),
             database: dir.join("forge.db"),
             feed_rows: 10,
+            limits: Default::default(),
+            retires: true,
             hook: Hook {
                 url: "http://127.0.0.1:9/h".into(),
                 events: vec!["issues".into()],
@@ -700,11 +706,36 @@ mod fixtures {
         keep(&sys, &home, &file, &login("v3-worker", Some(&new))).unwrap();
         let lacks = request.lacks(&RealSystem, &request.worker, &new).unwrap();
         assert_eq!(lacks, Vec::<&str>::new());
+        // It may not ask who it is, and still another user's is told from it.
+        let other = forge.token("v3-lander", "t", "write:repository");
+        let why = request.lacks(&RealSystem, &request.worker, &other);
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("another user's token"), "{why}");
+
+        // The forge keeps a webhook's secret whatever it answers, so a new one takes its
+        // place. The adaptor would refuse every delivery else.
+        let hook = |secret: &str| {
+            crate::MESSAGES.set(Some(vec![]));
+            let mut r = request.clone();
+            (r.step, r.hook.secret) = (Step::Hook, Some(secret.into()));
+            r.run(&RealSystem).unwrap();
+            let said = crate::MESSAGES.take().unwrap().join("\n");
+            assert!(!said.contains(secret), "{said}");
+            let kept = "select id, secret from webhook";
+            crate::receiver::sql(&RealSystem, &request.database, kept, 1 << 20).unwrap()
+        };
+        let first = hook("firstsecret");
+        assert_eq!((first.len(), first[0][1].as_str()), (1, "firstsecret"));
+        assert_eq!(hook("firstsecret"), first);
+        let second = hook("secondsecret");
+        assert_eq!((second.len(), second[0][1].as_str()), (1, "secondsecret"));
         assert!(step(Step::Retire).contains("removed the token hgl-v3-worker-20261223040506"));
 
         // Exactly that token went.
         let works = |token: &str| {
-            let all = Api::of(&RealSystem, &base, token).visible().unwrap();
+            let all = Api::of(&RealSystem, &base, token, Default::default())
+                .visible()
+                .unwrap();
             all.map(|all| all.len())
         };
         assert_eq!((works(&old), works(&kept)), (None, Some(3)));
@@ -734,7 +765,7 @@ mod fixtures {
         };
         let levels = || {
             let token = super::token(&home, &file, &base, "v3-worker").unwrap();
-            let rows = rights(&RealSystem, &worker, &token);
+            let rows = rights(&RealSystem, &worker, &token, Default::default());
             rows.into_iter().map(|c| c.level).collect::<Vec<_>>()
         };
         assert_eq!(levels(), [Level::Ok; 4]);
@@ -744,6 +775,21 @@ mod fixtures {
         }
         keep(&sys, &home, &file, &login("v3-worker", None)).unwrap();
         assert_eq!(levels(), [Level::Ok; 4]);
+        // A user that sees more than it is given is refused.
+        let seen = serde_json::json!({"restricted": false, "login_name": "", "source_id": 0});
+        let restrict = |seen| send("PATCH", "/admin/users/v3-worker", seen);
+        restrict(seen);
+        let check = Request {
+            step: Step::Check,
+            ..request.clone()
+        };
+        let why = format!("{:#}", check.run(&RealSystem).unwrap_err());
+        assert!(
+            why.contains("v3-worker is not restricted any more"),
+            "{why}"
+        );
+        let seen = serde_json::json!({"restricted": true, "login_name": "", "source_id": 0});
+        restrict(seen);
         step(Step::Close);
 
         // What somebody grants later is found.

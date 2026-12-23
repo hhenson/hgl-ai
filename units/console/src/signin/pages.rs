@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Form, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
 
-use super::auth::{AuthError, FLOW_COOKIE, LOGIN_COOKIE, Provider, SESSION_COOKIE, Session};
+use super::auth::{
+    AuthError, FLOW_COOKIE, LOGIN_COOKIE, OWN_COOKIES, Provider, SESSION_COOKIE, Session,
+};
 use super::settings::Identity;
 use super::store::Known;
 use crate::web::App;
@@ -18,7 +20,31 @@ use crate::web::App;
 type AppState = State<Arc<App>>;
 
 /// The header in which the page sends its key ([`super::Auth::page_key`]).
-pub const PAGE_KEY: &str = "x-hgl-page-key";
+pub const PAGE_KEY_HEADER: &str = "x-hgl-page-key";
+
+/// Take every cookie off a request that is not the console's own. A browser sends a cookie to
+/// all ports of its host name, so those of v2's console come here too (hgl-ai#3931). Nothing
+/// after this can read, keep or pass on one, nor does an odd one hide the console's.
+pub fn only_own_cookies(h: &mut HeaderMap) {
+    let is_own = |cookie: &&[u8]| {
+        let name = cookie.split(|b| *b == b'=').next().unwrap_or_default();
+        cookie.is_ascii() && OWN_COOKIES.iter().any(|own| own.as_bytes() == name)
+    };
+    let sent = h.get_all(header::COOKIE).iter();
+    let own: Vec<&[u8]> = sent
+        .flat_map(|v| v.as_bytes().split(|b| *b == b';'))
+        .map(<[u8]>::trim_ascii)
+        .filter(is_own)
+        .collect();
+    let own = own.join(&b"; "[..]);
+    h.remove(header::COOKIE);
+    if !own.is_empty()
+        && let Ok(mut own) = HeaderValue::from_bytes(&own)
+    {
+        own.set_sensitive(true);
+        h.insert(header::COOKIE, own);
+    }
+}
 
 fn cookies(h: &HeaderMap) -> Option<&str> {
     h.get(header::COOKIE).and_then(|v| v.to_str().ok())
@@ -58,10 +84,13 @@ fn same_origin(app: &App, h: &HeaderMap) -> bool {
     }
 }
 
+fn page_key(h: &HeaderMap) -> Option<&str> {
+    h.get(PAGE_KEY_HEADER).and_then(|v| v.to_str().ok())
+}
+
 /// The signed-in user of a request: it has the session's cookie and its page key.
 pub fn session(app: &App, h: &HeaderMap) -> Option<Session> {
-    let key = h.get(PAGE_KEY).and_then(|v| v.to_str().ok());
-    app.auth.session(cookies(h), key)
+    app.auth.session(cookies(h), page_key(h))
 }
 
 /// Why [`poster`] takes a request for nobody's.
@@ -321,8 +350,11 @@ fn json_auth_error(e: AuthError) -> Response {
     json_error(status, &told(&e))
 }
 
-/// The one answer that gives the page key.
-fn signed_in(app: &App, s: &Session) -> Response {
+/// The one answer that gives the page key. What the browser was signed in with before ends.
+fn signed_in(app: &App, h: &HeaderMap, s: &Session) -> Response {
+    if let Err(e) = app.auth.end_earlier(s, cookies(h), page_key(h)) {
+        return json_auth_error(e);
+    }
     let key = match app.auth.page_key(s) {
         Ok(key) => key,
         Err(e) => return json_auth_error(e),
@@ -367,13 +399,7 @@ pub async fn register_finish(
         return json_error(StatusCode::FORBIDDEN, "not from the console's page");
     }
     match app.auth.register_finish(&r.ticket, &r.credential) {
-        Ok(s) => {
-            // The session that asked for one more passkey ends with it.
-            if let Some(Err(e)) = session(&app, &h).map(|old| app.auth.sign_out(&old)) {
-                return json_auth_error(e);
-            }
-            signed_in(&app, &s)
-        }
+        Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
 }
@@ -403,7 +429,7 @@ pub async fn login_finish(
         return json_error(StatusCode::BAD_REQUEST, "the sign-in expired; try again");
     };
     match app.auth.login_finish(&l, &cred) {
-        Ok(s) => signed_in(&app, &s),
+        Ok(s) => signed_in(&app, &h, &s),
         Err(e) => json_auth_error(e),
     }
 }
@@ -468,4 +494,39 @@ pub async fn signout(State(app): AppState, h: HeaderMap) -> Response {
         Redirect::to("/").into_response(),
         [Ok(app.auth.clear_cookie(SESSION_COOKIE))],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_consoles_own_cookies_stay_on_a_request() {
+        let left = |sent: &[&'static [u8]]| {
+            let mut h = HeaderMap::new();
+            for cookies in sent {
+                h.append(
+                    header::COOKIE,
+                    HeaderValue::from_bytes(cookies).expect("a header"),
+                );
+            }
+            only_own_cookies(&mut h);
+            assert!(h.get_all(header::COOKIE).iter().count() <= 1);
+            // Whoever prints the headers prints none of the console's either.
+            assert!(!format!("{h:?}").contains("hgl_v3"), "{h:?}");
+            cookies(&h).map(str::to_owned)
+        };
+        let v2: &[u8] = b"hgl_session=a; hgl_flow=b; hgl_login=c";
+        assert_eq!(left(&[]), None);
+        assert_eq!(left(&[v2, b""]), None);
+        assert_eq!(left(&[v2, b"hgl_v3_sessions=a; x=hgl_v3_session=b"]), None);
+        assert_eq!(
+            left(&[
+                b"caf\xe9=d;hgl_v3_flow=1;hgl_session=a",
+                b"hgl_v3_session=2; hgl_v3_login=\xe9;  hgl_v3_session=3",
+            ])
+            .as_deref(),
+            Some("hgl_v3_flow=1; hgl_v3_session=2; hgl_v3_session=3")
+        );
+    }
 }

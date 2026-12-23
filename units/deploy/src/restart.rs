@@ -1,11 +1,64 @@
 //! A drain answer binds a restart to a boot, not to the lifetime of a hold.
 use super::*;
-use hgl_ai_kit::{Time, clock::parse_stamp};
+use hgl_ai_kit::Time;
+use std::cmp::Ordering;
+
+/// A boot of a host: when it was, by a clock that can be set, and which one, where the
+/// platform says so (hgl-ai#2983). Saved as `STAMP` or `STAMP ID`: a service or an agent
+/// from before the ID reads both, and orders them as the stamps alone.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(from = "String", into = "String")]
+pub struct Boot {
+    pub at: String,
+    pub id: Option<String>,
+}
+impl From<String> for Boot {
+    fn from(s: String) -> Self {
+        match s.split_once(' ') {
+            Some((at, id)) => Self {
+                at: at.into(),
+                id: Some(id.into()),
+            },
+            None => Self { at: s, id: None },
+        }
+    }
+}
+impl From<Boot> for String {
+    fn from(b: Boot) -> Self {
+        match b.id {
+            Some(id) => format!("{} {id}", b.at),
+            None => b.at,
+        }
+    }
+}
+impl Boot {
+    /// Of an `up` or a drain answer.
+    pub(crate) fn of(v: &Value) -> Option<Self> {
+        Some(Self {
+            at: v["boot"].as_str()?.into(),
+            id: v["boot_id"].as_str().map(String::from),
+        })
+    }
+    /// This one, the present boot, against another one of the host. Two IDs say only
+    /// whether it is the same, and then the present one is the later. The stamps count
+    /// only where a side has no ID.
+    pub(crate) fn since(&self, then: &Self) -> Ordering {
+        match (&self.id, &then.id) {
+            (Some(now), Some(then)) if now == then => Ordering::Equal,
+            (Some(_), Some(_)) => Ordering::Greater,
+            _ => self.at.cmp(&then.at),
+        }
+    }
+    /// The record `v` is of this boot.
+    pub(crate) fn has(&self, v: &Value) -> bool {
+        Self::of(v).is_some_and(|of| self.since(&of) == Ordering::Equal)
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub enum Restart {
-    Waiting(String),
-    Rebooting(String),
+    Waiting(Boot),
+    Rebooting(Boot),
     Refused,
     Done,
 }
@@ -66,30 +119,32 @@ fn decide(
     if prior.is_some_and(Restart::finished) {
         return None;
     }
+    let now = host.boot();
     let boot = match prior {
-        Some(Restart::Rebooting(b) | Restart::Waiting(b)) => b.as_str(),
+        Some(Restart::Rebooting(b) | Restart::Waiting(b)) => b.clone(),
         _ if host.services.contains("bridge") => {
             let a = answer?;
             if a["outcome"] != "stopped" {
                 return Some(Restart::Refused);
             }
-            a["boot"].as_str()?
+            Boot::of(a)?
         }
-        _ => host.boot.as_str(),
+        _ => now.clone(),
     };
-    match host.boot.as_str().cmp(boot) {
-        std::cmp::Ordering::Less => None,
-        std::cmp::Ordering::Equal if prior.is_some() => None,
-        std::cmp::Ordering::Equal => Some(Restart::Rebooting(boot.into())),
-        std::cmp::Ordering::Greater
-            if host.services.iter().all(|name| {
-                up.and_then(|m| m.get(name))
-                    .is_some_and(|v| v["boot"] == host.boot)
-            }) =>
+    match now.since(&boot) {
+        Ordering::Less => None,
+        Ordering::Equal if prior.is_some() => None,
+        // With the ID of the host, where the answer has none.
+        Ordering::Equal => Some(Restart::Rebooting(now)),
+        Ordering::Greater
+            if host
+                .services
+                .iter()
+                .all(|name| up.and_then(|m| m.get(name)).is_some_and(|v| now.has(v))) =>
         {
             Some(Restart::Done)
         }
-        _ => Some(Restart::Waiting(boot.into())),
+        _ => Some(Restart::Waiting(boot)),
     }
 }
 
@@ -173,6 +228,13 @@ pub async fn step(
 #[derive(Default, Serialize, Deserialize)]
 pub struct FleetHealth {
     behind: Map<String, (String, i64)>,
+    // Host to the revision of its report and the first round that found it. Each round
+    // saves the set, which wakes the agent. So this counts only the time in which it
+    // had a round to answer, and not one in which the service was away.
+    #[serde(default)]
+    unanswered: Map<String, (u64, i64)>,
+    #[serde(default, skip_serializing_if = "Set::is_empty")]
+    missing: Set<String>,
     pub active: Map<String, Set<String>>,
 }
 impl FleetHealth {
@@ -183,16 +245,22 @@ impl FleetHealth {
         main: &str,
         wanted: &Map<String, String>,
         now: Time,
+        limits: &limits::Limits,
     ) {
         let mut issues = Set::new();
         let units = host.map(|h| &h.units);
         let records = units.into_iter().flat_map(|u| u.values());
-        if units.is_none_or(|u| u.is_empty())
-            || records.clone().any(|r| {
-                parse_stamp(&r.last_round).is_none_or(|t| now - t > chrono::Duration::minutes(15))
-            })
-        {
+        let at = (host.map_or(0, |h| h.revision), now.timestamp());
+        let first = self.unanswered.entry(name.into()).or_insert(at);
+        if first.0 != at.0 {
+            *first = at;
+        }
+        let silent = u64::try_from(at.1 - first.1).unwrap_or_default();
+        if units.is_none_or(|u| u.is_empty()) || silent > limits.missing_round_seconds {
             issues.insert(format!("missing-round-{main}"));
+            self.missing.insert(name.into());
+        } else {
+            self.missing.remove(name);
         }
         if records.clone().any(|r| r.state == State::Broken) {
             issues.insert(format!("broken-{main}"));
@@ -221,8 +289,15 @@ impl FleetHealth {
         self.active.insert(name.into(), issues);
     }
 
+    /// The one meaning of a host that is gone: health has `missing-round` for it.
+    pub fn missing(&self, name: &str) -> bool {
+        self.missing.contains(name)
+    }
+
     /// Forget hosts whose report was deleted.
     pub fn retain(&mut self, known: impl Fn(&str) -> bool) {
+        self.unanswered.retain(|name, _| known(name));
+        self.missing.retain(|name| known(name));
         self.active.retain(|name, _| known(name));
         self.behind.retain(|name, _| known(name));
     }
@@ -231,6 +306,7 @@ impl FleetHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_kit::clock::parse_stamp;
     #[tokio::test(start_paused = true)]
     async fn each_cleared_hold_uses_the_latest_rules_revision() {
         use futures::StreamExt;
@@ -245,7 +321,7 @@ mod tests {
         let mut rows = Vec::new();
         for id in [0, 1] {
             rows.push(json!({"host":"demo","restart":true,"id":id}));
-            host.restarts.insert(id, Restart::Rebooting(A.into()));
+            host.restarts.insert(id, Restart::Rebooting(boot(A, None)));
         }
         let mut rev = rules
             .doc_create(RULES, json!({"dispatch_hold":{"holds":rows}}))
@@ -293,6 +369,79 @@ mod tests {
     const A: &str = "20261218T000000Z";
     const B: &str = "20261218T010000Z";
 
+    fn boot(at: &str, id: Option<&str>) -> Boot {
+        Boot {
+            at: at.into(),
+            id: id.map(String::from),
+        }
+    }
+    fn at(host: &mut Host, boot: &Boot) {
+        (host.boot, host.boot_id) = (boot.at.clone(), boot.id.clone());
+    }
+    fn says(boot: &Boot) -> Value {
+        let mut v = json!({"outcome":"stopped","boot":boot.at});
+        if let Some(id) = &boot.id {
+            v["boot_id"] = json!(id);
+        }
+        v
+    }
+
+    #[test]
+    fn a_clock_step_is_no_reboot_and_a_reboot_needs_no_later_clock() {
+        let mut host = Host {
+            services: Set::from(["bridge".into()]),
+            ..Default::default()
+        };
+        // The clock was set after the bridge answered, either way.
+        for (then, now) in [(A, B), (B, A)] {
+            at(&mut host, &boot(now, Some("x")));
+            let answer = says(&boot(then, Some("x")));
+            let intent = decide(&host, Some(&answer), None, None);
+            assert_eq!(intent, Some(Restart::Rebooting(boot(now, Some("x")))));
+            // And again before the host goes down.
+            at(&mut host, &boot(then, Some("x")));
+            let up = Map::from([("bridge".into(), says(&boot(then, Some("x"))))]);
+            assert_eq!(
+                decide(&host, Some(&answer), intent.as_ref(), Some(&up)),
+                None
+            );
+            // The next boot, whatever its clock says.
+            at(&mut host, &boot(then, Some("y")));
+            let waiting = decide(&host, Some(&answer), intent.as_ref(), Some(&up));
+            assert_eq!(
+                waiting,
+                Some(Restart::Waiting(boot(now, Some("x")))),
+                "the service is of the old boot"
+            );
+            let up = Map::from([("bridge".into(), says(&boot(now, Some("y"))))]);
+            let done = decide(&host, Some(&answer), waiting.as_ref(), Some(&up));
+            assert_eq!(done, Some(Restart::Done));
+        }
+    }
+
+    #[test]
+    fn a_side_without_an_id_is_compared_by_its_stamp() {
+        let saved: Restart = serde_json::from_value(json!({"Rebooting":A})).unwrap();
+        assert_eq!(saved, Restart::Rebooting(boot(A, None)));
+        let mut host = Host::default();
+        at(&mut host, &boot(A, Some("x")));
+        assert_eq!(decide(&host, None, Some(&saved), None), None);
+        at(&mut host, &boot(B, Some("y")));
+        assert_eq!(decide(&host, None, Some(&saved), None), Some(Restart::Done));
+        // The bridge gives no ID yet.
+        host.services = Set::from(["bridge".into()]);
+        let intent = decide(&host, Some(&says(&boot(B, None))), None, None);
+        assert_eq!(intent, Some(Restart::Rebooting(boot(B, Some("y")))));
+        // An older deploy orders the saved text as the stamps.
+        let text = json!(intent)["Rebooting"].as_str().unwrap().to_owned();
+        assert_eq!(text, format!("{B} y"));
+        assert!(B < text.as_str() && text.as_str() < "20261218T010001Z");
+        assert_eq!(
+            serde_json::from_value::<Restart>(json!(intent)).ok(),
+            intent
+        );
+    }
+
     #[test]
     fn stopped_protects_only_its_own_boot() {
         let mut host = Host {
@@ -301,7 +450,7 @@ mod tests {
         };
         assert_eq!(
             decide(&host, None, None, None),
-            Some(Restart::Rebooting(A.into()))
+            Some(Restart::Rebooting(boot(A, None)))
         );
         host.services = Set::from(["bridge".into(), "builder".into()]);
         let answer = json!({"outcome":"stopped","boot":A});
@@ -316,7 +465,7 @@ mod tests {
             Some(Restart::Refused)
         );
         let intent = decide(&host, Some(&answer), None, None);
-        assert_eq!(intent, Some(Restart::Rebooting(A.into())));
+        assert_eq!(intent, Some(Restart::Rebooting(boot(A, None))));
         assert_eq!(decide(&host, Some(&answer), intent.as_ref(), None), None);
         host.boot = B.into();
         let mut up = Map::from([
@@ -325,7 +474,7 @@ mod tests {
         ]);
         assert_eq!(
             decide(&host, Some(&answer), None, Some(&up)),
-            Some(Restart::Waiting(A.into()))
+            Some(Restart::Waiting(boot(A, None)))
         );
         up.insert("builder".into(), json!({"boot":B}));
         assert_eq!(
@@ -356,6 +505,7 @@ mod tests {
                 "main",
                 &desired,
                 now + chrono::Duration::seconds(seconds),
+                &limits::Limits::default(),
             );
             assert_eq!(
                 h.active["demo"],
@@ -367,7 +517,7 @@ mod tests {
         check(&mut health, Some(&host), 901, &["missing-round"]);
         let mut health: FleetHealth = serde_json::from_value(json!(health)).unwrap();
         check(&mut health, Some(&host), 3600, &["missing-round"]);
-        host.units.get_mut("unit").unwrap().last_round = B.into();
+        host.revision += 1;
         check(&mut health, Some(&host), 3601, &["behind"]);
         let r = host.units.get_mut("unit").unwrap();
         r.state = State::Broken;

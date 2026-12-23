@@ -18,10 +18,25 @@
         "high"
       ],
       "description": "v2 NotePriority; absent is normal."
+    },
+    "thread": {
+      "type": "string",
+      "pattern": "^[qc]-[0-9a-f]{8}$",
+      "description": "Added (hgl-ai#3953): the id of the thread that the words are in."
+    },
+    "message": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,160}$",
+      "description": "Added (hgl-ai#3953): the id of the owner's message in that thread, as doc.owner.thread has it."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Added (hgl-ai#3953), to the deputy: the owner's choice for this message, or else for the thread: the name of a row of `deputy.models` in doc.rules. Absent: the menu's default."
     }
   },
   "required": [
     "text"
   ],
-  "description": "note.said: the owner's: the owner's words to a seat, unasked. From v2 kind `note` from the owner (Effects.notes). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's)."
+  "description": "note.said: the owner's: the owner's words to a seat, unasked. From v2 kind `note` from the owner (Effects.notes). Body of a v2 Note (crates/proto/src/note.rs), less the envelope: created_at, sender, recipient, repo, issue, pr and head are env.time, env.sender, env.to and env.about; Note.body is `text`. Left out: kind (the envelope's kind), id and v (the envelope's). Added (hgl-ai#3953), each optional: `thread`, `message`, `model`."
 }
