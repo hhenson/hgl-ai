@@ -22,7 +22,7 @@ A task's wait on a question ends at its answer, or when the operator closes
 the question with `hgl-ai thread override close` (hgl-ai#3853). A later block
 on a closed question starts no wait. The close sends the asking seat no note,
 since the owner said nothing: whoever closes it gives the seat its next work.
-Whether to add an operator's note is with the owner in thread `q-af37f1f0`.
+Whether to add an operator's note is an open decision of hgl-ai#3853.
 
 The queue follows `doc.rules.v2.queue_priority` within each priority class.
 For equal creation times outside that list, v2 used `github.repos` order.

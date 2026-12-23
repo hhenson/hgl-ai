@@ -205,6 +205,8 @@ pub(super) struct Work {
     tests: BTreeSet<String>,
     workers: BTreeMap<String, Value>,
     waiting: BTreeMap<Wait, (String, String)>,
+    // The question of each evt.roles.blocked that named one, by its place.
+    blocked_asks: BTreeMap<u64, String>,
     holds: BTreeSet<String>,
     had_pr: bool,
     landing: bool,
@@ -416,9 +418,17 @@ impl Work {
     }
     fn block(&mut self, e: &Event, detail: &str, fleet: &Fleet) {
         let place = e.msg.place.seq;
-        self.unblock(place);
-        let ask = e.about["ask"].as_str().map(str::to_owned);
+        let mut ask = e.about["ask"].as_str().map(str::to_owned);
+        if ask.is_none() && e.kind == "evt.coordinator.decision" && e.b["action"] == "escalate" {
+            // An escalated block names only its event. It waits on the same
+            // question, so what ends that wait ends this one.
+            let trigger = e.b["trigger"].as_u64();
+            ask = trigger.and_then(|at| self.blocked_asks.get(&at).cloned());
+        }
         if e.kind == "evt.roles.blocked" {
+            if let Some(ask) = &ask {
+                self.blocked_asks.insert(place, ask.clone());
+            }
             // The role event has no turn id. Match only a unique active seat.
             let env = &e.msg.env;
             let parts = env.seat_parts.as_ref().map(|s| fleet::address(&json!(s)));
@@ -433,10 +443,13 @@ impl Work {
             }
         }
         // Nothing will answer a closed question, whichever event came first.
+        // It starts no wait, so it replaces none either.
         let closed = |id: &String| fleet.closed_asks.contains(id);
-        if !ask.as_ref().is_some_and(closed) {
-            self.wait(Wait::Owner { place, ask }, "owner", detail);
+        if ask.as_ref().is_some_and(closed) {
+            return;
         }
+        self.unblock(place);
+        self.wait(Wait::Owner { place, ask }, "owner", detail);
     }
     fn unblock(&mut self, origin: u64) {
         self.waiting
