@@ -3,7 +3,7 @@
 //! starts every service. Nothing here starts, stops or writes.
 use crate::{
     client::{Host, Settings},
-    hub::APPLICATIONS,
+    hub::{APART, APPLICATIONS},
     sys::{Cmd, RealSystem, System},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -161,9 +161,31 @@ pub fn units(text: &str) -> Units {
         .collect()
 }
 
-/// The state of each application on this host. Empty if the manager does not
-/// answer.
+/// The services of this host that have a login of their own.
+pub fn apart(host: &Host) -> Vec<&'static str> {
+    let apart = APART.iter().copied();
+    apart
+        .filter(|app| !matches!(host.apart(app), Ok(None)))
+        .collect()
+}
+
+/// The state of each application on this host. One is missing if its manager does
+/// not answer.
 pub fn read(host: &Host, apps: &[&str]) -> Units {
+    let apart = apart(host);
+    let (system, user): (Vec<&str>, Vec<_>) = apps.iter().partition(|app| apart.contains(*app));
+    let mut all = if user.is_empty() {
+        Units::new()
+    } else {
+        read_user(host, &user)
+    };
+    if !system.is_empty() {
+        all.extend(show(Cmd::new("/usr/bin/systemctl"), &system));
+    }
+    all
+}
+
+fn read_user(host: &Host, apps: &[&str]) -> Units {
     let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
     let cmd = Cmd::new("/usr/bin/systemctl")
         .env("HOME", host.home.display().to_string())
@@ -172,7 +194,13 @@ pub fn read(host: &Host, apps: &[&str]) -> Units {
             "DBUS_SESSION_BUS_ADDRESS",
             format!("unix:path={runtime}/bus"),
         )
-        .args(["--user", "--no-pager", "--no-ask-password"])
+        .arg("--user");
+    show(cmd, apps)
+}
+
+fn show(cmd: Cmd, apps: &[&str]) -> Units {
+    let cmd = cmd
+        .args(["--no-pager", "--no-ask-password"])
         .args(["show", "--all", "-p", "Id,ActiveState,UnitFileState"])
         .args(apps.iter().map(|app| service(app)))
         .bounded_output(1 << 16);
@@ -221,11 +249,15 @@ fn local(app: &str, before: &Units, now: &Units) -> Local {
 }
 
 /// One row for each application of the hub host, with the operator's next step.
-pub fn rows(s: &Settings, found: &Units) -> Vec<Check> {
+/// Those in `apart` belong to the host's own manager.
+pub fn rows(s: &Settings, found: &Units, apart: &[&str]) -> Vec<Check> {
     APPLICATIONS
         .iter()
         .map(|app| {
             let stated = s.includes.get(*app).map_or(&[][..], Vec::as_slice);
+            if apart.contains(app) {
+                return own_login(app, found.get(&service(app)));
+            }
             component(
                 app,
                 s.program.contains_key(*app),
@@ -234,6 +266,30 @@ pub fn rows(s: &Settings, found: &Units) -> Vec<Check> {
             )
         })
         .collect()
+}
+
+fn own_login(app: &str, unit: Option<&Unit>) -> Check {
+    let name = format!("{app} service");
+    let service = service(app);
+    match unit {
+        None => Check::fail(
+            name,
+            "state unknown, the host's manager did not answer",
+            format!("systemctl status {service}"),
+        ),
+        Some(unit) if unit.active && unit.file == File::Enabled => {
+            Check::ok(name, "running under its own login")
+        }
+        Some(unit) => Check::fail(
+            name,
+            if unit.active {
+                "running, but a restart of the host leaves it stopped"
+            } else {
+                "not running"
+            },
+            format!("as root: install {app} FILE again, or journalctl -u {service}"),
+        ),
+    }
 }
 
 fn component(app: &str, staged: bool, unit: Option<&Unit>, lacking: &[Need]) -> Check {
@@ -398,7 +454,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let all = rows(&s, &units(&show));
+        let all = rows(&s, &units(&show), &[]);
         assert_eq!(all.len(), APPLICATIONS.len());
         for (app, row) in APPLICATIONS.iter().zip(&all) {
             assert_eq!(row.name, format!("{app} service"));
@@ -409,10 +465,38 @@ mod tests {
             assert_eq!((row.level, row.detail.as_str()), (level, detail), "{app}");
         }
         // A manager that does not answer says nothing about any of them.
-        assert!(rows(&s, &units("")).iter().all(|c| c.level == Level::Fail));
+        assert!(
+            rows(&s, &units(""), &[])
+                .iter()
+                .all(|c| c.level == Level::Fail)
+        );
         // A unit file that was never written has no file state.
         let absent = "Id=a.service\nActiveState=inactive\nUnitFileState=";
         assert_eq!(units(absent)["a.service"], OFF);
+    }
+
+    #[test]
+    fn one_with_a_login_of_its_own_must_run_and_is_asked_of_the_host() {
+        let row = |unit: Option<&Unit>| {
+            let found = unit.map(|u| (service("console"), u.clone()));
+            let all = rows(
+                &Settings::default(),
+                &found.into_iter().collect(),
+                &["console"],
+            );
+            all.into_iter().find(|c| c.name == "console service")
+        };
+        let ok = row(Some(&ON)).unwrap();
+        assert_eq!((ok.level, ok.detail.as_str()), {
+            (Level::Ok, "running under its own login")
+        });
+        let forgotten = Unit {
+            file: File::Disabled,
+            ..ON
+        };
+        for bad in [None, Some(&OFF), Some(&forgotten)] {
+            assert_eq!(row(bad).unwrap().level, Level::Fail);
+        }
     }
 
     #[test]
@@ -503,7 +587,7 @@ mod tests {
             s.program.insert(unit.into(), "sha".into());
             let row = |s: &Settings, state| {
                 let found = [(service(unit), state)].into();
-                let all = rows(s, &found);
+                let all = rows(s, &found, &[]);
                 let name = format!("{unit} service");
                 all.into_iter().find(|c| c.name == name).unwrap()
             };

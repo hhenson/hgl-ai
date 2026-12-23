@@ -331,7 +331,11 @@ jwks_url = "{base}/keys/google"
             google = at("google.secret"),
         );
         let file = dir.path().join("host.toml");
-        std::fs::write(&file, text).unwrap();
+        // Nobody else may write there, whatever the umask is.
+        write_secret(&file, &text);
+        #[cfg(unix)]
+        std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
         Harness { dir, file }
     }
 

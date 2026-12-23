@@ -50,7 +50,8 @@ async fn get(c: &Ctx, k: &str) -> Value {
 async fn picture(c: &Ctx) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
     for key in c.hub.doc_keys("doc.state.").await.unwrap() {
-        if key.starts_with("doc.state.event.") {
+        // The second is the kit's, which every service writes: no fold makes it.
+        if key.starts_with("doc.state.event.") || key.starts_with("doc.state.alive.") {
             continue;
         }
         let d = c.hub.doc_get(&key).await.unwrap().unwrap();

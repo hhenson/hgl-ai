@@ -425,3 +425,31 @@ test("an account in short has its even pace, its workers and whether it is spent
   ]);
   assert.deepEqual(rows[1].others.map((w) => w.name), ["5 hours", "Week, opus"]);
 });
+
+test("a machine has its last figures, and none once it is silent", () => {
+  const load = (host, at, more) => [`doc.bridge.load.${host}`, { host, at, every_s: 30, ...more }];
+  const GB = 1e9;
+  const past = (hour, more) => ({ at: `20261223T${hour}00Z`, ...more });
+  const all = Object.fromEntries([
+    load("b", "20261223T115830Z", {
+      now: { cpu_pct: 37.5, cores: 128, load_1: 51.25, load_5: 48, load_15: 40, mem_used_bytes: 70 * GB, mem_total_bytes: 196 * GB,
+        disk_used_bytes: 1500 * GB, disk_total_bytes: 3900 * GB, disk_bytes_per_s: 73_400_320 },
+      history_every_s: 600,
+      history: [past("1000", { cpu_pct: 10, mem_used_bytes: 98 * GB }), past("1010", { cpu_pct: 80 }), past("1020", { mem_used_bytes: 49 * GB }),
+        past("1030", { cpu_pct: 30 }), past("1100", { cpu_pct: 20 })],
+    }),
+    load("a", "20261223T115829Z", { now: { cpu_pct: 99, load_1: 1, load_5: 1, load_15: 1 } }),
+    load("c", "20261223T120000Z", {}),
+  ]);
+  const [a, b, c] = model.machines(all, NOW);
+  assert.deepEqual([a.host, a.silent, a.cpu, a.loads], ["a", true, null, ""]);
+  assert.deepEqual([b.silent, b.cpu, b.memory.says, b.disk.says, b.busy, b.rate, b.loads],
+    [false, { share: 37.5, says: "of 128 cores" }, "70 of 196 GB", "1.5 of 3.9 TB", null, "73 MB/s", "51.3, 48.0, 40.0"]);
+  assert.deepEqual([c.silent, c.cpu, c.memory, c.past], [false, null, null, []]);
+  // A row without the figure and a row that is not there both break the line.
+  const [cpu, memory] = b.past;
+  assert.deepEqual(cpu.pieces.map((x) => x.map((p) => p.share)), [[10, 80], [30], [20]]);
+  assert.deepEqual([cpu.most.share, memory.points.map((p) => p.share)], [80, [50, 25]]);
+  assert.equal(model.nearest(cpu.points, 0.2).share, 80);
+  assert.deepEqual([model.bytes(0), model.bytes(0, 5 * GB), model.bytes(999)], ["0 B", "0.0 of 5.0 GB", "999 B"]);
+});
