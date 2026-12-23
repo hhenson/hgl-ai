@@ -161,6 +161,7 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
         .await
         .unwrap();
     let host = utc_stamp(way::boot().unwrap());
+    let id = way::boot_id().map(Value::from);
     let mut places = Vec::new();
     for _ in 0..2 {
         let cfg = serde_json::from_value(cfg.clone()).unwrap();
@@ -173,6 +174,7 @@ async fn serve_gives_the_same_host_boot_at_each_start() {
         up.ack().await.unwrap();
         let up = up.message.unwrap();
         assert_eq!(up.body["boot"], host.as_str());
+        assert_eq!(up.body.get("boot_id"), id.as_ref());
         assert!(!places.contains(&up.place), "{places:?}");
         places.push(up.place);
         served.abort();

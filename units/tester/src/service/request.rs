@@ -28,6 +28,11 @@ fn binding_keys(names: Vec<String>, host: &str) -> BTreeMap<String, Option<Revis
     keys
 }
 
+/// The deadline passed before this delivery had saved the request.
+#[derive(Debug, thiserror::Error)]
+#[error("late: request expired")]
+struct Late;
+
 async fn before_deadline<T>(
     h: &dyn Hub,
     m: &Message,
@@ -39,9 +44,11 @@ async fn before_deadline<T>(
     let clock = h.clock();
     tokio::select! {
         biased;
-        _ = clock.until(end) => bail!("late: request expired"),
+        _ = clock.until(end) => Err(Late.into()),
         result = read => {
-            ensure!(clock.now() < end, "late: request expired");
+            if clock.now() >= end {
+                return Err(Late.into());
+            }
             result
         }
     }
@@ -57,6 +64,16 @@ impl Worker {
             )
             .await;
         }
+        let run = match self.bind_request(h, m).await {
+            // The kit gives a request taken in time again, however late.
+            // Its saved submission keeps its answer. No new one is made.
+            Err(e) if e.is::<Late>() => saved_submission(h, m).await?.ok_or(e)?,
+            run => run?,
+        };
+        self.submit_bound(h, run).await
+    }
+
+    async fn bind_request(&self, h: &dyn Hub, m: &Message) -> Result<Value> {
         let plan = before_deadline(
             h,
             m,
@@ -64,8 +81,7 @@ impl Worker {
         )
         .await?;
         let id = Self::check_submission(&plan)?;
-        let run = bind(h, m, id, &plan).await?;
-        self.submit_bound(h, run).await
+        bind(h, m, id, &plan).await
     }
 
     async fn log_reply(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
@@ -123,7 +139,7 @@ impl Worker {
         retry_unreachable(h, id, || self.submit(h, run.clone())).await
     }
 
-    // The kit refuses expired redeliveries before they reach this worker.
+    // Startup does not wait for the kit to give an unfinished request again.
     // Each binding gets one attempt here. A missing reply must not hold
     // up dispatch or prevent the kit service from starting.
     pub(super) async fn restore_requests(&self, h: &Bus, rows: Vec<Value>) {
@@ -272,7 +288,9 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
             }),
         )
         .await?;
-        ensure!(!expired(), "late: request expired");
+        if expired() {
+            return Err(Late.into());
+        }
         let write = |value| async move {
             match expected {
                 None => h.doc_create(name, value).await,
@@ -287,7 +305,7 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
                 binding.clone()
             };
             match write(value).await {
-                Ok(_) if late => bail!("late: request expired"),
+                Ok(_) if late => Err(Late.into()),
                 Ok(_) => Ok(None),
                 Err(HubError::Conflict { .. }) => Ok(Some(winner().await?)),
                 Err(e) => Err(e.into()),
@@ -320,39 +338,28 @@ async fn save_binding(h: &dyn Hub, m: &Message, name: &str, binding: Value) -> R
     }
 }
 
-// A renewed delivery can change its clock, deadline and inbox. A run
-// already contains its request. Only again needs a separate copy of the ask.
-async fn bind(h: &dyn Hub, m: &Message, proposed: &str, plan: &Value) -> Result<Value> {
+fn binding_name(m: &Message) -> String {
     let again = m.env.kind == "req.tester.again";
-    let prefix = if again { AGAIN } else { RUN };
-    let name = format!("{prefix}{}", m.env.id);
-    let ask = json!({"env":m.env.fixed(),"body":m.body});
+    format!("{}{}", if again { AGAIN } else { RUN }, m.env.id)
+}
+
+// A renewed delivery can change its clock, deadline and inbox.
+fn ask(m: &Message) -> Value {
+    json!({"env":m.env.fixed(),"body":m.body})
+}
+
+// A run already contains its request. Only again needs a separate copy of the ask.
+async fn bind(h: &dyn Hub, m: &Message, proposed: &str, plan: &Value) -> Result<Value> {
     let mut binding = json!({"id":proposed,"submission":plan});
-    if again {
-        binding["ask"] = ask.clone();
+    if m.env.kind == "req.tester.again" {
+        binding["ask"] = ask(m);
     }
     ensure!(
         serde_json::to_vec(&binding)?.len() <= hgl_ai_kit::hub::nats::MAX_DOC_BYTES,
         "binding exceeds hub document limit"
     );
-    let mut first = save_binding(h, m, &name, binding).await?;
-    let id = field(&first, "id")?.to_owned();
-    let mut run = first["submission"].take();
-    let saved = if first["ask"].is_object() {
-        first["ask"].take()
-    } else {
-        let original = &run["asked"]["request"];
-        let env: hgl_ai_kit::Envelope = serde_json::from_value(original["env"].clone())?;
-        json!({"env":env.fixed(), "body":original["body"]})
-    };
-    if again {
-        ensure!(saved == ask, "request id names another retry");
-    } else {
-        ensure!(
-            saved == ask && id == proposed,
-            "request id names another run"
-        );
-    }
+    let first = save_binding(h, m, &binding_name(m), binding).await?;
+    let (id, mut run) = submission_of(m, first)?;
     if run.is_null() {
         // Bindings from before startup recovery only froze the winning ID.
         run = plan.clone();
@@ -360,4 +367,40 @@ async fn bind(h: &dyn Hub, m: &Message, proposed: &str, plan: &Value) -> Result<
     }
     ensure!(run["id"] == id, "binding names another run");
     Ok(run)
+}
+
+/// The run id and submission that a binding holds, if it is for this ask.
+fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
+    let id = field(&first, "id")?.to_owned();
+    let run = first["submission"].take();
+    let saved = if first["ask"].is_object() {
+        first["ask"].take()
+    } else {
+        let original = &run["asked"]["request"];
+        let env: hgl_ai_kit::Envelope = serde_json::from_value(original["env"].clone())?;
+        json!({"env":env.fixed(), "body":original["body"]})
+    };
+    if m.env.kind == "req.tester.again" {
+        ensure!(saved == ask(m), "request id names another retry");
+    } else {
+        // The asker of a run names it.
+        ensure!(
+            saved == ask(m) && m.body["id"] == id,
+            "request id names another run"
+        );
+    }
+    Ok((id, run))
+}
+
+/// What an earlier delivery of a late request saved. An expiry marker, or
+/// a binding with no submission, leaves nothing to answer with.
+async fn saved_submission(h: &dyn Hub, m: &Message) -> Result<Option<Value>> {
+    let name = binding_name(m);
+    let doc = retry_unreachable(h, &m.env.id, || async { Ok(h.doc_get(&name).await?) }).await?;
+    let Some(doc) = doc.filter(|d| d.value["submission"].is_object()) else {
+        return Ok(None);
+    };
+    let (id, run) = submission_of(m, doc.value)?;
+    ensure!(run["id"] == id, "binding names another run");
+    Ok(Some(run))
 }

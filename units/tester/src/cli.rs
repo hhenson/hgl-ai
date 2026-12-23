@@ -100,8 +100,13 @@ pub(crate) async fn serve(h: Arc<dyn Hub>, cfg: Settings) -> Result<Done> {
     let worker = Worker::new(Lane::new(cfg)?);
     let served: Result<()> = async {
         worker.start(h.clone()).await?;
-        let mut running = Tester::service(h.clone())
-            .boot(way::boot().context("cannot read boot")?, Some(&host))
+        let mut service =
+            Tester::service(h.clone()).boot(way::boot().context("cannot read boot")?, Some(&host));
+        // The kit reads the id itself only where the unit gives no boot.
+        if let Some(id) = way::boot_id() {
+            service = service.boot_id(&id);
+        }
+        let mut running = service
             .start(Tester::new(contracts, worker.clone()))
             .await?;
         tokio::select! {
