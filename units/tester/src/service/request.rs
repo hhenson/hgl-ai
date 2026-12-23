@@ -87,7 +87,11 @@ impl Worker {
     async fn log_reply(&self, h: &dyn Hub, m: &Message) -> Result<Reply> {
         let d = get(h, field(&m.body, "id")?).await?;
         let leader = get(h, work(&d.value)).await?.value;
-        ensure!(leader["host"] == self.lane.cfg.host, "wrong log host");
+        ensure!(
+            self.owns(&leader),
+            "the log is on tester {}",
+            leader["host"].as_str().unwrap_or("unknown")
+        );
         let gone = || Reply::value(json!({"gone":"with-task","task":task(&leader)}));
         if leader["gone"] == true {
             return Ok(gone());
@@ -119,13 +123,14 @@ impl Worker {
                     !pending(&old) && (!judged(&old) || leader.value["replaced"].is_object()),
                     "run is still in force"
                 );
-                let mut r = plan::repeat(h, &next_id(m, "again"), &old);
+                let mut r = plan::repeat(h, &self.lane.cfg.host, &next_id(m, "again"), &old);
                 r["retry_of"] = old["id"].clone();
                 r["retry_request"] = m.env.id.clone().into();
                 r
             }
             _ => bail!("unknown request"),
         };
+        self.check_here(h, m, &run)?;
         // A refused collision must not leave work for startup to resurrect.
         ensure!(
             !self.intake.lock().await.contains(field(&run, "id")?),
@@ -242,7 +247,7 @@ impl Worker {
     async fn queue_saved(&self, h: &dyn Hub, mut doc: Doc, known: &BTreeSet<String>) -> Result<()> {
         let run = doc.value["submission"].take();
         // Older bindings contain the ID and ask only.
-        if run["host"] != self.lane.cfg.host {
+        if !self.owns(&run) {
             return Ok(());
         }
         let id = field(&run, "id")?;
@@ -343,9 +348,16 @@ fn binding_name(m: &Message) -> String {
     format!("{}{}", if again { AGAIN } else { RUN }, m.env.id)
 }
 
-// A renewed delivery can change its clock, deadline and inbox.
+// A renewed delivery can change its clock, deadline and inbox. The kit names
+// the host in the copy that it passes on, and holds an asker to its own.
 fn ask(m: &Message) -> Value {
-    json!({"env":m.env.fixed(),"body":m.body})
+    json!({"env":unrouted(m.env.fixed()),"body":m.body})
+}
+fn unrouted(mut env: Value) -> Value {
+    if let Some(env) = env.as_object_mut() {
+        env.remove("host");
+    }
+    env
 }
 
 // A run already contains its request. Only again needs a separate copy of the ask.
@@ -374,11 +386,13 @@ fn submission_of(m: &Message, mut first: Value) -> Result<(String, Value)> {
     let id = field(&first, "id")?.to_owned();
     let run = first["submission"].take();
     let saved = if first["ask"].is_object() {
-        first["ask"].take()
+        let mut saved = first["ask"].take();
+        saved["env"] = unrouted(saved["env"].take());
+        saved
     } else {
         let original = &run["asked"]["request"];
         let env: hgl_ai_kit::Envelope = serde_json::from_value(original["env"].clone())?;
-        json!({"env":env.fixed(), "body":original["body"]})
+        json!({"env":unrouted(env.fixed()), "body":original["body"]})
     };
     if m.env.kind == "req.tester.again" {
         ensure!(saved == ask(m), "request id names another retry");

@@ -2,6 +2,8 @@
 //! resume that selection even if the builder's inventory has changed.
 //! Its builds are frozen in the delivery. Their recipes come from builders
 //! that can be slow or away, so the worker reads those after it.
+//! Where each host has its own tester, each platform has its own plan. It is
+//! the tester's that saved it first, and is nothing to the others.
 use super::*;
 
 const PLANS: &str = "doc.tester.nightly.";
@@ -15,7 +17,15 @@ impl Worker {
     pub(super) async fn plan_night(&self, h: &dyn Hub, m: &Message) -> Result<()> {
         let host = &self.lane.cfg.host;
         let id = &m.env.id;
-        let name = format!("{PLANS}{id}");
+        let mut name = format!("{PLANS}{id}");
+        if h.host().is_some() {
+            // A tick from before the hosts had an identity each, given again
+            // to a new one, has had its night.
+            if h.doc_get(&name).await?.is_some() {
+                return Ok(());
+            }
+            name = format!("{name}.{}", self.lane.here);
+        }
         let tick = json!({"env":m.env.fixed(),"body":m.body});
         // Nothing here waits for a hub that is away. The kit gives the tick
         // again, and takes requests until then.
@@ -38,8 +48,7 @@ impl Worker {
             }
         };
         ensure!(saved["tick"] == tick, "tick id names another nightly");
-        ensure!(saved["host"] == *host, "wrong nightly host");
-        if saved["state"] != QUEUED {
+        if self.owns(&saved) && saved["state"] != QUEUED {
             self.queue_night(name);
         }
         Ok(())
@@ -108,7 +117,7 @@ impl Worker {
                 continue;
             };
             let open = matches!(doc.value["state"].as_str(), Some(CHOOSING | QUEUING));
-            if open && doc.value["host"] == self.lane.cfg.host {
+            if open && self.owns(&doc.value) {
                 self.queue_night(name);
             }
         }
@@ -135,7 +144,7 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
         let build = doc.value;
         if build["purpose"] != "artifact"
             || build["status"] != "pass"
-            || !lane::compatible(&build)
+            || !lane.here.runs(&build)
             || !build["replaced"].is_null()
             // An omission leaves the artifact incomplete, and no proof.
             || !build["without"].is_null()
@@ -178,7 +187,8 @@ async fn select(h: &dyn Hub, lane: &Lane, m: &Message) -> Result<Vec<Value>> {
 
 /// Keep the runs whose artifact has a test for the night.
 async fn choose(h: &dyn Hub, lane: &Lane, runs: Vec<Value>) -> Result<Vec<Value>> {
-    let platform = crate::build::Platform::current().context("unsupported platform")?;
+    let platform = lane.here.platform.parse().ok();
+    let platform = platform.context("unsupported platform")?;
     // Ask for the recipes together: a builder that is away costs the night
     // one wait, not one for each unit.
     let read = runs.into_iter().map(|run| async move {

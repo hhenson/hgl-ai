@@ -1,0 +1,256 @@
+//! The service: each event that a row of the rules makes urgent becomes one
+//! `doc.notifier.item.<id>`, written before the event is acknowledged, which the
+//! [`Sender`] delivers.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::Duration;
+use hgl_ai_kit::{
+    Check, Ctx, Handled, Hub, HubError, Message, Running, Service, Time, Unit,
+    clock::{parse_stamp, utc_stamp},
+    hub,
+};
+use serde_json::{json, to_value};
+
+use crate::{
+    item::{Item, ItemState, PREFIX, Row, rows},
+    schema,
+    sender::{Channels, Queue, Sender},
+    settings::{Live, Tuning},
+};
+
+const DECISION: &str = "evt.coordinator.decision";
+const QUESTION: &str = "evt.roles.question";
+const ROLLED_BACK: &str = "evt.deploy.rolled_back";
+const REPORT: &str = "evt.receiver.report";
+const OVERRIDES: &str = "evt.*.override";
+const READ: [&str; 5] = [DECISION, QUESTION, ROLLED_BACK, REPORT, OVERRIDES];
+
+const RULES: &str = "doc.rules.rules";
+/// Since when this hub has a notifier: `{ "from": STAMP }`, written once.
+const BEGUN: &str = "doc.notifier.begun";
+
+fn reads(kind: &str) -> bool {
+    READ.contains(&kind) || is_override(kind)
+}
+
+fn is_override(kind: &str) -> bool {
+    kind.starts_with("evt.") && kind.ends_with(".override")
+}
+
+/// The contract and major version of an event that the unit reads.
+fn contract(kind: &str) -> Option<(String, u32)> {
+    match kind {
+        DECISION => Some((format!("{kind}.v2"), 2)),
+        QUESTION | ROLLED_BACK | REPORT => Some((format!("{kind}.v1"), 1)),
+        kind if is_override(kind) => Some(("override-record.v1".into(), 1)),
+        _ => None,
+    }
+}
+
+struct Notify {
+    live: Arc<Live>,
+    queue: Arc<Queue>,
+    from: Time,
+}
+
+/// Start the service on `hub`. The [`Sender`] is run beside it: without it nothing is sent.
+pub async fn start(
+    hub: Arc<dyn Hub>,
+    live: Arc<Live>,
+    channels: Channels,
+) -> hub::Result<(Running, Sender)> {
+    let queue = Arc::new(Queue::default());
+    let tuning = live.refresh().tuning;
+    let from = begun(hub.as_ref(), &tuning).await?;
+    restore(hub.as_ref(), &queue, &tuning).await?;
+    let unit = Notify {
+        live: live.clone(),
+        queue: queue.clone(),
+        from,
+    };
+    let running = Service::new("notifier", env!("CARGO_PKG_VERSION"), hub.clone())
+        .consume(&READ)
+        .start(unit)
+        .await?;
+    let sender = Sender {
+        hub,
+        live,
+        queue,
+        channels,
+    };
+    Ok((running, sender))
+}
+
+/// The time from which urgent events are sent. The hub gives a new reader all that it
+/// holds, 14 days, and the first start is not to send the owner all of that.
+async fn begun(hub: &dyn Hub, tuning: &Tuning) -> hub::Result<Time> {
+    let from = hub.clock().now() - Duration::minutes(tuning.first_start_minutes.into());
+    let value = json!({ "from": utc_stamp(from) });
+    match hub.doc_create(BEGUN, value).await {
+        Ok(_) | Err(HubError::Conflict { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let doc = hub.doc_get(BEGUN).await?;
+    doc.and_then(|d| parse_stamp(d.value["from"].as_str()?))
+        .ok_or_else(|| HubError::Invalid(format!("{BEGUN} holds no time")))
+}
+
+/// Take back what is not delivered, before any event is read (v2's `restore` and
+/// `restore_disk`), and delete the records of items that are long over.
+async fn restore(hub: &dyn Hub, queue: &Queue, tuning: &Tuning) -> hub::Result<()> {
+    let now = hub.clock().now();
+    let old = now - Duration::days(tuning.keep_days.into());
+    for name in hub.doc_keys(PREFIX).await? {
+        let Some(doc) = hub.doc_get(&name).await? else {
+            continue;
+        };
+        let item: Item = match serde_json::from_value(doc.value) {
+            Ok(item) => item,
+            Err(e) => {
+                tracing::error!(item = name, "not an item, left as it is: {e}");
+                continue;
+            }
+        };
+        match item.state {
+            ItemState::Unsent => queue.add(&item, now),
+            ItemState::Sent | ItemState::Dropped if item.created_at.is_some_and(|t| t < old) => {
+                match hub.doc_delete(&name, doc.revision).await {
+                    Ok(()) | Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn urgent_rows(hub: &dyn Hub) -> Result<Vec<Row>, String> {
+    let doc = hub.doc_get(RULES).await.map_err(|e| e.to_string())?;
+    let doc = doc.ok_or_else(|| format!("{RULES} is not there"))?;
+    rows(&doc.value)
+}
+
+impl Notify {
+    /// Record the item and hand it to the sender. An event that comes again finds its
+    /// item, and one that is not delivered is still tried.
+    async fn tell(&self, hub: &dyn Hub, msg: &Message) -> hub::Result<()> {
+        let now = hub.clock().now();
+        let item = Item::urgent(msg, &self.live.refresh(), now);
+        let name = item.name();
+        let value = to_value(&item).expect("an item is JSON");
+        let item = match hub.doc_create(&name, value).await {
+            Ok(_) => Some(item),
+            Err(HubError::Conflict { .. }) => {
+                let doc = hub.doc_get(&name).await?;
+                doc.and_then(|d| serde_json::from_value::<Item>(d.value).ok())
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(item) = item.filter(|i| i.state == ItemState::Unsent) {
+            self.queue.add(&item, now);
+        }
+        Ok(())
+    }
+
+    /// Drop the question that was withdrawn, where it is not delivered yet (v2's
+    /// `p1_retry`: a question no longer open is not sent).
+    async fn withdrawn(&self, hub: &dyn Hub, ask: &str) -> hub::Result<()> {
+        for name in self.queue.names() {
+            loop {
+                let Some(doc) = hub.doc_get(&name).await? else {
+                    break;
+                };
+                let Ok(mut item) = serde_json::from_value::<Item>(doc.value) else {
+                    break;
+                };
+                let of = item.source.as_ref().filter(|s| s.kind == QUESTION);
+                let (ItemState::Unsent, Some(source)) = (item.state, of) else {
+                    break;
+                };
+                let asked = hub.fetch(&source.id).await?.and_then(|m| m.env.about?.ask);
+                if asked.as_deref() != Some(ask) {
+                    break;
+                }
+                item.state = ItemState::Dropped;
+                item.next_at = None;
+                let value = to_value(&item).expect("an item is JSON");
+                match hub.doc_update(&name, value, doc.revision).await {
+                    Ok(_) => {
+                        self.queue.remove(&name);
+                        break;
+                    }
+                    Err(HubError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Unit for Notify {
+    async fn checks(&self, ctx: &Ctx) -> Vec<Check> {
+        let mut checks = self.live.checks();
+        checks.push(match urgent_rows(ctx.hub.as_ref()).await {
+            Err(why) => Check::warn("urgent", why, "see hgl-ai rules show"),
+            Ok(rows) => {
+                let (read, not): (Vec<_>, Vec<_>) =
+                    rows.into_iter().map(|r| r.event).partition(|k| reads(k));
+                let mut detail = format!("sent at once by the rules: {}", list(read));
+                if !not.is_empty() {
+                    detail += &format!("; not read by this version: {}", list(not));
+                }
+                Check::ok("urgent", detail)
+            }
+        });
+        checks.push(self.queue.check());
+        checks
+    }
+
+    async fn handle(&self, ctx: &Ctx, msg: &Message) -> Handled {
+        let kind = msg.env.kind.as_str();
+        let Some((id, v)) = contract(kind) else {
+            return Handled::Refused(format!("{kind} is not read here"));
+        };
+        if msg.env.v != v || !schema::accepts(&id, &msg.body) {
+            return Handled::Refused(format!("not {id}"));
+        }
+        let hub = ctx.hub.as_ref();
+        let ask = msg.env.about.as_ref().and_then(|a| a.ask.as_deref());
+        if kind == QUESTION
+            && msg.body["type"] == "withdraw"
+            && let Some(ask) = ask
+            && let Err(e) = self.withdrawn(hub, ask).await
+        {
+            return Handled::Stuck(e.to_string());
+        }
+        if msg.accepted_at().is_some_and(|at| at < self.from) {
+            return Handled::Done;
+        }
+        let rows = match urgent_rows(hub).await {
+            Ok(rows) => rows,
+            // Not known to be urgent or not, so it waits for the rules.
+            Err(why) => return Handled::Stuck(why),
+        };
+        if !rows.iter().any(|r| r.matches(kind, &msg.body)) {
+            return Handled::Done;
+        }
+        match self.tell(hub, msg).await {
+            Ok(()) => Handled::Done,
+            Err(e) => Handled::Stuck(e.to_string()),
+        }
+    }
+}
+
+fn list(mut kinds: Vec<String>) -> String {
+    kinds.sort();
+    kinds.dedup();
+    match kinds.is_empty() {
+        true => "none".into(),
+        false => kinds.join(", "),
+    }
+}

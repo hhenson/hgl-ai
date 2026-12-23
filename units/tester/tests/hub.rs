@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     sync::Arc,
 };
@@ -23,12 +23,53 @@ mod examples;
 /// A hang guard only. Every wait is on an event of the hub.
 const GUARD: std::time::Duration = std::time::Duration::from_secs(180);
 
+async fn guarded(test: impl Future<Output = ()>) {
+    let ended = tokio::time::timeout(GUARD, test).await;
+    ended.expect("the tester hangs");
+}
+
 struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The program as `identity` on `host`, with its files in `dir`. `more` is the
+/// rest of its settings.
+fn daemon(
+    live: &LaidOut,
+    identity: &str,
+    host: &str,
+    dir: &Path,
+    contracts: &Path,
+    more: &str,
+) -> Daemon {
+    let place = |name: &str| dir.join(name);
+    fs::write(place("key"), live.credential(identity).render()).unwrap();
+    fs::write(place("cap"), include_str!("support/cap")).unwrap();
+    fs::set_permissions(place("cap"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        place("settings.toml"),
+        format!(
+            "[hub]\nurl = {:?}\ncredential = {:?}\n\
+             [tester]\nhost = {host:?}\nroot = {:?}\ncontracts = {contracts:?}\n{more}",
+            live.url(),
+            place("key"),
+            place("root"),
+        ),
+    )
+    .unwrap();
+    let log = fs::File::create(place("log")).unwrap();
+    let program = Command::new(program())
+        .args(["test", "serve"])
+        .env("HGL_AI_HOST_FILE", place("settings.toml"))
+        .env("HGL_AI_CAP", place("cap"))
+        .env_remove("HGL_AI_LOG")
+        .stderr(log)
+        .spawn();
+    Daemon(program.unwrap())
 }
 
 /// The unit's program: in the pack's `bin/` where this test runs from its `tests/`.
@@ -108,7 +149,7 @@ async fn passed(
 /// and never ran again.
 #[tokio::test]
 async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
-    tokio::time::timeout(GUARD, async {
+    guarded(async {
         let contracts = examples::Examples::new();
         let [root] = contracts.roots();
         let layout = Layout::read(&root).unwrap();
@@ -120,37 +161,13 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
         let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
 
         let dir = tempfile::tempdir().unwrap();
-        let place = |name: &str| dir.path().join(name);
-        fs::write(place("key"), live.credential("tester").render()).unwrap();
-        fs::write(place("cap"), include_str!("support/cap")).unwrap();
-        fs::set_permissions(place("cap"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(
-            place("settings.toml"),
-            format!(
-                "[hub]\nurl = {:?}\ncredential = {:?}\n\
-                 [tester]\nhost = \"test-a\"\nroot = {:?}\ncontracts = {root:?}\n",
-                live.url(),
-                place("key"),
-                place("root"),
-            ),
-        )
-        .unwrap();
         let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
         let serving = tokio::spawn(serve_artifacts(builder.clone()));
         let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
         let kinds = ["evt.tester.verdict", "evt.tester.not_run"].map(String::from);
         let mut results = operator.consume("results", &kinds).await.unwrap();
-        let log = fs::File::create(place("log")).unwrap();
-        let _daemon = Daemon(
-            Command::new(program())
-                .args(["test", "serve"])
-                .env("HGL_AI_HOST_FILE", place("settings.toml"))
-                .env("HGL_AI_CAP", place("cap"))
-                .env_remove("HGL_AI_LOG")
-                .stderr(log)
-                .spawn()
-                .unwrap(),
-        );
+        let _daemon = daemon(&live, "tester", "test-a", dir.path(), &root, "");
+        let log = dir.path().join("log");
 
         build(&builder, &event, &record, "20261219-090500-ab12cd").await;
         let run = passed(&mut results, "20261219-090500-ab12cd").await;
@@ -159,19 +176,90 @@ async fn again_of_a_passed_run_is_refused_and_the_next_build_is_tested() {
         let again = Draft::new("req.tester.again", json!({"id":run}));
         let answer = operator.request(again, until).await.unwrap();
         let Answer::Reply(m) = answer else {
-            panic!("no answer: {}", fs::read_to_string(place("log")).unwrap());
+            panic!("no answer: {}", fs::read_to_string(&log).unwrap());
         };
         let (_, reply) = Reply::of(&m.body).unwrap();
         assert_eq!(reply.state, State::Refused);
         assert_eq!(reply.reason.as_deref(), Some("run is still in force"));
         // The host's log has it too: the program writes there while it serves.
-        let log = fs::read_to_string(place("log")).unwrap();
+        let log = fs::read_to_string(&log).unwrap();
         assert!(log.contains("refused"), "{log}");
 
         build(&builder, &event, &record, "20261219-090501-ab12cd").await;
         passed(&mut results, "20261219-090501-ab12cd").await;
         serving.abort();
     })
-    .await
-    .expect("the tester hangs");
+    .await;
+}
+
+/// hgl-ai#2678: a tester on each of two hosts is given every build.
+#[tokio::test]
+async fn two_testers_test_each_build_once_and_answer_each_request_once() {
+    guarded(async {
+        let contracts = examples::Examples::new();
+        let [root] = contracts.roots();
+        let rights = root.join("tester/hub.toml");
+        let text = fs::read_to_string(&rights).unwrap();
+        let own = "identity = \"tester\"\n";
+        assert!(text.contains(own));
+        fs::write(
+            &rights,
+            text.replace(own, &format!("{own}per_host = true\n")),
+        )
+        .unwrap();
+        let layout = Layout::read(&root).unwrap();
+        let testers = ["tester.test-a", "tester.test-b"];
+        let identities = [testers[0], testers[1], "builder", "operator"];
+        let live = LaidOut::start(&layout, &identities).await;
+        let example = |path: &str| -> Value {
+            serde_json::from_slice(&fs::read(root.join("builder").join(path)).unwrap()).unwrap()
+        };
+        let event = example("evt.builder.built.v1.examples/ok/gate-task.json");
+        let record = example("doc.builder.build.v2.examples/ok/gate-pass-replaced.json");
+
+        let builder = Arc::new(live.connect("builder", Arc::new(UtcClock)).await.unwrap());
+        let serving = tokio::spawn(serve_artifacts(builder.clone()));
+        let operator = live.connect("operator", Arc::new(UtcClock)).await.unwrap();
+        let kinds = ["evt.tester.verdict", "evt.tester.not_run", "evt.tester.up"];
+        let mut results = operator.consume("results", &kinds.map(String::from)).await;
+        let results = results.as_mut().unwrap();
+        // One can run what the builder builds here. The other knows that.
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [_a, _b] = [0, 1].map(|i| {
+            let host = testers[i].strip_prefix("tester.").unwrap();
+            let peer = testers[1 - i].strip_prefix("tester.").unwrap();
+            let more = format!("[tester.peers.{peer}]\nplatform = {os:?}\narch = {arch:?}\n");
+            daemon(&live, testers[i], host, dirs[i].path(), &root, &more)
+        });
+        for _ in testers {
+            let d = results.next().await.unwrap().unwrap();
+            d.ack().await.unwrap();
+            assert_eq!(d.message.as_ref().unwrap().env.kind, "evt.tester.up");
+        }
+
+        for n in 0..4 {
+            let id = format!("20261219-09050{n}-ab12cd");
+            build(&builder, &event, &record, &id).await;
+            // A second result for a build would come before the next one's.
+            let run = passed(results, &id).await;
+            // Either may take the request. The run's own tester has the log.
+            let until = chrono::Utc::now() + chrono::Duration::seconds(60);
+            let log = json!({"id":run,"step":"unit"});
+            let answer = operator
+                .request(Draft::new("req.tester.log", log), until)
+                .await;
+            let Answer::Reply(m) = answer.unwrap() else {
+                panic!("no answer")
+            };
+            let (_, reply) = Reply::of(&m.body).unwrap();
+            assert_eq!(reply.state, State::Done, "{reply:?}");
+            let row = operator.doc_get(&format!("doc.tester.run.{run}")).await;
+            let host = row.unwrap().unwrap().value["host"].clone();
+            assert_eq!(m.env.sender, format!("tester.{}", host.as_str().unwrap()));
+        }
+        assert_eq!(operator.doc_keys("doc.tester.run.").await.unwrap().len(), 4);
+        serving.abort();
+    })
+    .await;
 }
