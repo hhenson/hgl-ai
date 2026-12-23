@@ -353,6 +353,11 @@ impl Documents {
         [&self.risk, &self.review]
     }
 
+    /// The wait after a kept answer of either kind could not be removed.
+    pub fn kept_retry_s(&self) -> u32 {
+        self.risk.figures.now().0.kept_retry_s
+    }
+
     /// The scan at the start found this pull request open.
     pub fn found_open(&self, repo: &str, pr: u64) {
         for queue in self.all() {
