@@ -21,7 +21,7 @@ mod refused;
 mod rows;
 mod worker;
 pub(super) use claims::Claims;
-pub(super) use queue::{Queues, checks, handle, workers};
+pub(super) use queue::{Held, Queues, checks, handle, held_key, leased, workers};
 pub use refusals::Figures;
 pub(super) use refusals::Refusals;
 use refused::{Cause, Refusal, To};
@@ -211,7 +211,7 @@ impl Stop {
         }
     }
 
-    fn why(self) -> String {
+    pub(super) fn why(self) -> String {
         match self {
             Self::Refused(refusal) => refusal.line,
             Self::Unpublished(why) | Self::Stuck(why) => why,

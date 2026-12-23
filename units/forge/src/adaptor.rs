@@ -23,6 +23,8 @@ use url::{Host, Url};
 
 use super::ForgejoForge;
 use crate::{Result, http::Http, invalid, private_text};
+mod decisions;
+pub use decisions::Figures as DecidedFigures;
 mod due;
 mod figures;
 mod landings;
@@ -74,6 +76,8 @@ pub struct Settings {
     pub tier: TierFigures,
     #[serde(default)]
     pub landed: LandedFigures,
+    #[serde(default)]
+    pub decided: DecidedFigures,
 }
 
 const SIGNATURE: &str = "x-forgejo-signature";
@@ -101,6 +105,7 @@ struct Ingress {
     pulls: pulls::Pulls,
     tiers: tiers::Tiers,
     landings: landings::Landings,
+    decisions: decisions::Decisions,
     later: later::Later,
     stats: Arc<Stats>,
 }
@@ -133,7 +138,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// `file` is the host file that `cfg` came from: `[[forge.ready]]`, `[forge.refused]`,
-    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]` and `[forge.landed]` are read again there.
+    /// `[forge.risk]`, `[forge.read]`, `[forge.tier]`, `[forge.landed]` and `[forge.decided]`
+    /// are read again there.
     pub async fn bind(cfg: &Settings, file: Option<PathBuf>, hub: Arc<dyn Hub>) -> Result<Self> {
         if hub.identity() != ROLE {
             return Err(invalid("expected the forge hub identity"));
@@ -151,6 +157,8 @@ impl Receiver {
         let pulls = pulls::Pulls::new(cfg.read.valid()?, file.clone());
         let tiers = tiers::Tiers::new(cfg.tier.valid()?, file.clone());
         let landings = landings::Landings::new(cfg.landed.valid()?, file.clone());
+        let decided = cfg.decided.clone().valid()?;
+        let decisions = decisions::Decisions::new(decided, file.clone());
         let (addr, path) = endpoint(&cfg.url)?;
         let key = signing_key(Path::new(&cfg.secret_file))?;
         let token = private_text::read(Path::new(&cfg.token_file))
@@ -215,6 +223,7 @@ impl Receiver {
                 pulls,
                 tiers,
                 landings,
+                decisions,
                 later: Default::default(),
                 repos,
                 hub,
@@ -231,6 +240,7 @@ impl Receiver {
         risk::load(&ingress).await?;
         tiers::load(&ingress).await?;
         landings::load(&ingress).await?;
+        decisions::load(&ingress).await?;
         let service = async move {
             // First what landed, so the scan does not report its issue as open.
             landings::once(&ingress).await;
@@ -244,10 +254,17 @@ impl Receiver {
             workers.spawn(pulls::work(ingress.clone()));
             workers.spawn(tiers::work(ingress.clone()));
             workers.spawn(landings::work(ingress.clone()));
+            workers.spawn(decisions::work(ingress.clone()));
             workers.spawn(later::work(ingress.clone()));
             let hub = Arc::new(later::LaterHub::new(ingress.clone()));
             let running = Service::new(ROLE, env!("CARGO_PKG_VERSION"), hub)
-                .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
+                .consume(&[
+                    ready::SUBJECT,
+                    tiers::SUBJECT,
+                    landings::SUBJECT,
+                    decisions::DECIDED,
+                    decisions::ANSWER,
+                ])
                 .ways(&["read"])
                 .start(read::Reader(ingress.clone()))
                 .await?;

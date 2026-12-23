@@ -514,7 +514,7 @@ async fn shut(repo: &ForgejoForge, path: &str, what: &str) -> Result<(), String>
 }
 
 // It may be done although no answer came. The next try reads the forge first.
-async fn write(
+pub(super) async fn write(
     repo: &ForgejoForge,
     method: Method,
     path: &str,

@@ -8,6 +8,14 @@ use serde_json::json;
 const DATE: &str = "2026-12-18T17:00:00Z";
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// With the console's address, as an installed adaptor has it.
+fn decided() -> DecidedFigures {
+    DecidedFigures {
+        console_url: Some("https://console.example".into()),
+        ..Default::default()
+    }
+}
+
 fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
     let repos = BTreeMap::from([(repo.full(&repo.repo).to_ascii_lowercase(), repo)]);
     Arc::new(Ingress {
@@ -15,6 +23,7 @@ fn fixture(hub: Arc<dyn Hub>, repo: ForgejoForge) -> Arc<Ingress> {
         pulls: pulls::Pulls::new(ReadFigures::default(), None),
         tiers: tiers::Tiers::new(TierFigures::default(), None),
         landings: landings::Landings::new(LandedFigures::default(), None),
+        decisions: decisions::Decisions::new(decided(), None),
         later: Default::default(),
         rows: ready::Rows::new(Default::default(), None),
         refusals: ready::Refusals::new(RefusedFigures::default(), None),
@@ -126,6 +135,7 @@ async fn contracts_for_signed_facts_and_read() {
     let bound = std::fs::read(dir.path().join(bound)).unwrap();
     let bound = serde_json::from_slice(&bound).unwrap();
     let docs = Fixtures::new().doc("doc.bridge.seat.v2", "worker.impl.demo.12", bound);
+    let docs = docs.key("doc.rules.v2", "rules");
     let roots = [dir.path().to_owned()];
     let prepare = |p: &mut hgl_ai_kit::testing::player::Player| p.fixtures = docs;
     let report = contract::service_with(&roots, &path, prepare, |hub| async move {
@@ -145,7 +155,13 @@ async fn contracts_for_signed_facts_and_read() {
         tokio::spawn(risk::work(ingress.clone(), risk::Kind::OwnerReview));
         Service::new(ROLE, "test", hub.clone())
             .boot(hub.clock().now(), None)
-            .consume(&[ready::SUBJECT, tiers::SUBJECT, landings::SUBJECT])
+            .consume(&[
+                ready::SUBJECT,
+                tiers::SUBJECT,
+                landings::SUBJECT,
+                decisions::DECIDED,
+                decisions::ANSWER,
+            ])
             .ways(&["read"])
             .start(read::Reader(ingress))
             .await
@@ -345,3 +361,4 @@ async fn edit_hashes_whole_text_before_utf8_cut() {
 mod binding;
 mod recovery;
 mod risk_document;
+mod words;

@@ -16,7 +16,9 @@ static FILES: LazyLock<Value> = LazyLock::new(|| {
         "bridge" / "seat-parts.v1",
         "common" / "binding.v1",
         "coordinator" / "evt.coordinator.decision.v2",
-        "lander" / "evt.lander.landed.v1"
+        "lander" / "evt.lander.landed.v1",
+        "owner" / "evt.owner.answer.v1",
+        "owner" / "evt.owner.decided.v1"
     )
 });
 static PATTERNS: LazyLock<HashMap<String, Regex>> = LazyLock::new(|| {
