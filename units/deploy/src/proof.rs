@@ -2039,7 +2039,8 @@ pub struct Unprovided {
 }
 
 // The builder's words for a step its landed recipe leaves out on a target.
-// The step has no other mark (units/builder/src/driver/schedule.rs).
+// The step has no other mark. An example of `doc.builder.build.v2` has them,
+// and both units test against it.
 const LEFT_OUT: &str = "left out by the landed recipe";
 
 /// Every step of the full recipe ran whole, by the builder's own rule
