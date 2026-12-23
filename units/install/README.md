@@ -64,6 +64,10 @@ the command line.
    adaptor's own default limits together, since the adaptor must end its
    CLI itself. It can be staged alone and acts from the next command. A
    refused value leaves the last one in force, which doctor shows.
+   `store_warn_percent` (60) and `store_fail_percent` (85) are from how full
+   the hub's store is doctor warns and fails, see "Health". They go to the
+   hub's host alone, are 1 to 100, and the first is below the second. A
+   figure that `[limits]` does not name stays as it is.
 4. The base is `.local/share/hgl-v3` under the Linux service home, or the
    Mac seat home. Service managers call `bin/<role>` with zero arguments.
    The Linux bridge uses `bin/bridge` for `bridge.<host>` and the bootstrap
@@ -610,6 +614,11 @@ unsupported. The bridge owns admission for each real binding (#2684).
 
 More rows name what would stop or harm a task later:
 
+- `hub store`, on the hub's host: used and limit of the hub's file store, and the two
+  `[limits]` figures in force (#3941). A full store refuses every write, so the services
+  stop. It is read from the hub's monitor port, with no key and no request, and so shows
+  on a full hub too. If the port does not answer, it warns. `doctor --json` has the same
+  row for a program that watches the hub.
 - `test tools`, where the tester is staged. It reads each `tests.toml` on `main` of
   the tree's shared clones, as last fetched, and names each `tool:` that a step for
   this host needs and the launchers' `PATH` does not have, with those steps. The
