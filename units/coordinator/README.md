@@ -484,15 +484,16 @@ What went out before the end is recorded, and no more work is sent: a
 send-back whose note is out gets its decision. A bind with no known outcome
 is voided. If the bridge wrote it all the same, its decision follows and that
 worker gets the note too, as does any seat bound after the end.
-An issue opened again starts a new lifetime once the old notes are out. A
-worker that the bridge has yet to clear takes no place in it.
-Events of the earlier one, and its PRs, then change nothing. Reopening a
-closed PR is not followed: the task needs a new PR.
 
-The opening's place says where the new lifetime begins, whatever comes first
-(#3389). Events after it can have come before it, to the ended row, or before
+The place at which an issue was opened again says where its new lifetime
+begins, whatever comes first (#3389). Events after it can have come before it, to the ended row, or before
 the landing at an earlier place, to the row of the lifetime that this ends.
 The new row reads EVT again from the opening to its tail and folds what is of
 the task. It saves its place after each event, so a cut goes on from there.
 Nothing is sent on the way: one step and one offer of room follow. What EVT
 no longer holds is lost to it.
+
+An issue opened again starts a new lifetime once the old notes are out. A
+worker that the bridge has yet to clear takes no place in it.
+Events of the earlier one, and its PRs, then change nothing. Reopening a
+closed PR is not followed: the task needs a new PR.
