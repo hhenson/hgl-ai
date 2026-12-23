@@ -1,0 +1,21 @@
+{
+  "env": {
+    "id": "note-0142-7c1e",
+    "kind": "note.report",
+    "v": 2,
+    "time": "20261218T182000Z",
+    "sender": "bridge.host-a",
+    "about": {
+      "repo": "demo",
+      "issue": 12,
+      "ask": "evt-0034-7c1e"
+    },
+    "to": "designer"
+  },
+  "body": {
+    "of": "debug",
+    "ask": "evt-0034-7c1e",
+    "waited_s": 3600,
+    "text": "No report came from a debugger within 3600 s. Go on without it.\n"
+  }
+}

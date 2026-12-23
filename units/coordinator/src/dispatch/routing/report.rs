@@ -314,7 +314,7 @@ impl Dispatch {
         };
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior);
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let bound = seats.workers.get(&worker);
         if bound.is_none_or(|h| h.cleared || h.current.is_none()) {
             return Ok(());

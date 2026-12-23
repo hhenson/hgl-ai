@@ -12,6 +12,18 @@ pub const ARG: &str = "--tester-exec-packed";
 pub(super) const EXIT: &str = "tester-packed-exit=";
 /// Why no program ran to its end, on one line.
 pub(super) const REFUSED: &str = "tester-packed-refused=";
+/// The same, where `run` names what the pack does not have. No host can start it.
+pub(super) const ABSENT: &str = "tester-packed-absent=";
+
+/// What `run` names and the pack does not have.
+#[derive(Debug)]
+struct Absent(String);
+impl std::fmt::Display for Absent {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} of `run` is missing", self.0)
+    }
+}
+impl std::error::Error for Absent {}
 
 #[cfg(test)]
 fn cargo_binary(exe: &Path, split: Option<(&Path, &Path)>) -> io::Result<PathBuf> {
@@ -130,12 +142,12 @@ impl Boundary {
     /// the pack would have it: the builder may have left it out (hgl-ai#3897).
     fn named(&self, cwd: &Path, path: &str) -> io::Result<PathBuf> {
         self.resolve(&cwd.join(path)).map_err(|e| {
-            if e.kind() != io::ErrorKind::NotFound {
+            use io::ErrorKind::{NotADirectory, NotFound};
+            if !matches!(e.kind(), NotFound | NotADirectory) {
                 return e;
             }
             let dir = cwd.strip_prefix(&self.0).unwrap_or(Path::new(""));
-            let path = dir.join(path);
-            io::Error::other(format!("{} of `run` is missing", path.display()))
+            io::Error::other(Absent(dir.join(path).display().to_string()))
         })
     }
 
@@ -259,7 +271,10 @@ fn execute() -> io::Result<u8> {
             "cd" => {
                 cwd = boundary.named(&cwd, &command[1])?;
                 if !cwd.is_dir() {
-                    return Err(io::Error::other("missing suite directory"));
+                    return Err(io::Error::other(Absent(format!(
+                        "the directory {}",
+                        command[1]
+                    ))));
                 }
                 continue;
             }
@@ -311,8 +326,10 @@ pub fn run() -> ExitCode {
             ExitCode::from(code)
         }
         Err(e) => {
+            let absent = e.get_ref().is_some_and(|e| e.is::<Absent>());
             eprintln!(
-                "{REFUSED}{}",
+                "{}{}",
+                if absent { ABSENT } else { REFUSED },
                 crate::redact::single_line(&e.to_string(), 240)
             );
             ExitCode::from(125)
@@ -412,6 +429,11 @@ mod tests {
             ),
             ("cd units/other && tests/check", "units/other"),
             (
+                "cd units/demo/tests/check && tests/check",
+                "the directory units/demo/tests/check",
+            ),
+            ("units/demo/tests/check/more", "units/demo/tests/check/more"),
+            (
                 "cd units/demo && tests/gone --list",
                 "units/demo/tests/gone",
             ),
@@ -419,19 +441,22 @@ mod tests {
         ] {
             let run = p.run(script);
             assert_eq!(run.error, Some(missing(path)), "{script}");
+            assert!(run.absent, "{script}");
             p.refused(script);
         }
         // It is there, and what it needs is not.
         let program = p.root.join("units/demo/tests/check");
         fs::write(&program, "#!/no/such/shell\n").unwrap();
-        let error = p.run("units/demo/tests/check").error.unwrap();
+        let run = p.run("units/demo/tests/check");
+        assert!(!run.absent);
+        let error = run.error.unwrap();
         let start = "test command could not start: units/demo/tests/check: ";
         assert!(error.starts_with(start), "{error}");
         // A program's own words are no evidence.
-        let fake = "#!/bin/sh\necho tester-packed-refused=fake >&2\nexit 125\n";
+        let fake = "#!/bin/sh\necho tester-packed-absent=fake >&2\nexit 125\n";
         fs::write(&program, fake).unwrap();
         let run = p.run("units/demo/tests/check");
-        assert_eq!((run.exit, run.error), (Some(125), None));
+        assert_eq!((run.exit, run.error, run.absent), (Some(125), None, false));
     }
 
     #[test]

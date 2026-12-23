@@ -44,7 +44,8 @@ fn listed(trigger: u64, spent: BTreeSet<Offered>) -> Option<Short> {
 
 impl Routing {
     pub(in crate::dispatch) fn short(&self) -> Option<&Short> {
-        self.quota.as_ref()?.short.as_ref()
+        let review = self.quota.as_ref().and_then(|q| q.short.as_ref());
+        review.or(self.dispute_short.as_ref())
     }
 
     pub(super) fn unread(&self, order: Option<&Order>) -> bool {
@@ -52,14 +53,21 @@ impl Routing {
         unread.is_some_and(|(q, o)| q.order == o.id)
     }
 
-    /// Keep what the request waits for. Whether that is new.
+    /// Whether a review request is kept that an allowance can be short for.
+    pub(super) fn waits_for_account(&self) -> bool {
+        self.quota.is_some() || self.dispute_short.is_some()
+    }
+
+    /// Keep what the request waits for: one that ran out, or that of a dispute
+    /// that is not out yet. Whether that is new.
     pub(super) fn await_usage(&mut self, trigger: u64, spent: BTreeSet<Offered>) -> bool {
-        let Some(unread) = &mut self.quota else {
-            return false;
-        };
         let short = listed(trigger, spent);
-        let new = unread.short != short;
-        unread.short = short;
+        let (kept, other) = match &mut self.quota {
+            Some(unread) => (&mut unread.short, self.dispute_short.take()),
+            None => (&mut self.dispute_short, None),
+        };
+        let new = *kept != short || other.is_some();
+        *kept = short;
         new
     }
 }
@@ -158,7 +166,7 @@ impl Dispatch {
         };
         let mut seats = Snapshot::default();
         seats.seat(doc.clone())?;
-        seats.set_aside(&row.task, &row.work.prior);
+        seats.set_aside(&row.task, &row.work.prior, row.reopened());
         let history = seats.workers.get(&worker).filter(|h| !h.cleared);
         let bound = history.and_then(|h| h.current.as_ref());
         if bound.is_none_or(|now| b["binding"] != now.number) || went_on(&doc, &b["id"]) {
