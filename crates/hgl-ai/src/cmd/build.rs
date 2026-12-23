@@ -4717,14 +4717,29 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             "https://forge.example.test/forge/forge-owner/demo.git"
         );
 
-        let fallback = shell_checkout(
+        // The forge serves a repository that `github.repos` leaves out (hgl-ai#3756).
+        let unlisted = shell_checkout(
             &cfg,
-            author,
+            author.clone(),
             "20261213-040000-000002".into(),
             "unlisted".into(),
+            head.clone(),
+            &args,
+        );
+        assert_eq!(
+            unlisted.url,
+            "https://forge.example.test/forge/forge-owner/unlisted.git"
+        );
+
+        cfg.forge = None;
+        let legacy = shell_checkout(
+            &cfg,
+            author,
+            "20261213-040000-000003".into(),
+            "demo".into(),
             head,
             &args,
         );
-        assert_eq!(fallback.url, cfg.github.clone_url_for("unlisted"));
+        assert_eq!(legacy.url, cfg.github.clone_url_for("demo"));
     }
 }

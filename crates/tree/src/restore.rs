@@ -17,7 +17,7 @@ impl Trees {
     /// Only the origin's advertised branch heads count. Local tracking refs can outlive
     /// their branches, and refs under origin/pr can be review-only fetches.
     fn pushed_heads(&self, src: &Path, repo: &str, branch: &str) -> Result<(String, Vec<String>)> {
-        let url = self.github.clone_url_for(repo);
+        let url = self.clone_url(repo)?;
         let listed = self
             .git
             .run_bytes_env(src, ["ls-remote", "--heads", "--", &url], &[])
