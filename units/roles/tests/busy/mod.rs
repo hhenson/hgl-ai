@@ -58,36 +58,178 @@ fn a_commit_put_off_for_another_git_is_made_in_the_same_turn_once_it_ends() {
     assert_eq!(f.run.runs().len(), 1);
 }
 
-#[test]
-fn a_commit_that_another_git_still_holds_up_is_busy_and_needs_no_model_later() {
-    let f = Fixture::new();
-    f.settings("[roles]\ncheckout_git = \"0s\"\n");
-    let git = f.other_git();
-    let mut j = assign();
-    let first = f.set_turn(&j);
-    assert_eq!(first["outcome"], "busy", "{first}");
-    assert!(first.get("failure").is_none(), "{first}");
-    assert_eq!(first["record"]["phase"], "ended");
-    assert_eq!(first["round_end"]["pushed"], false);
-    let why = first["why"].as_str().unwrap();
-    assert!(why.contains("[roles] checkout_git is 0s"), "{why}");
-    // The bridge runs the round end alone next, so nothing is said yet.
-    assert!(told(&first).is_empty(), "{first}");
+/// `order` as the coordinator sends it again after a failed turn: the same kind and body in
+/// a note of its own.
+fn again(order: &Value, turn: u64) -> Value {
+    let mut j = order.clone();
+    j["turn_id"] = format!("20261219T110000Z-host-a-impl-demo-12-1-{turn}").into();
+    j["notes"][0]["seq"] = json!(116300 + turn);
+    j["notes"][0]["note"]["env"]["id"] = format!("assign-failed-{turn}").into();
+    j
+}
 
-    j["owed"] = json!({"turn":"evt-first","refusal":first["round_end"]["refusal"]});
-    j["turn_id"] = "20261219T110000Z-host-a-impl-demo-12-1-2".into();
+/// The round end that `of` owes, which the bridge runs alone.
+fn alone(of: &Value, turn: u64) -> Value {
+    let mut j = owing(again(&assign(), turn), of);
     j.as_object_mut().unwrap().remove("notes");
-    let again = f.set_turn(&j);
-    assert_eq!(again["outcome"], "busy", "{again}");
-    assert!(
-        told(&again)[0].contains("running in the checkout"),
-        "{again}"
-    );
+    j
+}
+
+fn owing(mut j: Value, of: &Value) -> Value {
+    j["owed"] = json!({"turn":"evt-first","refusal":of["round_end"]["refusal"]});
+    j
+}
+
+fn sendback() -> Value {
+    let mut j = assign();
+    j["notes"][0]["note"]["env"]["kind"] = "note.sendback".into();
+    j["notes"][0]["note"]["body"] = json!({"text":"Rename it."});
+    j
+}
+
+impl Fixture {
+    /// A turn of the bridge that may prepare to write or not, as `writes` says.
+    fn prepared(&self, req: &Value, writes: bool) -> Value {
+        let (r, p) = self.bound(req, prepared::accept);
+        assert_eq!(p.expect("a request")["writes"], writes, "{r}");
+        r
+    }
+    /// A turn that ends before it prepares. The bridge drops each message of such a turn and
+    /// calls it a crash, so it has none.
+    fn unprepared(&self, req: &Value) -> Value {
+        let (r, p) = self.bound(req, |p| panic!("a round end asked: {p}"));
+        assert_eq!((p, &r["messages"]), (None, &json!([])), "{r}");
+        r
+    }
+    /// The first turn, whose commit and Ready another git holds up, and that git.
+    fn held_up(&self) -> (Value, Child) {
+        self.settings("[roles]\ncheckout_git = \"0s\"\n");
+        let git = self.other_git();
+        let r = self.prepared(&assign(), true);
+        assert!(find(&r, "req.builder.run").is_none(), "{r}");
+        assert_eq!(r["round_end"]["pushed"], false);
+        (r, git)
+    }
+    fn journal_has(&self, key: &str) -> bool {
+        let journal = read(self.src.parent().unwrap().join("work.json"));
+        journal.get(key).is_some()
+    }
+}
+
+/// hgl-ai#4258: the round end that pays runs alone and can send nothing, so the turn fails,
+/// its request comes again, and that turn asks for the build with no new run of the model.
+#[test]
+fn the_ready_build_follows_a_round_end_that_is_paid_late() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    // The coordinator sends the request of a failed turn again, and only of one.
+    assert_eq!(first["outcome"], "failed", "{first}");
+    assert_eq!(first["record"]["phase"], "failed");
+    let why = first["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("[roles] checkout_git is 0s"), "{why}");
+
+    // Told to the controller as a failed turn: it has no note that could come again.
+    let still = f.unprepared(&alone(&first, 2));
+    assert_eq!(still["outcome"], "failed", "{still}");
+    let why = still["failure"]["why"].as_str().unwrap();
+    assert!(why.contains("running in the checkout"), "{why}");
 
     finish(git);
-    let paid = f.set_turn(&j);
+    let paid = f.unprepared(&alone(&first, 3));
     assert_eq!(paid["outcome"], "clean", "{paid}");
     assert_eq!(paid["owed_end"]["pushed"], true);
     assert_eq!(paid["owed_end"]["head"], f.head());
+
+    let r = f.prepared(&again(&assign(), 4), false);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    f.pushed(&r);
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert_eq!(build["body"]["purpose"], "ready");
     assert_eq!(f.run.runs().len(), 1);
+
+    // Its pass makes the Ready with the words of the first turn, and it is sent once.
+    let pass = f.ready_pass(&r["handoff"], &build["body"]["id"]);
+    let ready = f.turn(&pass);
+    let body = &find(&ready, "evt.roles.ready").unwrap()["body"];
+    assert_eq!(body["headline"], "Sooner.");
+    assert!(body["text"].as_str().unwrap().ends_with("\n\ndone"));
+    assert!(!f.journal_has("unsent"));
+    f.prepared(&again(&assign(), 5), true);
+    assert_eq!(f.run.runs().len(), 2);
+}
+
+/// The repeated note can come before the round end was paid: its turn pays, and sends.
+#[test]
+fn the_turn_that_pays_and_has_the_same_request_sends_the_ready_build() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    finish(git);
+    let r = f.prepared(&owing(again(&assign(), 2), &first), false);
+    assert_eq!(r["owed_end"]["pushed"], true, "{r}");
+    let build = find(&r, "req.builder.run").expect("a Ready build");
+    assert_eq!(build["body"]["head"], f.head());
+    assert_eq!(f.run.runs().len(), 1);
+}
+
+#[test]
+fn another_request_or_a_changed_tree_goes_to_the_model_and_not_the_kept_ready() {
+    for dirty in [false, true] {
+        let f = Fixture::new();
+        let (first, git) = f.held_up();
+        finish(git);
+        assert_eq!(f.unprepared(&alone(&first, 2))["outcome"], "clean");
+        assert!(f.journal_has("unsent"));
+        let next = if dirty {
+            fs::write(f.src.join("later"), "not committed").unwrap();
+            again(&assign(), 3)
+        } else {
+            again(&sendback(), 3)
+        };
+        let r = f.prepared(&next, true);
+        assert_eq!(r["outcome"], "clean", "{r}");
+        assert_eq!(f.run.runs().len(), 2);
+        assert!(!f.journal_has("unsent"));
+    }
+}
+
+/// A note whose turn never came to the model is not used up: it comes again.
+#[test]
+fn a_note_that_met_an_owed_round_end_still_held_up_is_acted_on_later() {
+    let f = Fixture::new();
+    let (first, git) = f.held_up();
+    let met = f.unprepared(&owing(again(&sendback(), 2), &first));
+    assert_eq!(met["outcome"], "failed", "{met}");
+    let why = met["failure"]["why"].as_str().unwrap();
+    assert!(
+        why.starts_with("nothing was done with the note of this turn"),
+        "{why}"
+    );
+    assert_eq!(f.run.runs().len(), 1);
+
+    finish(git);
+    // Not the Ready of the turn before it, though that work is on the forge now.
+    let r = f.prepared(&owing(again(&sendback(), 3), &first), true);
+    assert_eq!(r["outcome"], "clean", "{r}");
+    assert_eq!(f.run.runs().len(), 2);
+    let prompt = fs::read_to_string(f.root.join("prompt")).unwrap();
+    assert!(prompt.contains("Rename it."), "{prompt}");
+}
+
+/// Its own words are out, so nothing has to be done again.
+#[test]
+fn a_held_up_turn_that_spoke_and_asked_for_no_ready_ends_busy() {
+    let f = Fixture::new();
+    let path = f.root.join("bin/seat-claude");
+    let text = fs::read_to_string(&path).unwrap();
+    let kept: Vec<_> = text
+        .lines()
+        .filter(|l| !l.contains("--kind ready"))
+        .collect();
+    script(&path, &kept.join("\n"));
+    let (r, git) = f.held_up();
+    finish(git);
+    assert_eq!(r["outcome"], "busy", "{r}");
+    assert!(find(&r, "evt.roles.blocked").is_some());
+    assert!(!f.journal_has("unsent"));
 }
