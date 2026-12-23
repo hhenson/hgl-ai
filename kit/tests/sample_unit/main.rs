@@ -2222,13 +2222,14 @@ async fn a_document_of_the_units_own_is_not_written_over() {
 #[derive(Clone, Default)]
 struct Warming {
     well: Arc<std::sync::atomic::AtomicBool>,
-    asked: Arc<AtomicUsize>,
+    /// How often its checks were asked, for a test to wait on.
+    asked: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
 #[async_trait::async_trait]
 impl Unit for Warming {
     async fn checks(&self, _: &Ctx) -> Vec<hgl_ai_kit::Check> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.asked.send_modify(|n| *n += 1);
         vec![match self.well.load(Ordering::SeqCst) {
             true => hgl_ai_kit::Check::ok("warm", "it is"),
             false => hgl_ai_kit::Check::fail("warm", "not yet", "wait"),
@@ -2260,7 +2261,7 @@ async fn without_a_service_manager_it_tells_no_one() {
     let mut running = service.start(unit.clone()).await.unwrap();
     let health = ask_health(&mut player, &mut running).await;
     assert_eq!(not_ready(&health), None);
-    assert_eq!(unit.asked.load(Ordering::SeqCst), 1, "by the request alone");
+    assert_eq!(*unit.asked.borrow(), 1, "by the request alone");
     running.stop().await.unwrap();
 }
 
@@ -2316,7 +2317,10 @@ mod ready {
             ("[kit]\nready_every = \"61s\"\n", "; in force: 2s"),
         ] {
             std::fs::write(&*file, text).unwrap();
+            let mut asked = unit.asked.subscribe();
             player.clock.advance(chrono::Duration::seconds(5));
+            // By the try: the request, which could be taken before it, comes after.
+            asked.changed().await.unwrap();
             let health = ask_health(&mut player, &mut running).await;
             let detail = not_ready(&health).unwrap();
             assert!(detail.ends_with(says), "{detail}");
@@ -2328,10 +2332,10 @@ mod ready {
         told(&manager).await;
         let health = ask_health(&mut player, &mut running).await;
         assert_eq!(not_ready(&health), None);
-        let asked = unit.asked.load(Ordering::SeqCst);
+        let asked = *unit.asked.borrow();
         player.clock.advance(chrono::Duration::seconds(3600));
         ask_health(&mut player, &mut running).await;
-        assert_eq!(unit.asked.load(Ordering::SeqCst), asked + 1);
+        assert_eq!(*unit.asked.borrow(), asked + 1);
         silent(&manager);
         running.stop().await.unwrap();
     }
