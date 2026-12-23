@@ -27,9 +27,6 @@ async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
     .ok()
 }
 
-/// From the hand-over to a healthy answer, and from the start of a roll-back
-/// to a restored service.
-pub(crate) const VERIFY: Duration = Duration::from_secs(300);
 /// For an inspection, with its retries.
 pub(crate) const INSPECT_WAIT: Duration = Duration::from_secs(150);
 const ENDED: &str = "the order was ended";
@@ -299,6 +296,13 @@ impl Report for Deployer<'_, '_> {
 impl Deployer<'_, '_> {
     fn now(&self) -> i64 {
         self.proof.hub.clock().now().timestamp_micros()
+    }
+    fn in_stage(&self) -> Duration {
+        let spent = self.now().saturating_sub(self.record.since_us).max(0);
+        Duration::from_micros(spent as u64)
+    }
+    fn health_budget(&self) -> Duration {
+        Duration::from_secs(self.store.host.limits.health_seconds)
     }
     async fn save(&mut self) -> Result<()> {
         let unit = &self.flight.op().unit;
@@ -818,8 +822,7 @@ impl Deployer<'_, '_> {
             // The helper can repeat this, so ask again in the next rounds.
             if let Err(e) = self.local.settle(false).await {
                 tracing::warn!(error = %e, "cannot restore the service");
-                let since = self.now().saturating_sub(self.record.since_us);
-                if since < VERIFY.as_micros() as i64 {
+                if self.in_stage() < self.health_budget() {
                     return self.save().await;
                 }
                 return self
@@ -865,8 +868,7 @@ impl Deployer<'_, '_> {
         let op = self.flight.op();
         let h = self.proof.hub;
         let limits = self.store.host.limits.values;
-        let spent = self.now().saturating_sub(self.record.since_us).max(0) as u64;
-        let mut budget = VERIFY.saturating_sub(Duration::from_micros(spent));
+        let mut budget = self.health_budget().saturating_sub(self.in_stage());
         // A roll never passes after its deadline. A version already put back
         // has no other to give way to, so an agent that was away still asks.
         // Nor has a repaired one.
@@ -914,7 +916,7 @@ impl Deployer<'_, '_> {
             daemon: None,
         };
         if service && up.is_none() {
-            let now = self.now();
+            let (now, late) = (self.now(), self.in_stage() >= self.health_budget());
             self.record.status = Some(status.clone());
             if self.record.state == State::Verifying
                 && self
@@ -925,7 +927,7 @@ impl Deployer<'_, '_> {
             {
                 return Some(false);
             }
-            if now.saturating_sub(self.record.since_us) >= VERIFY.as_micros() as i64 {
+            if late {
                 return Some(false);
             }
             return None;
