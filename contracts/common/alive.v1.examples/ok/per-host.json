@@ -1,0 +1,9 @@
+{
+  "unit": "bridge",
+  "host": "host-b",
+  "version": "3.0.0",
+  "id": "bridge-7",
+  "started_at": "20261218T163350Z",
+  "at": "20261223T121500Z",
+  "every_s": 60
+}

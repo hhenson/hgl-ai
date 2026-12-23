@@ -1,0 +1,39 @@
+{
+  "args": [
+    "--local",
+    "--json"
+  ],
+  "exit": 0,
+  "result": [
+    {
+      "host": "host-a",
+      "key": "host-a=demo=12",
+      "task": {
+        "repo": "demo",
+        "issue": 12
+      },
+      "path": "work/demo-12",
+      "branch": "q12-fix",
+      "created_at": "20261223T080000Z",
+      "size_bytes": 912000000,
+      "build_bytes": 456000000,
+      "age_secs": 3600,
+      "kind": "task"
+    },
+    {
+      "host": "host-a",
+      "key": "host-a=demo=40",
+      "task": {
+        "repo": "demo",
+        "issue": 40
+      },
+      "path": "work/demo-40",
+      "branch": "q40-fix",
+      "created_at": "20261223T080000Z",
+      "size_bytes": 30000000,
+      "build_bytes": null,
+      "age_secs": 3600,
+      "kind": "task"
+    }
+  ]
+}

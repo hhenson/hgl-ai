@@ -1,0 +1,39 @@
+{
+  "host": "host-a",
+  "at": "20261223T121500Z",
+  "every_s": 30,
+  "now": {
+    "cpu_pct": 101,
+    "cores": 128,
+    "load_1": 51.2,
+    "load_5": 48.75,
+    "load_15": 40,
+    "mem_used_bytes": 69793218560,
+    "mem_total_bytes": 196494753792,
+    "disk_used_bytes": 1503238553600,
+    "disk_total_bytes": 3865470566400,
+    "disk_busy_pct": 12.5,
+    "disk_bytes_per_s": 73400320
+  },
+  "history_every_s": 600,
+  "history": [
+    {
+      "at": "20261223T120000Z",
+      "cpu_pct": 31.2,
+      "load_1": 44.1,
+      "mem_used_bytes": 65498251264,
+      "disk_used_bytes": 1501091069952,
+      "disk_busy_pct": 9.4,
+      "disk_bytes_per_s": 52428800
+    },
+    {
+      "at": "20261223T121000Z",
+      "cpu_pct": 36.8,
+      "load_1": 49.9,
+      "mem_used_bytes": 68719476736,
+      "disk_used_bytes": 1502164811776,
+      "disk_busy_pct": 11.7,
+      "disk_bytes_per_s": 68157440
+    }
+  ]
+}
