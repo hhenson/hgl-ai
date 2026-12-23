@@ -312,3 +312,39 @@ test("a story ends with the landing, and one without events is empty", () => {
   assert.deepEqual(model.story(rows, [], NOW).rounds.map((r) => told(r.steps)), [[["Landing tried", "", "10 min", ""], ["Landed", "", null, ""]]]);
   assert.deepEqual(model.story([], [], NOW), { rounds: [], spent: [] });
 });
+
+test("a question has its options, what it holds up and what came of its answer", () => {
+  const ask = (id, more) => [`doc.owner.thread.${id}`, {
+    id, kind: "question", title: `Title of ${id}`, state: "open", seat: "impl-demo#7", created_at: "20261223T100000Z", updated_at: "20261223T100000Z", ...more,
+  }];
+  const options = [{ label: "a", line: "Keep it", consequence: "Nothing changes." }, { label: "b", line: "Drop it" }];
+  const answer = { choice: "accept", at: "20261223T110000Z", note: "but slowly" };
+  const all = {
+    ...docs(task(7, { name: "WAITING", for: "owner", since: "20261223T100000Z" }), task(8, { name: "CODING", since: "20261223T100000Z" })),
+    "doc.state.thread.demo.7": { issue_text: { title: "v3 kit: a clock" } },
+    ...Object.fromEntries([
+      ask("q-1", { created_at: "20261223T080000Z", issue: "demo#8" }),
+      ask("q-2", { issue: "demo#7", question: "Keep `it`?", options, suggested: "a", reason: "It works." }),
+      ask("q-3", { state: "answered", updated_at: "20261223T113000Z", options, suggested: "b",
+        answer: { ...answer, taken_by: "impl-demo#7", taken_at: "20261223T110200Z" },
+        messages: [{ sender: "owner", at: "20261223T110000Z", body: "b" }, { sender: "impl-demo#7", at: "20261223T113000Z", body: "It is gone.", outcome: true }] }),
+      ask("q-4", { state: "answered", answer: { choice: "option", option: "a", at: "20261223T110000Z", dropped: "the seat was cleared" }, options }),
+      ask("q-5", { state: "withdrawn", updated_at: "20261223T090000Z" }),
+      ask("q-6", { state: "answered", updated_at: "20261223T080000Z", answer: { choice: "other", text: "Ask me later", at: "20261223T080000Z" } }),
+      ask("c-7", { kind: "conversation" }),
+    ]),
+  };
+  const { open, over } = model.questions(all, STATUS);
+  // The one that holds up a task comes before the older one.
+  assert.deepEqual(open.map((q) => [q.id, q.holds]), [["q-2", true], ["q-1", false]]);
+  assert.deepEqual([open[0].asks, open[0].about.says, open[0].about.key], ["Keep `it`?", "A clock", "demo.7"]);
+  assert.deepEqual(open[0].options.map((o) => [o.label, o.best]), [["a", true], ["b", false]]);
+  assert.deepEqual(over.map((q) => [q.id, q.answer, q.ended, q.became.map((b) => b.says)]), [
+    ["q-3", "b: Drop it. but slowly", "", ["Received", "Taken by impl-demo#7", "It is gone."]],
+    ["q-4", "a: Keep it", "", ["Received", "Nobody takes it: the seat was cleared"]],
+    ["q-5", "", "Withdrawn by the seat that asked", []],
+    ["q-6", "Ask me later", "", ["Received", "Still on its way to who asked"]],
+  ]);
+  assert.deepEqual(model.found(over, " GONE  drop ").map((q) => q.id), ["q-3"]);
+  assert.equal(model.found(over, "").length, 4);
+});

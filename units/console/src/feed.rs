@@ -52,7 +52,7 @@ const fn live(of: &'static str, contract: &'static str, fields: &'static [&'stat
     }
 }
 
-pub const SOURCES: [Source; 8] = [
+pub const SOURCES: [Source; 9] = [
     all("doc.state.task.", "doc.state.task.v1", &[]),
     // The issue's title alone, of a task's whole text.
     all(
@@ -103,6 +103,8 @@ pub const SOURCES: [Source; 8] = [
             "build",
         ],
     ),
+    // Its questions, and the answers with what came of them.
+    all("doc.owner.thread.", "doc.owner.thread.v1", &[]),
     all(
         "doc.usage.account.",
         "doc.usage.account.v1",

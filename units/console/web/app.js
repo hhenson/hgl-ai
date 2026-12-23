@@ -10,9 +10,9 @@ function h(tag, attributes, ...children) {
   return e;
 }
 
-const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null };
+const state = { docs: {}, status: null, offset: 0, heard: 0, lost: null, timeline: null, words: "" };
 const now = () => Date.now() + state.offset;
-const clock = (stamp) => model.clock(model.time(stamp), now());
+const clock = (stamp) => model.clock(typeof stamp === "number" ? stamp : model.time(stamp), now());
 
 // ---- The connection -------------------------------------------------------------------
 
@@ -85,6 +85,18 @@ const workers = (row) =>
 /** Text with what stands in backticks set as code. */
 const prose = (says) => says.split("`").map((t, i, all) => (i % 2 && i < all.length - 1 ? h("code", null, t) : t));
 
+/** Text of several lines, with blocks of code. */
+const rich = (says) => says.split(/^```.*\n?/m).map((t, i) => (!t.trim() ? null : i % 2 ? h("pre", null, t.trimEnd()) : h("p", null, prose(t.trim()))));
+
+/** What is open stays so when the page is drawn again. */
+const unfolded = new Set();
+const fold = (key, label, ...inside) =>
+  h("details", { "data-key": key, open: unfolded.has(key) ? "" : null }, h("summary", null, label), ...inside);
+document.addEventListener("toggle", (e) => {
+  const key = e.target.dataset?.key;
+  if (key) unfolded[e.target.open ? "add" : "delete"](key);
+}, true);
+
 /** The parts of the way, those behind the task and the one it is on marked. */
 const way = (row) =>
   h("span", { class: "way", role: "img", "aria-label": row.part === null ? "Its place on the way is not stated" : `Part ${row.part + 1} of ${model.WAY.length}: ${model.WAY[row.part]}` },
@@ -128,20 +140,59 @@ function landedSays(day, most = 5) {
 }
 
 /** The status, from the documents alone: what moves, what waits, what is next, and you. */
-function statusView({ active, queue }, day) {
-  const persons = active.filter((r) => r.person);
+function statusView({ active, queue }, day, open) {
+  // A task that waits for the answer to a question that is shown is not named twice.
+  const asked = new Set(open.filter((q) => q.holds).map((q) => q.about.key));
+  const persons = active.filter((r) => r.person && !asked.has(r.key));
   const waiting = active.filter((r) => !r.person && r.waits);
-  const working = active.length - persons.length - waiting.length;
+  const working = active.filter((r) => !r.person && !r.waits).length;
   const runs = model.runs(state.docs, state.status).filter((r) => r.live).length;
   const fact = (name, ...value) => [h("dt", null, name), h("dd", null, value)];
   return h("section", { id: "status" },
     h("h2", null, working ? "Work is moving. " : "No task is being worked on. ",
-      persons.length ? `${some(persons.length, "task waits", "tasks wait")} for a person.` : "Nothing waits for a person."),
+      open.length ? `${some(open.length, "question waits", "questions wait")} for you.` : persons.length ? `${some(persons.length, "task waits", "tasks wait")} for a person.` : "Nothing waits for a person."),
     h("dl", null,
       fact("Moving", `${some(working, "task")} in work, ${some(runs, "build or test run", "builds and test runs")} going. `, day ? landedSays(day) : "Nothing has landed lately."),
       waiting.length ? fact("Waiting", `${some(waiting.length, "task")}: ${list(model.waits(waiting).map(([what, n]) => `${n} ${what}`))}.`) : null,
       fact("Next", queue.length ? [links(queue.slice(0, 1)), queue.length > 1 ? `Then ${queue.length - 1} more in the queue.` : ""] : "The queue is empty."),
+      open.length ? fact("You", `${some(open.length, "question")}, the oldest asked ${model.when(open.map((q) => q.since).sort()[0], now())}.`,
+        open.some((q) => q.holds) ? ` ${some(open.filter((q) => q.holds).length, "of them holds", "of them hold")} up a task.` : "") : null,
       persons.length ? fact("For a person", links(persons.slice(0, 3)), persons.length > 3 ? `And ${persons.length - 3} more.` : "") : null));
+}
+
+/** One question as a card. It takes no answer: the page does not know yet who reads it. */
+function questionCard(q) {
+  const tags = [q.priority && q.priority.toUpperCase(), `asked ${model.when(q.since, now())}`, `by ${q.seat}`].filter(Boolean).join(", ");
+  return h("article", { class: `card ask${q.open ? " open" : ""}` },
+    h("p", { class: "tags" }, q.open ? h("b", null, "● Question for you") : null, " ", h("small", null, tags)),
+    q.holds ? h("p", { class: "tags" }, h("b", null, "▲ A task waits for the answer")) : null,
+    h("h3", null, prose(q.asks)),
+    q.about ? h("p", { class: "quiet" }, "About ", q.about.key ? h("a", { href: `#task/${q.about.key}` }, prose(q.about.says)) : a(q.about.url, prose(q.about.says))) : null,
+    rich(q.context),
+    q.example ? [h("p", { class: "quiet" }, "For example"), h("div", { class: "example" }, rich(q.example))] : null,
+    q.options.length ? h("ul", { class: "options" }, q.options.map((o) =>
+      h("li", { class: o.best ? "best" : null }, h("b", null, `${o.label}. `, prose(o.line)), o.best ? h("small", null, " ✓ recommended") : null,
+        o.consequence ? h("div", null, prose(o.consequence)) : null,
+        o.best && q.reason ? h("div", { class: "quiet" }, "Why: ", prose(q.reason)) : null))) : null,
+    q.answer ? h("p", null, h("b", null, "Your answer: "), prose(q.answer)) : null,
+    q.became.length ? h("ol", { class: "became" }, q.became.map((b) => h("li", { class: b.bad ? "bad" : null }, b.bad ? "▲ " : "", prose(b.says), b.at === null ? "" : h("small", null, ` ${clock(b.at)}`)))) : null,
+    q.ended ? h("p", null, h("b", null, q.ended)) : null,
+    q.messages.length ? fold(`thread ${q.id}`, `The thread, ${some(q.messages.length + q.older, "message")}`,
+      q.older ? h("p", { class: "quiet" }, `${q.older} older not shown.`) : null,
+      h("ol", { class: "thread" }, q.messages.map((m) => h("li", { class: m.who === "You" ? "you" : null }, h("small", null, `${m.who}, ${clock(m.at)}`), rich(m.says))))) : null,
+    q.open ? h("p", { class: "quiet" }, h("small", null, "This page cannot take an answer yet. Give it to the operator with the question's name, ", h("code", null, q.id), ".")) : null);
+}
+
+function questionsView() {
+  const { open, over } = model.questions(state.docs, state.status);
+  const shown = model.found(over, state.words);
+  return [
+    h("section", { class: "cards" }, h("h2", null, "Open questions ", h("small", null, open.length ? `${open.length}, those that hold up a task first` : "")),
+      open.length ? open.map(questionCard) : h("p", { class: "empty card" }, "No question waits for you.")),
+    h("section", { class: "cards" }, h("h2", null, "Answered and closed ", h("small", null, String(over.length))),
+      over.length ? h("input", { id: "words", type: "search", placeholder: "Find by words", "aria-label": "Find by words", value: state.words }) : null,
+      shown.length ? shown.map(questionCard) : h("p", { class: "empty card" }, over.length ? "None has these words." : "None yet.")),
+  ];
 }
 
 const MOST = 5;
@@ -174,8 +225,11 @@ function tasksView() {
   const all = model.tasks(state.docs, state.status, now());
   const [day] = model.days(all.landed, now());
   const { active, queue, unready } = all;
+  const { open } = model.questions(state.docs, state.status);
+  const status = statusView(all, day, open);
   return [
-    statusView(all, day),
+    open.length ? h("div", { class: "beside even" }, status, h("section", null, questionCard(open[0]),
+      open.length > 1 ? h("p", null, h("a", { href: "#questions" }, some(open.length - 1, "more question"))) : null)) : status,
     h("div", { class: "beside" },
       h("section", null, h("h2", null, "Active tasks ", h("small", null, active.length ? `${active.length}, ${active[0].person ? "those that wait for a person, then " : ""}the nearest to landing first` : "")),
         activeList(active, "short"),
@@ -230,15 +284,6 @@ async function readTimeline(key) {
   }
   draw();
 }
-
-/** What is open stays so when the page is drawn again. */
-const unfolded = new Set();
-const fold = (key, label, ...inside) =>
-  h("details", { "data-key": key, open: unfolded.has(key) ? "" : null }, h("summary", null, label), ...inside);
-document.addEventListener("toggle", (e) => {
-  const key = e.target.dataset?.key;
-  if (key) unfolded[e.target.open ? "add" : "delete"](key);
-}, true);
 
 const findingView = (f) =>
   h("li", { class: f.resolved ? "quiet" : null }, prose(f.says), f.where ? h("small", null, f.where, f.resolved ? ", resolved" : "") : null);
@@ -358,7 +403,7 @@ function accountsView() {
 }
 
 const VIEWS = {
-  "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView,
+  "#questions": questionsView, "#active": activeView, "#queue": queueView, "#landed": landedView, "#health": healthView, "#accounts": accountsView,
 };
 
 /** The view that the address names. */
@@ -394,7 +439,7 @@ function draw() {
     }
     if (!state.status || (reading() && !drawn)) return;
 
-    const page = ["#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
+    const page = ["#questions", "#landed", "#health", "#accounts"].includes(location.hash) ? location.hash : "#";
     for (const link of document.querySelectorAll("nav a")) {
       if (link.getAttribute("href") === page) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
@@ -404,12 +449,23 @@ function draw() {
     drawn = next.outerHTML;
     // The link that has the focus keeps it.
     const focus = document.activeElement?.getAttribute("href");
+    const typing = document.activeElement?.id === "words" ? document.activeElement.selectionStart : null;
     const main = document.getElementById("main");
     main.replaceChildren(...next.childNodes);
+    if (typing !== null) {
+      const words = document.getElementById("words");
+      words?.focus({ preventScroll: true });
+      words?.setSelectionRange(typing, typing);
+    }
     if (focus) main.querySelector(`a[href="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
   });
 }
 
+document.addEventListener("input", (e) => {
+  if (e.target.id !== "words") return;
+  state.words = e.target.value;
+  draw();
+});
 window.addEventListener("hashchange", () => {
   draw();
   if ((!location.hash || VIEWS[location.hash] || location.hash.startsWith("#task/"))) window.scrollTo(0, 0);
