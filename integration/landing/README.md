@@ -28,13 +28,16 @@ The test covers, in order:
 1. The lander's fence passes the receiver.
 2. An event is stored between the lander's last read and the receiver's check.
    The receiver refuses both refs, and the lander counts the refusal by the place.
-3. The next attempt moves `main` and the mark, and `evt.lander.landed` follows.
+3. The next attempt moves `main` and the mark, and `evt.lander.landed` follows. The
+   adaptor closes the issue and the pull request, with one comment (hgl-ai#3695).
 4. A second task, of the other unit, gets its issue, branch and worker only now. It
-   gets its pull request, its own unit's gate and its landing too.
+   gets its pull request, its own unit's gate and its landing too. The adaptor is
+   stopped while the lander pushes. Started again, it closes both before it serves,
+   and does not report the issue as open.
 
 The settings have one `[[forge.ready]]` row for the repository and a gate row for each
-unit. They are written before the programs start. No program starts again: one that
-ends fails the test.
+unit. They are written before the programs start. No other program starts again. One
+that ends fails the test; the adaptor's end is seen as a hang.
 
 It waits on events. `LANDING_GUARD` (default 600) is the number of seconds
 after which a hung run is stopped. A failed run prints the programs' logs, and a

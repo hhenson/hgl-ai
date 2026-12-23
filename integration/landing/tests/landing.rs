@@ -86,6 +86,7 @@ impl Drop for Logs {
         for name in [
             "lander.log",
             "adaptor.log",
+            "adaptor-again.log",
             "forgejo.log",
             "state/receiver.log",
         ] {
@@ -160,7 +161,8 @@ async fn document(hub: &NatsHub, name: &str, wanted: impl Fn(&Value) -> bool) ->
 }
 
 /// Install the receiver as the forge's README has it, with a barrier before it.
-/// The barrier holds the first push of `main` until the test opens it.
+/// The barrier holds the next push of `main` until the test opens it, and then no
+/// other while `once` is there.
 fn install(root: &Path, forge: &Forge, hub: &LaidOut) {
     let dir = root.display();
     let state = root.join("state");
@@ -369,14 +371,7 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         farm.ask(&first).await;
 
         // The lander has read everything and pushes. An event comes first.
-        let mut held = pipe::OpenOptions::new()
-            .open_receiver(root.join("held"))
-            .unwrap();
-        let mut said = [0; 5];
-        tokio::select! {
-            read = held.read_exact(&mut said) => assert_eq!(read.unwrap(), 5),
-            m = farm.events.until("never", |_| false) => panic!("{}", m.body),
-        }
+        pushes(root, &mut farm.events).await;
         let fence = forge_ref(&forge, MARK).expect("the lander's fence passed the receiver");
         let other = About {
             repo: Some("other".into()),
@@ -393,7 +388,8 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         assert_eq!(forge_ref(&forge, MAIN).as_ref(), Some(&first.main));
         std::fs::write(root.join("open"), "go\n").unwrap();
 
-        farm.landed(&first).await;
+        let merge = farm.landed(&first).await;
+        farm.closed(&first, &merge).await;
 
         // Both attempts are counted, the refusal by the place that was late.
         let counted = |v: &Value| v["counted"].as_array().is_some_and(|c| c.len() == 2);
@@ -431,8 +427,22 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
         // Another task, of another unit: the same programs and the same settings.
         let second = farm.start("extra", "b").await;
         assert_ne!(second.main, first.main);
+        // The adaptor is away while it lands, and catches up when it starts.
+        std::fs::remove_dir(root.join("once")).unwrap();
         farm.ask(&second).await;
-        farm.landed(&second).await;
+        pushes(root, &mut farm.events).await;
+        adaptor.kill().await.unwrap();
+        std::fs::write(root.join("open"), "go\n").unwrap();
+        let merge = farm.landed(&second).await;
+        std::fs::copy(root.join("adaptor.toml"), root.join("adaptor-again.toml")).unwrap();
+        adaptor = start(root, "adaptor-again", &program("hgl-ai-forge"), &[]);
+        farm.closed(&second, &merge).await;
+        let up = |m: &Message| {
+            assert_ne!(m.body["kind"], "issue-opened", "{:?}", m.env.about);
+            m.env.kind == "evt.forge.up"
+        };
+        farm.events.until("the adaptor serves again", up).await;
+        assert!(adaptor.try_wait().unwrap().is_none(), "the adaptor ended");
     };
     // Only a hang guard: nothing above depends on a time.
     let guard = std::env::var("LANDING_GUARD").map_or(600, |s| s.parse().unwrap());
@@ -444,10 +454,20 @@ async fn the_lander_and_the_receiver_land_two_tasks_of_two_units() {
             panic!("no landing in {guard} s");
         }
         ended = lander.wait() => panic!("the lander ended: {ended:?}"),
-        ended = adaptor.wait() => panic!("the adaptor ended: {ended:?}"),
         ended = server.wait() => panic!("Forgejo ended: {ended:?}"),
         () = gate => panic!("the played builder ended"),
         () = landing => logs.1 = true,
+    }
+}
+
+/// Until the barrier holds a push of `main`.
+async fn pushes(root: &Path, events: &mut Events) {
+    let held = pipe::OpenOptions::new().open_receiver(root.join("held"));
+    let mut held = held.unwrap();
+    let mut said = [0; 5];
+    tokio::select! {
+        read = held.read_exact(&mut said) => assert_eq!(read.unwrap(), 5),
+        m = events.until("never", |_| false) => panic!("{}", m.body),
     }
 }
 
