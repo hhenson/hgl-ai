@@ -137,9 +137,15 @@ A passkey for each device (hgl-ai#3857, question 3). It then stays signed in for
   host name, so to v2's console and to whatever else is served there. A request also carries
   the **page key** in the header `X-HGL-Page-Key`. Only the answer to a passkey gives it, once.
   The page keeps it in `localStorage`, which a browser keeps for each port by itself, and
-  deletes it at the sign-out. A browser that lost it signs in again. The ticket that lets a new
+  deletes it at the sign-out. A browser that lost it signs in again; one that keeps no site
+  data for the page cannot sign in, and is told so. Of several session cookies the one that
+  belongs to the page key counts, since another port can set an old one again. The ticket that lets a new
   device register a passkey is in no cookie either: it is in the page after a provider, and
   after "Add a passkey for this device" in the tab's `sessionStorage`.
+- **A new sign-in ends the browser's earlier one** (hgl-ai#4067): each session of the same user
+  that its cookies name, and another user's if the page key came too. A session whose cookie
+  the browser no longer has is not reached by that, nor by a sign-out: it lasts for its
+  `session_days`, or until its passkey is removed.
 - **A route that acts for the user** calls `signin::poster` first. It gives the user, or
   refuses: without the cookie and its page key, or another page's request. One that only reads
   for the user calls `signin::session`. The page sends with `send(path, said)` of `session.js`,

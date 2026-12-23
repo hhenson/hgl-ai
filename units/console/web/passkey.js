@@ -1,5 +1,5 @@
 // Passkey ceremonies for the server-rendered sign-in pages.
-import { dropTicket, keepPageKey, keptTicket, withPageKey } from "./key.js";
+import { dropTicket, keepPageKey, keptTicket, mustKeep, withPageKey } from "./key.js";
 
 function b64urlToBuf(s) {
   s = s.replace(/-/g, "+").replace(/_/g, "/");
@@ -45,6 +45,7 @@ function enter({ page_key, redirect }) {
 }
 
 async function register() {
+  mustKeep();
   say("Waiting for your passkey…");
   const opts = await post("/auth/passkey/register/start", { ticket: ticket() });
   const pk = opts.publicKey;
@@ -70,6 +71,7 @@ async function register() {
 }
 
 async function signin() {
+  mustKeep();
   say("Waiting for your passkey…");
   const opts = await post("/auth/passkey/login/start");
   const pk = opts.publicKey;
