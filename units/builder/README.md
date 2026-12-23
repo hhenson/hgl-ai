@@ -452,6 +452,12 @@ The build group accepts `run --request FILE`, `again ID`, `status ID`,
 `list`, `log ID`, `speed`, `resources [HOST]`, `shell ID`, `recipe FILE`, `recipe activate UNIT [--repo REPO] [--host HOST]`
 and `override WAY ITEM [STEP] --reason REASON`. The operator sends both
 override and recipe activation requests under the operator identity.
+`override fresh ID` builds again and replaces the result of `ID`. Other requests
+may have had that result as their answer. Of each asker the last such request, if
+it has asked for nothing since, is answered with the new result too (#3847). The
+override's record (`evt.builder.override`) names those builds in `after.answers`,
+and in `after.again` the old ones that this builder could not answer: run `build
+again` for each.
 Build and tree overrides follow the saved owner. Use `--host HOST` for
 recipe activation and `override recipe` on a per-host installation.
 
