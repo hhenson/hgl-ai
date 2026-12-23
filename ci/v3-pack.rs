@@ -53,11 +53,13 @@ impl Drop for Live {
 }
 
 /// `DIR FAILURES AT_ONCE UNIT...`, from the repository's root: work in DIR, write a line for
-/// each failure to FAILURES, and test AT_ONCE units side by side.
+/// each failure to FAILURES and what a unit's failed steps wrote to FAILURES.UNIT, and test
+/// AT_ONCE units side by side.
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut next = || args.next().context("expected DIR FAILURES AT_ONCE UNIT...");
     let root = PathBuf::from(next()?);
-    let mut failures = File::create(next()?)?;
+    let listed = next()?;
+    let mut failures = File::create(&listed)?;
     let at_once: usize = next()?.parse()?;
     let units: Vec<String> = args.collect();
     fs::create_dir_all(&root)?;
@@ -91,7 +93,8 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<()> {
                         let Some(unit) = queue.lock().unwrap().next() else {
                             return Ok(());
                         };
-                        let (said, failed) = test(&packs.join(&unit), &unit, host);
+                        let Tested { said, red, failed } = test(&packs.join(&unit), &unit, host);
+                        fs::write(format!("{listed}.{unit}"), red)?;
                         let mut failures = failures.lock().unwrap();
                         print!("{said}");
                         for line in failed {
@@ -254,22 +257,30 @@ fn missing_tool(step: &Step) -> Result<()> {
     Ok(())
 }
 
-/// Run every step of the pack's `tests.toml` that is for this host. Answers what the steps
-/// said, and each failure.
-fn test(pack: &Path, unit: &str, host: (Platform, Arch)) -> (String, Vec<String>) {
-    let (mut said, mut failed) = (String::new(), Vec::new());
-    if let Err(e) = steps(pack, unit, host, &mut said, &mut failed) {
-        failed.push(format!("tests.toml: {e:#}"));
+#[derive(Default)]
+struct Tested {
+    /// What the steps said.
+    said: String,
+    /// What the failed ones wrote.
+    red: String,
+    /// Each failure.
+    failed: Vec<String>,
+}
+
+/// Run every step of the pack's `tests.toml` that is for this host.
+fn test(pack: &Path, unit: &str, host: (Platform, Arch)) -> Tested {
+    let mut tested = Tested::default();
+    if let Err(e) = steps(pack, unit, host, &mut tested) {
+        tested.failed.push(format!("tests.toml: {e:#}"));
     }
-    (said, failed)
+    tested
 }
 
 fn steps(
     pack: &Path,
     unit: &str,
     (platform, arch): (Platform, Arch),
-    said: &mut String,
-    failed: &mut Vec<String>,
+    Tested { said, red, failed }: &mut Tested,
 ) -> Result<()> {
     let recipe = Recipe::parse_tests(&fs::read_to_string(pack.join("tests.toml"))?)?;
     ensure!(recipe.unit.as_deref() == Some(unit), "wrong unit");
@@ -313,11 +324,12 @@ fn steps(
             continue;
         };
         failed.push(format!("tests.toml: {name}: {why}"));
-        let red = output.lines().filter_map(|line| {
+        *red += &output;
+        let tests = output.lines().filter_map(|line| {
             let test = line.strip_prefix("test ")?.strip_suffix(" ... FAILED")?;
             Some(format!("test {test}"))
         });
-        failed.extend(red.collect::<BTreeSet<_>>());
+        failed.extend(tests.collect::<BTreeSet<_>>());
     }
     ensure!(run > 0, "no step runs here");
     Ok(())
