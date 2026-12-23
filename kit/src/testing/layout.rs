@@ -1203,6 +1203,37 @@ mod tests {
         assert!(!conf.contains("_read."));
     }
 
+    /// Both kinds of file are read from a tree, and a unit may have only one of them.
+    #[test]
+    fn a_trees_unit_tomls_are_read_beside_its_hub_tomls() {
+        let dir = OwnedDir::new("kit-units").unwrap();
+        let write = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "contracts/common/hub.toml",
+            "operator = \"operator\"\nstream = []\n",
+        );
+        for unit in ["a", "b", "receiver"] {
+            let text = format!("unit = \"{unit}\"\nidentity = \"{unit}\"\n");
+            write(&format!("contracts/{unit}/hub.toml"), &text);
+        }
+        for (name, consumes) in [("a", &["doc.b.x.v1"][..]), ("b", &[]), ("cap", &[])] {
+            let (path, text) = unit_toml(name, consumes);
+            write(&path, &text);
+        }
+        write("units/README.md", "no unit");
+        let (contracts, units) = (dir.path().join("contracts"), dir.path().join("units"));
+        let l = Layout::read_with_units(&contracts, &units).unwrap();
+        let reads = l.reads_of("a").unwrap();
+        assert_eq!(reads, ["doc.a.>", "doc.b.x", "doc.b.x.>", "evt.a.>"]);
+        let reads = l.reads_of("receiver").unwrap();
+        assert_eq!(reads, ["doc.receiver.>", "evt.receiver.>"]);
+        assert!(Layout::read_with_units(&contracts, &dir.path().join("none")).is_err());
+    }
+
     /// The notes are of a unit that consumes one, or the envelopes of all.
     #[test]
     fn only_a_unit_that_consumes_a_note_has_the_notes() {

@@ -16,11 +16,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use hgl_ai_kit::hub::cred::Credential;
-use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, reply_subject};
+use hgl_ai_kit::hub::nats::{MAX_MESSAGE_BYTES, NatsHub, bucket, reply_subject};
 use hgl_ai_kit::hub::{Answer, Draft, Hub, HubError};
 use hgl_ai_kit::testing::hub_process::OwnedDir;
 use hgl_ai_kit::testing::hub_suite::{self, Fixture};
-use hgl_ai_kit::testing::layout::{LaidOut, Layout};
+use hgl_ai_kit::testing::layout::{LaidOut, Layout, Target, UnitRights};
 use hgl_ai_kit::{Clock, Message, Place, Reply, ScriptedClock, Seat, State};
 use serde_json::json;
 
@@ -856,6 +856,91 @@ async fn the_hub_refuses_a_reader_of_other_keys_than_its_subject_names() {
     assert_eq!(made["num_pending"], 1, "{made}");
     let sly = open("sly", "mine.b").await;
     assert!(sly["error"].is_object(), "{sly}");
+}
+
+/// The forge's receiver has a `hub.toml` and no `unit.toml`: each stream that its rows name
+/// it reads by sequence, and no other. A landing binds these; one that the layout drops
+/// refuses every landing.
+#[tokio::test]
+async fn the_receiver_reads_the_streams_of_its_rows_and_no_other() {
+    let layout = Layout::read(&data::contracts()).expect("the tree's layout");
+    let layout = layout.with_units(&[]).expect("no unit.toml");
+    let of = |u: &&UnitRights| u.unit == "receiver";
+    let receiver = layout.units.iter().find(of).expect("the receiver");
+    let streams: Vec<String> = receiver
+        .access
+        .iter()
+        .map(|row| match &row.target {
+            Target::BySequence { stream } => stream.clone(),
+            other => panic!("not a read by sequence: {other:?}"),
+        })
+        .collect();
+    let owners = ["rules", "builder", "tester", "owner"];
+    for wanted in owners.map(bucket) {
+        assert!(streams.contains(&format!("KV_{wanted}")), "{wanted}");
+    }
+    assert!(streams.contains(&"EVT".to_owned()));
+    let docs: Vec<&str> = streams
+        .iter()
+        .filter_map(|s| s.strip_prefix("KV_doc_"))
+        .collect();
+    let mut ids = vec!["receiver", "state"];
+    ids.extend(&docs);
+    let hub = LaidOut::start(&layout, &ids).await;
+    let clock = ScriptedClock::at_epoch();
+    let connect = async |id: &str| {
+        let c: Arc<dyn Clock> = Arc::new(clock.clone());
+        hub.connect(id, c).await.unwrap()
+    };
+    for unit in docs.iter().chain(&["state"]) {
+        let made = connect(unit).await;
+        let name = format!("doc.{unit}.k");
+        made.doc_create(&name, json!(1)).await.unwrap();
+    }
+    let kit = connect("receiver").await;
+    let report = Draft::new("evt.receiver.report", json!({}));
+    kit.publish(report).await.unwrap();
+    refused(kit.publish(Draft::new("evt.forge.pr", json!({}))).await);
+
+    // The hub's own answers, as the receiver asks it with no kit client between.
+    let (told, mut violations) = tokio::sync::mpsc::unbounded_channel();
+    let cred = hub.credential("receiver");
+    let client = async_nats::ConnectOptions::new()
+        .nkey(cred.keypair().seed().unwrap())
+        .custom_inbox_prefix(cred.inbox_prefix())
+        .event_callback(move |event| {
+            let told = told.clone();
+            async move {
+                let _ = told.send(event.to_string());
+            }
+        })
+        .connect(hub.url())
+        .await
+        .unwrap();
+    for stream in &streams {
+        for (what, body) in [("INFO", json!({})), ("MSG.GET", json!({ "seq": 1 }))] {
+            let subject = format!("JS.HUB.API.STREAM.{what}.{stream}");
+            let asked = client.request(subject, body.to_string().into()).await;
+            let answer: serde_json::Value =
+                serde_json::from_slice(&asked.unwrap().payload).unwrap();
+            assert!(answer["error"].is_null(), "{what} {stream}: {answer}");
+        }
+    }
+    for what in ["INFO", "MSG.GET"] {
+        let subject = format!("JS.HUB.API.STREAM.{what}.KV_doc_state");
+        client.publish(subject.clone(), "{}".into()).await.unwrap();
+        // The hub says so on the connection; a lost word hangs, and the gate stops that.
+        loop {
+            let event = violations.recv().await.expect("the connection's events");
+            if event.contains(&subject) {
+                assert!(
+                    event.to_lowercase().contains("permissions violation"),
+                    "{event}"
+                );
+                break;
+            }
+        }
+    }
 }
 
 /// The sample unit of hgl-ai#2383 on the hub on NATS, under its own identity: it says
