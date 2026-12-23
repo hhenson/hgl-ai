@@ -117,6 +117,7 @@ pub const SOURCES: [Source; 9] = [
             "plan",
             "observed_at",
             "buckets",
+            "exhaustion",
             "limit_reached",
             "forecast",
             "replaced_by",
