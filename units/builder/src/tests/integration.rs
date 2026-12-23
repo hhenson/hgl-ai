@@ -1181,6 +1181,7 @@ pub(crate) fn real_cap() -> String {
 }
 
 /// The program `bin` of `units/<unit>` of this tree, built apart as the cap is.
+#[cfg(target_os = "linux")]
 pub(crate) fn real_program(unit: &str, bin: &str) -> String {
     let test = std::env::current_exe().unwrap();
     let own = test.parent().unwrap().join(format!("real-{unit}"));
