@@ -223,4 +223,5 @@ On Linux `tests/cap.rs` builds `units/cap` with Cargo and asks it for the
 profile and the grants of a step. It needs a checkout, so `tests.toml` does not run it.
 Legacy recovery tests supply a tree double. Set `HGL_AI_TEST_CAP` to an absolute path to the v3
 cap command or its `hgl-ai` binary to exercise the real cap boundary,
-including takeover. It uses no live JetStream.
+including takeover. Only `tests/hub.rs` uses live JetStream: it starts the
+program on a `nats-server` from `PATH` (hgl-ai#3740).
