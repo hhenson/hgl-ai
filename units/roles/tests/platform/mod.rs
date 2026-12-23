@@ -274,3 +274,29 @@ fn a_change_outside_the_units_is_offered_the_build_of_the_repository() {
         assert!(body.get("platform").is_none(), "{body}");
     }
 }
+
+/// No part of the farm starts a helper, so an ask for one is refused in the turn, and
+/// nothing goes out that would wait for a report (hgl-ai#4206).
+#[test]
+fn an_ask_for_a_helper_is_refused_at_once_with_its_reason() {
+    let asks = [
+        ("debug", "no debugger can be started"),
+        ("write-tests", "no test writer can be started"),
+    ];
+    let mut text = unit(r#""linux-x86_64""#);
+    for (kind, _) in asks {
+        let send = format!("hgl-ai note send --kind {kind} --build 20261218-170500-9c2e41");
+        text += &format!("\nif {send} --body look >no-{kind} 2>&1; then exit 1; fi");
+    }
+    text += &format!(
+        "\nhgl-ai note send --kind ready --headline Sooner. --unit {UNIT} --body done >ack"
+    );
+    let f = agent(&text);
+    let r = f.turn(&assign());
+    assert_eq!(r["outcome"], "clean", "{r}");
+    for (kind, why) in asks {
+        let said = fs::read_to_string(f.root.join(format!("no-{kind}"))).unwrap();
+        assert!(said.contains(why), "{said}");
+    }
+    assert!(find(&r, "evt.roles.asked").is_none(), "{r}");
+}
