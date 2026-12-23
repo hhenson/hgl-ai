@@ -194,6 +194,9 @@ async fn retry_fresh(source: FreshArgs) {
     let requests = events(&p, "req.tester.override");
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| request.env.id == id));
+    // The kit passes no override on, so the command names the run's tester.
+    let to = |request: &Message| request.env.host.as_deref() == Some("test-a");
+    assert!(requests.iter().all(to));
     assert_eq!(requests[0].body, requests[1].body);
     assert_eq!(requests[1].body, body);
     let changes = events(&p, "evt.tester.override");
