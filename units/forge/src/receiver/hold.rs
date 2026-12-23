@@ -7,7 +7,7 @@
 //! not even a restart of the forge. It never ends a push itself, because Git
 //! moves main and the mark one after the other.
 use super::{
-    Config, Land, Place, Refusal, Update, facts, hub, identity, record::Record, report, wait,
+    Config, Land, Place, Refusal, Update, What, facts, hub, identity, record::Record, report, wait,
     within,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -371,7 +371,9 @@ fn held(place: &Place, text: &str) -> Result<()> {
                  until the operator has checked the repository and run `renew {}`",
                 land.pr, land.head, ask.repo
             );
-            report::tell(place, Some((land.pr, &land.head)), &text);
+            let land = Some((land.pr, land.head.as_str()));
+            let told = report::tell(place, What::EndUnknown, land, &text);
+            report::send(place, vec![told], true);
         }
     }
     // The hook reads until the connection closes.
