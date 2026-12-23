@@ -185,7 +185,7 @@ parallel_safe = true
 memory_per_job_mib = 512
 job_budget_mib = 6144
 memcap_gb = 8
-time = "60m"
+time = "120m"
 parser = "cargo"
 
 # --- cpp (ci.yml `cpp`): libhglrt and its tests, plain then sanitized; GCC 15 ---
