@@ -453,3 +453,20 @@ test("a machine has its last figures, and none once it is silent", () => {
   assert.equal(model.nearest(cpu.points, 0.2).share, 80);
   assert.deepEqual([model.bytes(0), model.bytes(0, 5 * GB), model.bytes(999)], ["0 B", "0.0 of 5.0 GB", "999 B"]);
 });
+
+test("the hub's store has the level that its machine states, and stays, as old, once that is silent", () => {
+  const NEW = "20261223T120000Z";
+  const OLD = "20261223T115829Z";
+  const store = (hub_store, at = NEW) => model.machines({ "doc.bridge.load.a": { host: "a", at, every_s: 30, hub_store } }, NOW)[0].store;
+  const of = (level, used_bytes = 14_700_000_000) => ({ used_bytes, limit_bytes: 68_719_476_736, level });
+  assert.deepEqual(store(of("ok")), { share: 21, says: "15 of 69 GB", mark: "", level: "ok", old: null });
+  // Not by the figures: with other limits in force the same use has another level.
+  assert.deepEqual(["ok", "warn", "fail"].map((level) => store(of(level))).map((s) => [s.share, s.mark, s.level]),
+    [[21, "", "ok"], [21, "warn", "▲ Getting full"], [21, "bad", "✕ Too full: a full hub refuses every write"]]);
+  // Under a limit is not shown as at it, and more than all is said.
+  assert.deepEqual([store(of("warn", 58_400_000_000)).share, store(of("fail", 70_000_000_000)).share], [84, 101]);
+  assert.equal(store(undefined), null);
+  assert.equal(store(undefined, OLD), null);
+  const [silent] = model.machines({ "doc.bridge.load.a": { host: "a", at: OLD, every_s: 30, now: { cpu_pct: 9 }, hub_store: of("fail") } }, NOW);
+  assert.deepEqual([silent.silent, silent.cpu, silent.store.share, silent.store.mark, silent.store.old], [true, null, 21, "bad", OLD]);
+});
